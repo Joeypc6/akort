@@ -1,0 +1,66 @@
+name: Akort
+options:
+  bundleIdPrefix: dev.akort
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.2"
+  developmentLanguage: en
+  usesTabs: false
+  indentWidth: 4
+  tabWidth: 4
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: ""
+    INFOPLIST_KEY_CFBundleDisplayName: Akort
+    INFOPLIST_KEY_UIApplicationSceneManifest_Generation: true
+    INFOPLIST_KEY_UILaunchScreen_Generation: true
+    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
+    INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+
+targets:
+  Akort:
+    type: application
+    platform: iOS
+    sources:
+      - path: Akort
+        excludes:
+          - "**/*.md"
+    resources:
+      - path: Akort/Localizable.xcstrings
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.akort.mobile
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        OTHER_LDFLAGS: "$(inherited) -lc++"
+
+  AkortUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: AkortUITests
+    dependencies:
+      - target: Akort
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.akort.mobile.uitests
+        TEST_TARGET_NAME: Akort
+
+schemes:
+  Akort:
+    build:
+      targets:
+        Akort: all
+        AkortUITests: [test]
+    run:
+      config: Debug
+      environmentVariables:
+        AKORT_BACKEND_MODE: shadow
+    test:
+      config: Debug
+      targets:
+        - AkortUITests
+      environmentVariables:
+        AKORT_BACKEND_MODE: shadow

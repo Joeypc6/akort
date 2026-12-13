@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Akort</string>
+    <string name="tab_missions">Missions</string>
+    <string name="tab_tree">Tree</string>
+    <string name="tab_needs_you">Needs you</string>
+    <string name="tab_settings">Settings</string>
+
+    <string name="common_cancel">Cancel</string>
+    <string name="common_save">Save</string>
+
+    <string name="missions_title">Missions</string>
+    <string name="missions_new">New mission</string>
+    <string name="missions_search">Search missions or hosts</string>
+
+    <string name="thread_jump_latest">Latest</string>
+    <string name="thread_jump_decisions">Decisions</string>
+    <string name="thread_jump_errors">Errors</string>
+
+    <string name="composer_placeholder">Message Coordinator...</string>
+    <string name="composer_queue">Queue</string>
+    <string name="composer_queue_offline">Queue offline</string>
+    <string name="composer_steer">Steer</string>
+    <string name="composer_stop">Stop</string>
+
+    <string name="recovery_resume_all">Resume all</string>
+
+    <string name="tree_root">Root</string>
+    <string name="tree_sheet_thread">Thread</string>
+
+    <string name="inbox_filter_all">All</string>
+    <string name="inbox_filter_blocking">Blocking</string>
+    <string name="inbox_filter_other">Other</string>
+    <string name="inbox_custom_placeholder">Custom answer...</string>
+    <string name="inbox_send_answer">Send answer</string>
+    <string name="inbox_copy_unsent">Copy unsent reply</string>
+    <string name="inbox_copied">Copied unsent reply</string>
+
+    <string name="settings_routing_accounts">Routing &amp; Accounts</string>
+    <string name="settings_routing_accounts_subtitle">Pools, cache pins, fallback chain and failback policy</string>
+    <string name="settings_environments">Sovereign Machines</string>
+    <string name="settings_pair_machine">Pair machine</string>
+    <string name="settings_pair_manual_title">Pair sovereign machine</string>
+    <string name="settings_pair_manual_hint">Enter the short-lived one-use code from your host daemon. Host credentials remain on the owning machine.</string>
+    <string name="settings_pair_confirm">Pair</string>
+    <string name="settings_revoke_device">Revoke</string>
+    <string name="settings_capability_matrix">Capability Matrix</string>
+
+    <string name="accounts_title">Routing &amp; Accounts</string>
+    <string name="accounts_search">Search harnesses or accounts</string>
+    <string name="accounts_pools_title">Account pools</string>
+    <string name="accounts_drain">Drain</string>
+    <string name="accounts_disconnect">Disconnect</string>
+    <string name="accounts_force_migrate">Force migrate</string>
+    <string name="accounts_force_migrate_title">Confirm force migration</string>
+    <string name="accounts_force_migrate_confirm">Force migrate and disconnect</string>
+    <string name="accounts_reconnect">Reconnect</string>
+    <string name="accounts_fallback_chain">Fallback chain</string>
+    <string name="accounts_failback_policy">Automatic failback</string>
+</resources>

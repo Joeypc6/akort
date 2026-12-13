@@ -1,0 +1,603 @@
+use chrono::Duration;
+
+use super::Shared;
+use super::atlas::{BEACON_FAILING_CHECK, PR_92, REQUEST_BEACON_CI};
+use super::routing::MoveCause;
+use super::world::{World, bump, ts};
+use crate::v1::event::Change;
+use crate::{ClientError, v1};
+
+/// Explicit, reversible fixture inputs; each produces the same typed transitions the daemon would.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScenarioInput {
+    /// Provider link drops for these agents: Reconnecting overlay, same pin and session.
+    LinkDown {
+        agent_ids: Vec<String>,
+    },
+    /// Connectivity returns: overlays clear at once, queued child completions deliver once, listed leads stay recovery-paused.
+    LinkUp {
+        recovery_paused: Vec<String>,
+    },
+    /// Advances the virtual clock, running jittered zero-token probes and outage thresholds.
+    AdvanceClock {
+        seconds: i64,
+    },
+    MicroRateLimit {
+        account_key: String,
+        retry_after_ms: u64,
+    },
+    MacroQuotaExhausted {
+        account_key: String,
+    },
+    QuotaReset {
+        account_key: String,
+    },
+    ProviderOutage {
+        account_key: String,
+    },
+    ProviderRecovered {
+        account_key: String,
+    },
+    SessionLost {
+        agent_id: String,
+    },
+    FatalConfig {
+        agent_id: String,
+    },
+    CompleteChild {
+        agent_id: String,
+    },
+    TurnBoundary {
+        agent_id: String,
+    },
+    ToolProposal {
+        agent_id: String,
+        call_id: String,
+    },
+    BeaconCiFailed,
+    CiCheck {
+        pr_id: String,
+        check_name: String,
+        status: v1::CheckStatus,
+    },
+    PushHead {
+        pr_id: String,
+        head_sha: String,
+    },
+    HostUnreachable {
+        environment_id: String,
+    },
+    HostReachable {
+        environment_id: String,
+    },
+    /// The next command commits but its reply is lost.
+    LoseNextReply,
+    /// Every client stream ends with a transport error.
+    DisconnectClients,
+}
+
+fn overlay_legal(rec: &super::world::AgentRec) -> bool {
+    matches!(
+        rec.agent
+            .state
+            .and_then(|s| v1::AgentState::try_from(s).ok()),
+        Some(v1::AgentState::Running | v1::AgentState::Waiting | v1::AgentState::Queued)
+    )
+}
+
+fn overlay_class(rec: &super::world::AgentRec) -> Option<v1::ErrorClass> {
+    rec.agent
+        .overlay
+        .as_ref()
+        .and_then(|o| o.error.as_ref())
+        .and_then(|e| e.class)
+        .and_then(|c| v1::ErrorClass::try_from(c).ok())
+}
+
+impl World {
+    fn pinned_to(&self, account: &str) -> Vec<String> {
+        let mut agents: Vec<String> = self
+            .pins
+            .values()
+            .filter(|p| p.account_key == account)
+            .map(|p| p.agent_id.clone())
+            .collect();
+        agents.sort();
+        agents
+    }
+
+    fn set_overlay(
+        &mut self,
+        agent_id: &str,
+        class: v1::ErrorClass,
+        retry_after_ms: Option<u64>,
+        reason: &str,
+    ) {
+        let now = self.now;
+        let route = self.pins.get(agent_id).and_then(|p| p.r#ref.clone());
+        let Some(rec) = self.agents.get(agent_id) else {
+            return;
+        };
+        if !overlay_legal(rec) {
+            return;
+        }
+        let attempt = rec.agent.overlay.as_ref().map_or(1, |o| o.attempt);
+        let since = rec
+            .agent
+            .overlay
+            .as_ref()
+            .and_then(|o| o.since)
+            .or_else(|| ts(now));
+        let overlay = v1::ReconnectingOverlay {
+            error: Some(v1::ProviderError {
+                class: Some(class as i32),
+                retry_after_ms,
+                resets_at: None,
+                route_ref: route,
+                diagnostic_ref: None,
+                reason_code: reason.to_owned(),
+            }),
+            attempt,
+            since,
+            next_probe_at: ts(now + Duration::seconds(probe_delay(agent_id, attempt))),
+            last_ok: ts(now),
+            recovery_id: String::new(),
+        };
+        self.update_agent(agent_id, |rec| rec.agent.overlay = Some(overlay));
+    }
+
+    fn clear_overlay(&mut self, agent_id: &str, when: impl Fn(v1::ErrorClass) -> bool) {
+        let clear = self
+            .agents
+            .get(agent_id)
+            .and_then(overlay_class)
+            .is_some_and(when);
+        if clear {
+            self.update_agent(agent_id, |rec| rec.agent.overlay = None);
+        }
+    }
+
+    fn set_account(&mut self, key: &str, f: impl FnOnce(&mut super::world::AccountRec)) {
+        if let Some(rec) = self.accounts.get_mut(key) {
+            f(rec);
+            bump(&mut rec.account.r#ref);
+            let account = rec.account.clone();
+            self.emit(Change::Account(account));
+        }
+    }
+
+    /// Delivers one child completion to its wave exactly once and wakes the parent once when the barrier fills.
+    fn deliver_completion(&mut self, agent_id: &str) {
+        if !self.delivered_children.insert(agent_id.to_owned()) {
+            return;
+        }
+        let members: Vec<String> = self
+            .wave_members
+            .iter()
+            .filter(|(_, m)| m.agent_id == agent_id && !m.finished)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for member_id in members {
+            let Some(member) = self.wave_members.get_mut(&member_id) else {
+                continue;
+            };
+            member.finished = true;
+            member.state = Some(v1::AgentState::Done as i32);
+            bump(&mut member.r#ref);
+            let wave_id = member.wave_id.clone();
+            let Some(wave) = self.waves.get_mut(&wave_id) else {
+                continue;
+            };
+            wave.finished_count += 1;
+            let wake = wave.finished_count >= wave.required_count && wave.wake_receipt.is_none();
+            if wake {
+                wave.wake_receipt = Some(v1::Receipt {
+                    client_request_id: format!("wake-{wave_id}"),
+                    phase: Some(v1::ReceiptPhase::Completed as i32),
+                    revision: 1,
+                    ..Default::default()
+                });
+            }
+            bump(&mut wave.r#ref);
+            let wave = wave.clone();
+            let parent = wave.parent_id.clone();
+            self.emit(Change::Wave(wave));
+            if wake {
+                self.wake_count += 1;
+                self.update_agent(&parent, |rec| {
+                    if rec.agent.state == Some(v1::AgentState::Waiting as i32) {
+                        rec.agent.state = Some(v1::AgentState::Running as i32);
+                    }
+                });
+            }
+        }
+    }
+
+    fn require_agent(&self, agent_id: &str) -> Result<(), ClientError> {
+        if self.agents.contains_key(agent_id) {
+            Ok(())
+        } else {
+            Err(ClientError::NotFound(format!("agent {agent_id}")))
+        }
+    }
+
+    fn require_account(&self, key: &str) -> Result<(), ClientError> {
+        if self.accounts.contains_key(key) {
+            Ok(())
+        } else {
+            Err(ClientError::NotFound(format!("account {key}")))
+        }
+    }
+
+    fn advance(&mut self, seconds: i64) {
+        self.now += Duration::seconds(seconds);
+        let now = self.now;
+        let overlays: Vec<(String, v1::ErrorClass)> = self
+            .agents
+            .iter()
+            .filter_map(|(id, rec)| overlay_class(rec).map(|c| (id.clone(), c)))
+            .collect();
+        for (id, class) in overlays {
+            match class {
+                v1::ErrorClass::SessionLost => self.clear_overlay(&id, |_| true),
+                v1::ErrorClass::MicroRateLimit => {
+                    let expired = self.agents[&id]
+                        .agent
+                        .overlay
+                        .as_ref()
+                        .and_then(|o| Some((o.since?, o.error.as_ref()?.retry_after_ms?)))
+                        .is_some_and(|(since, ms)| {
+                            now.timestamp_millis() >= since.seconds * 1000 + ms as i64
+                        });
+                    if expired {
+                        self.clear_overlay(&id, |_| true);
+                    }
+                }
+                _ => {
+                    self.update_agent(&id, |rec| {
+                        if let Some(o) = rec.agent.overlay.as_mut() {
+                            o.attempt += 1;
+                            o.next_probe_at =
+                                ts(now + Duration::seconds(probe_delay(&id, o.attempt)));
+                        }
+                    });
+                }
+            }
+        }
+        let outages: Vec<(String, chrono::DateTime<chrono::Utc>)> = self
+            .accounts
+            .iter()
+            .filter_map(|(k, a)| a.outage_since.map(|s| (k.clone(), s)))
+            .collect();
+        for (account, since) in outages {
+            for agent in self.pinned_to(&account) {
+                let threshold = self
+                    .policy_for(&agent)
+                    .map(|p| {
+                        let index = self.fallback.get(&agent).and_then(|s| s.chain_index);
+                        self.effective_trigger(&p, index)
+                    })
+                    .and_then(|t| t.on_provider_outage_after_secs);
+                if let Some(secs) = threshold
+                    && (now - since).num_seconds() >= secs as i64
+                {
+                    self.fall_back(&agent, MoveCause::SustainedOutage);
+                }
+            }
+        }
+        let cooled: Vec<String> = self
+            .accounts
+            .iter()
+            .filter(|(_, a)| {
+                a.account.status == Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32)
+            })
+            .filter(|(_, a)| {
+                a.account
+                    .resets_at
+                    .as_ref()
+                    .is_some_and(|r| r.seconds <= now.timestamp())
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for account in cooled {
+            self.reset_quota(&account);
+        }
+    }
+
+    fn reset_quota(&mut self, account: &str) {
+        self.set_account(account, |rec| {
+            rec.account.status = Some(v1::AccountLifecycleStatus::AccountStatusActive as i32);
+            rec.account.resets_at = None;
+        });
+        for quota in self
+            .quotas
+            .values_mut()
+            .filter(|q| q.account_key == account)
+        {
+            quota.used_fraction = 0.0;
+        }
+        self.primary_green(account);
+    }
+}
+
+/// Deterministic jittered capped backoff for zero-token probes.
+fn probe_delay(agent_id: &str, attempt: u32) -> i64 {
+    let base = 2i64.saturating_pow(attempt.min(6)).min(60);
+    let jitter = agent_id
+        .bytes()
+        .fold(0i64, |acc, b| (acc + i64::from(b)) % 7);
+    base + jitter
+}
+
+impl Shared {
+    pub(crate) fn inject(&self, input: ScenarioInput) -> Result<(), ClientError> {
+        let mut w = self.world.lock();
+        let w = &mut *w;
+        match input {
+            ScenarioInput::LinkDown { agent_ids } => {
+                for id in &agent_ids {
+                    w.require_agent(id)?;
+                }
+                for id in agent_ids {
+                    w.link_down.insert(id.clone());
+                    w.set_overlay(&id, v1::ErrorClass::TransientNetwork, None, "link_down");
+                }
+            }
+            ScenarioInput::LinkUp { recovery_paused } => {
+                for id in &recovery_paused {
+                    w.require_agent(id)?;
+                }
+                let down: Vec<String> = std::mem::take(&mut w.link_down).into_iter().collect();
+                for id in down {
+                    w.clear_overlay(&id, |c| c == v1::ErrorClass::TransientNetwork);
+                }
+                let pending: Vec<String> = std::mem::take(&mut w.pending_completions)
+                    .into_iter()
+                    .collect();
+                for id in pending {
+                    w.deliver_completion(&id);
+                }
+                w.open_recovery(&recovery_paused);
+            }
+            ScenarioInput::AdvanceClock { seconds } => w.advance(seconds),
+            ScenarioInput::MicroRateLimit {
+                account_key,
+                retry_after_ms,
+            } => {
+                w.require_account(&account_key)?;
+                w.set_account(&account_key, |rec| {
+                    rec.account.health = Some(v1::AccountHealth::Degraded as i32)
+                });
+                for agent in w.pinned_to(&account_key) {
+                    w.set_overlay(
+                        &agent,
+                        v1::ErrorClass::MicroRateLimit,
+                        Some(retry_after_ms),
+                        "burst_429",
+                    );
+                }
+            }
+            ScenarioInput::MacroQuotaExhausted { account_key } => {
+                w.require_account(&account_key)?;
+                let resets = w
+                    .quotas
+                    .values()
+                    .filter(|q| q.account_key == account_key)
+                    .find_map(|q| q.resets_at)
+                    .or_else(|| ts(w.now + Duration::hours(5)));
+                w.set_account(&account_key, |rec| {
+                    rec.account.status =
+                        Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32);
+                    rec.account.resets_at = resets;
+                });
+                for quota in w
+                    .quotas
+                    .values_mut()
+                    .filter(|q| q.account_key == account_key)
+                {
+                    quota.used_fraction = 1.0;
+                }
+                for agent in w.pinned_to(&account_key) {
+                    if !w.fall_back(&agent, MoveCause::MacroQuota) {
+                        w.set_overlay(
+                            &agent,
+                            v1::ErrorClass::MacroQuotaExhausted,
+                            None,
+                            "five_hour_cap",
+                        );
+                    }
+                }
+            }
+            ScenarioInput::QuotaReset { account_key } => {
+                w.require_account(&account_key)?;
+                w.reset_quota(&account_key);
+            }
+            ScenarioInput::ProviderOutage { account_key } => {
+                w.require_account(&account_key)?;
+                let now = w.now;
+                w.set_account(&account_key, |rec| {
+                    rec.outage_since.get_or_insert(now);
+                    rec.account.health = Some(v1::AccountHealth::Unhealthy as i32);
+                });
+                for agent in w.pinned_to(&account_key) {
+                    w.set_overlay(&agent, v1::ErrorClass::ProviderOutage, None, "provider_5xx");
+                }
+            }
+            ScenarioInput::ProviderRecovered { account_key } => {
+                w.require_account(&account_key)?;
+                w.set_account(&account_key, |rec| {
+                    rec.outage_since = None;
+                    rec.fatal = false;
+                    rec.account.health = Some(v1::AccountHealth::Healthy as i32);
+                });
+                for agent in w.pinned_to(&account_key) {
+                    w.clear_overlay(&agent, |c| {
+                        matches!(
+                            c,
+                            v1::ErrorClass::ProviderOutage | v1::ErrorClass::MicroRateLimit
+                        )
+                    });
+                }
+                w.primary_green(&account_key);
+            }
+            ScenarioInput::SessionLost { agent_id } => {
+                w.require_agent(&agent_id)?;
+                w.set_overlay(&agent_id, v1::ErrorClass::SessionLost, None, "session_lost");
+            }
+            ScenarioInput::FatalConfig { agent_id } => {
+                w.require_agent(&agent_id)?;
+                if !w.fall_back(&agent_id, MoveCause::ModelError) {
+                    w.update_agent(&agent_id, |rec| {
+                        rec.agent.state = Some(v1::AgentState::Failed as i32);
+                        rec.agent.overlay = None;
+                    });
+                }
+            }
+            ScenarioInput::CompleteChild { agent_id } => {
+                w.require_agent(&agent_id)?;
+                if w.delivered_children.contains(&agent_id)
+                    || w.pending_completions.contains(&agent_id)
+                {
+                    return Ok(());
+                }
+                w.update_agent(&agent_id, |rec| {
+                    rec.agent.state = Some(v1::AgentState::Done as i32);
+                    rec.agent.overlay = None;
+                });
+                w.release_pin(&agent_id, v1::RouteEventKind::Released, "completed");
+                let parent = w.agents[&agent_id]
+                    .agent
+                    .parent_id
+                    .clone()
+                    .unwrap_or_default();
+                if w.link_down.contains(&parent) {
+                    w.pending_completions.insert(agent_id);
+                } else {
+                    w.deliver_completion(&agent_id);
+                }
+            }
+            ScenarioInput::TurnBoundary { agent_id } => {
+                w.require_agent(&agent_id)?;
+                let turn = w.next_id("turn");
+                w.update_agent(&agent_id, |rec| rec.current_turn = turn);
+                if w.fallback
+                    .get(&agent_id)
+                    .is_some_and(|s| s.failback_pending)
+                {
+                    w.fail_back(&agent_id);
+                }
+            }
+            ScenarioInput::ToolProposal { agent_id, call_id } => {
+                w.require_agent(&agent_id)?;
+                let origin = w.agents[&agent_id].agent.execution_environment_id.clone();
+                w.tool_executions.entry(call_id).or_insert(origin);
+            }
+            ScenarioInput::BeaconCiFailed => {
+                if w.requests.contains_key(REQUEST_BEACON_CI) {
+                    return Ok(());
+                }
+                let head = w
+                    .prs
+                    .get(PR_92)
+                    .map(|p| p.head_sha.clone())
+                    .unwrap_or_default();
+                w.add_check(
+                    PR_92,
+                    BEACON_FAILING_CHECK,
+                    &head,
+                    v1::CheckStatus::Failure,
+                    "src/export.rs:216",
+                );
+                let request = v1::OwnerRequest {
+                    r#ref: Some(w.r("owner_request", REQUEST_BEACON_CI, 1)),
+                    source_id: "agent-ue-root".to_owned(),
+                    origin: Some(v1::RequestOrigin::FailedCi as i32),
+                    route_ref: Some(w.r("pull_request", PR_92, 1)),
+                    blocking: false,
+                    created_at: ts(w.now),
+                    body: Some(v1::owner_request::Body::FailedCi(v1::FailedCiBody {
+                        pr_id: PR_92.to_owned(),
+                        check_name: BEACON_FAILING_CHECK.to_owned(),
+                        head_sha: head,
+                        log_ref: Some(w.r("log", "src/export.rs:216", 1)),
+                    })),
+                    resolution: None,
+                };
+                w.labels.insert(
+                    REQUEST_BEACON_CI.to_owned(),
+                    format!("#92 CI failed · {BEACON_FAILING_CHECK}"),
+                );
+                w.requests
+                    .insert(REQUEST_BEACON_CI.to_owned(), request.clone());
+                w.emit(Change::OwnerRequest(request));
+                w.refresh_mission(super::atlas::MISSION_USAGE);
+            }
+            ScenarioInput::CiCheck {
+                pr_id,
+                check_name,
+                status,
+            } => {
+                let head = w
+                    .prs
+                    .get(&pr_id)
+                    .map(|p| p.head_sha.clone())
+                    .ok_or_else(|| ClientError::NotFound(format!("pr {pr_id}")))?;
+                w.add_check(&pr_id, &check_name, &head, status, "");
+                let r = w.r("pull_request", &pr_id, 0);
+                w.emit(Change::Invalidated(r));
+            }
+            ScenarioInput::PushHead { pr_id, head_sha } => {
+                let pr = w
+                    .prs
+                    .get_mut(&pr_id)
+                    .ok_or_else(|| ClientError::NotFound(format!("pr {pr_id}")))?;
+                pr.head_sha = head_sha;
+                bump(&mut pr.r#ref);
+                let r = pr.r#ref.clone().unwrap_or_default();
+                w.emit(Change::Invalidated(r));
+            }
+            ScenarioInput::HostUnreachable { environment_id } => {
+                let now = w.now;
+                let env = w.environments.get_mut(&environment_id).ok_or_else(|| {
+                    ClientError::NotFound(format!("environment {environment_id}"))
+                })?;
+                env.stale_since = ts(now);
+                bump(&mut env.r#ref);
+                let env = env.clone();
+                w.host_unreachable.insert(environment_id);
+                w.emit(Change::Environment(env));
+            }
+            ScenarioInput::HostReachable { environment_id } => {
+                let now = w.now;
+                let env = w.environments.get_mut(&environment_id).ok_or_else(|| {
+                    ClientError::NotFound(format!("environment {environment_id}"))
+                })?;
+                env.stale_since = None;
+                env.last_contact = ts(now);
+                bump(&mut env.r#ref);
+                let env = env.clone();
+                w.host_unreachable.remove(&environment_id);
+                w.emit(Change::Environment(env));
+                let pending: Vec<String> = w
+                    .missions
+                    .iter()
+                    .filter(|(_, m)| {
+                        m.mission.pause_phase == Some(v1::PausePhase::PausePending as i32)
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in pending {
+                    if let Some(rec) = w.missions.get_mut(&id) {
+                        rec.mission.pause_phase = Some(v1::PausePhase::Paused as i32);
+                        bump(&mut rec.mission.r#ref);
+                        let mission = rec.mission.clone();
+                        w.emit(Change::Mission(mission));
+                    }
+                }
+            }
+            ScenarioInput::LoseNextReply => w.lose_next_reply = true,
+            ScenarioInput::DisconnectClients => w.disconnect_clients(),
+        }
+        Ok(())
+    }
+}

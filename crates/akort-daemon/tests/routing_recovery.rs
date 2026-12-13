@@ -1,0 +1,580 @@
+mod common;
+
+use akort_daemon::AkortDaemon;
+use akort_daemon::clock::ts;
+use akort_daemon::fixture::ids;
+use akort_daemon::harness::{ProviderSignal, QuotaWindowKind, classify};
+use akort_daemon::scheduler::{ErrorOutcome, Reaction};
+use akort_daemon::v1;
+use akort_daemon::v1::ErrorClass;
+use chrono::Duration;
+use common::*;
+
+async fn spawn(daemon: &AkortDaemon, role: &str, pool: Option<&str>) -> String {
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::SpawnRequest {
+                meta: meta(mission(ids::MISSION_LIVE_COURIER), 0),
+                parent_id: ids::AGENT_COORDINATOR.into(),
+                role_key: role.into(),
+                stages_ref: Some(v1::Ref {
+                    kind: "stages".into(),
+                    id: "guided".into(),
+                    ..Default::default()
+                }),
+                route_ref: pool.map(|p| v1::Ref {
+                    kind: "pools".into(),
+                    id: p.into(),
+                    ..Default::default()
+                }),
+                wave_id: None,
+            },
+        )
+        .await
+        .expect("spawn");
+    assert_accepted(&receipt);
+    receipt.result.expect("agent").id
+}
+
+fn pin(daemon: &AkortDaemon, agent: &str) -> v1::Pin {
+    daemon
+        .read(|s| s.get::<v1::Pin>(agent).cloned())
+        .expect("pin")
+}
+
+fn route_of(pin: &v1::Pin) -> (String, String, u64) {
+    let harness = pin
+        .route
+        .as_ref()
+        .map(|r| r.harness_key.clone())
+        .unwrap_or_default();
+    (harness, pin.account_key.clone(), pin.generation)
+}
+
+fn error(
+    class: ErrorClass,
+    retry_after_ms: Option<u64>,
+    resets_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> v1::ProviderError {
+    v1::ProviderError {
+        class: Some(class as i32),
+        retry_after_ms,
+        resets_at: resets_at.map(ts),
+        route_ref: None,
+        diagnostic_ref: None,
+        reason_code: format!("{class:?}"),
+    }
+}
+
+async fn report(daemon: &AkortDaemon, agent: &str, error: v1::ProviderError) -> ErrorOutcome {
+    let generation = pin(daemon, agent).generation;
+    daemon
+        .report_provider_error(agent, generation, error)
+        .await
+        .expect("report")
+}
+
+fn reaction(outcome: &ErrorOutcome) -> Reaction {
+    match outcome {
+        ErrorOutcome::Applied { reaction, .. } => *reaction,
+        ErrorOutcome::Stale => panic!("unexpected stale report"),
+    }
+}
+
+fn overlay_attempt(daemon: &AkortDaemon, agent: &str) -> Option<u32> {
+    daemon.read(|s| {
+        s.get::<v1::Agent>(agent)
+            .and_then(|a| a.overlay.as_ref().map(|o| o.attempt))
+    })
+}
+
+fn agent_state(daemon: &AkortDaemon, agent: &str) -> Option<i32> {
+    daemon.read(|s| s.get::<v1::Agent>(agent).and_then(|a| a.state))
+}
+
+#[test]
+fn classifier_maps_signals_to_exactly_one_class() {
+    let at = |status: u16| ProviderSignal {
+        http_status: Some(status),
+        ..Default::default()
+    };
+    assert_eq!(
+        classify(&ProviderSignal {
+            network_failure: true,
+            ..Default::default()
+        }),
+        ErrorClass::TransientNetwork
+    );
+    assert_eq!(classify(&at(503)), ErrorClass::ProviderOutage);
+    assert_eq!(classify(&at(529)), ErrorClass::ProviderOutage);
+    assert_eq!(classify(&at(429)), ErrorClass::MicroRateLimit);
+    let five_hour_without_reset = ProviderSignal {
+        http_status: Some(429),
+        quota_window: Some(QuotaWindowKind::FiveHour),
+        ..Default::default()
+    };
+    assert_eq!(
+        classify(&five_hour_without_reset),
+        ErrorClass::MicroRateLimit,
+        "missing telemetry never cools"
+    );
+    let weekly = ProviderSignal {
+        resets_at: Some(chrono::Utc::now()),
+        quota_window: Some(QuotaWindowKind::Weekly),
+        ..five_hour_without_reset
+    };
+    assert_eq!(classify(&weekly), ErrorClass::MacroQuotaExhausted);
+    assert_eq!(
+        classify(&ProviderSignal {
+            session_missing: true,
+            ..Default::default()
+        }),
+        ErrorClass::SessionLost
+    );
+    assert_eq!(
+        classify(&ProviderSignal {
+            credential_rejected: true,
+            http_status: Some(503),
+            ..Default::default()
+        }),
+        ErrorClass::FatalConfig
+    );
+    assert_eq!(classify(&at(401)), ErrorClass::FatalConfig);
+}
+
+#[tokio::test]
+async fn reactions_keep_pins_and_isolate_aimd_to_new_launches() {
+    let dir = TestDir::new("reactions");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+
+    // Transient network: Reconnecting overlay on the same pin; state and counts unchanged.
+    let before = route_of(&pin(&daemon, ids::AGENT_CLIENT));
+    let outcome = report(
+        &daemon,
+        ids::AGENT_CLIENT,
+        error(ErrorClass::TransientNetwork, None, None),
+    )
+    .await;
+    assert_eq!(reaction(&outcome), Reaction::Reconnecting);
+    assert_eq!(route_of(&pin(&daemon, ids::AGENT_CLIENT)), before);
+    assert_eq!(overlay_attempt(&daemon, ids::AGENT_CLIENT), Some(1));
+    report(
+        &daemon,
+        ids::AGENT_CLIENT,
+        error(ErrorClass::TransientNetwork, None, None),
+    )
+    .await;
+    assert_eq!(
+        overlay_attempt(&daemon, ids::AGENT_CLIENT),
+        Some(2),
+        "attempt counter, no [failed] cascade"
+    );
+    assert_eq!(
+        agent_state(&daemon, ids::AGENT_CLIENT),
+        Some(v1::AgentState::Waiting as i32)
+    );
+    assert_eq!(
+        agent_state(&daemon, ids::AGENT_COORDINATOR),
+        Some(v1::AgentState::Waiting as i32)
+    );
+    let requests = daemon.read(|s| s.tables.requests.len());
+
+    // Burst 429 on north: pin retained, AIMD halves north's admission window only.
+    let events_pin = route_of(&pin(&daemon, ids::AGENT_EVENTS));
+    let outcome = report(
+        &daemon,
+        ids::AGENT_EVENTS,
+        error(ErrorClass::MicroRateLimit, Some(30_000), None),
+    )
+    .await;
+    assert_eq!(reaction(&outcome), Reaction::ThrottleNewLaunches);
+    assert_eq!(route_of(&pin(&daemon, ids::AGENT_EVENTS)), events_pin);
+    let windows = daemon.read(|s| {
+        (
+            s.internal
+                .accounts
+                .get("codex/north")
+                .map(|m| m.aimd_window),
+            s.internal.accounts.get("codex/team").map(|m| m.aimd_window),
+        )
+    });
+    assert_eq!(windows, (Some(4), Some(8)));
+    let launched = spawn(&daemon, "worker", Some(ids::POOL_CODEX_ATLAS)).await;
+    assert_eq!(
+        pin(&daemon, &launched).account_key,
+        "team",
+        "north admits no new launch during retry_after"
+    );
+    clock.advance(Duration::seconds(31));
+    let grown = daemon
+        .advance_congestion_window("codex", "north")
+        .await
+        .expect("grow");
+    assert_eq!(grown, 5);
+    let launched = spawn(&daemon, "worker", Some(ids::POOL_CODEX_ATLAS)).await;
+    assert_eq!(pin(&daemon, &launched).account_key, "north");
+
+    // Green edge clears overlays without moving pins.
+    daemon.report_green("codex", "north").await.expect("green");
+    assert_eq!(overlay_attempt(&daemon, ids::AGENT_CLIENT), None);
+    assert_eq!(overlay_attempt(&daemon, ids::AGENT_EVENTS), None);
+
+    // Session lost: reattach intent on the original pin.
+    let outcome = report(
+        &daemon,
+        ids::AGENT_CLIENT,
+        error(ErrorClass::SessionLost, None, None),
+    )
+    .await;
+    assert_eq!(reaction(&outcome), Reaction::Reattach);
+    assert_eq!(route_of(&pin(&daemon, ids::AGENT_CLIENT)), before);
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE kind = 'reattach'"
+        ),
+        1
+    );
+
+    // Fatal config: the only "not accepted"; nothing moves.
+    let outcome = report(
+        &daemon,
+        ids::AGENT_CLIENT,
+        error(ErrorClass::FatalConfig, None, None),
+    )
+    .await;
+    assert_eq!(reaction(&outcome), Reaction::NotAccepted);
+    assert_eq!(route_of(&pin(&daemon, ids::AGENT_CLIENT)), before);
+
+    // Macro exhaustion on north: Map view rolls to team exactly once despite a racing duplicate.
+    let resets = clock.now_plus(60);
+    let map_gen = pin(&daemon, ids::AGENT_MAP_VIEW).generation;
+    let first = daemon
+        .report_provider_error(
+            ids::AGENT_MAP_VIEW,
+            map_gen,
+            error(ErrorClass::MacroQuotaExhausted, None, Some(resets)),
+        )
+        .await
+        .expect("macro");
+    let duplicate = daemon
+        .report_provider_error(
+            ids::AGENT_MAP_VIEW,
+            map_gen,
+            error(ErrorClass::MacroQuotaExhausted, None, Some(resets)),
+        )
+        .await
+        .expect("duplicate");
+    assert_eq!(reaction(&first), Reaction::CooldownAndRollover);
+    assert_eq!(duplicate, ErrorOutcome::Stale);
+    assert_eq!(
+        route_of(&pin(&daemon, ids::AGENT_MAP_VIEW)),
+        ("codex".into(), "team".into(), map_gen + 1)
+    );
+    let north_status = daemon.read(|s| s.get::<v1::Account>("codex/north").and_then(|a| a.status));
+    assert_eq!(
+        north_status,
+        Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32)
+    );
+    assert_eq!(
+        daemon.read(|s| s.tables.requests.len()),
+        requests,
+        "no new Needs you item"
+    );
+}
+
+trait NowPlus {
+    fn now_plus(&self, secs: i64) -> chrono::DateTime<chrono::Utc>;
+}
+
+impl NowPlus for akort_daemon::clock::ManualClock {
+    fn now_plus(&self, secs: i64) -> chrono::DateTime<chrono::Utc> {
+        use akort_daemon::clock::Clock;
+        self.now() + Duration::seconds(secs)
+    }
+}
+
+async fn set_failback(daemon: &AkortDaemon, mode: v1::FailbackPolicy) {
+    let mut policy = daemon
+        .read(|s| s.get::<v1::FallbackPolicy>(ids::POLICY_RESEARCHER).cloned())
+        .expect("policy");
+    let revision = policy
+        .r#ref
+        .as_ref()
+        .map(|r| r.revision)
+        .unwrap_or_default();
+    policy.failback = Some(mode as i32);
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::SetFallbackPolicyRequest {
+                meta: meta(local(), revision),
+                policy: Some(policy),
+                entries_ref: None,
+            },
+        )
+        .await
+        .expect("set policy");
+    assert_accepted(&receipt);
+}
+
+async fn cool(
+    daemon: &AkortDaemon,
+    clock: &akort_daemon::clock::ManualClock,
+    agent: &str,
+) -> ErrorOutcome {
+    report(
+        daemon,
+        agent,
+        error(
+            ErrorClass::MacroQuotaExhausted,
+            None,
+            Some(clock.now_plus(60)),
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn tier1_tier2_and_three_failback_modes() {
+    let dir = TestDir::new("failback");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+    let a = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    assert_eq!(
+        route_of(&pin(&daemon, &a)),
+        ("claude".into(), "team".into(), 1)
+    );
+
+    // Sustained outage below the threshold keeps the pin; crossing it rolls to another Claude profile.
+    let outage = error(ErrorClass::ProviderOutage, None, None);
+    assert_eq!(
+        reaction(&report(&daemon, &a, outage.clone()).await),
+        Reaction::Reconnecting
+    );
+    assert_eq!(route_of(&pin(&daemon, &a)).2, 1);
+    clock.advance(Duration::seconds(301));
+    report(&daemon, &a, outage).await;
+    assert_eq!(
+        route_of(&pin(&daemon, &a)),
+        ("claude".into(), "personal".into(), 2)
+    );
+
+    // Exhaust both Claude profiles: Tier 1 has nothing left, Tier 2 moves to Codex GPT-5 [North].
+    cool(&daemon, &clock, &a).await;
+    assert_eq!(
+        route_of(&pin(&daemon, &a)),
+        ("claude".into(), "team".into(), 3)
+    );
+    cool(&daemon, &clock, &a).await;
+    assert_eq!(
+        route_of(&pin(&daemon, &a)),
+        ("codex".into(), "north".into(), 4)
+    );
+    let b = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    assert_eq!(
+        route_of(&pin(&daemon, &b)).0,
+        "codex",
+        "new launches follow the active fallback"
+    );
+
+    // FAILBACK_NEW_AGENTS_IMMEDIATELY: primary green routes new launches back, active pins stay.
+    clock.advance(Duration::seconds(120));
+    daemon.report_green("claude", "team").await.expect("green");
+    assert_eq!(
+        route_of(&pin(&daemon, &a)),
+        ("codex".into(), "north".into(), 4)
+    );
+    let c = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    assert_eq!(
+        route_of(&pin(&daemon, &c)),
+        ("claude".into(), "team".into(), 1)
+    );
+
+    // FAILBACK_NEXT_TURN: the fallback pin moves only at the next safe turn boundary.
+    set_failback(&daemon, v1::FailbackPolicy::FailbackNextTurn).await;
+    cool(&daemon, &clock, &c).await;
+    assert_eq!(route_of(&pin(&daemon, &c)).0, "codex");
+    clock.advance(Duration::seconds(120));
+    daemon.report_green("claude", "team").await.expect("green");
+    assert_eq!(
+        route_of(&pin(&daemon, &c)).0,
+        "codex",
+        "no mid-turn migration"
+    );
+    let moved = daemon
+        .turn_boundary(&c)
+        .await
+        .expect("boundary")
+        .expect("moved");
+    assert_eq!(route_of(&moved), ("claude".into(), "team".into(), 3));
+    assert!(
+        daemon.turn_boundary(&c).await.expect("boundary").is_none(),
+        "moves once"
+    );
+
+    // FAILBACK_MANUAL: green changes nothing until an explicit Failback on the current generation.
+    set_failback(&daemon, v1::FailbackPolicy::FailbackManual).await;
+    cool(&daemon, &clock, &c).await;
+    let fallback = pin(&daemon, &c);
+    assert_eq!(route_of(&fallback).0, "codex");
+    clock.advance(Duration::seconds(120));
+    daemon.report_green("claude", "team").await.expect("green");
+    let d = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    assert_eq!(
+        route_of(&pin(&daemon, &d)).0,
+        "codex",
+        "manual keeps the selected route"
+    );
+    let stale = daemon
+        .submit(
+            &owner(),
+            v1::FailbackRequest {
+                meta: meta(entity(&c), 0),
+                pin_generation: fallback.generation - 1,
+            },
+        )
+        .await
+        .expect("stale failback");
+    assert_rejected(&stale, v1::IssueCode::RevisionConflict);
+    let manual = daemon
+        .submit(
+            &owner(),
+            v1::FailbackRequest {
+                meta: meta(entity(&c), 0),
+                pin_generation: fallback.generation,
+            },
+        )
+        .await
+        .expect("failback");
+    assert_accepted(&manual);
+    assert_eq!(
+        route_of(&pin(&daemon, &c)),
+        ("claude".into(), "team".into(), fallback.generation + 1)
+    );
+    let e = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    assert_eq!(route_of(&pin(&daemon, &e)).0, "claude");
+}
+
+#[tokio::test]
+async fn account_drain_and_disconnect_lifecycle() {
+    let dir = TestDir::new("lifecycle");
+    let daemon = open_seeded(&dir, clock());
+    let status = |key: &str| {
+        daemon.read(|s| {
+            s.get::<v1::Account>(key)
+                .map(|a| (a.status, a.pending_status))
+                .expect("account")
+        })
+    };
+    let set = |status: v1::AccountLifecycleStatus, drain: v1::AccountDrainPolicy, key: String| {
+        v1::SetAccountStatusRequest {
+            harness_id: "codex".into(),
+            account_id: "north".into(),
+            status: Some(status as i32),
+            drain_policy: Some(drain as i32),
+            idempotency_key: key,
+        }
+    };
+    use v1::AccountDrainPolicy::{
+        AccountDrainForceMigratePins as Force, AccountDrainKeepPins as Keep,
+    };
+    use v1::AccountLifecycleStatus::*;
+    let north_pins = |d: &AkortDaemon| {
+        d.read(|s| {
+            s.tables
+                .pins
+                .values()
+                .filter(|p| p.account_key == "north")
+                .count()
+        })
+    };
+    assert_eq!(north_pins(&daemon), 8);
+
+    let drain = daemon
+        .submit(&owner(), set(AccountStatusDraining, Keep, rid()))
+        .await
+        .expect("drain");
+    assert_accepted(&drain);
+    assert_eq!(north_pins(&daemon), 8, "draining preserves pins");
+    let launched = spawn(&daemon, "worker", Some(ids::POOL_CODEX_ATLAS)).await;
+    assert_eq!(
+        pin(&daemon, &launched).account_key,
+        "team",
+        "draining admits no new pins"
+    );
+
+    let keep = daemon
+        .submit(&owner(), set(AccountStatusDisconnected, Keep, rid()))
+        .await
+        .expect("keep");
+    assert_accepted(&keep);
+    assert_eq!(
+        status("codex/north"),
+        (
+            Some(AccountStatusDraining as i32),
+            Some(AccountStatusDisconnected as i32)
+        )
+    );
+    let disabled = daemon
+        .submit(&owner(), set(AccountStatusDisabled, Keep, rid()))
+        .await
+        .expect("disable");
+    assert_rejected(&disabled, v1::IssueCode::GateBlocked);
+
+    let force_key = rid();
+    let events_before = daemon.read(|s| s.tables.route_events.len());
+    let forced = daemon
+        .submit(
+            &owner(),
+            set(AccountStatusDisconnected, Force, force_key.clone()),
+        )
+        .await
+        .expect("force");
+    assert_accepted(&forced);
+    assert_eq!(
+        status("codex/north"),
+        (Some(AccountStatusDisconnected as i32), None)
+    );
+    assert_eq!(north_pins(&daemon), 0);
+    let moved = daemon.read(|s| s.tables.route_events.len()) - events_before;
+    assert_eq!(
+        moved, 8,
+        "exactly one rollover or stop per old pin generation"
+    );
+    let replay = daemon
+        .submit(&owner(), set(AccountStatusDisconnected, Force, force_key))
+        .await
+        .expect("replay");
+    assert_eq!(replay, forced);
+    assert_eq!(
+        daemon.read(|s| s.tables.route_events.len()) - events_before,
+        8
+    );
+    let reconnect = daemon
+        .submit(&owner(), set(AccountStatusActive, Keep, rid()))
+        .await
+        .expect("reactivate");
+    assert_rejected(&reconnect, v1::IssueCode::GateBlocked);
+    let connect = daemon
+        .submit(
+            &owner(),
+            v1::ConnectAccountRequest {
+                meta: meta(entity(ids::POOL_CODEX_ATLAS), 0),
+                host_profile_ref: Some(v1::Ref {
+                    kind: "codex".into(),
+                    id: "north".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("connect");
+    assert_accepted(&connect);
+    assert_eq!(
+        status("codex/north"),
+        (Some(AccountStatusActive as i32), None)
+    );
+}

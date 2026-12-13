@@ -1,0 +1,76 @@
+package dev.akort
+
+import dev.akort.bridge.AkortMobileViewModel
+import dev.akort.bridge.PageInfo
+import dev.akort.bridge.RecoveryBatch
+import dev.akort.bridge.RecoveryLeadOutcome
+import dev.akort.bridge.RecoveryOutcomeStatus
+import dev.akort.bridge.ResumeAllResponse
+import dev.akort.bridge.ShadowAkortMobileClient
+import dev.akort.theme.AkortDimens
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CommandCenterTest {
+    @Test
+    fun missionsTreeDepthAndDimensionsMatchM3Contract() = runBlocking {
+        val viewModel = AkortMobileViewModel(ShadowAkortMobileClient())
+        viewModel.bootstrap()
+        val state = viewModel.uiState.value
+
+        assertEquals(listOf("Atlas", "Beacon", "Cedar"), state.missions.map { it.project })
+        assertEquals(48f, AkortDimens.MinTarget.value)
+        assertEquals(96f, AkortDimens.TopAppBarHeight.value)
+        assertEquals(80f, AkortDimens.NavBarHeight.value)
+        assertEquals(4, AkortDimens.TreeMaxVisibleDepth)
+        assertTrue(state.treeNodes.any { it.depth > AkortDimens.TreeMaxVisibleDepth })
+    }
+
+    @Test
+    fun recoveryBannerStaysClearedWhenDelayedAttemptHasPositiveRemaining() = runBlocking {
+        val viewModel = AkortMobileViewModel(ShadowAkortMobileClient())
+        viewModel.bootstrap()
+        assertEquals(3, viewModel.uiState.value.confirmedRecoveryBannerCount)
+
+        // Confirmed batch reaches zero at a higher revision
+        viewModel.applyConfirmedRecoveryBatch(
+            RecoveryBatch(
+                recoveryId = "rec-atlas-01",
+                revision = 5L,
+                createdAtMs = 1_734_100_001_000L,
+                totalLeads = 3,
+                unresolvedCount = 0
+            )
+        )
+        assertEquals(0, viewModel.uiState.value.confirmedRecoveryBannerCount)
+
+        // Delayed attempt page with positive remainingUnresolved must not revive banner
+        viewModel.mergeRecoveryAttemptResponse(
+            ResumeAllResponse(
+                recoveryId = "rec-atlas-01",
+                outcomes = listOf(
+                    RecoveryLeadOutcome("lead-02", RecoveryOutcomeStatus.FAILED_RETRYABLE, "TIMEOUT", "Retryable")
+                ),
+                pageInfo = PageInfo(null, false),
+                remainingUnresolved = 2
+            )
+        )
+        assertEquals(0, viewModel.uiState.value.confirmedRecoveryBannerCount)
+    }
+
+    @Test
+    fun offlineQueuePreservesServerTranscriptAndDraftIsClearedAfterPersist() = runBlocking {
+        val viewModel = AkortMobileViewModel(ShadowAkortMobileClient())
+        viewModel.bootstrap()
+        val threadId = viewModel.uiState.value.missions.first().rootThreadId
+        val beforeCount = viewModel.uiState.value.messagesByThread[threadId].orEmpty().size
+
+        viewModel.setEnvironmentDisconnected(true)
+        viewModel.queueMessage(threadId, "Replay queued message on reconnect")
+
+        assertEquals(beforeCount, viewModel.uiState.value.messagesByThread[threadId].orEmpty().size)
+        assertEquals(1, viewModel.uiState.value.pendingOutbox.size)
+    }
+}

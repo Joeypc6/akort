@@ -1,0 +1,838 @@
+//! Sovereign federation: environment registry over Local/LAN/Tailscale/SSH/self-hosted relay routes,
+//! device pairing, peer receipts, fenced `HandoffMission`, and remote-inference slot leases that never
+//! move execution authority off the origin host.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use akort_proto::v1;
+use akort_proto::v1::{IssueCode, RouteEventKind, RouteExecutionMode};
+use rusqlite::{OptionalExtension, params};
+use tonic::Status;
+
+use crate::Io;
+use crate::clock::ts;
+use crate::daemon::AkortDaemon;
+use crate::error::{invalid, issue, not_found, revision_conflict};
+use crate::mission::{bump, pause_phase, required, revision, target};
+use crate::scheduler;
+use crate::state::{PairingCode, agent_state};
+use crate::storage::{Accepted, Decision, Tx};
+
+pub const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
+    ("local", v1::ConnectionRouteKind::Local),
+    ("lan", v1::ConnectionRouteKind::Lan),
+    ("tailscale", v1::ConnectionRouteKind::Tailscale),
+    ("ssh", v1::ConnectionRouteKind::Ssh),
+    (
+        "self_hosted_relay",
+        v1::ConnectionRouteKind::SelfHostedRelay,
+    ),
+];
+pub const PAIRING_CODE_TTL_MS: i64 = 10 * 60 * 1000;
+pub const INFERENCE_SLOT_RESOURCE: &str = "inference-slots";
+const DEFAULT_INFERENCE_SLOTS: u32 = 4;
+const PEER_ATTEMPTS: usize = 3;
+
+fn upsert_route(
+    tx: &mut Tx,
+    environment_id: &str,
+    kind: v1::ConnectionRouteKind,
+    kind_key: &str,
+    address: &str,
+) -> v1::Ref {
+    let id = format!("route-{environment_id}-{kind_key}");
+    let route = v1::ConnectionRoute {
+        r#ref: Some(tx.make_ref("routes", &id, 1)),
+        environment_id: environment_id.to_owned(),
+        kind: Some(kind as i32),
+        address: address.to_owned(),
+        preferred: true,
+        last_ok: Some(ts(tx.now)),
+    };
+    let reference = route.r#ref.clone().unwrap_or_default();
+    tx.put(route);
+    reference
+}
+
+/// Boot: make sure this host's own Environment and Local route exist (no writes if unchanged).
+pub(crate) fn register_self(tx: &mut Tx, name: &str) -> Result<(), crate::error::Rejection> {
+    let env = tx.env.to_owned();
+    if tx.get::<v1::Environment>(&env).is_some() {
+        return Ok(());
+    }
+    let route_ref = upsert_route(
+        tx,
+        &env,
+        v1::ConnectionRouteKind::Local,
+        "local",
+        "loopback",
+    );
+    let environment = v1::Environment {
+        r#ref: Some(tx.make_ref("environments", &env, 1)),
+        name: name.to_owned(),
+        route_ref: Some(route_ref),
+        last_contact: Some(ts(tx.now)),
+        latency_ms: Some(0),
+        ..Default::default()
+    };
+    tx.put(environment);
+    Ok(())
+}
+
+pub(crate) fn link_environment(tx: &mut Tx, request: &v1::LinkEnvironmentRequest) -> Decision {
+    let route = request.route_ref.clone().ok_or_else(invalid)?;
+    let (kind_key, kind) = ROUTE_KINDS
+        .iter()
+        .find(|(key, _)| *key == route.kind)
+        .copied()
+        .ok_or_else(invalid)?;
+    if route.environment_id.is_empty() || route.id.is_empty() {
+        return Err(invalid());
+    }
+    let route_ref = upsert_route(tx, &route.environment_id, kind, kind_key, &route.id);
+    let mut environment = tx
+        .get::<v1::Environment>(&route.environment_id)
+        .cloned()
+        .unwrap_or_else(|| v1::Environment {
+            r#ref: Some(tx.make_ref("environments", &route.environment_id, 0)),
+            name: route.environment_id.clone(),
+            ..Default::default()
+        });
+    environment.route_ref = Some(route_ref);
+    let rev = bump(&mut environment.r#ref);
+    let result = environment.r#ref.clone();
+    tx.put(environment);
+    Ok(Accepted::completed(rev, result))
+}
+
+pub(crate) fn unlink_environment(tx: &mut Tx, request: &v1::UnlinkEnvironmentRequest) -> Decision {
+    let environment_id = required(target(&request.meta)?.entity_id.as_ref())?;
+    if environment_id == tx.env {
+        return Err(invalid());
+    }
+    let environment = tx
+        .get::<v1::Environment>(&environment_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let live_work = tx
+        .rows::<v1::Agent>()
+        .values()
+        .filter(|agent| {
+            agent.execution_environment_id == environment_id
+                && !matches!(
+                    agent_state(agent),
+                    Some(v1::AgentState::Done | v1::AgentState::Failed | v1::AgentState::Stopped)
+                )
+        })
+        .count() as u64;
+    if live_work > 0 {
+        return Err(issue(IssueCode::OwnershipUncertain).with_count(live_work));
+    }
+    let routes: Vec<String> = tx
+        .rows::<v1::ConnectionRoute>()
+        .iter()
+        .filter(|(_, route)| route.environment_id == environment_id)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in routes {
+        tx.remove::<v1::ConnectionRoute>(&key);
+    }
+    tx.remove::<v1::Environment>(&environment_id);
+    Ok(Accepted::completed(
+        revision(&environment.r#ref) + 1,
+        environment.r#ref,
+    ))
+}
+
+pub(crate) fn begin_pairing(tx: &mut Tx, request: &v1::BeginPairingRequest) -> Decision {
+    let identity = request.identity.clone().ok_or_else(invalid)?;
+    if identity.device_id.is_empty() {
+        return Err(invalid());
+    }
+    let code = tx.next_id("pair");
+    let expires = tx.now.timestamp_millis() + PAIRING_CODE_TTL_MS;
+    tx.internal().pairing_codes.insert(
+        code.clone(),
+        PairingCode {
+            device_id: identity.device_id,
+            expires_at_ms: expires,
+        },
+    );
+    Ok(Accepted::completed(
+        1,
+        Some(tx.make_ref("pairing_codes", &code, 1)),
+    ))
+}
+
+pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decision {
+    let code = request.code_ref.clone().ok_or_else(invalid)?;
+    let identity = request.identity.clone().ok_or_else(invalid)?;
+    let now = tx.now.timestamp_millis();
+    let pending = tx
+        .internal()
+        .pairing_codes
+        .remove(&code.id)
+        .ok_or_else(not_found)?;
+    if pending.expires_at_ms < now || pending.device_id != identity.device_id {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let device = v1::Device {
+        r#ref: Some(tx.make_ref("devices", &identity.device_id, 1)),
+        label: identity.label,
+        principal_id: tx.actor.to_owned(),
+        platform_key: identity.platform_key,
+        paired_at: Some(ts(tx.now)),
+        last_seen: Some(ts(tx.now)),
+        revoked: false,
+    };
+    let result = device.r#ref.clone();
+    tx.put(device);
+    Ok(Accepted::completed(1, result))
+}
+
+pub(crate) fn revoke_device(tx: &mut Tx, request: &v1::RevokeDeviceRequest) -> Decision {
+    let mut device = tx
+        .get::<v1::Device>(&request.device_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    device.revoked = true;
+    let rev = bump(&mut device.r#ref);
+    let result = device.r#ref.clone();
+    tx.put(device);
+    Ok(Accepted::completed(rev, result))
+}
+
+/// Authenticated peer delivery, deduplicated by (origin environment, message ID).
+pub(crate) fn deliver_peer_message(
+    tx: &mut Tx,
+    request: &v1::DeliverPeerMessageRequest,
+) -> Decision {
+    if request.origin_id.is_empty()
+        || request.message_id.is_empty()
+        || request.payload_ref.is_none()
+    {
+        return Err(invalid());
+    }
+    if tx.get::<v1::Environment>(&request.origin_id).is_none() {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let id = format!("{}:{}", request.origin_id, request.message_id);
+    if let Some(existing) = tx.get::<v1::HostReceipt>(&id) {
+        return Ok(Accepted::completed(1, existing.r#ref.clone()));
+    }
+    let receipt = v1::HostReceipt {
+        r#ref: Some(tx.make_ref("host_receipts", &id, 1)),
+        origin_environment_id: request.origin_id.clone(),
+        message_id: request.message_id.clone(),
+        receipt: Some(v1::Receipt {
+            client_request_id: request.message_id.clone(),
+            phase: Some(v1::ReceiptPhase::Completed as i32),
+            revision: 1,
+            result: request.payload_ref.clone(),
+            ..Default::default()
+        }),
+    };
+    let result = receipt.r#ref.clone();
+    tx.put(receipt);
+    Ok(Accepted::completed(1, result))
+}
+
+/// The only operation that moves execution authority: requires a quiesced (paused) mission and the
+/// next monotonic `handoff_fence`, which becomes the mission owner epoch.
+pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) -> Decision {
+    let mission_id = required(target(&request.meta)?.mission_id.as_ref())?;
+    let mission = tx
+        .get::<v1::Mission>(&mission_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let checkpoint = request.checkpoint_ref.clone().ok_or_else(invalid)?;
+    let owner = tx
+        .internal_ref()
+        .missions
+        .get(&mission_id)
+        .cloned()
+        .unwrap_or_default();
+    if request.handoff_fence != owner.owner_epoch + 1 {
+        return Err(revision_conflict(owner.owner_epoch));
+    }
+    if owner.owner_environment_id != tx.env {
+        return Err(issue(IssueCode::OwnershipUncertain));
+    }
+    if request.destination_id == tx.env
+        || tx.get::<v1::Environment>(&request.destination_id).is_none()
+    {
+        return Err(invalid());
+    }
+    if pause_phase(&mission) != v1::PausePhase::Paused {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    let id = format!("handoff-{mission_id}-{}", request.handoff_fence);
+    let handoff = v1::Handoff {
+        r#ref: Some(tx.make_ref("handoffs", &id, 1)),
+        mission_id: mission_id.clone(),
+        source_environment_id: tx.env.to_owned(),
+        destination_environment_id: request.destination_id.clone(),
+        handoff_fence: request.handoff_fence,
+        state: Some(v1::HandoffState::Fenced as i32),
+        checkpoint_ref: Some(checkpoint),
+        started_at: Some(ts(tx.now)),
+    };
+    let result = handoff.r#ref.clone();
+    tx.put(handoff);
+    let destination = request.destination_id.clone();
+    let fence = request.handoff_fence;
+    if let Some(meta) = tx.internal().missions.get_mut(&mission_id) {
+        meta.owner_epoch = fence;
+        meta.owner_environment_id = destination;
+    }
+    tx.enqueue(
+        format!("handoff-grant:{mission_id}:{fence}"),
+        "handoff_grant",
+        Vec::new(),
+    );
+    Ok(Accepted::intent(fence, result))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SlotReservation {
+    pub origin_environment_id: String,
+    pub agent_id: String,
+    pub turn_id: String,
+    pub pin_generation: u64,
+}
+
+impl SlotReservation {
+    pub fn intent_key(&self) -> String {
+        format!(
+            "inference-slot:{}:{}:{}",
+            self.origin_environment_id, self.turn_id, self.pin_generation
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotLease {
+    pub lease_id: String,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum PeerError {
+    #[error("peer unreachable: {0}")]
+    Unreachable(String),
+    #[error("peer rejected: {0}")]
+    Rejected(String),
+}
+
+/// Authenticated host-to-host transport for inference slot leases.
+pub trait RemotePeer: Send + Sync {
+    fn environment_id(&self) -> &str;
+    fn reserve_inference_slot(
+        &self,
+        reservation: SlotReservation,
+    ) -> Io<'_, Result<SlotLease, PeerError>>;
+    fn release_inference_slot(
+        &self,
+        origin_environment_id: String,
+        lease_id: String,
+    ) -> Io<'_, Result<(), PeerError>>;
+}
+
+/// In-process peer onto another `AkortDaemon` (its own SQLite); can drop acknowledgments after the
+/// peer committed to exercise lost-ack reconciliation.
+pub struct LoopbackPeer {
+    host: Arc<AkortDaemon>,
+    drop_acks: AtomicU32,
+}
+
+impl LoopbackPeer {
+    pub fn new(host: Arc<AkortDaemon>) -> Self {
+        Self {
+            host,
+            drop_acks: AtomicU32::new(0),
+        }
+    }
+
+    pub fn drop_next_acks(&self, count: u32) {
+        self.drop_acks.store(count, Ordering::SeqCst);
+    }
+
+    fn lose_ack(&self) -> bool {
+        self.drop_acks
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+    }
+}
+
+impl RemotePeer for LoopbackPeer {
+    fn environment_id(&self) -> &str {
+        self.host.environment_id()
+    }
+
+    fn reserve_inference_slot(
+        &self,
+        reservation: SlotReservation,
+    ) -> Io<'_, Result<SlotLease, PeerError>> {
+        Box::pin(async move {
+            let lease = self
+                .host
+                .serve_inference_slot(reservation)
+                .await
+                .map_err(|status| PeerError::Rejected(status.message().to_owned()))?;
+            if self.lose_ack() {
+                return Err(PeerError::Unreachable("acknowledgment lost".into()));
+            }
+            Ok(lease)
+        })
+    }
+
+    fn release_inference_slot(
+        &self,
+        origin_environment_id: String,
+        lease_id: String,
+    ) -> Io<'_, Result<(), PeerError>> {
+        Box::pin(async move {
+            self.host
+                .release_served_inference_slot(origin_environment_id, lease_id)
+                .await
+                .map_err(|status| PeerError::Rejected(status.message().to_owned()))?;
+            if self.lose_ack() {
+                return Err(PeerError::Unreachable("acknowledgment lost".into()));
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn enqueue_slot_reservation(tx: &mut Tx, agent_id: &str, pin: &v1::Pin) {
+    let turn_id = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .map(|meta| meta.turn_id.clone())
+        .unwrap_or_default();
+    let reservation = SlotReservation {
+        origin_environment_id: tx.env.to_owned(),
+        agent_id: agent_id.to_owned(),
+        turn_id,
+        pin_generation: pin.generation,
+    };
+    let payload = serde_json::to_vec(&reservation).unwrap_or_default();
+    tx.enqueue(reservation.intent_key(), "inference_slot_reserve", payload);
+}
+
+pub(crate) fn enqueue_slot_release(tx: &mut Tx, agent_id: &str, lease_id: &str) {
+    tx.enqueue(
+        format!("inference-release:{lease_id}"),
+        "inference_slot_release",
+        agent_id.as_bytes().to_vec(),
+    );
+}
+
+fn mark_intent_done(tx: &Tx, key: &str) -> Result<(), crate::error::Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
+            params![key],
+        )
+        .map(|_| ())
+        .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+/// Inference host side: one lease per (origin, turn, pin generation); repeats return the same lease.
+fn reserve_slot(
+    tx: &mut Tx,
+    reservation: &SlotReservation,
+) -> Result<SlotLease, crate::error::Rejection> {
+    let existing: Option<String> = tx
+        .sql
+        .query_row(
+            "SELECT lease_id FROM inference_slot_leases WHERE origin_environment_id = ?1 AND turn_id = ?2 AND pin_generation = ?3",
+            params![reservation.origin_environment_id, reservation.turn_id, reservation.pin_generation as i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if let Some(lease_id) = existing {
+        return Ok(SlotLease { lease_id });
+    }
+    if tx
+        .get::<v1::Environment>(&reservation.origin_environment_id)
+        .is_none()
+    {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let capacity = tx
+        .internal_ref()
+        .resources
+        .get(INFERENCE_SLOT_RESOURCE)
+        .map(|meta| meta.capacity)
+        .unwrap_or(DEFAULT_INFERENCE_SLOTS);
+    let reserved: i64 = tx
+        .sql
+        .query_row(
+            "SELECT COUNT(*) FROM inference_slot_leases WHERE state = 'reserved'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if reserved as u32 >= capacity {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    let lease_id = format!(
+        "slot-{}-{}-{}",
+        reservation.origin_environment_id, reservation.turn_id, reservation.pin_generation
+    );
+    tx.sql
+        .execute(
+            "INSERT INTO inference_slot_leases (origin_environment_id, turn_id, pin_generation, lease_id, state, reserved_cursor) VALUES (?1, ?2, ?3, ?4, 'reserved', ?5)",
+            params![
+                reservation.origin_environment_id,
+                reservation.turn_id,
+                reservation.pin_generation as i64,
+                lease_id,
+                tx.next_cursor as i64
+            ],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(SlotLease { lease_id })
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub agent_id: String,
+    pub turn_id: String,
+    pub call_id: String,
+    pub tool_key: String,
+    pub arguments: String,
+}
+
+/// Executes a tool on the origin host's worktree; only reached after the origin claimed the call.
+pub trait ToolExecutor: Send + Sync {
+    fn execute(&self, call: ToolCall) -> Io<'_, Result<String, String>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Executed(String),
+    /// Already committed under the stable (turn, call) key: reused, never rerun.
+    Reused(String),
+    /// Claimed but unsettled (or ambiguous): held for reconciliation instead of re-dispatching.
+    Held,
+}
+
+use crate::error::issue_status as map_issue;
+
+impl AkortDaemon {
+    pub async fn serve_inference_slot(
+        &self,
+        reservation: SlotReservation,
+    ) -> Result<SlotLease, Status> {
+        self.host(move |tx| reserve_slot(tx, &reservation))
+            .await?
+            .map_err(map_issue)
+    }
+
+    pub async fn release_served_inference_slot(
+        &self,
+        origin: String,
+        lease_id: String,
+    ) -> Result<(), Status> {
+        self.host(move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE inference_slot_leases SET state = 'released' WHERE origin_environment_id = ?1 AND lease_id = ?2",
+                    params![origin, lease_id],
+                )
+                .map(|_| ())
+                .map_err(|_| issue(IssueCode::Unsupported))
+        })
+        .await?
+        .map_err(map_issue)
+    }
+
+    /// Moves the agent's inference to chain entry `ordinal` on `peer` while this host keeps execution,
+    /// tools, worktree and the WAL ledger. The reservation intent commits before anything is sent.
+    pub async fn fallback_to_remote_inference(
+        &self,
+        agent_id: &str,
+        ordinal: u64,
+        cause: Option<v1::ErrorClass>,
+        peer: &dyn RemotePeer,
+    ) -> Result<v1::Pin, Status> {
+        let agent = agent_id.to_owned();
+        let peer_env = peer.environment_id().to_owned();
+        self.host(move |tx| {
+            let pin = tx.get::<v1::Pin>(&agent).cloned().ok_or_else(not_found)?;
+            let execution_env = tx
+                .get::<v1::Agent>(&agent)
+                .map(|a| a.execution_environment_id.clone())
+                .ok_or_else(not_found)?;
+            if execution_env != tx.env {
+                return Err(issue(IssueCode::OwnershipUncertain));
+            }
+            let meta = tx
+                .internal_ref()
+                .agents
+                .get(&agent)
+                .cloned()
+                .unwrap_or_default();
+            if meta.route_ordinal == ordinal {
+                return Ok(pin);
+            }
+            let policy = meta
+                .policy_id
+                .as_ref()
+                .and_then(|id| tx.get::<v1::FallbackPolicy>(id).cloned())
+                .ok_or_else(invalid)?;
+            let candidate = scheduler::policy_routes(tx.state(), &policy)
+                .into_iter()
+                .find(|candidate| candidate.ordinal == ordinal)
+                .ok_or_else(not_found)?;
+            let mode = scheduler::validate_route(&candidate.route, &execution_env)?;
+            if mode != RouteExecutionMode::RemoteInferenceLocalExecution
+                || candidate.route.environment_id != peer_env
+            {
+                return Err(invalid());
+            }
+            let account = scheduler::ranked_accounts(
+                tx.state(),
+                &candidate.route.pool_key,
+                tx.now.timestamp_millis(),
+            )
+            .into_iter()
+            .next()
+            .ok_or_else(|| issue(IssueCode::GateBlocked))?;
+            let next = scheduler::install_pin(
+                tx,
+                &agent,
+                candidate.route,
+                &account,
+                pin.generation + 1,
+                RouteEventKind::Rollover,
+                cause,
+                "remote_inference_fallback",
+            );
+            enqueue_slot_reservation(tx, &agent, &next);
+            if let Some(meta) = tx.internal().agents.get_mut(&agent) {
+                meta.route_ordinal = ordinal;
+            }
+            Ok(next)
+        })
+        .await?
+        .map_err(map_issue)?;
+        self.reserve_pending_inference(agent_id, peer).await
+    }
+
+    /// Completes a committed slot-reservation intent; retries reuse the same key, so a lost
+    /// acknowledgment resolves to the lease the peer already granted.
+    pub async fn reserve_pending_inference(
+        &self,
+        agent_id: &str,
+        peer: &dyn RemotePeer,
+    ) -> Result<v1::Pin, Status> {
+        let pin = self
+            .read(|state| state.get::<v1::Pin>(agent_id).cloned())
+            .ok_or_else(|| Status::not_found("agent has no pin"))?;
+        if pin.inference_slot_lease_id.is_some() {
+            return Ok(pin);
+        }
+        let turn_id = self
+            .read(|state| {
+                state
+                    .internal
+                    .agents
+                    .get(agent_id)
+                    .map(|meta| meta.turn_id.clone())
+            })
+            .unwrap_or_default();
+        let reservation = SlotReservation {
+            origin_environment_id: self.environment_id().to_owned(),
+            agent_id: agent_id.to_owned(),
+            turn_id,
+            pin_generation: pin.generation,
+        };
+        let mut last_error = None;
+        for _ in 0..PEER_ATTEMPTS {
+            match peer.reserve_inference_slot(reservation.clone()).await {
+                Ok(lease) => {
+                    let agent = agent_id.to_owned();
+                    let key = reservation.intent_key();
+                    let generation = reservation.pin_generation;
+                    return self
+                        .host(move |tx| {
+                            let mut pin =
+                                tx.get::<v1::Pin>(&agent).cloned().ok_or_else(not_found)?;
+                            if pin.generation != generation {
+                                return Err(revision_conflict(pin.generation));
+                            }
+                            pin.inference_slot_lease_id = Some(lease.lease_id);
+                            tx.put(pin.clone());
+                            mark_intent_done(tx, &key)?;
+                            Ok(pin)
+                        })
+                        .await?
+                        .map_err(map_issue);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(Status::unavailable(format!(
+            "inference slot reservation held for reconciliation: {}",
+            last_error.map(|e| e.to_string()).unwrap_or_default()
+        )))
+    }
+
+    /// Returns inference to the primary route and releases the remote slot idempotently; ownership,
+    /// worktree and the handoff fence are untouched.
+    pub async fn failback_from_remote(
+        &self,
+        agent_id: &str,
+        peer: &dyn RemotePeer,
+    ) -> Result<v1::Pin, Status> {
+        let agent = agent_id.to_owned();
+        let (pin, lease) = self
+            .host(move |tx| {
+                let lease = tx
+                    .get::<v1::Pin>(&agent)
+                    .and_then(|pin| pin.inference_slot_lease_id.clone());
+                let generation = tx
+                    .get::<v1::Pin>(&agent)
+                    .map(|p| p.generation)
+                    .ok_or_else(not_found)?;
+                let request = v1::FailbackRequest {
+                    meta: Some(v1::CommandMeta {
+                        target: Some(v1::Target {
+                            environment_id: tx.env.to_owned(),
+                            entity_id: Some(agent.clone()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }),
+                    pin_generation: generation,
+                };
+                scheduler::failback(tx, &request)?;
+                let pin = tx.get::<v1::Pin>(&agent).cloned().ok_or_else(not_found)?;
+                Ok((pin, lease))
+            })
+            .await?
+            .map_err(map_issue)?;
+        if let Some(lease_id) = lease {
+            let mut released = false;
+            for _ in 0..PEER_ATTEMPTS {
+                if peer
+                    .release_inference_slot(self.environment_id().to_owned(), lease_id.clone())
+                    .await
+                    .is_ok()
+                {
+                    released = true;
+                    break;
+                }
+            }
+            if released {
+                let key = format!("inference-release:{lease_id}");
+                self.host(move |tx| mark_intent_done(tx, &key))
+                    .await?
+                    .map_err(map_issue)?;
+            }
+        }
+        Ok(pin)
+    }
+
+    /// Processes a tool proposal (from local or remote inference) through the origin's stable
+    /// (turn, call) key: claim, execute once after commit, settle with the result.
+    pub async fn apply_tool_proposal(
+        &self,
+        call: ToolCall,
+        executor: &dyn ToolExecutor,
+    ) -> Result<ToolOutcome, Status> {
+        let claim = call.clone();
+        let decision = self
+            .host(move |tx| {
+                let reused: Option<String> = tx
+                    .sql
+                    .query_row(
+                        "SELECT outcome FROM tool_results WHERE turn_id = ?1 AND call_id = ?2",
+                        params![claim.turn_id, claim.call_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|_| issue(IssueCode::Unsupported))?;
+                if let Some(outcome) = reused {
+                    return Ok(Some(ToolOutcome::Reused(outcome)));
+                }
+                let agent = tx.get::<v1::Agent>(&claim.agent_id).ok_or_else(not_found)?;
+                if agent.execution_environment_id != tx.env {
+                    return Err(issue(IssueCode::OwnershipUncertain));
+                }
+                let key = format!("tool:{}:{}", claim.turn_id, claim.call_id);
+                let claimed: Option<String> = tx
+                    .sql
+                    .query_row("SELECT state FROM effect_ledger WHERE effect_key = ?1", params![key], |row| row.get(0))
+                    .optional()
+                    .map_err(|_| issue(IssueCode::Unsupported))?;
+                if claimed.is_some() {
+                    return Ok(Some(ToolOutcome::Held));
+                }
+                let mission = tx
+                    .internal_ref()
+                    .agents
+                    .get(&claim.agent_id)
+                    .map(|meta| meta.mission_id.clone())
+                    .unwrap_or_default();
+                tx.sql
+                    .execute(
+                        "INSERT INTO effect_ledger (effect_key, mission_id, target_kind, target_id, claim_generation, state, claimed_cursor) VALUES (?1, ?2, 'agents', ?3, 1, 'claimed', ?4)",
+                        params![key, mission, claim.agent_id, tx.next_cursor as i64],
+                    )
+                    .map_err(|_| issue(IssueCode::Unsupported))?;
+                Ok(None)
+            })
+            .await?
+            .map_err(map_issue)?;
+        if let Some(outcome) = decision {
+            return Ok(outcome);
+        }
+        let result = executor.execute(call.clone()).await;
+        let outcome = match &result {
+            Ok(output) => format!("ok:{output}"),
+            Err(error) => format!("err:{error}"),
+        };
+        let settled = outcome.clone();
+        self.host(move |tx| {
+            let generation = tx.get::<v1::Pin>(&call.agent_id).map(|pin| pin.generation).unwrap_or_default();
+            let key = format!("tool:{}:{}", call.turn_id, call.call_id);
+            tx.sql
+                .execute(
+                    "INSERT INTO tool_results (turn_id, call_id, agent_id, tool_key, executed_on, outcome, pin_generation, committed_cursor) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![call.turn_id, call.call_id, call.agent_id, call.tool_key, tx.env, settled, generation as i64, tx.next_cursor as i64],
+                )
+                .map_err(|_| issue(IssueCode::Unsupported))?;
+            tx.sql
+                .execute(
+                    "UPDATE effect_ledger SET state = 'settled', outcome = ?2, settled_cursor = ?3 WHERE effect_key = ?1",
+                    params![key, settled, tx.next_cursor as i64],
+                )
+                .map_err(|_| issue(IssueCode::Unsupported))?;
+            if let Some(mut agent) = tx.get::<v1::Agent>(&call.agent_id).cloned() {
+                bump(&mut agent.r#ref);
+                tx.put(agent);
+            }
+            Ok(())
+        })
+        .await?
+        .map_err(map_issue)?;
+        Ok(ToolOutcome::Executed(outcome))
+    }
+}
+
+pub fn mission_owner_epoch(
+    state: &crate::state::DaemonState,
+    mission_id: &str,
+) -> Option<(u64, String)> {
+    state
+        .internal
+        .missions
+        .get(mission_id)
+        .map(|meta| (meta.owner_epoch, meta.owner_environment_id.clone()))
+}

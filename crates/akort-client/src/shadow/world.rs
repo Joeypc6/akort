@@ -1,0 +1,834 @@
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use chrono::{DateTime, Utc};
+use prost::Message;
+use tokio::sync::mpsc;
+
+use crate::sync::Collection;
+use crate::v1::event::Change;
+use crate::v1::server_frame::Frame;
+use crate::{ClientError, staging, v1};
+
+pub(crate) const LOG_RETENTION: usize = 50_000;
+pub(crate) const DEFAULT_PAGE: u32 = 50;
+pub(crate) const MAX_PAGE: u32 = 500;
+pub(crate) const PAGE_BYTES: usize = 1024 * 1024;
+
+pub(crate) type FrameTx = mpsc::Sender<Result<v1::ServerFrame, ClientError>>;
+
+#[derive(Debug, Clone)]
+pub(crate) struct EventScope {
+    pub collection: Collection,
+    pub mission_id: Option<String>,
+    pub thread_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Logged {
+    pub cursor: u64,
+    pub event: v1::Event,
+    pub scope: EventScope,
+}
+
+#[derive(Debug)]
+pub(crate) struct SessionInterest {
+    pub generation: u64,
+    pub collection: Collection,
+    pub mission_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub overflow_from: Option<u64>,
+    pub last_sent: u64,
+}
+
+impl SessionInterest {
+    fn matches(&self, scope: &EventScope) -> bool {
+        let collection = match self.collection {
+            Collection::All => true,
+            other => other == scope.collection,
+        };
+        let mission = match (&self.mission_id, &scope.mission_id) {
+            (Some(want), Some(have)) => want == have,
+            _ => true,
+        };
+        let thread = match (&self.thread_id, &scope.thread_id) {
+            (Some(want), Some(have)) => want == have,
+            _ => true,
+        };
+        collection && mission && thread
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Session {
+    pub id: u64,
+    pub tx: FrameTx,
+    pub interests: BTreeMap<String, SessionInterest>,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredReceipt {
+    pub method: &'static str,
+    pub digest: String,
+    pub device_id: String,
+    pub receipt: v1::Receipt,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct StagedBatch {
+    pub purpose: Option<i32>,
+    pub chunks: BTreeMap<u64, Vec<u8>>,
+    pub sealed: Option<v1::Ref>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResumeAttempt {
+    pub lead_ids: Vec<String>,
+    pub outcomes: Vec<v1::RecoveryLeadOutcome>,
+    pub remaining: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AgentRec {
+    pub agent: v1::Agent,
+    pub mission_id: String,
+    pub depth: u32,
+    pub ordinal: u64,
+    pub current_turn: String,
+    pub recovery_paused: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MissionRec {
+    pub mission: v1::Mission,
+    pub owner_epoch: u64,
+    pub execution_environment_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct NodeRec {
+    pub node: v1::PlanNode,
+    pub ordinal: u64,
+    pub title: String,
+    pub done: bool,
+    pub lease_holder: bool,
+    pub unsettled_effect: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AccountRec {
+    pub account: v1::Account,
+    pub pool_key: String,
+    pub outage_since: Option<DateTime<Utc>>,
+    pub fatal: bool,
+}
+
+/// Where a fallen-back agent came from, so failback can restore its primary route.
+#[derive(Debug, Clone)]
+pub(crate) struct FallbackState {
+    pub policy_id: String,
+    pub primary_route: v1::RouteTarget,
+    pub primary_account: String,
+    pub chain_index: Option<u64>,
+    pub failback_pending: bool,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct World {
+    pub env_id: String,
+    pub epoch: String,
+    pub head: u64,
+    pub now: DateTime<Utc>,
+    pub seq: u64,
+    pub log: VecDeque<Logged>,
+    pub log_floor: u64,
+    pub sessions: Vec<Session>,
+    pub next_session: u64,
+    pub acks: Vec<v1::AckFrame>,
+    pub receipts: BTreeMap<String, StoredReceipt>,
+    pub lose_next_reply: bool,
+    pub request_id: Option<String>,
+    pub dispatch_count: BTreeMap<&'static str, u64>,
+
+    pub projects: BTreeMap<String, v1::Project>,
+    pub missions: BTreeMap<String, MissionRec>,
+    pub agents: BTreeMap<String, AgentRec>,
+    pub waves: BTreeMap<String, v1::Wave>,
+    pub wave_members: BTreeMap<String, v1::Member>,
+    pub transcript: BTreeMap<String, v1::TranscriptItem>,
+    pub markers: BTreeMap<String, v1::Marker>,
+    pub queue: BTreeMap<String, v1::QueueItem>,
+    pub stages: BTreeMap<String, v1::Stage>,
+    pub checks: BTreeMap<String, v1::StageCheck>,
+    pub todos: BTreeMap<String, v1::Todo>,
+    pub requests: BTreeMap<String, v1::OwnerRequest>,
+    pub artifacts: BTreeMap<String, v1::Artifact>,
+    pub bodies: BTreeMap<String, Vec<u8>>,
+    pub staged: BTreeMap<String, StagedBatch>,
+    pub tree_milestones: BTreeMap<String, v1::Milestone>,
+    pub watchers: BTreeMap<String, v1::Watcher>,
+    pub watcher_runs: BTreeMap<String, v1::WatcherRun>,
+    pub processes: BTreeMap<String, v1::OwnedProcess>,
+    pub logs: BTreeMap<String, v1::LogChunk>,
+    pub recovery_batches: BTreeMap<String, v1::RecoveryBatch>,
+    pub recovery_leads: BTreeMap<(String, String), v1::RecoveryLeadEntry>,
+    pub resume_attempts: BTreeMap<(String, String), ResumeAttempt>,
+
+    pub nodes: BTreeMap<String, NodeRec>,
+    pub edges: BTreeMap<String, v1::Edge>,
+    pub deltas: BTreeMap<String, v1::StructuralChange>,
+    pub findings: BTreeMap<String, v1::Finding>,
+    pub plan_milestones: BTreeMap<String, v1::MilestoneSummary>,
+    pub archived: BTreeMap<String, v1::ArchivedNode>,
+    pub file_locks: BTreeMap<String, v1::FileLock>,
+    pub contracts: BTreeMap<String, v1::Contract>,
+    pub landing_stages: BTreeMap<String, v1::LandingStage>,
+
+    pub prs: BTreeMap<String, v1::PullRequest>,
+    pub pr_checks: BTreeMap<String, v1::PrCheck>,
+    pub guide: BTreeMap<String, v1::GuideEntry>,
+    pub threads: BTreeMap<String, v1::ReviewThread>,
+    pub changes: BTreeMap<String, v1::ChangedFile>,
+    pub hunks: BTreeMap<String, v1::Hunk>,
+
+    pub harnesses: BTreeMap<String, v1::Harness>,
+    pub models: BTreeMap<String, v1::Model>,
+    pub pools: BTreeMap<String, v1::Pool>,
+    pub accounts: BTreeMap<String, AccountRec>,
+    pub pins: BTreeMap<String, v1::Pin>,
+    pub quotas: BTreeMap<String, v1::QuotaWindow>,
+    pub usage: BTreeMap<String, v1::UsageSample>,
+    pub capabilities: BTreeMap<(String, String), v1::Capability>,
+    pub policies: BTreeMap<String, v1::FallbackPolicy>,
+    pub fallback_entries: BTreeMap<(String, u64), v1::FallbackEntry>,
+    pub route_history: BTreeMap<String, v1::RouteEvent>,
+    pub roles: BTreeMap<String, v1::Role>,
+    pub mcp_servers: BTreeMap<String, v1::McpServer>,
+    pub fallback: BTreeMap<String, FallbackState>,
+
+    pub environments: BTreeMap<String, v1::Environment>,
+    pub routes: BTreeMap<String, v1::ConnectionRoute>,
+    pub devices: BTreeMap<String, v1::Device>,
+    pub leases: BTreeMap<String, v1::Lease>,
+    pub capacities: BTreeMap<(String, String), u32>,
+    pub waiters: BTreeMap<String, v1::Waiter>,
+    pub host_receipts: BTreeMap<String, v1::HostReceipt>,
+    pub handoffs: BTreeMap<String, v1::Handoff>,
+
+    pub link_down: BTreeSet<String>,
+    pub host_unreachable: BTreeSet<String>,
+    pub delivered_children: BTreeSet<String>,
+    pub pending_completions: BTreeSet<String>,
+    pub wake_count: u64,
+    pub tool_executions: BTreeMap<String, String>,
+    pub labels: BTreeMap<String, String>,
+    pub blocker_sets: BTreeMap<String, Vec<v1::Blocker>>,
+}
+
+/// One row of a keyset-ordered collection: `key` sorts, `id` is the immutable tie-break and anchor.
+pub(crate) struct Row<T> {
+    pub key: String,
+    pub id: String,
+    pub item: T,
+}
+
+impl<T> Row<T> {
+    pub fn new(key: impl Into<String>, id: impl Into<String>, item: T) -> Self {
+        Self {
+            key: key.into(),
+            id: id.into(),
+            item,
+        }
+    }
+}
+
+pub(crate) struct Paged<T> {
+    pub rows: Vec<T>,
+    pub page: v1::PageInfo,
+    pub at: v1::Cursor,
+}
+
+pub(crate) fn rref(kind: &str, id: &str, revision: u64, environment_id: &str) -> v1::Ref {
+    v1::Ref {
+        kind: kind.to_owned(),
+        id: id.to_owned(),
+        revision,
+        environment_id: environment_id.to_owned(),
+    }
+}
+
+pub(crate) fn ref_id(r: &Option<v1::Ref>) -> &str {
+    r.as_ref().map_or("", |r| r.id.as_str())
+}
+
+pub(crate) fn ref_rev(r: &Option<v1::Ref>) -> u64 {
+    r.as_ref().map_or(0, |r| r.revision)
+}
+
+pub(crate) fn bump(r: &mut Option<v1::Ref>) -> u64 {
+    let r = r.get_or_insert_with(Default::default);
+    r.revision += 1;
+    r.revision
+}
+
+pub(crate) fn ts(time: DateTime<Utc>) -> Option<prost_types::Timestamp> {
+    Some(akort_proto::utc_to_timestamp(time))
+}
+
+impl World {
+    pub fn next_id(&mut self, prefix: &str) -> String {
+        self.seq += 1;
+        format!("{prefix}-{:06}", self.seq)
+    }
+
+    pub fn cursor(&self, cursor: u64) -> v1::Cursor {
+        v1::Cursor {
+            environment_id: self.env_id.clone(),
+            stream_epoch: self.epoch.clone(),
+            cursor,
+        }
+    }
+
+    pub fn r(&self, kind: &str, id: &str, revision: u64) -> v1::Ref {
+        rref(kind, id, revision, &self.env_id)
+    }
+
+    /// Recomputes a mission's agent counts and unresolved request count from records; true when changed.
+    pub fn recount_mission(&mut self, mission_id: &str) -> bool {
+        let mut counts = v1::AgentCounts::default();
+        for rec in self.agents.values().filter(|a| a.mission_id == mission_id) {
+            match rec
+                .agent
+                .state
+                .and_then(|s| v1::AgentState::try_from(s).ok())
+            {
+                Some(v1::AgentState::Running) => counts.running += 1,
+                Some(v1::AgentState::Waiting) => counts.waiting += 1,
+                Some(v1::AgentState::NeedsYou) => counts.needs_you += 1,
+                Some(v1::AgentState::Queued) => counts.queued += 1,
+                Some(v1::AgentState::Done) => counts.done += 1,
+                Some(v1::AgentState::Failed) => counts.failed += 1,
+                Some(v1::AgentState::Stopped) => counts.stopped += 1,
+                None => {}
+            }
+        }
+        let requests = self
+            .requests
+            .values()
+            .filter(|r| r.resolution.is_none())
+            .filter(|r| self.agent_mission(&r.source_id).as_deref() == Some(mission_id))
+            .count() as u64;
+        let Some(rec) = self.missions.get_mut(mission_id) else {
+            return false;
+        };
+        let changed =
+            rec.mission.counts.as_ref() != Some(&counts) || rec.mission.request_count != requests;
+        rec.mission.counts = Some(counts);
+        rec.mission.request_count = requests;
+        changed
+    }
+
+    /// Recounts and emits the mission when its derived counts changed.
+    pub fn refresh_mission(&mut self, mission_id: &str) {
+        if self.recount_mission(mission_id)
+            && let Some(rec) = self.missions.get_mut(mission_id)
+        {
+            bump(&mut rec.mission.r#ref);
+            let mission = rec.mission.clone();
+            self.emit(Change::Mission(mission));
+        }
+    }
+
+    /// Mutates an agent, bumps its revision and emits it, then refreshes its mission counts.
+    pub fn update_agent(&mut self, agent_id: &str, f: impl FnOnce(&mut AgentRec)) -> Option<u64> {
+        let rec = self.agents.get_mut(agent_id)?;
+        f(rec);
+        let revision = bump(&mut rec.agent.r#ref);
+        let agent = rec.agent.clone();
+        let mission = rec.mission_id.clone();
+        self.emit(Change::Agent(agent));
+        self.refresh_mission(&mission);
+        Some(revision)
+    }
+
+    pub fn add_check(
+        &mut self,
+        pr_id: &str,
+        name: &str,
+        head: &str,
+        status: v1::CheckStatus,
+        log: &str,
+    ) {
+        let id = format!("check-{pr_id}-{name}");
+        self.pr_checks.insert(
+            id.clone(),
+            v1::PrCheck {
+                r#ref: Some(rref("pr_check", &id, 1, &self.env_id)),
+                pr_id: pr_id.to_owned(),
+                name: name.to_owned(),
+                status: Some(status as i32),
+                head_sha: head.to_owned(),
+                log_ref: (!log.is_empty()).then(|| rref("log", log, 1, &self.env_id)),
+                completed_at: ts(self.now),
+            },
+        );
+    }
+
+    pub fn seed_pin(
+        &mut self,
+        agent_id: &str,
+        route: v1::RouteTarget,
+        account_key: &str,
+        generation: u64,
+    ) {
+        let id = format!("pin-{agent_id}");
+        let pin = v1::Pin {
+            r#ref: Some(rref("pin", &id, generation, &self.env_id)),
+            agent_id: agent_id.to_owned(),
+            route: Some(route),
+            account_key: account_key.to_owned(),
+            generation,
+            checkpoint_ref: None,
+            inference_slot_lease_id: None,
+        };
+        if let Some(rec) = self.agents.get_mut(agent_id) {
+            rec.agent.pin_ref = pin.r#ref.clone();
+        }
+        self.pins.insert(agent_id.to_owned(), pin);
+    }
+
+    pub fn agent_mission(&self, agent_id: &str) -> Option<String> {
+        self.agents.get(agent_id).map(|a| a.mission_id.clone())
+    }
+
+    fn thread_mission(&self, thread_id: &str) -> Option<String> {
+        self.agents
+            .values()
+            .find(|a| a.agent.thread_id == thread_id)
+            .map(|a| a.mission_id.clone())
+    }
+
+    fn scope_of(&self, change: &Change) -> EventScope {
+        let (collection, mission_id, thread_id) = match change {
+            Change::Agent(agent) => (
+                Collection::Agents,
+                self.agent_mission(ref_id(&agent.r#ref)),
+                Some(agent.thread_id.clone()),
+            ),
+            Change::Mission(mission) => (
+                Collection::Missions,
+                Some(ref_id(&mission.r#ref).to_owned()),
+                None,
+            ),
+            Change::Wave(wave) => (Collection::Waves, self.agent_mission(&wave.parent_id), None),
+            Change::QueueItem(item) => (
+                Collection::Queue,
+                self.thread_mission(&item.thread_id),
+                Some(item.thread_id.clone()),
+            ),
+            Change::TranscriptItem(item) => (
+                Collection::Transcript,
+                self.thread_mission(&item.thread_id),
+                Some(item.thread_id.clone()),
+            ),
+            Change::OwnerRequest(request) => (
+                Collection::Requests,
+                self.agent_mission(&request.source_id),
+                None,
+            ),
+            Change::PlanNode(_) | Change::Finding(_) => (Collection::Plan, None, None),
+            Change::Pin(_) | Change::Account(_) | Change::RouteEvent(_) => {
+                (Collection::Routing, None, None)
+            }
+            Change::Environment(_) => (Collection::Environments, None, None),
+            Change::Receipt(_) => (Collection::Receipts, None, None),
+            Change::RecoveryBatch(_) | Change::RecoveryLead(_) => {
+                (Collection::Recovery, None, None)
+            }
+            Change::Deleted(r) | Change::Invalidated(r) => {
+                (collection_of_kind(&r.kind), None, None)
+            }
+        };
+        EventScope {
+            collection,
+            mission_id,
+            thread_id,
+        }
+    }
+
+    /// Appends one event at the next cursor and delivers it to every matching live interest in order.
+    pub fn emit(&mut self, change: Change) -> u64 {
+        self.head += 1;
+        let cursor = self.head;
+        let scope = self.scope_of(&change);
+        let event = v1::Event {
+            event_id: format!("{}:{cursor}", self.epoch),
+            client_request_id: self.request_id.clone(),
+            change: Some(change),
+        };
+        let logged = Logged {
+            cursor,
+            event,
+            scope,
+        };
+        self.deliver(&logged);
+        self.log.push_back(logged);
+        while self.log.len() > LOG_RETENTION {
+            if let Some(dropped) = self.log.pop_front() {
+                self.log_floor = dropped.cursor;
+            }
+        }
+        cursor
+    }
+
+    fn deliver(&mut self, logged: &Logged) {
+        for session in &mut self.sessions {
+            if session.closed {
+                continue;
+            }
+            for (interest_id, interest) in &mut session.interests {
+                if !interest.matches(&logged.scope) {
+                    continue;
+                }
+                if let Some(from) = interest.overflow_from {
+                    let gap = frame_gap(
+                        interest_id,
+                        interest.generation,
+                        from,
+                        logged.cursor,
+                        "overflow",
+                    );
+                    match session.tx.try_send(Ok(gap)) {
+                        Ok(()) => interest.overflow_from = None,
+                        Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => session.closed = true,
+                    }
+                    continue;
+                }
+                let delta = v1::ServerFrame {
+                    frame: Some(Frame::Delta(v1::DeltaFrame {
+                        cursor: logged.cursor,
+                        interest_id: interest_id.clone(),
+                        generation: interest.generation,
+                        event: Some(logged.event.clone()),
+                    })),
+                };
+                match session.tx.try_send(Ok(delta)) {
+                    Ok(()) => interest.last_sent = logged.cursor,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        interest.overflow_from = Some(interest.last_sent);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => session.closed = true,
+                }
+            }
+        }
+        self.sessions.retain(|s| !s.closed);
+    }
+
+    /// Registers `(interest_id, generation)` atomically at head, replaying from `after_cursor` when still retained.
+    pub fn subscribe(&mut self, session_id: u64, request: v1::SubscribeRequest) {
+        let head = self.head;
+        let epoch_ok = request
+            .stream_epoch
+            .as_deref()
+            .is_none_or(|e| e == self.epoch);
+        let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) else {
+            return;
+        };
+        if session
+            .interests
+            .get(&request.interest_id)
+            .is_some_and(|i| i.generation >= request.generation)
+        {
+            return;
+        }
+        let target = request.target.clone().unwrap_or_default();
+        let env_ok = target.environment_id.is_empty() || target.environment_id == self.env_id;
+        if !env_ok {
+            let _ = session.tx.try_send(Ok(frame_gap(
+                &request.interest_id,
+                request.generation,
+                0,
+                head,
+                "unknown_environment",
+            )));
+            return;
+        }
+        let collection = Collection::from_wire(&request.collection).unwrap_or(Collection::All);
+        let interest = SessionInterest {
+            generation: request.generation,
+            collection,
+            mission_id: target.mission_id.clone(),
+            thread_id: target.thread_id.clone(),
+            overflow_from: None,
+            last_sent: head,
+        };
+        let replay_from = request
+            .after_cursor
+            .filter(|after| epoch_ok && *after >= self.log_floor && *after <= head);
+        let mut frames = Vec::new();
+        frames.push(v1::ServerFrame {
+            frame: Some(Frame::Ready(v1::SubscribeReady {
+                interest_id: request.interest_id.clone(),
+                generation: request.generation,
+                snapshot_cursor: replay_from.unwrap_or(head),
+            })),
+        });
+        if let Some(after) = replay_from {
+            for logged in self.log.iter().filter(|l| l.cursor > after) {
+                if interest.matches(&logged.scope) {
+                    frames.push(v1::ServerFrame {
+                        frame: Some(Frame::Delta(v1::DeltaFrame {
+                            cursor: logged.cursor,
+                            interest_id: request.interest_id.clone(),
+                            generation: request.generation,
+                            event: Some(logged.event.clone()),
+                        })),
+                    });
+                }
+            }
+        }
+        frames.push(v1::ServerFrame {
+            frame: Some(Frame::CaughtUp(v1::CaughtUpFrame {
+                interest_id: request.interest_id.clone(),
+                generation: request.generation,
+                cursor: head,
+            })),
+        });
+        let mut overflow = None;
+        for frame in frames {
+            if overflow.is_some() {
+                break;
+            }
+            if session.tx.try_send(Ok(frame)).is_err() {
+                overflow = Some(replay_from.unwrap_or(head));
+            }
+        }
+        let mut interest = interest;
+        interest.overflow_from = overflow;
+        session.interests.insert(request.interest_id, interest);
+    }
+
+    pub fn close_interest(&mut self, session_id: u64, close: &v1::Close) {
+        if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id)
+            && session
+                .interests
+                .get(&close.interest_id)
+                .is_some_and(|i| i.generation == close.generation)
+        {
+            session.interests.remove(&close.interest_id);
+        }
+    }
+
+    /// Ends every client stream with a transport error, as when the client-to-host link drops.
+    pub fn disconnect_clients(&mut self) {
+        for session in self.sessions.drain(..) {
+            let _ = session
+                .tx
+                .try_send(Err(ClientError::Transport("host link lost".into())));
+        }
+    }
+
+    pub fn resolve_window(&self, window: Option<&v1::Window>) -> Result<u64, ClientError> {
+        let Some(window) = window else {
+            return Ok(self.head);
+        };
+        if let Some(target) = &window.target
+            && !target.environment_id.is_empty()
+            && target.environment_id != self.env_id
+        {
+            return Err(ClientError::NotFound(format!(
+                "environment {}",
+                target.environment_id
+            )));
+        }
+        match &window.at {
+            Some(at) if at.cursor > 0 => {
+                if !at.stream_epoch.is_empty() && at.stream_epoch != self.epoch {
+                    return Err(ClientError::InvalidPageCut(format!(
+                        "stream epoch {} replaced by {}",
+                        at.stream_epoch, self.epoch
+                    )));
+                }
+                if at.cursor > self.head {
+                    return Err(ClientError::InvalidArgument(format!(
+                        "cursor {} is ahead of head {}",
+                        at.cursor, self.head
+                    )));
+                }
+                if at.cursor < self.log_floor {
+                    return Err(ClientError::InvalidPageCut(format!(
+                        "cursor {} expired",
+                        at.cursor
+                    )));
+                }
+                Ok(at.cursor)
+            }
+            _ => Ok(self.head),
+        }
+    }
+
+    /// Bounded keyset page with an opaque token bound to scope, cut, direction and last sort key.
+    pub fn page<T: Message + Clone>(
+        &self,
+        scope: &str,
+        window: Option<&v1::Window>,
+        rows: Vec<Row<T>>,
+    ) -> Result<Paged<T>, ClientError> {
+        let default_window = v1::Window::default();
+        let w = window.unwrap_or(&default_window);
+        let filter = w.filter.to_lowercase();
+        let mut rows: Vec<Row<T>> = rows
+            .into_iter()
+            .filter(|row| filter.is_empty() || row.key.to_lowercase().contains(&filter))
+            .collect();
+        rows.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.id.cmp(&b.id)));
+        let page = w.page.clone().unwrap_or_default();
+        let size = match page.page_size {
+            0 => DEFAULT_PAGE,
+            n => n.min(MAX_PAGE),
+        } as usize;
+        let bound_scope = format!("{scope}|{filter}");
+        let scope_hash = staging::digest(bound_scope.as_bytes());
+        let scope_hash = &scope_hash[scope_hash.len() - 12..];
+        let requested_direction = w
+            .direction
+            .and_then(|d| v1::Direction::try_from(d).ok())
+            .unwrap_or(v1::Direction::Forward);
+        let (cut, direction, last) = if page.page_token.is_empty() {
+            (self.resolve_window(window)?, requested_direction, None)
+        } else {
+            let parts: Vec<&str> = page.page_token.splitn(4, '.').collect();
+            let [hash, cut, dir, last] = parts.as_slice() else {
+                return Err(ClientError::InvalidArgument("malformed page token".into()));
+            };
+            if *hash != scope_hash {
+                return Err(ClientError::InvalidArgument(
+                    "page token belongs to another query".into(),
+                ));
+            }
+            let cut: u64 = cut
+                .parse()
+                .map_err(|_| ClientError::InvalidArgument("malformed page token".into()))?;
+            if cut < self.log_floor {
+                return Err(ClientError::InvalidPageCut("page token expired".into()));
+            }
+            let direction = if *dir == "b" {
+                v1::Direction::Backward
+            } else {
+                v1::Direction::Forward
+            };
+            (cut, direction, Some((*last).to_owned()))
+        };
+        let total = rows.len() as u64;
+        let anchor_index = w
+            .anchor_id
+            .as_ref()
+            .and_then(|anchor| rows.iter().position(|row| &row.id == anchor));
+        let (start, end, has_more, forward) = match (direction, last) {
+            (v1::Direction::Backward, last) => {
+                let end = match (last, anchor_index) {
+                    (Some(last), _) => rows.partition_point(|row| row.key < last),
+                    (None, Some(i)) => i + 1,
+                    (None, None) => rows.len(),
+                };
+                let start = end.saturating_sub(size);
+                (start, end, start > 0, false)
+            }
+            (v1::Direction::Around, None) => {
+                let center = anchor_index.unwrap_or(0);
+                let start = center.saturating_sub(size / 2);
+                let end = (start + size).min(rows.len());
+                (start, end, end < rows.len(), true)
+            }
+            (_, last) => {
+                let start = match (last, anchor_index) {
+                    (Some(last), _) => rows.partition_point(|row| row.key <= last),
+                    (None, Some(i)) => i,
+                    (None, None) => 0,
+                };
+                let end = (start + size).min(rows.len());
+                (start, end, end < rows.len(), true)
+            }
+        };
+        let mut selected: Vec<Row<T>> = rows.drain(start..end).collect();
+        let mut bytes = 0usize;
+        let mut keep = selected.len();
+        for (index, row) in selected.iter().enumerate() {
+            bytes += row.item.encoded_len();
+            if bytes > PAGE_BYTES && index > 0 {
+                keep = index;
+                break;
+            }
+        }
+        let truncated = keep < selected.len();
+        if truncated {
+            if forward {
+                selected.truncate(keep);
+            } else {
+                selected.drain(..selected.len() - keep);
+            }
+        }
+        let has_more = has_more || truncated;
+        let next_page_token = if has_more {
+            let (dir, key) = if forward {
+                (
+                    "f",
+                    selected.last().map(|r| r.key.clone()).unwrap_or_default(),
+                )
+            } else {
+                (
+                    "b",
+                    selected.first().map(|r| r.key.clone()).unwrap_or_default(),
+                )
+            };
+            format!("{scope_hash}.{cut}.{dir}.{key}")
+        } else {
+            String::new()
+        };
+        Ok(Paged {
+            rows: selected.into_iter().map(|row| row.item).collect(),
+            page: v1::PageInfo {
+                next_page_token,
+                has_more,
+                total_count_hint: Some(total),
+            },
+            at: self.cursor(cut),
+        })
+    }
+}
+
+pub(crate) fn frame_gap(
+    interest_id: &str,
+    generation: u64,
+    from: u64,
+    to: u64,
+    reason: &str,
+) -> v1::ServerFrame {
+    v1::ServerFrame {
+        frame: Some(Frame::Gap(v1::GapFrame {
+            interest_id: interest_id.to_owned(),
+            generation,
+            from_cursor: from,
+            to_cursor: to,
+            reason: reason.to_owned(),
+        })),
+    }
+}
+
+pub(crate) fn collection_of_kind(kind: &str) -> Collection {
+    match kind {
+        "agent" => Collection::Agents,
+        "mission" => Collection::Missions,
+        "wave" => Collection::Waves,
+        "queue_item" => Collection::Queue,
+        "transcript_item" => Collection::Transcript,
+        "owner_request" => Collection::Requests,
+        "plan_node" | "finding" | "edge" => Collection::Plan,
+        "pin" | "account" | "route_event" | "harness" | "policy" => Collection::Routing,
+        "environment" | "lease" => Collection::Environments,
+        "recovery_batch" | "recovery_lead" => Collection::Recovery,
+        "pull_request" => Collection::Prs,
+        _ => Collection::All,
+    }
+}

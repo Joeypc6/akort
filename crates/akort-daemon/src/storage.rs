@@ -1,0 +1,921 @@
+//! SQLite WAL event store: one writer thread per state database, an atomic commit of projection
+//! rows + ordered events + receipt + outbox, and short read transactions on a separate connection.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
+
+use akort_proto::v1;
+use akort_proto::v1::event::Change;
+use chrono::{DateTime, Utc};
+use parking_lot::{Mutex, RwLock};
+use prost::Message;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+use crate::clock::digest_hex;
+use crate::error::{DaemonError, issue};
+use crate::state::{DaemonState, Entity, InternalState, Tables};
+
+pub const DATABASE_FILE: &str = "akortd.sqlite3";
+const INTERNAL_SNAPSHOT_KEY: &str = "internal";
+const MAILBOX_DEPTH: usize = 256;
+const EVENT_FANOUT_DEPTH: usize = 1024;
+
+/// Append-only migrations: never rewrite a shipped entry, add a new numbered file instead.
+const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_initial.sql"))];
+
+#[derive(Debug, Clone)]
+pub struct CommitBatch {
+    pub events: Vec<(u64, v1::Event)>,
+    pub head: u64,
+}
+
+/// What a decision returns when it accepts a command.
+#[derive(Debug, Clone, Default)]
+pub struct Accepted {
+    pub phase: Option<v1::ReceiptPhase>,
+    pub revision: u64,
+    pub result: Option<v1::Ref>,
+}
+
+impl Accepted {
+    pub fn intent(revision: u64, result: Option<v1::Ref>) -> Self {
+        Self {
+            phase: Some(v1::ReceiptPhase::Accepted),
+            revision,
+            result,
+        }
+    }
+
+    pub fn completed(revision: u64, result: Option<v1::Ref>) -> Self {
+        Self {
+            phase: Some(v1::ReceiptPhase::Completed),
+            revision,
+            result,
+        }
+    }
+}
+
+pub type Decision = Result<Accepted, crate::error::Rejection>;
+
+/// Identity and canonical bytes of one client command, used for durable idempotent replay.
+#[derive(Debug, Clone)]
+pub struct CommandEnvelope {
+    pub method: &'static str,
+    pub actor: String,
+    pub device: String,
+    pub request_id: String,
+    pub target: Option<v1::Target>,
+    pub request: Vec<u8>,
+}
+
+type Undo = Box<dyn FnOnce(&mut Tables) + Send>;
+
+struct RowWrite {
+    kind: &'static str,
+    key: String,
+    body: Option<Vec<u8>>,
+}
+
+struct OutboxIntent {
+    key: String,
+    kind: String,
+    payload: Vec<u8>,
+}
+
+/// Decision-scoped view of the writer: mutations are recorded for the commit and undoable on rejection.
+pub struct Tx<'a> {
+    state: &'a mut DaemonState,
+    pub sql: &'a Connection,
+    pub now: DateTime<Utc>,
+    pub env: &'a str,
+    pub actor: &'a str,
+    pub device: &'a str,
+    pub request_id: Option<&'a str>,
+    pub next_cursor: u64,
+    undo: Vec<Undo>,
+    writes: Vec<RowWrite>,
+    events: Vec<Change>,
+    outbox: Vec<OutboxIntent>,
+    internal_backup: Option<InternalState>,
+}
+
+impl<'a> Tx<'a> {
+    pub fn state(&self) -> &DaemonState {
+        self.state
+    }
+
+    pub fn get<T: Entity>(&self, key: &str) -> Option<&T> {
+        T::table(&self.state.tables).get(key)
+    }
+
+    pub fn rows<T: Entity>(&self) -> &std::collections::BTreeMap<String, T> {
+        T::table(&self.state.tables)
+    }
+
+    pub fn put<T: Entity>(&mut self, value: T) {
+        let key = value.key();
+        let event = value.change().unwrap_or_else(|| {
+            Change::Invalidated(v1::Ref {
+                kind: T::KIND.to_owned(),
+                id: key.clone(),
+                revision: 0,
+                environment_id: self.env.to_owned(),
+            })
+        });
+        let body = value.encode_to_vec();
+        let previous = T::table_mut(&mut self.state.tables).insert(key.clone(), value);
+        let undo_key = key.clone();
+        self.undo.push(Box::new(move |tables| {
+            let table = T::table_mut(tables);
+            match previous {
+                Some(old) => {
+                    table.insert(undo_key, old);
+                }
+                None => {
+                    table.remove(&undo_key);
+                }
+            }
+        }));
+        self.writes.push(RowWrite {
+            kind: T::KIND,
+            key,
+            body: Some(body),
+        });
+        self.events.push(event);
+    }
+
+    pub fn remove<T: Entity>(&mut self, key: &str) -> Option<T> {
+        let previous = T::table_mut(&mut self.state.tables).remove(key)?;
+        let restore = previous.clone();
+        let undo_key = key.to_owned();
+        self.undo.push(Box::new(move |tables| {
+            T::table_mut(tables).insert(undo_key, restore);
+        }));
+        self.writes.push(RowWrite {
+            kind: T::KIND,
+            key: key.to_owned(),
+            body: None,
+        });
+        self.events.push(Change::Deleted(v1::Ref {
+            kind: T::KIND.to_owned(),
+            id: key.to_owned(),
+            revision: 0,
+            environment_id: self.env.to_owned(),
+        }));
+        Some(previous)
+    }
+
+    pub fn internal(&mut self) -> &mut InternalState {
+        if self.internal_backup.is_none() {
+            self.internal_backup = Some(self.state.internal.clone());
+        }
+        &mut self.state.internal
+    }
+
+    pub fn internal_ref(&self) -> &InternalState {
+        &self.state.internal
+    }
+
+    pub fn emit(&mut self, change: Change) {
+        self.events.push(change);
+    }
+
+    /// Records an idempotent effect intent; a repeated key keeps the first intent.
+    pub fn enqueue(&mut self, key: impl Into<String>, kind: impl Into<String>, payload: Vec<u8>) {
+        self.outbox.push(OutboxIntent {
+            key: key.into(),
+            kind: kind.into(),
+            payload,
+        });
+    }
+
+    pub fn next_id(&mut self, prefix: &str) -> String {
+        let internal = self.internal();
+        internal.sequence += 1;
+        format!("{prefix}-{:06}", internal.sequence)
+    }
+
+    pub fn make_ref(&self, kind: &str, id: &str, revision: u64) -> v1::Ref {
+        v1::Ref {
+            kind: kind.to_owned(),
+            id: id.to_owned(),
+            revision,
+            environment_id: self.env.to_owned(),
+        }
+    }
+
+    fn into_staged(self) -> Staged {
+        Staged {
+            undo: self.undo,
+            writes: self.writes,
+            events: self.events,
+            outbox: self.outbox,
+            internal_backup: self.internal_backup,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Staged {
+    undo: Vec<Undo>,
+    writes: Vec<RowWrite>,
+    events: Vec<Change>,
+    outbox: Vec<OutboxIntent>,
+    internal_backup: Option<InternalState>,
+}
+
+impl Staged {
+    fn rollback(&mut self, state: &mut DaemonState) {
+        for undo in self.undo.drain(..).rev() {
+            undo(&mut state.tables);
+        }
+        if let Some(internal) = self.internal_backup.take() {
+            state.internal = internal;
+        }
+    }
+}
+
+pub fn change_identity(change: &Change) -> (String, String) {
+    use crate::state::ref_id;
+    let (kind, id) = match change {
+        Change::Agent(v) => (v1::Agent::KIND, ref_id(&v.r#ref)),
+        Change::Mission(v) => (v1::Mission::KIND, ref_id(&v.r#ref)),
+        Change::Wave(v) => (v1::Wave::KIND, ref_id(&v.r#ref)),
+        Change::QueueItem(v) => (v1::QueueItem::KIND, ref_id(&v.r#ref)),
+        Change::TranscriptItem(v) => (v1::TranscriptItem::KIND, ref_id(&v.r#ref)),
+        Change::OwnerRequest(v) => (v1::OwnerRequest::KIND, ref_id(&v.r#ref)),
+        Change::PlanNode(v) => (v1::PlanNode::KIND, v.id.clone()),
+        Change::Finding(v) => (v1::Finding::KIND, ref_id(&v.r#ref)),
+        Change::Pin(v) => (v1::Pin::KIND, v.agent_id.clone()),
+        Change::Account(v) => (v1::Account::KIND, ref_id(&v.r#ref)),
+        Change::RouteEvent(v) => (v1::RouteEvent::KIND, ref_id(&v.r#ref)),
+        Change::Environment(v) => (v1::Environment::KIND, ref_id(&v.r#ref)),
+        Change::Receipt(v) => ("receipts", v.client_request_id.clone()),
+        Change::RecoveryBatch(v) => (v1::RecoveryBatch::KIND, v.recovery_id.clone()),
+        Change::RecoveryLead(v) => (v1::RecoveryLeadEntry::KIND, v.key()),
+        Change::Deleted(r) | Change::Invalidated(r) => return (r.kind.clone(), r.id.clone()),
+    };
+    (kind.to_owned(), id)
+}
+
+pub(crate) struct Writer {
+    conn: Connection,
+    state: Arc<RwLock<DaemonState>>,
+    env: String,
+    epoch: String,
+    head: u64,
+    head_shared: Arc<AtomicU64>,
+    events: broadcast::Sender<Arc<CommitBatch>>,
+    clock: Arc<dyn crate::clock::Clock>,
+}
+
+type Job = Box<dyn FnOnce(&mut Writer) + Send>;
+
+impl Writer {
+    pub(crate) fn command(
+        &mut self,
+        envelope: &CommandEnvelope,
+        decide: impl FnOnce(&mut Tx) -> Decision,
+    ) -> Result<v1::Receipt, DaemonError> {
+        if let Some(receipt) = replay_receipt(&self.conn, &self.env, envelope)? {
+            return Ok(receipt);
+        }
+        let now = self.clock.now();
+        let sql = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut guard = self.state.write();
+        sql.execute_batch("SAVEPOINT decide")?;
+        let mut tx = Tx {
+            state: &mut guard,
+            sql: &sql,
+            now,
+            env: &self.env,
+            actor: &envelope.actor,
+            device: &envelope.device,
+            request_id: Some(&envelope.request_id),
+            next_cursor: self.head + 1,
+            undo: Vec::new(),
+            writes: Vec::new(),
+            events: Vec::new(),
+            outbox: Vec::new(),
+            internal_backup: None,
+        };
+        let decision = decide(&mut tx);
+        let mut staged = tx.into_staged();
+        let decision = match decision {
+            Ok(accepted) => {
+                sql.execute_batch("RELEASE decide")?;
+                Ok(accepted)
+            }
+            Err(rejection) => {
+                staged.rollback(&mut guard);
+                sql.execute_batch("ROLLBACK TO decide; RELEASE decide")?;
+                staged = Staged::default();
+                Err(rejection)
+            }
+        };
+        let mut receipt = v1::Receipt {
+            client_request_id: envelope.request_id.clone(),
+            target: envelope.target.clone(),
+            ..Default::default()
+        };
+        match decision {
+            Ok(accepted) => {
+                receipt.phase = Some(accepted.phase.unwrap_or(v1::ReceiptPhase::Accepted) as i32);
+                receipt.revision = accepted.revision;
+                receipt.result = accepted.result;
+            }
+            Err(rejection) => {
+                receipt.phase = Some(v1::ReceiptPhase::Rejected as i32);
+                receipt.revision = rejection.issue().current_revision.unwrap_or_default();
+                receipt.issue = Some(rejection.into_issue());
+            }
+        }
+        let flushed = flush(
+            &sql,
+            &self.env,
+            &self.epoch,
+            self.head,
+            &mut staged,
+            &guard.internal,
+            Some(&mut receipt),
+            Some(&envelope.request_id),
+        )
+        .and_then(|batch| {
+            sql.execute(
+                "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    envelope.actor,
+                    self.env,
+                    envelope.request_id,
+                    envelope.device,
+                    envelope.method,
+                    digest_hex(&[envelope.method.as_bytes(), &envelope.request]),
+                    envelope.request,
+                    receipt.encode_to_vec(),
+                    batch.head as i64,
+                ],
+            )?;
+            Ok(batch)
+        })
+        .and_then(|batch| {
+            sql.commit()?;
+            Ok(batch)
+        });
+        match flushed {
+            Ok(batch) => {
+                drop(guard);
+                self.publish(batch);
+                Ok(receipt)
+            }
+            Err(error) => {
+                staged.rollback(&mut guard);
+                Err(error)
+            }
+        }
+    }
+
+    /// Host-internal write (observations, supervisor transitions, seeding) without a client receipt.
+    pub(crate) fn internal<R>(
+        &mut self,
+        decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection>,
+    ) -> Result<Result<R, crate::error::Rejection>, DaemonError> {
+        let now = self.clock.now();
+        let sql = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut guard = self.state.write();
+        let mut tx = Tx {
+            state: &mut guard,
+            sql: &sql,
+            now,
+            env: &self.env,
+            actor: "host",
+            device: "host",
+            request_id: None,
+            next_cursor: self.head + 1,
+            undo: Vec::new(),
+            writes: Vec::new(),
+            events: Vec::new(),
+            outbox: Vec::new(),
+            internal_backup: None,
+        };
+        let decision = decide(&mut tx);
+        let mut staged = tx.into_staged();
+        let value = match decision {
+            Ok(value) => value,
+            Err(rejection) => {
+                staged.rollback(&mut guard);
+                drop(sql);
+                return Ok(Err(rejection));
+            }
+        };
+        let flushed = flush(
+            &sql,
+            &self.env,
+            &self.epoch,
+            self.head,
+            &mut staged,
+            &guard.internal,
+            None,
+            None,
+        )
+        .and_then(|batch| {
+            sql.commit()?;
+            Ok(batch)
+        });
+        match flushed {
+            Ok(batch) => {
+                drop(guard);
+                self.publish(batch);
+                Ok(Ok(value))
+            }
+            Err(error) => {
+                staged.rollback(&mut guard);
+                Err(error)
+            }
+        }
+    }
+
+    fn publish(&mut self, batch: CommitBatch) {
+        if batch.events.is_empty() {
+            return;
+        }
+        self.head = batch.head;
+        self.head_shared.store(batch.head, Ordering::Release);
+        let _ = self.events.send(Arc::new(batch));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush(
+    sql: &Connection,
+    env: &str,
+    epoch: &str,
+    head: u64,
+    staged: &mut Staged,
+    internal: &InternalState,
+    receipt: Option<&mut v1::Receipt>,
+    request_id: Option<&str>,
+) -> Result<CommitBatch, DaemonError> {
+    let mut cursor = head;
+    let mut events = Vec::with_capacity(staged.events.len() + 1);
+    let mut changes: Vec<Change> = std::mem::take(&mut staged.events);
+    if let Some(receipt) = receipt {
+        let receipt_cursor = head + changes.len() as u64 + 1;
+        receipt.committed_at = Some(v1::Cursor {
+            environment_id: env.to_owned(),
+            stream_epoch: epoch.to_owned(),
+            cursor: receipt_cursor,
+        });
+        changes.push(Change::Receipt(receipt.clone()));
+    }
+    for change in changes {
+        cursor += 1;
+        let (kind, id) = change_identity(&change);
+        let event = v1::Event {
+            event_id: format!("{epoch}:{cursor}"),
+            client_request_id: request_id.map(str::to_owned),
+            change: Some(change),
+        };
+        sql.execute(
+            "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                env,
+                epoch,
+                cursor as i64,
+                event.event_id,
+                kind,
+                id,
+                event.client_request_id,
+                event.encode_to_vec()
+            ],
+        )?;
+        events.push((cursor, event));
+    }
+    for write in staged.writes.drain(..) {
+        persist_row(sql, &write, cursor)?;
+    }
+    if staged.internal_backup.is_some() {
+        sql.execute(
+            "INSERT INTO state_snapshots (key, cursor, body) VALUES (?1, ?2, ?3)
+             ON CONFLICT (key) DO UPDATE SET cursor = excluded.cursor, body = excluded.body",
+            params![
+                INTERNAL_SNAPSHOT_KEY,
+                cursor as i64,
+                serde_json::to_string(internal)?
+            ],
+        )?;
+    }
+    for intent in staged.outbox.drain(..) {
+        sql.execute(
+            "INSERT OR IGNORE INTO outbox (intent_key, kind, payload, state, created_cursor) VALUES (?1, ?2, ?3, 'pending', ?4)",
+            params![intent.key, intent.kind, intent.payload, cursor as i64],
+        )?;
+    }
+    Ok(CommitBatch {
+        events,
+        head: cursor,
+    })
+}
+
+fn persist_row(sql: &Connection, write: &RowWrite, cursor: u64) -> Result<(), DaemonError> {
+    match (write.kind, &write.body) {
+        ("recovery_batches", Some(body)) => {
+            let batch = v1::RecoveryBatch::decode(body.as_slice())?;
+            sql.execute(
+                "INSERT INTO recovery_batches (recovery_id, revision, body) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (recovery_id) DO UPDATE SET revision = excluded.revision, body = excluded.body",
+                params![write.key, batch.revision as i64, body],
+            )?;
+        }
+        ("recovery_leads", Some(body)) => {
+            let lead = v1::RecoveryLeadEntry::decode(body.as_slice())?;
+            sql.execute(
+                "INSERT INTO recovery_leads (recovery_id, lead_id, unresolved, body) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (recovery_id, lead_id) DO UPDATE SET unresolved = excluded.unresolved, body = excluded.body",
+                params![lead.recovery_id, lead.lead_id, lead.unresolved, body],
+            )?;
+        }
+        ("recovery_batches" | "recovery_leads", None) => {
+            return Err(DaemonError::Invalid(
+                "recovery records are retained, never deleted".into(),
+            ));
+        }
+        (kind, Some(body)) => {
+            sql.execute(
+                "INSERT INTO entities (kind, id, body, updated_cursor) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (kind, id) DO UPDATE SET body = excluded.body, updated_cursor = excluded.updated_cursor",
+                params![kind, write.key, body, cursor as i64],
+            )?;
+        }
+        (kind, None) => {
+            sql.execute(
+                "DELETE FROM entities WHERE kind = ?1 AND id = ?2",
+                params![kind, write.key],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn replay_receipt(
+    conn: &Connection,
+    env: &str,
+    envelope: &CommandEnvelope,
+) -> Result<Option<v1::Receipt>, DaemonError> {
+    let row: Option<(String, Vec<u8>, Vec<u8>)> = conn
+        .query_row(
+            "SELECT method, request, receipt FROM receipts WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3",
+            params![envelope.actor, env, envelope.request_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((method, request, receipt)) = row else {
+        return Ok(None);
+    };
+    if method == envelope.method && request == envelope.request {
+        return Ok(Some(v1::Receipt::decode(receipt.as_slice())?));
+    }
+    Ok(Some(v1::Receipt {
+        client_request_id: envelope.request_id.clone(),
+        target: envelope.target.clone(),
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        issue: Some(issue(v1::IssueCode::IdempotencyConflict).into_issue()),
+        ..Default::default()
+    }))
+}
+
+fn configure(conn: &Connection) -> Result<(), DaemonError> {
+    let mode: String =
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(DaemonError::Invalid(format!(
+            "SQLite refused WAL journal mode ({mode})"
+        )));
+    }
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(())
+}
+
+fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)",
+    )?;
+    for (version, sql) in MIGRATIONS {
+        let shipped = digest_hex(&[sql.as_bytes()]);
+        let recorded: Option<String> = conn
+            .query_row(
+                "SELECT checksum FROM schema_migrations WHERE version = ?1",
+                params![version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match recorded {
+            Some(recorded) if recorded != shipped => {
+                return Err(DaemonError::MigrationChecksum {
+                    version: *version,
+                    recorded,
+                    shipped,
+                });
+            }
+            Some(_) => {}
+            None => {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute_batch(sql)?;
+                tx.execute(
+                    "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
+                    params![version, shipped, Utc::now().to_rfc3339()],
+                )?;
+                tx.commit()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> {
+    let mut state = DaemonState::default();
+    {
+        let mut stmt = conn.prepare("SELECT kind, body FROM entities ORDER BY kind, id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(0)?;
+            let body: Vec<u8> = row.get(1)?;
+            state.tables.load_row(&kind, &body)?;
+        }
+    }
+    {
+        let mut stmt = conn.prepare("SELECT body FROM recovery_batches ORDER BY recovery_id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let body: Vec<u8> = row.get(0)?;
+            state.tables.load_row("recovery_batches", &body)?;
+        }
+    }
+    {
+        let mut stmt =
+            conn.prepare("SELECT body FROM recovery_leads ORDER BY recovery_id, lead_id")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let body: Vec<u8> = row.get(0)?;
+            state.tables.load_row("recovery_leads", &body)?;
+        }
+    }
+    let internal: Option<String> = conn
+        .query_row(
+            "SELECT body FROM state_snapshots WHERE key = ?1",
+            params![INTERNAL_SNAPSHOT_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(body) = internal {
+        state.internal = serde_json::from_str(&body)?;
+    }
+    Ok(state)
+}
+
+pub(crate) struct Store {
+    pub env: String,
+    pub epoch: String,
+    pub path: PathBuf,
+    pub state: Arc<RwLock<DaemonState>>,
+    pub events: broadcast::Sender<Arc<CommitBatch>>,
+    head: Arc<AtomicU64>,
+    mailbox: Mutex<Option<mpsc::Sender<Job>>>,
+    reader: Arc<Mutex<Connection>>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+pub(crate) struct OpenOptions<'a> {
+    pub state_dir: &'a Path,
+    pub environment_id: Option<&'a str>,
+    pub clock: Arc<dyn crate::clock::Clock>,
+}
+
+impl Store {
+    /// Opens (or creates) the state database, checks migrations and machine identity, loads the
+    /// projection and lets `prepare` run synchronous host writes (recovery, seeding) before serving.
+    pub(crate) fn open(
+        options: OpenOptions<'_>,
+        prepare: impl FnOnce(&mut Writer) -> Result<(), DaemonError>,
+    ) -> Result<Self, DaemonError> {
+        std::fs::create_dir_all(options.state_dir)?;
+        let path = options.state_dir.join(DATABASE_FILE);
+        let mut conn = Connection::open(&path)?;
+        configure(&conn)?;
+        migrate(&mut conn)?;
+        let existing: Option<(String, String)> = conn
+            .query_row(
+                "SELECT environment_id, stream_epoch FROM environment WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let (env, epoch) = match existing {
+            Some((found, epoch)) => {
+                if let Some(expected) = options.environment_id
+                    && expected != found
+                {
+                    return Err(DaemonError::IdentityMismatch {
+                        expected: expected.to_owned(),
+                        found,
+                    });
+                }
+                (found, epoch)
+            }
+            None => {
+                let env = options
+                    .environment_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("env-{}", uuid::Uuid::now_v7()));
+                let epoch = uuid::Uuid::now_v7().to_string();
+                conn.execute(
+                    "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+                    params![env, epoch, Utc::now().to_rfc3339()],
+                )?;
+                (env, epoch)
+            }
+        };
+        let head: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(cursor), 0) FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2",
+            params![env, epoch],
+            |row| row.get(0),
+        )?;
+        let head = head as u64;
+        let state = Arc::new(RwLock::new(load_state(&conn)?));
+        let head_shared = Arc::new(AtomicU64::new(head));
+        let (events, _) = broadcast::channel(EVENT_FANOUT_DEPTH);
+        let mut writer = Writer {
+            conn,
+            state: state.clone(),
+            env: env.clone(),
+            epoch: epoch.clone(),
+            head,
+            head_shared: head_shared.clone(),
+            events: events.clone(),
+            clock: options.clock,
+        };
+        prepare(&mut writer)?;
+
+        let reader = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        reader.busy_timeout(std::time::Duration::from_secs(5))?;
+
+        let (mailbox, mut jobs) = mpsc::channel::<Job>(MAILBOX_DEPTH);
+        let thread = std::thread::Builder::new()
+            .name(format!("akortd-writer-{env}"))
+            .spawn(move || {
+                while let Some(job) = jobs.blocking_recv() {
+                    job(&mut writer);
+                }
+            })?;
+        Ok(Self {
+            env,
+            epoch,
+            path,
+            state,
+            events,
+            head: head_shared,
+            mailbox: Mutex::new(Some(mailbox)),
+            reader: Arc::new(Mutex::new(reader)),
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    pub fn head(&self) -> u64 {
+        self.head.load(Ordering::Acquire)
+    }
+
+    pub async fn run<R: Send + 'static>(
+        &self,
+        job: impl FnOnce(&mut Writer) -> R + Send + 'static,
+    ) -> Result<R, DaemonError> {
+        let sender = self
+            .mailbox
+            .lock()
+            .clone()
+            .ok_or(DaemonError::WriterStopped)?;
+        let (reply, response) = oneshot::channel();
+        sender
+            .send(Box::new(move |writer: &mut Writer| {
+                let _ = reply.send(job(writer));
+            }))
+            .await
+            .map_err(|_| DaemonError::WriterStopped)?;
+        response.await.map_err(|_| DaemonError::WriterStopped)
+    }
+
+    pub async fn read_sql<R: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<R, DaemonError> + Send + 'static,
+    ) -> Result<R, DaemonError> {
+        let reader = self.reader.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = reader.lock();
+            read(&conn)
+        })
+        .await
+        .map_err(|error| DaemonError::Invalid(format!("reader task failed: {error}")))?
+    }
+
+    /// Stops accepting jobs and waits for the writer to drain; idempotent.
+    pub fn shutdown(&self) {
+        self.mailbox.lock().take();
+        if let Some(thread) = self.thread.lock().take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Runs a decision against a detached projection backed by a throwaway in-memory ledger.
+pub(crate) fn run_detached<R>(
+    state: &mut DaemonState,
+    env: &str,
+    now: DateTime<Utc>,
+    decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection>,
+) -> Result<Result<R, crate::error::Rejection>, DaemonError> {
+    let mut conn = Connection::open_in_memory()?;
+    migrate(&mut conn)?;
+    let mut tx = Tx {
+        state,
+        sql: &conn,
+        now,
+        env,
+        actor: "host",
+        device: "host",
+        request_id: None,
+        next_cursor: 1,
+        undo: Vec::new(),
+        writes: Vec::new(),
+        events: Vec::new(),
+        outbox: Vec::new(),
+        internal_backup: None,
+    };
+    let result = decide(&mut tx);
+    let mut staged = tx.into_staged();
+    if result.is_err() {
+        staged.rollback(state);
+    }
+    Ok(result)
+}
+
+pub fn lookup_receipt(
+    conn: &Connection,
+    actor: &str,
+    env: &str,
+    request_id: &str,
+) -> Result<Option<v1::Receipt>, DaemonError> {
+    let body: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT receipt FROM receipts WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3",
+            params![actor, env, request_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    body.map(|body| v1::Receipt::decode(body.as_slice()).map_err(DaemonError::from))
+        .transpose()
+}
+
+pub fn read_events(
+    conn: &Connection,
+    env: &str,
+    epoch: &str,
+    after: u64,
+    through: u64,
+    limit: usize,
+) -> Result<Vec<(u64, v1::Event)>, DaemonError> {
+    let mut stmt = conn.prepare(
+        "SELECT cursor, body FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2 AND cursor > ?3 AND cursor <= ?4 ORDER BY cursor LIMIT ?5",
+    )?;
+    let mut rows = stmt.query(params![
+        env,
+        epoch,
+        after as i64,
+        through as i64,
+        limit as i64
+    ])?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        let cursor: i64 = row.get(0)?;
+        let body: Vec<u8> = row.get(1)?;
+        events.push((cursor as u64, v1::Event::decode(body.as_slice())?));
+    }
+    Ok(events)
+}

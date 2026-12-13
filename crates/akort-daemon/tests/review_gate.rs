@@ -1,0 +1,272 @@
+mod common;
+
+use akort_daemon::fixture::ids;
+use akort_daemon::v1;
+use akort_daemon::v1::IssueCode;
+use common::*;
+
+fn land(daemon: &akort_daemon::AkortDaemon) -> v1::LandLaneRequest {
+    v1::LandLaneRequest {
+        meta: meta(
+            node(ids::LANE_MAP_VIEW),
+            node_revision(daemon, ids::LANE_MAP_VIEW),
+        ),
+        head_sha: ids::HEAD_248.into(),
+        attestation_ref: None,
+    }
+}
+
+fn gate(daemon: &akort_daemon::AkortDaemon) -> v1::LaneGate {
+    daemon.read(|s| {
+        akort_daemon::plan_engine::lane_gate(s, ids::ENV_LOCAL, &node(ids::LANE_MAP_VIEW))
+            .expect("gate")
+    })
+}
+
+#[tokio::test]
+async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
+    let dir = TestDir::new("triage");
+    let daemon = open_seeded(&dir, clock());
+
+    let initial = gate(&daemon);
+    assert!(!initial.eligible);
+    assert_eq!(
+        initial.blocker_count, 3,
+        "two untriaged follow-ups plus the failing replay check"
+    );
+
+    let blocked = daemon.submit(&owner(), land(&daemon)).await.expect("land");
+    assert_rejected(&blocked, IssueCode::GateBlocked);
+    assert_eq!(blocker_count(&blocked), 2);
+    assert_eq!(
+        blocked
+            .issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| b.kind.as_str()),
+        Some("lane_triage")
+    );
+    let done = daemon
+        .submit(
+            &owner(),
+            v1::MarkDoneRequest {
+                meta: meta(node(ids::LANE_MAP_VIEW), 1),
+            },
+        )
+        .await
+        .expect("mark done");
+    assert_rejected(&done, IssueCode::GateBlocked);
+    assert_eq!(blocker_count(&done), 2);
+
+    // A typed review submission materializes untriaged findings; an untyped follow-up is rejected.
+    let untyped = daemon
+        .submit(
+            &owner(),
+            v1::ReviewSubmitRequest {
+                meta: meta(node(ids::LANE_LOCATION_STREAM), 1),
+                reviewed_sha: "e0f1a2b".into(),
+                review_slot_id: "slot-location".into(),
+                review_generation: 1,
+                verdict: Some(v1::ReviewVerdict {
+                    verdict: Some(v1::Verdict::Approve as i32),
+                    blocking_findings: vec![],
+                    follow_ups: vec![v1::FollowUp {
+                        kind: None,
+                        summary: "prose only".into(),
+                        affected_node_id: ids::LANE_LOCATION_STREAM.into(),
+                        evidence_ref: None,
+                    }],
+                    batch_ref: None,
+                }),
+            },
+        )
+        .await
+        .expect("untyped");
+    assert_rejected(&untyped, IssueCode::InvalidArgument);
+    let typed = daemon
+        .submit(
+            &owner(),
+            v1::ReviewSubmitRequest {
+                meta: meta(node(ids::LANE_LOCATION_STREAM), 1),
+                reviewed_sha: "e0f1a2b".into(),
+                review_slot_id: "slot-location".into(),
+                review_generation: 1,
+                verdict: Some(v1::ReviewVerdict {
+                    verdict: Some(v1::Verdict::Approve as i32),
+                    blocking_findings: vec![],
+                    follow_ups: vec![v1::FollowUp {
+                        kind: Some(v1::FollowUpKind::Invariant as i32),
+                        summary: "Stream offsets stay monotonic".into(),
+                        affected_node_id: ids::LANE_LOCATION_STREAM.into(),
+                        evidence_ref: None,
+                    }],
+                    batch_ref: None,
+                }),
+            },
+        )
+        .await
+        .expect("typed");
+    assert_accepted(&typed);
+    let materialized =
+        daemon.read(|s| akort_daemon::plan_engine::untriaged(s, ids::LANE_LOCATION_STREAM).len());
+    assert_eq!(materialized, 1);
+    assert_eq!(
+        gate(&daemon).blocker_count,
+        3,
+        "another lane's review leaves this gate unchanged"
+    );
+
+    // Deferred needs actor, reason and revisit condition.
+    let missing_reason = daemon
+        .submit(
+            &owner(),
+            v1::TriageFindingRequest {
+                meta: meta(entity(ids::FINDING_RECONNECT_TIMER), 1),
+                disposition: Some(v1::TriageDisposition::Deferred as i32),
+                reason: None,
+                revisit_when: Some("after GA".into()),
+                assignee: None,
+                prerequisite: None,
+            },
+        )
+        .await
+        .expect("missing reason");
+    assert_rejected(&missing_reason, IssueCode::InvalidArgument);
+    let deferred = daemon
+        .submit(
+            &owner(),
+            v1::TriageFindingRequest {
+                meta: meta(
+                    entity(ids::FINDING_RECONNECT_TIMER),
+                    finding_revision(&daemon, ids::FINDING_RECONNECT_TIMER),
+                ),
+                disposition: Some(v1::TriageDisposition::Deferred as i32),
+                reason: Some("flap guard ships with the reconnect rewrite".into()),
+                revisit_when: Some("reconnect rewrite lands".into()),
+                assignee: None,
+                prerequisite: None,
+            },
+        )
+        .await
+        .expect("defer");
+    assert_accepted(&deferred);
+    let one_left = daemon.submit(&owner(), land(&daemon)).await.expect("land");
+    assert_rejected(&one_left, IssueCode::GateBlocked);
+    assert_eq!(
+        blocker_count(&one_left),
+        1,
+        "disposing one leaves one blocker"
+    );
+
+    // Hotfix disposition spawns a linked hotfix node that must finish before landing.
+    let hotfix = daemon
+        .submit(
+            &owner(),
+            v1::TriageFindingRequest {
+                meta: meta(
+                    entity(ids::FINDING_REPLAY_GPS),
+                    finding_revision(&daemon, ids::FINDING_REPLAY_GPS),
+                ),
+                disposition: Some(v1::TriageDisposition::HotfixSpawned as i32),
+                reason: None,
+                revisit_when: None,
+                assignee: Some(ids::AGENT_REPLAY_TESTS.into()),
+                prerequisite: None,
+            },
+        )
+        .await
+        .expect("hotfix");
+    assert_accepted(&hotfix);
+    let hotfix_id = daemon
+        .read(|s| {
+            s.get::<v1::Finding>(ids::FINDING_REPLAY_GPS)
+                .and_then(|f| f.prerequisite.clone())
+        })
+        .expect("hotfix prerequisite")
+        .id;
+    let prerequisite = daemon.submit(&owner(), land(&daemon)).await.expect("land");
+    assert_rejected(&prerequisite, IssueCode::GateBlocked);
+    assert_eq!(
+        prerequisite
+            .issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| b.kind.as_str()),
+        Some("lane_blockers")
+    );
+    let hotfix_done = daemon
+        .submit(
+            &owner(),
+            v1::MarkDoneRequest {
+                meta: meta(node(&hotfix_id), node_revision(&daemon, &hotfix_id)),
+            },
+        )
+        .await
+        .expect("hotfix done");
+    assert_accepted(&hotfix_done);
+
+    // Triage is clear; the failing check alone still prevents landing.
+    let check_blocked = daemon.submit(&owner(), land(&daemon)).await.expect("land");
+    assert_rejected(&check_blocked, IssueCode::GateBlocked);
+    assert_eq!(blocker_count(&check_blocked), 1);
+    let blockers = daemon.read(|s| {
+        akort_daemon::plan_engine::lane_blockers(
+            s,
+            ids::ENV_LOCAL,
+            ids::LANE_MAP_VIEW,
+            Some(ids::HEAD_248),
+        )
+    });
+    assert_eq!(
+        blockers
+            .iter()
+            .map(|b| b.reason_code.as_str())
+            .collect::<Vec<_>>(),
+        ["check_not_green"]
+    );
+
+    // A stale head never lands.
+    let stale = daemon
+        .submit(
+            &owner(),
+            v1::LandLaneRequest {
+                meta: meta(
+                    node(ids::LANE_MAP_VIEW),
+                    node_revision(&daemon, ids::LANE_MAP_VIEW),
+                ),
+                head_sha: "0000000".into(),
+                attestation_ref: None,
+            },
+        )
+        .await
+        .expect("stale land");
+    assert_rejected(&stale, IssueCode::GateBlocked);
+
+    daemon
+        .observe_check(
+            ids::PR_248,
+            "replay_keeps_marker",
+            ids::HEAD_248,
+            v1::CheckStatus::Success,
+        )
+        .await
+        .expect("check green");
+    assert!(gate(&daemon).eligible);
+    let landed = daemon.submit(&owner(), land(&daemon)).await.expect("land");
+    assert_eq!(phase(&landed), v1::ReceiptPhase::Accepted);
+    let stages = daemon.read(|s| {
+        s.tables
+            .landing_stages
+            .values()
+            .filter(|stage| stage.lane_id == ids::LANE_MAP_VIEW && stage.head_sha == ids::HEAD_248)
+            .count()
+    });
+    assert_eq!(stages, 3, "verify, merge and cleanup tracked independently");
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE intent_key = 'land:atlas-app:248:b21a4dc'"
+        ),
+        1
+    );
+}

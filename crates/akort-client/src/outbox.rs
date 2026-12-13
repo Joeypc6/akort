@@ -1,0 +1,110 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+
+use crate::client::Rpc;
+
+/// Binds local state to one environment, paired principal and device.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeviceScope {
+    pub environment_id: String,
+    pub principal_id: String,
+    pub device_id: String,
+}
+
+/// A pending intent persisted before transmission; `payload` is the prost-encoded request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingIntent {
+    pub client_request_id: String,
+    pub method: String,
+    pub payload: Vec<u8>,
+}
+
+/// A durable per-interest applied position on the environment cursor chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedCursor {
+    pub interest_id: String,
+    pub stream_epoch: String,
+    pub cursor: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalState {
+    pub cursors: BTreeMap<String, AppliedCursor>,
+    pub intents: BTreeMap<String, PendingIntent>,
+}
+
+/// One atomic local write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalBatch {
+    pub scope: DeviceScope,
+    pub put_cursors: Vec<AppliedCursor>,
+    pub put_intents: Vec<PendingIntent>,
+    pub remove_intents: Vec<String>,
+}
+
+impl LocalBatch {
+    pub fn new(scope: DeviceScope) -> Self {
+        Self {
+            scope,
+            put_cursors: Vec::new(),
+            put_intents: Vec::new(),
+            remove_intents: Vec::new(),
+        }
+    }
+}
+
+/// Device-local durability for applied cursors and the outbox; platforms supply their own.
+pub trait DeviceStorage: Send + Sync + 'static {
+    fn load(&self, scope: DeviceScope) -> Rpc<LocalState>;
+    fn commit(&self, batch: LocalBatch) -> Rpc<()>;
+}
+
+/// In-process storage for tests, Shadow demos and platforms without persistence.
+#[derive(Debug, Default, Clone)]
+pub struct MemoryDeviceStorage {
+    states: Arc<Mutex<BTreeMap<DeviceScope, LocalState>>>,
+    commits: Arc<Mutex<u64>>,
+}
+
+impl MemoryDeviceStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn commit_count(&self) -> u64 {
+        *self.commits.lock()
+    }
+
+    pub fn state(&self, scope: &DeviceScope) -> LocalState {
+        self.states.lock().get(scope).cloned().unwrap_or_default()
+    }
+}
+
+impl DeviceStorage for MemoryDeviceStorage {
+    fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
+        let state = self.state(&scope);
+        Box::pin(async move { Ok(state) })
+    }
+
+    fn commit(&self, batch: LocalBatch) -> Rpc<()> {
+        {
+            let mut states = self.states.lock();
+            let state = states.entry(batch.scope).or_default();
+            for cursor in batch.put_cursors {
+                state.cursors.insert(cursor.interest_id.clone(), cursor);
+            }
+            for intent in batch.put_intents {
+                state
+                    .intents
+                    .insert(intent.client_request_id.clone(), intent);
+            }
+            for id in batch.remove_intents {
+                state.intents.remove(&id);
+            }
+            *self.commits.lock() += 1;
+        }
+        Box::pin(async { Ok(()) })
+    }
+}

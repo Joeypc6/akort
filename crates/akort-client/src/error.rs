@@ -1,0 +1,60 @@
+use akort_proto::ConversionError;
+
+/// Transport, authorization, protocol, page-cut and storage failures; rejections and provider errors stay in generated messages.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ClientError {
+    #[error("transport: {0}")]
+    Transport(String),
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+    #[error("incompatible protocol: {0}")]
+    IncompatibleProtocol(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("invalid page cut: {0}")]
+    InvalidPageCut(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error("device storage: {0}")]
+    DeviceStorage(String),
+    #[error("stream closed")]
+    Closed,
+}
+
+impl ClientError {
+    /// True when the outcome of a sent command is unknown and must be reconciled by receipt.
+    pub fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_) | Self::Closed)
+    }
+}
+
+impl From<tonic::Status> for ClientError {
+    fn from(status: tonic::Status) -> Self {
+        use tonic::Code;
+        let message = status.message().to_owned();
+        match status.code() {
+            Code::Unauthenticated | Code::PermissionDenied => Self::Unauthorized(message),
+            Code::Unimplemented => Self::IncompatibleProtocol(message),
+            Code::InvalidArgument | Code::OutOfRange => Self::InvalidArgument(message),
+            Code::FailedPrecondition => Self::InvalidPageCut(message),
+            Code::NotFound => Self::NotFound(message),
+            Code::AlreadyExists | Code::Aborted => Self::Conflict(message),
+            Code::Ok
+            | Code::Cancelled
+            | Code::Unknown
+            | Code::DeadlineExceeded
+            | Code::ResourceExhausted
+            | Code::Internal
+            | Code::Unavailable
+            | Code::DataLoss => Self::Transport(format!("{:?}: {message}", status.code())),
+        }
+    }
+}
+
+impl From<ConversionError> for ClientError {
+    fn from(error: ConversionError) -> Self {
+        Self::InvalidArgument(error.to_string())
+    }
+}

@@ -1,0 +1,259 @@
+//! The in-memory projection. Every row is a generated `akort.v1` message (or a small internal
+//! prost record) persisted in SQLite and rebuilt on open; `InternalState` holds host-only policy state.
+
+use std::collections::BTreeMap;
+
+use akort_proto::v1;
+use akort_proto::v1::event::Change;
+use serde::{Deserialize, Serialize};
+
+use crate::error::DaemonError;
+
+/// Capability matrix row: one effective capability for a (harness, model) pair.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct CapabilityRow {
+    #[prost(string, tag = "1")]
+    pub key: String,
+    #[prost(string, tag = "2")]
+    pub harness_key: String,
+    #[prost(string, tag = "3")]
+    pub model_key: String,
+    #[prost(message, optional, tag = "4")]
+    pub capability: Option<v1::Capability>,
+}
+
+pub trait Entity: prost::Message + Default + Clone + Send + Sync + 'static {
+    const KIND: &'static str;
+    fn key(&self) -> String;
+    fn table(tables: &Tables) -> &BTreeMap<String, Self>;
+    fn table_mut(tables: &mut Tables) -> &mut BTreeMap<String, Self>;
+    fn change(&self) -> Option<Change> {
+        None
+    }
+}
+
+pub fn ref_id(value: &Option<v1::Ref>) -> String {
+    value.as_ref().map(|r| r.id.clone()).unwrap_or_default()
+}
+
+macro_rules! tables {
+    ($($field:ident : $ty:ty => $kind:literal, |$v:ident| $key:expr $(, change $variant:ident)? ;)*) => {
+        #[derive(Debug, Default, Clone)]
+        pub struct Tables {
+            $(pub $field: BTreeMap<String, $ty>,)*
+        }
+
+        $(
+            impl Entity for $ty {
+                const KIND: &'static str = $kind;
+                fn key(&self) -> String {
+                    let $v = self;
+                    $key
+                }
+                fn table(tables: &Tables) -> &BTreeMap<String, Self> {
+                    &tables.$field
+                }
+                fn table_mut(tables: &mut Tables) -> &mut BTreeMap<String, Self> {
+                    &mut tables.$field
+                }
+                $(fn change(&self) -> Option<Change> {
+                    Some(Change::$variant(self.clone()))
+                })?
+            }
+        )*
+
+        impl Tables {
+            pub(crate) fn load_row(&mut self, kind: &str, body: &[u8]) -> Result<(), DaemonError> {
+                match kind {
+                    $($kind => {
+                        let value = <$ty as prost::Message>::decode(body)?;
+                        self.$field.insert(value.key(), value);
+                    })*
+                    other => {
+                        return Err(DaemonError::Invalid(format!("unknown entity kind {other}")));
+                    }
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+tables! {
+    agents: v1::Agent => "agents", |v| ref_id(&v.r#ref), change Agent;
+    missions: v1::Mission => "missions", |v| ref_id(&v.r#ref), change Mission;
+    waves: v1::Wave => "waves", |v| ref_id(&v.r#ref), change Wave;
+    queue_items: v1::QueueItem => "queue", |v| ref_id(&v.r#ref), change QueueItem;
+    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem;
+    requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest;
+    todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
+    projects: v1::Project => "projects", |v| ref_id(&v.r#ref);
+    tree_milestones: v1::Milestone => "tree_milestones", |v| ref_id(&v.r#ref);
+    watchers: v1::Watcher => "watchers", |v| ref_id(&v.r#ref);
+    plan_nodes: v1::PlanNode => "plan_nodes", |v| v.id.clone(), change PlanNode;
+    edges: v1::Edge => "edges", |v| ref_id(&v.r#ref);
+    findings: v1::Finding => "findings", |v| ref_id(&v.r#ref), change Finding;
+    milestones: v1::MilestoneSummary => "milestones", |v| ref_id(&v.r#ref);
+    file_locks: v1::FileLock => "file_locks", |v| ref_id(&v.r#ref);
+    landing_stages: v1::LandingStage => "landing_stages", |v| ref_id(&v.r#ref);
+    structural_changes: v1::StructuralChange => "structural_changes", |v| ref_id(&v.r#ref);
+    prs: v1::PullRequest => "prs", |v| ref_id(&v.r#ref);
+    pr_checks: v1::PrCheck => "pr_checks", |v| ref_id(&v.r#ref);
+    harnesses: v1::Harness => "harnesses", |v| v.harness_key.clone();
+    models: v1::Model => "models", |v| ref_id(&v.r#ref);
+    pools: v1::Pool => "pools", |v| v.pool_key.clone();
+    accounts: v1::Account => "accounts", |v| ref_id(&v.r#ref), change Account;
+    pins: v1::Pin => "pins", |v| v.agent_id.clone(), change Pin;
+    route_events: v1::RouteEvent => "route_events", |v| ref_id(&v.r#ref), change RouteEvent;
+    policies: v1::FallbackPolicy => "policies", |v| ref_id(&v.r#ref);
+    fallback_entries: v1::FallbackEntry => "fallback_entries", |v| ref_id(&v.r#ref);
+    capabilities: CapabilityRow => "capabilities", |v| v.key.clone();
+    roles: v1::Role => "roles", |v| v.role_key.clone();
+    quotas: v1::QuotaWindow => "quotas", |v| ref_id(&v.r#ref);
+    usage: v1::UsageSample => "usage", |v| ref_id(&v.r#ref);
+    environments: v1::Environment => "environments", |v| ref_id(&v.r#ref), change Environment;
+    routes: v1::ConnectionRoute => "routes", |v| ref_id(&v.r#ref);
+    devices: v1::Device => "devices", |v| ref_id(&v.r#ref);
+    leases: v1::Lease => "leases", |v| ref_id(&v.r#ref);
+    waiters: v1::Waiter => "waiters", |v| ref_id(&v.r#ref);
+    handoffs: v1::Handoff => "handoffs", |v| ref_id(&v.r#ref);
+    host_receipts: v1::HostReceipt => "host_receipts", |v| ref_id(&v.r#ref);
+    processes: v1::OwnedProcess => "processes", |v| ref_id(&v.r#ref);
+    recovery_batches: v1::RecoveryBatch => "recovery_batches", |v| v.recovery_id.clone(), change RecoveryBatch;
+    recovery_leads: v1::RecoveryLeadEntry => "recovery_leads", |v| format!("{}/{}", v.recovery_id, v.lead_id), change RecoveryLead;
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMeta {
+    pub mission_id: String,
+    pub turn_id: String,
+    pub explicit_stop: bool,
+    pub recovery_paused: bool,
+    pub failback_pending: bool,
+    pub policy_id: Option<String>,
+    pub route_ordinal: u64,
+    pub reconnect_attempts: u32,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attestation {
+    pub head_sha: String,
+    pub baseline_id: String,
+    pub passed: Option<bool>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeMeta {
+    pub mission_id: String,
+    pub done: bool,
+    pub repo_id: String,
+    pub attestation: Option<Attestation>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountMeta {
+    pub pool_key: String,
+    pub account_key: String,
+    pub aimd_window: u32,
+    pub aimd_capacity: u32,
+    pub launches_in_window: u32,
+    pub retry_after_until_ms: Option<i64>,
+    pub outage_since_ms: Option<i64>,
+    pub drain_request: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionMeta {
+    pub owner_epoch: u64,
+    pub owner_environment_id: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceMeta {
+    pub capacity: u32,
+    pub fence: u64,
+    pub waiter_seq: u64,
+}
+
+/// Host-only scheduler, plan and federation state persisted as one `state_snapshots` row per commit.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternalState {
+    pub seeded_atlas: bool,
+    pub sequence: u64,
+    pub agents: BTreeMap<String, AgentMeta>,
+    pub nodes: BTreeMap<String, NodeMeta>,
+    pub accounts: BTreeMap<String, AccountMeta>,
+    pub missions: BTreeMap<String, MissionMeta>,
+    pub review_slots: BTreeMap<String, u32>,
+    pub policy_active_ordinal: BTreeMap<String, u64>,
+    pub resources: BTreeMap<String, ResourceMeta>,
+    pub pairing_codes: BTreeMap<String, PairingCode>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingCode {
+    pub device_id: String,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DaemonState {
+    pub tables: Tables,
+    pub internal: InternalState,
+}
+
+impl DaemonState {
+    pub fn get<T: Entity>(&self, key: &str) -> Option<&T> {
+        T::table(&self.tables).get(key)
+    }
+
+    pub fn rows<T: Entity>(&self) -> &BTreeMap<String, T> {
+        T::table(&self.tables)
+    }
+
+    /// Agents in a mission tree counted once each, by state.
+    pub fn agent_counts(&self, mission_id: &str) -> v1::AgentCounts {
+        let mut counts = v1::AgentCounts::default();
+        for (id, agent) in &self.tables.agents {
+            let in_mission = self
+                .internal
+                .agents
+                .get(id)
+                .is_some_and(|meta| meta.mission_id == mission_id);
+            if !in_mission {
+                continue;
+            }
+            match agent.state.and_then(|s| v1::AgentState::try_from(s).ok()) {
+                Some(v1::AgentState::Running) => counts.running += 1,
+                Some(v1::AgentState::Waiting) => counts.waiting += 1,
+                Some(v1::AgentState::NeedsYou) => counts.needs_you += 1,
+                Some(v1::AgentState::Queued) => counts.queued += 1,
+                Some(v1::AgentState::Done) => counts.done += 1,
+                Some(v1::AgentState::Failed) => counts.failed += 1,
+                Some(v1::AgentState::Stopped) => counts.stopped += 1,
+                None => {}
+            }
+        }
+        counts
+    }
+}
+
+pub fn agent_state(agent: &v1::Agent) -> Option<v1::AgentState> {
+    agent.state.and_then(|s| v1::AgentState::try_from(s).ok())
+}
+
+pub fn account_status(account: &v1::Account) -> Option<v1::AccountLifecycleStatus> {
+    account
+        .status
+        .and_then(|s| v1::AccountLifecycleStatus::try_from(s).ok())
+}
+
+pub fn account_health(account: &v1::Account) -> Option<v1::AccountHealth> {
+    account
+        .health
+        .and_then(|s| v1::AccountHealth::try_from(s).ok())
+}
+
+pub fn account_entity_key(harness_key: &str, account_key: &str) -> String {
+    format!("{harness_key}/{account_key}")
+}

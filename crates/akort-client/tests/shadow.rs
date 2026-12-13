@@ -1,0 +1,2583 @@
+mod common;
+
+use std::collections::BTreeSet;
+
+use akort_client::shadow::atlas::*;
+use akort_client::{ClientError, ScenarioInput, v1};
+use common::*;
+
+macro_rules! walk {
+    ($client:expr, $method:ident, $request:expr, |$row:ident| $id:expr) => {{
+        let mut ids: Vec<String> = Vec::new();
+        let mut token = String::new();
+        let mut total;
+        let mut cut = None;
+        let mut pages = 0u32;
+        loop {
+            let mut request = $request;
+            request.window = window(3, &token);
+            let response = $client.$method(request).await.expect(stringify!($method));
+            let info = response.page.clone().expect("page info");
+            let at = response.at.clone().expect("at cursor");
+            assert!(
+                response.rows.len() <= 3,
+                "{} exceeded page size",
+                stringify!($method)
+            );
+            assert_eq!(
+                info.has_more,
+                !info.next_page_token.is_empty(),
+                "{}: token iff has_more",
+                stringify!($method)
+            );
+            if let Some(cut) = cut {
+                assert_eq!(
+                    cut,
+                    at.cursor,
+                    "{}: continuation left its cut",
+                    stringify!($method)
+                );
+            }
+            cut = Some(at.cursor);
+            total = info.total_count_hint;
+            for $row in &response.rows {
+                ids.push($id);
+            }
+            pages += 1;
+            if !info.has_more {
+                break;
+            }
+            token = info.next_page_token;
+        }
+        let unique: BTreeSet<&String> = ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "{}: duplicate rows across pages",
+            stringify!($method)
+        );
+        assert_eq!(
+            Some(ids.len() as u64),
+            total,
+            "{}: rows vs total_count_hint",
+            stringify!($method)
+        );
+        assert!(pages as usize >= ids.len().div_ceil(3).max(1));
+        ids
+    }};
+}
+
+fn rid(r: &Option<v1::Ref>) -> String {
+    r.as_ref().map(|r| r.id.clone()).unwrap_or_default()
+}
+
+#[tokio::test]
+#[allow(clippy::field_reassign_with_default)]
+async fn cursor_pagination_covers_every_collection() {
+    let (c, _controls) = shadow();
+    let thread = |t: &str| {
+        let mut w = window(3, "").unwrap();
+        w.target.as_mut().unwrap().thread_id = Some(t.to_owned());
+        w
+    };
+    assert_eq!(
+        walk!(c, list_projects, v1::ListProjectsRequest::default(), |r| {
+            rid(&r.r#ref)
+        })
+        .len(),
+        2
+    );
+    walk!(c, list_imports, v1::ListImportsRequest::default(), |r| rid(
+        &r.r#ref
+    ));
+    walk!(
+        c,
+        list_import_items,
+        v1::ListImportItemsRequest::default(),
+        |r| rid(&r.r#ref)
+    );
+    assert_eq!(
+        walk!(c, list_missions, v1::ListMissionsRequest::default(), |r| {
+            rid(&r.r#ref)
+        })
+        .len(),
+        4
+    );
+    assert_eq!(
+        walk!(c, list_waves, v1::ListWavesRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        3
+    );
+    let transcript = walk!(
+        c,
+        list_transcript,
+        v1::ListTranscriptRequest::default(),
+        |r| rid(&r.r#ref)
+    );
+    assert!(transcript.len() > 100);
+    assert_eq!(
+        walk!(c, list_markers, v1::ListMarkersRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        3
+    );
+    assert_eq!(
+        walk!(c, list_queue, v1::ListQueueRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(c, list_stages, v1::ListStagesRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        6
+    );
+    let build = format!("stage-{MISSION_LIVE}-build");
+    assert_eq!(
+        walk!(
+            c,
+            list_checks,
+            v1::ListChecksRequest {
+                window: None,
+                stage_id: build.clone()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        6
+    );
+    assert_eq!(
+        walk!(c, list_todos, v1::ListTodosRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        3
+    );
+    assert_eq!(
+        walk!(c, list_requests, v1::ListRequestsRequest::default(), |r| {
+            rid(&r.r#ref)
+        })
+        .len(),
+        2
+    );
+    let gate_ref = v1::Ref {
+        kind: "lane_gate".into(),
+        id: NODE_MAP_VIEW.into(),
+        revision: 0,
+        environment_id: ENV_LOCAL.into(),
+    };
+    assert_eq!(
+        walk!(
+            c,
+            list_blockers,
+            v1::ListBlockersRequest {
+                window: None,
+                blockers: Some(gate_ref.clone())
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        3
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_artifacts,
+            v1::ListArtifactsRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    let body = v1::Ref {
+        kind: "message".into(),
+        id: "body-queue-001".into(),
+        revision: 1,
+        environment_id: ENV_LOCAL.into(),
+    };
+    assert_eq!(
+        walk!(
+            c,
+            list_chunks,
+            v1::ListChunksRequest {
+                window: None,
+                source: Some(body.clone())
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        1
+    );
+    let subtree = walk!(
+        c,
+        list_subtree,
+        v1::ListSubtreeRequest {
+            window: None,
+            root_id: AGENT_COORDINATOR.into(),
+            min_depth: 0,
+            max_depth: 0
+        },
+        |r| rid(&r.r#ref)
+    );
+    assert_eq!(subtree.len() as u64, LIVE_COURIER_AGENT_COUNT);
+    assert_eq!(
+        walk!(
+            c,
+            list_ancestors,
+            v1::ListAncestorsRequest {
+                window: None,
+                agent_id: AGENT_OFFLINE_SUITE.into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_folded_milestones,
+            v1::ListFoldedMilestonesRequest {
+                window: None,
+                root_id: AGENT_COORDINATOR.into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_wave_members,
+            v1::ListWaveMembersRequest {
+                window: None,
+                wave_id: WAVE_03.into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        6
+    );
+    assert_eq!(
+        walk!(c, list_watchers, v1::ListWatchersRequest::default(), |r| {
+            rid(&r.r#ref)
+        })
+        .len(),
+        1
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_watcher_runs,
+            v1::ListWatcherRunsRequest {
+                window: None,
+                watcher_id: "watcher-prs".into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_processes,
+            v1::ListProcessesRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_logs,
+            v1::ListLogsRequest {
+                window: None,
+                process_id: "proc-map-view-cargo".into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        1
+    );
+    walk!(
+        c,
+        list_recovery_batches,
+        v1::ListRecoveryBatchesRequest::default(),
+        |r| r.recovery_id.clone()
+    );
+    assert_eq!(
+        walk!(c, list_nodes, v1::ListNodesRequest::default(), |r| r
+            .id
+            .clone())
+        .len(),
+        7
+    );
+    assert_eq!(
+        walk!(c, list_edges, v1::ListEdgesRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        6
+    );
+    assert_eq!(
+        walk!(c, list_delta, v1::ListDeltaRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        1
+    );
+    assert_eq!(
+        walk!(c, list_findings, v1::ListFindingsRequest::default(), |r| {
+            rid(&r.r#ref)
+        })
+        .len(),
+        5
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_milestones,
+            v1::ListMilestonesRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_milestone_range,
+            v1::ListMilestoneRangeRequest {
+                window: None,
+                milestone_id: MILESTONE_01.into(),
+                from_ordinal: 0,
+                to_ordinal: 0
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        18
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_file_locks,
+            v1::ListFileLocksRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_contracts,
+            v1::ListContractsRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        6
+    );
+    walk!(
+        c,
+        list_landing_stages,
+        v1::ListLandingStagesRequest::default(),
+        |r| rid(&r.r#ref)
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_prs,
+            v1::ListPrsRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        4
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_pr_checks,
+            v1::ListPrChecksRequest {
+                window: None,
+                pr_id: PR_248.into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        8
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_review_guide,
+            v1::ListReviewGuideRequest {
+                window: None,
+                pr_id: PR_248.into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_threads,
+            v1::ListThreadsRequest {
+                window: None,
+                pr_id: PR_193.into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_changes,
+            v1::ListChangesRequest {
+                window: None,
+                pr_id: PR_248.into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_hunks,
+            v1::ListHunksRequest {
+                window: None,
+                file_id: "change-248-map".into()
+            },
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        1
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_harnesses,
+            v1::ListHarnessesRequest::default(),
+            |r| r.harness_key.clone()
+        )
+        .len(),
+        17
+    );
+    assert_eq!(
+        walk!(c, list_models, v1::ListModelsRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        6
+    );
+    assert_eq!(
+        walk!(c, list_pools, v1::ListPoolsRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        4
+    );
+    assert_eq!(
+        walk!(c, list_accounts, v1::ListAccountsRequest::default(), |r| {
+            rid(&r.r#ref)
+        })
+        .len(),
+        7
+    );
+    assert_eq!(
+        walk!(c, list_pins, v1::ListPinsRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        16
+    );
+    assert_eq!(
+        walk!(c, list_quotas, v1::ListQuotasRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        5
+    );
+    assert_eq!(
+        walk!(c, list_usage, v1::ListUsageRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        1
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_capabilities,
+            v1::ListCapabilitiesRequest {
+                harness_key: HARNESS_LOCAL_V1.into(),
+                ..Default::default()
+            },
+            |r| r.key.clone()
+        )
+        .len(),
+        8
+    );
+    assert_eq!(
+        walk!(c, list_policies, v1::ListPoliciesRequest::default(), |r| {
+            rid(&r.r#ref)
+        })
+        .len(),
+        1
+    );
+    walk!(
+        c,
+        list_fallback_entries,
+        v1::ListFallbackEntriesRequest {
+            window: None,
+            chain_id: "chain-codex-pool".into()
+        },
+        |r| rid(&r.r#ref)
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_route_history,
+            v1::ListRouteHistoryRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        2
+    );
+    assert_eq!(
+        walk!(c, list_roles, v1::ListRolesRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        6
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_mcp_servers,
+            v1::ListMcpServersRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        4
+    );
+    assert_eq!(
+        walk!(
+            c,
+            list_environments,
+            v1::ListEnvironmentsRequest::default(),
+            |r| rid(&r.r#ref)
+        )
+        .len(),
+        5
+    );
+    assert_eq!(
+        walk!(c, list_routes, v1::ListRoutesRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        8
+    );
+    assert_eq!(
+        walk!(c, list_devices, v1::ListDevicesRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        3
+    );
+    assert_eq!(
+        walk!(c, list_leases, v1::ListLeasesRequest::default(), |r| rid(
+            &r.r#ref
+        ))
+        .len(),
+        7
+    );
+    walk!(c, list_waiters, v1::ListWaitersRequest::default(), |r| rid(
+        &r.r#ref
+    ));
+    walk!(
+        c,
+        list_host_receipts,
+        v1::ListHostReceiptsRequest::default(),
+        |r| rid(&r.r#ref)
+    );
+    walk!(c, list_handoffs, v1::ListHandoffsRequest::default(), |r| {
+        rid(&r.r#ref)
+    });
+    let hits = walk!(
+        c,
+        search,
+        v1::SearchRequest {
+            query: "map".into(),
+            ..Default::default()
+        },
+        |r| format!("{:?}:{}", r.kind, rid(&r.r#ref))
+    );
+    assert!(hits.len() >= 4);
+
+    let first = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(thread(THREAD_COORDINATOR)),
+        })
+        .await
+        .unwrap();
+    let token = first.page.unwrap().next_page_token;
+    let mismatched = c
+        .list_queue(v1::ListQueueRequest {
+            window: window(3, &token),
+        })
+        .await;
+    assert!(matches!(mismatched, Err(ClientError::InvalidArgument(_))));
+    let mut stale = window(3, "").unwrap();
+    stale.at = Some(v1::Cursor {
+        environment_id: ENV_LOCAL.into(),
+        stream_epoch: "epoch-replaced".into(),
+        cursor: 1,
+    });
+    let expired = c
+        .list_missions(v1::ListMissionsRequest {
+            window: Some(stale),
+        })
+        .await;
+    assert!(matches!(expired, Err(ClientError::InvalidPageCut(_))));
+}
+
+#[tokio::test]
+async fn transcript_reads_backward_and_around_an_anchor() {
+    let (c, _controls) = shadow();
+    let mut w = window(10, "").unwrap();
+    w.target.as_mut().unwrap().thread_id = Some(THREAD_COORDINATOR.into());
+    w.direction = Some(v1::Direction::Backward as i32);
+    let latest = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(w.clone()),
+        })
+        .await
+        .unwrap();
+    let ordinals: Vec<u64> = latest.rows.iter().map(|r| r.ordinal).collect();
+    assert_eq!(ordinals.len(), 10);
+    assert!(
+        ordinals.windows(2).all(|p| p[0] < p[1]),
+        "page is ascending"
+    );
+    let older = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: latest.page.unwrap().next_page_token,
+                }),
+                ..w.clone()
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(older.rows.last().unwrap().ordinal + 1, ordinals[0]);
+
+    let mut around = w;
+    around.direction = Some(v1::Direction::Around as i32);
+    around.anchor_id = Some("ti-00050".into());
+    let middle = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(around),
+        })
+        .await
+        .unwrap();
+    let ordinals: Vec<u64> = middle.rows.iter().map(|r| r.ordinal).collect();
+    assert_eq!(ordinals, (45..55).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn atlas_fixture_matches_the_reviewed_scene() {
+    let (c, _controls) = shadow();
+    let visible = c
+        .list_subtree(v1::ListSubtreeRequest {
+            window: window(VISIBLE_TREE_ROWS, ""),
+            root_id: AGENT_COORDINATOR.into(),
+            min_depth: 0,
+            max_depth: 1,
+        })
+        .await
+        .unwrap();
+    let titles: Vec<&str> = visible.rows.iter().map(|a| a.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Coordinator",
+            "Location stream",
+            "Client",
+            "PR watch",
+            "Events",
+            "Map view",
+            "Replay tests",
+            "Route replay"
+        ]
+    );
+    let states: Vec<v1::AgentState> = visible.rows.iter().map(state).collect();
+    use v1::AgentState::*;
+    assert_eq!(
+        states,
+        [
+            Waiting, NeedsYou, Waiting, Waiting, Running, Running, Queued, Done
+        ]
+    );
+
+    let missions = c
+        .list_missions(v1::ListMissionsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let counts = |id: &str| {
+        missions
+            .iter()
+            .find(|m| rid(&m.r#ref) == id)
+            .unwrap()
+            .counts
+            .unwrap()
+    };
+    let live = counts(MISSION_LIVE);
+    let total = live.running
+        + live.waiting
+        + live.needs_you
+        + live.queued
+        + live.done
+        + live.failed
+        + live.stopped;
+    assert_eq!(total, LIVE_COURIER_AGENT_COUNT);
+    assert_eq!(total - u64::from(VISIBLE_TREE_ROWS), 118);
+    assert_eq!((live.running, live.waiting), (18, 6));
+    assert_eq!(
+        (
+            counts(MISSION_SEARCH).running,
+            counts(MISSION_SEARCH).waiting
+        ),
+        (4, 1)
+    );
+    assert_eq!(counts(MISSION_IMPORT).waiting, 3);
+    assert_eq!(counts(MISSION_USAGE).running, 2);
+    assert_eq!(
+        missions
+            .iter()
+            .find(|m| rid(&m.r#ref) == MISSION_LIVE)
+            .unwrap()
+            .request_count,
+        2
+    );
+
+    let full = c
+        .list_subtree(v1::ListSubtreeRequest {
+            window: window(500, ""),
+            root_id: AGENT_COORDINATOR.into(),
+            min_depth: 0,
+            max_depth: 0,
+        })
+        .await
+        .unwrap()
+        .rows;
+    for title in ["Quality", "Offline suite", "Android tests", "iOS tests"] {
+        assert!(
+            full.iter().any(|a| a.title == title),
+            "{title} present for the 4K scene"
+        );
+    }
+
+    let waves = c
+        .list_waves(v1::ListWavesRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let w3 = waves.iter().find(|w| rid(&w.r#ref) == WAVE_03).unwrap();
+    assert_eq!(
+        (
+            w3.finished_count,
+            w3.required_count,
+            w3.wake_receipt.is_none()
+        ),
+        (4, 6, true)
+    );
+    let markers = c
+        .list_markers(v1::ListMarkersRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let labels: Vec<&str> = markers.iter().map(|m| m.label.as_str()).collect();
+    assert!(
+        labels.contains(&"01 Location events · 38 turns")
+            && labels.contains(&"02 Map prototype · 62 turns")
+    );
+    assert_eq!(COORDINATOR_DRAFT, "Check the offline state too.");
+
+    let usage = c
+        .list_usage(v1::ListUsageRequest {
+            window: window(10, ""),
+            account_key: None,
+        })
+        .await
+        .unwrap()
+        .rows;
+    let u = &usage[0];
+    let total_tokens = u.input_tokens + u.cached_tokens + u.output_tokens;
+    assert_eq!(total_tokens, 1_240_000);
+    assert_eq!(
+        (u.cached_tokens * 100 / total_tokens, u.cost_micros),
+        (86, Some(8_420_000))
+    );
+
+    let requests = c
+        .list_requests(v1::ListRequestsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert!(requests[0].blocking && rid(&requests[0].r#ref) == REQUEST_REFRESH);
+    let Some(v1::owner_request::Body::Decision(decision)) = &requests[0].body else {
+        panic!("decision")
+    };
+    assert_eq!(decision.question, "How often should we refresh the map?");
+    assert!(
+        decision
+            .options
+            .iter()
+            .any(|o| o.option_key == "every-5s" && o.recommended)
+    );
+
+    let harnesses = c
+        .list_harnesses(v1::ListHarnessesRequest {
+            window: window(50, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let by = |conn: v1::HarnessConnection| {
+        harnesses
+            .iter()
+            .filter(|h| h.connection == Some(conn as i32))
+            .count()
+    };
+    assert_eq!(
+        (
+            by(v1::HarnessConnection::Connected),
+            by(v1::HarnessConnection::Available),
+            by(v1::HarnessConnection::Disabled)
+        ),
+        (7, 9, 1)
+    );
+    assert!(harnesses.iter().any(|h| h.label == "Sample adapter 05"));
+    let caps = c
+        .list_capabilities(v1::ListCapabilitiesRequest {
+            window: window(10, ""),
+            harness_key: HARNESS_LOCAL_V1.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .rows;
+    use v1::CapabilitySupport as S;
+    let symbols: Vec<S> = caps
+        .iter()
+        .map(|c| S::try_from(c.support.unwrap()).unwrap())
+        .collect();
+    assert_eq!(
+        symbols,
+        [
+            S::Supported,
+            S::Supported,
+            S::Partial,
+            S::Partial,
+            S::Partial,
+            S::Supported,
+            S::Unavailable,
+            S::Partial
+        ]
+    );
+    let gpu = account(&c, ACCOUNT_STUDIO_GPU).await;
+    assert_eq!(
+        (gpu.slots_used, gpu.slots_total, gpu.cache_rate),
+        (Some(3), Some(4), Some(0.89))
+    );
+    assert_eq!(pins_on(&c, ACCOUNT_NORTH).await.len(), 8);
+    assert_eq!(pins_on(&c, ACCOUNT_CODEX_TEAM).await.len(), 6);
+    assert_eq!(pins_on(&c, ACCOUNT_CODEX_STUDIO).await.len(), 0);
+    let studio = account(&c, ACCOUNT_CODEX_STUDIO).await;
+    assert_eq!(
+        studio.status,
+        Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32)
+    );
+    let history = c
+        .list_route_history(v1::ListRouteHistoryRequest {
+            window: window(10, ""),
+            agent_id: Some(AGENT_MAP_VIEW.into()),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let rollover = history
+        .iter()
+        .find(|e| e.kind == Some(v1::RouteEventKind::Rollover as i32))
+        .unwrap();
+    assert_eq!(
+        (
+            rollover.from_account_key.as_str(),
+            rollover.to_account_key.as_str(),
+            rollover.pin_generation
+        ),
+        (ACCOUNT_CODEX_STUDIO, ACCOUNT_NORTH, 2)
+    );
+
+    let checks = c
+        .list_pr_checks(v1::ListPrChecksRequest {
+            window: window(20, ""),
+            pr_id: PR_248.into(),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let passing = checks
+        .iter()
+        .filter(|c| c.status == Some(v1::CheckStatus::Success as i32))
+        .count();
+    assert_eq!(passing, 7);
+    let failing = checks
+        .iter()
+        .find(|c| c.status == Some(v1::CheckStatus::Failure as i32))
+        .unwrap();
+    assert_eq!(
+        (failing.name.as_str(), rid(&failing.log_ref)),
+        (CHECK_REPLAY_KEEPS_MARKER, "tests/replay.rs:184".to_owned())
+    );
+    let hunks = c
+        .list_hunks(v1::ListHunksRequest {
+            window: window(10, ""),
+            file_id: "change-248-map".into(),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        (
+            hunks[0].new_start,
+            hunks[0].new_start + hunks[0].new_lines - 1
+        ),
+        (87, 89)
+    );
+
+    let envs = c
+        .list_environments(v1::ListEnvironmentsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(envs.iter().filter(|e| e.stale_since.is_none()).count(), 4);
+    assert_eq!(
+        envs.iter().find(|e| e.stale_since.is_some()).unwrap().name,
+        "Build host"
+    );
+    let leases = c
+        .list_leases(v1::ListLeasesRequest {
+            window: window(20, ""),
+            resource_key: None,
+        })
+        .await
+        .unwrap()
+        .rows;
+    let local = |r: &str| {
+        leases
+            .iter()
+            .filter(|l| l.environment_id == ENV_LOCAL && l.resource_key == r)
+            .count()
+    };
+    assert_eq!(
+        (local("compile"), local("cargo-build"), local("gpu")),
+        (2, 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn search_resolves_scope_prefixes_and_pages() {
+    let (c, _controls) = shadow();
+    let store = store(&c);
+    let agents = store
+        .search(
+            "@map",
+            v1::PageRequest {
+                page_size: 5,
+                page_token: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        agents
+            .rows
+            .iter()
+            .all(|h| h.kind == Some(v1::SearchKind::Agent as i32))
+    );
+    assert_eq!(agents.rows[0].label, "Map view");
+    let prs = store
+        .search("#248", v1::PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(prs.rows[0].label, "#248 Live courier tracking");
+    let settings = store
+        .search("/north", v1::PageRequest::default())
+        .await
+        .unwrap();
+    assert!(
+        settings
+            .rows
+            .iter()
+            .any(|h| h.kind == Some(v1::SearchKind::Account as i32) && h.label == "North")
+    );
+    let commands = store.search(">", v1::PageRequest::default()).await.unwrap();
+    assert!(
+        commands
+            .rows
+            .iter()
+            .all(|h| h.kind == Some(v1::SearchKind::Command as i32))
+    );
+    assert!(commands.rows.iter().any(|h| h.label == "Resume all"));
+    let missions = store
+        .search("~live", v1::PageRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(missions.rows[0].label, "Live courier tracking");
+    let fuzzy = store
+        .search(
+            "wrkr 1",
+            v1::PageRequest {
+                page_size: 4,
+                page_token: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(fuzzy.rows.len(), 4);
+    let page = fuzzy.page.unwrap();
+    assert!(page.has_more);
+    let next = store
+        .search(
+            "wrkr 1",
+            v1::PageRequest {
+                page_size: 4,
+                page_token: page.next_page_token,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        next.rows
+            .iter()
+            .all(|h| !fuzzy.rows.iter().any(|f| f.r#ref == h.r#ref))
+    );
+}
+
+#[tokio::test]
+async fn two_untriaged_follow_ups_gate_land_lane_until_both_are_triaged() {
+    let (c, controls) = shadow();
+    let store = store(&c);
+    let node = |id: &'static str| {
+        let c = c.clone();
+        async move {
+            c.list_nodes(v1::ListNodesRequest {
+                window: window(20, ""),
+            })
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|n| n.id == id)
+            .unwrap()
+        }
+    };
+    let land = |rev: u64| {
+        let c = c.clone();
+        async move {
+            c.land_lane(v1::LandLaneRequest {
+                meta: meta(
+                    v1::Target {
+                        node_id: Some(NODE_MAP_VIEW.into()),
+                        ..target()
+                    },
+                    rev,
+                ),
+                head_sha: HEAD_248.into(),
+                attestation_ref: None,
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let reasons = |c: std::sync::Arc<dyn akort_client::AkortClient>| async move {
+        let gate = c
+            .get_lane_gate(v1::Target {
+                node_id: Some(NODE_MAP_VIEW.into()),
+                ..target()
+            })
+            .await
+            .unwrap();
+        let rows = c
+            .list_blockers(v1::ListBlockersRequest {
+                window: window(50, ""),
+                blockers: gate.blockers_ref.clone(),
+            })
+            .await
+            .unwrap()
+            .rows;
+        let mut reasons: Vec<String> = rows.into_iter().map(|b| b.reason_code).collect();
+        reasons.sort();
+        (gate, reasons)
+    };
+
+    let (gate, r) = reasons(c.clone()).await;
+    assert!(!gate.eligible);
+    assert_eq!(
+        r,
+        ["check_failed", "untriaged_follow_up", "untriaged_follow_up"]
+    );
+    let rev = node(NODE_MAP_VIEW).await.revision;
+    let rejected = land(rev).await;
+    assert_eq!(
+        (phase(&rejected), issue_code(&rejected)),
+        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
+    );
+    assert_eq!(rejected.issue.as_ref().unwrap().blocker_count, Some(3));
+    let mark = c
+        .mark_done(v1::MarkDoneRequest {
+            meta: meta(
+                v1::Target {
+                    node_id: Some(NODE_MAP_VIEW.into()),
+                    ..target()
+                },
+                rev,
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(issue_code(&mark), Some(v1::IssueCode::GateBlocked));
+
+    let stale = land(rev - 1).await;
+    assert_eq!(issue_code(&stale), Some(v1::IssueCode::RevisionConflict));
+
+    store.open_environment_interest();
+    store.start();
+    until(&store, |s| s.findings.len() == 5).await;
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.untriaged(NODE_MAP_VIEW).len(), 2);
+
+    let missing_reason = store
+        .triage_finding(
+            FOLLOW_UP_RECONNECT_TIMER,
+            v1::TriageDisposition::Deferred,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        issue_code(&missing_reason),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    let first = store
+        .triage_finding(
+            FOLLOW_UP_RECONNECT_TIMER,
+            v1::TriageDisposition::FixNow,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&first), v1::ReceiptPhase::Completed);
+    until(&store, |s| s.untriaged(NODE_MAP_VIEW).len() == 1).await;
+    let (_, r) = reasons(c.clone()).await;
+    assert_eq!(r, ["check_failed", "untriaged_follow_up"]);
+
+    let second = store
+        .triage_finding(
+            FOLLOW_UP_REPLAY_TEST,
+            v1::TriageDisposition::Deferred,
+            Some("after the offline suite lands".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&second), v1::ReceiptPhase::Completed);
+    let (gate, r) = reasons(c.clone()).await;
+    assert_eq!(r, ["check_failed"]);
+    assert!(!gate.eligible);
+    assert_eq!(
+        issue_code(&land(rev).await),
+        Some(v1::IssueCode::GateBlocked)
+    );
+
+    inject(
+        &controls,
+        ScenarioInput::CiCheck {
+            pr_id: PR_248.into(),
+            check_name: CHECK_REPLAY_KEEPS_MARKER.into(),
+            status: v1::CheckStatus::Success,
+        },
+    )
+    .await;
+    let (gate, r) = reasons(c.clone()).await;
+    assert!(gate.eligible && r.is_empty());
+    let landed = land(rev).await;
+    assert_eq!(phase(&landed), v1::ReceiptPhase::Completed);
+    let prs = c
+        .list_prs(v1::ListPrsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        prs.iter()
+            .find(|p| rid(&p.r#ref) == PR_248)
+            .unwrap()
+            .queue_state,
+        Some(v1::MergeQueueState::Merged as i32)
+    );
+    store.close();
+}
+
+#[tokio::test]
+async fn review_submit_follow_ups_gate_a_fresh_head() {
+    let (c, controls) = shadow();
+    let triage = |id: String| {
+        let c = c.clone();
+        async move {
+            let f = c
+                .list_findings(v1::ListFindingsRequest {
+                    window: window(50, ""),
+                })
+                .await
+                .unwrap()
+                .rows
+                .into_iter()
+                .find(|f| rid(&f.r#ref) == id)
+                .unwrap();
+            c.triage_finding(v1::TriageFindingRequest {
+                meta: meta(
+                    v1::Target {
+                        entity_id: Some(id),
+                        ..target()
+                    },
+                    f.r#ref.unwrap().revision,
+                ),
+                disposition: Some(v1::TriageDisposition::FixNow as i32),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    for id in [FOLLOW_UP_RECONNECT_TIMER, FOLLOW_UP_REPLAY_TEST] {
+        assert_eq!(phase(&triage(id.into()).await), v1::ReceiptPhase::Completed);
+    }
+    inject(
+        &controls,
+        ScenarioInput::PushHead {
+            pr_id: PR_248.into(),
+            head_sha: "c4d1e2f".into(),
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::CiCheck {
+            pr_id: PR_248.into(),
+            check_name: "build".into(),
+            status: v1::CheckStatus::Success,
+        },
+    )
+    .await;
+    let gate = c
+        .get_lane_gate(v1::Target {
+            node_id: Some(NODE_MAP_VIEW.into()),
+            ..target()
+        })
+        .await
+        .unwrap();
+    assert!(!gate.eligible, "stale head requires a fresh review");
+
+    let node = c
+        .list_nodes(v1::ListNodesRequest {
+            window: window(20, ""),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|n| n.id == NODE_MAP_VIEW)
+        .unwrap();
+    let follow_up = |kind: v1::FollowUpKind, summary: &str| v1::FollowUp {
+        kind: Some(kind as i32),
+        summary: summary.into(),
+        affected_node_id: NODE_MAP_VIEW.into(),
+        evidence_ref: None,
+    };
+    let review = c
+        .review_submit(v1::ReviewSubmitRequest {
+            meta: meta(
+                v1::Target {
+                    node_id: Some(NODE_MAP_VIEW.into()),
+                    ..target()
+                },
+                node.revision,
+            ),
+            reviewed_sha: "c4d1e2f".into(),
+            review_slot_id: "slot-route-replay".into(),
+            review_generation: node.review_generation,
+            verdict: Some(v1::ReviewVerdict {
+                verdict: Some(v1::Verdict::Approve as i32),
+                blocking_findings: vec![],
+                follow_ups: vec![
+                    follow_up(
+                        v1::FollowUpKind::Invariant,
+                        "Marker ordinal stays monotonic",
+                    ),
+                    follow_up(v1::FollowUpKind::Cleanup, "Drop the legacy map tile shim"),
+                ],
+                batch_ref: None,
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&review), v1::ReceiptPhase::Completed);
+    let gate = c
+        .get_lane_gate(v1::Target {
+            node_id: Some(NODE_MAP_VIEW.into()),
+            ..target()
+        })
+        .await
+        .unwrap();
+    assert_eq!(gate.blocker_count, 2);
+    let new: Vec<String> = c
+        .list_findings(v1::ListFindingsRequest {
+            window: window(50, ""),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter(|f| f.reviewed_sha == "c4d1e2f" && f.disposition.is_none())
+        .map(|f| rid(&f.r#ref))
+        .collect();
+    assert_eq!(new.len(), 2);
+    for id in new {
+        triage(id).await;
+    }
+    let gate = c
+        .get_lane_gate(v1::Target {
+            node_id: Some(NODE_MAP_VIEW.into()),
+            ..target()
+        })
+        .await
+        .unwrap();
+    assert!(gate.eligible);
+}
+
+#[tokio::test]
+async fn file_grants_and_compaction_are_atomic() {
+    let (c, _controls) = shadow();
+    let grant = c
+        .grant_files(v1::GrantFilesRequest {
+            meta: meta(
+                v1::Target {
+                    node_id: Some(NODE_FALLBACK_MARKER.into()),
+                    ..target()
+                },
+                0,
+            ),
+            repo_id: "atlas-app".into(),
+            ownership_version: 4,
+            paths: vec![STREAM_RS.into(), "src/location/marker.rs".into()],
+            batch_ref: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(issue_code(&grant), Some(v1::IssueCode::GateBlocked));
+    assert_eq!(rid(&grant.issue.as_ref().unwrap().winner), "lock-stream");
+    let locks = c
+        .list_file_locks(v1::ListFileLocksRequest {
+            window: window(10, ""),
+            repo_id: "atlas-app".into(),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(locks.len(), 2, "no partial grant");
+
+    let nodes = c
+        .list_nodes(v1::ListNodesRequest {
+            window: window(20, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let rev = |id: &str| nodes.iter().find(|n| n.id == id).unwrap().revision;
+    let compact = |selection: Vec<v1::NodeRevisionPrecondition>| {
+        let c = c.clone();
+        async move {
+            c.compact_plan(v1::CompactPlanRequest {
+                meta: meta(
+                    v1::Target {
+                        entity_id: Some(MILESTONE_01.into()),
+                        ..target()
+                    },
+                    0,
+                ),
+                milestone_id: MILESTONE_01.into(),
+                selection,
+                selection_ref: None,
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let pre = |id: &str, r: u64| v1::NodeRevisionPrecondition {
+        node_id: id.into(),
+        expected_revision: r,
+    };
+    assert_eq!(
+        issue_code(&compact(vec![]).await),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    let locked = compact(vec![
+        pre(NODE_POSITION_EVENT, rev(NODE_POSITION_EVENT)),
+        pre(NODE_MAP_VIEW, rev(NODE_MAP_VIEW)),
+    ])
+    .await;
+    assert_eq!(issue_code(&locked), Some(v1::IssueCode::GateBlocked));
+    let stale = compact(vec![pre(NODE_POSITION_EVENT, rev(NODE_POSITION_EVENT) - 1)]).await;
+    assert_eq!(issue_code(&stale), Some(v1::IssueCode::RevisionConflict));
+    let dup = compact(vec![
+        pre(NODE_POSITION_EVENT, rev(NODE_POSITION_EVENT)),
+        pre(NODE_POSITION_EVENT, rev(NODE_POSITION_EVENT)),
+    ])
+    .await;
+    assert_eq!(issue_code(&dup), Some(v1::IssueCode::InvalidArgument));
+    assert_eq!(
+        c.list_nodes(v1::ListNodesRequest {
+            window: window(20, "")
+        })
+        .await
+        .unwrap()
+        .rows
+        .len(),
+        7
+    );
+    let folded = compact(vec![pre(NODE_POSITION_EVENT, rev(NODE_POSITION_EVENT))]).await;
+    assert_eq!(phase(&folded), v1::ReceiptPhase::Completed);
+    assert_eq!(
+        c.list_nodes(v1::ListNodesRequest {
+            window: window(20, "")
+        })
+        .await
+        .unwrap()
+        .rows
+        .len(),
+        6
+    );
+    let range = c
+        .list_milestone_range(v1::ListMilestoneRangeRequest {
+            window: window(50, ""),
+            milestone_id: MILESTONE_01.into(),
+            from_ordinal: 19,
+            to_ordinal: 0,
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        range.iter().map(|a| a.node_id.as_str()).collect::<Vec<_>>(),
+        [NODE_POSITION_EVENT]
+    );
+}
+
+#[tokio::test]
+async fn reconnecting_overlay_never_cascades_and_recovers_instantly() {
+    let (c, controls) = shadow();
+    let before = c
+        .list_missions(v1::ListMissionsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let map_pin = pin(&c, AGENT_MAP_VIEW).await.unwrap();
+    inject(
+        &controls,
+        ScenarioInput::LinkDown {
+            agent_ids: vec![AGENT_MAP_VIEW.into()],
+        },
+    )
+    .await;
+    for _ in 0..3 {
+        inject(&controls, ScenarioInput::AdvanceClock { seconds: 7 }).await;
+    }
+    let map = agent(&c, AGENT_MAP_VIEW).await;
+    assert_eq!(state(&map), v1::AgentState::Running);
+    let overlay = map.overlay.clone().unwrap();
+    assert_eq!(overlay.attempt, 4);
+    assert_eq!(
+        overlay.error.unwrap().class,
+        Some(v1::ErrorClass::TransientNetwork as i32)
+    );
+    assert_eq!(
+        state(&agent(&c, AGENT_COORDINATOR).await),
+        v1::AgentState::Waiting
+    );
+    assert_eq!(
+        pin(&c, AGENT_MAP_VIEW).await.unwrap(),
+        map_pin,
+        "same pin and session"
+    );
+    let during = c
+        .list_missions(v1::ListMissionsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let live = |ms: &[v1::Mission]| {
+        ms.iter()
+            .find(|m| rid(&m.r#ref) == MISSION_LIVE)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        live(&during).counts,
+        live(&before).counts,
+        "no [failed] cascade"
+    );
+    assert_eq!(live(&during).request_count, 2, "no new Needs you item");
+
+    inject(
+        &controls,
+        ScenarioInput::CompleteChild {
+            agent_id: AGENT_EVENTS.into(),
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::CompleteChild {
+            agent_id: AGENT_EVENTS.into(),
+        },
+    )
+    .await;
+    let w3 = |c: std::sync::Arc<dyn akort_client::AkortClient>| async move {
+        c.list_waves(v1::ListWavesRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|w| rid(&w.r#ref) == WAVE_03)
+        .unwrap()
+    };
+    assert_eq!(
+        w3(c.clone()).await.finished_count,
+        5,
+        "sibling delivered exactly once"
+    );
+
+    inject(
+        &controls,
+        ScenarioInput::LinkUp {
+            recovery_paused: vec![],
+        },
+    )
+    .await;
+    let map = agent(&c, AGENT_MAP_VIEW).await;
+    assert!(map.overlay.is_none());
+    assert_eq!(state(&map), v1::AgentState::Running);
+    assert_eq!(
+        pin(&c, AGENT_MAP_VIEW).await.unwrap().generation,
+        map_pin.generation
+    );
+    assert_eq!(controls.wake_count(), 0, "barrier still armed");
+
+    inject(
+        &controls,
+        ScenarioInput::CompleteChild {
+            agent_id: AGENT_MAP_VIEW.into(),
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::CompleteChild {
+            agent_id: AGENT_MAP_VIEW.into(),
+        },
+    )
+    .await;
+    let wave = w3(c.clone()).await;
+    assert_eq!(
+        (wave.finished_count, wave.wake_receipt.is_some()),
+        (6, true)
+    );
+    assert_eq!(controls.wake_count(), 1, "exactly one wave wake");
+    assert_eq!(
+        state(&agent(&c, AGENT_COORDINATOR).await),
+        v1::AgentState::Running
+    );
+}
+
+#[tokio::test]
+async fn completions_for_a_disconnected_parent_queue_until_link_up() {
+    let (c, controls) = shadow();
+    inject(
+        &controls,
+        ScenarioInput::LinkDown {
+            agent_ids: vec![AGENT_COORDINATOR.into()],
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::CompleteChild {
+            agent_id: AGENT_EVENTS.into(),
+        },
+    )
+    .await;
+    let wave = || {
+        let c = c.clone();
+        async move {
+            c.list_waves(v1::ListWavesRequest {
+                window: window(10, ""),
+            })
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|w| rid(&w.r#ref) == WAVE_03)
+            .unwrap()
+        }
+    };
+    assert_eq!(wave().await.finished_count, 4);
+    inject(
+        &controls,
+        ScenarioInput::LinkUp {
+            recovery_paused: vec![],
+        },
+    )
+    .await;
+    assert_eq!(wave().await.finished_count, 5);
+    inject(
+        &controls,
+        ScenarioInput::LinkUp {
+            recovery_paused: vec![],
+        },
+    )
+    .await;
+    assert_eq!(wave().await.finished_count, 5);
+}
+
+#[tokio::test]
+async fn provider_error_classes_follow_their_contract() {
+    let (c, controls) = shadow();
+    inject(
+        &controls,
+        ScenarioInput::MicroRateLimit {
+            account_key: ACCOUNT_NORTH.into(),
+            retry_after_ms: 4_000,
+        },
+    )
+    .await;
+    let map = agent(&c, AGENT_MAP_VIEW).await;
+    let error = map.overlay.unwrap().error.unwrap();
+    assert_eq!(
+        (error.class, error.retry_after_ms),
+        (Some(v1::ErrorClass::MicroRateLimit as i32), Some(4_000))
+    );
+    assert_eq!(
+        pin(&c, AGENT_MAP_VIEW).await.unwrap().account_key,
+        ACCOUNT_NORTH,
+        "burst 429 retains the pin"
+    );
+    inject(&controls, ScenarioInput::AdvanceClock { seconds: 5 }).await;
+    assert!(agent(&c, AGENT_MAP_VIEW).await.overlay.is_none());
+
+    inject(
+        &controls,
+        ScenarioInput::SessionLost {
+            agent_id: AGENT_EVENTS.into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        agent(&c, AGENT_EVENTS)
+            .await
+            .overlay
+            .unwrap()
+            .error
+            .unwrap()
+            .class,
+        Some(v1::ErrorClass::SessionLost as i32)
+    );
+    inject(&controls, ScenarioInput::AdvanceClock { seconds: 1 }).await;
+    let events = agent(&c, AGENT_EVENTS).await;
+    assert!(events.overlay.is_none());
+    assert_eq!(
+        state(&events),
+        v1::AgentState::Running,
+        "reattached without replay"
+    );
+
+    let before = pin(&c, AGENT_MAP_VIEW).await.unwrap();
+    inject(
+        &controls,
+        ScenarioInput::MacroQuotaExhausted {
+            account_key: ACCOUNT_NORTH.into(),
+        },
+    )
+    .await;
+    let after = pin(&c, AGENT_MAP_VIEW).await.unwrap();
+    assert_eq!(
+        (after.account_key.as_str(), after.generation),
+        (ACCOUNT_CODEX_TEAM, before.generation + 1),
+        "Tier 1 rollover"
+    );
+    let north = account(&c, ACCOUNT_NORTH).await;
+    assert_eq!(
+        north.status,
+        Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32)
+    );
+    assert!(north.resets_at.is_some());
+
+    let fatal = c
+        .spawn(v1::SpawnRequest {
+            meta: meta(target(), 0),
+            parent_id: AGENT_COORDINATOR.into(),
+            role_key: "worker".into(),
+            route_ref: Some(v1::Ref {
+                kind: "account".into(),
+                id: ACCOUNT_NORTH.into(),
+                revision: 0,
+                environment_id: ENV_LOCAL.into(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        issue_code(&fatal),
+        Some(v1::IssueCode::GateBlocked),
+        "cooling account admits no spawn"
+    );
+}
+
+#[tokio::test]
+async fn keep_pins_drain_waits_for_zero_pins_before_disconnect() {
+    let (c, controls) = shadow();
+    let store = store(&c);
+    let receipt = store
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            v1::AccountLifecycleStatus::AccountStatusDisconnected,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&receipt), v1::ReceiptPhase::Accepted);
+    let north = account(&c, ACCOUNT_NORTH).await;
+    assert_eq!(
+        north.status,
+        Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32)
+    );
+    assert_eq!(
+        north.pending_status,
+        Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32)
+    );
+    let pinned = pins_on(&c, ACCOUNT_NORTH).await;
+    assert_eq!(pinned.len(), 8, "DRAINING preserves active pins");
+
+    let replay = c
+        .get_receipt(v1::ReceiptQuery {
+            environment_id: ENV_LOCAL.into(),
+            device_id: String::new(),
+            client_request_id: receipt.client_request_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        replay.lookup,
+        Some(v1::receipt_lookup::Lookup::Receipt(receipt.clone()))
+    );
+
+    let blocked = store
+        .spawn(
+            AGENT_COORDINATOR,
+            "worker",
+            Some(v1::Ref {
+                kind: "account".into(),
+                id: ACCOUNT_NORTH.into(),
+                revision: 0,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(issue_code(&blocked), Some(v1::IssueCode::GateBlocked));
+    let pooled = store
+        .spawn(
+            AGENT_COORDINATOR,
+            "worker",
+            Some(v1::Ref {
+                kind: "pool".into(),
+                id: POOL_CODEX_ATLAS.into(),
+                revision: 0,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&pooled), v1::ReceiptPhase::Completed);
+    assert_eq!(
+        pin(&c, &rid(&pooled.result)).await.unwrap().account_key,
+        ACCOUNT_CODEX_TEAM
+    );
+
+    for (index, p) in pinned.iter().enumerate() {
+        inject(
+            &controls,
+            ScenarioInput::CompleteChild {
+                agent_id: p.agent_id.clone(),
+            },
+        )
+        .await;
+        let status = account(&c, ACCOUNT_NORTH).await.status;
+        let expected = if index + 1 < pinned.len() {
+            v1::AccountLifecycleStatus::AccountStatusDraining
+        } else {
+            v1::AccountLifecycleStatus::AccountStatusDisconnected
+        };
+        assert_eq!(status, Some(expected as i32));
+    }
+    assert!(pins_on(&c, ACCOUNT_NORTH).await.is_empty());
+    assert!(account(&c, ACCOUNT_NORTH).await.pending_status.is_none());
+    let reactivate = store
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            v1::AccountLifecycleStatus::AccountStatusActive,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        issue_code(&reactivate),
+        Some(v1::IssueCode::GateBlocked),
+        "DISCONNECTED requires reconnect"
+    );
+}
+
+#[tokio::test]
+async fn force_migrate_drain_reconciles_each_pin_once() {
+    let (c, _controls) = shadow();
+    let store = store(&c);
+    let pinned = pins_on(&c, ACCOUNT_NORTH).await;
+    let receipt = store
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            v1::AccountLifecycleStatus::AccountStatusDisconnected,
+            v1::AccountDrainPolicy::AccountDrainForceMigratePins,
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed);
+    assert_eq!(
+        account(&c, ACCOUNT_NORTH).await.status,
+        Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32)
+    );
+    assert!(pins_on(&c, ACCOUNT_NORTH).await.is_empty());
+    for old in &pinned {
+        let new = pin(&c, &old.agent_id).await.unwrap();
+        assert_eq!(
+            (new.account_key.as_str(), new.generation),
+            (ACCOUNT_CODEX_TEAM, old.generation + 1)
+        );
+        let history = c
+            .list_route_history(v1::ListRouteHistoryRequest {
+                window: window(50, ""),
+                agent_id: Some(old.agent_id.clone()),
+            })
+            .await
+            .unwrap()
+            .rows;
+        let migrations = history
+            .iter()
+            .filter(|e| e.reason_code == "forced_drain")
+            .count();
+        assert_eq!(
+            migrations, 1,
+            "one deterministic rollover per old generation"
+        );
+    }
+
+    store
+        .set_account_status(
+            HARNESS_CLAUDE,
+            ACCOUNT_CLAUDE_MAX,
+            v1::AccountLifecycleStatus::AccountStatusDraining,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .unwrap();
+    let stop = store
+        .set_account_status(
+            HARNESS_CLAUDE,
+            ACCOUNT_CLAUDE_TEAM,
+            v1::AccountLifecycleStatus::AccountStatusDisabled,
+            v1::AccountDrainPolicy::AccountDrainForceMigratePins,
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&stop), v1::ReceiptPhase::Completed);
+    assert_eq!(
+        state(&agent(&c, AGENT_LOCATION_STREAM).await),
+        v1::AgentState::Stopped,
+        "scoped stop when no eligible account"
+    );
+    assert!(pin(&c, AGENT_LOCATION_STREAM).await.is_none());
+}
+
+struct Probe {
+    c: std::sync::Arc<dyn akort_client::AkortClient>,
+    controls: akort_client::ShadowControls,
+    store: akort_client::AkortStore,
+    id: String,
+}
+
+async fn probe_on_tier_two(failback: v1::FailbackPolicy, fill_gpu: bool) -> Probe {
+    let (c, controls) = shadow();
+    let store = store(&c);
+    let entry = |route: v1::RouteTarget| v1::FallbackEntry {
+        route: Some(route),
+        ..Default::default()
+    };
+    let local = |h: &str, m: &str, p: &str| v1::RouteTarget {
+        environment_id: ENV_LOCAL.into(),
+        harness_key: h.into(),
+        model_key: m.into(),
+        pool_key: p.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+    let qwen = v1::RouteTarget {
+        environment_id: ENV_STUDIO.into(),
+        harness_key: HARNESS_LOCAL_V1.into(),
+        model_key: MODEL_QWEN.into(),
+        pool_key: POOL_STUDIO_GPU.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::RemoteInferenceLocalExecution as i32),
+    };
+    let policy = v1::FallbackPolicy {
+        scope: Some(v1::fallback_policy::Scope::RoleKey(ROLE_PROBE.into())),
+        primary: Some(local(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE)),
+        trigger: Some(v1::FallbackTrigger {
+            on_macro_quota: true,
+            on_provider_outage_after_secs: Some(60),
+            on_model_error: true,
+            on_offline_use_local: true,
+        }),
+        failback: Some(failback as i32),
+        ..Default::default()
+    };
+    let mut wrong = qwen.clone();
+    wrong.execution_mode = Some(v1::RouteExecutionMode::LocalExecution as i32);
+    let rejected = store
+        .set_fallback_policy(policy.clone(), vec![entry(wrong)])
+        .await
+        .unwrap();
+    assert_eq!(
+        issue_code(&rejected),
+        Some(v1::IssueCode::InvalidArgument),
+        "mode must match the inference host"
+    );
+    let set = store
+        .set_fallback_policy(
+            policy,
+            vec![
+                entry(local(HARNESS_CODEX, MODEL_GPT5, POOL_CODEX_ATLAS)),
+                entry(local(HARNESS_ANTIGRAVITY, MODEL_NEON, POOL_ANTIGRAVITY)),
+                entry(qwen),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&set), v1::ReceiptPhase::Completed);
+    let team = v1::Ref {
+        kind: "account".into(),
+        id: ACCOUNT_CLAUDE_TEAM.into(),
+        revision: 0,
+        environment_id: ENV_LOCAL.into(),
+    };
+    let spawned = store
+        .spawn(AGENT_COORDINATOR, ROLE_PROBE, Some(team))
+        .await
+        .unwrap();
+    let id = rid(&spawned.result);
+    let p = Probe {
+        c,
+        controls,
+        store,
+        id,
+    };
+    let current = |p: &Probe| {
+        let (c, id) = (p.c.clone(), p.id.clone());
+        async move { pin(&c, &id).await.unwrap() }
+    };
+    assert_eq!(
+        (
+            current(&p).await.account_key.as_str(),
+            current(&p).await.generation
+        ),
+        (ACCOUNT_CLAUDE_TEAM, 1)
+    );
+
+    inject(
+        &p.controls,
+        ScenarioInput::ProviderOutage {
+            account_key: ACCOUNT_CLAUDE_TEAM.into(),
+        },
+    )
+    .await;
+    inject(&p.controls, ScenarioInput::AdvanceClock { seconds: 30 }).await;
+    assert_eq!(
+        current(&p).await.account_key,
+        ACCOUNT_CLAUDE_TEAM,
+        "below the sustained-outage threshold"
+    );
+    assert_eq!(
+        state(&agent(&p.c, AGENT_COORDINATOR).await),
+        v1::AgentState::Waiting
+    );
+    inject(&p.controls, ScenarioInput::AdvanceClock { seconds: 31 }).await;
+    let tier1 = current(&p).await;
+    assert_eq!(
+        (tier1.account_key.as_str(), tier1.generation),
+        (ACCOUNT_CLAUDE_MAX, 2),
+        "Tier 1: another eligible Claude profile"
+    );
+    assert_eq!(
+        pin(&p.c, AGENT_COORDINATOR).await.unwrap().account_key,
+        ACCOUNT_CLAUDE_TEAM,
+        "no threshold configured for the coordinator"
+    );
+
+    inject(
+        &p.controls,
+        ScenarioInput::MacroQuotaExhausted {
+            account_key: ACCOUNT_CLAUDE_MAX.into(),
+        },
+    )
+    .await;
+    let codex = current(&p).await;
+    assert_eq!(
+        (
+            codex.route.as_ref().unwrap().harness_key.as_str(),
+            codex.account_key.as_str(),
+            codex.generation
+        ),
+        (HARNESS_CODEX, ACCOUNT_NORTH, 3)
+    );
+    inject(
+        &p.controls,
+        ScenarioInput::FatalConfig {
+            agent_id: p.id.clone(),
+        },
+    )
+    .await;
+    let neon = current(&p).await;
+    assert_eq!(
+        (
+            neon.route.as_ref().unwrap().model_key.as_str(),
+            neon.account_key.as_str(),
+            neon.generation
+        ),
+        (MODEL_NEON, ACCOUNT_ANTIGRAVITY_MAIN, 4)
+    );
+
+    if fill_gpu {
+        let lease =
+            p.c.acquire_lease(v1::AcquireLeaseRequest {
+                meta: meta(
+                    v1::Target {
+                        entity_id: Some(ENV_STUDIO.into()),
+                        ..target()
+                    },
+                    0,
+                ),
+                resource_key: "gpu".into(),
+                holder_id: "vllm-session-4".into(),
+                slots: 1,
+            })
+            .await
+            .unwrap();
+        assert_eq!(phase(&lease), v1::ReceiptPhase::Completed);
+    }
+    inject(
+        &p.controls,
+        ScenarioInput::FatalConfig {
+            agent_id: p.id.clone(),
+        },
+    )
+    .await;
+    p
+}
+
+#[tokio::test]
+async fn full_studio_gpu_leaves_no_usable_tier_two_route() {
+    let p = probe_on_tier_two(v1::FailbackPolicy::FailbackNewAgentsImmediately, true).await;
+    let current = pin(&p.c, &p.id).await.unwrap();
+    assert_eq!(
+        (current.account_key.as_str(), current.generation),
+        (ACCOUNT_ANTIGRAVITY_MAIN, 4)
+    );
+    assert_eq!(
+        state(&agent(&p.c, &p.id).await),
+        v1::AgentState::Failed,
+        "actionable route failure"
+    );
+}
+
+async fn assert_on_qwen(p: &Probe) -> v1::Pin {
+    let qwen = pin(&p.c, &p.id).await.unwrap();
+    let route = qwen.route.clone().unwrap();
+    assert_eq!(
+        (
+            route.model_key.as_str(),
+            route.environment_id.as_str(),
+            qwen.generation
+        ),
+        (MODEL_QWEN, ENV_STUDIO, 5)
+    );
+    assert_eq!(
+        route.execution_mode,
+        Some(v1::RouteExecutionMode::RemoteInferenceLocalExecution as i32)
+    );
+    assert!(qwen.inference_slot_lease_id.is_some());
+    assert_eq!(account(&p.c, ACCOUNT_STUDIO_GPU).await.slots_used, Some(4));
+    let probe = agent(&p.c, &p.id).await;
+    assert_eq!(
+        probe.execution_environment_id, ENV_LOCAL,
+        "origin keeps execution authority"
+    );
+    inject(
+        &p.controls,
+        ScenarioInput::ToolProposal {
+            agent_id: p.id.clone(),
+            call_id: "call-1".into(),
+        },
+    )
+    .await;
+    inject(
+        &p.controls,
+        ScenarioInput::ToolProposal {
+            agent_id: p.id.clone(),
+            call_id: "call-1".into(),
+        },
+    )
+    .await;
+    let executions = p.controls.tool_executions();
+    assert_eq!(executions.len(), 1);
+    assert_eq!(executions["call-1"], ENV_LOCAL);
+    qwen
+}
+
+async fn assert_failed_back(p: &Probe, generation: u64) {
+    let back = pin(&p.c, &p.id).await.unwrap();
+    assert_eq!(
+        (
+            back.account_key.as_str(),
+            back.generation,
+            back.inference_slot_lease_id.as_deref()
+        ),
+        (ACCOUNT_CLAUDE_TEAM, generation, None)
+    );
+    assert_eq!(
+        account(&p.c, ACCOUNT_STUDIO_GPU).await.slots_used,
+        Some(3),
+        "one released lease"
+    );
+    let history =
+        p.c.list_route_history(v1::ListRouteHistoryRequest {
+            window: window(50, ""),
+            agent_id: Some(p.id.clone()),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|e| e.kind == Some(v1::RouteEventKind::Failback as i32))
+            .count(),
+        1
+    );
+    assert_eq!(agent(&p.c, &p.id).await.execution_environment_id, ENV_LOCAL);
+    let handoffs =
+        p.c.list_handoffs(v1::ListHandoffsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert!(
+        handoffs.is_empty(),
+        "fallback and failback never hand off authority"
+    );
+    assert_eq!(p.controls.tool_executions().len(), 1);
+}
+
+#[tokio::test]
+async fn failback_new_agents_immediately_keeps_active_fallback_pins() {
+    let p = probe_on_tier_two(v1::FailbackPolicy::FailbackNewAgentsImmediately, false).await;
+    let qwen = assert_on_qwen(&p).await;
+    inject(
+        &p.controls,
+        ScenarioInput::ProviderRecovered {
+            account_key: ACCOUNT_CLAUDE_TEAM.into(),
+        },
+    )
+    .await;
+    inject(
+        &p.controls,
+        ScenarioInput::TurnBoundary {
+            agent_id: p.id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        pin(&p.c, &p.id).await.unwrap().generation,
+        qwen.generation,
+        "active fallback pin preserved"
+    );
+    let fresh = p
+        .store
+        .spawn(AGENT_COORDINATOR, ROLE_PROBE, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        pin(&p.c, &rid(&fresh.result)).await.unwrap().account_key,
+        ACCOUNT_CLAUDE_TEAM,
+        "new agents start on the primary"
+    );
+}
+
+#[tokio::test]
+async fn failback_next_turn_moves_at_a_safe_boundary() {
+    let p = probe_on_tier_two(v1::FailbackPolicy::FailbackNextTurn, false).await;
+    let qwen = assert_on_qwen(&p).await;
+    inject(
+        &p.controls,
+        ScenarioInput::ProviderRecovered {
+            account_key: ACCOUNT_CLAUDE_TEAM.into(),
+        },
+    )
+    .await;
+    assert_eq!(pin(&p.c, &p.id).await.unwrap().generation, qwen.generation);
+    inject(
+        &p.controls,
+        ScenarioInput::TurnBoundary {
+            agent_id: p.id.clone(),
+        },
+    )
+    .await;
+    assert_failed_back(&p, qwen.generation + 1).await;
+}
+
+#[tokio::test]
+async fn failback_manual_waits_for_an_explicit_switch() {
+    let p = probe_on_tier_two(v1::FailbackPolicy::FailbackManual, false).await;
+    let qwen = assert_on_qwen(&p).await;
+    inject(
+        &p.controls,
+        ScenarioInput::ProviderRecovered {
+            account_key: ACCOUNT_CLAUDE_TEAM.into(),
+        },
+    )
+    .await;
+    inject(
+        &p.controls,
+        ScenarioInput::TurnBoundary {
+            agent_id: p.id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(pin(&p.c, &p.id).await.unwrap().generation, qwen.generation);
+    let stale = p.store.failback(&p.id, qwen.generation - 1).await.unwrap();
+    assert_eq!(issue_code(&stale), Some(v1::IssueCode::RevisionConflict));
+    let switched = p.store.failback(&p.id, qwen.generation).await.unwrap();
+    assert_eq!(phase(&switched), v1::ReceiptPhase::Completed);
+    assert_failed_back(&p, qwen.generation + 1).await;
+}
+
+#[tokio::test]
+async fn handoff_requires_the_next_fence() {
+    let (c, _controls) = shadow();
+    let handoff = |fence: u64, dest: &str| {
+        let c = c.clone();
+        let dest = dest.to_owned();
+        async move {
+            c.handoff_mission(v1::HandoffMissionRequest {
+                meta: meta(
+                    v1::Target {
+                        mission_id: Some(MISSION_LIVE.into()),
+                        ..target()
+                    },
+                    0,
+                ),
+                destination_id: dest,
+                checkpoint_ref: None,
+                handoff_fence: fence,
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        issue_code(&handoff(1, ENV_STUDIO).await),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    assert_eq!(
+        issue_code(&handoff(2, ENV_BUILD).await),
+        Some(v1::IssueCode::OwnershipUncertain)
+    );
+    assert_eq!(
+        phase(&handoff(2, ENV_STUDIO).await),
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        phase(&handoff(3, ENV_LOCAL).await),
+        v1::ReceiptPhase::Completed,
+        "return also advances the fence"
+    );
+}
+
+#[tokio::test]
+async fn answering_races_resolve_to_one_winner() {
+    let (c, _controls) = shadow();
+    let answer = |device: &str, key: &str| {
+        let c = c.clone();
+        let (device, key) = (device.to_owned(), key.to_owned());
+        async move {
+            let mut m = meta(
+                v1::Target {
+                    entity_id: Some(REQUEST_REFRESH.into()),
+                    ..target()
+                },
+                1,
+            )
+            .unwrap();
+            m.device_id = device;
+            c.answer_request(v1::AnswerRequestRequest {
+                meta: Some(m),
+                request_id: REQUEST_REFRESH.into(),
+                answer: Some(v1::RequestAnswer {
+                    answer: Some(v1::request_answer::Answer::OptionKey(key)),
+                }),
+            })
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        issue_code(&answer("device-phone", "every-10m").await),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        phase(&answer("device-desktop", "every-5s").await),
+        v1::ReceiptPhase::Completed
+    );
+    let loser = answer("device-phone", "every-15s").await;
+    assert_eq!(issue_code(&loser), Some(v1::IssueCode::RevisionConflict));
+    assert_eq!(rid(&loser.issue.unwrap().winner), "device-desktop");
+    assert_eq!(
+        state(&agent(&c, AGENT_LOCATION_STREAM).await),
+        v1::AgentState::Running
+    );
+}
+
+#[tokio::test]
+async fn beacon_ci_failure_raises_one_failed_ci_request() {
+    let (c, controls) = shadow();
+    inject(&controls, ScenarioInput::BeaconCiFailed).await;
+    inject(&controls, ScenarioInput::BeaconCiFailed).await;
+    let requests = c
+        .list_requests(v1::ListRequestsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let ci: Vec<_> = requests
+        .iter()
+        .filter(|r| r.origin == Some(v1::RequestOrigin::FailedCi as i32))
+        .collect();
+    assert_eq!(ci.len(), 1);
+    let Some(v1::owner_request::Body::FailedCi(body)) = &ci[0].body else {
+        panic!("failed ci")
+    };
+    assert_eq!(
+        (
+            body.pr_id.as_str(),
+            body.check_name.as_str(),
+            rid(&body.log_ref)
+        ),
+        (PR_92, BEACON_FAILING_CHECK, "src/export.rs:216".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn registering_an_eighteenth_harness_is_an_ordinary_mutation() {
+    let (c, _controls) = shadow();
+    let store = store(&c);
+    let harness = v1::Harness {
+        harness_key: "lab-acp-2".into(),
+        label: "Lab runner 2".into(),
+        adapter_key: "acp".into(),
+        ..Default::default()
+    };
+    let config = store
+        .stage(
+            v1::StagePurpose::Config,
+            prost::Message::encode_to_vec(&harness),
+        )
+        .await
+        .unwrap();
+    let receipt = c
+        .register_harness(v1::RegisterHarnessRequest {
+            meta: meta(target(), 0),
+            config_ref: Some(config),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed);
+    let rows = c
+        .list_harnesses(v1::ListHarnessesRequest {
+            window: window(50, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(rows.len(), 18);
+    let added = rows.iter().find(|h| h.harness_key == "lab-acp-2").unwrap();
+    assert!(
+        !added.handshake_verified && !added.permission_reviewed,
+        "presence grants no capability"
+    );
+}
+
+#[tokio::test]
+async fn idempotency_is_checked_before_revision() {
+    let (c, controls) = shadow();
+    let request = v1::PauseTreeRequest {
+        meta: meta(
+            v1::Target {
+                mission_id: Some(MISSION_LIVE.into()),
+                ..target()
+            },
+            0,
+        ),
+    };
+    let first = c.pause_tree(request.clone()).await.unwrap();
+    let replay = c.pause_tree(request.clone()).await.unwrap();
+    assert_eq!(first, replay);
+    assert_eq!(controls.dispatch_count("pause_tree"), 1);
+    let mut changed = v1::ResumeTreeRequest {
+        meta: request.meta.clone(),
+    };
+    changed.meta.as_mut().unwrap().expected_revision = 99;
+    let conflict = c.resume_tree(changed).await.unwrap();
+    assert_eq!(
+        issue_code(&conflict),
+        Some(v1::IssueCode::IdempotencyConflict)
+    );
+    let not_v7 = c
+        .pause_tree(v1::PauseTreeRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: "4b5d1f3e-0000-4000-8000-000000000000".into(),
+                ..request.meta.unwrap()
+            }),
+        })
+        .await;
+    assert!(matches!(not_v7, Err(ClientError::InvalidArgument(_))));
+}
+
+#[tokio::test]
+async fn pause_tree_waits_for_every_participating_machine() {
+    let (c, controls) = shadow();
+    inject(
+        &controls,
+        ScenarioInput::HostUnreachable {
+            environment_id: ENV_STUDIO.into(),
+        },
+    )
+    .await;
+    let pause = c
+        .pause_tree(v1::PauseTreeRequest {
+            meta: meta(
+                v1::Target {
+                    mission_id: Some(MISSION_LIVE.into()),
+                    ..target()
+                },
+                0,
+            ),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&pause), v1::ReceiptPhase::Accepted);
+    let phase_of = || {
+        let c = c.clone();
+        async move {
+            c.list_missions(v1::ListMissionsRequest {
+                window: window(10, ""),
+            })
+            .await
+            .unwrap()
+            .rows
+            .into_iter()
+            .find(|m| rid(&m.r#ref) == MISSION_LIVE)
+            .unwrap()
+            .pause_phase
+        }
+    };
+    assert_eq!(phase_of().await, Some(v1::PausePhase::PausePending as i32));
+    inject(
+        &controls,
+        ScenarioInput::HostReachable {
+            environment_id: ENV_STUDIO.into(),
+        },
+    )
+    .await;
+    assert_eq!(phase_of().await, Some(v1::PausePhase::Paused as i32));
+}

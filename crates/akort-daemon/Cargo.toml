@@ -1,0 +1,36 @@
+[package]
+name = "akort-daemon"
+description = "akortd: the sovereign Akort host daemon serving akort.v1 over tonic with a SQLite WAL ledger."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "akort_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "akortd"
+path = "src/bin/akortd.rs"
+
+[dependencies]
+akort-proto.workspace = true
+tonic.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+tokio.workspace = true
+tokio-stream = { workspace = true, features = ["net", "sync"] }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
