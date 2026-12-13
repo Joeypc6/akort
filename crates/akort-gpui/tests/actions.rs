@@ -14,11 +14,15 @@ use akort_client::{
     StoreSnapshot, connect, v1,
 };
 use akort_gpui::layout::{Rect, compute_layout};
-use akort_gpui::session::{DensityMode, PanelTab, VIEW_STEMS, bootstrap_store};
+use akort_gpui::session::{
+    AgentAction, DensityMode, DesktopSession, PanelTab, VIEW_STEMS, bootstrap_store,
+};
 use akort_gpui::views::overlays::{
     MENU_H, MENU_W, PALETTE_MAX_H, PALETTE_W, ROUTE_PICKER_H, ROUTE_PICKER_W, menu_rect,
     palette_rect, route_picker_rect,
 };
+use akort_gpui::{AkortAssets, RootView};
+use gpui::{AppContext as _, AssetSource, TestAppContext};
 
 fn device_scope() -> DeviceScope {
     DeviceScope {
@@ -300,9 +304,9 @@ fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
 
 #[test]
 fn view_stems_and_overlay_geometry_contracts() {
-    assert_eq!(VIEW_STEMS.len(), 27);
+    assert_eq!(VIEW_STEMS.len(), 28);
     let unique: BTreeSet<&str> = VIEW_STEMS.iter().copied().collect();
-    assert_eq!(unique.len(), 27, "all 27 board stems must be unique");
+    assert_eq!(unique.len(), 28, "all 28 board stems must be unique");
     for stem in VIEW_STEMS {
         assert!(!stem.ends_with("-dark"), "stem `{stem}` must omit -dark");
         let (prefix, suffix) = stem
@@ -312,7 +316,12 @@ fn view_stems_and_overlay_geometry_contracts() {
         assert!(prefix.chars().all(|c| c.is_ascii_digit()));
         assert!(!suffix.is_empty());
     }
-    for required in ["125-route-picker", "129-command-palette", "130-agent-menu"] {
+    for required in [
+        "125-route-picker",
+        "129-command-palette",
+        "130-agent-menu",
+        "131-inline-agent-chat",
+    ] {
         assert!(
             unique.contains(required),
             "missing overlay board stem `{required}`"
@@ -346,4 +355,98 @@ fn view_stems_and_overlay_geometry_contracts() {
         Rect::new(1400.0 - MENU_W, 860.0 - MENU_H, MENU_W, MENU_H),
         "context menu flips inside window bounds near right/bottom edges"
     );
+}
+
+#[test]
+fn agent_menu_has_nine_actions_with_destructive_ones_isolated_last() {
+    assert_eq!(AgentAction::ALL.len(), 9);
+    let unique: std::collections::HashSet<AgentAction> = AgentAction::ALL.into_iter().collect();
+    assert_eq!(unique.len(), 9, "menu actions must be unique");
+    let destructive: Vec<AgentAction> = AgentAction::ALL
+        .into_iter()
+        .filter(|a| a.is_destructive())
+        .collect();
+    assert_eq!(
+        destructive,
+        vec![AgentAction::RestartFresh, AgentAction::StopAgentOrSubtree]
+    );
+    assert_eq!(
+        &AgentAction::ALL[7..],
+        &[AgentAction::RestartFresh, AgentAction::StopAgentOrSubtree],
+        "destructive actions sit at the bottom"
+    );
+    assert!(AgentAction::ALL[..7].iter().all(|a| !a.is_destructive()));
+}
+
+#[test]
+fn akort_assets_load_all_icons_and_reject_unknown_paths() {
+    let assets = AkortAssets;
+    let listed = assets.list("icons/").expect("list icons");
+    assert_eq!(listed.len(), 105);
+    for path in &listed {
+        let bytes = assets
+            .load(path)
+            .expect("load succeeds")
+            .unwrap_or_else(|| panic!("listed icon `{path}` must load"));
+        assert!(bytes.starts_with(b"<svg "), "`{path}` is not an svg");
+    }
+    assert!(
+        assets
+            .load("icons/not-a-real-icon.svg")
+            .expect("load")
+            .is_none()
+    );
+    assert!(assets.load("fonts/x.ttf").expect("load").is_none());
+}
+
+#[gpui::test]
+fn agent_click_opens_inline_chat_and_only_pop_out_detaches(cx: &mut TestAppContext) {
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let (store, controls, mission_id) = rt.block_on(async {
+        let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+        let store = AkortStore::new(connected.client.clone(), device_scope());
+        let mission_id = bootstrap_store(&store).await.expect("bootstraps");
+        (store, connected.shadow, mission_id)
+    });
+    let session = cx.new(|cx| {
+        DesktopSession::new(
+            rt.clone(),
+            store,
+            controls,
+            "shadow",
+            mission_id,
+            DensityMode::Dense,
+            cx,
+        )
+    });
+    let (_root, vcx) = cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
+
+    session.update(vcx, |s, cx| {
+        assert!(s.open_agent_inline_by_id(AGENT_CLIENT, cx));
+        assert!(s.inline_agent.is_some());
+        assert_eq!(s.active_tab, PanelTab::Tree);
+        assert_eq!(s.window_registry.len(), 0, "inline open creates no window");
+    });
+
+    let target = session.read_with(vcx, |s, _| {
+        s.resolve_agent_target(AGENT_CLIENT).expect("target")
+    });
+    session.update(vcx, |s, cx| {
+        assert!(s.dispatch_agent_action_without_window(target, AgentAction::OpenInline, cx));
+        assert!(s.inline_agent.is_some());
+        assert_eq!(s.window_registry.len(), 0);
+    });
+
+    let target = session.read_with(vcx, |s, _| {
+        s.resolve_agent_target(AGENT_CLIENT).expect("target")
+    });
+    vcx.update(|window, cx| {
+        session.update(cx, |s, cx| {
+            s.dispatch_agent_action(target, AgentAction::PopOutWindow, window, cx);
+        });
+    });
+    session.read_with(vcx, |s, _| {
+        assert_eq!(s.window_registry.len(), 1, "only PopOutWindow detaches");
+        assert!(s.inline_agent.is_some(), "pop-out keeps inline chat intact");
+    });
 }

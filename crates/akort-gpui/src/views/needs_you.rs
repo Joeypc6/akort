@@ -44,8 +44,6 @@ impl InboxFilter {
 #[derive(Default)]
 struct NeedsYouUiState {
     filter: InboxFilter,
-    select_mode: bool,
-    selected_ids: HashSet<String>,
     chosen_options: HashMap<String, String>,
     custom_answers: HashMap<String, String>,
     expanded_commands: HashSet<String>,
@@ -54,25 +52,41 @@ struct NeedsYouUiState {
 
 impl Global for NeedsYouUiState {}
 
+struct SourceInfo {
+    agent_id: String,
+    title: String,
+    detail: String,
+    role_key: String,
+    resolvable: bool,
+}
+
 fn request_id(req: &v1::OwnerRequest) -> String {
     req.r#ref
         .as_ref()
         .map_or_else(String::new, |r| r.id.clone())
 }
 
-fn source_label(session: &DesktopSession, req: &v1::OwnerRequest) -> String {
-    let agent = session.agent(&req.source_id);
-    let title = agent.map_or(req.source_id.as_str(), |a| a.title.as_str());
-    let detail = if let Some(a) = agent {
-        if a.execution_environment_id == "env-studio" {
+fn source_info(session: &DesktopSession, source_id: &str) -> SourceInfo {
+    let agent = session.agent(source_id);
+    let title = agent.map_or(source_id, |a| a.title.as_str()).to_owned();
+    let (detail, role_key) = if let Some(a) = agent {
+        let detail = if a.execution_environment_id == "env-studio" {
             "Studio".to_owned()
         } else {
             capitalize(&a.role_key)
-        }
+        };
+        (detail, a.role_key.clone())
     } else {
-        "Agent".to_owned()
+        ("Agent".to_owned(), String::new())
     };
-    format!("{title} · {detail}")
+    let resolvable = session.resolve_agent_target(source_id).is_some();
+    SourceInfo {
+        agent_id: source_id.to_owned(),
+        title,
+        detail,
+        role_key,
+        resolvable,
+    }
 }
 
 fn capitalize(value: &str) -> String {
@@ -95,6 +109,102 @@ fn matches_filter(req: &v1::OwnerRequest, filter: InboxFilter) -> bool {
     }
 }
 
+fn render_agent_source_link(
+    info: &SourceInfo,
+    element_id: impl Into<SharedString>,
+    show_role_icon: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let label = format!("{} · {}", info.title, info.detail);
+    let mut inner = div().flex().flex_row().items_center().gap(px(6.0));
+    if show_role_icon {
+        inner = inner.child(components::icon(
+            theme::role_icon_name(&info.role_key),
+            13.0,
+            theme::MUTED,
+        ));
+    }
+    inner = inner.child(
+        components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, label)
+            .font_weight(FontWeight::MEDIUM),
+    );
+    if !info.resolvable {
+        return inner.into_any_element();
+    }
+    let agent_id = info.agent_id.clone();
+    inner
+        .id(element_id.into())
+        .px(px(4.0))
+        .py(px(2.0))
+        .mx(px(-4.0))
+        .rounded(px(5.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::ON_PRIMARY.alpha(0.05)))
+        .child(components::icon("chevron-right", 12.0, theme::TERTIARY))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            s.open_agent_inline_by_id(&agent_id, cx);
+        }))
+        .into_any_element()
+}
+
+fn render_decision_source_heading(
+    info: &SourceInfo,
+    mission_context: String,
+    req_id: &str,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let mut title_row = div().flex().flex_row().items_center().gap(px(5.0)).child(
+        components::text(
+            theme::size::NODE_TITLE + bump,
+            theme::INK,
+            info.title.clone(),
+        )
+        .font_weight(FontWeight::SEMIBOLD),
+    );
+    if info.resolvable {
+        title_row = title_row.child(components::icon("chevron-right", 13.0, theme::TERTIARY));
+    }
+
+    let heading = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .child(components::role_tile(&info.role_key))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(title_row)
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::TERTIARY,
+                    mission_context,
+                )),
+        );
+
+    if !info.resolvable {
+        return heading.into_any_element();
+    }
+
+    let agent_id = info.agent_id.clone();
+    heading
+        .id(SharedString::from(format!("decision-source-{req_id}")))
+        .px(px(6.0))
+        .py(px(4.0))
+        .mx(px(-6.0))
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme::ON_PRIMARY.alpha(0.04)))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            s.open_agent_inline_by_id(&agent_id, cx);
+        }))
+        .into_any_element()
+}
+
 /// Fills `layout.panel` (36px context bar + cross-mission request inbox).
 pub fn render_needs_you(
     session: &DesktopSession,
@@ -106,9 +216,9 @@ pub fn render_needs_you(
     let total_count = open.len();
     let blocking_count = open.iter().filter(|r| r.blocking).count();
 
-    let (filter, select_mode, selected_count) = cx
+    let filter = cx
         .try_global::<NeedsYouUiState>()
-        .map(|s| (s.filter, s.select_mode, s.selected_ids.len()))
+        .map(|s| s.filter)
         .unwrap_or_default();
 
     let count_label = format!(
@@ -136,54 +246,29 @@ pub fn render_needs_you(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(8.0))
+                .child(components::icon("inbox", 14.0, theme::MUTED))
                 .child(
                     components::text(theme::size::CHROME + bump, theme::INK, count_label)
                         .font_weight(FontWeight::MEDIUM),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .children(InboxFilter::ALL.into_iter().map(|tab| {
-                            let active = filter == tab;
-                            components::pill_chip(tab.label(), active)
-                                .id(SharedString::from(format!("inbox-filter-{}", tab.label())))
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                                    cx.default_global::<NeedsYouUiState>().filter = tab;
-                                    cx.notify();
-                                }))
-                        })),
                 ),
         )
         .child(
-            div().flex().flex_row().items_center().gap(px(6.0)).child(
-                components::secondary_button(
-                    "inbox-batch-select",
-                    if select_mode {
-                        format!("Select ({selected_count})")
-                    } else {
-                        "Select".to_owned()
-                    },
-                )
-                .h(px(26.0))
-                .border_color(if select_mode {
-                    theme::PRIMARY
-                } else {
-                    theme::CARD_EDGE
-                })
-                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                    let ui = cx.default_global::<NeedsYouUiState>();
-                    ui.select_mode = !ui.select_mode;
-                    if !ui.select_mode {
-                        ui.selected_ids.clear();
-                    }
-                    cx.notify();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .children(InboxFilter::ALL.into_iter().map(|tab| {
+                    let active = filter == tab;
+                    components::pill_chip(tab.label(), active)
+                        .id(SharedString::from(format!("inbox-filter-{}", tab.label())))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                            cx.default_global::<NeedsYouUiState>().filter = tab;
+                            cx.notify();
+                        }))
                 })),
-            ),
         );
 
     let filtered: Vec<&v1::OwnerRequest> = open
@@ -201,8 +286,8 @@ pub fn render_needs_you(
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .p(px(14.0))
+            .gap(px(14.0))
+            .p(px(16.0))
             .overflow_y_scroll();
 
         for req in filtered {
@@ -215,7 +300,6 @@ pub fn render_needs_you(
                         req,
                         decision,
                         use_primary,
-                        select_mode,
                         bump,
                         cx,
                     ));
@@ -230,7 +314,6 @@ pub fn render_needs_you(
                         req,
                         approval,
                         use_primary,
-                        select_mode,
                         bump,
                         cx,
                     ));
@@ -239,12 +322,13 @@ pub fn render_needs_you(
                     let use_primary = !primary_used;
                     primary_used = true;
                     cards = cards.child(render_failed_ci_card(
+                        session,
+                        req,
                         Some(request_id(req)),
                         &ci.pr_id,
                         &ci.check_name,
                         "src/export.rs:216",
                         use_primary,
-                        select_mode,
                         bump,
                         cx,
                     ));
@@ -295,9 +379,7 @@ fn render_empty_state(
                 .size(px(36.0))
                 .rounded(px(8.0))
                 .bg(theme::STATUS_POSITIVE)
-                .text_size(theme::type_px(theme::size::HEADING, bump))
-                .text_color(AgentState::Running.color())
-                .child("✓"),
+                .child(components::icon("check", 16.0, AgentState::Running.color())),
         )
         .child(
             components::text(
@@ -324,52 +406,16 @@ fn render_empty_state(
     box_el.into_any_element()
 }
 
-fn batch_checkbox(
-    id: &str,
-    checked: bool,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let key = id.to_owned();
-    div()
-        .id(SharedString::from(format!("inbox-sel-{id}")))
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(18.0))
-        .rounded(px(4.0))
-        .bg(if checked { theme::PRIMARY } else { theme::BG })
-        .border_1()
-        .border_color(if checked {
-            theme::PRIMARY
-        } else {
-            theme::INPUT_EDGE
-        })
-        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-        .text_color(theme::ON_PRIMARY)
-        .cursor_pointer()
-        .child(if checked { "✓" } else { "" })
-        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-            let ui = cx.default_global::<NeedsYouUiState>();
-            if !ui.selected_ids.remove(&key) {
-                ui.selected_ids.insert(key.clone());
-            }
-            cx.notify();
-        }))
-        .into_any_element()
-}
-
 fn render_decision_card(
     session: &DesktopSession,
     req: &v1::OwnerRequest,
     decision: &v1::DecisionBody,
     use_primary: bool,
-    select_mode: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let req_id = request_id(req);
-    let source = source_label(session, req);
+    let source = source_info(session, &req.source_id);
     let default_opt = decision
         .options
         .iter()
@@ -378,7 +424,7 @@ fn render_decision_card(
         .map(|o| o.option_key.clone())
         .unwrap_or_default();
 
-    let (chosen_key, custom_text, is_selected) = cx
+    let (chosen_key, custom_text) = cx
         .try_global::<NeedsYouUiState>()
         .map(|s| {
             (
@@ -387,78 +433,97 @@ fn render_decision_card(
                     .cloned()
                     .unwrap_or_else(|| default_opt.clone()),
                 s.custom_answers.get(&req_id).cloned().unwrap_or_default(),
-                s.selected_ids.contains(&req_id),
             )
         })
-        .unwrap_or_else(|| (default_opt.clone(), String::new(), false));
+        .unwrap_or_else(|| (default_opt.clone(), String::new()));
 
-    let mut header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0));
-    let mut left_meta = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .child(components::status_badge(AgentState::NeedsYou))
-        .child(
-            components::text(theme::size::CHROME + bump, theme::BODY, source)
-                .font_weight(FontWeight::MEDIUM),
-        );
-    if select_mode {
-        left_meta = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(batch_checkbox(&req_id, is_selected, bump, cx))
-            .child(left_meta);
+    let is_location_stream = req.source_id == AGENT_LOCATION_STREAM;
+    let mission_context = if is_location_stream {
+        "Atlas / Live courier tracking · Spec 2/3".to_owned()
+    } else {
+        session
+            .active_mission()
+            .map_or_else(|| "Atlas".to_owned(), |m| format!("Atlas / {}", m.title))
+    };
+    let blocking_consequence = if is_location_stream {
+        Some("Blocks Client lead and Map view refresh cadence until answered")
+    } else if req.blocking {
+        Some("Blocks downstream mission lanes until answered")
+    } else {
+        None
+    };
+
+    let source_heading =
+        render_decision_source_heading(&source, mission_context, &req_id, bump, cx);
+
+    let mut card_header_text = div().flex().flex_col().gap(px(2.0)).child(
+        components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::NEEDS_YOU_DOT,
+            if req.blocking {
+                "Blocking decision"
+            } else {
+                "Decision"
+            },
+        )
+        .font_weight(FontWeight::MEDIUM),
+    );
+    if let Some(consequence) = blocking_consequence {
+        card_header_text = card_header_text.child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            consequence,
+        ));
     }
-    header = header.child(left_meta);
-    if req.blocking {
-        header = header.child(
+
+    let card_header = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(10.0))
+        .child(
             div()
                 .flex()
+                .flex_none()
                 .items_center()
-                .h(px(20.0))
-                .px(px(7.0))
-                .rounded(px(5.0))
+                .justify_center()
+                .size(px(26.0))
+                .rounded(px(7.0))
                 .bg(theme::STATUS_WARN)
-                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                .text_color(AgentState::NeedsYou.color())
-                .child("Blocking"),
-        );
-    }
+                .child(components::icon(
+                    AgentState::NeedsYou.icon_name(),
+                    14.0,
+                    theme::NEEDS_YOU_DOT,
+                )),
+        )
+        .child(card_header_text);
 
     let options_col = div()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(4.0))
         .children(decision.options.iter().map(|opt| {
             let active = chosen_key == opt.option_key && custom_text.is_empty();
             let req_id_opt = req_id.clone();
             let opt_key = opt.option_key.clone();
-            let radio_dot = div()
+
+            let mut radio_dot = div()
                 .flex()
+                .flex_none()
                 .items_center()
                 .justify_center()
                 .size(px(16.0))
                 .rounded_full()
                 .border_1()
                 .border_color(if active {
-                    theme::FOCUS
+                    theme::ACCENT
                 } else {
-                    theme::INPUT_EDGE
-                })
-                .bg(theme::BG)
-                .child(div().size(px(8.0)).rounded_full().bg(if active {
-                    theme::PRIMARY
-                } else {
-                    theme::BG
-                }));
+                    theme::EDGE_IDLE
+                });
+            if active {
+                radio_dot = radio_dot.child(div().size(px(6.0)).rounded_full().bg(theme::ACCENT));
+            }
+
             let mut row = div()
                 .id(SharedString::from(format!(
                     "decision-opt-{req_id}-{}",
@@ -468,32 +533,40 @@ fn render_decision_card(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(36.0))
-                .px(px(10.0))
+                .h(px(38.0))
+                .px(px(12.0))
                 .rounded(px(7.0))
-                .bg(if active { theme::RAISED } else { theme::TILE })
-                .border_1()
-                .border_color(if active {
-                    theme::FOCUS
+                .bg(if active {
+                    theme::ON_PRIMARY.alpha(0.05)
                 } else {
-                    theme::CARD_EDGE
+                    theme::ON_PRIMARY.alpha(0.0)
                 })
                 .cursor_pointer()
-                .hover(|s| s.border_color(theme::HOVER_EDGE))
+                .hover(|s| {
+                    s.bg(if active {
+                        theme::ON_PRIMARY.alpha(0.07)
+                    } else {
+                        theme::ON_PRIMARY.alpha(0.03)
+                    })
+                })
                 .child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(10.0))
                         .child(radio_dot)
                         .child(
                             components::text(
                                 theme::size::CHROME + bump,
-                                theme::INK,
+                                if active { theme::INK } else { theme::BODY },
                                 opt.label.clone(),
                             )
-                            .font_weight(FontWeight::MEDIUM),
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            }),
                         ),
                 )
                 // Selecting a radio row updates choice only; explicit Send answer submits.
@@ -504,18 +577,15 @@ fn render_decision_card(
                     ui.custom_answers.remove(&req_id_opt);
                     cx.notify();
                 }));
+
             if opt.recommended {
                 row = row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .h(px(20.0))
-                        .px(px(7.0))
-                        .rounded(px(5.0))
-                        .bg(theme::STATUS_POSITIVE)
-                        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                        .text_color(AgentState::Running.color())
-                        .child("Recommended"),
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::ACCENT,
+                        "Recommended",
+                    )
+                    .font_weight(FontWeight::MEDIUM),
                 );
             }
             row
@@ -528,13 +598,18 @@ fn render_decision_card(
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(34.0))
-        .px(px(10.0))
+        .h(px(36.0))
+        .px(px(12.0))
         .rounded(px(7.0))
         .bg(theme::BG)
         .border_1()
-        .border_color(theme::INPUT_EDGE)
+        .border_color(if custom_text.is_empty() {
+            theme::hairline_rgba()
+        } else {
+            theme::LINE.hsla()
+        })
         .cursor_pointer()
+        .hover(|s| s.border_color(theme::CARD_EDGE))
         .child(components::text(
             theme::size::CHROME + bump,
             if custom_text.is_empty() {
@@ -543,7 +618,7 @@ fn render_decision_card(
                 theme::INK
             },
             if custom_text.is_empty() {
-                "Or write a custom answer…".to_owned()
+                "Write another answer...".to_owned()
             } else {
                 custom_text.clone()
             },
@@ -562,18 +637,38 @@ fn render_decision_card(
     let submit_req_id = req_id.clone();
     let submit_option = chosen_key.clone();
     let submit_custom = custom_text.clone();
-    let send_btn = if use_primary {
-        components::primary_button(
-            SharedString::from(format!("decision-send-{req_id}")),
-            "Send answer",
-        )
+    let send_fg = if use_primary {
+        theme::ON_PRIMARY
     } else {
-        components::secondary_button(
-            SharedString::from(format!("decision-send-{req_id}")),
-            "Send answer",
-        )
-    }
-    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+        theme::BODY
+    };
+    let mut send_btn = div()
+        .id(SharedString::from(format!("decision-send-{req_id}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .h(px(30.0))
+        .px(px(14.0))
+        .rounded(px(7.0))
+        .font_family(theme::FONT_SANS)
+        .text_size(theme::type_px(theme::size::CHROME, bump))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(send_fg)
+        .cursor_pointer()
+        .child(components::icon("arrow-up", 13.0, send_fg))
+        .child("Send answer");
+    send_btn = if use_primary {
+        send_btn.bg(theme::PRIMARY)
+    } else {
+        send_btn
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::CARD_EDGE)
+            .hover(|s| s.border_color(theme::HOVER_EDGE))
+    };
+    let send_btn = send_btn.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
         let answer = if submit_custom.is_empty() {
             v1::RequestAnswer {
                 answer: Some(v1::request_answer::Answer::OptionKey(submit_option.clone())),
@@ -595,43 +690,17 @@ fn render_decision_card(
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
+        .justify_end()
         .pt(px(2.0))
-        .child(components::text(
-            theme::size::TRAY_LABEL + bump,
-            theme::TERTIARY,
-            "Choice requires explicit Send answer",
-        ))
         .child(send_btn);
 
-    let is_location_stream = req.source_id == AGENT_LOCATION_STREAM;
-    let mission_context = if is_location_stream {
-        "Atlas · Live courier tracking · Spec 2/3".to_owned()
-    } else {
-        session
-            .active_mission()
-            .map_or_else(|| "Atlas".to_owned(), |m| format!("Atlas · {}", m.title))
-    };
-    let blocking_consequence = if is_location_stream {
-        Some("Blocks Client lead and Map view refresh cadence until answered")
-    } else if req.blocking {
-        Some("Blocks downstream mission lanes until answered")
-    } else {
-        None
-    };
-
-    let mut content = div()
+    let content = div()
         .flex_1()
         .flex()
         .flex_col()
-        .gap(px(10.0))
-        .p(px(14.0))
-        .child(header)
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            mission_context,
-        ))
+        .gap(px(12.0))
+        .p(px(16.0))
+        .child(card_header)
         .child(
             components::text(
                 theme::size::HEADING + bump,
@@ -639,51 +708,28 @@ fn render_decision_card(
                 decision.question.clone(),
             )
             .font_weight(FontWeight::SEMIBOLD),
-        );
+        )
+        .child(options_col)
+        .child(custom_input)
+        .child(footer);
 
-    if let Some(consequence) = blocking_consequence {
-        content = content.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(6.0))
-                .rounded(px(6.0))
-                .bg(theme::STATUS_WARN)
-                .border_1()
-                .border_color(theme::LINE)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    AgentState::NeedsYou.color(),
-                    AgentState::NeedsYou.symbol(),
-                ))
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::BODY,
-                    consequence,
-                )),
-        );
-    }
-
-    content = content.child(options_col).child(custom_input).child(footer);
-
-    div()
+    let card = div()
         .flex()
         .flex_row()
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
-        .border_color(theme::CARD_EDGE)
+        .border_color(theme::hairline_rgba())
         .overflow_hidden()
-        .child(
-            div()
-                .w(px(3.0))
-                .flex_none()
-                .bg(AgentState::NeedsYou.color()),
-        )
-        .child(content)
+        .child(div().w(px(2.0)).flex_none().bg(theme::NEEDS_YOU_DOT))
+        .child(content);
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(source_heading)
+        .child(card)
         .into_any_element()
 }
 
@@ -692,27 +738,20 @@ fn render_approval_card(
     req: &v1::OwnerRequest,
     approval: &v1::ApprovalBody,
     use_primary: bool,
-    select_mode: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let req_id = request_id(req);
-    let source = source_label(session, req);
-    let (cmd_open, is_selected) = cx
+    let source = source_info(session, &req.source_id);
+    let cmd_open = cx
         .try_global::<NeedsYouUiState>()
-        .map(|s| {
-            (
-                s.expanded_commands.contains(&req_id),
-                s.selected_ids.contains(&req_id),
-            )
-        })
-        .unwrap_or_default();
+        .is_some_and(|s| s.expanded_commands.contains(&req_id));
 
     let kind_label = match approval
         .kind
         .and_then(|k| v1::ApprovalKind::try_from(k).ok())
     {
-        Some(v1::ApprovalKind::Command) => "Command approval",
+        Some(v1::ApprovalKind::Command) => "Needs approval",
         _ => "Tool approval",
     };
 
@@ -725,6 +764,38 @@ fn render_approval_card(
     let review_id = req_id.clone();
     let approve_id = req_id.clone();
     let reject_id = req_id.clone();
+
+    let review_btn = div()
+        .id(SharedString::from(format!("approval-review-{req_id}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .bg(theme::RAISED)
+        .border_1()
+        .border_color(theme::hairline_rgba())
+        .font_family(theme::FONT_SANS)
+        .text_size(theme::type_px(theme::size::CHROME, bump))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::BODY)
+        .cursor_pointer()
+        .hover(|s| s.border_color(theme::HOVER_EDGE))
+        .child(components::icon("list-checks", 13.0, theme::MUTED))
+        .child(if cmd_open {
+            "Hide command"
+        } else {
+            "Review command"
+        })
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            let ui = cx.default_global::<NeedsYouUiState>();
+            if !ui.expanded_commands.remove(&review_id) {
+                ui.expanded_commands.insert(review_id.clone());
+            }
+            cx.notify();
+        }));
 
     let approve_btn = if use_primary {
         components::primary_button(
@@ -749,66 +820,74 @@ fn render_approval_card(
         );
     }));
 
-    let mut left_meta = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(20.0))
-                .px(px(7.0))
-                .rounded(px(5.0))
-                .bg(theme::STATUS_BLUE)
-                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                .text_color(AgentState::Waiting.color())
-                .child(kind_label),
-        )
-        .child(
-            components::text(theme::size::CHROME + bump, theme::BODY, source)
-                .font_weight(FontWeight::MEDIUM),
-        );
-    if select_mode {
-        left_meta = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(batch_checkbox(&req_id, is_selected, bump, cx))
-            .child(left_meta);
-    }
+    let source_link = render_agent_source_link(
+        &source,
+        format!("approval-source-{req_id}"),
+        false,
+        bump,
+        cx,
+    );
 
     let mut card = div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(12.0))
         .p(px(14.0))
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
-        .border_color(theme::CARD_EDGE)
+        .border_color(theme::hairline_rgba())
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .child(left_meta)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    detail_id.clone(),
-                )),
-        )
-        .child(
-            components::text(
-                theme::size::HEADING + bump,
-                theme::INK,
-                approval.summary.clone(),
-            )
-            .font_weight(FontWeight::SEMIBOLD),
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(components::role_tile(&source.role_key))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    components::text(
+                                        theme::size::CHROME_SMALL + bump,
+                                        theme::NEEDS_YOU_DOT,
+                                        kind_label,
+                                    )
+                                    .font_weight(FontWeight::MEDIUM),
+                                )
+                                .child(
+                                    components::text(
+                                        theme::size::NODE_TITLE + bump,
+                                        theme::INK,
+                                        approval.summary.clone(),
+                                    )
+                                    .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(source_link)
+                                        .child(components::mono(
+                                            theme::size::MONO_COUNTER + bump,
+                                            theme::TERTIARY,
+                                            detail_id.clone(),
+                                        )),
+                                ),
+                        ),
+                )
+                .child(review_btn),
         );
 
     if cmd_open {
@@ -818,7 +897,7 @@ fn render_approval_card(
                 .rounded(px(6.0))
                 .bg(theme::BG)
                 .border_1()
-                .border_color(theme::LINE)
+                .border_color(theme::hairline_rgba())
                 .child(components::mono(
                     theme::size::MONO_LOG + bump,
                     theme::BODY,
@@ -834,78 +913,52 @@ fn render_approval_card(
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(8.0))
+            .justify_end()
+            .gap(px(6.0))
             .child(
-                components::secondary_button(
-                    SharedString::from(format!("approval-review-{req_id}")),
-                    if cmd_open {
-                        "Hide command"
-                    } else {
-                        "Review command"
-                    },
+                components::danger_button(
+                    SharedString::from(format!("approval-reject-{req_id}")),
+                    "Reject",
                 )
-                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                    let ui = cx.default_global::<NeedsYouUiState>();
-                    if !ui.expanded_commands.remove(&review_id) {
-                        ui.expanded_commands.insert(review_id.clone());
-                    }
-                    cx.notify();
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.answer_request(
+                        &reject_id,
+                        v1::RequestAnswer {
+                            answer: Some(v1::request_answer::Answer::Approval(
+                                v1::ApprovalDecision::Deny as i32,
+                            )),
+                        },
+                        cx,
+                    );
                 })),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        components::danger_button(
-                            SharedString::from(format!("approval-reject-{req_id}")),
-                            "Reject",
-                        )
-                        .on_click(cx.listener(
-                            move |s, _: &ClickEvent, _, cx| {
-                                s.answer_request(
-                                    &reject_id,
-                                    v1::RequestAnswer {
-                                        answer: Some(v1::request_answer::Answer::Approval(
-                                            v1::ApprovalDecision::Deny as i32,
-                                        )),
-                                    },
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(approve_btn),
-            ),
+            .child(approve_btn),
     )
     .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_failed_ci_card(
+    session: &DesktopSession,
+    req: &v1::OwnerRequest,
     live_req_id: Option<String>,
     pr_id: &str,
     check_name: &str,
     location: &str,
     use_primary: bool,
-    select_mode: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let card_key = live_req_id.clone().unwrap_or_else(|| format!("ci-{pr_id}"));
-    let (logs_open, is_selected) = cx
+    let logs_open = cx
         .try_global::<NeedsYouUiState>()
-        .map(|s| (s.beacon_ci_logs_open, s.selected_ids.contains(&card_key)))
-        .unwrap_or_default();
+        .is_some_and(|s| s.beacon_ci_logs_open);
 
     let pr_label = if pr_id == PR_92 {
         "Beacon PR #92".to_owned()
     } else {
         format!("PR {pr_id}")
     };
+    let source = source_info(session, &req.source_id);
 
     let assign_req = live_req_id.clone();
     let defer_req = live_req_id;
@@ -934,30 +987,31 @@ fn render_failed_ci_card(
         .flex_row()
         .items_center()
         .gap(px(8.0))
+        .child(components::icon(
+            AgentState::Failed.icon_name(),
+            14.0,
+            AgentState::Failed.color(),
+        ))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(20.0))
-                .px(px(7.0))
-                .rounded(px(5.0))
-                .bg(theme::STATUS_RED)
-                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                .text_color(AgentState::Failed.color())
-                .child("Failed CI"),
+            components::text(
+                theme::size::CHROME_SMALL + bump,
+                AgentState::Failed.color(),
+                "Failed CI",
+            )
+            .font_weight(FontWeight::MEDIUM),
         )
         .child(
             components::text(theme::size::CHROME + bump, theme::BODY, pr_label)
                 .font_weight(FontWeight::MEDIUM),
         );
-    if select_mode {
-        left_meta = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(batch_checkbox(&card_key, is_selected, bump, cx))
-            .child(left_meta);
+    if source.resolvable {
+        left_meta = left_meta.child(render_agent_source_link(
+            &source,
+            format!("ci-source-{pr_id}"),
+            true,
+            bump,
+            cx,
+        ));
     }
 
     let mut card = div()
@@ -968,7 +1022,7 @@ fn render_failed_ci_card(
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
-        .border_color(theme::CARD_EDGE)
+        .border_color(theme::hairline_rgba())
         .child(
             div()
                 .flex()
@@ -996,7 +1050,7 @@ fn render_failed_ci_card(
                 .rounded(px(6.0))
                 .bg(theme::BG)
                 .border_1()
-                .border_color(theme::LINE)
+                .border_color(theme::hairline_rgba())
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -1019,7 +1073,7 @@ fn render_failed_ci_card(
                 .rounded(px(6.0))
                 .bg(theme::BG)
                 .border_1()
-                .border_color(theme::LINE)
+                .border_color(theme::hairline_rgba())
                 .child(components::mono(
                     theme::size::MONO_LOG + bump,
                     theme::MUTED,
@@ -1082,6 +1136,7 @@ fn render_grant_card(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let req_id = request_id(req);
+    let source = source_info(session, &req.source_id);
     let approve_id = req_id.clone();
     let reject_id = req_id.clone();
     div()
@@ -1092,17 +1147,26 @@ fn render_grant_card(
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(components::text(
-            theme::size::CHROME + bump,
-            theme::BODY,
-            format!(
-                "{} · Grant {} paths in {}",
-                source_label(session, req),
-                grant.path_count,
-                grant.repo_id
-            ),
-        ))
+        .border_color(theme::hairline_rgba())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(render_agent_source_link(
+                    &source,
+                    format!("grant-source-{req_id}"),
+                    true,
+                    bump,
+                    cx,
+                ))
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::BODY,
+                    format!("Grant {} paths in {}", grant.path_count, grant.repo_id),
+                )),
+        )
         .child(components::text(
             theme::size::CHROME + bump,
             theme::MUTED,
@@ -1160,6 +1224,7 @@ fn render_escalation_card(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let req_id = request_id(req);
+    let source = source_info(session, &req.source_id);
     let ack_id = req_id.clone();
     div()
         .flex()
@@ -1169,11 +1234,13 @@ fn render_escalation_card(
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(components::text(
-            theme::size::CHROME + bump,
-            theme::BODY,
-            source_label(session, req),
+        .border_color(theme::hairline_rgba())
+        .child(render_agent_source_link(
+            &source,
+            format!("esc-source-{req_id}"),
+            true,
+            bump,
+            cx,
         ))
         .child(
             components::text(
@@ -1201,4 +1268,65 @@ fn render_escalation_card(
             ),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AssetSource;
+
+    #[test]
+    fn needs_you_icons_exist_in_assets() {
+        let assets = crate::AkortAssets;
+        for name in [
+            "inbox",
+            "check",
+            "chevron-right",
+            "arrow-up",
+            "list-checks",
+            AgentState::NeedsYou.icon_name(),
+            AgentState::Failed.icon_name(),
+        ] {
+            let path = components::icon_path(name);
+            assert!(
+                assets.load(&path).unwrap().is_some(),
+                "missing needs_you icon: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_filter_routes_request_kinds() {
+        let blocking_decision = v1::OwnerRequest {
+            blocking: true,
+            body: Some(v1::owner_request::Body::Decision(
+                v1::DecisionBody::default(),
+            )),
+            ..Default::default()
+        };
+        let approval = v1::OwnerRequest {
+            blocking: false,
+            body: Some(v1::owner_request::Body::Approval(
+                v1::ApprovalBody::default(),
+            )),
+            ..Default::default()
+        };
+        let ci = v1::OwnerRequest {
+            blocking: false,
+            body: Some(v1::owner_request::Body::FailedCi(
+                v1::FailedCiBody::default(),
+            )),
+            ..Default::default()
+        };
+
+        assert!(matches_filter(&blocking_decision, InboxFilter::All));
+        assert!(matches_filter(&blocking_decision, InboxFilter::Blocking));
+        assert!(!matches_filter(&blocking_decision, InboxFilter::Approvals));
+
+        assert!(matches_filter(&approval, InboxFilter::Approvals));
+        assert!(!matches_filter(&approval, InboxFilter::Blocking));
+
+        assert!(matches_filter(&ci, InboxFilter::Ci));
+        assert!(!matches_filter(&ci, InboxFilter::Approvals));
+    }
 }

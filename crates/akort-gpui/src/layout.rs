@@ -9,7 +9,9 @@ pub const STATUS_H: f32 = 34.0;
 pub const PORTRAIT_STATUS_H: f32 = 28.0;
 pub const SPLITTER_H: f32 = 8.0;
 pub const SPLITTER_GRIP: (f32, f32) = (40.0, 2.0);
-pub const PORTRAIT_TOP_FRACTION: f32 = 0.56;
+pub const PORTRAIT_TOP_FRACTION: f32 = 0.45;
+pub const PORTRAIT_SPLIT_MIN: f32 = 0.25;
+pub const PORTRAIT_SPLIT_MAX: f32 = 0.75;
 pub const PORTRAIT_COLUMN_MAX: f32 = 736.0;
 pub const PORTRAIT_COMPOSER_H: f32 = 104.0;
 pub const COMPOSER_H: f32 = 72.0;
@@ -49,10 +51,11 @@ impl Rect {
 
     /// Splits off a band of `height` from the top, returning `(band, rest)`.
     pub fn take_top(&self, height: f32) -> (Rect, Rect) {
-        let height = height.min(self.h);
+        let total = self.h.max(0.0);
+        let height = height.clamp(0.0, total);
         (
-            Rect::new(self.x, self.y, self.w, height),
-            Rect::new(self.x, self.y + height, self.w, self.h - height),
+            Rect::new(self.x, self.y, self.w.max(0.0), height),
+            Rect::new(self.x, self.y + height, self.w.max(0.0), total - height),
         )
     }
 
@@ -110,6 +113,35 @@ pub struct LayoutRects {
     pub composer_radius: f32,
 }
 
+pub type ShellLayout = LayoutRects;
+
+pub fn clamp_portrait_fraction(fraction: f32) -> f32 {
+    if fraction.is_finite() {
+        fraction.clamp(PORTRAIT_SPLIT_MIN, PORTRAIT_SPLIT_MAX)
+    } else {
+        PORTRAIT_TOP_FRACTION
+    }
+}
+
+fn portrait_vertical_bounds(height: f32) -> (f32, f32, f32, f32, f32) {
+    let chrome_h = CHROME_H.min(height).max(0.0);
+    let status_h = PORTRAIT_STATUS_H.min((height - chrome_h).max(0.0));
+    let splitter_h = SPLITTER_H.min((height - chrome_h - status_h).max(0.0));
+    let min_top_h = chrome_h;
+    let max_top_h = (height - status_h - splitter_h).max(min_top_h);
+    (chrome_h, status_h, splitter_h, min_top_h, max_top_h)
+}
+
+pub fn portrait_fraction_from_pointer_y(y: f32, height: f32, grab_offset: f32) -> f32 {
+    if !y.is_finite() || !height.is_finite() || !grab_offset.is_finite() || height <= 0.0 {
+        return PORTRAIT_TOP_FRACTION;
+    }
+    let h = height.round().max(1.0);
+    let (_, _, _, min_top_h, max_top_h) = portrait_vertical_bounds(h);
+    let clamped_top = (y - grab_offset).clamp(min_top_h, max_top_h);
+    clamp_portrait_fraction(clamped_top / h)
+}
+
 /// Tabs whose content needs width fold the rail automatically inside the laptop band.
 pub fn tab_folds_rail(tab: PanelTab) -> bool {
     matches!(
@@ -153,10 +185,30 @@ pub fn compute_layout(
     active_tab: PanelTab,
     management_open: bool,
 ) -> LayoutRects {
-    let (width, height) = (width.round(), height.round());
+    compute_layout_with_split(
+        width,
+        height,
+        density,
+        sidebar_collapsed,
+        active_tab,
+        management_open,
+        PORTRAIT_TOP_FRACTION,
+    )
+}
+
+pub fn compute_layout_with_split(
+    width: f32,
+    height: f32,
+    density: DensityMode,
+    sidebar_collapsed: bool,
+    active_tab: PanelTab,
+    management_open: bool,
+    portrait_fraction: f32,
+) -> LayoutRects {
+    let (width, height) = (width.round().max(0.0), height.round().max(0.0));
     let mode = mode_for(width, height);
     if mode == LayoutMode::Portrait {
-        return portrait(width, height, management_open);
+        return portrait(width, height, management_open, portrait_fraction);
     }
     let window = Rect::new(0.0, 0.0, width, height);
     let chrome = Rect::new(0.0, 0.0, width, CHROME_H);
@@ -300,39 +352,39 @@ pub fn popout_layout(width: f32, height: f32) -> LayoutRects {
     }
 }
 
-fn portrait(width: f32, height: f32, management_open: bool) -> LayoutRects {
+fn portrait(width: f32, height: f32, management_open: bool, portrait_fraction: f32) -> LayoutRects {
     let window = Rect::new(0.0, 0.0, width, height);
-    let top_h = (PORTRAIT_TOP_FRACTION * height).round();
-    let chrome = Rect::new(0.0, 0.0, width, CHROME_H);
-    let panel = Rect::new(0.0, CHROME_H, width, top_h - CHROME_H);
+    let fraction = clamp_portrait_fraction(portrait_fraction);
+    let (chrome_h, status_h, splitter_h, min_top_h, max_top_h) = portrait_vertical_bounds(height);
+    let top_h = (fraction * height).round().clamp(min_top_h, max_top_h);
+    let chrome = Rect::new(0.0, 0.0, width, chrome_h);
+    let panel = Rect::new(0.0, chrome_h, width, (top_h - chrome_h).max(0.0));
     let (panel_toolbar, panel_body) = panel.take_top(PANEL_TOOLBAR_H);
-    let splitter = Rect::new(0.0, top_h, width, SPLITTER_H);
-    let (grip_w, grip_h) = SPLITTER_GRIP;
+    let splitter = Rect::new(0.0, top_h, width, splitter_h);
+    let grip_w = SPLITTER_GRIP.0.min(width).max(0.0);
+    let grip_h = SPLITTER_GRIP.1.min(splitter_h).max(0.0);
     let splitter_grip = Rect::new(
-        ((width - grip_w) / 2.0).round(),
-        top_h + ((SPLITTER_H - grip_h) / 2.0).round(),
+        ((width - grip_w) / 2.0).round().max(0.0),
+        top_h + ((splitter_h - grip_h) / 2.0).round().max(0.0),
         grip_w,
         grip_h,
     );
-    let bottom_y = top_h + SPLITTER_H;
-    let bottom_h = height - bottom_y;
-    let coordinator = Rect::new(0.0, bottom_y, width, bottom_h - PORTRAIT_STATUS_H);
-    let status = Rect::new(0.0, height - PORTRAIT_STATUS_H, width, PORTRAIT_STATUS_H);
+    let bottom_y = top_h + splitter_h;
+    let status_y = (height - status_h).max(bottom_y);
+    let coordinator = Rect::new(0.0, bottom_y, width, (status_y - bottom_y).max(0.0));
+    let status = Rect::new(0.0, status_y, width, (height - status_y).max(0.0));
     let (jump_strip, coordinator_rest) = coordinator.take_top(JUMP_STRIP_H);
     let column = coordinator_rest.centered_column(PORTRAIT_COLUMN_MAX, 16.0);
-    let composer = Rect::new(
-        column.x,
-        coordinator.bottom() - COMPOSER_BOTTOM_GAP - PORTRAIT_COMPOSER_H,
-        column.w,
-        PORTRAIT_COMPOSER_H,
-    );
-    let reading_column = Rect::new(
-        column.x,
-        column.y,
-        column.w,
-        composer.y - column.y - COMPOSER_BOTTOM_GAP,
-    );
-    let management = management_open.then(|| Rect::new(0.0, CHROME_H, width, height - CHROME_H));
+    let avail_h = coordinator_rest.h.max(0.0);
+    let bottom_gap = COMPOSER_BOTTOM_GAP.min((avail_h - PORTRAIT_COMPOSER_H).max(0.0));
+    let composer_h = PORTRAIT_COMPOSER_H.min((avail_h - bottom_gap).max(0.0));
+    let composer_y = (coordinator.bottom() - bottom_gap - composer_h).max(column.y);
+    let composer = Rect::new(column.x, composer_y, column.w, composer_h);
+    let reading_gap = COMPOSER_BOTTOM_GAP.min((composer.y - column.y).max(0.0));
+    let reading_h = (composer.y - column.y - reading_gap).max(0.0);
+    let reading_column = Rect::new(column.x, column.y, column.w, reading_h);
+    let management =
+        management_open.then(|| Rect::new(0.0, chrome_h, width, (height - chrome_h).max(0.0)));
     LayoutRects {
         mode: LayoutMode::Portrait,
         window,
@@ -360,6 +412,37 @@ fn portrait(width: f32, height: f32, management_open: bool) -> LayoutRects {
 mod tests {
     use super::*;
 
+    fn assert_nonnegative_portrait(l: &LayoutRects) {
+        assert_eq!(l.mode, LayoutMode::Portrait);
+        for rect in [
+            l.window,
+            l.chrome,
+            l.panel,
+            l.panel_toolbar,
+            l.panel_body,
+            l.splitter.expect("portrait has splitter"),
+            l.splitter_grip.expect("portrait has splitter grip"),
+            l.coordinator,
+            l.jump_strip,
+            l.reading_column,
+            l.composer,
+            l.status,
+        ] {
+            assert!(rect.w >= 0.0, "negative width in {rect:?}");
+            assert!(rect.h >= 0.0, "negative height in {rect:?}");
+            assert!(rect.x >= 0.0, "negative x in {rect:?}");
+            assert!(rect.y >= 0.0, "negative y in {rect:?}");
+            assert!(
+                rect.bottom() <= l.window.h + 0.01,
+                "overflow bottom {rect:?}"
+            );
+        }
+        assert!(l.composer.y >= l.coordinator.y);
+        assert!(l.composer.bottom() <= l.coordinator.bottom());
+        assert!(l.reading_column.y >= l.coordinator.y);
+        assert!(l.reading_column.bottom() <= l.composer.y);
+    }
+
     #[test]
     fn body_height_is_window_minus_74() {
         let l = compute_layout(
@@ -380,5 +463,120 @@ mod tests {
             false,
         );
         assert_eq!(l.panel.h, 1366.0);
+    }
+
+    #[test]
+    fn portrait_default_45_55_at_1080x1920() {
+        let l = compute_layout(
+            1080.0,
+            1920.0,
+            DensityMode::Dense,
+            false,
+            PanelTab::Tree,
+            false,
+        );
+        assert_nonnegative_portrait(&l);
+        assert_eq!(l.chrome, Rect::new(0.0, 0.0, 1080.0, 40.0));
+        assert_eq!(l.panel, Rect::new(0.0, 40.0, 1080.0, 824.0));
+        assert_eq!(l.panel.bottom(), 864.0);
+        assert_eq!(l.splitter, Some(Rect::new(0.0, 864.0, 1080.0, 8.0)));
+        assert_eq!(l.coordinator, Rect::new(0.0, 872.0, 1080.0, 1020.0));
+        assert_eq!(l.coordinator.bottom(), 1892.0);
+        assert_eq!(l.status, Rect::new(0.0, 1892.0, 1080.0, 28.0));
+        assert_eq!(l.status.bottom(), 1920.0);
+    }
+
+    #[test]
+    fn portrait_fraction_clamps_to_quarter_through_three_quarters() {
+        let low = compute_layout_with_split(
+            1080.0,
+            1920.0,
+            DensityMode::Dense,
+            false,
+            PanelTab::Tree,
+            false,
+            0.05,
+        );
+        assert_eq!(low.splitter.unwrap().y, 480.0);
+
+        let high = compute_layout_with_split(
+            1080.0,
+            1920.0,
+            DensityMode::Dense,
+            false,
+            PanelTab::Tree,
+            false,
+            0.95,
+        );
+        assert_eq!(high.splitter.unwrap().y, 1440.0);
+
+        let nan = compute_layout_with_split(
+            1080.0,
+            1920.0,
+            DensityMode::Dense,
+            false,
+            PanelTab::Tree,
+            false,
+            f32::NAN,
+        );
+        assert_eq!(nan.splitter.unwrap().y, 864.0);
+    }
+
+    #[test]
+    fn portrait_rects_stay_nonnegative_at_minimum_320x321() {
+        for fraction in [0.0, 0.25, 0.45, 0.56, 0.75, 1.0] {
+            let l = compute_layout_with_split(
+                320.0,
+                321.0,
+                DensityMode::Dense,
+                false,
+                PanelTab::Tree,
+                false,
+                fraction,
+            );
+            assert_nonnegative_portrait(&l);
+        }
+        let tiny = compute_layout_with_split(
+            100.0,
+            50.0,
+            DensityMode::Dense,
+            false,
+            PanelTab::Tree,
+            true,
+            0.45,
+        );
+        assert_nonnegative_portrait(&tiny);
+    }
+
+    #[test]
+    fn pointer_y_round_trips_with_portrait_splitter_origin() {
+        let grab_offset = 4.0;
+        let height = 1920.0;
+        for target_y in [480.0, 600.0, 864.0, 1200.0, 1440.0] {
+            let fraction =
+                portrait_fraction_from_pointer_y(target_y + grab_offset, height, grab_offset);
+            let l = compute_layout_with_split(
+                1080.0,
+                height,
+                DensityMode::Dense,
+                false,
+                PanelTab::Tree,
+                false,
+                fraction,
+            );
+            assert_eq!(l.splitter.unwrap().y, target_y);
+        }
+        assert_eq!(
+            portrait_fraction_from_pointer_y(0.0, height, grab_offset),
+            PORTRAIT_SPLIT_MIN
+        );
+        assert_eq!(
+            portrait_fraction_from_pointer_y(5000.0, height, grab_offset),
+            PORTRAIT_SPLIT_MAX
+        );
+        assert_eq!(
+            portrait_fraction_from_pointer_y(f32::NAN, height, grab_offset),
+            PORTRAIT_TOP_FRACTION
+        );
     }
 }

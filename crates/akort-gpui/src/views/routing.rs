@@ -234,11 +234,11 @@ enum CapLevel {
 }
 
 impl CapLevel {
-    const fn symbol(self) -> &'static str {
+    const fn icon_name(self) -> &'static str {
         match self {
-            Self::Full => "●",
-            Self::Partial => "◐",
-            Self::None => "—",
+            Self::Full => "circle-check",
+            Self::Partial => "circle-dot",
+            Self::None => "minus",
         }
     }
 
@@ -426,6 +426,24 @@ pub fn render_routing(
         .into_any_element()
 }
 
+fn icon_button(id: impl Into<gpui::ElementId>, icon_name: &'static str) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(24.0))
+        .px(px(7.0))
+        .rounded(px(7.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .cursor_pointer()
+        .hover(|s| s.border_color(theme::HOVER_EDGE))
+        .child(components::icon(icon_name, 12.0, theme::BODY))
+}
+
 fn render_header(tab: RoutingTab, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
     let tabs: [(RoutingTab, &'static str); 6] = [
         (RoutingTab::Pools, "Account pools"),
@@ -454,8 +472,16 @@ fn render_header(tab: RoutingTab, bump: f32, cx: &mut Context<DesktopSession>) -
                 .items_center()
                 .gap(px(18.0))
                 .child(
-                    components::text(18.0 + bump, theme::INK, "Routing & Accounts")
-                        .font_weight(FontWeight::SEMIBOLD),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::icon("sliders-horizontal", 16.0, theme::INK))
+                        .child(
+                            components::text(18.0 + bump, theme::INK, "Routing & Accounts")
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
                 )
                 .child(
                     div()
@@ -938,8 +964,10 @@ fn render_pools(
             "Sticky: one account per subagent. It moves only when that account runs out of quota.",
         ))
         .child(
-            components::secondary_button("rollover-mode", format!("{rollover_mode} ▾"))
+            components::secondary_button("rollover-mode", rollover_mode)
+                .gap(px(5.0))
                 .h(px(24.0))
+                .child(components::icon("chevron-down", 12.0, theme::MUTED))
                 .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                     let mut st = ui_state().lock();
                     st.rollover_mode = if st.rollover_mode == "Rollover by headroom" {
@@ -1067,25 +1095,27 @@ fn render_pools(
                     .items_center()
                     .child(lifecycle_badge(status, pending, resets_str, bump)),
             )
-            .child(
-                div().w(px(84.0)).flex().justify_end().child(
-                    components::secondary_button(
-                        SharedString::from(format!("acct-menu-{account_id}")),
-                        if menu_open { "Close ▴" } else { "⋯" },
-                    )
-                    .h(px(24.0))
-                    .px(px(10.0))
-                    .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                        let mut st = ui_state().lock();
-                        if st.expanded_account_actions.as_deref() == Some(toggle_id.as_str()) {
-                            st.expanded_account_actions = None;
-                        } else {
-                            st.expanded_account_actions = Some(toggle_id.clone());
-                        }
-                        cx.notify();
-                    })),
-                ),
-            );
+            .child(div().w(px(84.0)).flex().justify_end().child({
+                let btn_id = SharedString::from(format!("acct-menu-{account_id}"));
+                let btn = if menu_open {
+                    components::secondary_button(btn_id, "Close")
+                        .gap(px(4.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .child(components::icon("x", 12.0, theme::BODY))
+                } else {
+                    icon_button(btn_id, "ellipsis").px(px(10.0))
+                };
+                btn.on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                    let mut st = ui_state().lock();
+                    if st.expanded_account_actions.as_deref() == Some(toggle_id.as_str()) {
+                        st.expanded_account_actions = None;
+                    } else {
+                        st.expanded_account_actions = Some(toggle_id.clone());
+                    }
+                    cx.notify();
+                }))
+            }));
         rows = rows.child(row);
 
         if menu_open {
@@ -1342,10 +1372,11 @@ fn render_pools(
                         .items_center()
                         .gap(px(8.0))
                         .child(components::title(theme::size::CHROME_SMALL + bump, name))
+                        .child(components::icon("arrow-right", 12.0, theme::MUTED))
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::MUTED,
-                            format!("→ {acct} · gen {}", pin.generation),
+                            format!("{acct} · gen {}", pin.generation),
                         )),
                 )
                 .child(components::mono(
@@ -1354,9 +1385,11 @@ fn render_pools(
                     cache,
                 ))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.selected_agent_id = Some(target_id.clone());
-                    s.active_management = None;
-                    s.set_tab(PanelTab::Tree, cx);
+                    if !s.open_agent_inline_by_id(&target_id, cx) {
+                        s.selected_agent_id = Some(target_id.clone());
+                        s.active_management = None;
+                        s.set_tab(PanelTab::Tree, cx);
+                    }
                 }))
         }));
 
@@ -1370,7 +1403,7 @@ fn render_pools(
         let toggle_label = if pools_show_all_pins {
             "Show fewer pinned subagents".to_owned()
         } else {
-            format!("Show all {} pinned subagents →", live_pins.len())
+            format!("Show all {} pinned subagents", live_pins.len())
         };
         pinned_table = pinned_table.child(
             div()
@@ -1383,11 +1416,19 @@ fn render_pools(
                 .px(px(14.0))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::RAISED))
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::ACCENT,
-                    toggle_label,
-                ))
+                .child({
+                    let mut row = div().flex().flex_row().items_center().gap(px(5.0)).child(
+                        components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::ACCENT,
+                            toggle_label,
+                        ),
+                    );
+                    if !pools_show_all_pins {
+                        row = row.child(components::icon("arrow-right", 12.0, theme::ACCENT));
+                    }
+                    row
+                })
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     theme::TERTIARY,
@@ -1437,15 +1478,25 @@ fn render_pools(
                     .truncate(),
                 ),
         )
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::ACCENT,
-            "Open Map view →",
-        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::ACCENT,
+                    "Open Map view",
+                ))
+                .child(components::icon("arrow-right", 12.0, theme::ACCENT)),
+        )
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            s.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
-            s.active_management = None;
-            s.set_tab(PanelTab::Tree, cx);
+            if !s.open_agent_inline_by_id(AGENT_MAP_VIEW, cx) {
+                s.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+                s.active_management = None;
+                s.set_tab(PanelTab::Tree, cx);
+            }
         }));
 
     let sub_body = match pools_sub_tab {
@@ -1578,11 +1629,13 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         search_bar = search_bar.child(
             div()
                 .id("matrix-harness-search-clear")
+                .flex()
+                .items_center()
                 .px(px(4.0))
                 .cursor_pointer()
                 .text_color(theme::MUTED)
                 .hover(|s| s.text_color(theme::INK))
-                .child("×")
+                .child(components::icon("x", 12.0, theme::MUTED))
                 .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                     ui_state().lock().matrix_search.clear();
                     cx.notify();
@@ -1625,11 +1678,64 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .items_center()
                 .gap(px(12.0))
                 .child(search_bar)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    "● Full · ◐ Partial · — None",
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(components::icon(
+                                    CapLevel::Full.icon_name(),
+                                    12.0,
+                                    CapLevel::Full.color(),
+                                ))
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::MUTED,
+                                    "Full",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(components::icon(
+                                    CapLevel::Partial.icon_name(),
+                                    12.0,
+                                    CapLevel::Partial.color(),
+                                ))
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::MUTED,
+                                    "Partial",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(components::icon(
+                                    CapLevel::None.icon_name(),
+                                    12.0,
+                                    CapLevel::None.color(),
+                                ))
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::MUTED,
+                                    "None",
+                                )),
+                        ),
+                ),
         );
 
     let mut sticky_header = div()
@@ -1740,11 +1846,7 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                     .bg(if is_sel { theme::TINT } else { theme::BG })
                     .border_1()
                     .border_color(if is_sel { theme::PRIMARY } else { theme::BG })
-                    .child(components::mono(
-                        theme::size::CHROME + bump,
-                        level.color(),
-                        level.symbol(),
-                    ))
+                    .child(components::icon(level.icon_name(), 13.0, level.color()))
                     .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                         ui_state().lock().selected_cell = (row_name.clone(), col_idx);
                         cx.notify();
@@ -1804,10 +1906,10 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(components::mono(
-                    theme::size::CHROME + bump,
+                .child(components::icon(
+                    sel_level.icon_name(),
+                    13.0,
                     sel_level.color(),
-                    sel_level.symbol(),
                 ))
                 .child(components::title(
                     theme::size::CHROME_SMALL + bump,
@@ -2165,10 +2267,10 @@ fn render_roles(
                 .bg(if active { theme::RAISED } else { theme::NAV })
                 .border_1()
                 .border_color(if active { theme::CARD_EDGE } else { theme::NAV })
-                .child(components::mono(
-                    theme::size::CHROME_SMALL + bump,
+                .child(components::icon(
+                    theme::role_icon_name(&role_key),
+                    14.0,
                     if active { theme::INK } else { theme::TERTIARY },
-                    theme::role_symbol(&role_key),
                 ))
                 .child(
                     components::text(
@@ -2410,28 +2512,19 @@ fn render_roles(
                         .flex_none()
                         .gap(px(4.0))
                         .child(
-                            components::secondary_button(
-                                SharedString::from(format!("chain-up-{idx}")),
-                                "↑",
-                            )
-                            .h(px(24.0))
-                            .px(px(7.0))
-                            .on_click(cx.listener(
-                                move |_s, _: &ClickEvent, _, cx| {
+                            icon_button(SharedString::from(format!("chain-up-{idx}")), "arrow-up")
+                                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                                     if idx > 0 {
                                         ui_state().lock().chain.swap(idx, idx - 1);
                                         cx.notify();
                                     }
-                                },
-                            )),
+                                })),
                         )
                         .child(
-                            components::secondary_button(
+                            icon_button(
                                 SharedString::from(format!("chain-down-{idx}")),
-                                "↓",
+                                "arrow-down",
                             )
-                            .h(px(24.0))
-                            .px(px(7.0))
                             .on_click(cx.listener(
                                 move |_s, _: &ClickEvent, _, cx| {
                                     let mut st = ui_state().lock();
@@ -2443,21 +2536,14 @@ fn render_roles(
                             )),
                         )
                         .child(
-                            components::secondary_button(
-                                SharedString::from(format!("chain-remove-{idx}")),
-                                "×",
-                            )
-                            .h(px(24.0))
-                            .px(px(7.0))
-                            .on_click(cx.listener(
-                                move |_s, _: &ClickEvent, _, cx| {
+                            icon_button(SharedString::from(format!("chain-remove-{idx}")), "x")
+                                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                                     let mut st = ui_state().lock();
                                     if st.chain.len() > 1 && idx < st.chain.len() {
                                         st.chain.remove(idx);
                                         cx.notify();
                                     }
-                                },
-                            )),
+                                })),
                         ),
                 )
         }));
@@ -2754,14 +2840,26 @@ fn render_roles(
                     .rounded(px(6.0))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::PANEL))
-                    .child(components::metadata(
-                        theme::size::CHROME_SMALL + bump,
-                        if shadow_sim_open {
-                            "Dev fault simulator ▴"
-                        } else {
-                            "Dev fault simulator ▾"
-                        },
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(components::icon(
+                                if shadow_sim_open {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                },
+                                12.0,
+                                theme::MUTED,
+                            ))
+                            .child(components::metadata(
+                                theme::size::CHROME_SMALL + bump,
+                                "Dev fault simulator",
+                            )),
+                    )
                     .child(components::mono(
                         theme::size::MONO_COUNTER + bump,
                         theme::TERTIARY,
@@ -2983,21 +3081,45 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .flex()
                 .flex_row()
                 .gap(px(16.0))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    Token(0x72E0B0),
-                    "● Cached 86% (1.07M)",
-                ))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::PRIMARY,
-                    "● Input 9% (112K)",
-                ))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::ACCENT,
-                    "● Output 5% (62K)",
-                )),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(components::icon("circle-dot", 11.0, Token(0x72E0B0)))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            Token(0x72E0B0),
+                            "Cached 86% (1.07M)",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(components::icon("circle-dot", 11.0, theme::PRIMARY))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::PRIMARY,
+                            "Input 9% (112K)",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(components::icon("circle-dot", 11.0, theme::ACCENT))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::ACCENT,
+                            "Output 5% (62K)",
+                        )),
+                ),
         );
 
     div()

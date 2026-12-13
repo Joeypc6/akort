@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use akort_gpui::RootView;
 use gpui::{App, Task, Window, WindowHandle};
@@ -15,6 +15,7 @@ pub const EXIT_NO_FRAME: u8 = 5;
 pub const EXIT_CAPTURE: u8 = 6;
 pub const EXIT_INVALID_PNG: u8 = 7;
 const FRAME_DEADLINE: Duration = Duration::from_secs(60);
+const READY_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// gpui_platform_linux 0.3.0 creates X11 windows at `origin.x + 2`; capture cancels it so the client fills a screen-sized Xvfb.
 pub const X11_CREATE_X_SHIFT: f32 = 2.0;
 
@@ -47,6 +48,26 @@ pub fn capture_after_open(
                 return finish(EXIT_NO_FRAME, cx);
             }
         };
+        let ready_deadline = Instant::now() + FRAME_DEADLINE;
+        loop {
+            let ready = handle.update(cx, |root, _, cx| {
+                root.session().read(cx).is_active_transcript_ready()
+            });
+            match ready {
+                Ok(true) => break,
+                Ok(false) => {
+                    if Instant::now() >= ready_deadline {
+                        eprintln!("capture: active transcript not ready within {FRAME_DEADLINE:?}");
+                        return finish(EXIT_NO_FRAME, cx);
+                    }
+                    cx.background_executor().timer(READY_POLL_INTERVAL).await;
+                }
+                Err(_) => {
+                    eprintln!("capture: window closed before transcript became ready");
+                    return finish(EXIT_NO_FRAME, cx);
+                }
+            }
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let scheduled = handle.update(cx, |_, window, _| {
             window.on_next_frame(move |window, _| {

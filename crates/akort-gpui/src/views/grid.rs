@@ -5,12 +5,12 @@ use std::collections::HashSet;
 use akort_client::shadow::atlas::{AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_REPLAY_TESTS};
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, Global, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::components;
 use crate::layout::{LayoutRects, PANEL_TOOLBAR_H};
-use crate::session::{DesktopSession, PopoutSurface, WindowKey};
+use crate::session::{DesktopSession, MAX_GRID_PINS, PopoutSurface, WindowKey};
 use crate::theme::{self, AgentState};
 use crate::v1;
 
@@ -128,7 +128,7 @@ fn default_snippet(agent_id: &str, title: &str) -> (&'static str, &'static str, 
 
 fn build_pane_models(session: &DesktopSession) -> Vec<PaneModel> {
     let mut ids = session.pinned_grid_ids.clone();
-    ids.truncate(4);
+    ids.truncate(MAX_GRID_PINS);
     ids.into_iter()
         .map(|id| {
             let agent = session.agent(&id);
@@ -220,7 +220,7 @@ pub fn render_grid(
 /// Renders the Grid bound to `mission_id` so detached Grid pop-outs stay pinned to their mission.
 pub fn render_grid_for_mission(
     session: &DesktopSession,
-    mission_id: &str,
+    _mission_id: &str,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -245,8 +245,7 @@ pub fn render_grid_for_mission(
         })
         .or_else(|| panes.first().map(|p| p.id.clone()));
 
-    let can_pin = pin_count < 4 && next_unpinned_agent(session).is_some();
-    let grid_mission_id = mission_id.to_owned();
+    let can_pin = session.can_pin_to_grid() && next_unpinned_agent(session).is_some();
 
     let mut toolbar = div()
         .flex()
@@ -292,33 +291,13 @@ pub fn render_grid_for_mission(
     let pin_btn = components::secondary_button("grid-pin-agent", "Pin agent").h(px(26.0));
     right_actions = right_actions.child(if can_pin {
         pin_btn.on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            if s.pinned_grid_ids.len() < 4
-                && let Some(next) = next_unpinned_agent(s)
-            {
-                s.pinned_grid_ids.push(next.clone());
-                s.select_agent(Some(next), cx);
+            if let Some(next) = next_unpinned_agent(s) {
+                let _ = s.pin_to_grid(&next, cx);
             }
         }))
     } else {
         pin_btn.text_color(theme::DISABLED).cursor_default()
     });
-    right_actions = right_actions.child(
-        components::secondary_button("grid-popout", "Pop out Grid")
-            .h(px(26.0))
-            .on_click(
-                cx.listener(move |s, _: &ClickEvent, window: &mut Window, cx| {
-                    s.open_or_focus_popout(
-                        WindowKey {
-                            mission_id: grid_mission_id.clone(),
-                            surface: PopoutSurface::Grid,
-                            target_id: "grid".to_owned(),
-                        },
-                        window,
-                        cx,
-                    );
-                }),
-            ),
-    );
     toolbar = toolbar.child(right_actions);
 
     let body = if panes.is_empty() {
@@ -346,12 +325,14 @@ pub fn render_grid_for_mission(
             .child(
                 components::primary_button("grid-restore-defaults", "Pin 4 Atlas agents").on_click(
                     cx.listener(|s, _: &ClickEvent, _, cx| {
-                        s.pinned_grid_ids = vec![
-                            AGENT_MAP_VIEW.to_owned(),
-                            AGENT_EVENTS.to_owned(),
-                            AGENT_REPLAY_TESTS.to_owned(),
-                            "agent-location-stream".to_owned(),
-                        ];
+                        for id in [
+                            AGENT_MAP_VIEW,
+                            AGENT_EVENTS,
+                            AGENT_REPLAY_TESTS,
+                            "agent-location-stream",
+                        ] {
+                            let _ = s.pin_to_grid(id, cx);
+                        }
                         s.select_agent(Some(AGENT_MAP_VIEW.to_owned()), cx);
                     }),
                 ),
@@ -365,7 +346,7 @@ pub fn render_grid_for_mission(
             .p(px(12.0))
             .overflow_hidden()
             .when_some(pane, |el, p| {
-                el.child(render_pane(session, mission_id, &p, true, true, bump, cx))
+                el.child(render_pane(session, &p, true, true, bump, cx))
             })
     } else {
         let mut iter = panes.into_iter();
@@ -387,7 +368,7 @@ pub fn render_grid_for_mission(
                 .gap(px(10.0))
                 .children(top_row.into_iter().map(|pane| {
                     let focused = focused_id.as_deref() == Some(pane.id.as_str());
-                    render_pane(session, mission_id, &pane, focused, false, bump, cx)
+                    render_pane(session, &pane, focused, false, bump, cx)
                 })),
         );
         if !bottom_row.is_empty() {
@@ -400,7 +381,7 @@ pub fn render_grid_for_mission(
                     .gap(px(10.0))
                     .children(bottom_row.into_iter().map(|pane| {
                         let focused = focused_id.as_deref() == Some(pane.id.as_str());
-                        render_pane(session, mission_id, &pane, focused, false, bump, cx)
+                        render_pane(session, &pane, focused, false, bump, cx)
                     })),
             );
         }
@@ -420,7 +401,6 @@ pub fn render_grid_for_mission(
 
 fn render_pane(
     session: &DesktopSession,
-    mission_id: &str,
     pane: &PaneModel,
     focused: bool,
     maximized: bool,
@@ -457,9 +437,11 @@ fn render_pane(
         .bg(theme::TILE)
         .border_1()
         .border_color(theme::CARD_EDGE)
-        .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
-        .text_color(theme::MUTED)
-        .child(theme::role_symbol(&pane.role_key));
+        .child(components::icon(
+            theme::role_icon_name(&pane.role_key),
+            16.0,
+            theme::BODY,
+        ));
 
     let title_block = div()
         .flex()
@@ -520,27 +502,13 @@ fn render_pane(
         .px(px(8.0))
         .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            s.pinned_grid_ids.retain(|id| id != &unpin_id);
+            cx.stop_propagation();
             let ui = cx.default_global::<GridUiState>();
             if ui.maximized_agent_id.as_deref() == Some(unpin_id.as_str()) {
                 ui.maximized_agent_id = None;
             }
-            cx.notify();
+            let _ = s.pin_to_grid(&unpin_id, cx);
         }));
-
-        let popout_key = grid_pane_popout_key(mission_id, &agent_id);
-        let popout_btn = components::secondary_button(
-            SharedString::from(format!("grid-popout-{agent_id}")),
-            "Pop out",
-        )
-        .h(px(24.0))
-        .px(px(8.0))
-        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-        .on_click(
-            cx.listener(move |s, _: &ClickEvent, window: &mut Window, cx| {
-                s.open_or_focus_popout(popout_key.clone(), window, cx);
-            }),
-        );
 
         let mut actions = div()
             .flex()
@@ -559,6 +527,7 @@ fn render_pane(
                 .px(px(8.0))
                 .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
                     let ui = cx.default_global::<GridUiState>();
                     if ui.maximized_agent_id.as_deref() == Some(max_id.as_str()) {
                         ui.maximized_agent_id = None;
@@ -567,7 +536,7 @@ fn render_pane(
                 })),
             );
         }
-        actions = actions.child(unpin_btn).child(popout_btn);
+        actions = actions.child(unpin_btn);
 
         let header_top = div()
             .flex()
@@ -619,13 +588,19 @@ fn render_pane(
                 .justify_center()
                 .size(px(22.0))
                 .rounded(px(5.0))
-                .text_size(theme::type_px(theme::size::CHROME, bump))
                 .text_color(theme::TERTIARY)
                 .hover(|s| s.bg(theme::RAISED).text_color(theme::INK))
                 .cursor_pointer()
-                .child("⋯")
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.select_agent(Some(more_focus_id.clone()), cx);
+                .child(components::icon("ellipsis", 14.0, theme::TERTIARY))
+                .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let pos = event.position();
+                    s.open_context_menu_in_window(
+                        more_focus_id.clone(),
+                        (f32::from(pos.x), f32::from(pos.y)),
+                        Some(window.window_handle().window_id()),
+                        cx,
+                    );
                 })),
         );
 
@@ -698,6 +673,7 @@ fn render_pane(
                         "Thoughts"
                     })
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
                         let ui = cx.default_global::<GridUiState>();
                         if !ui.expanded_thoughts.remove(&thoughts_id) {
                             ui.expanded_thoughts.insert(thoughts_id.clone());
@@ -755,6 +731,7 @@ fn render_pane(
             draft_text.clone()
         };
         div()
+            .id(SharedString::from(format!("grid-composer-{agent_id}")))
             .flex_none()
             .h(px(80.0))
             .flex()
@@ -764,6 +741,9 @@ fn render_pane(
             .border_t_1()
             .border_color(theme::LINE)
             .bg(theme::PANEL)
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+            }))
             .child(
                 div()
                     .flex()
@@ -807,7 +787,12 @@ fn render_pane(
                                     "+",
                                 )
                                 .h(px(26.0))
-                                .px(px(8.0)),
+                                .px(px(8.0))
+                                .on_click(cx.listener(
+                                    |_, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                    },
+                                )),
                             )
                             .child(
                                 components::danger_button(
@@ -818,6 +803,7 @@ fn render_pane(
                                 .px(px(10.0))
                                 .on_click(cx.listener(
                                     move |s, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
                                         s.stop_agent(&stop_id, cx);
                                     },
                                 )),
@@ -831,6 +817,7 @@ fn render_pane(
                                 .px(px(10.0))
                                 .on_click(cx.listener(
                                     move |s, _: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
                                         s.selected_agent_id = Some(steer_id.clone());
                                         s.steer_now(cx);
                                     },
@@ -846,6 +833,7 @@ fn render_pane(
                         .px(px(12.0))
                         .on_click(cx.listener(
                             move |s, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
                                 s.selected_agent_id = Some(queue_agent.clone());
                                 let rpc = s.store.enter_message(&queue_thread, &draft_for_queue);
                                 let handle = s.rt.spawn(rpc);
@@ -861,6 +849,7 @@ fn render_pane(
     } else {
         let queue_focus_id = agent_id.clone();
         div()
+            .id(SharedString::from(format!("grid-composer-{agent_id}")))
             .flex_none()
             .h(px(44.0))
             .flex()
@@ -871,6 +860,9 @@ fn render_pane(
             .border_t_1()
             .border_color(theme::HAIRLINE)
             .bg(theme::PANEL)
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+            }))
             .child(
                 div()
                     .flex_1()
@@ -899,6 +891,7 @@ fn render_pane(
                 .h(px(26.0))
                 .px(px(10.0))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
                     s.select_agent(Some(queue_focus_id.clone()), cx);
                 })),
             )
@@ -915,8 +908,11 @@ fn render_pane(
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .overflow_hidden()
+        .cursor_pointer()
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            s.select_agent(Some(focus_id.clone()), cx);
+            if !s.open_agent_inline_by_id(&focus_id, cx) {
+                s.select_agent(Some(focus_id.clone()), cx);
+            }
         }))
         .child(header)
         .child(body)

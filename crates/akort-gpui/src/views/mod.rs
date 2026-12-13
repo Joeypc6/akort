@@ -1,5 +1,6 @@
 //! View seam: each surface renders inside `Entity<DesktopSession>::update`, so `cx.listener` mutates the shared session directly.
 
+pub mod agent_chat;
 pub mod coordinator;
 pub mod details;
 pub mod environments;
@@ -11,7 +12,9 @@ pub mod plan;
 pub mod popout;
 pub mod prs;
 pub mod routing;
+pub mod settings;
 pub mod shell;
+pub mod shortcuts;
 pub mod tree;
 
 use gpui::{

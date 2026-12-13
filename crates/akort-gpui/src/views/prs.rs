@@ -14,7 +14,7 @@ use gpui::{
 
 use crate::components;
 use crate::layout::{self, LayoutRects};
-use crate::session::{DesktopSession, PopoutSurface, PrSubTab, WindowKey};
+use crate::session::{DesktopSession, PrSubTab};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
 use crate::views::popout::PopoutLocalState;
@@ -324,19 +324,6 @@ fn render_toolbar(
             cx.notify();
         }));
 
-    let popout_target = target.clone();
-    let popout_btn = components::secondary_button("pr-popout", "Pop out")
-        .h(px(24.0))
-        .px(px(9.0))
-        .on_click(cx.listener(move |session, _, window, cx| {
-            let key = WindowKey {
-                mission_id: popout_target.mission_id(session, cx),
-                surface: PopoutSurface::Prs,
-                target_id: popout_target.view(session, cx).selected_pr_id,
-            };
-            session.open_or_focus_popout(key, window, cx);
-        }));
-
     div()
         .flex()
         .flex_row()
@@ -372,8 +359,7 @@ fn render_toolbar(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(watch_pill)
-                .child(popout_btn),
+                .child(watch_pill),
         )
         .into_any_element()
 }
@@ -599,6 +585,10 @@ fn render_ai_review_guide(
                         .gap(px(8.0))
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
@@ -607,7 +597,12 @@ fn render_ai_review_guide(
                                 .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(AgentState::Failed.color())
-                                .child("✕ Failed CI"),
+                                .child(components::icon(
+                                    AgentState::Failed.icon_name(),
+                                    12.0,
+                                    AgentState::Failed.color(),
+                                ))
+                                .child("Failed CI"),
                         )
                         .child(
                             components::mono(
@@ -798,14 +793,14 @@ fn render_checks(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
+                        .child(components::icon(
+                            if passed { "check" } else { "x" },
+                            13.0,
                             if passed {
                                 AgentState::Running.color()
                             } else {
                                 AgentState::Failed.color()
                             },
-                            if passed { "✓" } else { "✕" },
                         ))
                         .child(components::mono(
                             theme::size::MONO_LOG + bump,
@@ -838,7 +833,7 @@ fn render_checks(
                                 .px(px(8.0))
                                 .on_click(cx.listener(
                                     |session, _, _, cx| {
-                                        session.select_agent(Some(AGENT_MAP_VIEW.to_owned()), cx);
+                                        session.open_agent_inline_by_id(AGENT_MAP_VIEW, cx);
                                     },
                                 )),
                             )
@@ -1345,13 +1340,13 @@ fn render_action_strip(
     let send_btn = if drawer_open {
         components::secondary_button("pr-send-map-view", "Send to Map view")
             .on_click(cx.listener(|session, _, _, cx| {
-                session.select_agent(Some(AGENT_MAP_VIEW.to_owned()), cx);
+                session.open_agent_inline_by_id(AGENT_MAP_VIEW, cx);
             }))
             .into_any_element()
     } else {
         components::primary_button("pr-send-map-view", "Send to Map view")
             .on_click(cx.listener(|session, _, _, cx| {
-                session.select_agent(Some(AGENT_MAP_VIEW.to_owned()), cx);
+                session.open_agent_inline_by_id(AGENT_MAP_VIEW, cx);
             }))
             .into_any_element()
     };

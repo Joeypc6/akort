@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use akort_client::{AkortStore, BackendMode, DeviceScope, connect, v1};
 use akort_gpui::session::{DesktopSession, bootstrap_store};
-use akort_gpui::{RootView, theme};
+use akort_gpui::{AkortAssets, RootView, theme};
 use gpui::{
     App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions,
     point, px, size,
@@ -114,66 +114,69 @@ fn serving_environment_id(response: &v1::ListEnvironmentsResponse) -> Option<Str
 fn run_app(args: cli::Args, rt: Arc<tokio::runtime::Runtime>, backend: Backend) -> ExitCode {
     let exit = Rc::new(Cell::new(0u8));
     let app_exit = exit.clone();
-    gpui_platform::application().run(move |cx: &mut App| {
-        if let Err(error) = theme::load_bundled_fonts(cx) {
-            eprintln!("cannot load bundled fonts: {error:#}");
-            app_exit.set(EXIT_FONTS);
-            cx.quit();
-            return;
-        }
-        let Backend {
-            store,
-            shadow,
-            label,
-            mission_id,
-        } = backend;
-        let density = args.density;
-        let view = args.view.clone();
-        let session = cx.new(|cx| {
-            let mut session =
-                DesktopSession::new(rt, store, shadow, label, mission_id, density, cx);
-            if let Some(view) = view.as_deref() {
-                session
-                    .apply_initial_view(view)
-                    .expect("CLI validated the view stem");
-            }
-            session
-        });
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+    gpui_platform::application()
+        .with_assets(AkortAssets)
+        .run(move |cx: &mut App| {
+            if let Err(error) = theme::load_bundled_fonts(cx) {
+                eprintln!("cannot load bundled fonts: {error:#}");
+                app_exit.set(EXIT_FONTS);
                 cx.quit();
+                return;
             }
-        })
-        .detach();
-        let (w, h) = args.size;
-        let window_size = size(px(w as f32), px(h as f32));
-        let bounds = if args.screenshot.is_some() {
-            Bounds::new(
-                point(px(-capture::X11_CREATE_X_SHIFT), px(0.0)),
-                window_size,
-            )
-        } else {
-            Bounds::centered(None, window_size, cx)
-        };
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Akort".into()),
+            akort_gpui::views::shortcuts::register_keybindings(cx);
+            let Backend {
+                store,
+                shadow,
+                label,
+                mission_id,
+            } = backend;
+            let density = args.density;
+            let view = args.view.clone();
+            let session = cx.new(|cx| {
+                let mut session =
+                    DesktopSession::new(rt, store, shadow, label, mission_id, density, cx);
+                if let Some(view) = view.as_deref() {
+                    session
+                        .apply_initial_view(view)
+                        .expect("CLI validated the view stem");
+                }
+                session
+            });
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let (w, h) = args.size;
+            let window_size = size(px(w as f32), px(h as f32));
+            let bounds = if args.screenshot.is_some() {
+                Bounds::new(
+                    point(px(-capture::X11_CREATE_X_SHIFT), px(0.0)),
+                    window_size,
+                )
+            } else {
+                Bounds::centered(None, window_size, cx)
+            };
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Akort".into()),
+                    ..Default::default()
+                }),
+                app_id: Some("akort".to_owned()),
+                window_min_size: Some(size(px(320.0), px(320.0))),
                 ..Default::default()
-            }),
-            app_id: Some("akort".to_owned()),
-            window_min_size: Some(size(px(320.0), px(320.0))),
-            ..Default::default()
-        };
-        let task = cx.open_window(options, move |window, cx| {
-            cx.new(|cx| RootView::new(session, window, cx))
+            };
+            let task = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| RootView::new(session, window, cx))
+            });
+            match args.screenshot.clone() {
+                Some(path) => capture::capture_after_open(task, path, app_exit.clone(), cx),
+                None => task.detach_and_log_err(cx),
+            }
+            cx.activate(true);
         });
-        match args.screenshot.clone() {
-            Some(path) => capture::capture_after_open(task, path, app_exit.clone(), cx),
-            None => task.detach_and_log_err(cx),
-        }
-        cx.activate(true);
-    });
     ExitCode::from(exit.get())
 }
 

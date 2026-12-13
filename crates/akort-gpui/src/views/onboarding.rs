@@ -82,24 +82,28 @@ fn render_guided_onboarding(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let steps: [(OnboardingStep, &'static str, &'static str); 4] = [
+    let steps: [(OnboardingStep, &'static str, &'static str, &'static str); 4] = [
         (
             OnboardingStep::Connect,
+            "sliders-horizontal",
             "1. Choose layout & accounts",
             "Guided or Dense · Launch 4 + ACP",
         ),
         (
             OnboardingStep::Project,
+            "folder",
             "2. Bring your work",
             "T3 Code / Umcode .t3 · Claude · Codex",
         ),
         (
             OnboardingStep::Stages,
+            "workflow",
             "3. Stage track",
-            "Research → Spec → Build → Review → Verify → Ship",
+            "Research · Spec · Build · Review · Verify · Ship",
         ),
         (
             OnboardingStep::Launch,
+            "play",
             "4. Start a mission",
             "Launch Coordinator on This Mac",
         ),
@@ -117,8 +121,16 @@ fn render_guided_onboarding(
         .border_b_1()
         .border_color(theme::HAIRLINE)
         .child(
-            components::text(18.0 + bump, theme::INK, "Welcome to Akort")
-                .font_weight(FontWeight::SEMIBOLD),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon("orbit", 16.0, theme::INK))
+                .child(
+                    components::text(18.0 + bump, theme::INK, "Welcome to Akort")
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
         )
         .child(
             components::secondary_button("onboard-close", "Close")
@@ -141,7 +153,7 @@ fn render_guided_onboarding(
                 .px(px(14.0))
                 .pb(px(6.0)),
         )
-        .children(steps.into_iter().map(|(target, title, sub)| {
+        .children(steps.into_iter().map(|(target, icon_name, title, sub)| {
             let active = step == target;
             div()
                 .id(SharedString::from(format!("onboard-step-{title}")))
@@ -156,16 +168,28 @@ fn render_guided_onboarding(
                 .border_1()
                 .border_color(if active { theme::CARD_EDGE } else { theme::NAV })
                 .child(
-                    components::text(
-                        theme::size::CHROME + bump,
-                        if active { theme::INK } else { theme::BODY },
-                        title,
-                    )
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    }),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(components::icon(
+                            icon_name,
+                            13.0,
+                            if active { theme::INK } else { theme::TERTIARY },
+                        ))
+                        .child(
+                            components::text(
+                                theme::size::CHROME + bump,
+                                if active { theme::INK } else { theme::BODY },
+                                title,
+                            )
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            }),
+                        ),
                 )
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
@@ -595,8 +619,16 @@ fn render_new_mission(
         .border_b_1()
         .border_color(theme::HAIRLINE)
         .child(
-            components::text(18.0 + bump, theme::INK, "New mission")
-                .font_weight(FontWeight::SEMIBOLD),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon("plus", 16.0, theme::INK))
+                .child(
+                    components::text(18.0 + bump, theme::INK, "New mission")
+                        .font_weight(FontWeight::SEMIBOLD),
+                ),
         )
         .child(
             components::secondary_button("launch-close", "Close")

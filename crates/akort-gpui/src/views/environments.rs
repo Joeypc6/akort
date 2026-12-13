@@ -311,8 +311,16 @@ fn render_header(sub_tab: MachinesSubTab, bump: f32, cx: &mut Context<DesktopSes
                 .items_center()
                 .gap(px(18.0))
                 .child(
-                    components::text(18.0 + bump, theme::INK, "Environments")
-                        .font_weight(FontWeight::SEMIBOLD),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::icon("monitor", 16.0, theme::INK))
+                        .child(
+                            components::text(18.0 + bump, theme::INK, "Environments")
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
                 )
                 .child(
                     div()
@@ -585,10 +593,20 @@ fn render_machine_detail(
     let routes = routes_for(live_env);
     let transport = env_transport_label(&dest_id);
     let latency_label = env_latency_label(live_env);
-    let topology_line = if dest_id == ENV_LOCAL {
-        format!("This Mac  ── Local {latency_label} ──▶  Origin WAL")
+    let topology_mid = if dest_id == ENV_LOCAL {
+        format!("Local {latency_label}")
     } else {
-        format!("This Mac  ── {transport} {latency_label} ──▶  {machine_name}")
+        format!("{transport} {latency_label}")
+    };
+    let topology_dest = if dest_id == ENV_LOCAL {
+        "Origin WAL".to_owned()
+    } else {
+        machine_name.clone()
+    };
+    let topology_dest_icon = if dest_id == ENV_LOCAL {
+        "shield-check"
+    } else {
+        "network"
     };
     let workspace_path = env_workspace_path(&dest_id);
     let telemetry_line = env_telemetry(session, &dest_id);
@@ -718,8 +736,32 @@ fn render_machine_detail(
                 .border_1()
                 .border_color(theme::HAIRLINE)
                 .child(
-                    components::mono(theme::size::MONO_LOG + bump, theme::INK, topology_line)
-                        .font_weight(FontWeight::MEDIUM),
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::icon("monitor", 14.0, theme::INK))
+                        .child(
+                            components::mono(theme::size::MONO_LOG + bump, theme::INK, "This Mac")
+                                .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(components::icon("arrow-right", 13.0, theme::MUTED))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::MUTED,
+                            topology_mid,
+                        ))
+                        .child(components::icon("arrow-right", 13.0, theme::MUTED))
+                        .child(components::icon(topology_dest_icon, 14.0, theme::INK))
+                        .child(
+                            components::mono(
+                                theme::size::MONO_LOG + bump,
+                                theme::INK,
+                                topology_dest,
+                            )
+                            .font_weight(FontWeight::MEDIUM),
+                        ),
                 )
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,

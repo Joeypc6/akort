@@ -5,11 +5,21 @@ use std::sync::Arc;
 
 use akort_client::shadow::atlas::{
     AGENT_CLIENT, AGENT_EVENTS, AGENT_LOCATION_STREAM, AGENT_MAP_VIEW, MISSION_LIVE, PR_248,
+    THREAD_MAP_VIEW,
 };
-use akort_client::{AkortStore, Rpc, ScenarioInput, ShadowControls, StoreSnapshot};
+use akort_client::{AkortStore, Command, Rpc, ScenarioInput, ShadowControls, StoreSnapshot};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Context, Task, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Task, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, px, size,
+};
+
+mod agent;
+pub use agent::{
+    AgentAction, AgentPresentation, AgentTarget, GRID_PIN_LIMIT_ERROR, MAX_GRID_PINS, MenuAnchor,
+    OperationalStopKind, PinGridOutcome, ReceiptOutcome, apply_receipt_outcome, classify_receipt,
+    clear_thread_draft_if_unchanged, close_inline_interest_pair, close_thread_interest_pair,
+    format_receipt_issue, is_watcher_paused, open_inline_interest_pair, open_thread_interest_pair,
+    operational_stop_kind, pin_or_toggle_grid_agent, thread_interests_live,
 };
 
 use crate::theme::AgentState;
@@ -135,6 +145,23 @@ pub enum PlanSubView {
 pub struct ContextMenuState {
     pub agent_id: String,
     pub position: (f32, f32),
+    pub target: Option<AgentTarget>,
+    pub selected_index: usize,
+    pub window_id: Option<gpui::WindowId>,
+}
+
+impl ContextMenuState {
+    pub fn anchor(&self) -> MenuAnchor {
+        MenuAnchor::from(self.position)
+    }
+
+    /// True iff this menu belongs to `window_id` (headless/unscoped menus match the main window).
+    pub fn matches_window(&self, window_id: gpui::WindowId, is_main_window: bool) -> bool {
+        match self.window_id {
+            Some(owner) => owner == window_id,
+            None => is_main_window,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,6 +194,46 @@ pub struct WindowKey {
 }
 
 impl WindowKey {
+    pub fn agent(mission_id: impl Into<String>, agent_id: impl Into<String>) -> Self {
+        Self {
+            mission_id: mission_id.into(),
+            surface: PopoutSurface::Agent,
+            target_id: agent_id.into(),
+        }
+    }
+
+    pub fn tree(mission_id: impl Into<String>) -> Self {
+        Self {
+            mission_id: mission_id.into(),
+            surface: PopoutSurface::Tree,
+            target_id: "tree".to_owned(),
+        }
+    }
+
+    pub fn grid(mission_id: impl Into<String>) -> Self {
+        Self {
+            mission_id: mission_id.into(),
+            surface: PopoutSurface::Grid,
+            target_id: "grid".to_owned(),
+        }
+    }
+
+    pub fn plan(mission_id: impl Into<String>) -> Self {
+        Self {
+            mission_id: mission_id.into(),
+            surface: PopoutSurface::Plan,
+            target_id: "plan".to_owned(),
+        }
+    }
+
+    pub fn prs(mission_id: impl Into<String>, pr_id: impl Into<String>) -> Self {
+        Self {
+            mission_id: mission_id.into(),
+            surface: PopoutSurface::Prs,
+            target_id: pr_id.into(),
+        }
+    }
+
     /// Stable, interest-ID-safe identity for per-window store subscriptions.
     pub fn interest_suffix(&self) -> String {
         let raw = format!(
@@ -195,7 +262,7 @@ pub enum WindowSlot {
 }
 
 /// Every view stem the capture harness accepts, matching board numbers without `-dark`.
-pub const VIEW_STEMS: [&str; 27] = [
+pub const VIEW_STEMS: [&str; 28] = [
     "101-focused",
     "102-veteran",
     "103-grid",
@@ -222,6 +289,7 @@ pub const VIEW_STEMS: [&str; 27] = [
     "128-usage",
     "129-command-palette",
     "130-agent-menu",
+    "131-inline-agent-chat",
     "201-portrait",
 ];
 
@@ -241,6 +309,16 @@ pub struct DesktopSession {
     pub active_management: Option<ManagementView>,
     pub selected_agent_id: Option<String>,
     pub hovered_agent_id: Option<String>,
+    pub inline_agent: Option<AgentTarget>,
+    pub inline_transcript_interest: Option<String>,
+    pub inline_queue_interest: Option<String>,
+    inline_interest_gen: u64,
+    pub inline_steer_armed: bool,
+    pub portrait_fraction: f32,
+    pub drawer_open: bool,
+    pub settings_open: bool,
+    pub capture_hover_agent: Option<String>,
+    pub capture_menu_agent: Option<String>,
     pub pinned_grid_ids: Vec<String>,
     pub selected_pr_id: String,
     pub pr_diff_open: bool,
@@ -260,10 +338,13 @@ pub struct DesktopSession {
     pub tree_focused_subtree: Option<String>,
     pub tree_expanded_folded: bool,
     pub window_registry: HashMap<WindowKey, WindowSlot>,
+    pub main_window_id: Option<gpui::WindowId>,
+    pub watcher_enabled_overrides: HashMap<String, bool>,
     /// Bumped on every mission switch; a delayed switch task applies only while it still matches.
     pub mission_switch_seq: u64,
     /// Last failed mutation or window open, shown until the next success.
     pub last_error: Option<String>,
+    pub status_notice: Option<String>,
 
     _store_listener: Task<()>,
     _window_closed: gpui::Subscription,
@@ -305,7 +386,14 @@ impl DesktopSession {
                     session.window_registry.retain(|_, slot| {
                         !matches!(slot, WindowSlot::Open(handle) if handle.window_id() == window_id)
                     });
-                    if session.window_registry.len() != before {
+                    let menu_cleared = session
+                        .context_menu
+                        .as_ref()
+                        .is_some_and(|menu| menu.window_id == Some(window_id));
+                    if menu_cleared {
+                        session.context_menu = None;
+                    }
+                    if session.window_registry.len() != before || menu_cleared {
                         cx.notify();
                     }
                 })
@@ -327,6 +415,16 @@ impl DesktopSession {
             active_management: None,
             selected_agent_id: None,
             hovered_agent_id: None,
+            inline_agent: None,
+            inline_transcript_interest: None,
+            inline_queue_interest: None,
+            inline_interest_gen: 0,
+            inline_steer_armed: false,
+            portrait_fraction: crate::layout::PORTRAIT_TOP_FRACTION,
+            drawer_open: false,
+            settings_open: false,
+            capture_hover_agent: None,
+            capture_menu_agent: None,
             pinned_grid_ids: [
                 AGENT_LOCATION_STREAM,
                 AGENT_MAP_VIEW,
@@ -353,8 +451,11 @@ impl DesktopSession {
             tree_focused_subtree: None,
             tree_expanded_folded: false,
             window_registry: HashMap::new(),
+            main_window_id: None,
+            watcher_enabled_overrides: HashMap::new(),
             mission_switch_seq: 0,
             last_error: None,
+            status_notice: None,
             _store_listener: store_listener,
             _window_closed: window_closed,
         };
@@ -415,6 +516,13 @@ impl DesktopSession {
             .is_some_and(|p| matches!(p, v1::PausePhase::Paused | v1::PausePhase::PausePending))
     }
 
+    pub fn is_watcher_agent_paused(&self, agent_id: &str) -> bool {
+        if let Some(&enabled) = self.watcher_enabled_overrides.get(agent_id) {
+            return !enabled;
+        }
+        self.agent(agent_id).is_some_and(is_watcher_paused)
+    }
+
     /// Store is live and the environment interest has applied its snapshot; capture waits for this.
     pub fn is_settled(&self) -> bool {
         settled(&self.snapshot)
@@ -424,14 +532,209 @@ impl DesktopSession {
         self.shadow.is_some()
     }
 
+    pub fn inline_interest_gen(&self) -> u64 {
+        self.inline_interest_gen
+    }
+
+    pub fn mission_id_for_agent(&self, agent_id: &str) -> String {
+        self.snapshot
+            .agent_mission(agent_id)
+            .or_else(|| self.store.snapshot().agent_mission(agent_id))
+            .unwrap_or_else(|| self.active_mission_id.clone())
+    }
+
+    pub fn resolve_agent_target(&self, agent_id: &str) -> Option<AgentTarget> {
+        let thread_id = self
+            .snapshot
+            .agents
+            .get(agent_id)
+            .map(|a| a.thread_id.clone())
+            .or_else(|| {
+                self.store
+                    .snapshot()
+                    .agents
+                    .get(agent_id)
+                    .map(|a| a.thread_id.clone())
+            })?;
+        Some(AgentTarget {
+            mission_id: self.mission_id_for_agent(agent_id),
+            agent_id: agent_id.to_owned(),
+            thread_id,
+        })
+    }
+
+    pub fn is_pinned_to_grid(&self, agent_id: &str) -> bool {
+        self.pinned_grid_ids.iter().any(|id| id == agent_id)
+    }
+
+    pub fn can_pin_to_grid(&self) -> bool {
+        self.pinned_grid_ids.len() < MAX_GRID_PINS
+    }
+
+    pub fn is_active_transcript_ready(&self) -> bool {
+        if self.inline_agent.is_none() {
+            return true;
+        }
+        match (
+            self.inline_transcript_interest.as_deref(),
+            self.inline_queue_interest.as_deref(),
+        ) {
+            (Some(transcript_id), Some(queue_id)) => {
+                thread_interests_live(&self.snapshot, transcript_id, queue_id)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn open_thread_interests(
+        &self,
+        prefix: &str,
+        mission_id: &str,
+        thread_id: &str,
+    ) -> (String, String) {
+        open_thread_interest_pair(&self.store, prefix, mission_id, thread_id)
+    }
+
+    pub fn close_thread_interests(&self, transcript_id: &str, queue_id: &str) {
+        close_thread_interest_pair(&self.store, transcript_id, queue_id);
+    }
+
+    pub fn active_popout_key(&self) -> Option<WindowKey> {
+        let selected_mission = self
+            .selected_agent_id
+            .as_deref()
+            .map(|id| self.mission_id_for_agent(id));
+        agent::resolve_active_popout_key(
+            self.settings_open,
+            self.active_management.is_some(),
+            self.inline_agent.as_ref(),
+            self.active_tab,
+            &self.active_mission_id,
+            self.selected_agent_id.as_deref(),
+            selected_mission.as_deref(),
+            &self.selected_pr_id,
+        )
+    }
+
     // ---- local view state -------------------------------------------------
 
+    fn release_inline_agent(&mut self) {
+        self.inline_agent = None;
+        self.inline_steer_armed = false;
+        close_inline_interest_pair(
+            &self.store,
+            &mut self.inline_transcript_interest,
+            &mut self.inline_queue_interest,
+        );
+    }
+
+    fn open_agent_inline_headless(&mut self, target: AgentTarget) {
+        if self.active_tab != PanelTab::Tree {
+            self.previous_tab = self.active_tab;
+            self.active_tab = PanelTab::Tree;
+        }
+        self.active_management = None;
+        self.settings_open = false;
+        self.drawer_open = false;
+        self.context_menu = None;
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.route_picker_open = false;
+        self.selected_agent_id = Some(target.agent_id.clone());
+        self.inline_steer_armed = false;
+        let same_target = self.inline_agent.as_ref() == Some(&target)
+            && self.inline_transcript_interest.is_some()
+            && self.inline_queue_interest.is_some();
+        if !same_target {
+            open_inline_interest_pair(
+                &self.store,
+                &mut self.inline_interest_gen,
+                &mut self.inline_transcript_interest,
+                &mut self.inline_queue_interest,
+                &target.mission_id,
+                &target.thread_id,
+            );
+            self.inline_agent = Some(target);
+        }
+    }
+
+    pub fn open_agent_inline(&mut self, target: AgentTarget, cx: &mut Context<Self>) {
+        self.open_agent_inline_headless(target);
+        cx.notify();
+    }
+
+    pub fn open_agent_inline_by_id(&mut self, agent_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.resolve_agent_target(agent_id) else {
+            return false;
+        };
+        self.open_agent_inline(target, cx);
+        true
+    }
+
+    pub fn back_to_tree(&mut self, cx: &mut Context<Self>) {
+        self.release_inline_agent();
+        self.active_tab = PanelTab::Tree;
+        self.active_management = None;
+        self.settings_open = false;
+        self.context_menu = None;
+        cx.notify();
+    }
+
+    pub fn set_portrait_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let clamped = crate::layout::clamp_portrait_fraction(fraction);
+        if (self.portrait_fraction - clamped).abs() > f32::EPSILON {
+            self.portrait_fraction = clamped;
+            cx.notify();
+        }
+    }
+
+    pub fn set_drawer_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.drawer_open != open {
+            self.drawer_open = open;
+            if open {
+                self.context_menu = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_drawer(&mut self, cx: &mut Context<Self>) {
+        self.set_drawer_open(!self.drawer_open, cx);
+    }
+
+    pub fn set_settings_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.settings_open != open {
+            self.settings_open = open;
+            if open {
+                self.drawer_open = false;
+                self.context_menu = None;
+                self.command_palette_open = false;
+                self.command_palette_query.clear();
+                self.route_picker_open = false;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.set_settings_open(!self.settings_open, cx);
+    }
+
+    pub fn clear_status_notice(&mut self, cx: &mut Context<Self>) {
+        if self.status_notice.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        self.release_inline_agent();
         if self.active_tab != tab {
             self.previous_tab = self.active_tab;
             self.active_tab = tab;
         }
         self.active_management = None;
+        self.settings_open = false;
+        self.drawer_open = false;
         cx.notify();
     }
 
@@ -452,8 +755,13 @@ impl DesktopSession {
     pub fn select_mission(&mut self, mission_id: String, cx: &mut Context<Self>) {
         self.mission_switch_seq += 1;
         let seq = self.mission_switch_seq;
+        self.release_inline_agent();
         self.active_mission_id = mission_id.clone();
         self.active_management = None;
+        self.settings_open = false;
+        self.drawer_open = false;
+        self.capture_hover_agent = None;
+        self.capture_menu_agent = None;
         self.selected_agent_id = None;
         self.hovered_agent_id = None;
         self.context_menu = None;
@@ -540,6 +848,10 @@ impl DesktopSession {
 
     pub fn open_management(&mut self, view: Option<ManagementView>, cx: &mut Context<Self>) {
         self.active_management = view;
+        if view.is_some() {
+            self.settings_open = false;
+            self.drawer_open = false;
+        }
         cx.notify();
     }
 
@@ -563,6 +875,46 @@ impl DesktopSession {
         }
         self.composer_draft = text;
         cx.notify();
+    }
+
+    pub fn thread_draft(&self, thread_id: &str) -> String {
+        if self.coordinator_thread_id().as_deref() == Some(thread_id) {
+            return self.composer_draft.clone();
+        }
+        self.store
+            .snapshot()
+            .drafts
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn set_thread_draft(&mut self, thread_id: &str, text: String, cx: &mut Context<Self>) {
+        self.store.set_draft(thread_id, &text);
+        if self.coordinator_thread_id().as_deref() == Some(thread_id) {
+            self.composer_draft = text;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_thread_draft_if_unchanged(
+        &mut self,
+        thread_id: &str,
+        submitted: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let coord = self.coordinator_thread_id();
+        let cleared = clear_thread_draft_if_unchanged(
+            &self.store,
+            thread_id,
+            submitted,
+            coord.as_deref(),
+            &mut self.composer_draft,
+        );
+        if cleared {
+            cx.notify();
+        }
+        cleared
     }
 
     /// Appends `quote` to `mission_id`'s coordinator draft without clobbering another active mission.
@@ -597,19 +949,81 @@ impl DesktopSession {
         position: (f32, f32),
         cx: &mut Context<Self>,
     ) {
+        self.open_context_menu_in_window(agent_id, position, None, cx);
+    }
+
+    pub fn open_context_menu_in_window(
+        &mut self,
+        agent_id: String,
+        position: (f32, f32),
+        window_id: Option<gpui::WindowId>,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.resolve_agent_target(&agent_id);
         self.selected_agent_id = Some(agent_id.clone());
-        self.context_menu = Some(ContextMenuState { agent_id, position });
+        self.context_menu = Some(ContextMenuState {
+            agent_id,
+            position,
+            target,
+            selected_index: 0,
+            window_id,
+        });
         cx.notify();
+    }
+
+    pub fn open_context_menu_for_target(
+        &mut self,
+        target: AgentTarget,
+        anchor: MenuAnchor,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_context_menu_for_target_in_window(target, anchor, None, cx);
+    }
+
+    pub fn open_context_menu_for_target_in_window(
+        &mut self,
+        target: AgentTarget,
+        anchor: MenuAnchor,
+        window_id: Option<gpui::WindowId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_agent_id = Some(target.agent_id.clone());
+        self.context_menu = Some(ContextMenuState {
+            agent_id: target.agent_id.clone(),
+            position: anchor.as_tuple(),
+            target: Some(target),
+            selected_index: 0,
+            window_id,
+        });
+        cx.notify();
+    }
+
+    /// True when an overlay owned by the main window should suppress main-window primary CTAs.
+    pub fn main_window_overlay_open(&self) -> bool {
+        self.command_palette_open
+            || self.route_picker_open
+            || self.context_menu.as_ref().is_some_and(|menu| {
+                match (menu.window_id, self.main_window_id) {
+                    (None, _) => true,
+                    (Some(owner), Some(main_id)) => owner == main_id,
+                    (Some(owner), None) => !self.window_registry.values().any(|slot| {
+                        matches!(slot, WindowSlot::Open(handle) if handle.window_id() == owner)
+                    }),
+                }
+            })
     }
 
     /// Escape: unwinds the top overlay layer only.
     pub fn dismiss_top_layer(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_none()
-            && !std::mem::take(&mut self.route_picker_open)
-            && self.command_palette_open
-        {
-            self.command_palette_open = false;
-            self.command_palette_query.clear();
+        if self.context_menu.take().is_none() && !std::mem::take(&mut self.route_picker_open) {
+            if self.command_palette_open {
+                self.command_palette_open = false;
+                self.command_palette_query.clear();
+            } else if self.drawer_open {
+                self.drawer_open = false;
+            } else if self.settings_open {
+                self.settings_open = false;
+            }
         }
         cx.notify();
     }
@@ -643,9 +1057,52 @@ impl DesktopSession {
                     }
                     Ok(Err(error)) => {
                         tracing::warn!(%error, action = label, "mutation failed");
+                        session.status_notice = None;
                         session.last_error = Some(format!("{label}: {error}"));
                     }
                     Err(join) => {
+                        session.status_notice = None;
+                        session.last_error = Some(format!("{label}: {join}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs a receipt-returning mutation, invoking `on_ok` only on Accepted or Completed receipts.
+    fn run_receipt(
+        &mut self,
+        label: &'static str,
+        rpc: Rpc<v1::Receipt>,
+        cx: &mut Context<Self>,
+        on_ok: impl FnOnce(&mut Self, v1::Receipt, &mut Context<Self>) + 'static,
+    ) {
+        let handle = self.rt.spawn(rpc);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                match outcome {
+                    Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
+                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                            session.last_error = None;
+                            on_ok(session, receipt, cx);
+                        }
+                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                            tracing::warn!(reason = %message, action = label, "receipt rejected");
+                            session.status_notice = None;
+                            session.last_error = Some(message);
+                        }
+                    },
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, action = label, "mutation failed");
+                        session.status_notice = None;
+                        session.last_error = Some(format!("{label}: {error}"));
+                    }
+                    Err(join) => {
+                        session.status_notice = None;
                         session.last_error = Some(format!("{label}: {join}"));
                     }
                 }
@@ -657,13 +1114,24 @@ impl DesktopSession {
     }
 
     fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_notice = None;
         self.last_error = Some(message.into());
         cx.notify();
     }
 
+    fn expected_draft_snapshot(&self, thread_id: &str, text: &str) -> String {
+        let current = self.thread_draft(thread_id);
+        if current == text || current.trim() == text {
+            current
+        } else {
+            text.to_owned()
+        }
+    }
+
     /// Enter: sends when the target is idle with no backlog, otherwise queues. Text clears only on a receipt.
     pub fn send_or_queue_draft(&mut self, cx: &mut Context<Self>) {
-        let text = self.composer_draft.trim().to_owned();
+        let raw_draft = self.composer_draft.clone();
+        let text = raw_draft.trim().to_owned();
         let Some(thread) = self.coordinator_thread_id() else {
             return self.fail("send: no Coordinator thread", cx);
         };
@@ -671,14 +1139,15 @@ impl DesktopSession {
             return;
         }
         let rpc = self.store.enter_message(&thread, &text);
-        self.run("send", rpc, cx, |session, _receipt, cx| {
-            session.set_composer_draft(String::new(), cx);
+        self.run_receipt("send", rpc, cx, move |session, _receipt, cx| {
+            session.clear_thread_draft_if_unchanged(&thread, &raw_draft, cx);
         });
     }
 
     /// Explicit Steer on the current turn; a stale turn is rejected and the draft is preserved.
     pub fn steer_now(&mut self, cx: &mut Context<Self>) {
-        let text = self.composer_draft.trim().to_owned();
+        let raw_draft = self.composer_draft.clone();
+        let text = raw_draft.trim().to_owned();
         let Some(agent_id) = self.composer_target_agent_id() else {
             return self.fail("steer: no target agent", cx);
         };
@@ -695,9 +1164,200 @@ impl DesktopSession {
         };
         let body = (!text.is_empty()).then_some(text);
         let rpc = self.store.steer_agent(&agent_id, &turn, method, body, None);
-        self.run("steer", rpc, cx, |session, _receipt, cx| {
-            session.set_composer_draft(String::new(), cx);
+        let coord_thread = self.coordinator_thread_id();
+        self.run_receipt("steer", rpc, cx, move |session, _receipt, cx| {
+            if let Some(coord) = coord_thread {
+                session.clear_thread_draft_if_unchanged(&coord, &raw_draft, cx);
+            } else if session.composer_draft == raw_draft {
+                session.composer_draft.clear();
+            }
         });
+    }
+
+    pub fn queue_thread(&mut self, target: &AgentTarget, text: String, cx: &mut Context<Self>) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let thread_id = target.thread_id.clone();
+        let expected_draft = self.expected_draft_snapshot(&thread_id, &text);
+        let rpc = self.store.enter_message(&thread_id, &trimmed);
+        self.run_receipt("queue", rpc, cx, move |session, _receipt, cx| {
+            session.clear_thread_draft_if_unchanged(&thread_id, &expected_draft, cx);
+        });
+    }
+
+    pub fn steer_thread(&mut self, target: &AgentTarget, text: String, cx: &mut Context<Self>) {
+        let trimmed = text.trim().to_owned();
+        let thread_id = target.thread_id.clone();
+        let expected_draft = self.expected_draft_snapshot(&thread_id, &text);
+        let Some(turn) = self.current_turn(&thread_id) else {
+            return self.fail("steer: no active turn", cx);
+        };
+        let method = if self.composer_steer_native {
+            v1::SteerMethod::SendNow
+        } else {
+            v1::SteerMethod::SafeRestart
+        };
+        let body = (!trimmed.is_empty()).then_some(trimmed);
+        let rpc = self
+            .store
+            .steer_agent(&target.agent_id, &turn, method, body, None);
+        self.run_receipt("steer", rpc, cx, move |session, _receipt, cx| {
+            session.inline_steer_armed = false;
+            session.clear_thread_draft_if_unchanged(&thread_id, &expected_draft, cx);
+        });
+    }
+
+    pub fn stop_thread(
+        &mut self,
+        target: &AgentTarget,
+        stop_subtree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if stop_subtree {
+            let agent_ref = self.agent(&target.agent_id).and_then(|a| a.r#ref.clone());
+            let request = agent::build_stop_subtree_request(&self.store, target, agent_ref);
+            let rpc = self.store.submit(Command::StopSubtree(request));
+            self.run_receipt("stop subtree", rpc, cx, |_, _, _| {});
+            return;
+        }
+        let turn = self.current_turn(&target.thread_id).unwrap_or_default();
+        let rpc = self.store.stop_agent(&target.agent_id, &turn);
+        self.run_receipt("stop", rpc, cx, |_, _, _| {});
+    }
+
+    pub fn restart_agent_fresh(&mut self, target: &AgentTarget, cx: &mut Context<Self>) {
+        let request = agent::build_restart_agent_request(&self.store, target);
+        let rpc = self.store.submit(Command::RestartAgent(request));
+        self.run_receipt("restart agent", rpc, cx, |session, _receipt, _cx| {
+            session.status_notice = Some("Restart requested (fresh context)".to_owned());
+        });
+    }
+
+    pub fn set_watcher_enabled(
+        &mut self,
+        target: &AgentTarget,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = agent::set_watcher_enabled_rpc(&self.store, target, enabled);
+        let label = if enabled {
+            "resume watcher"
+        } else {
+            "pause watcher"
+        };
+        let notice = if enabled {
+            "Watcher resumed"
+        } else {
+            "Watcher paused"
+        };
+        let agent_id = target.agent_id.clone();
+        self.run_receipt(label, rpc, cx, move |session, _receipt, _cx| {
+            session.watcher_enabled_overrides.insert(agent_id, enabled);
+            session.status_notice = Some(notice.to_owned());
+        });
+    }
+
+    pub fn disable_watcher(&mut self, target: &AgentTarget, cx: &mut Context<Self>) {
+        self.set_watcher_enabled(target, false, cx);
+    }
+
+    pub fn pin_to_grid(&mut self, agent_id: &str, cx: &mut Context<Self>) -> PinGridOutcome {
+        let outcome = pin_or_toggle_grid_agent(&mut self.pinned_grid_ids, agent_id);
+        match outcome {
+            PinGridOutcome::Pinned => {
+                self.last_error = None;
+                self.status_notice = Some("Pinned to Grid".to_owned());
+                self.selected_agent_id = Some(agent_id.to_owned());
+                self.set_tab(PanelTab::Grid, cx);
+            }
+            PinGridOutcome::Unpinned => {
+                self.last_error = None;
+                self.status_notice = Some("Unpinned from Grid".to_owned());
+                cx.notify();
+            }
+            PinGridOutcome::AtLimit => {
+                self.fail(GRID_PIN_LIMIT_ERROR, cx);
+            }
+        }
+        outcome
+    }
+
+    pub fn dispatch_agent_action(
+        &mut self,
+        target: AgentTarget,
+        action: AgentAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action == AgentAction::PopOutWindow {
+            self.context_menu = None;
+            self.open_or_focus_popout(target.popout_key(), window, cx);
+            return;
+        }
+        let _ = self.dispatch_agent_action_without_window(target, action, cx);
+    }
+
+    pub fn dispatch_agent_action_without_window(
+        &mut self,
+        target: AgentTarget,
+        action: AgentAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.context_menu = None;
+        match action {
+            AgentAction::OpenInline => {
+                self.open_agent_inline(target, cx);
+                true
+            }
+            AgentAction::PopOutWindow => false,
+            AgentAction::PinToGrid => {
+                let _ = self.pin_to_grid(&target.agent_id, cx);
+                true
+            }
+            AgentAction::SteerNow => {
+                self.open_agent_inline(target, cx);
+                self.inline_steer_armed = true;
+                cx.notify();
+                true
+            }
+            AgentAction::FocusSubtree => {
+                self.tree_focused_subtree = Some(target.agent_id.clone());
+                self.selected_agent_id = Some(target.agent_id);
+                self.back_to_tree(cx);
+                true
+            }
+            AgentAction::ViewDetailsAndLogs => {
+                self.selected_agent_id = Some(target.agent_id);
+                self.active_details = DetailsSubView::Log;
+                self.set_tab(PanelTab::Details, cx);
+                true
+            }
+            AgentAction::CopyThreadLink => {
+                let link = target.canonical_thread_link();
+                cx.write_to_clipboard(ClipboardItem::new_string(link));
+                self.last_error = None;
+                self.status_notice = Some("Copied thread link".to_owned());
+                cx.notify();
+                true
+            }
+            AgentAction::RestartFresh => {
+                self.restart_agent_fresh(&target, cx);
+                true
+            }
+            AgentAction::StopAgentOrSubtree => {
+                match operational_stop_kind(self.agent(&target.agent_id)) {
+                    OperationalStopKind::Watcher => {
+                        let paused = self.is_watcher_agent_paused(&target.agent_id);
+                        self.set_watcher_enabled(&target, paused, cx);
+                    }
+                    OperationalStopKind::Subtree => self.stop_thread(&target, true, cx),
+                    OperationalStopKind::SingleAgent => self.stop_thread(&target, false, cx),
+                }
+                true
+            }
+        }
     }
 
     pub fn stop_agent(&mut self, agent_id: &str, cx: &mut Context<Self>) {
@@ -706,7 +1366,7 @@ impl DesktopSession {
             .and_then(|a| self.current_turn(&a.thread_id))
             .unwrap_or_default();
         let rpc = self.store.stop_agent(agent_id, &turn);
-        self.run("stop", rpc, cx, |_, _, _| {});
+        self.run_receipt("stop", rpc, cx, |_, _, _| {});
     }
 
     pub fn pause_or_resume_tree(&mut self, cx: &mut Context<Self>) {
@@ -716,7 +1376,7 @@ impl DesktopSession {
         } else {
             self.store.pause_tree(&mission)
         };
-        self.run("pause tree", rpc, cx, |_, _, _| {});
+        self.run_receipt("pause tree", rpc, cx, |_, _, _| {});
     }
 
     pub fn answer_request(
@@ -726,7 +1386,7 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         let rpc = self.store.answer_request(request_id, answer);
-        self.run("answer", rpc, cx, |_, _, _| {});
+        self.run_receipt("answer", rpc, cx, |_, _, _| {});
     }
 
     pub fn triage_follow_up(
@@ -739,12 +1399,12 @@ impl DesktopSession {
         let rpc = self
             .store
             .triage_finding(finding_id, disposition, reason, None);
-        self.run("triage", rpc, cx, |_, _, _| {});
+        self.run_receipt("triage", rpc, cx, |_, _, _| {});
     }
 
     pub fn land_lane(&mut self, node_id: &str, head_sha: &str, cx: &mut Context<Self>) {
         let rpc = self.store.land_lane(node_id, head_sha);
-        self.run("land lane", rpc, cx, |_, _, _| {});
+        self.run_receipt("land lane", rpc, cx, |_, _, _| {});
     }
 
     pub fn set_account_status(
@@ -758,7 +1418,7 @@ impl DesktopSession {
         let rpc = self
             .store
             .set_account_status(harness_id, account_id, status, drain_policy);
-        self.run("account status", rpc, cx, |_, _, _| {});
+        self.run_receipt("account status", rpc, cx, |_, _, _| {});
     }
 
     pub fn set_fallback_policy(
@@ -768,7 +1428,7 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         let rpc = self.store.set_fallback_policy(policy, entries);
-        self.run("fallback policy", rpc, cx, |_, _, _| {});
+        self.run_receipt("fallback policy", rpc, cx, |_, _, _| {});
     }
 
     /// Resume all: resolves the full unresolved set by cursor and submits bounded groups with fresh keys.
@@ -879,9 +1539,18 @@ impl DesktopSession {
         use ManagementView::{Environments, NewMission, Routing};
         let mut tab = PanelTab::Tree;
         let mut management = None;
+        self.release_inline_agent();
+        self.settings_open = false;
+        self.drawer_open = false;
+        self.capture_hover_agent = None;
+        self.capture_menu_agent = None;
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.route_picker_open = false;
         self.selected_agent_id = None;
         self.hovered_agent_id = None;
         self.context_menu = None;
+        self.watcher_enabled_overrides.clear();
         self.tree_pan = (0.0, 0.0);
         self.tree_zoom = 1.0;
         self.tree_camera_custom = false;
@@ -892,6 +1561,9 @@ impl DesktopSession {
             "102-veteran" | "122-command-center-4k" => {
                 self.density = DensityMode::Dense;
                 self.hovered_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+                if view_stem == "102-veteran" {
+                    self.capture_hover_agent = Some(AGENT_MAP_VIEW.to_owned());
+                }
             }
             "201-portrait" => {
                 self.density = DensityMode::Dense;
@@ -951,10 +1623,25 @@ impl DesktopSession {
                 self.density = DensityMode::Dense;
                 self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
                 self.hovered_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+                self.capture_menu_agent = Some(AGENT_MAP_VIEW.to_owned());
                 self.context_menu = Some(ContextMenuState {
                     agent_id: AGENT_MAP_VIEW.to_owned(),
                     position: (832.0, 468.0),
+                    target: self.resolve_agent_target(AGENT_MAP_VIEW),
+                    selected_index: 0,
+                    window_id: None,
                 });
+            }
+            "131-inline-agent-chat" => {
+                self.density = DensityMode::Dense;
+                let target = self
+                    .resolve_agent_target(AGENT_MAP_VIEW)
+                    .unwrap_or_else(|| AgentTarget {
+                        mission_id: self.active_mission_id.clone(),
+                        agent_id: AGENT_MAP_VIEW.to_owned(),
+                        thread_id: THREAD_MAP_VIEW.to_owned(),
+                    });
+                self.open_agent_inline_headless(target);
             }
             _ => {}
         }
@@ -1267,6 +1954,527 @@ mod tests {
                 .get(&search_thread)
                 .map(String::as_str),
             Some("search draft [quote c]")
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_and_popout_interests_are_independent_across_open_close_and_mission_switch() {
+        use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_SEARCH};
+        use akort_client::{BackendMode, DeviceScope, connect};
+        use std::time::Duration;
+
+        let connected = connect(BackendMode::Shadow)
+            .await
+            .expect("shadow backend connects");
+        let store = AkortStore::new(
+            connected.client,
+            DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-inline-test".to_owned(),
+            },
+        );
+        let live_mission = bootstrap_store(&store).await.expect("store bootstraps");
+        assert_eq!(live_mission, MISSION_LIVE);
+
+        let mut gen_counter = 0u64;
+        let mut inline_t = None;
+        let mut inline_q = None;
+
+        let (t1, q1) = open_inline_interest_pair(
+            &store,
+            &mut gen_counter,
+            &mut inline_t,
+            &mut inline_q,
+            MISSION_LIVE,
+            THREAD_MAP_VIEW,
+        );
+        assert_eq!(
+            (t1.as_str(), q1.as_str()),
+            ("inline-transcript-1", "inline-queue-1")
+        );
+
+        let (pop_t, pop_q) =
+            open_thread_interest_pair(&store, "popout-win-1", MISSION_LIVE, THREAD_MAP_VIEW);
+        assert_eq!(
+            (pop_t.as_str(), pop_q.as_str()),
+            ("popout-win-1-transcript", "popout-win-1-queue")
+        );
+
+        let (t1_w, q1_w, pt_w, pq_w) = (t1.clone(), q1.clone(), pop_t.clone(), pop_q.clone());
+        let snap = tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(move |s| {
+                thread_interests_live(s, &t1_w, &q1_w) && thread_interests_live(s, &pt_w, &pq_w)
+            }),
+        )
+        .await
+        .expect("interests live in time")
+        .expect("store stream alive");
+        assert!(
+            snap.transcript
+                .values()
+                .any(|item| item.thread_id == THREAD_MAP_VIEW),
+            "inline transcript snapshot loaded for Map view"
+        );
+
+        let (t2, q2) = open_inline_interest_pair(
+            &store,
+            &mut gen_counter,
+            &mut inline_t,
+            &mut inline_q,
+            MISSION_LIVE,
+            "thread-events",
+        );
+        assert_eq!(
+            (t2.as_str(), q2.as_str()),
+            ("inline-transcript-2", "inline-queue-2")
+        );
+        let after_switch = store.snapshot();
+        assert!(
+            after_switch.interest(&t1).is_none(),
+            "old inline transcript closed"
+        );
+        assert!(
+            after_switch.interest(&q1).is_none(),
+            "old inline queue closed"
+        );
+        assert!(
+            thread_interests_live(&after_switch, &pop_t, &pop_q),
+            "detached pop-out interests stay live when inline switches"
+        );
+
+        close_inline_interest_pair(&store, &mut inline_t, &mut inline_q);
+        sync_mission_interests(&store, MISSION_SEARCH)
+            .await
+            .expect("mission switch succeeds");
+        let after_mission = store.snapshot();
+        assert!(inline_t.is_none() && inline_q.is_none());
+        assert!(after_mission.interest(&t2).is_none());
+        assert!(after_mission.interest(&q2).is_none());
+        assert!(
+            thread_interests_live(&after_mission, &pop_t, &pop_q),
+            "detached pop-out interests stay live across back_to_tree and mission switch"
+        );
+
+        close_thread_interest_pair(&store, &pop_t, &pop_q);
+        let after_popout_close = store.snapshot();
+        assert!(after_popout_close.interest(&pop_t).is_none());
+        assert!(after_popout_close.interest(&pop_q).is_none());
+        store.close();
+    }
+
+    #[tokio::test]
+    async fn receipt_outcome_preserves_draft_on_reject_or_fail_and_clears_only_unchanged_thread_draft()
+     {
+        use akort_client::shadow::atlas::{ENV_LOCAL, THREAD_COORDINATOR};
+        use akort_client::{BackendMode, DeviceScope, connect};
+
+        let connected = connect(BackendMode::Shadow)
+            .await
+            .expect("shadow backend connects");
+        let store = AkortStore::new(
+            connected.client,
+            DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-receipt-test".to_owned(),
+            },
+        );
+        bootstrap_store(&store).await.expect("store bootstraps");
+
+        let mut composer_draft = "Keep coordinator draft".to_owned();
+        store.set_draft(THREAD_COORDINATOR, &composer_draft);
+        store.set_draft(THREAD_MAP_VIEW, "Check marker clamp");
+
+        let mut last_error = None;
+        let mut status_notice = Some("prior notice".to_owned());
+
+        let rejected = store
+            .steer_agent(
+                AGENT_MAP_VIEW,
+                "turn-stale",
+                v1::SteerMethod::SendNow,
+                Some("Check marker clamp".to_owned()),
+                None,
+            )
+            .await
+            .expect("steer rpc returns receipt");
+        let ok = apply_receipt_outcome(
+            &store,
+            "steer",
+            &rejected,
+            Some((THREAD_MAP_VIEW, "Check marker clamp")),
+            Some(THREAD_COORDINATOR),
+            &mut composer_draft,
+            &mut last_error,
+            &mut status_notice,
+        );
+        assert!(!ok);
+        assert!(
+            last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("stale turn")),
+            "expected stale turn issue, got {last_error:?}"
+        );
+        assert!(status_notice.is_none());
+        assert_eq!(
+            store
+                .snapshot()
+                .drafts
+                .get(THREAD_MAP_VIEW)
+                .map(String::as_str),
+            Some("Check marker clamp"),
+            "rejected receipt must preserve submitted thread draft"
+        );
+        assert_eq!(composer_draft, "Keep coordinator draft");
+
+        let failed = v1::Receipt {
+            client_request_id: "req-fail".to_owned(),
+            phase: Some(v1::ReceiptPhase::Failed as i32),
+            issue: Some(v1::Issue {
+                code: Some(v1::IssueCode::ProviderFailure as i32),
+                provider: Some(v1::ProviderError {
+                    reason_code: "quota_exhausted".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let ok = apply_receipt_outcome(
+            &store,
+            "queue",
+            &failed,
+            Some((THREAD_MAP_VIEW, "Check marker clamp")),
+            Some(THREAD_COORDINATOR),
+            &mut composer_draft,
+            &mut last_error,
+            &mut status_notice,
+        );
+        assert!(!ok);
+        assert!(
+            last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("quota_exhausted")),
+            "failed receipt surfaces provider issue: {last_error:?}"
+        );
+        assert_eq!(
+            store
+                .snapshot()
+                .drafts
+                .get(THREAD_MAP_VIEW)
+                .map(String::as_str),
+            Some("Check marker clamp"),
+            "failed receipt must preserve submitted thread draft"
+        );
+
+        let completed = store
+            .enter_message(THREAD_MAP_VIEW, "Check marker clamp")
+            .await
+            .expect("enter_message succeeds");
+        store.set_draft(THREAD_MAP_VIEW, "Check marker clamp + follow-up");
+        let ok = apply_receipt_outcome(
+            &store,
+            "queue",
+            &completed,
+            Some((THREAD_MAP_VIEW, "Check marker clamp")),
+            Some(THREAD_COORDINATOR),
+            &mut composer_draft,
+            &mut last_error,
+            &mut status_notice,
+        );
+        assert!(ok);
+        assert!(last_error.is_none());
+        assert_eq!(
+            store
+                .snapshot()
+                .drafts
+                .get(THREAD_MAP_VIEW)
+                .map(String::as_str),
+            Some("Check marker clamp + follow-up"),
+            "newer edits must not be clobbered on late receipt"
+        );
+        assert_eq!(composer_draft, "Keep coordinator draft");
+
+        store.set_draft(THREAD_MAP_VIEW, "Check marker clamp");
+        let ok = apply_receipt_outcome(
+            &store,
+            "queue",
+            &completed,
+            Some((THREAD_MAP_VIEW, "Check marker clamp")),
+            Some(THREAD_COORDINATOR),
+            &mut composer_draft,
+            &mut last_error,
+            &mut status_notice,
+        );
+        assert!(ok);
+        assert!(
+            store.snapshot().drafts.get(THREAD_MAP_VIEW).is_none(),
+            "unchanged draft clears on completed receipt"
+        );
+        assert_eq!(
+            composer_draft, "Keep coordinator draft",
+            "other thread draft remains isolated"
+        );
+        assert_eq!(
+            store
+                .snapshot()
+                .drafts
+                .get(THREAD_COORDINATOR)
+                .map(String::as_str),
+            Some("Keep coordinator draft")
+        );
+        store.close();
+    }
+
+    #[test]
+    fn grid_pin_cap_rejects_fifth_and_toggles_existing_pin() {
+        let mut pins = vec![
+            AGENT_LOCATION_STREAM.to_owned(),
+            AGENT_MAP_VIEW.to_owned(),
+            AGENT_CLIENT.to_owned(),
+            AGENT_EVENTS.to_owned(),
+        ];
+        assert_eq!(
+            pin_or_toggle_grid_agent(&mut pins, "agent-quality"),
+            PinGridOutcome::AtLimit
+        );
+        assert_eq!(pins.len(), MAX_GRID_PINS);
+        assert!(!pins.iter().any(|id| id == "agent-quality"));
+
+        assert_eq!(
+            pin_or_toggle_grid_agent(&mut pins, AGENT_EVENTS),
+            PinGridOutcome::Unpinned
+        );
+        assert_eq!(pins.len(), 3);
+
+        assert_eq!(
+            pin_or_toggle_grid_agent(&mut pins, "agent-quality"),
+            PinGridOutcome::Pinned
+        );
+        assert_eq!(pins.len(), MAX_GRID_PINS);
+        assert!(pins.iter().any(|id| id == "agent-quality"));
+    }
+
+    #[tokio::test]
+    async fn operational_stop_and_restart_dispatch_real_rpcs() {
+        use akort_client::shadow::atlas::{AGENT_ANDROID_TESTS, AGENT_PR_WATCH, ENV_LOCAL};
+        use akort_client::{BackendMode, DeviceScope, connect};
+
+        let connected = connect(BackendMode::Shadow)
+            .await
+            .expect("shadow backend connects");
+        let store = AkortStore::new(
+            connected.client,
+            DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-ops-test".to_owned(),
+            },
+        );
+        bootstrap_store(&store).await.expect("store bootstraps");
+        let snap = store.snapshot();
+
+        assert_eq!(
+            operational_stop_kind(snap.agents.get(AGENT_PR_WATCH)),
+            OperationalStopKind::Watcher
+        );
+        assert_eq!(
+            operational_stop_kind(snap.agents.get(AGENT_MAP_VIEW)),
+            OperationalStopKind::Subtree
+        );
+        assert_eq!(
+            operational_stop_kind(snap.agents.get(AGENT_ANDROID_TESTS)),
+            OperationalStopKind::SingleAgent
+        );
+
+        let watcher_target = AgentTarget {
+            mission_id: MISSION_LIVE.to_owned(),
+            agent_id: AGENT_PR_WATCH.to_owned(),
+            thread_id: snap.agents[AGENT_PR_WATCH].thread_id.clone(),
+        };
+        let watcher_receipt = agent::set_watcher_enabled_rpc(&store, &watcher_target, false)
+            .await
+            .expect("set_watcher returns receipt");
+        assert_eq!(
+            classify_receipt("stop watcher", &watcher_receipt),
+            ReceiptOutcome::Completed
+        );
+
+        let map_target = AgentTarget {
+            mission_id: MISSION_LIVE.to_owned(),
+            agent_id: AGENT_MAP_VIEW.to_owned(),
+            thread_id: THREAD_MAP_VIEW.to_owned(),
+        };
+        let restart_req = agent::build_restart_agent_request(&store, &map_target);
+        let restart_receipt = store
+            .submit(Command::RestartAgent(restart_req))
+            .await
+            .expect("restart_agent returns receipt");
+        assert_eq!(
+            classify_receipt("restart agent", &restart_receipt),
+            ReceiptOutcome::Rejected("restart agent: unsupported by backend".to_owned())
+        );
+
+        let stop_req = agent::build_stop_subtree_request(
+            &store,
+            &map_target,
+            snap.agents
+                .get(AGENT_MAP_VIEW)
+                .and_then(|a| a.r#ref.clone()),
+        );
+        let stop_receipt = store
+            .submit(Command::StopSubtree(stop_req))
+            .await
+            .expect("stop_subtree returns receipt");
+        assert_eq!(
+            classify_receipt("stop subtree", &stop_receipt),
+            ReceiptOutcome::Completed
+        );
+        store.close();
+    }
+
+    #[test]
+    fn canonical_thread_link_and_view_stem_contracts() {
+        let target = AgentTarget {
+            mission_id: MISSION_LIVE.to_owned(),
+            agent_id: AGENT_MAP_VIEW.to_owned(),
+            thread_id: THREAD_MAP_VIEW.to_owned(),
+        };
+        assert_eq!(
+            target.canonical_thread_link(),
+            "akort://mission/mission-live-courier/agent/agent-map-view/thread/thread-map-view"
+        );
+        assert_eq!(AgentAction::ALL.len(), 9);
+        assert!(VIEW_STEMS.contains(&"131-inline-agent-chat"));
+        assert!(VIEW_STEMS.contains(&"102-veteran"));
+        assert!(VIEW_STEMS.contains(&"130-agent-menu"));
+    }
+
+    #[test]
+    fn active_popout_key_only_allows_detachable_surfaces() {
+        let inline = AgentTarget {
+            mission_id: MISSION_LIVE.to_owned(),
+            agent_id: AGENT_MAP_VIEW.to_owned(),
+            thread_id: THREAD_MAP_VIEW.to_owned(),
+        };
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                false,
+                false,
+                Some(&inline),
+                PanelTab::Tree,
+                MISSION_LIVE,
+                None,
+                None,
+                PR_248,
+            ),
+            Some(WindowKey::agent(MISSION_LIVE, AGENT_MAP_VIEW))
+        );
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                false,
+                false,
+                None,
+                PanelTab::Tree,
+                MISSION_LIVE,
+                Some(AGENT_MAP_VIEW),
+                Some(MISSION_LIVE),
+                PR_248,
+            ),
+            Some(WindowKey::agent(MISSION_LIVE, AGENT_MAP_VIEW))
+        );
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                false,
+                false,
+                None,
+                PanelTab::Grid,
+                MISSION_LIVE,
+                None,
+                None,
+                PR_248,
+            ),
+            Some(WindowKey::grid(MISSION_LIVE))
+        );
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                false,
+                false,
+                None,
+                PanelTab::Plan,
+                MISSION_LIVE,
+                None,
+                None,
+                PR_248,
+            ),
+            Some(WindowKey::plan(MISSION_LIVE))
+        );
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                false,
+                false,
+                None,
+                PanelTab::Prs,
+                MISSION_LIVE,
+                None,
+                None,
+                PR_248,
+            ),
+            Some(WindowKey::prs(MISSION_LIVE, PR_248))
+        );
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                false,
+                false,
+                None,
+                PanelTab::NeedsYou,
+                MISSION_LIVE,
+                Some(AGENT_MAP_VIEW),
+                Some(MISSION_LIVE),
+                PR_248,
+            ),
+            None
+        );
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                false,
+                false,
+                None,
+                PanelTab::Details,
+                MISSION_LIVE,
+                Some(AGENT_MAP_VIEW),
+                Some(MISSION_LIVE),
+                PR_248,
+            ),
+            None
+        );
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                true,
+                false,
+                Some(&inline),
+                PanelTab::Tree,
+                MISSION_LIVE,
+                Some(AGENT_MAP_VIEW),
+                Some(MISSION_LIVE),
+                PR_248,
+            ),
+            None
+        );
+        assert_eq!(
+            agent::resolve_active_popout_key(
+                false,
+                true,
+                None,
+                PanelTab::Grid,
+                MISSION_LIVE,
+                None,
+                None,
+                PR_248,
+            ),
+            None
         );
     }
 }

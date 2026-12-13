@@ -7,16 +7,17 @@ use gpui::{
 
 use crate::components;
 use crate::layout::{LayoutRects, PANEL_TOOLBAR_H};
-use crate::session::{DesktopSession, DetailsSubView, PanelTab};
+use crate::session::{AgentTarget, DesktopSession, DetailsSubView, PanelTab, is_watcher_paused};
 use crate::theme::{self, AgentState};
+use crate::v1;
 
-const SUB_VIEWS: [(DetailsSubView, &str); 6] = [
-    (DetailsSubView::Resources, "Resources"),
-    (DetailsSubView::Ownership, "Ownership"),
-    (DetailsSubView::Contracts, "Contracts"),
-    (DetailsSubView::Stages, "Stages"),
-    (DetailsSubView::Watcher, "Watcher"),
-    (DetailsSubView::Log, "Log"),
+const SUB_VIEWS: [(DetailsSubView, &str, &str); 6] = [
+    (DetailsSubView::Resources, "cpu", "Resources"),
+    (DetailsSubView::Ownership, "shield-check", "Ownership"),
+    (DetailsSubView::Contracts, "file-text", "Contracts"),
+    (DetailsSubView::Stages, "list-checks", "Stages"),
+    (DetailsSubView::Watcher, "radar", "Watcher"),
+    (DetailsSubView::Log, "logs", "Log"),
 ];
 
 struct DetailsUiState {
@@ -24,11 +25,8 @@ struct DetailsUiState {
     compile_released: bool,
     files_granted: bool,
     handup_acknowledged: bool,
-    watcher_paused: bool,
-    watcher_kill_requested: bool,
     log_find_open: bool,
     log_follow: bool,
-    log_killed: bool,
 }
 
 impl Default for DetailsUiState {
@@ -38,11 +36,8 @@ impl Default for DetailsUiState {
             compile_released: false,
             files_granted: false,
             handup_acknowledged: false,
-            watcher_paused: false,
-            watcher_kill_requested: false,
             log_find_open: false,
             log_follow: true,
-            log_killed: false,
         }
     }
 }
@@ -75,14 +70,46 @@ pub fn render_details(
                 .flex_row()
                 .items_center()
                 .gap(px(4.0))
-                .children(SUB_VIEWS.into_iter().map(|(sub, label)| {
-                    components::pill_chip(label, active == sub)
+                .children(SUB_VIEWS.into_iter().map(|(sub, icon_name, label)| {
+                    let is_active = active == sub;
+                    let chip = div()
                         .id(SharedString::from(format!("details-tab-{label}")))
+                        .font_family(theme::FONT_SANS)
+                        .text_size(px(theme::size::CHROME_SMALL))
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(5.0))
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .rounded_full()
+                        .border_1()
                         .cursor_pointer()
+                        .font_weight(if is_active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .child(components::icon(
+                            icon_name,
+                            12.0,
+                            if is_active { theme::INK } else { theme::MUTED },
+                        ))
+                        .child(label)
                         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                             s.active_details = sub;
                             cx.notify();
-                        }))
+                        }));
+                    if is_active {
+                        chip.bg(theme::TINT)
+                            .border_color(theme::PRIMARY)
+                            .text_color(theme::INK)
+                    } else {
+                        chip.bg(theme::PANEL)
+                            .border_color(theme::CARD_EDGE)
+                            .text_color(theme::MUTED)
+                    }
                 })),
         )
         .child(
@@ -98,8 +125,8 @@ pub fn render_details(
         DetailsSubView::Ownership => render_ownership(bump, cx),
         DetailsSubView::Contracts => render_contracts(session, bump, cx),
         DetailsSubView::Stages => render_stages(bump, cx),
-        DetailsSubView::Watcher => render_watcher(bump, cx),
-        DetailsSubView::Log => render_log(bump, cx),
+        DetailsSubView::Watcher => render_watcher(session, bump, cx),
+        DetailsSubView::Log => render_log(session, bump, cx),
     };
 
     div()
@@ -845,9 +872,19 @@ fn render_stages(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                                     theme::MUTED
                                 })
                                 .child(if done {
-                                    format!("✓ {name}")
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(components::icon(
+                                            "check",
+                                            12.0,
+                                            AgentState::Running.color(),
+                                        ))
+                                        .child(name)
                                 } else {
-                                    name.to_owned()
+                                    div().child(name)
                                 });
                             div()
                                 .flex()
@@ -856,11 +893,7 @@ fn render_stages(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                                 .gap(px(6.0))
                                 .child(chip)
                                 .when(i < 5, |el| {
-                                    el.child(components::text(
-                                        theme::size::CHROME_SMALL + bump,
-                                        theme::TERTIARY,
-                                        "→",
-                                    ))
+                                    el.child(components::icon("arrow-right", 12.0, theme::TERTIARY))
                                 })
                         }),
                 ),
@@ -895,14 +928,14 @@ fn render_stages(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(components::mono(
-                    theme::size::CHROME + bump,
+                .child(components::icon(
+                    if ok { "circle-check" } else { "circle" },
+                    13.0,
                     if ok {
                         AgentState::Running.color()
                     } else {
                         theme::TERTIARY
                     },
-                    if ok { "✓" } else { "○" },
                 ))
                 .child(components::text(
                     theme::size::CHROME + bump,
@@ -987,11 +1020,81 @@ fn render_stages(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .into_any_element()
 }
 
-fn render_watcher(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
-    let (paused, kill_requested) = cx
-        .try_global::<DetailsUiState>()
-        .map(|s| (s.watcher_paused, s.watcher_kill_requested))
-        .unwrap_or_default();
+fn set_error(session: &mut DesktopSession, message: &str, cx: &mut Context<DesktopSession>) {
+    session.status_notice = None;
+    session.last_error = Some(message.to_owned());
+    cx.notify();
+}
+
+fn resolve_watcher_target(session: &DesktopSession) -> Option<AgentTarget> {
+    if let Some(selected_id) = session.selected_agent_id.as_deref()
+        && session
+            .snapshot
+            .agents
+            .get(selected_id)
+            .is_some_and(|a| a.role_key == "watcher")
+        && let Some(target) = session.resolve_agent_target(selected_id)
+    {
+        return Some(target);
+    }
+    if let Some(id) = session
+        .snapshot
+        .agents
+        .iter()
+        .find(|(id, a)| {
+            a.role_key == "watcher" && session.mission_id_for_agent(id) == session.active_mission_id
+        })
+        .map(|(id, _)| id.clone())
+        && let Some(target) = session.resolve_agent_target(&id)
+    {
+        return Some(target);
+    }
+    if let Some(id) = session
+        .snapshot
+        .agents
+        .iter()
+        .find(|(_, a)| a.role_key == "watcher")
+        .map(|(id, _)| id.clone())
+        && let Some(target) = session.resolve_agent_target(&id)
+    {
+        return Some(target);
+    }
+    session
+        .composer_target_agent_id()
+        .and_then(|id| session.resolve_agent_target(&id))
+}
+
+fn render_watcher(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let watcher_target = resolve_watcher_target(session);
+    let watcher_agent = watcher_target
+        .as_ref()
+        .and_then(|target| session.snapshot.agents.get(&target.agent_id));
+    let watcher_paused = watcher_target
+        .as_ref()
+        .is_some_and(|target| session.is_watcher_agent_paused(&target.agent_id))
+        || watcher_agent.is_some_and(is_watcher_paused);
+    let watcher_state = if watcher_paused {
+        watcher_agent
+            .and_then(|agent| AgentState::from_wire(agent.state))
+            .filter(|state| matches!(state, AgentState::Queued | AgentState::Stopped))
+            .unwrap_or(AgentState::Stopped)
+    } else {
+        watcher_agent
+            .and_then(|agent| AgentState::from_wire(agent.state))
+            .unwrap_or(AgentState::Waiting)
+    };
+    let toggle_target = watcher_target.clone();
+    let toggle_icon = if watcher_paused { "play" } else { "pause" };
+    let toggle_label = if watcher_paused {
+        "Resume watcher"
+    } else {
+        "Pause watcher"
+    };
+    let next_enabled = watcher_paused;
 
     let cadence = card()
         .child(
@@ -1006,51 +1109,52 @@ fn render_watcher(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .child(components::icon("radar", 14.0, theme::BODY))
                         .child(components::section_label("PR WATCH · EVERY 30M"))
-                        .child(components::status_badge(if paused {
-                            AgentState::Stopped
-                        } else {
-                            AgentState::Waiting
-                        })),
+                        .child(components::status_badge(watcher_state)),
                 )
                 .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            components::secondary_button(
-                                "watcher-toggle-pause",
-                                if paused { "Resume" } else { "Pause" },
-                            )
+                    div().flex().flex_row().items_center().gap(px(6.0)).child(
+                        div()
+                            .id("watcher-toggle-pause")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
                             .h(px(26.0))
-                            .on_click(cx.listener(
-                                |_, _: &ClickEvent, _, cx| {
-                                    let ui = cx.default_global::<DetailsUiState>();
-                                    ui.watcher_paused = !ui.watcher_paused;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            components::danger_button(
-                                "watcher-ask-root-kill",
-                                if kill_requested {
-                                    "Kill requested"
+                            .px(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(theme::PANEL)
+                            .border_1()
+                            .border_color(theme::CARD_EDGE)
+                            .hover(|s| s.border_color(theme::HOVER_EDGE))
+                            .text_size(theme::type_px(theme::size::CHROME, bump))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if watcher_paused {
+                                theme::ACCENT
+                            } else {
+                                theme::BODY
+                            })
+                            .cursor_pointer()
+                            .child(components::icon(
+                                toggle_icon,
+                                12.0,
+                                if watcher_paused {
+                                    theme::ACCENT
                                 } else {
-                                    "Ask Root to kill"
+                                    theme::MUTED
                                 },
-                            )
-                            .h(px(26.0))
-                            .on_click(cx.listener(
-                                |_, _: &ClickEvent, _, cx| {
-                                    let ui = cx.default_global::<DetailsUiState>();
-                                    ui.watcher_kill_requested = !ui.watcher_kill_requested;
-                                    cx.notify();
-                                },
-                            )),
-                        ),
+                            ))
+                            .child(toggle_label)
+                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                if let Some(target) = toggle_target.clone() {
+                                    s.set_watcher_enabled(&target, next_enabled, cx);
+                                } else {
+                                    set_error(s, "No watcher target available", cx);
+                                }
+                            })),
+                    ),
                 ),
         )
         .child(
@@ -1060,41 +1164,36 @@ fn render_watcher(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .items_center()
                 .gap(px(8.0))
                 .child(cadence_step("Observe", "Poll PRs #248, #193, #251", bump))
-                .child(components::text(
-                    theme::size::CHROME + bump,
-                    theme::TERTIARY,
-                    "→",
-                ))
+                .child(components::icon("arrow-right", 12.0, theme::TERTIARY))
                 .child(cadence_step(
                     "Compare",
                     "Diff check status & head SHA",
                     bump,
                 ))
-                .child(components::text(
-                    theme::size::CHROME + bump,
-                    theme::TERTIARY,
-                    "→",
-                ))
+                .child(components::icon("arrow-right", 12.0, theme::TERTIARY))
                 .child(cadence_step("Notify", "Wake Root on failure only", bump)),
         );
 
+    let trigger_items = [
+        "Failing CI check on tracked PRs (#248, #193, #251)",
+        "Review verdict change or head SHA drift",
+        "Merge conflict introduced on main",
+    ];
     let triggers = card()
         .child(components::section_label("TRIGGERS"))
-        .child(components::text(
-            theme::size::CHROME + bump,
-            theme::BODY,
-            "• Failing CI check on tracked PRs (#248, #193, #251)",
-        ))
-        .child(components::text(
-            theme::size::CHROME + bump,
-            theme::BODY,
-            "• Review verdict change or head SHA drift",
-        ))
-        .child(components::text(
-            theme::size::CHROME + bump,
-            theme::BODY,
-            "• Merge conflict introduced on main",
-        ));
+        .children(trigger_items.into_iter().map(|line| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::icon("circle-dot", 10.0, theme::TERTIARY))
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::BODY,
+                    line,
+                ))
+        }));
 
     let runs = [
         ("10:30", "Quiet", "2s", true),
@@ -1189,24 +1288,180 @@ fn cadence_step(title: &str, subtitle: &str, bump: f32) -> gpui::Div {
         ))
 }
 
-fn render_log(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
-    let (find_open, follow, killed) = cx
-        .try_global::<DetailsUiState>()
-        .map(|s| (s.log_find_open, s.log_follow, s.log_killed))
-        .unwrap_or((false, true, false));
+struct LogEntry {
+    prefix: String,
+    text: String,
+    color: theme::Token,
+}
 
-    let lines = [
-        "10:40:01  $ cargo test -p delivery -- --nocapture",
-        "10:40:03  Compiling atlas-events v0.4.2 (/workspace/atlas-api)",
-        "10:40:08  Compiling delivery v0.4.2 (/workspace/atlas-api)",
-        "10:40:14  Finished `test` profile [unoptimized + debuginfo] target(s) in 12.84s",
-        "10:40:14  Running unittests src/lib.rs (target/debug/deps/delivery-9f1c2e0)",
-        "10:40:15  test position::tests::monotonic_sequence ... ok",
-        "10:40:15  test position::tests::clamps_jitter_under_2px ... ok",
-        "10:40:16  test replay::tests::replay_keeps_marker ... ok",
-        "10:40:17  test stream::tests::reconnect_preserves_cursor ... ok",
-        "10:40:18  running 4 remaining offline replay cases against head b21a4dc...",
-    ];
+fn format_log_timestamp(item: &v1::TranscriptItem) -> String {
+    if let Some(ts) = item.occurred_at.as_ref()
+        && ts.seconds >= 0
+    {
+        let secs = ts.seconds % 86_400;
+        let hours = secs / 3_600;
+        let minutes = (secs % 3_600) / 60;
+        let seconds = secs % 60;
+        return format!("{hours:02}:{minutes:02}:{seconds:02}");
+    }
+    format!("#{:03}", item.ordinal)
+}
+
+fn format_transcript_log_entry(item: &v1::TranscriptItem) -> Option<LogEntry> {
+    let prefix = format_log_timestamp(item);
+    match item.body.as_ref()? {
+        v1::transcript_item::Body::Tool(tool) => {
+            let outcome = tool
+                .outcome
+                .and_then(|code| v1::ToolOutcome::try_from(code).ok());
+            let (tag, color) = match outcome {
+                Some(v1::ToolOutcome::Succeeded) => ("ok", AgentState::Running.color()),
+                Some(v1::ToolOutcome::Failed) => ("err", AgentState::Failed.color()),
+                Some(v1::ToolOutcome::Ambiguous) => ("warn", AgentState::NeedsYou.color()),
+                Some(v1::ToolOutcome::Pending) | None => ("run", theme::INK),
+            };
+            let detail = if tool.summary.is_empty() {
+                tool.tool_key.clone()
+            } else {
+                format!("{}: {}", tool.tool_key, tool.summary)
+            };
+            Some(LogEntry {
+                prefix,
+                text: format!("[tool/{tag}] {detail}"),
+                color,
+            })
+        }
+        v1::transcript_item::Body::Text(seg) => {
+            let trimmed = seg.text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let text = if seg.author_id.is_empty() {
+                trimmed.to_owned()
+            } else {
+                format!("[{}] {trimmed}", seg.author_id)
+            };
+            Some(LogEntry {
+                prefix,
+                text,
+                color: theme::BODY,
+            })
+        }
+        v1::transcript_item::Body::Spawn(spawn) => Some(LogEntry {
+            prefix,
+            text: format!(
+                "[spawn] {} ({}) · {}",
+                spawn.title, spawn.role_key, spawn.child_agent_id
+            ),
+            color: theme::ACCENT,
+        }),
+        v1::transcript_item::Body::Approval(approval) => Some(LogEntry {
+            prefix,
+            text: format!("[approval] {}", approval.summary),
+            color: AgentState::NeedsYou.color(),
+        }),
+        v1::transcript_item::Body::Marker(marker) => Some(LogEntry {
+            prefix,
+            text: format!("[marker] {}", marker.label),
+            color: theme::MUTED,
+        }),
+        v1::transcript_item::Body::Evidence(ev) => Some(LogEntry {
+            prefix,
+            text: format!("[evidence] {}", ev.id),
+            color: theme::MUTED,
+        }),
+    }
+}
+
+fn render_log(session: &DesktopSession, bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+    let (find_open, follow) = cx
+        .try_global::<DetailsUiState>()
+        .map(|s| (s.log_find_open, s.log_follow))
+        .unwrap_or((false, true));
+
+    let store_snap = session.store.snapshot();
+    let target_id = session.composer_target_agent_id();
+    let target = target_id
+        .as_deref()
+        .and_then(|id| session.resolve_agent_target(id));
+    let agent = target_id.as_deref().and_then(|id| {
+        session
+            .snapshot
+            .agents
+            .get(id)
+            .or_else(|| store_snap.agents.get(id))
+    });
+
+    let agent_title = agent
+        .map(|a| a.title.clone())
+        .or_else(|| target_id.clone())
+        .unwrap_or_else(|| "No agent selected".to_owned());
+    let agent_role = agent.map_or("coordinator", |a| a.role_key.as_str());
+    let agent_state = agent.and_then(|a| AgentState::from_wire(a.state));
+    let thread_id = target
+        .as_ref()
+        .map(|t| t.thread_id.clone())
+        .or_else(|| agent.map(|a| a.thread_id.clone()));
+
+    let mut raw_items: Vec<&v1::TranscriptItem> = match thread_id.as_deref() {
+        Some(tid) => {
+            let from_session: Vec<&v1::TranscriptItem> = session
+                .snapshot
+                .transcript
+                .values()
+                .filter(|item| item.thread_id == tid)
+                .collect();
+            if from_session.is_empty() {
+                store_snap
+                    .transcript
+                    .values()
+                    .filter(|item| item.thread_id == tid)
+                    .collect()
+            } else {
+                from_session
+            }
+        }
+        None => Vec::new(),
+    };
+    raw_items.sort_by(|a, b| {
+        a.ordinal
+            .cmp(&b.ordinal)
+            .then_with(|| a.turn_id.cmp(&b.turn_id))
+    });
+
+    let entries: Vec<LogEntry> = raw_items
+        .into_iter()
+        .filter_map(format_transcript_log_entry)
+        .collect();
+    let entry_count = entries.len();
+    let subtitle = match thread_id.as_deref() {
+        Some(tid) => format!("{tid} · {entry_count} entries · read-only"),
+        None => "Select an agent · read-only".to_owned(),
+    };
+    let stop_target = target.clone();
+
+    let mut title_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .child(components::icon(
+            theme::role_icon_name(agent_role),
+            14.0,
+            theme::BODY,
+        ))
+        .child(
+            components::mono(theme::size::CHROME + bump, theme::INK, agent_title.clone())
+                .font_weight(FontWeight::MEDIUM),
+        );
+    if let Some(state) = agent_state {
+        title_row = title_row.child(components::status_badge(state));
+    }
+    title_row = title_row.child(components::mono(
+        theme::size::MONO_COUNTER + bump,
+        theme::TERTIARY,
+        subtitle,
+    ));
 
     let header = div()
         .flex()
@@ -1214,26 +1469,7 @@ fn render_log(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .items_center()
         .justify_between()
         .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    components::mono(
-                        theme::size::CHROME + bump,
-                        theme::INK,
-                        "cargo test -p delivery",
-                    )
-                    .font_weight(FontWeight::MEDIUM),
-                )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    "pid 4411 · read-only",
-                )),
-        )
+        .child(title_row)
         .child(
             div()
                 .flex()
@@ -1265,16 +1501,15 @@ fn render_log(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                         })),
                 )
                 .child(
-                    components::danger_button(
-                        "log-kill-command",
-                        if killed { "Killed" } else { "Kill command" },
-                    )
-                    .h(px(26.0))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        let ui = cx.default_global::<DetailsUiState>();
-                        ui.log_killed = true;
-                        cx.notify();
-                    })),
+                    components::danger_button("log-kill-command", "Stop agent")
+                        .h(px(26.0))
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            if let Some(target) = stop_target.clone() {
+                                s.stop_thread(&target, false, cx);
+                            } else {
+                                set_error(s, "No agent selected to stop", cx);
+                            }
+                        })),
                 ),
         );
 
@@ -1300,15 +1535,23 @@ fn render_log(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::INPUT_EDGE)
-                .child(components::mono(
-                    theme::size::MONO_LOG + bump,
-                    theme::MUTED,
-                    "Find in output: replay_keeps_marker",
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(components::icon("search", 12.0, theme::MUTED))
+                        .child(components::mono(
+                            theme::size::MONO_LOG + bump,
+                            theme::MUTED,
+                            format!("Activity stream for {agent_title}"),
+                        )),
+                )
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     theme::TERTIARY,
-                    "1 match",
+                    format!("{entry_count} entries"),
                 )),
         );
     }
@@ -1318,7 +1561,7 @@ fn render_log(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .flex_1()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(4.0))
         .p(px(12.0))
         .rounded(px(8.0))
         .bg(theme::BG)
@@ -1328,24 +1571,48 @@ fn render_log(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .font_family(theme::FONT_MONO)
         .text_size(theme::type_px(theme::size::MONO_LOG, bump))
         .line_height(px(theme::size::MONO_LOG_LINE + bump))
-        .text_color(theme::BODY)
-        .children(lines.into_iter().map(|line| {
-            let color = if line.contains("... ok") {
-                AgentState::Running.color()
-            } else if line.contains("$ ") {
-                theme::INK
-            } else {
-                theme::BODY
-            };
-            div().text_color(color).child(line)
-        }));
+        .text_color(theme::BODY);
 
-    if killed {
+    if entries.is_empty() {
+        let empty_copy = if target_id.is_some() {
+            format!("No transcript or tool activity recorded yet for {agent_title}.")
+        } else {
+            "Select an agent to inspect its live activity log.".to_owned()
+        };
         log_surface = log_surface.child(
             div()
-                .text_color(theme::DANGER)
-                .child("10:40:19  [signal] SIGTERM sent to pid 4411"),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .p(px(8.0))
+                .child(components::icon("logs", 15.0, theme::TERTIARY))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    empty_copy,
+                )),
         );
+    } else {
+        log_surface = log_surface.children(entries.into_iter().map(|entry| {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::TERTIARY)
+                        .child(entry.prefix),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(entry.color)
+                        .child(entry.text),
+                )
+        }));
     }
 
     container

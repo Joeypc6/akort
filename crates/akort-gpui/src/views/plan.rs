@@ -439,7 +439,7 @@ fn render_dag_card(
         .hover(|s| s.border_color(theme::HOVER_EDGE))
         .cursor_pointer()
         .on_click(cx.listener(move |session, _, _, cx| {
-            session.select_agent(Some(owner_id.clone()), cx);
+            session.open_agent_inline_by_id(&owner_id, cx);
         }))
         .child(div().w_full().h(px(2.0)).flex_none().bg(meta.state.color()))
         .child(
@@ -501,7 +501,11 @@ fn render_dag_card(
                             .font_family(theme::FONT_MONO)
                             .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
                             .text_color(meta.badge_fg)
-                            .child(meta.state.symbol())
+                            .child(components::icon(
+                                meta.state.icon_name(),
+                                12.0,
+                                meta.badge_fg,
+                            ))
                             .child(meta.badge_text),
                     ),
                 )
@@ -532,12 +536,14 @@ fn render_list(
     let mut rows = div().flex().flex_col().gap(px(6.0));
     for node in &nodes {
         let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
+        let owner_id = node.owner.clone();
         let owner_name = session
             .agent(&node.owner)
             .map_or(node.owner.as_str(), |a| a.title.as_str())
             .to_owned();
         rows = rows.child(
             div()
+                .id(SharedString::from(format!("plan-list-row-{}", node.id)))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -548,6 +554,11 @@ fn render_list(
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
+                .hover(|s| s.border_color(theme::HOVER_EDGE))
+                .cursor_pointer()
+                .on_click(cx.listener(move |session, _, _, cx| {
+                    session.open_agent_inline_by_id(&owner_id, cx);
+                }))
                 .child(
                     div()
                         .flex()
@@ -910,6 +921,10 @@ fn render_verification_failure_card(
                         .gap(px(8.0))
                         .child(
                             div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(4.0))
@@ -918,7 +933,12 @@ fn render_verification_failure_card(
                                 .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(AgentState::Failed.color())
-                                .child("✕ Verification failure"),
+                                .child(components::icon(
+                                    AgentState::Failed.icon_name(),
+                                    12.0,
+                                    AgentState::Failed.color(),
+                                ))
+                                .child("Verification failure"),
                         )
                         .child(
                             components::mono(

@@ -2025,3 +2025,74 @@ async fn handoff_prepare_and_commit_receipt_revisions_match() {
         (v1::ReceiptPhase::Accepted, 3, handoff_ref(3))
     );
 }
+
+#[derive(Debug, PartialEq)]
+struct TranscriptRow {
+    id: String,
+    thread_id: String,
+    turn_id: String,
+    wave_id: String,
+    ordinal: u64,
+    occurred_at: Option<prost_types::Timestamp>,
+    body: Option<v1::transcript_item::Body>,
+}
+
+async fn map_view_transcript(b: Backend) -> Vec<TranscriptRow> {
+    let page = b
+        .client
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(THREAD_MAP_VIEW.into()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 50,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("list map view transcript");
+    let rows = page
+        .rows
+        .into_iter()
+        .map(|item| TranscriptRow {
+            id: rid(&item.r#ref),
+            thread_id: item.thread_id,
+            turn_id: item.turn_id,
+            wave_id: item.wave_id,
+            ordinal: item.ordinal,
+            occurred_at: item.occurred_at,
+            body: item.body,
+        })
+        .collect();
+    b.close();
+    rows
+}
+
+#[tokio::test]
+async fn map_view_transcript_matches_across_shadow_and_grpc() {
+    let rows = parity(map_view_transcript).await;
+    assert_eq!(rows.len(), 7);
+    let ordinals: Vec<u64> = rows.iter().map(|r| r.ordinal).collect();
+    assert_eq!(ordinals, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert!(rows.iter().all(|r| r.thread_id == THREAD_MAP_VIEW));
+    assert!(rows.iter().all(|r| r.wave_id == WAVE_03));
+    assert_eq!(
+        rows.last().map(|r| r.turn_id.as_str()),
+        Some("turn-map-view-01")
+    );
+    let text_count = rows
+        .iter()
+        .filter(|r| matches!(r.body, Some(v1::transcript_item::Body::Text(_))))
+        .count();
+    let tool_count = rows
+        .iter()
+        .filter(|r| matches!(r.body, Some(v1::transcript_item::Body::Tool(_))))
+        .count();
+    assert_eq!(text_count, 4);
+    assert_eq!(tool_count, 3);
+}

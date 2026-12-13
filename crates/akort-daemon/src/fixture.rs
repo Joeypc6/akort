@@ -47,6 +47,7 @@ pub mod ids {
     pub const AGENT_ANDROID_TESTS: &str = "agent-android-tests";
     pub const AGENT_IOS_TESTS: &str = "agent-ios-tests";
     pub const THREAD_COORDINATOR: &str = "thread-coordinator";
+    pub const THREAD_MAP_VIEW: &str = "thread-map-view";
     pub const WAVE_01: &str = "wave-01";
     pub const WAVE_02: &str = "wave-02";
     pub const WAVE_03: &str = "wave-03";
@@ -740,6 +741,87 @@ fn seed_coordinator(tx: &mut Tx) {
     }
     if let Some(meta) = tx.internal().agents.get_mut(AGENT_COORDINATOR) {
         meta.turn_id = format!("turn-{turn:04}");
+    }
+    let map_view_items = [
+        (
+            "turn-map-view-00",
+            at(10, 34),
+            Body::Text(v1::TextSegment {
+                author_id: AGENT_COORDINATOR.to_owned(),
+                text: "Hold the last known courier marker when the live stream drops, keep cluster labels readable, and verify replay_keeps_marker passes.".to_owned(),
+                continuation_ref: None,
+            }),
+        ),
+        (
+            "turn-map-view-00",
+            at(10, 35),
+            Body::Text(v1::TextSegment {
+                author_id: AGENT_MAP_VIEW.to_owned(),
+                text: "Inspecting the courier map renderer and stale-stream fallback path before patching marker retention.".to_owned(),
+                continuation_ref: None,
+            }),
+        ),
+        (
+            "turn-map-view-00",
+            at(10, 36),
+            Body::Tool(v1::ToolSummary {
+                tool_key: "read_file".to_owned(),
+                summary: "Read src/map/renderer.rs (lines 1-180)".to_owned(),
+                outcome: Some(v1::ToolOutcome::Succeeded as i32),
+                detail_ref: None,
+            }),
+        ),
+        (
+            "turn-map-view-01",
+            at(10, 38),
+            Body::Text(v1::TextSegment {
+                author_id: AGENT_MAP_VIEW.to_owned(),
+                text: "Found it: stale ticks clear the active pin buffer on disconnect. Caching the last known point and clamping cluster label anchors.".to_owned(),
+                continuation_ref: None,
+            }),
+        ),
+        (
+            "turn-map-view-01",
+            at(10, 39),
+            Body::Tool(v1::ToolSummary {
+                tool_key: "edit_file".to_owned(),
+                summary: "Updated src/map/renderer.rs to hold last known point and preserve cluster bounds".to_owned(),
+                outcome: Some(v1::ToolOutcome::Succeeded as i32),
+                detail_ref: None,
+            }),
+        ),
+        (
+            "turn-map-view-01",
+            at(10, 40),
+            Body::Tool(v1::ToolSummary {
+                tool_key: "run_command".to_owned(),
+                summary: "cargo test -p delivery replay_keeps_marker".to_owned(),
+                outcome: Some(v1::ToolOutcome::Pending as i32),
+                detail_ref: None,
+            }),
+        ),
+        (
+            "turn-map-view-01",
+            at(10, 41),
+            Body::Text(v1::TextSegment {
+                author_id: AGENT_MAP_VIEW.to_owned(),
+                text: "Holding last known point during reconnect; waiting on cargo test -p delivery to finish.".to_owned(),
+                continuation_ref: None,
+            }),
+        ),
+    ];
+    for (index, (turn_id, occurred_at, body)) in map_view_items.into_iter().enumerate() {
+        let ordinal = index as u64 + 1;
+        let id = format!("ti-map-view-{ordinal:02}");
+        tx.put(v1::TranscriptItem {
+            r#ref: r(tx, "transcript", &id),
+            thread_id: THREAD_MAP_VIEW.to_owned(),
+            turn_id: turn_id.to_owned(),
+            wave_id: WAVE_03.to_owned(),
+            ordinal,
+            occurred_at: Some(ts(occurred_at)),
+            body: Some(body),
+        });
     }
 
     for (id, order_key) in [("queue-001", "a0"), ("queue-002", "a1")] {

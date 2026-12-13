@@ -103,6 +103,16 @@ pub const STATUS_RED: Token = Token(0x3E2228);
 
 /// Palette scrim: 64% pure black over the work area.
 pub const SCRIM_ALPHA: f32 = 0.64;
+pub const HAIRLINE_ALPHA: f32 = 0.06;
+
+pub const RUNNING_DOT: Token = AgentState::Running.color();
+pub const WAITING_DOT: Token = AgentState::Waiting.color();
+pub const NEEDS_YOU_DOT: Token = AgentState::NeedsYou.color();
+
+/// Translucent hairline (`rgba(255, 255, 255, 0.06)`).
+pub fn hairline_rgba() -> Hsla {
+    ON_PRIMARY.alpha(HAIRLINE_ALPHA)
+}
 
 pub const FONT_SANS: &str = "Inter";
 pub const FONT_MONO: &str = "JetBrains Mono";
@@ -205,6 +215,11 @@ impl AgentState {
         }
     }
 
+    /// Lucide SVG icon name matching `assets/icons/<name>.svg`.
+    pub const fn icon_name(self) -> &'static str {
+        self.glyph()
+    }
+
     /// Static text glyph used until vector icons land in `assets/icons/`.
     pub const fn symbol(self) -> &'static str {
         match self {
@@ -263,6 +278,21 @@ pub fn reconnecting_overlay(
     (state.accepts_reconnecting() && overlay.is_some()).then_some(RECONNECTING)
 }
 
+/// Lucide SVG icon name for a role key; roles never borrow state colors.
+pub fn role_icon_name(role_key: &str) -> &'static str {
+    match role_key {
+        "coordinator" | "root" => "orbit",
+        "lead" | "tech_lead" | "mission_lead" => "flag",
+        "implementer" | "coder" | "engineer" | "dev" | "build" | "builder" => "code-xml",
+        "tester" | "qa" | "verifier" | "verify" | "test" => "flask-conical",
+        "reviewer" | "auditor" | "critic" | "review" => "scan-eye",
+        "watcher" | "monitor" | "observer" => "radar",
+        "speccer" | "planner" | "architect" => "drafting-compass",
+        "researcher" | "explorer" | "research" => "telescope",
+        _ => "workflow",
+    }
+}
+
 /// Neutral role glyphs; roles never borrow state colors.
 pub fn role_symbol(role_key: &str) -> &'static str {
     match role_key {
@@ -310,5 +340,65 @@ mod tests {
             u32::from(r) + u32::from(g) + u32::from(b)
         };
         assert!(ELEVATIONS.windows(2).all(|w| luma(w[0]) < luma(w[1])));
+    }
+
+    #[test]
+    fn all_state_and_role_icons_exist_in_assets() {
+        use gpui::AssetSource;
+
+        let assets = crate::AkortAssets;
+        for state in AgentState::ALL {
+            let path = crate::components::icon_path(state.icon_name());
+            assert!(
+                assets.load(&path).unwrap().is_some(),
+                "missing state icon: {path}"
+            );
+        }
+
+        let reconnecting_path = crate::components::icon_path(RECONNECTING.glyph);
+        assert!(
+            assets.load(&reconnecting_path).unwrap().is_some(),
+            "missing reconnecting icon: {reconnecting_path}"
+        );
+
+        let role_keys = [
+            "coordinator",
+            "root",
+            "lead",
+            "tech_lead",
+            "mission_lead",
+            "implementer",
+            "coder",
+            "engineer",
+            "dev",
+            "build",
+            "builder",
+            "tester",
+            "qa",
+            "verifier",
+            "verify",
+            "test",
+            "reviewer",
+            "auditor",
+            "critic",
+            "review",
+            "watcher",
+            "monitor",
+            "observer",
+            "speccer",
+            "planner",
+            "architect",
+            "researcher",
+            "explorer",
+            "research",
+            "unknown-role",
+        ];
+        for role_key in role_keys {
+            let path = crate::components::icon_path(role_icon_name(role_key));
+            assert!(
+                assets.load(&path).unwrap().is_some(),
+                "missing role icon for {role_key}: {path}"
+            );
+        }
     }
 }

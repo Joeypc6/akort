@@ -1,14 +1,28 @@
 //! Reusable OLED primitives. Each returns an unfinished `Div` so callers add children, ids and handlers.
 
 use gpui::{
-    Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Stateful, Styled, div, px, relative,
+    Div, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
+    Stateful, Styled, Svg, div, px, relative, svg,
 };
 
 use crate::theme::{self, AgentState, RECONNECTING, Token};
 
 fn sans(size: f32) -> Div {
     div().font_family(theme::FONT_SANS).text_size(px(size))
+}
+
+/// Returns the `AkortAssets` path for a bundled Lucide SVG icon name.
+pub fn icon_path(name: &str) -> SharedString {
+    format!("icons/{name}.svg").into()
+}
+
+/// Renders a crisp monochrome Lucide SVG icon tinted with `color`.
+pub fn icon(name: &'static str, size_px: f32, color: impl Into<Hsla>) -> Svg {
+    svg()
+        .path(icon_path(name))
+        .size(px(size_px))
+        .text_color(color.into())
+        .flex_none()
 }
 
 /// Glyph + color + accessible state name; never color alone.
@@ -26,7 +40,7 @@ pub fn status_badge(state: AgentState) -> Div {
         .bg(theme::RAISED)
         .font_weight(FontWeight::MEDIUM)
         .text_color(color)
-        .child(state.symbol())
+        .child(icon(state.icon_name(), 12.0, color))
         .child(state.label())
 }
 
@@ -48,7 +62,7 @@ pub fn reconnecting_badge(attempt: Option<u32>) -> Div {
         .bg(RECONNECTING.fill)
         .font_weight(FontWeight::MEDIUM)
         .text_color(RECONNECTING.text)
-        .child(RECONNECTING.symbol)
+        .child(icon(RECONNECTING.glyph, 12.0, RECONNECTING.text))
         .child(label)
 }
 
@@ -135,7 +149,7 @@ pub fn role_tile(role_key: &str) -> Div {
         .border_color(theme::CARD_EDGE)
         .font_weight(FontWeight::MEDIUM)
         .text_color(theme::BODY)
-        .child(theme::role_symbol(role_key))
+        .child(icon(theme::role_icon_name(role_key), 14.0, theme::BODY))
 }
 
 pub fn keycap(label: impl Into<SharedString>) -> Div {

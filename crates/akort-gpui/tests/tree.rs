@@ -10,14 +10,18 @@ use akort_gpui::perf::{
     Bucket, Camera, Lod, MINIMAP_BUCKETS_MAX, MinimapCache, TreeMetrics, TreeNodeInput, cull,
     cull_rect, edge_curve, layout_tree, lod_for_zoom, rect_outline,
 };
-use akort_gpui::session::{DensityMode, PanelTab, bootstrap_store, sync_mission_interests};
+use akort_gpui::session::{
+    AgentAction, DensityMode, PanelTab, bootstrap_store, sync_mission_interests,
+};
 use akort_gpui::theme::AgentState;
 use akort_gpui::v1;
 use akort_gpui::views::tree::{
-    HoverTracker, TRAY_H, TrayActionKind, TreeCache, TreeNavDir, TreeTopology, TreeViewState,
-    auto_fit_camera, build_topology, deck_backing_rects, edge_style, effective_camera, fit_camera,
-    guided_focus_ids, metrics_for_layout, minimap_rect, minimap_size, navigate_tree,
-    project_visible_cards, tray_actions, tray_geometry, use_outline_mode, write_camera,
+    CLOSE_GRACE_MS, HoverTracker, HoverTrayState, MORE_BUTTON_W, OPEN_ANIM_MS, TRAY_H,
+    TrayActionKind, TreeCache, TreeNavDir, TreeTopology, TreeViewState, auto_fit_camera,
+    build_topology, deck_backing_rects, ease_out_cubic, edge_style, effective_camera, fit_camera,
+    guided_focus_ids, metrics_for_layout, minimap_rect, minimap_size, more_button_menu_anchor,
+    navigate_tree, project_visible_cards, tray_actions, tray_geometry, use_outline_mode,
+    write_camera,
 };
 
 fn make_broad_tree(leaves_and_leads: usize) -> Vec<TreeNodeInput> {
@@ -338,40 +342,38 @@ fn lod_transitions_and_tray_zoom_tiers() {
         Rect::new(100.0, 680.0 - TRAY_H, 256.0, TRAY_H)
     );
 
-    let default_full = tray_actions("worker", AgentState::Running, false);
+    let worker = tray_actions("worker", AgentState::Running, false);
     assert_eq!(
-        default_full.iter().map(|a| a.kind).collect::<Vec<_>>(),
+        worker.iter().map(|a| a.kind).collect::<Vec<_>>(),
         vec![
             TrayActionKind::Open,
-            TrayActionKind::Split,
-            TrayActionKind::Todos,
-            TrayActionKind::More,
             TrayActionKind::Stop,
+            TrayActionKind::More
         ]
     );
-    assert!(default_full.last().unwrap().danger);
+    assert!(worker[1].danger);
+    assert_eq!(TRAY_H, 30.0);
 
-    let watcher_full = tray_actions("watcher", AgentState::Waiting, false);
+    let watcher = tray_actions("watcher", AgentState::Waiting, false);
     assert_eq!(
-        watcher_full.iter().map(|a| a.kind).collect::<Vec<_>>(),
-        vec![
-            TrayActionKind::Logs,
-            TrayActionKind::Pause,
-            TrayActionKind::Kill,
-            TrayActionKind::More,
-        ]
-    );
-
-    let lead_waiting = tray_actions("lead", AgentState::Waiting, false);
-    assert_eq!(
-        lead_waiting.iter().map(|a| a.kind).collect::<Vec<_>>(),
+        watcher.iter().map(|a| a.kind).collect::<Vec<_>>(),
         vec![
             TrayActionKind::Open,
-            TrayActionKind::Focus,
-            TrayActionKind::StopSubtree,
-            TrayActionKind::More,
+            TrayActionKind::Pause,
+            TrayActionKind::More
         ]
     );
+
+    let lead = tray_actions("lead", AgentState::Waiting, false);
+    assert_eq!(
+        lead.iter().map(|a| a.kind).collect::<Vec<_>>(),
+        vec![
+            TrayActionKind::Open,
+            TrayActionKind::StopSubtree,
+            TrayActionKind::More
+        ]
+    );
+    assert_eq!(lead[1].label, "Stop subtree");
 }
 
 #[test]
@@ -741,7 +743,7 @@ fn folded_deck_and_board_metrics_parity() {
 fn curated_board_topologies_camera_framing_and_tray_clearance() {
     let agents = make_atlas_126_agents();
 
-    // P0: every density preset leaves >= 36px vertical gap (>= 8px breathing room below the 28px L4 tray).
+    // P0: every density preset leaves >= 36px vertical gap (>= 8px breathing room below the 30px L4 tray).
     for metrics in [
         TreeMetrics::GUIDED,
         TreeMetrics::DENSE,
@@ -1057,6 +1059,123 @@ fn hover_tracker_seam_preservation_and_exit_hygiene() {
     tracker.on_card_hover("agent-events", true, false);
     tracker.clear();
     assert_eq!(tracker.active(), None);
+}
+
+#[test]
+fn hover_tray_traversal_survives_zero_gap_and_grace_timer() {
+    let t0 = Instant::now();
+    // Seam crossing: tray enter keeps hover alive, so card leave arms no grace timer.
+    let mut hover = HoverTrayState::default();
+    hover.enter_card("a", t0);
+    hover.enter_tray("a", t0);
+    assert!(hover.leave_card("a", false, t0).is_none());
+    assert_eq!(CLOSE_GRACE_MS, 180);
+    assert!(!hover.fire_grace_timer(
+        "a",
+        hover.generation,
+        false,
+        t0 + Duration::from_millis(180)
+    ));
+    assert_eq!(hover.active_agent(), Some("a"));
+    assert!(hover.pointer_in_tray);
+
+    // Card leave first, tray enter within grace: the pending timer is rejected.
+    let mut seam = HoverTrayState::default();
+    seam.enter_card("a", t0);
+    let token = seam.leave_card("a", false, t0).expect("grace token");
+    seam.enter_tray("a", t0 + Duration::from_millis(1));
+    assert!(!seam.fire_grace_timer(
+        "a",
+        token.generation,
+        false,
+        t0 + Duration::from_millis(180)
+    ));
+    assert_eq!(seam.active_agent(), Some("a"));
+
+    let mut h = HoverTrayState::default();
+    h.enter_card("a", t0);
+    h.enter_tray("a", t0);
+    assert!(h.leave_card("a", false, t0).is_none());
+    let token = h
+        .leave_tray("a", false, t0)
+        .expect("grace token on full exit");
+    assert!(h.fire_grace_timer(
+        "a",
+        token.generation,
+        false,
+        t0 + Duration::from_millis(180)
+    ));
+}
+
+#[test]
+fn hover_stale_grace_timer_cannot_close_next_card() {
+    let t0 = Instant::now();
+    let mut hover = HoverTrayState::default();
+    hover.enter_card("a", t0);
+    let stale = hover.leave_card("a", false, t0).expect("token for A");
+    hover.enter_card("b", t0 + Duration::from_millis(10));
+    let fire = t0 + Duration::from_millis(180);
+    assert!(!hover.fire_grace_timer(&stale.agent_id, stale.generation, false, fire));
+    assert_eq!(hover.active_agent(), Some("b"));
+    assert!(hover.pointer_in_card);
+
+    let mut again = HoverTrayState::default();
+    again.enter_card("a", t0);
+    let stale = again.leave_card("a", false, t0).expect("token");
+    again.enter_card("a", t0 + Duration::from_millis(50));
+    assert!(!again.fire_grace_timer("a", stale.generation, false, fire));
+}
+
+#[test]
+fn hover_border_glide_is_ease_out_cubic_and_stops_repainting() {
+    let t0 = Instant::now();
+    let mut hover = HoverTrayState::default();
+    hover.enter_card("a", t0);
+    assert!(hover.is_animating());
+    assert_eq!(OPEN_ANIM_MS, 140);
+    let mut prev = 0.0;
+    for ms in [20, 50, 90, 120] {
+        assert!(hover.advance_animation(t0 + Duration::from_millis(ms)));
+        let want = ease_out_cubic(ms as f32 / 140.0);
+        assert!((hover.progress_for("a") - want).abs() < 1e-3);
+        assert!(hover.progress_for("a") > prev);
+        assert!(hover.is_animating());
+        prev = hover.progress_for("a");
+    }
+    assert!(hover.advance_animation(t0 + Duration::from_millis(140)));
+    assert_eq!(hover.progress_for("a"), 1.0);
+    assert!(!hover.is_animating());
+    assert!(!hover.advance_animation(t0 + Duration::from_millis(500)));
+}
+
+#[test]
+fn more_button_anchor_matches_tray_geometry_and_opens_unified_menu() {
+    let layout = compute_layout(
+        1440.0,
+        900.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let card = Rect::new(100.0, 200.0, 256.0, 120.0);
+    let geom = tray_geometry(card, layout.panel_body.h, 1.0).expect("tray");
+    assert_eq!(geom.rect.h, TRAY_H);
+    let anchor = more_button_menu_anchor(&layout, geom);
+    let button_left = layout.panel_body.x + geom.rect.right() - 1.0 - 6.0 - MORE_BUTTON_W;
+    assert_eq!(anchor.x, button_left.round());
+    assert_eq!(
+        anchor.y,
+        (layout.panel_body.y + geom.rect.bottom() + 4.0).round()
+    );
+    assert!(anchor.x >= layout.panel_body.x + geom.rect.x);
+
+    let more = tray_actions("worker", AgentState::Running, false)
+        .into_iter()
+        .last()
+        .unwrap();
+    assert_eq!(more.kind, TrayActionKind::More);
+    assert_eq!(AgentAction::ALL.len(), 9);
 }
 
 #[tokio::test]
