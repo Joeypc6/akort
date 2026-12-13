@@ -80,9 +80,19 @@ async fn open_backend(mode: BackendMode) -> Result<Backend, String> {
                 .await
                 .map_err(|_| "timed out reaching the daemon".to_owned())?
                 .map_err(|e| e.to_string())?;
-            response
+            let chosen = response
                 .rows
-                .first()
+                .iter()
+                .find(|e| e.r#ref.as_ref().is_some_and(|r| r.id == ENV_LOCAL))
+                .or_else(|| {
+                    response
+                        .rows
+                        .iter()
+                        .find(|e| e.stale_since.is_none() && e.active_roots > 0)
+                })
+                .or_else(|| response.rows.iter().find(|e| e.stale_since.is_none()))
+                .or_else(|| response.rows.first());
+            chosen
                 .and_then(|e| e.r#ref.as_ref())
                 .map(|r| r.id.clone())
                 .ok_or_else(|| "daemon reported no environment".to_owned())?

@@ -70,10 +70,7 @@ fn button(
         .cursor_pointer()
         .child(label.into());
     match edge {
-        Some(edge) => base
-            .border_1()
-            .border_color(edge)
-            .hover(|s| s.border_color(theme::HOVER_EDGE)),
+        Some(edge) => base.border_1().border_color(edge),
         None => base,
     }
 }
@@ -85,6 +82,7 @@ pub fn primary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) 
 
 pub fn secondary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     button(id, label, theme::PANEL, theme::BODY, Some(theme::CARD_EDGE))
+        .hover(|s| s.border_color(theme::HOVER_EDGE))
 }
 
 /// Destructive actions stay neutral at rest and reveal danger on hover or focus.
