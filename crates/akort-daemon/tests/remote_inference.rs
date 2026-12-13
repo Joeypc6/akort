@@ -23,9 +23,9 @@ async fn spawn_researcher(daemon: &AkortDaemon) -> String {
         .submit(
             &owner(),
             v1::SpawnRequest {
-                meta: meta(mission(ids::MISSION_LIVE_COURIER), 0),
+                meta: meta(mission(ids::MISSION_LIVE), 0),
                 parent_id: ids::AGENT_COORDINATOR.into(),
-                role_key: ids::ROLE_RESEARCHER.into(),
+                role_key: ids::ROLE_PROBE.into(),
                 stages_ref: Some(v1::Ref {
                     kind: "stages".into(),
                     id: "guided".into(),
@@ -47,6 +47,7 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
     let studio_dir = TestDir::new("studio");
     let clock = clock();
     let local = open_seeded(&local_dir, clock.clone());
+    install_probe_policy(&local).await;
     let studio = open_plain(&studio_dir, ids::ENV_STUDIO, clock.clone());
     let linked = studio
         .submit(
@@ -69,7 +70,10 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
     let pin = local
         .read(|s| s.get::<v1::Pin>(&agent_id).cloned())
         .expect("pin");
-    assert_eq!((pin.generation, pin.account_key.as_str()), (1, "team"));
+    assert_eq!(
+        (pin.generation, pin.account_key.as_str()),
+        (1, ids::ACCOUNT_CLAUDE_MAX)
+    );
     assert_eq!(
         pin.route.as_ref().map(|r| r.harness_key.as_str()),
         Some("claude")
@@ -158,7 +162,7 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
     });
     assert_eq!(execution_env.as_deref(), Some(ids::ENV_LOCAL));
     let owner_epoch =
-        local.read(|s| akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE_COURIER));
+        local.read(|s| akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE));
     assert_eq!(owner_epoch, Some((1, ids::ENV_LOCAL.to_owned())));
     assert!(local.read(|s| s.tables.handoffs.is_empty()));
     assert!(studio.read(|s| s.tables.handoffs.is_empty()));
@@ -218,6 +222,7 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
 async fn route_execution_mode_must_match_the_hosts() {
     let dir = TestDir::new("modes");
     let daemon = open_seeded(&dir, clock());
+    install_probe_policy(&daemon).await;
     let mismatched = v1::FallbackEntry {
         r#ref: None,
         ordinal: 1,
@@ -233,7 +238,7 @@ async fn route_execution_mode_must_match_the_hosts() {
     };
     assert!(
         daemon
-            .set_fallback_chain(ids::POLICY_RESEARCHER, vec![mismatched.clone()])
+            .set_fallback_chain(POLICY_PROBE, vec![mismatched.clone()])
             .await
             .is_err()
     );
@@ -241,7 +246,7 @@ async fn route_execution_mode_must_match_the_hosts() {
     missing_mode.route.as_mut().expect("route").execution_mode = None;
     assert!(
         daemon
-            .set_fallback_chain(ids::POLICY_RESEARCHER, vec![missing_mode])
+            .set_fallback_chain(POLICY_PROBE, vec![missing_mode])
             .await
             .is_err()
     );
@@ -249,7 +254,7 @@ async fn route_execution_mode_must_match_the_hosts() {
         s.tables
             .fallback_entries
             .keys()
-            .filter(|key| key.starts_with("chain-policy-researcher/"))
+            .filter(|key| key.starts_with("chain-policy-probe/"))
             .count()
     });
     assert_eq!(chain, 3, "rejected chains leave the committed chain intact");

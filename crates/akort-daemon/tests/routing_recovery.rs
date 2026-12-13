@@ -10,12 +10,14 @@ use akort_daemon::v1::ErrorClass;
 use chrono::Duration;
 use common::*;
 
+const PINNED_NORTH: &str = "agent-w001";
+
 async fn spawn(daemon: &AkortDaemon, role: &str, pool: Option<&str>) -> String {
     let receipt = daemon
         .submit(
             &owner(),
             v1::SpawnRequest {
-                meta: meta(mission(ids::MISSION_LIVE_COURIER), 0),
+                meta: meta(mission(ids::MISSION_LIVE), 0),
                 parent_id: ids::AGENT_COORDINATOR.into(),
                 role_key: role.into(),
                 stages_ref: Some(v1::Ref {
@@ -150,30 +152,30 @@ async fn reactions_keep_pins_and_isolate_aimd_to_new_launches() {
     let daemon = open_seeded(&dir, clock.clone());
 
     // Transient network: Reconnecting overlay on the same pin; state and counts unchanged.
-    let before = route_of(&pin(&daemon, ids::AGENT_CLIENT));
+    let before = route_of(&pin(&daemon, PINNED_NORTH));
     let outcome = report(
         &daemon,
-        ids::AGENT_CLIENT,
+        PINNED_NORTH,
         error(ErrorClass::TransientNetwork, None, None),
     )
     .await;
     assert_eq!(reaction(&outcome), Reaction::Reconnecting);
-    assert_eq!(route_of(&pin(&daemon, ids::AGENT_CLIENT)), before);
-    assert_eq!(overlay_attempt(&daemon, ids::AGENT_CLIENT), Some(1));
+    assert_eq!(route_of(&pin(&daemon, PINNED_NORTH)), before);
+    assert_eq!(overlay_attempt(&daemon, PINNED_NORTH), Some(1));
     report(
         &daemon,
-        ids::AGENT_CLIENT,
+        PINNED_NORTH,
         error(ErrorClass::TransientNetwork, None, None),
     )
     .await;
     assert_eq!(
-        overlay_attempt(&daemon, ids::AGENT_CLIENT),
+        overlay_attempt(&daemon, PINNED_NORTH),
         Some(2),
         "attempt counter, no [failed] cascade"
     );
     assert_eq!(
-        agent_state(&daemon, ids::AGENT_CLIENT),
-        Some(v1::AgentState::Waiting as i32)
+        agent_state(&daemon, PINNED_NORTH),
+        Some(v1::AgentState::Running as i32)
     );
     assert_eq!(
         agent_state(&daemon, ids::AGENT_COORDINATOR),
@@ -195,41 +197,47 @@ async fn reactions_keep_pins_and_isolate_aimd_to_new_launches() {
         (
             s.internal
                 .accounts
-                .get("codex/north")
+                .get(ids::ACCOUNT_NORTH)
                 .map(|m| m.aimd_window),
-            s.internal.accounts.get("codex/team").map(|m| m.aimd_window),
+            s.internal
+                .accounts
+                .get(ids::ACCOUNT_CODEX_TEAM)
+                .map(|m| m.aimd_window),
         )
     });
     assert_eq!(windows, (Some(4), Some(8)));
     let launched = spawn(&daemon, "worker", Some(ids::POOL_CODEX_ATLAS)).await;
     assert_eq!(
         pin(&daemon, &launched).account_key,
-        "team",
+        ids::ACCOUNT_CODEX_TEAM,
         "north admits no new launch during retry_after"
     );
     clock.advance(Duration::seconds(31));
     let grown = daemon
-        .advance_congestion_window("codex", "north")
+        .advance_congestion_window(ids::ACCOUNT_NORTH)
         .await
         .expect("grow");
     assert_eq!(grown, 5);
     let launched = spawn(&daemon, "worker", Some(ids::POOL_CODEX_ATLAS)).await;
-    assert_eq!(pin(&daemon, &launched).account_key, "north");
+    assert_eq!(pin(&daemon, &launched).account_key, ids::ACCOUNT_NORTH);
 
     // Green edge clears overlays without moving pins.
-    daemon.report_green("codex", "north").await.expect("green");
-    assert_eq!(overlay_attempt(&daemon, ids::AGENT_CLIENT), None);
+    daemon
+        .report_green(ids::ACCOUNT_NORTH)
+        .await
+        .expect("green");
+    assert_eq!(overlay_attempt(&daemon, PINNED_NORTH), None);
     assert_eq!(overlay_attempt(&daemon, ids::AGENT_EVENTS), None);
 
     // Session lost: reattach intent on the original pin.
     let outcome = report(
         &daemon,
-        ids::AGENT_CLIENT,
+        PINNED_NORTH,
         error(ErrorClass::SessionLost, None, None),
     )
     .await;
     assert_eq!(reaction(&outcome), Reaction::Reattach);
-    assert_eq!(route_of(&pin(&daemon, ids::AGENT_CLIENT)), before);
+    assert_eq!(route_of(&pin(&daemon, PINNED_NORTH)), before);
     assert_eq!(
         count(
             &daemon,
@@ -241,12 +249,12 @@ async fn reactions_keep_pins_and_isolate_aimd_to_new_launches() {
     // Fatal config: the only "not accepted"; nothing moves.
     let outcome = report(
         &daemon,
-        ids::AGENT_CLIENT,
+        PINNED_NORTH,
         error(ErrorClass::FatalConfig, None, None),
     )
     .await;
     assert_eq!(reaction(&outcome), Reaction::NotAccepted);
-    assert_eq!(route_of(&pin(&daemon, ids::AGENT_CLIENT)), before);
+    assert_eq!(route_of(&pin(&daemon, PINNED_NORTH)), before);
 
     // Macro exhaustion on north: Map view rolls to team exactly once despite a racing duplicate.
     let resets = clock.now_plus(60);
@@ -271,9 +279,12 @@ async fn reactions_keep_pins_and_isolate_aimd_to_new_launches() {
     assert_eq!(duplicate, ErrorOutcome::Stale);
     assert_eq!(
         route_of(&pin(&daemon, ids::AGENT_MAP_VIEW)),
-        ("codex".into(), "team".into(), map_gen + 1)
+        ("codex".into(), ids::ACCOUNT_CODEX_TEAM.into(), map_gen + 1)
     );
-    let north_status = daemon.read(|s| s.get::<v1::Account>("codex/north").and_then(|a| a.status));
+    let north_status = daemon.read(|s| {
+        s.get::<v1::Account>(ids::ACCOUNT_NORTH)
+            .and_then(|a| a.status)
+    });
     assert_eq!(
         north_status,
         Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32)
@@ -298,7 +309,7 @@ impl NowPlus for akort_daemon::clock::ManualClock {
 
 async fn set_failback(daemon: &AkortDaemon, mode: v1::FailbackPolicy) {
     let mut policy = daemon
-        .read(|s| s.get::<v1::FallbackPolicy>(ids::POLICY_RESEARCHER).cloned())
+        .read(|s| s.get::<v1::FallbackPolicy>(POLICY_PROBE).cloned())
         .expect("policy");
     let revision = policy
         .r#ref
@@ -342,13 +353,14 @@ async fn tier1_tier2_and_three_failback_modes() {
     let dir = TestDir::new("failback");
     let clock = clock();
     let daemon = open_seeded(&dir, clock.clone());
-    let a = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    install_probe_policy(&daemon).await;
+    let a = spawn(&daemon, ids::ROLE_PROBE, None).await;
     assert_eq!(
         route_of(&pin(&daemon, &a)),
-        ("claude".into(), "team".into(), 1)
+        ("claude".into(), ids::ACCOUNT_CLAUDE_MAX.into(), 1)
     );
 
-    // Sustained outage below the threshold keeps the pin; crossing it rolls to another Claude profile.
+    // Sustained outage below the threshold keeps the pin; crossing it rolls to the other Claude account.
     let outage = error(ErrorClass::ProviderOutage, None, None);
     assert_eq!(
         reaction(&report(&daemon, &a, outage.clone()).await),
@@ -359,21 +371,21 @@ async fn tier1_tier2_and_three_failback_modes() {
     report(&daemon, &a, outage).await;
     assert_eq!(
         route_of(&pin(&daemon, &a)),
-        ("claude".into(), "personal".into(), 2)
+        ("claude".into(), ids::ACCOUNT_CLAUDE_TEAM.into(), 2)
     );
 
     // Exhaust both Claude profiles: Tier 1 has nothing left, Tier 2 moves to Codex GPT-5 [North].
     cool(&daemon, &clock, &a).await;
     assert_eq!(
         route_of(&pin(&daemon, &a)),
-        ("claude".into(), "team".into(), 3)
+        ("claude".into(), ids::ACCOUNT_CLAUDE_MAX.into(), 3)
     );
     cool(&daemon, &clock, &a).await;
     assert_eq!(
         route_of(&pin(&daemon, &a)),
-        ("codex".into(), "north".into(), 4)
+        ("codex".into(), ids::ACCOUNT_NORTH.into(), 4)
     );
-    let b = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    let b = spawn(&daemon, ids::ROLE_PROBE, None).await;
     assert_eq!(
         route_of(&pin(&daemon, &b)).0,
         "codex",
@@ -382,15 +394,18 @@ async fn tier1_tier2_and_three_failback_modes() {
 
     // FAILBACK_NEW_AGENTS_IMMEDIATELY: primary green routes new launches back, active pins stay.
     clock.advance(Duration::seconds(120));
-    daemon.report_green("claude", "team").await.expect("green");
+    daemon
+        .report_green(ids::ACCOUNT_CLAUDE_MAX)
+        .await
+        .expect("green");
     assert_eq!(
         route_of(&pin(&daemon, &a)),
-        ("codex".into(), "north".into(), 4)
+        ("codex".into(), ids::ACCOUNT_NORTH.into(), 4)
     );
-    let c = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    let c = spawn(&daemon, ids::ROLE_PROBE, None).await;
     assert_eq!(
         route_of(&pin(&daemon, &c)),
-        ("claude".into(), "team".into(), 1)
+        ("claude".into(), ids::ACCOUNT_CLAUDE_MAX.into(), 1)
     );
 
     // FAILBACK_NEXT_TURN: the fallback pin moves only at the next safe turn boundary.
@@ -398,7 +413,10 @@ async fn tier1_tier2_and_three_failback_modes() {
     cool(&daemon, &clock, &c).await;
     assert_eq!(route_of(&pin(&daemon, &c)).0, "codex");
     clock.advance(Duration::seconds(120));
-    daemon.report_green("claude", "team").await.expect("green");
+    daemon
+        .report_green(ids::ACCOUNT_CLAUDE_MAX)
+        .await
+        .expect("green");
     assert_eq!(
         route_of(&pin(&daemon, &c)).0,
         "codex",
@@ -409,7 +427,10 @@ async fn tier1_tier2_and_three_failback_modes() {
         .await
         .expect("boundary")
         .expect("moved");
-    assert_eq!(route_of(&moved), ("claude".into(), "team".into(), 3));
+    assert_eq!(
+        route_of(&moved),
+        ("claude".into(), ids::ACCOUNT_CLAUDE_MAX.into(), 3)
+    );
     assert!(
         daemon.turn_boundary(&c).await.expect("boundary").is_none(),
         "moves once"
@@ -421,8 +442,11 @@ async fn tier1_tier2_and_three_failback_modes() {
     let fallback = pin(&daemon, &c);
     assert_eq!(route_of(&fallback).0, "codex");
     clock.advance(Duration::seconds(120));
-    daemon.report_green("claude", "team").await.expect("green");
-    let d = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    daemon
+        .report_green(ids::ACCOUNT_CLAUDE_MAX)
+        .await
+        .expect("green");
+    let d = spawn(&daemon, ids::ROLE_PROBE, None).await;
     assert_eq!(
         route_of(&pin(&daemon, &d)).0,
         "codex",
@@ -452,9 +476,13 @@ async fn tier1_tier2_and_three_failback_modes() {
     assert_accepted(&manual);
     assert_eq!(
         route_of(&pin(&daemon, &c)),
-        ("claude".into(), "team".into(), fallback.generation + 1)
+        (
+            "claude".into(),
+            ids::ACCOUNT_CLAUDE_MAX.into(),
+            fallback.generation + 1
+        )
     );
-    let e = spawn(&daemon, ids::ROLE_RESEARCHER, None).await;
+    let e = spawn(&daemon, ids::ROLE_PROBE, None).await;
     assert_eq!(route_of(&pin(&daemon, &e)).0, "claude");
 }
 
@@ -471,8 +499,8 @@ async fn account_drain_and_disconnect_lifecycle() {
     };
     let set = |status: v1::AccountLifecycleStatus, drain: v1::AccountDrainPolicy, key: String| {
         v1::SetAccountStatusRequest {
-            harness_id: "codex".into(),
-            account_id: "north".into(),
+            harness_id: ids::HARNESS_CODEX.into(),
+            account_id: ids::ACCOUNT_NORTH.into(),
             status: Some(status as i32),
             drain_policy: Some(drain as i32),
             idempotency_key: key,
@@ -487,7 +515,7 @@ async fn account_drain_and_disconnect_lifecycle() {
             s.tables
                 .pins
                 .values()
-                .filter(|p| p.account_key == "north")
+                .filter(|p| p.account_key == ids::ACCOUNT_NORTH)
                 .count()
         })
     };
@@ -502,7 +530,7 @@ async fn account_drain_and_disconnect_lifecycle() {
     let launched = spawn(&daemon, "worker", Some(ids::POOL_CODEX_ATLAS)).await;
     assert_eq!(
         pin(&daemon, &launched).account_key,
-        "team",
+        ids::ACCOUNT_CODEX_TEAM,
         "draining admits no new pins"
     );
 
@@ -512,7 +540,7 @@ async fn account_drain_and_disconnect_lifecycle() {
         .expect("keep");
     assert_accepted(&keep);
     assert_eq!(
-        status("codex/north"),
+        status(ids::ACCOUNT_NORTH),
         (
             Some(AccountStatusDraining as i32),
             Some(AccountStatusDisconnected as i32)
@@ -535,7 +563,7 @@ async fn account_drain_and_disconnect_lifecycle() {
         .expect("force");
     assert_accepted(&forced);
     assert_eq!(
-        status("codex/north"),
+        status(ids::ACCOUNT_NORTH),
         (Some(AccountStatusDisconnected as i32), None)
     );
     assert_eq!(north_pins(&daemon), 0);
@@ -564,8 +592,8 @@ async fn account_drain_and_disconnect_lifecycle() {
             v1::ConnectAccountRequest {
                 meta: meta(entity(ids::POOL_CODEX_ATLAS), 0),
                 host_profile_ref: Some(v1::Ref {
-                    kind: "codex".into(),
-                    id: "north".into(),
+                    kind: ids::HARNESS_CODEX.into(),
+                    id: ids::ACCOUNT_NORTH.into(),
                     ..Default::default()
                 }),
             },
@@ -574,7 +602,7 @@ async fn account_drain_and_disconnect_lifecycle() {
         .expect("connect");
     assert_accepted(&connect);
     assert_eq!(
-        status("codex/north"),
+        status(ids::ACCOUNT_NORTH),
         (Some(AccountStatusActive as i32), None)
     );
 }

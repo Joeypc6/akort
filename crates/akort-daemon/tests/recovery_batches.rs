@@ -41,7 +41,7 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
     let clock = clock();
     let daemon = open_seeded(&dir, clock.clone());
 
-    // Confirmed weekly exhaustion on codex/team cools it; PR watch rolls over once (Tier 1).
+    // Confirmed weekly exhaustion on codex-team cools it; Quality rolls over once (Tier 1).
     let quota = v1::ProviderError {
         class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
         retry_after_ms: None,
@@ -51,20 +51,23 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
         reason_code: "weekly_cap".into(),
     };
     let outcome = daemon
-        .report_provider_error(ids::AGENT_PR_WATCH, 1, quota.clone())
+        .report_provider_error(ids::AGENT_QUALITY, 1, quota.clone())
         .await
         .expect("macro");
     match outcome {
         ErrorOutcome::Applied { reaction, pin } => {
             assert_eq!(reaction, Reaction::CooldownAndRollover);
             let pin = pin.expect("rolled over");
-            assert_eq!((pin.account_key.as_str(), pin.generation), ("north", 2));
+            assert_eq!(
+                (pin.account_key.as_str(), pin.generation),
+                (ids::ACCOUNT_NORTH, 2)
+            );
         }
         ErrorOutcome::Stale => panic!("first report applies"),
     }
     assert_eq!(
         daemon
-            .report_provider_error(ids::AGENT_PR_WATCH, 1, quota)
+            .report_provider_error(ids::AGENT_QUALITY, 1, quota)
             .await
             .expect("duplicate"),
         ErrorOutcome::Stale,
@@ -77,14 +80,14 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
             vec![
                 ids::AGENT_MAP_VIEW.into(),
                 ids::AGENT_ANDROID_TESTS.into(),
-                "agent-search-1".into(),
+                "agent-sr-1".into(),
             ],
         )
         .await
         .expect("pause");
     assert_eq!((paused.total_leads, paused.unresolved_count), (3, 3));
     let search_rev = daemon.read(|s| {
-        s.get::<v1::Mission>(ids::MISSION_SEARCH_RANKING)
+        s.get::<v1::Mission>(ids::MISSION_SEARCH)
             .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
             .expect("mission")
     });
@@ -92,7 +95,7 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
         .submit(
             &owner(),
             v1::PauseTreeRequest {
-                meta: meta(mission(ids::MISSION_SEARCH_RANKING), search_rev),
+                meta: meta(mission(ids::MISSION_SEARCH), search_rev),
             },
         )
         .await
@@ -104,7 +107,7 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
         ids::AGENT_ANDROID_TESTS,
         ids::AGENT_MAP_VIEW,
         ids::AGENT_EVENTS,
-        "agent-search-1",
+        "agent-sr-1",
     ];
     let first = daemon
         .resume_all(&owner(), resume("rec-1", &key1, &leads))
@@ -119,7 +122,7 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
             ),
             (ids::AGENT_MAP_VIEW.into(), S::RecoveryOutcomeResumed),
             (ids::AGENT_EVENTS.into(), S::RecoveryOutcomeSkipped),
-            ("agent-search-1".into(), S::RecoveryOutcomeStillPaused),
+            ("agent-sr-1".into(), S::RecoveryOutcomeStillPaused),
         ]
     );
     assert_eq!(
@@ -228,9 +231,12 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
 
     // Recovery: quota reset plus green probe, explicit Resume Tree, then retry only unresolved leads.
     clock.set(at(13, 1));
-    daemon.report_green("codex", "team").await.expect("green");
+    daemon
+        .report_green(ids::ACCOUNT_CODEX_TEAM)
+        .await
+        .expect("green");
     let search_rev = daemon.read(|s| {
-        s.get::<v1::Mission>(ids::MISSION_SEARCH_RANKING)
+        s.get::<v1::Mission>(ids::MISSION_SEARCH)
             .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
             .expect("mission")
     });
@@ -238,7 +244,7 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
         .submit(
             &owner(),
             v1::ResumeTreeRequest {
-                meta: meta(mission(ids::MISSION_SEARCH_RANKING), search_rev),
+                meta: meta(mission(ids::MISSION_SEARCH), search_rev),
             },
         )
         .await
@@ -248,11 +254,7 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
     let retry = daemon
         .resume_all(
             &owner(),
-            resume(
-                "rec-1",
-                &key2,
-                &[ids::AGENT_ANDROID_TESTS, "agent-search-1"],
-            ),
+            resume("rec-1", &key2, &[ids::AGENT_ANDROID_TESTS, "agent-sr-1"]),
         )
         .await
         .expect("retry");

@@ -9,7 +9,7 @@ use common::*;
 async fn add_lane(daemon: &akort_daemon::AkortDaemon, id: &str) {
     daemon
         .plan_add_node(
-            ids::MISSION_LIVE_COURIER,
+            ids::MISSION_LIVE,
             "atlas-app",
             v1::PlanNode {
                 id: id.into(),
@@ -154,11 +154,11 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .submit(
             &owner(),
             v1::GrantFilesRequest {
-                meta: meta(node(ids::HOTFIX_FALLBACK_MARKER), 0),
+                meta: meta(node(ids::NODE_FALLBACK_MARKER), 0),
                 repo_id: "atlas-app".into(),
                 ownership_version: 1,
                 paths: vec![
-                    "src/delivery/stream.rs".into(),
+                    "src/location/stream.rs".into(),
                     "src/delivery/other.rs".into(),
                 ],
                 batch_ref: None,

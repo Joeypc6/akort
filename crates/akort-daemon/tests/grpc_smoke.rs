@@ -82,14 +82,10 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .await
         .expect("subtree")
         .into_inner();
-    assert_eq!(
-        subtree.rows.len(),
-        8,
-        "Coordinator plus seven visible leads"
-    );
+    assert_eq!(subtree.rows.len(), 12, "Coordinator plus eleven leads");
     assert_eq!(
         subtree.page.as_ref().and_then(|p| p.total_count_hint),
-        Some(8)
+        Some(12)
     );
     let full = tree
         .list_subtree(v1::ListSubtreeRequest {
@@ -149,7 +145,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     let pins = routing
         .list_pins(v1::ListPinsRequest {
             window: window(100, ""),
-            account_key: Some("north".into()),
+            account_key: Some(ids::ACCOUNT_NORTH.into()),
             agent_id: None,
         })
         .await
@@ -168,11 +164,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     let live = missions
         .rows
         .iter()
-        .find(|m| {
-            m.r#ref
-                .as_ref()
-                .is_some_and(|r| r.id == ids::MISSION_LIVE_COURIER)
-        })
+        .find(|m| m.r#ref.as_ref().is_some_and(|r| r.id == ids::MISSION_LIVE))
         .expect("live courier");
     assert_eq!(
         live.counts.as_ref().map(|c| (c.running, c.waiting)),
@@ -196,7 +188,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     );
 
     let gate = PlanServiceClient::new(channel.clone())
-        .get_lane_gate(node(ids::LANE_MAP_VIEW))
+        .get_lane_gate(node(ids::NODE_MAP_VIEW))
         .await
         .expect("gate")
         .into_inner();
@@ -226,7 +218,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .await
         .expect("environments")
         .into_inner();
-    assert_eq!(environments.rows.len(), 2);
+    assert_eq!(environments.rows.len(), 5);
 
     // Bidirectional SyncEvents with two independent interests.
     let (outbound, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);

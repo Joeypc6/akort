@@ -283,7 +283,7 @@ pub(crate) fn queue(tx: &mut Tx, request: &v1::QueueRequest) -> Decision {
     };
     let result = item.r#ref.clone();
     tx.put(item);
-    Ok(Accepted::intent(1, result))
+    Ok(Accepted::completed(1, result))
 }
 
 pub(crate) fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decision {

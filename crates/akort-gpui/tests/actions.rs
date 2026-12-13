@@ -1,0 +1,349 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use akort_client::shadow::atlas::{
+    ACCOUNT_NORTH, AGENT_CLIENT, AGENT_QUALITY, CHECK_REPLAY_KEEPS_MARKER, ENV_LOCAL,
+    FOLLOW_UP_RECONNECT_TIMER, FOLLOW_UP_REPLAY_TEST, HARNESS_CODEX, HEAD_248, NODE_MAP_VIEW,
+    PR_248,
+};
+use akort_client::{
+    AkortClient, AkortStore, BackendMode, DeviceScope, ScenarioInput, ShadowControls,
+    StoreSnapshot, connect, v1,
+};
+use akort_gpui::layout::{Rect, compute_layout};
+use akort_gpui::session::{DensityMode, PanelTab, VIEW_STEMS, bootstrap_store};
+use akort_gpui::views::overlays::{
+    MENU_H, MENU_W, PALETTE_MAX_H, PALETTE_W, ROUTE_PICKER_H, ROUTE_PICKER_W, menu_rect,
+    palette_rect, route_picker_rect,
+};
+
+fn device_scope() -> DeviceScope {
+    DeviceScope {
+        environment_id: ENV_LOCAL.to_owned(),
+        principal_id: "owner-test".to_owned(),
+        device_id: "device-actions-test".to_owned(),
+    }
+}
+
+fn phase(receipt: &v1::Receipt) -> v1::ReceiptPhase {
+    v1::ReceiptPhase::try_from(receipt.phase.expect("receipt phase")).expect("valid phase")
+}
+
+fn issue_code(receipt: &v1::Receipt) -> Option<v1::IssueCode> {
+    receipt
+        .issue
+        .as_ref()
+        .and_then(|issue| issue.code)
+        .and_then(|code| v1::IssueCode::try_from(code).ok())
+}
+
+async fn started_shadow() -> (Arc<dyn AkortClient>, ShadowControls, AkortStore, String) {
+    let connected = connect(BackendMode::Shadow)
+        .await
+        .expect("shadow backend connects");
+    let controls = connected.shadow.clone().expect("shadow controls");
+    let store = AkortStore::new(connected.client.clone(), device_scope());
+    let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+    (connected.client, controls, store, mission_id)
+}
+
+async fn wait_until(
+    store: &AkortStore,
+    pred: impl Fn(&StoreSnapshot) -> bool + Send + 'static,
+) -> Arc<StoreSnapshot> {
+    tokio::time::timeout(Duration::from_secs(5), store.wait_for(pred))
+        .await
+        .expect("timed out waiting for store projection")
+        .expect("store stream alive")
+}
+
+#[tokio::test]
+async fn recovery_banner_projection_is_monotonic_against_delayed_attempt_page() {
+    let (client, controls, store, _mission) = started_shadow().await;
+    let leads = vec![AGENT_CLIENT.to_owned(), AGENT_QUALITY.to_owned()];
+    controls
+        .inject(ScenarioInput::LinkUp {
+            recovery_paused: leads,
+        })
+        .await
+        .expect("inject LinkUp");
+
+    let snapshot = wait_until(&store, |s| s.recovery_banner().is_some()).await;
+    let banner = snapshot.recovery_banner().expect("recovery banner visible");
+    assert_eq!((banner.unresolved_count, banner.total_leads), (2, 2));
+
+    let delayed_page = client
+        .resume_all(v1::ResumeAllRequest {
+            recovery_id: banner.recovery_id.clone(),
+            lead_ids: vec![AGENT_CLIENT.to_owned()],
+            idempotency_key: uuid::Uuid::now_v7().to_string(),
+        })
+        .await
+        .expect("first resume_all succeeds");
+    assert_eq!(delayed_page.remaining_unresolved, 1);
+
+    let final_page = store
+        .resume_all(&banner.recovery_id, vec![AGENT_QUALITY.to_owned()])
+        .await
+        .expect("second resume_all succeeds");
+    assert_eq!(final_page.remaining_unresolved, 0);
+
+    let rid = banner.recovery_id.clone();
+    wait_until(&store, move |s| {
+        s.recovery_batches
+            .get(&rid)
+            .is_some_and(|b| b.unresolved_count == 0)
+    })
+    .await;
+    assert!(
+        store.snapshot().recovery_banner().is_none(),
+        "confirmed zero-count batch clears the banner"
+    );
+
+    store.merge_resume_outcomes(&delayed_page);
+    let after = store.snapshot();
+    assert!(
+        after.recovery_banner().is_none(),
+        "delayed attempt page with remaining_unresolved > 0 must never reopen a cleared banner"
+    );
+    assert_eq!(
+        after.recovery_batches[&banner.recovery_id].unresolved_count,
+        0
+    );
+    let outcome = &after.recovery_outcomes[&(banner.recovery_id.clone(), AGENT_CLIENT.to_owned())];
+    assert_eq!(
+        outcome.status,
+        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeResumed as i32)
+    );
+    store.close();
+}
+
+#[tokio::test]
+async fn review_submit_triage_gate_blocks_and_unblocks_land_lane() {
+    let (_client, controls, store, _mission) = started_shadow().await;
+
+    assert_eq!(store.snapshot().untriaged(NODE_MAP_VIEW).len(), 2);
+    let gate_before = store.lane_gate(NODE_MAP_VIEW).await.expect("lane gate");
+    assert!(!gate_before.eligible);
+    assert!(gate_before.blocker_count >= 2);
+    let blocked = store
+        .land_lane(NODE_MAP_VIEW, HEAD_248)
+        .await
+        .expect("land_lane returns receipt");
+    assert_eq!(phase(&blocked), v1::ReceiptPhase::Rejected);
+    assert_eq!(issue_code(&blocked), Some(v1::IssueCode::GateBlocked));
+
+    for (index, finding_id) in [FOLLOW_UP_RECONNECT_TIMER, FOLLOW_UP_REPLAY_TEST]
+        .into_iter()
+        .enumerate()
+    {
+        let triaged = store
+            .triage_finding(
+                finding_id,
+                v1::TriageDisposition::Deferred,
+                Some("Deferred to follow-up wave".to_owned()),
+                None,
+            )
+            .await
+            .expect("triage finding");
+        assert_eq!(phase(&triaged), v1::ReceiptPhase::Completed);
+        wait_until(&store, move |s| {
+            s.untriaged(NODE_MAP_VIEW).len() == 1 - index
+        })
+        .await;
+    }
+
+    let gate_after_triage = store
+        .lane_gate(NODE_MAP_VIEW)
+        .await
+        .expect("lane gate after triage");
+    assert!(!gate_after_triage.eligible);
+    assert_eq!(
+        gate_after_triage.blocker_count, 1,
+        "only the failing check should remain after both follow-ups are triaged"
+    );
+
+    controls
+        .inject(ScenarioInput::CiCheck {
+            pr_id: PR_248.to_owned(),
+            check_name: CHECK_REPLAY_KEEPS_MARKER.to_owned(),
+            status: v1::CheckStatus::Success,
+        })
+        .await
+        .expect("inject green check");
+    let gate_green = store
+        .lane_gate(NODE_MAP_VIEW)
+        .await
+        .expect("lane gate green");
+    assert!(gate_green.eligible);
+    assert_eq!(gate_green.blocker_count, 0);
+
+    let landed = store
+        .land_lane(NODE_MAP_VIEW, HEAD_248)
+        .await
+        .expect("land_lane succeeds once triage and checks clear");
+    assert_ne!(phase(&landed), v1::ReceiptPhase::Rejected);
+    store.close();
+}
+
+#[tokio::test]
+async fn account_lifecycle_graceful_drain_keeps_active_pins_intact() {
+    use v1::AccountDrainPolicy::AccountDrainKeepPins;
+    use v1::AccountLifecycleStatus::{AccountStatusActive, AccountStatusDraining};
+
+    let (_client, _controls, store, _mission) = started_shadow().await;
+    let north_pins = |s: &StoreSnapshot| -> Vec<(String, u64)> {
+        s.pins
+            .values()
+            .filter(|p| p.account_key == ACCOUNT_NORTH)
+            .map(|p| (p.agent_id.clone(), p.generation))
+            .collect()
+    };
+
+    let pins_before = north_pins(&store.snapshot());
+    assert!(
+        !pins_before.is_empty(),
+        "fixture seeds active pins on Atlas North"
+    );
+
+    let drained = store
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            AccountStatusDraining,
+            AccountDrainKeepPins,
+        )
+        .await
+        .expect("set draining");
+    assert_eq!(phase(&drained), v1::ReceiptPhase::Completed);
+
+    let snapshot = wait_until(&store, |s| {
+        s.accounts[ACCOUNT_NORTH].status == Some(AccountStatusDraining as i32)
+            && s.pending.is_empty()
+    })
+    .await;
+    assert_eq!(
+        north_pins(&snapshot),
+        pins_before,
+        "KEEP_PINS drain must preserve every active pin"
+    );
+
+    let reactivated = store
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            AccountStatusActive,
+            AccountDrainKeepPins,
+        )
+        .await
+        .expect("reactivate");
+    assert_eq!(phase(&reactivated), v1::ReceiptPhase::Completed);
+    let snapshot = wait_until(&store, |s| {
+        s.accounts[ACCOUNT_NORTH].status == Some(AccountStatusActive as i32) && s.pending.is_empty()
+    })
+    .await;
+    assert_eq!(north_pins(&snapshot), pins_before);
+    store.close();
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).expect("read src dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
+    let banned = ["Shift+Enter", "Snooze", "Settled", "Schedules", "Unsettle"];
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_dir, &mut files);
+    assert!(
+        files.len() >= 10,
+        "expected to scan all akort-gpui source files, found {}",
+        files.len()
+    );
+
+    let mut violations = Vec::new();
+    for path in files {
+        let content = fs::read_to_string(&path).expect("read source file");
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for term in banned {
+                if line.contains(term) {
+                    violations.push(format!(
+                        "{}:{}: banned term `{term}`",
+                        path.display(),
+                        idx + 1
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "CUTS hygiene violations found:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn view_stems_and_overlay_geometry_contracts() {
+    assert_eq!(VIEW_STEMS.len(), 27);
+    let unique: BTreeSet<&str> = VIEW_STEMS.iter().copied().collect();
+    assert_eq!(unique.len(), 27, "all 27 board stems must be unique");
+    for stem in VIEW_STEMS {
+        assert!(!stem.ends_with("-dark"), "stem `{stem}` must omit -dark");
+        let (prefix, suffix) = stem
+            .split_once('-')
+            .expect("each stem has numeric prefix and slug");
+        assert_eq!(prefix.len(), 3, "stem `{stem}` prefix is 3 digits");
+        assert!(prefix.chars().all(|c| c.is_ascii_digit()));
+        assert!(!suffix.is_empty());
+    }
+    for required in ["125-route-picker", "129-command-palette", "130-agent-menu"] {
+        assert!(
+            unique.contains(required),
+            "missing overlay board stem `{required}`"
+        );
+    }
+
+    let layout = compute_layout(
+        1440.0,
+        900.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    assert_eq!(
+        palette_rect(&layout),
+        Rect::new(400.0, 162.0, PALETTE_W, PALETTE_MAX_H),
+        "board 129 places the 640x480 palette at (400, 162)"
+    );
+
+    let picker = route_picker_rect(&layout);
+    assert_eq!((picker.w, picker.h), (ROUTE_PICKER_W, ROUTE_PICKER_H));
+    assert!(picker.x >= 0.0 && picker.right() <= layout.window.w);
+    assert!(picker.y >= layout.chrome.bottom() && picker.bottom() <= layout.window.h);
+
+    let normal_menu = menu_rect(&layout, (1096.0, 412.0), MENU_H);
+    assert_eq!(normal_menu, Rect::new(1096.0, 412.0, MENU_W, MENU_H));
+    let flipped_menu = menu_rect(&layout, (1400.0, 860.0), MENU_H);
+    assert_eq!(
+        flipped_menu,
+        Rect::new(1400.0 - MENU_W, 860.0 - MENU_H, MENU_W, MENU_H),
+        "context menu flips inside window bounds near right/bottom edges"
+    );
+}

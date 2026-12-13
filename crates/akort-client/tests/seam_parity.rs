@@ -1,0 +1,1052 @@
+//! Shadow ↔ loopback gRPC seam parity: each scenario runs the same `AkortStore` code on both `BackendMode`s and compares observations.
+
+mod common;
+
+use std::fmt::Debug;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use akort_client::shadow::atlas::*;
+use akort_client::{
+    AkortClient, AkortStore, BackendMode, ClientError, Collection, Command, ConnectionState,
+    InterestPhase, InterestSpec, ScenarioInput, ShadowControls, StoreSnapshot, connect, v1,
+};
+use akort_daemon::clock::ManualClock;
+use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
+use common::{issue_code, phase, scope, until, within};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Shadow,
+    Grpc,
+}
+
+/// A live `akortd` on a loopback listener, seeded with the Atlas scene in its own state directory.
+struct Live {
+    daemon: Arc<AkortDaemon>,
+    endpoint: String,
+    stop: Option<oneshot::Sender<()>>,
+    server: Option<JoinHandle<Result<(), DaemonError>>>,
+    dir: PathBuf,
+}
+
+impl Live {
+    async fn start() -> Self {
+        let dir = std::env::temp_dir().join(format!("akort-seam-{}", uuid::Uuid::now_v7()));
+        let clock = Arc::new(ManualClock::new(epoch_time()));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir).with_clock(clock).with_atlas_seed())
+            .expect("open seeded daemon");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let endpoint = format!("grpc://{}", listener.local_addr().expect("local addr"));
+        let (stop, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+            listener,
+            daemon.clone(),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        Self {
+            daemon,
+            endpoint,
+            stop: Some(stop),
+            server: Some(server),
+            dir,
+        }
+    }
+
+    /// Signals shutdown and awaits the drained server; committed state stays in the writer.
+    async fn shutdown(&mut self) -> Result<(), DaemonError> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        match self.server.take() {
+            Some(server) => within(server).await.expect("server task"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Test-only fault and fixture injection; production code paths stay identical across backends.
+enum Driver {
+    Shadow(ShadowControls),
+    Live(Live),
+}
+
+struct Backend {
+    kind: Kind,
+    client: Arc<dyn AkortClient>,
+    store: AkortStore,
+    driver: Driver,
+}
+
+fn live(snapshot: &StoreSnapshot, interest: &str) -> bool {
+    snapshot
+        .interest(interest)
+        .is_some_and(|i| i.phase == InterestPhase::Live && i.applied_cursor.is_some())
+}
+
+fn queue_interest() -> InterestSpec {
+    InterestSpec {
+        interest_id: "queue-coordinator".into(),
+        collection: Collection::Queue,
+        target: v1::Target {
+            thread_id: Some(THREAD_COORDINATOR.into()),
+            ..Default::default()
+        },
+        filter: String::new(),
+        page_size: 0,
+    }
+}
+
+/// The only difference between the two harnesses is the `BackendMode` handed to `connect`.
+async fn backend(kind: Kind) -> Backend {
+    let live_daemon = match kind {
+        Kind::Shadow => None,
+        Kind::Grpc => Some(Live::start().await),
+    };
+    let mode = match &live_daemon {
+        None => BackendMode::Shadow,
+        Some(live) => BackendMode::parse(&live.endpoint).expect("grpc flag"),
+    };
+    let connected = connect(mode).await.expect("connect");
+    let driver = match live_daemon {
+        None => Driver::Shadow(connected.shadow.clone().expect("shadow controls")),
+        Some(live) => {
+            assert!(
+                connected.shadow.is_none(),
+                "gRPC mode never carries Shadow controls"
+            );
+            Driver::Live(live)
+        }
+    };
+    let store = AkortStore::new(connected.client.clone(), scope());
+    store.open_environment_interest();
+    store.open_interest(queue_interest());
+    store.open_interest(InterestSpec {
+        interest_id: "tree-live".into(),
+        collection: Collection::Agents,
+        target: v1::Target {
+            mission_id: Some(MISSION_LIVE.into()),
+            entity_id: Some(AGENT_COORDINATOR.into()),
+            ..Default::default()
+        },
+        filter: String::new(),
+        page_size: 200,
+    });
+    store.start();
+    until(&store, |s| {
+        live(s, "environment") && live(s, "queue-coordinator") && live(s, "tree-live")
+    })
+    .await;
+    Backend {
+        kind,
+        client: connected.client,
+        store,
+        driver,
+    }
+}
+
+impl Backend {
+    async fn check_green(&self, pr_id: &str, check: &str) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::CiCheck {
+                    pr_id: pr_id.into(),
+                    check_name: check.into(),
+                    status: v1::CheckStatus::Success,
+                })
+                .await
+                .expect("inject check"),
+            Driver::Live(live) => live
+                .daemon
+                .observe_check(pr_id, check, HEAD_248, v1::CheckStatus::Success)
+                .await
+                .expect("observe check"),
+        }
+    }
+
+    async fn recovery_pause(&self, leads: &[&str]) {
+        let leads: Vec<String> = leads.iter().map(|l| (*l).to_owned()).collect();
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::LinkUp {
+                    recovery_paused: leads,
+                })
+                .await
+                .expect("inject link-up"),
+            Driver::Live(live) => {
+                live.daemon
+                    .recovery_pause("recovery-seam-parity", leads)
+                    .await
+                    .expect("recovery pause");
+            }
+        }
+    }
+
+    fn close(self) {
+        self.store.close();
+    }
+}
+
+/// Runs `scenario` on both backends and requires identical observations.
+async fn parity<O, F, Fut>(scenario: F) -> O
+where
+    O: PartialEq + Debug,
+    F: Fn(Backend) -> Fut,
+    Fut: Future<Output = O>,
+{
+    let shadow = scenario(backend(Kind::Shadow).await).await;
+    let grpc = scenario(backend(Kind::Grpc).await).await;
+    if shadow != grpc {
+        let (a, b) = (format!("{shadow:#?}"), format!("{grpc:#?}"));
+        let diverged: Vec<String> = a
+            .lines()
+            .zip(b.lines())
+            .filter(|(x, y)| x != y)
+            .map(|(x, y)| format!("shadow: {x}\n  grpc: {y}"))
+            .collect();
+        panic!(
+            "Shadow and live gRPC observations diverged:\n{}",
+            diverged.join("\n")
+        );
+    }
+    grpc
+}
+
+fn rid(r: &Option<v1::Ref>) -> String {
+    r.as_ref().map(|r| r.id.clone()).unwrap_or_default()
+}
+
+fn window(page_size: u32, token: &str) -> Option<v1::Window> {
+    common::window(page_size, token)
+}
+
+async fn subtree_pages(client: &Arc<dyn AkortClient>, page_size: u32) -> Vec<Vec<String>> {
+    let mut pages = Vec::new();
+    let mut token = String::new();
+    loop {
+        let page = client
+            .list_subtree(v1::ListSubtreeRequest {
+                window: window(page_size, &token),
+                root_id: AGENT_COORDINATOR.into(),
+                min_depth: 0,
+                max_depth: 0,
+            })
+            .await
+            .expect("subtree page");
+        assert!(
+            page.rows.len() <= page_size as usize,
+            "no unbounded payload"
+        );
+        pages.push(page.rows.iter().map(|a| rid(&a.r#ref)).collect());
+        assert!(pages.len() <= 126, "cursor never cycles: {:?}", &pages[..3]);
+        let info = page.page.expect("page info");
+        if !info.has_more {
+            return pages;
+        }
+        token = info.next_page_token;
+    }
+}
+
+async fn harness_pages(client: &Arc<dyn AkortClient>, page_size: u32) -> Vec<v1::Harness> {
+    let mut rows = Vec::new();
+    let mut token = String::new();
+    loop {
+        let page = client
+            .list_harnesses(v1::ListHarnessesRequest {
+                window: window(page_size, &token),
+            })
+            .await
+            .expect("harness page");
+        assert!(page.rows.len() <= page_size as usize);
+        rows.extend(page.rows);
+        assert!(rows.len() <= 17 * 2, "cursor never cycles");
+        let info = page.page.expect("page info");
+        if !info.has_more {
+            return rows;
+        }
+        token = info.next_page_token;
+    }
+}
+
+type MissionRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<(u64, u64, u64, u64, u64)>,
+);
+
+#[derive(Debug, PartialEq)]
+struct Bootstrap {
+    connection: ConnectionState,
+    missions: Vec<MissionRow>,
+    agent_count: usize,
+    subtree_pages: Vec<Vec<String>>,
+    leads: Vec<String>,
+    harnesses: Vec<(String, String, Option<i32>)>,
+    connected: Vec<String>,
+    pools: Vec<(String, String, String, u64)>,
+    codex_atlas_accounts: Vec<(String, String, Option<i32>)>,
+    pins: (usize, usize, usize),
+    open_requests: Vec<(String, bool)>,
+    queue: Vec<String>,
+    untriaged_map_view: Vec<String>,
+    prs: Vec<String>,
+    plan_nodes: Vec<String>,
+    waves: Vec<(String, u64, u64)>,
+    environments: Vec<(String, String)>,
+    banner: bool,
+}
+
+async fn bootstrap(b: Backend) -> Bootstrap {
+    let s = b.store.snapshot();
+    let mut missions: Vec<_> = s
+        .missions
+        .values()
+        .map(|m| {
+            (
+                rid(&m.r#ref),
+                m.project_id.clone(),
+                m.root_id.clone(),
+                m.title.clone(),
+                m.counts
+                    .map(|c| (c.running, c.waiting, c.needs_you, c.queued, c.done)),
+            )
+        })
+        .collect();
+    missions.sort();
+
+    let pages = subtree_pages(&b.client, 7).await;
+    let flat: Vec<&String> = pages.iter().flatten().collect();
+    let unique: std::collections::BTreeSet<&&String> = flat.iter().collect();
+    assert_eq!(flat.len() as u64, LIVE_COURIER_AGENT_COUNT);
+    assert_eq!(unique.len(), flat.len(), "cursor pages never repeat a row");
+    assert_eq!(flat[0], AGENT_COORDINATOR);
+    let leads = b
+        .client
+        .list_subtree(v1::ListSubtreeRequest {
+            window: window(50, ""),
+            root_id: AGENT_COORDINATOR.into(),
+            min_depth: 1,
+            max_depth: 1,
+        })
+        .await
+        .expect("leads")
+        .rows
+        .iter()
+        .map(|a| rid(&a.r#ref))
+        .collect();
+
+    let harness_rows = harness_pages(&b.client, 5).await;
+    assert_eq!(harness_rows.len(), 17, "17 string-keyed harnesses");
+    let connected: Vec<String> = harness_rows
+        .iter()
+        .filter(|h| h.connection == Some(v1::HarnessConnection::Connected as i32))
+        .map(|h| h.harness_key.clone())
+        .collect();
+    assert_eq!(connected.len(), 7);
+    for key in [
+        HARNESS_CLAUDE,
+        HARNESS_CODEX,
+        HARNESS_ANTIGRAVITY,
+        HARNESS_OPENCODE,
+        "lab-runner",
+        "docs-bot",
+        HARNESS_LOCAL_V1,
+    ] {
+        assert!(connected.iter().any(|c| c == key), "{key} connected");
+    }
+    let harnesses = harness_rows
+        .iter()
+        .map(|h| (h.harness_key.clone(), h.adapter_key.clone(), h.connection))
+        .collect();
+
+    let pools = b
+        .client
+        .list_pools(v1::ListPoolsRequest {
+            window: window(20, ""),
+            ..Default::default()
+        })
+        .await
+        .expect("pools")
+        .rows
+        .into_iter()
+        .map(|p| (p.pool_key, p.harness_key, p.label, p.account_count))
+        .collect();
+    let mut codex_atlas_accounts: Vec<_> = b
+        .client
+        .list_accounts(v1::ListAccountsRequest {
+            window: window(20, ""),
+            harness_key: None,
+            pool_key: Some(POOL_CODEX_ATLAS.into()),
+        })
+        .await
+        .expect("codex atlas accounts")
+        .rows
+        .into_iter()
+        .map(|a| (rid(&a.r#ref), a.label, a.status))
+        .collect();
+    codex_atlas_accounts.sort();
+    let labels: Vec<&str> = codex_atlas_accounts.iter().map(|a| a.1.as_str()).collect();
+    assert_eq!(labels, ["North", "Studio", "Team"]);
+
+    let snapshot = b.store.snapshot();
+    assert_eq!(snapshot.agents.len() as u64, LIVE_COURIER_AGENT_COUNT);
+    assert!(snapshot.agents.contains_key(AGENT_COORDINATOR));
+    let out = Bootstrap {
+        connection: snapshot.connection,
+        missions,
+        agent_count: snapshot.agents.len(),
+        subtree_pages: pages,
+        leads,
+        harnesses,
+        connected,
+        pools,
+        codex_atlas_accounts,
+        pins: (
+            snapshot.pins_on(ACCOUNT_NORTH),
+            snapshot.pins_on(ACCOUNT_CODEX_TEAM),
+            snapshot.pins_on(ACCOUNT_CLAUDE_TEAM),
+        ),
+        open_requests: snapshot
+            .open_requests()
+            .iter()
+            .map(|r| (rid(&r.r#ref), r.blocking))
+            .collect(),
+        queue: snapshot
+            .queue_view(THREAD_COORDINATOR)
+            .into_iter()
+            .map(|q| q.item_id)
+            .collect(),
+        untriaged_map_view: snapshot
+            .untriaged(NODE_MAP_VIEW)
+            .iter()
+            .map(|f| rid(&f.r#ref))
+            .collect(),
+        prs: snapshot.prs.keys().cloned().collect(),
+        plan_nodes: snapshot.plan_nodes.keys().cloned().collect(),
+        waves: snapshot
+            .waves
+            .iter()
+            .map(|(id, w)| (id.clone(), w.finished_count, w.required_count))
+            .collect(),
+        environments: snapshot
+            .environments
+            .iter()
+            .map(|(id, e)| (id.clone(), e.name.clone()))
+            .collect(),
+        banner: snapshot.recovery_banner().is_some(),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn bootstrap_tree_harnesses_and_pools_match() {
+    let seen = parity(bootstrap).await;
+    assert_eq!(seen.connection, ConnectionState::Live);
+    assert_eq!(seen.missions.len(), 4);
+    assert_eq!(seen.leads.len(), 11);
+    assert_eq!(seen.pins, (8, 6, 2));
+    assert_eq!(seen.untriaged_map_view.len(), 2);
+    assert_eq!(seen.queue, ["queue-001", "queue-002"]);
+    assert!(!seen.banner);
+}
+
+fn frame_kind(frame: &v1::ServerFrame) -> String {
+    use v1::server_frame::Frame;
+    match frame.frame.as_ref() {
+        Some(Frame::Ready(_)) => "ready".into(),
+        Some(Frame::CaughtUp(_)) => "caught_up".into(),
+        Some(Frame::Gap(_)) => "gap".into(),
+        Some(Frame::Metrics(_)) => "metrics".into(),
+        Some(Frame::Delta(delta)) => {
+            use v1::event::Change;
+            match delta.event.as_ref().and_then(|e| e.change.as_ref()) {
+                Some(Change::QueueItem(item)) => format!("delta:queue_item:{}", item.thread_id),
+                Some(Change::Receipt(_)) => "delta:receipt".into(),
+                other => format!("delta:{}", other.map_or("none", |_| "other")),
+            }
+        }
+        None => "empty".into(),
+    }
+}
+
+/// Reads frames until `until` matches, skipping metrics; returns the observed kinds and the last frame.
+async fn read_until(
+    inbound: &mut akort_client::Inbound,
+    until: impl Fn(&v1::ServerFrame) -> bool,
+) -> (Vec<String>, v1::ServerFrame) {
+    let mut kinds = Vec::new();
+    loop {
+        let frame = within(inbound.next())
+            .await
+            .expect("stream open")
+            .expect("frame");
+        let kind = frame_kind(&frame);
+        if kind != "metrics" {
+            kinds.push(kind);
+        }
+        if until(&frame) {
+            return (kinds, frame);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct QueueReplay {
+    sync: Vec<String>,
+    acked: bool,
+    first_phase: v1::ReceiptPhase,
+    confirmed: usize,
+    replay_phases: (v1::ReceiptPhase, v1::ReceiptPhase),
+    replay_identical: bool,
+    after_replay: usize,
+    lookup_found: bool,
+}
+
+async fn queue_and_replay(b: Backend) -> QueueReplay {
+    use v1::client_frame::Frame as Out;
+    use v1::server_frame::Frame as In;
+    let (outbound, rx) = mpsc::channel::<v1::ClientFrame>(8);
+    outbound
+        .send(v1::ClientFrame {
+            frame: Some(Out::Subscribe(v1::SubscribeRequest {
+                interest_id: "raw-queue".into(),
+                generation: 1,
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(THREAD_COORDINATOR.into()),
+                    ..Default::default()
+                }),
+                collection: Collection::Queue.wire().into(),
+                filter: String::new(),
+                after_cursor: None,
+                stream_epoch: None,
+            })),
+        })
+        .await
+        .expect("subscribe");
+    let mut inbound = within(b.client.sync_events(ReceiverStream::new(rx)))
+        .await
+        .expect("sync events");
+    let (mut sync, _) =
+        read_until(&mut inbound, |f| matches!(f.frame, Some(In::CaughtUp(_)))).await;
+
+    let receipt = b
+        .store
+        .queue_message(THREAD_COORDINATOR, "Re-run the replay suite")
+        .await
+        .expect("queue");
+    let first_phase = phase(&receipt);
+    let (kinds, delta) = read_until(&mut inbound, |f| {
+        matches!(&f.frame, Some(In::Delta(d)) if matches!(
+            d.event.as_ref().and_then(|e| e.change.as_ref()),
+            Some(v1::event::Change::QueueItem(_))
+        ))
+    })
+    .await;
+    sync.push(kinds.last().cloned().unwrap_or_default());
+    let Some(In::Delta(delta)) = delta.frame else {
+        unreachable!("read_until stops on a queue delta")
+    };
+    let acked = outbound
+        .send(v1::ClientFrame {
+            frame: Some(Out::Ack(v1::AckFrame {
+                cursor: delta.cursor,
+                interest_id: delta.interest_id,
+                generation: delta.generation,
+            })),
+        })
+        .await
+        .is_ok();
+    let s = until(&b.store, |s| {
+        s.queue_view(THREAD_COORDINATOR)
+            .iter()
+            .filter(|q| !q.tentative)
+            .count()
+            == 3
+            && s.pending.is_empty()
+    })
+    .await;
+    let confirmed = s.queue_view(THREAD_COORDINATOR).len();
+
+    let message_ref = b
+        .store
+        .stage(
+            v1::StagePurpose::MessageBody,
+            b"Summarize the reconnect fix".to_vec(),
+        )
+        .await
+        .expect("stage body");
+    let request = v1::QueueRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: akort_proto::new_request_id(),
+            target: Some(v1::Target {
+                environment_id: ENV_LOCAL.into(),
+                thread_id: Some(THREAD_COORDINATOR.into()),
+                entity_id: Some(AGENT_COORDINATOR.into()),
+                ..Default::default()
+            }),
+            expected_revision: 0,
+            device_id: common::DEVICE.into(),
+        }),
+        message_ref: Some(message_ref),
+    };
+    let once = b.client.queue(request.clone()).await.expect("queue once");
+    let twice = b.client.queue(request.clone()).await.expect("queue replay");
+    let lookup = b
+        .store
+        .receipt(v1::ReceiptQuery {
+            environment_id: ENV_LOCAL.into(),
+            device_id: common::DEVICE.into(),
+            client_request_id: once.client_request_id.clone(),
+        })
+        .await
+        .expect("receipt lookup");
+    let s = until(&b.store, |s| {
+        s.queue_view(THREAD_COORDINATOR)
+            .iter()
+            .filter(|q| !q.tentative)
+            .count()
+            >= 4
+    })
+    .await;
+    let listed = b
+        .client
+        .list_queue(v1::ListQueueRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(THREAD_COORDINATOR.into()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 50,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("list queue")
+        .rows
+        .len();
+    assert_eq!(
+        listed,
+        s.queue_view(THREAD_COORDINATOR).len(),
+        "store and server agree after the replay"
+    );
+    drop(outbound);
+    let out = QueueReplay {
+        sync,
+        acked,
+        first_phase,
+        confirmed,
+        replay_phases: (phase(&once), phase(&twice)),
+        replay_identical: once == twice,
+        after_replay: listed,
+        lookup_found: lookup.lookup == Some(v1::receipt_lookup::Lookup::Receipt(once.clone())),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn queue_message_commits_and_replays_one_receipt() {
+    let seen = parity(queue_and_replay).await;
+    assert_eq!(
+        seen.sync,
+        ["ready", "caught_up", "delta:queue_item:thread-coordinator"]
+    );
+    assert!(seen.acked);
+    assert_eq!(seen.first_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.confirmed, 3);
+    assert!(
+        seen.replay_identical,
+        "a replayed client_request_id returns the same receipt"
+    );
+    assert_eq!(
+        seen.after_replay, 4,
+        "the replay never duplicates the queue entry"
+    );
+    assert!(seen.lookup_found);
+}
+
+async fn gate_reasons(b: &Backend) -> (bool, Vec<String>) {
+    let gate = b.store.lane_gate(NODE_MAP_VIEW).await.expect("lane gate");
+    let mut reasons: Vec<String> = b
+        .client
+        .list_blockers(v1::ListBlockersRequest {
+            window: window(50, ""),
+            blockers: gate.blockers_ref.clone(),
+        })
+        .await
+        .expect("blockers")
+        .rows
+        .into_iter()
+        .map(|blocker| blocker.reason_code)
+        .collect();
+    reasons.sort();
+    assert_eq!(gate.blocker_count, reasons.len() as u64);
+    (gate.eligible, reasons)
+}
+
+async fn defer(b: &Backend, finding_id: &str) -> v1::Receipt {
+    let s = b.store.snapshot();
+    let finding = &s.findings[finding_id];
+    b.store
+        .submit(Command::TriageFinding(v1::TriageFindingRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: String::new(),
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    node_id: Some(finding.lane_id.clone()),
+                    entity_id: Some(finding_id.into()),
+                    ..Default::default()
+                }),
+                expected_revision: finding.r#ref.as_ref().map_or(0, |r| r.revision),
+                device_id: common::DEVICE.into(),
+            }),
+            disposition: Some(v1::TriageDisposition::Deferred as i32),
+            reason: Some("ships with the reconnect rewrite".into()),
+            revisit_when: Some("reconnect rewrite lands".into()),
+            assignee: None,
+            prerequisite: None,
+        }))
+        .await
+        .expect("triage")
+}
+
+type Step = (
+    usize,
+    (bool, Vec<String>),
+    v1::ReceiptPhase,
+    Option<v1::IssueCode>,
+);
+
+#[derive(Debug, PartialEq)]
+struct TriageGate {
+    steps: Vec<Step>,
+    triage: Vec<v1::ReceiptPhase>,
+    green: (bool, Vec<String>),
+    landed: bool,
+}
+
+async fn triage_gate(b: Backend) -> TriageGate {
+    let mut steps = Vec::new();
+    let mut triage = Vec::new();
+    let step = async |b: &Backend| -> Step {
+        let untriaged = b.store.snapshot().untriaged(NODE_MAP_VIEW).len();
+        let gate = gate_reasons(b).await;
+        let land = b
+            .store
+            .land_lane(NODE_MAP_VIEW, HEAD_248)
+            .await
+            .expect("land");
+        (untriaged, gate, phase(&land), issue_code(&land))
+    };
+    steps.push(step(&b).await);
+    for (index, finding) in [FOLLOW_UP_RECONNECT_TIMER, FOLLOW_UP_REPLAY_TEST]
+        .into_iter()
+        .enumerate()
+    {
+        triage.push(phase(&defer(&b, finding).await));
+        until(&b.store, move |s| {
+            s.untriaged(NODE_MAP_VIEW).len() == 1 - index
+        })
+        .await;
+        steps.push(step(&b).await);
+    }
+    b.check_green(PR_248, CHECK_REPLAY_KEEPS_MARKER).await;
+    let green = gate_reasons(&b).await;
+    let landed = b
+        .store
+        .land_lane(NODE_MAP_VIEW, HEAD_248)
+        .await
+        .expect("land green");
+    let out = TriageGate {
+        steps,
+        triage,
+        green,
+        landed: phase(&landed) != v1::ReceiptPhase::Rejected,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn review_follow_ups_gate_land_lane_until_triaged_and_green() {
+    let seen = parity(triage_gate).await;
+    let untriaged: Vec<usize> = seen.steps.iter().map(|s| s.0).collect();
+    assert_eq!(untriaged, [2, 1, 0]);
+    let triage_blockers: Vec<usize> = seen
+        .steps
+        .iter()
+        .map(|s| s.1.1.iter().filter(|r| *r == "untriaged_follow_up").count())
+        .collect();
+    assert_eq!(triage_blockers, [2, 1, 0]);
+    for (_, (eligible, reasons), land, issue) in &seen.steps {
+        assert!(!eligible);
+        assert!(
+            reasons.iter().any(|r| r == "check_failed"),
+            "failing check still gates"
+        );
+        assert_eq!(
+            (*land, *issue),
+            (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
+        );
+    }
+    assert_eq!(seen.triage, [v1::ReceiptPhase::Completed; 2]);
+    assert_eq!(seen.green, (true, vec![]));
+    assert!(seen.landed);
+}
+
+type AccountView = (Option<i32>, Option<i32>);
+
+#[derive(Debug, PartialEq)]
+struct Drain {
+    draining: (v1::ReceiptPhase, AccountView, usize, Vec<(String, u64)>),
+    reactivated: (v1::ReceiptPhase, AccountView, usize),
+}
+
+fn north_pins(s: &StoreSnapshot) -> Vec<(String, u64)> {
+    s.pins
+        .values()
+        .filter(|p| p.account_key == ACCOUNT_NORTH)
+        .map(|p| (p.agent_id.clone(), p.generation))
+        .collect()
+}
+
+async fn drain_and_reactivate(b: Backend) -> Drain {
+    use v1::AccountLifecycleStatus::{AccountStatusActive, AccountStatusDraining};
+    let pins_before = north_pins(&b.store.snapshot());
+    let view = |s: &StoreSnapshot| {
+        let account = &s.accounts[ACCOUNT_NORTH];
+        (account.status, account.pending_status)
+    };
+    let drained = b
+        .store
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            AccountStatusDraining,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .expect("drain");
+    let s = until(&b.store, |s| {
+        s.accounts[ACCOUNT_NORTH].status == Some(AccountStatusDraining as i32)
+            && s.pending.is_empty()
+    })
+    .await;
+    let pins = north_pins(&s);
+    assert_eq!(
+        pins, pins_before,
+        "keep-pins drain preserves prompt-cache affinity"
+    );
+    let draining = (phase(&drained), view(&s), s.pins_on(ACCOUNT_NORTH), pins);
+
+    let active = b
+        .store
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            AccountStatusActive,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .expect("reactivate");
+    let s = until(&b.store, |s| {
+        s.accounts[ACCOUNT_NORTH].status == Some(AccountStatusActive as i32) && s.pending.is_empty()
+    })
+    .await;
+    let out = Drain {
+        draining,
+        reactivated: (phase(&active), view(&s), s.pins_on(ACCOUNT_NORTH)),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn keep_pins_drain_preserves_pins_and_reactivation_restores_eligibility() {
+    use v1::AccountLifecycleStatus::{AccountStatusActive, AccountStatusDraining};
+    let seen = parity(drain_and_reactivate).await;
+    assert_eq!(seen.draining.0, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.draining.1, (Some(AccountStatusDraining as i32), None));
+    assert_eq!(seen.draining.2, 8);
+    assert_eq!(seen.reactivated.0, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.reactivated.1, (Some(AccountStatusActive as i32), None));
+    assert_eq!(seen.reactivated.2, 8);
+}
+
+#[derive(Debug, PartialEq)]
+struct Recovery {
+    opened: (u64, u64),
+    delayed_remaining: u64,
+    final_remaining: u64,
+    cleared: bool,
+    reopened_after_delayed_page: bool,
+    reopened_after_refresh: bool,
+    monotonic: bool,
+    client_outcome: Option<i32>,
+}
+
+async fn recovery_banner(b: Backend) -> Recovery {
+    b.recovery_pause(&[AGENT_CLIENT, AGENT_QUALITY]).await;
+    let s = until(&b.store, |s| s.recovery_banner().is_some()).await;
+    let banner = s.recovery_banner().expect("banner");
+    let id = banner.recovery_id.clone();
+    let opened_revision = s.recovery_batches[&id].revision;
+
+    let delayed = b
+        .client
+        .resume_all(v1::ResumeAllRequest {
+            recovery_id: id.clone(),
+            lead_ids: vec![AGENT_CLIENT.into()],
+            idempotency_key: akort_proto::new_request_id(),
+        })
+        .await
+        .expect("delayed attempt");
+    let last = b
+        .store
+        .resume_all(&id, vec![AGENT_QUALITY.into()])
+        .await
+        .expect("resume");
+    let batch_id = id.clone();
+    let s = until(&b.store, move |s| {
+        s.recovery_batches
+            .get(&batch_id)
+            .is_some_and(|batch| batch.unresolved_count == 0)
+    })
+    .await;
+    let cleared_revision = s.recovery_batches[&id].revision;
+    let cleared = s.recovery_banner().is_none();
+
+    b.store.merge_resume_outcomes(&delayed);
+    let after_delayed = b.store.snapshot();
+    b.store.refresh_recovery().await.expect("refresh");
+    let after_refresh = b.store.snapshot();
+    let out = Recovery {
+        opened: (banner.unresolved_count, banner.total_leads),
+        delayed_remaining: delayed.remaining_unresolved,
+        final_remaining: last.remaining_unresolved,
+        cleared,
+        reopened_after_delayed_page: after_delayed.recovery_banner().is_some(),
+        reopened_after_refresh: after_refresh.recovery_banner().is_some(),
+        monotonic: opened_revision < cleared_revision
+            && after_refresh.recovery_batches[&id].revision >= cleared_revision,
+        client_outcome: after_delayed
+            .recovery_outcomes
+            .get(&(id.clone(), AGENT_CLIENT.to_owned()))
+            .and_then(|o| o.status),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn cleared_recovery_banner_never_reopens_from_a_delayed_attempt_page() {
+    let seen = parity(recovery_banner).await;
+    assert_eq!(seen.opened, (2, 2));
+    assert_eq!(
+        seen.delayed_remaining, 1,
+        "the delayed page still reports one unresolved lead"
+    );
+    assert_eq!(seen.final_remaining, 0);
+    assert!(seen.cleared);
+    assert!(!seen.reopened_after_delayed_page);
+    assert!(!seen.reopened_after_refresh);
+    assert!(seen.monotonic, "RecoveryBatch.revision only moves forward");
+    assert_eq!(
+        seen.client_outcome,
+        Some(v1::RecoveryOutcomeStatus::RecoveryOutcomeResumed as i32)
+    );
+}
+
+#[tokio::test]
+async fn unreachable_grpc_is_a_transport_error_never_a_shadow_fallback() {
+    let port = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        listener.local_addr().expect("addr").port()
+    };
+    let mode = BackendMode::parse(&format!("grpc://127.0.0.1:{port}")).expect("flag");
+    assert!(matches!(mode, BackendMode::Grpc { .. }));
+    let connected = connect(mode).await.expect("lazy connect");
+    assert!(
+        connected.shadow.is_none(),
+        "no Shadow controls in gRPC mode"
+    );
+    let error = connected
+        .client
+        .list_missions(v1::ListMissionsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .expect_err("down daemon must fail");
+    assert!(error.is_transport(), "{error:?}");
+
+    let store = AkortStore::new(connected.client.clone(), scope());
+    store.open_environment_interest();
+    store.start();
+    let receipt = store.queue_message(THREAD_COORDINATOR, "never lands").await;
+    assert!(
+        matches!(receipt, Err(ref e) if e.is_transport()),
+        "{receipt:?}"
+    );
+    let s = store.snapshot();
+    assert_ne!(s.connection, ConnectionState::Live);
+    assert!(
+        s.missions.is_empty() && s.agents.is_empty(),
+        "no Atlas data appears"
+    );
+    store.close();
+}
+
+#[tokio::test]
+async fn shutdown_drains_cleanly_and_later_calls_fail_without_fallback() {
+    let b = backend(Kind::Grpc).await;
+    assert_eq!(b.kind, Kind::Grpc);
+    let missions = b.store.snapshot().missions.len();
+    assert_eq!(missions, 4);
+    let Backend {
+        client,
+        store,
+        driver,
+        ..
+    } = b;
+    store.close();
+    let Driver::Live(mut live) = driver else {
+        unreachable!("gRPC backend carries a live daemon")
+    };
+    live.shutdown().await.expect("clean shutdown");
+    let error: ClientError = client
+        .list_missions(v1::ListMissionsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .expect_err("stopped daemon must fail");
+    assert!(error.is_transport(), "{error:?}");
+}

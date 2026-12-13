@@ -12,7 +12,7 @@ use crate::error::{DaemonError, unsupported};
 use crate::paging::ReadCut;
 use crate::state::DaemonState;
 use crate::storage::{self, CommandEnvelope, Decision, OpenOptions, Store, Tx};
-use crate::{fixture, harness, mission, plan_engine, process, remote, scheduler};
+use crate::{fixture, harness, mission, plan_engine, process, remote, scheduler, staging};
 
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
@@ -130,7 +130,7 @@ macro_rules! commands {
 }
 
 commands! {
-    StageBatchRequest => not_served;
+    StageBatchRequest => staging::stage_batch;
     CreateProjectRequest => mission::create_project;
     PreviewImportRequest => not_served;
     StageImportRequest => not_served;
@@ -219,10 +219,7 @@ impl Command for v1::SetAccountStatusRequest {
             request_id: self.idempotency_key.clone(),
             target: v1::Target {
                 environment_id: env.to_owned(),
-                entity_id: Some(crate::state::account_entity_key(
-                    &self.harness_id,
-                    &self.account_id,
-                )),
+                entity_id: Some(self.account_id.clone()),
                 ..Default::default()
             },
             device: None,

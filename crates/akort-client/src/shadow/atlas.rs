@@ -1668,7 +1668,7 @@ fn seed_routing(world: &mut World) {
         (
             HARNESS_LOCAL_V1.into(),
             "Local /v1 (vLLM · Studio)".into(),
-            "openai-v1",
+            "local-v1",
             Connected,
             true,
         ),
@@ -1687,7 +1687,7 @@ fn seed_routing(world: &mut World) {
         harnesses.push((
             format!("sample-{index:02}"),
             format!("Sample adapter {index:02}"),
-            "sample",
+            "generic",
             Available,
             false,
         ));
@@ -1735,7 +1735,7 @@ fn seed_routing(world: &mut World) {
                 Supported, Supported, Supported, Supported, Supported, Supported, Supported,
                 Supported,
             ],
-            (_, Available, "sample") | (_, Disabled, _) => [Unavailable; 8],
+            (_, Available, "generic") | (_, Disabled, _) => [Unavailable; 8],
             _ => [Unknown; 8],
         };
         for (column, support) in CAPABILITY_COLUMNS.iter().zip(matrix) {
@@ -1746,7 +1746,7 @@ fn seed_routing(world: &mut World) {
                     support: Some(support as i32),
                     reason: match support {
                         Unknown => "not connected".to_owned(),
-                        Unavailable if adapter == "sample" => "no live capabilities".to_owned(),
+                        Unavailable if adapter == "generic" => "no live capabilities".to_owned(),
                         _ => String::new(),
                     },
                     effective_at: ts(at(8, 0)),

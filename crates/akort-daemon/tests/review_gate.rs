@@ -8,8 +8,8 @@ use common::*;
 fn land(daemon: &akort_daemon::AkortDaemon) -> v1::LandLaneRequest {
     v1::LandLaneRequest {
         meta: meta(
-            node(ids::LANE_MAP_VIEW),
-            node_revision(daemon, ids::LANE_MAP_VIEW),
+            node(ids::NODE_MAP_VIEW),
+            node_revision(daemon, ids::NODE_MAP_VIEW),
         ),
         head_sha: ids::HEAD_248.into(),
         attestation_ref: None,
@@ -18,7 +18,7 @@ fn land(daemon: &akort_daemon::AkortDaemon) -> v1::LandLaneRequest {
 
 fn gate(daemon: &akort_daemon::AkortDaemon) -> v1::LaneGate {
     daemon.read(|s| {
-        akort_daemon::plan_engine::lane_gate(s, ids::ENV_LOCAL, &node(ids::LANE_MAP_VIEW))
+        akort_daemon::plan_engine::lane_gate(s, ids::ENV_LOCAL, &node(ids::NODE_MAP_VIEW))
             .expect("gate")
     })
 }
@@ -50,7 +50,10 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         .submit(
             &owner(),
             v1::MarkDoneRequest {
-                meta: meta(node(ids::LANE_MAP_VIEW), 1),
+                meta: meta(
+                    node(ids::NODE_MAP_VIEW),
+                    node_revision(&daemon, ids::NODE_MAP_VIEW),
+                ),
             },
         )
         .await
@@ -63,7 +66,10 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         .submit(
             &owner(),
             v1::ReviewSubmitRequest {
-                meta: meta(node(ids::LANE_LOCATION_STREAM), 1),
+                meta: meta(
+                    node(ids::NODE_LOCATION_STREAM),
+                    node_revision(&daemon, ids::NODE_LOCATION_STREAM),
+                ),
                 reviewed_sha: "e0f1a2b".into(),
                 review_slot_id: "slot-location".into(),
                 review_generation: 1,
@@ -73,7 +79,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
                     follow_ups: vec![v1::FollowUp {
                         kind: None,
                         summary: "prose only".into(),
-                        affected_node_id: ids::LANE_LOCATION_STREAM.into(),
+                        affected_node_id: ids::NODE_LOCATION_STREAM.into(),
                         evidence_ref: None,
                     }],
                     batch_ref: None,
@@ -87,7 +93,10 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         .submit(
             &owner(),
             v1::ReviewSubmitRequest {
-                meta: meta(node(ids::LANE_LOCATION_STREAM), 1),
+                meta: meta(
+                    node(ids::NODE_LOCATION_STREAM),
+                    node_revision(&daemon, ids::NODE_LOCATION_STREAM),
+                ),
                 reviewed_sha: "e0f1a2b".into(),
                 review_slot_id: "slot-location".into(),
                 review_generation: 1,
@@ -97,7 +106,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
                     follow_ups: vec![v1::FollowUp {
                         kind: Some(v1::FollowUpKind::Invariant as i32),
                         summary: "Stream offsets stay monotonic".into(),
-                        affected_node_id: ids::LANE_LOCATION_STREAM.into(),
+                        affected_node_id: ids::NODE_LOCATION_STREAM.into(),
                         evidence_ref: None,
                     }],
                     batch_ref: None,
@@ -108,7 +117,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         .expect("typed");
     assert_accepted(&typed);
     let materialized =
-        daemon.read(|s| akort_daemon::plan_engine::untriaged(s, ids::LANE_LOCATION_STREAM).len());
+        daemon.read(|s| akort_daemon::plan_engine::untriaged(s, ids::NODE_LOCATION_STREAM).len());
     assert_eq!(materialized, 1);
     assert_eq!(
         gate(&daemon).blocker_count,
@@ -121,7 +130,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         .submit(
             &owner(),
             v1::TriageFindingRequest {
-                meta: meta(entity(ids::FINDING_RECONNECT_TIMER), 1),
+                meta: meta(entity(ids::FOLLOW_UP_RECONNECT_TIMER), 1),
                 disposition: Some(v1::TriageDisposition::Deferred as i32),
                 reason: None,
                 revisit_when: Some("after GA".into()),
@@ -137,8 +146,8 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
             &owner(),
             v1::TriageFindingRequest {
                 meta: meta(
-                    entity(ids::FINDING_RECONNECT_TIMER),
-                    finding_revision(&daemon, ids::FINDING_RECONNECT_TIMER),
+                    entity(ids::FOLLOW_UP_RECONNECT_TIMER),
+                    finding_revision(&daemon, ids::FOLLOW_UP_RECONNECT_TIMER),
                 ),
                 disposition: Some(v1::TriageDisposition::Deferred as i32),
                 reason: Some("flap guard ships with the reconnect rewrite".into()),
@@ -164,8 +173,8 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
             &owner(),
             v1::TriageFindingRequest {
                 meta: meta(
-                    entity(ids::FINDING_REPLAY_GPS),
-                    finding_revision(&daemon, ids::FINDING_REPLAY_GPS),
+                    entity(ids::FOLLOW_UP_REPLAY_TEST),
+                    finding_revision(&daemon, ids::FOLLOW_UP_REPLAY_TEST),
                 ),
                 disposition: Some(v1::TriageDisposition::HotfixSpawned as i32),
                 reason: None,
@@ -179,7 +188,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
     assert_accepted(&hotfix);
     let hotfix_id = daemon
         .read(|s| {
-            s.get::<v1::Finding>(ids::FINDING_REPLAY_GPS)
+            s.get::<v1::Finding>(ids::FOLLOW_UP_REPLAY_TEST)
                 .and_then(|f| f.prerequisite.clone())
         })
         .expect("hotfix prerequisite")
@@ -213,7 +222,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         akort_daemon::plan_engine::lane_blockers(
             s,
             ids::ENV_LOCAL,
-            ids::LANE_MAP_VIEW,
+            ids::NODE_MAP_VIEW,
             Some(ids::HEAD_248),
         )
     });
@@ -222,7 +231,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
             .iter()
             .map(|b| b.reason_code.as_str())
             .collect::<Vec<_>>(),
-        ["check_not_green"]
+        ["check_failed"]
     );
 
     // A stale head never lands.
@@ -231,8 +240,8 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
             &owner(),
             v1::LandLaneRequest {
                 meta: meta(
-                    node(ids::LANE_MAP_VIEW),
-                    node_revision(&daemon, ids::LANE_MAP_VIEW),
+                    node(ids::NODE_MAP_VIEW),
+                    node_revision(&daemon, ids::NODE_MAP_VIEW),
                 ),
                 head_sha: "0000000".into(),
                 attestation_ref: None,
@@ -258,7 +267,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         s.tables
             .landing_stages
             .values()
-            .filter(|stage| stage.lane_id == ids::LANE_MAP_VIEW && stage.head_sha == ids::HEAD_248)
+            .filter(|stage| stage.lane_id == ids::NODE_MAP_VIEW && stage.head_sha == ids::HEAD_248)
             .count()
     });
     assert_eq!(stages, 3, "verify, merge and cleanup tracked independently");

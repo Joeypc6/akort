@@ -32,14 +32,10 @@ impl AkortDaemon {
             .await
     }
 
-    /// Health supervisor green edge for one (harness, account) probe owner.
-    pub async fn report_green(
-        &self,
-        harness_key: &str,
-        account_key: &str,
-    ) -> Result<Vec<String>, Status> {
-        let (harness, account) = (harness_key.to_owned(), account_key.to_owned());
-        self.host_call(move |tx| scheduler::report_green(tx, &harness, &account))
+    /// Health supervisor green edge for one account probe owner.
+    pub async fn report_green(&self, account_key: &str) -> Result<Vec<String>, Status> {
+        let account = account_key.to_owned();
+        self.host_call(move |tx| scheduler::report_green(tx, &account))
             .await
     }
 
@@ -50,13 +46,9 @@ impl AkortDaemon {
     }
 
     /// One congestion-free admission window elapsed for the account (AIMD additive increase).
-    pub async fn advance_congestion_window(
-        &self,
-        harness_key: &str,
-        account_key: &str,
-    ) -> Result<u32, Status> {
-        let (harness, account) = (harness_key.to_owned(), account_key.to_owned());
-        self.host_call(move |tx| scheduler::advance_congestion_window(tx, &harness, &account))
+    pub async fn advance_congestion_window(&self, account_key: &str) -> Result<u32, Status> {
+        let account = account_key.to_owned();
+        self.host_call(move |tx| scheduler::advance_congestion_window(tx, &account))
             .await
     }
 

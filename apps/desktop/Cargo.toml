@@ -1,0 +1,20 @@
+[package]
+name = "akort-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+akort-gpui.workspace = true
+akort-client.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+raw-window-handle = "0.6"

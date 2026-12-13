@@ -215,7 +215,7 @@ async fn atlas_seed_is_durable_and_applied_once() {
     let dir = TestDir::new("seed");
     let clock = clock();
     let daemon = open_seeded(&dir, clock.clone());
-    let counts = daemon.read(|s| s.agent_counts(ids::MISSION_LIVE_COURIER));
+    let counts = daemon.read(|s| s.agent_counts(ids::MISSION_LIVE));
     let total = counts.running
         + counts.waiting
         + counts.needs_you
@@ -245,11 +245,8 @@ async fn atlas_seed_is_durable_and_applied_once() {
         18
     );
     let state = akort_daemon::DaemonState::seeded_atlas().expect("detached seed");
-    let detached = state.agent_counts(ids::MISSION_LIVE_COURIER);
-    assert_eq!(
-        detached,
-        daemon.read(|s| s.agent_counts(ids::MISSION_LIVE_COURIER))
-    );
+    let detached = state.agent_counts(ids::MISSION_LIVE);
+    assert_eq!(detached, daemon.read(|s| s.agent_counts(ids::MISSION_LIVE)));
     assert_eq!(state.tables.harnesses.len(), 17);
     shutdown(daemon);
 }

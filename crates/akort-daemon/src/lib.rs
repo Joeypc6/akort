@@ -15,6 +15,7 @@ pub mod process;
 pub mod remote;
 pub mod scheduler;
 pub mod server;
+pub mod staging;
 pub mod state;
 pub mod storage;
 pub mod stream;

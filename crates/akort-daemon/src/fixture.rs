@@ -1,12 +1,11 @@
-//! Deterministic Atlas / Live courier tracking seed (`akortd --seed-atlas`): fixed IDs, timestamps and
-//! counts shared with the Shadow parity scenario. Records are seeded once through ordinary writes.
+//! Atlas seed (`akortd --seed-atlas`): the Shadow `shadow::atlas` scene's IDs, records and counts, written once.
 
 use akort_proto::v1;
 use akort_proto::v1::{
     AccountHealth, AccountLifecycleStatus, AgentState, CheckStatus, ErrorClass, HarnessConnection,
     PlanNodeKind, RouteEventKind, RouteExecutionMode,
 };
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use prost::Message;
 use rusqlite::params;
 
@@ -17,19 +16,21 @@ use crate::remote::INFERENCE_SLOT_RESOURCE;
 use crate::scheduler::DEFAULT_ACCOUNT_CAPACITY;
 use crate::state::{
     AccountMeta, AgentMeta, Attestation, DaemonState, MissionMeta, NodeMeta, ResourceMeta,
-    account_entity_key,
 };
 use crate::storage::Tx;
 
 pub mod ids {
     pub const ENV_LOCAL: &str = "env-local";
     pub const ENV_STUDIO: &str = "env-studio";
-    pub const PROJECT_ATLAS: &str = "project-atlas";
-    pub const PROJECT_BEACON: &str = "project-beacon";
-    pub const MISSION_LIVE_COURIER: &str = "mission-live-courier-tracking";
-    pub const MISSION_SEARCH_RANKING: &str = "mission-search-ranking";
-    pub const MISSION_ADDRESS_IMPORT: &str = "mission-address-import";
-    pub const MISSION_USAGE_EXPORT: &str = "mission-usage-export";
+    pub const ENV_LAB: &str = "env-lab";
+    pub const ENV_HOME: &str = "env-home";
+    pub const ENV_BUILD: &str = "env-build";
+    pub const PROJECT_ATLAS: &str = "proj-atlas";
+    pub const PROJECT_BEACON: &str = "proj-beacon";
+    pub const MISSION_LIVE: &str = "mission-live-courier";
+    pub const MISSION_SEARCH: &str = "mission-search-ranking";
+    pub const MISSION_IMPORT: &str = "mission-address-import";
+    pub const MISSION_USAGE: &str = "mission-usage-export";
     pub const AGENT_COORDINATOR: &str = "agent-coordinator";
     pub const AGENT_LOCATION_STREAM: &str = "agent-location-stream";
     pub const AGENT_CLIENT: &str = "agent-client";
@@ -42,52 +43,59 @@ pub mod ids {
     pub const AGENT_OFFLINE_SUITE: &str = "agent-offline-suite";
     pub const AGENT_ANDROID_TESTS: &str = "agent-android-tests";
     pub const AGENT_IOS_TESTS: &str = "agent-ios-tests";
-    pub const WAVE_03: &str = "wave-03-live-updates";
-    pub const SEAM_POSITION_EVENT: &str = "seam-position-event";
-    pub const LANE_MAP_VIEW: &str = "lane-map-view";
-    pub const LANE_LOCATION_STREAM: &str = "lane-location-stream";
-    pub const HOTFIX_FALLBACK_MARKER: &str = "hotfix-fallback-marker";
-    pub const BUILD_MOBILE_BUNDLE: &str = "build-mobile-bundle";
-    pub const REVIEW_ROUTE_REPLAY: &str = "review-route-replay";
-    pub const DECISION_REFRESH_INTERVAL: &str = "decision-refresh-interval";
+    pub const THREAD_COORDINATOR: &str = "thread-coordinator";
+    pub const WAVE_01: &str = "wave-01";
+    pub const WAVE_02: &str = "wave-02";
+    pub const WAVE_03: &str = "wave-03";
+    pub const NODE_POSITION_EVENT: &str = "node-position-event";
+    pub const NODE_MAP_VIEW: &str = "node-map-view";
+    pub const NODE_LOCATION_STREAM: &str = "node-location-stream";
+    pub const NODE_FALLBACK_MARKER: &str = "node-fallback-marker";
+    pub const NODE_MOBILE_BUNDLE: &str = "node-mobile-bundle";
+    pub const NODE_ROUTE_REPLAY: &str = "node-route-replay";
+    pub const NODE_REFRESH_INTERVAL: &str = "node-refresh-interval";
     pub const MILESTONE_01: &str = "milestone-01";
-    pub const PR_248: &str = "pr-atlas-app-248";
-    pub const PR_193: &str = "pr-atlas-app-193";
-    pub const PR_251: &str = "pr-atlas-app-251";
-    pub const PR_92: &str = "pr-beacon-92";
+    pub const PR_248: &str = "pr-248";
+    pub const PR_193: &str = "pr-193";
+    pub const PR_251: &str = "pr-251";
+    pub const PR_92: &str = "pr-92";
     pub const HEAD_248: &str = "b21a4dc";
-    pub const FINDING_RECONNECT_TIMER: &str = "finding-248-reconnect-timer";
-    pub const FINDING_REPLAY_GPS: &str = "finding-248-replay-gps";
-    pub const FINDING_STREAM_CONFLICT: &str = "finding-stream-file-conflict";
-    pub const FINDING_RETRY_MARKER: &str = "finding-retry-last-marker";
-    pub const FINDING_LABEL_PRECISION: &str = "finding-map-label-precision";
-    pub const REQUEST_REFRESH_INTERVAL: &str = "request-refresh-interval";
-    pub const REQUEST_MAP_SNAPSHOTS: &str = "request-map-snapshots";
+    pub const FINDING_STREAM_CONFLICT: &str = "finding-stream-conflict";
+    pub const FINDING_RETRY_MARKER: &str = "finding-retry-marker";
+    pub const FINDING_LABEL_PRECISION: &str = "finding-label-precision";
+    pub const FOLLOW_UP_RECONNECT_TIMER: &str = "finding-fu-reconnect-timer";
+    pub const FOLLOW_UP_REPLAY_TEST: &str = "finding-fu-replay-test";
+    pub const REQUEST_REFRESH: &str = "req-refresh-interval";
+    pub const REQUEST_SNAPSHOTS: &str = "req-map-snapshots";
+    pub const HARNESS_CLAUDE: &str = "claude";
+    pub const HARNESS_CODEX: &str = "codex";
+    pub const HARNESS_ANTIGRAVITY: &str = "antigravity";
+    pub const HARNESS_OPENCODE: &str = "opencode";
+    pub const HARNESS_LOCAL_V1: &str = "local-v1";
+    pub const POOL_CLAUDE: &str = "claude-pool";
     pub const POOL_CODEX_ATLAS: &str = "codex-atlas";
-    pub const POOL_CLAUDE: &str = "claude-main";
     pub const POOL_ANTIGRAVITY: &str = "antigravity-main";
-    pub const POOL_STUDIO_GPU: &str = "studio-gpu";
-    pub const HARNESS_LOCAL_V1: &str = "local-v1-studio";
-    pub const MODEL_QWEN: &str = "Qwen4-35B-A3B";
-    pub const POLICY_RESEARCHER: &str = "policy-researcher";
-    pub const ROLE_RESEARCHER: &str = "researcher";
-    pub const WATCHER_PR: &str = "watcher-pr-watch";
+    pub const POOL_STUDIO_GPU: &str = "local-studio-gpu";
+    pub const ACCOUNT_CLAUDE_TEAM: &str = "claude-team";
+    pub const ACCOUNT_CLAUDE_MAX: &str = "claude-max";
+    pub const ACCOUNT_NORTH: &str = "codex-north";
+    pub const ACCOUNT_CODEX_TEAM: &str = "codex-team";
+    pub const ACCOUNT_CODEX_STUDIO: &str = "codex-studio";
+    pub const ACCOUNT_ANTIGRAVITY_MAIN: &str = "antigravity-main";
+    pub const ACCOUNT_STUDIO_GPU: &str = "local-v1-studio";
+    pub const MODEL_CLAUDE_OPUS: &str = "claude-opus";
+    pub const MODEL_GPT5: &str = "gpt-5";
+    pub const MODEL_NEON: &str = "neon";
+    pub const MODEL_QWEN: &str = "qwen4-35b-a3b";
+    pub const ROLE_PROBE: &str = "probe";
+    pub const POLICY_CODEX_POOL: &str = "policy-codex-pool";
+    pub const WATCHER_PRS: &str = "watcher-prs";
 }
 
 use ids::*;
 
 pub const ATLAS_AGENT_COUNT: usize = 126;
-
-/// (id, title, role, state, execution environment, wave) for a Coordinator lead.
-type LeadSeed<'a> = (
-    &'a str,
-    &'a str,
-    &'a str,
-    AgentState,
-    &'a str,
-    Option<&'a str>,
-);
-const GENERATED_AGENTS: usize = 114;
+const WORKERS: u64 = 111;
 
 pub fn at(hour: u32, minute: u32) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 5, hour, minute, 0)
@@ -95,126 +103,56 @@ pub fn at(hour: u32, minute: u32) -> DateTime<Utc> {
         .unwrap_or_default()
 }
 
+/// 10:47 on the demo day; seeded measurements and contacts share this instant.
+pub fn epoch_time() -> DateTime<Utc> {
+    at(10, 47)
+}
+
 fn r(tx: &Tx, kind: &str, id: &str) -> Option<v1::Ref> {
     Some(tx.make_ref(kind, id, 1))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn agent(
-    tx: &mut Tx,
-    mission: &str,
-    id: &str,
-    parent: Option<&str>,
-    title: &str,
-    role: &str,
+/// Mirrors the Shadow fixture's thread and turn naming: `agent-foo` owns `thread-foo`.
+fn short(agent_id: &str) -> &str {
+    agent_id.trim_start_matches("agent-")
+}
+
+struct AgentSeed<'a> {
+    id: &'a str,
+    parent: Option<&'a str>,
+    title: &'a str,
+    role: &'a str,
     state: AgentState,
-    env: &str,
-    wave: Option<&str>,
-) {
+    mission: &'a str,
+    ordinal: u64,
+    env: &'a str,
+}
+
+fn agent(tx: &mut Tx, seed: &AgentSeed<'_>) {
     let record = v1::Agent {
-        r#ref: r(tx, "agents", id),
-        parent_id: parent.map(str::to_owned),
-        thread_id: format!("thread-{id}"),
-        title: title.to_owned(),
-        role_key: role.to_owned(),
-        state: Some(state as i32),
+        r#ref: r(tx, "agents", seed.id),
+        parent_id: seed.parent.map(str::to_owned),
+        thread_id: format!("thread-{}", short(seed.id)),
+        title: seed.title.to_owned(),
+        role_key: seed.role.to_owned(),
+        state: Some(seed.state as i32),
         overlay: None,
         pin_ref: None,
-        stage_ref: r(tx, "stages", "guided"),
+        stage_ref: r(tx, "stages", &format!("stage-{}-build", seed.mission)),
         child_count: 0,
-        wave_id: wave.map(str::to_owned),
-        execution_environment_id: env.to_owned(),
+        wave_id: None,
+        execution_environment_id: seed.env.to_owned(),
     };
     tx.put(record);
     tx.internal().agents.insert(
-        id.to_owned(),
+        seed.id.to_owned(),
         AgentMeta {
-            mission_id: mission.to_owned(),
-            turn_id: format!("turn-{id}-1"),
+            mission_id: seed.mission.to_owned(),
+            turn_id: format!("turn-{}-01", short(seed.id)),
+            ordinal: seed.ordinal,
             ..Default::default()
         },
     );
-}
-
-fn mission(tx: &mut Tx, id: &str, project: &str, root: &str, title: &str, owner_env: &str) {
-    let record = v1::Mission {
-        r#ref: r(tx, "missions", id),
-        project_id: project.to_owned(),
-        root_id: root.to_owned(),
-        title: title.to_owned(),
-        stage_ref: r(tx, "stages", "guided"),
-        pause_phase: Some(v1::PausePhase::Live as i32),
-        ..Default::default()
-    };
-    tx.put(record);
-    tx.internal().missions.insert(
-        id.to_owned(),
-        MissionMeta {
-            owner_epoch: 1,
-            owner_environment_id: owner_env.to_owned(),
-        },
-    );
-}
-
-fn harness_row(tx: &mut Tx, key: &str, label: &str, adapter: &str, connection: HarnessConnection) {
-    let mut record = harness::new_harness(tx, key, label, adapter, connection);
-    if connection == HarnessConnection::Connected {
-        record.handshake_verified = true;
-        record.permission_reviewed = true;
-    }
-    tx.put(record);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn account(
-    tx: &mut Tx,
-    harness_key: &str,
-    account_key: &str,
-    label: &str,
-    pool: &str,
-    status: AccountLifecycleStatus,
-    used: f64,
-    resets_at: Option<DateTime<Utc>>,
-) {
-    let key = account_entity_key(harness_key, account_key);
-    tx.put(v1::Account {
-        r#ref: r(tx, "accounts", &key),
-        harness_key: harness_key.to_owned(),
-        label: label.to_owned(),
-        health: Some(AccountHealth::Healthy as i32),
-        resets_at: resets_at.map(ts),
-        measured_at: Some(ts(at(10, 45))),
-        status: Some(status as i32),
-        ..Default::default()
-    });
-    tx.put(v1::QuotaWindow {
-        r#ref: r(tx, "quotas", &format!("{key}/five-hour")),
-        account_key: key.clone(),
-        window_key: "five-hour".to_owned(),
-        used_fraction: used,
-        resets_at: resets_at.map(ts),
-        measured_at: Some(ts(at(10, 45))),
-    });
-    tx.internal().accounts.insert(
-        key,
-        AccountMeta {
-            pool_key: pool.to_owned(),
-            account_key: account_key.to_owned(),
-            aimd_window: DEFAULT_ACCOUNT_CAPACITY,
-            aimd_capacity: DEFAULT_ACCOUNT_CAPACITY,
-            ..Default::default()
-        },
-    );
-}
-
-fn pool(tx: &mut Tx, key: &str, harness_key: &str, label: &str, accounts: u64) {
-    tx.put(v1::Pool {
-        r#ref: r(tx, "pools", key),
-        pool_key: key.to_owned(),
-        harness_key: harness_key.to_owned(),
-        label: label.to_owned(),
-        account_count: accounts,
-    });
 }
 
 fn route(
@@ -234,21 +172,34 @@ fn route(
     }
 }
 
-fn pin(tx: &mut Tx, agent_id: &str, account_key: &str, generation: u64) {
-    let codex = route(
+fn codex_route() -> v1::RouteTarget {
+    route(
         ENV_LOCAL,
-        "codex",
-        "gpt-5",
+        HARNESS_CODEX,
+        MODEL_GPT5,
         POOL_CODEX_ATLAS,
         RouteExecutionMode::LocalExecution,
-    );
+    )
+}
+
+fn claude_route() -> v1::RouteTarget {
+    route(
+        ENV_LOCAL,
+        HARNESS_CLAUDE,
+        MODEL_CLAUDE_OPUS,
+        POOL_CLAUDE,
+        RouteExecutionMode::LocalExecution,
+    )
+}
+
+fn pin(tx: &mut Tx, agent_id: &str, route: v1::RouteTarget, account_key: &str, generation: u64) {
     let record = v1::Pin {
         r#ref: Some(tx.make_ref("pins", agent_id, generation)),
         agent_id: agent_id.to_owned(),
-        route: Some(codex),
+        route: Some(route),
         account_key: account_key.to_owned(),
         generation,
-        checkpoint_ref: Some(tx.make_ref("checkpoints", &format!("{agent_id}@{generation}"), 1)),
+        checkpoint_ref: None,
         inference_slot_lease_id: None,
     };
     let pin_ref = record.r#ref.clone();
@@ -259,190 +210,94 @@ fn pin(tx: &mut Tx, agent_id: &str, account_key: &str, generation: u64) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn route_event(
-    tx: &mut Tx,
-    id: &str,
-    agent_id: &str,
-    generation: u64,
-    kind: RouteEventKind,
-    from: Option<&str>,
-    to: &str,
-    cause: Option<ErrorClass>,
-    when: DateTime<Utc>,
-) {
-    let codex = route(
-        ENV_LOCAL,
-        "codex",
-        "gpt-5",
-        POOL_CODEX_ATLAS,
-        RouteExecutionMode::LocalExecution,
-    );
-    tx.put(v1::RouteEvent {
-        r#ref: r(tx, "route_events", id),
-        agent_id: agent_id.to_owned(),
-        pin_generation: generation,
-        kind: Some(kind as i32),
-        from_route: from.map(|_| codex.clone()),
-        to_route: Some(codex),
-        from_account_key: from.unwrap_or_default().to_owned(),
-        to_account_key: to.to_owned(),
-        cause: cause.map(|c| c as i32),
-        reason_code: if cause.is_some() {
-            "tier1_pool_rollover".to_owned()
-        } else {
-            "launch".to_owned()
-        },
-        occurred_at: Some(ts(when)),
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_node(
-    tx: &mut Tx,
-    id: &str,
-    kind: PlanNodeKind,
-    owner: &str,
-    done: bool,
-    reviewed_sha: Option<&str>,
-    review_count: u64,
-    attestation: Option<Attestation>,
-) {
-    let approved = reviewed_sha.is_some();
-    tx.put(v1::PlanNode {
-        id: id.to_owned(),
-        revision: 1,
-        kind: Some(kind as i32),
-        structural_revision: 1,
-        review_generation: 1,
-        owner: owner.to_owned(),
-        owned_files_ref: None,
-        worktree_ref: Some(tx.make_ref("worktrees", &format!("atlas-app/{id}"), 1)),
-        exclusive_resource: None,
-        reviewed_sha: reviewed_sha.map(str::to_owned),
-        verdict: approved.then_some(v1::Verdict::Approve as i32),
-        review_count,
-        review_slot_id: approved.then(|| format!("slot-{id}")),
-        gate_ref: Some(tx.make_ref("lane_blockers", id, 0)),
-    });
-    tx.internal().nodes.insert(
-        id.to_owned(),
-        NodeMeta {
-            mission_id: MISSION_LIVE_COURIER.to_owned(),
-            done,
-            repo_id: "atlas-app".to_owned(),
-            attestation,
-        },
-    );
-}
-
-fn edge(tx: &mut Tx, from: &str, to: &str) {
-    let id = format!("edge-{from}-{to}");
-    tx.put(v1::Edge {
-        r#ref: r(tx, "edges", &id),
-        prerequisite_id: from.to_owned(),
-        dependent_id: to.to_owned(),
-        required_output: String::new(),
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finding(
-    tx: &mut Tx,
-    id: &str,
-    lane: &str,
-    kind: Option<v1::FollowUpKind>,
-    severity: Option<v1::Severity>,
-    summary: &str,
-    review_id: &str,
-    evidence: &str,
-) {
-    tx.put(v1::Finding {
-        r#ref: r(tx, "findings", id),
-        lane_id: lane.to_owned(),
-        review_id: review_id.to_owned(),
-        reviewed_sha: HEAD_248.to_owned(),
-        kind: kind.map(|k| k as i32),
-        summary: summary.to_owned(),
-        evidence_ref: r(tx, "evidence", evidence),
-        severity: severity.map(|s| s as i32),
-        state: Some(v1::FindingState::Open as i32),
-        ..Default::default()
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn pull_request(
-    tx: &mut Tx,
-    id: &str,
-    repo: &str,
-    number: u64,
-    lane: &str,
-    branch: &str,
-    head: &str,
-    unresolved: u64,
-) {
-    tx.put(v1::PullRequest {
-        r#ref: r(tx, "prs", id),
-        forge_key: "github".to_owned(),
-        repo_id: repo.to_owned(),
-        number,
-        lane_id: lane.to_owned(),
-        base: "main".to_owned(),
-        branch: branch.to_owned(),
-        head_sha: head.to_owned(),
-        checks_ref: r(tx, "pr_checks", id),
-        unresolved_count: unresolved,
-        queue_state: Some(v1::MergeQueueState::NotQueued as i32),
-        gate_ref: Some(tx.make_ref("lane_blockers", lane, 0)),
-    });
-}
-
-fn check(tx: &mut Tx, pr: &str, name: &str, head: &str, status: CheckStatus, log: Option<&str>) {
-    let id = format!("{pr}:{name}");
-    tx.put(v1::PrCheck {
-        r#ref: r(tx, "pr_checks", &id),
-        pr_id: pr.to_owned(),
-        name: name.to_owned(),
-        status: Some(status as i32),
-        head_sha: head.to_owned(),
-        log_ref: log.and_then(|l| r(tx, "logs", l)),
-        completed_at: matches!(status, CheckStatus::Success | CheckStatus::Failure)
-            .then(|| ts(at(10, 31))),
-    });
-}
-
 /// Seeds the Atlas fixture once; later opens see `seeded_atlas` and leave live state alone.
 pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     if tx.internal_ref().seeded_atlas {
         return Ok(());
     }
-    let local = tx.env.to_owned();
+    seed_environments(tx);
+    seed_projects_and_agents(tx);
+    seed_missions(tx);
+    seed_coordinator(tx);
+    seed_requests(tx);
+    seed_plan(tx)?;
+    seed_prs(tx);
+    seed_routing(tx);
+    for mission_id in [MISSION_LIVE, MISSION_SEARCH, MISSION_IMPORT, MISSION_USAGE] {
+        refresh_mission(tx, mission_id);
+    }
+    tx.internal().seeded_atlas = true;
+    Ok(())
+}
 
-    tx.put(v1::Environment {
-        r#ref: r(tx, "environments", ENV_STUDIO),
-        name: "Studio".to_owned(),
-        route_ref: r(tx, "routes", &format!("route-{ENV_STUDIO}-tailscale")),
-        last_contact: Some(ts(at(10, 49))),
-        latency_ms: Some(18),
-        active_roots: 1,
-        ..Default::default()
-    });
-    for (kind, kind_key, address) in [
+fn seed_environments(tx: &mut Tx) {
+    let self_routes: Vec<String> = tx.rows::<v1::ConnectionRoute>().keys().cloned().collect();
+    for id in self_routes {
+        tx.remove::<v1::ConnectionRoute>(&id);
+    }
+    let envs = [
+        (ENV_LOCAL, "This Mac", Some(0u32), None, 2u64),
+        (ENV_STUDIO, "Studio", Some(4), None, 1),
+        (ENV_LAB, "Lab box", Some(9), None, 0),
+        (ENV_HOME, "Home server", Some(31), None, 0),
+        (ENV_BUILD, "Build host", None, Some(at(9, 12)), 0),
+    ];
+    for (id, name, latency, stale, roots) in envs {
+        tx.put(v1::Environment {
+            r#ref: r(tx, "environments", id),
+            name: name.to_owned(),
+            route_ref: r(tx, "routes", &format!("route-{id}")),
+            last_contact: Some(ts(stale.unwrap_or(epoch_time()))),
+            latency_ms: latency,
+            load_ref: r(tx, "loads", &format!("load-{id}")),
+            active_roots: roots,
+            stale_since: stale.map(ts),
+        });
+    }
+    use v1::ConnectionRouteKind::{Lan, Local, SelfHostedRelay, Ssh, Tailscale};
+    let routes = [
+        (ENV_LOCAL, Local, "unix:///run/akortd.sock", true),
+        (ENV_STUDIO, Ssh, "ssh://studio.local", false),
+        (ENV_STUDIO, Lan, "grpc://10.0.0.12:50051", true),
+        (ENV_STUDIO, Tailscale, "grpc://studio.tail:50051", false),
         (
-            v1::ConnectionRouteKind::Tailscale,
-            "tailscale",
-            "studio.tailnet.ts.net",
+            ENV_STUDIO,
+            SelfHostedRelay,
+            "relay://relay.home/studio",
+            false,
         ),
-        (v1::ConnectionRouteKind::Ssh, "ssh", "studio.local:22"),
-    ] {
+        (ENV_LAB, Lan, "grpc://10.0.0.40:50051", true),
+        (ENV_HOME, Tailscale, "grpc://home.tail:50051", true),
+        (ENV_BUILD, Ssh, "ssh://build.lan", true),
+    ];
+    for (index, (env, kind, address, preferred)) in routes.into_iter().enumerate() {
+        let id = format!("route-{index:02}");
         tx.put(v1::ConnectionRoute {
-            r#ref: r(tx, "routes", &format!("route-{ENV_STUDIO}-{kind_key}")),
-            environment_id: ENV_STUDIO.to_owned(),
+            r#ref: r(tx, "routes", &id),
+            environment_id: env.to_owned(),
             kind: Some(kind as i32),
             address: address.to_owned(),
-            preferred: kind_key == "tailscale",
-            last_ok: Some(ts(at(10, 49))),
+            preferred,
+            last_ok: Some(ts(if env == ENV_BUILD {
+                at(9, 12)
+            } else {
+                epoch_time()
+            })),
+        });
+    }
+    for (id, label, platform) in [
+        ("device-desktop", "MacBook Pro", "macos"),
+        ("device-phone", "iPhone", "ios"),
+        ("device-pixel", "Pixel", "android"),
+    ] {
+        tx.put(v1::Device {
+            r#ref: r(tx, "devices", id),
+            label: label.to_owned(),
+            principal_id: "principal-owner".to_owned(),
+            platform_key: platform.to_owned(),
+            paired_at: Some(ts(at(8, 0))),
+            last_seen: Some(ts(epoch_time())),
+            revoked: false,
         });
     }
     tx.internal().resources.insert(
@@ -452,190 +307,237 @@ pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             ..Default::default()
         },
     );
+}
 
-    for (id, name) in [(PROJECT_ATLAS, "Atlas"), (PROJECT_BEACON, "Beacon")] {
+fn seed_projects_and_agents(tx: &mut Tx) {
+    for (id, name, workspace) in [
+        (PROJECT_ATLAS, "Atlas", "atlas-app+atlas-api"),
+        (PROJECT_BEACON, "Beacon", "beacon"),
+    ] {
         tx.put(v1::Project {
             r#ref: r(tx, "projects", id),
             name: name.to_owned(),
-            workspace_ref: r(tx, "workspaces", id),
-            created_at: Some(ts(at(8, 0))),
+            workspace_ref: r(tx, "workspaces", workspace),
+            created_at: Some(ts(at(7, 30))),
         });
     }
-    mission(
-        tx,
-        MISSION_LIVE_COURIER,
-        PROJECT_ATLAS,
-        AGENT_COORDINATOR,
-        "Live courier tracking",
-        &local,
-    );
-    mission(
-        tx,
-        MISSION_SEARCH_RANKING,
-        PROJECT_ATLAS,
-        "agent-search-root",
-        "Search ranking",
-        &local,
-    );
-    mission(
-        tx,
-        MISSION_ADDRESS_IMPORT,
-        PROJECT_ATLAS,
-        "agent-address-root",
-        "Address import",
-        &local,
-    );
-    mission(
-        tx,
-        MISSION_USAGE_EXPORT,
-        PROJECT_BEACON,
-        "agent-usage-root",
-        "Usage export",
-        ENV_STUDIO,
-    );
 
-    let m = MISSION_LIVE_COURIER;
-    use AgentState::*;
-    agent(
-        tx,
-        m,
-        AGENT_COORDINATOR,
-        None,
-        "Coordinator",
-        "coordinator",
-        Waiting,
-        &local,
-        None,
-    );
-    let leads: [LeadSeed<'_>; 7] = [
-        (
+    use AgentState::{Done, NeedsYou, Queued, Running, Waiting};
+    let live = MISSION_LIVE;
+    let lead = |id, title, role, state, ordinal, env| AgentSeed {
+        id,
+        parent: Some(AGENT_COORDINATOR),
+        title,
+        role,
+        state,
+        mission: live,
+        ordinal,
+        env,
+    };
+    let named = [
+        AgentSeed {
+            id: AGENT_COORDINATOR,
+            parent: None,
+            title: "Coordinator",
+            role: "coordinator",
+            state: Waiting,
+            mission: live,
+            ordinal: 0,
+            env: ENV_LOCAL,
+        },
+        lead(
             AGENT_LOCATION_STREAM,
             "Location stream",
             "lead",
             NeedsYou,
-            &local,
-            None,
+            1,
+            ENV_LOCAL,
         ),
-        (AGENT_CLIENT, "Client", "lead", Waiting, &local, None),
-        (AGENT_PR_WATCH, "PR watch", "watcher", Waiting, &local, None),
-        (
-            AGENT_EVENTS,
-            "Events",
-            "lead",
-            Running,
-            &local,
-            Some(WAVE_03),
-        ),
-        (
-            AGENT_MAP_VIEW,
-            "Map view",
-            "lead",
-            Running,
-            &local,
-            Some(WAVE_03),
-        ),
-        (
+        lead(AGENT_CLIENT, "Client", "lead", Waiting, 2, ENV_LOCAL),
+        lead(AGENT_PR_WATCH, "PR watch", "watcher", Waiting, 3, ENV_LOCAL),
+        lead(AGENT_EVENTS, "Events", "lead", Running, 4, ENV_LOCAL),
+        lead(AGENT_MAP_VIEW, "Map view", "lead", Running, 5, ENV_LOCAL),
+        lead(
             AGENT_REPLAY_TESTS,
             "Replay tests",
-            "tester",
+            "lead",
             Queued,
+            6,
             ENV_STUDIO,
-            None,
         ),
-        (
+        lead(
             AGENT_ROUTE_REPLAY,
             "Route replay",
             "reviewer",
             Done,
-            &local,
-            Some(WAVE_03),
+            7,
+            ENV_LOCAL,
         ),
+        lead(AGENT_QUALITY, "Quality", "lead", Running, 8, ENV_LOCAL),
+        lead("agent-geo-fence", "Geo fence", "lead", Done, 9, ENV_LOCAL),
+        lead(
+            "agent-tile-cache",
+            "Tile cache",
+            "lead",
+            Done,
+            10,
+            ENV_STUDIO,
+        ),
+        lead(
+            "agent-ping-schema",
+            "Ping schema",
+            "lead",
+            Done,
+            11,
+            ENV_LOCAL,
+        ),
+        AgentSeed {
+            id: AGENT_OFFLINE_SUITE,
+            parent: Some(AGENT_QUALITY),
+            title: "Offline suite",
+            role: "worker",
+            state: Running,
+            mission: live,
+            ordinal: 1,
+            env: ENV_LOCAL,
+        },
+        AgentSeed {
+            id: AGENT_ANDROID_TESTS,
+            parent: Some(AGENT_QUALITY),
+            title: "Android tests",
+            role: "worker",
+            state: Running,
+            mission: live,
+            ordinal: 2,
+            env: ENV_STUDIO,
+        },
+        AgentSeed {
+            id: AGENT_IOS_TESTS,
+            parent: Some(AGENT_QUALITY),
+            title: "iOS tests",
+            role: "worker",
+            state: Waiting,
+            mission: live,
+            ordinal: 3,
+            env: ENV_LOCAL,
+        },
+        AgentSeed {
+            id: "agent-sr-root",
+            parent: None,
+            title: "Search ranking",
+            role: "coordinator",
+            state: Waiting,
+            mission: MISSION_SEARCH,
+            ordinal: 0,
+            env: ENV_LOCAL,
+        },
+        AgentSeed {
+            id: "agent-ai-root",
+            parent: None,
+            title: "Address import",
+            role: "coordinator",
+            state: Waiting,
+            mission: MISSION_IMPORT,
+            ordinal: 0,
+            env: ENV_LOCAL,
+        },
+        AgentSeed {
+            id: "agent-ue-root",
+            parent: None,
+            title: "Usage export",
+            role: "coordinator",
+            state: Running,
+            mission: MISSION_USAGE,
+            ordinal: 0,
+            env: ENV_STUDIO,
+        },
+        AgentSeed {
+            id: "agent-ue-csv",
+            parent: Some("agent-ue-root"),
+            title: "CSV writer",
+            role: "lead",
+            state: Running,
+            mission: MISSION_USAGE,
+            ordinal: 1,
+            env: ENV_STUDIO,
+        },
+        AgentSeed {
+            id: "agent-ai-geocoder",
+            parent: Some("agent-ai-root"),
+            title: "Geocoder",
+            role: "lead",
+            state: Waiting,
+            mission: MISSION_IMPORT,
+            ordinal: 1,
+            env: ENV_LOCAL,
+        },
+        AgentSeed {
+            id: "agent-ai-dedupe",
+            parent: Some("agent-ai-root"),
+            title: "Dedupe",
+            role: "lead",
+            state: Waiting,
+            mission: MISSION_IMPORT,
+            ordinal: 2,
+            env: ENV_LOCAL,
+        },
     ];
-    for (id, title, role, state, env, wave) in leads {
+    for seed in &named {
+        agent(tx, seed);
+    }
+    for index in 1..=4u64 {
+        let id = format!("agent-sr-{index}");
         agent(
             tx,
-            m,
-            id,
-            Some(AGENT_COORDINATOR),
-            title,
-            role,
-            state,
-            env,
-            wave,
+            &AgentSeed {
+                id: &id,
+                parent: Some("agent-sr-root"),
+                title: &format!("Ranker {index}"),
+                role: "lead",
+                state: Running,
+                mission: MISSION_SEARCH,
+                ordinal: index,
+                env: ENV_LOCAL,
+            },
         );
     }
-    agent(
-        tx,
-        m,
-        AGENT_QUALITY,
-        Some(AGENT_CLIENT),
-        "Quality",
-        "lead",
-        Running,
-        &local,
-        None,
-    );
-    agent(
-        tx,
-        m,
-        AGENT_OFFLINE_SUITE,
-        Some(AGENT_QUALITY),
-        "Offline suite",
-        "tester",
-        Running,
-        &local,
-        None,
-    );
-    agent(
-        tx,
-        m,
-        AGENT_ANDROID_TESTS,
-        Some(AGENT_QUALITY),
-        "Android tests",
-        "tester",
-        Waiting,
-        &local,
-        None,
-    );
-    agent(
-        tx,
-        m,
-        AGENT_IOS_TESTS,
-        Some(AGENT_QUALITY),
-        "iOS tests",
-        "tester",
-        Waiting,
-        &local,
-        None,
-    );
     let parents = [
         AGENT_EVENTS,
         AGENT_MAP_VIEW,
-        AGENT_LOCATION_STREAM,
-        AGENT_ROUTE_REPLAY,
         AGENT_CLIENT,
+        AGENT_LOCATION_STREAM,
         AGENT_QUALITY,
+        AGENT_ROUTE_REPLAY,
+        "agent-geo-fence",
+        "agent-tile-cache",
+        "agent-ping-schema",
     ];
-    for index in 0..GENERATED_AGENTS {
+    for index in 1..=WORKERS {
+        let id = format!("agent-w{index:03}");
         let state = match index {
-            0..14 => Running,
-            14 => Waiting,
+            1..=13 => Running,
+            14..=15 => Waiting,
             _ => Done,
         };
-        let wave = (15..18).contains(&index).then_some(WAVE_03);
-        let id = format!("agent-atlas-{index:03}");
         agent(
             tx,
-            m,
-            &id,
-            Some(parents[index % parents.len()]),
-            &format!("Worker {index:03}"),
-            "worker",
-            state,
-            &local,
-            wave,
+            &AgentSeed {
+                id: &id,
+                parent: Some(parents[(index as usize - 1) % parents.len()]),
+                title: &format!("Worker {index:03}"),
+                role: "worker",
+                state,
+                mission: live,
+                ordinal: 100 + index,
+                env: if index % 5 == 0 {
+                    ENV_STUDIO
+                } else {
+                    ENV_LOCAL
+                },
+            },
         );
     }
+    tx.internal().agent_ordinal = 100 + WORKERS;
     let counts: Vec<(String, u64)> = {
         let mut counts = std::collections::BTreeMap::<String, u64>::new();
         for a in tx.rows::<v1::Agent>().values() {
@@ -651,149 +553,266 @@ pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             tx.put(record);
         }
     }
+}
 
-    agent(
-        tx,
-        MISSION_SEARCH_RANKING,
-        "agent-search-root",
-        None,
-        "Coordinator",
-        "coordinator",
-        Waiting,
-        &local,
-        None,
-    );
-    for i in 1..=4 {
-        agent(
-            tx,
-            MISSION_SEARCH_RANKING,
-            &format!("agent-search-{i}"),
-            Some("agent-search-root"),
-            &format!("Ranker {i}"),
-            "lead",
-            Running,
-            &local,
-            None,
+fn seed_missions(tx: &mut Tx) {
+    let missions = [
+        (
+            MISSION_LIVE,
+            PROJECT_ATLAS,
+            AGENT_COORDINATOR,
+            "Live courier tracking",
+            ENV_LOCAL,
+        ),
+        (
+            MISSION_SEARCH,
+            PROJECT_ATLAS,
+            "agent-sr-root",
+            "Search ranking",
+            ENV_LOCAL,
+        ),
+        (
+            MISSION_IMPORT,
+            PROJECT_ATLAS,
+            "agent-ai-root",
+            "Address import",
+            ENV_LOCAL,
+        ),
+        (
+            MISSION_USAGE,
+            PROJECT_BEACON,
+            "agent-ue-root",
+            "Usage export",
+            ENV_STUDIO,
+        ),
+    ];
+    for (id, project, root, title, owner_env) in missions {
+        tx.put(v1::Mission {
+            r#ref: r(tx, "missions", id),
+            project_id: project.to_owned(),
+            root_id: root.to_owned(),
+            title: title.to_owned(),
+            stage_ref: r(tx, "stages", &format!("stage-{id}-build")),
+            pause_phase: Some(v1::PausePhase::Live as i32),
+            ..Default::default()
+        });
+        tx.internal().missions.insert(
+            id.to_owned(),
+            MissionMeta {
+                owner_epoch: 1,
+                owner_environment_id: owner_env.to_owned(),
+            },
         );
     }
-    agent(
-        tx,
-        MISSION_ADDRESS_IMPORT,
-        "agent-address-root",
-        None,
-        "Coordinator",
-        "coordinator",
-        Waiting,
-        &local,
-        None,
-    );
-    for i in 1..=2 {
-        agent(
-            tx,
-            MISSION_ADDRESS_IMPORT,
-            &format!("agent-address-{i}"),
-            Some("agent-address-root"),
-            &format!("Importer {i}"),
-            "lead",
-            Waiting,
-            &local,
-            None,
-        );
+}
+
+fn seed_coordinator(tx: &mut Tx) {
+    let waves = [
+        (WAVE_01, 1u64, 3u64, 3u64, true),
+        (WAVE_02, 2, 4, 4, true),
+        (WAVE_03, 3, 4, 6, false),
+    ];
+    for (id, generation, finished, required, woke) in waves {
+        tx.put(v1::Wave {
+            r#ref: r(tx, "waves", id),
+            parent_id: AGENT_COORDINATOR.to_owned(),
+            generation,
+            rule: Some(v1::WaveRule::All as i32),
+            members_ref: r(tx, "wave_members", id),
+            finished_count: finished,
+            required_count: required,
+            wake_receipt: woke.then(|| v1::Receipt {
+                client_request_id: format!("wake-{id}"),
+                phase: Some(v1::ReceiptPhase::Completed as i32),
+                revision: 1,
+                ..Default::default()
+            }),
+        });
     }
-    agent(
-        tx,
-        MISSION_USAGE_EXPORT,
-        "agent-usage-root",
-        None,
-        "Coordinator",
-        "coordinator",
-        Running,
-        ENV_STUDIO,
-        None,
-    );
-    agent(
-        tx,
-        MISSION_USAGE_EXPORT,
-        "agent-usage-export",
-        Some("agent-usage-root"),
-        "Usage export",
-        "lead",
-        Running,
-        ENV_STUDIO,
-        None,
-    );
-    for (parent, count) in [
-        ("agent-search-root", 4),
-        ("agent-address-root", 2),
-        ("agent-usage-root", 1),
-    ] {
-        if let Some(mut record) = tx.get::<v1::Agent>(parent).cloned() {
-            record.child_count = count;
+    let members = [
+        AGENT_ROUTE_REPLAY,
+        "agent-geo-fence",
+        "agent-tile-cache",
+        "agent-ping-schema",
+        AGENT_EVENTS,
+        AGENT_MAP_VIEW,
+    ];
+    for agent_id in members {
+        if let Some(mut record) = tx.get::<v1::Agent>(agent_id).cloned() {
+            record.wave_id = Some(WAVE_03.to_owned());
             tx.put(record);
         }
     }
 
-    tx.put(v1::Wave {
-        r#ref: r(tx, "waves", WAVE_03),
-        parent_id: AGENT_COORDINATOR.to_owned(),
-        generation: 3,
-        rule: Some(v1::WaveRule::All as i32),
-        members_ref: r(tx, "wave_members", WAVE_03),
-        finished_count: 4,
-        required_count: 6,
-        wake_receipt: None,
+    use v1::transcript_item::Body;
+    let mut items: Vec<(&str, u64, Body)> = Vec::new();
+    let mut turn = 0u64;
+    for (wave, turns, label) in [
+        (WAVE_01, 38u64, "Location events"),
+        (WAVE_02, 62, "Map prototype"),
+    ] {
+        for index in 1..=turns {
+            turn += 1;
+            items.push((
+                wave,
+                turn,
+                Body::Text(v1::TextSegment {
+                    author_id: AGENT_COORDINATOR.to_owned(),
+                    text: format!("{label}: turn {index} of {turns}"),
+                    continuation_ref: None,
+                }),
+            ));
+        }
+    }
+    turn += 1;
+    for lead in members {
+        let Some(record) = tx.get::<v1::Agent>(lead) else {
+            continue;
+        };
+        items.push((
+            WAVE_03,
+            turn,
+            Body::Spawn(v1::SpawnNotice {
+                child_agent_id: lead.to_owned(),
+                role_key: record.role_key.clone(),
+                title: record.title.clone(),
+            }),
+        ));
+    }
+    items.push((
+        WAVE_03,
+        turn,
+        Body::Text(v1::TextSegment {
+            author_id: AGENT_COORDINATOR.to_owned(),
+            text: "Wave 03 · Live updates · 4/6 leads done · Barrier armed".to_owned(),
+            continuation_ref: None,
+        }),
+    ));
+    for (index, (wave, turn, body)) in items.into_iter().enumerate() {
+        let ordinal = index as u64 + 1;
+        let id = format!("ti-{ordinal:05}");
+        tx.put(v1::TranscriptItem {
+            r#ref: r(tx, "transcript", &id),
+            thread_id: THREAD_COORDINATOR.to_owned(),
+            turn_id: format!("turn-{turn:04}"),
+            wave_id: wave.to_owned(),
+            ordinal,
+            occurred_at: Some(ts(at(9, 0) + Duration::minutes(ordinal as i64 / 2))),
+            body: Some(body),
+        });
+    }
+    if let Some(meta) = tx.internal().agents.get_mut(AGENT_COORDINATOR) {
+        meta.turn_id = format!("turn-{turn:04}");
+    }
+
+    for (id, order_key) in [("queue-001", "a0"), ("queue-002", "a1")] {
+        tx.put(v1::QueueItem {
+            r#ref: r(tx, "queue", id),
+            thread_id: THREAD_COORDINATOR.to_owned(),
+            order_key: order_key.to_owned(),
+            message_ref: r(tx, "messages", &format!("body-{id}")),
+            origin_device: "device-desktop".to_owned(),
+            held: false,
+            claim_id: None,
+        });
+    }
+    for (index, (title, state)) in [
+        ("Merge Wave 03 results", v1::TodoState::InProgress),
+        ("Confirm refresh interval", v1::TodoState::Blocked),
+        ("Ship mobile bundle", v1::TodoState::Pending),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("todo-{:02}", index + 1);
+        tx.put(v1::Todo {
+            r#ref: r(tx, "todos", &id),
+            agent_id: AGENT_COORDINATOR.to_owned(),
+            ordinal: index as u64,
+            title: title.to_owned(),
+            state: Some(state as i32),
+            reason: None,
+            unblock_when: None,
+        });
+    }
+    tx.put(v1::UsageSample {
+        r#ref: r(tx, "usage", "usage-coordinator"),
+        event_id: "usage-evt-coordinator".to_owned(),
+        account_key: ACCOUNT_CLAUDE_TEAM.to_owned(),
+        agent_id: AGENT_COORDINATOR.to_owned(),
+        model_key: MODEL_CLAUDE_OPUS.to_owned(),
+        input_tokens: 60_000,
+        output_tokens: 110_000,
+        cached_tokens: 1_070_000,
+        cost_micros: Some(8_420_000),
+        occurred_at: Some(ts(epoch_time())),
     });
-    for (id, title, turns) in [
-        ("milestone-01-location-events", "01 Location events", 38),
-        ("milestone-02-map-prototype", "02 Map prototype", 62),
+    for (id, title, turns, evidence, folded) in [
+        (
+            "tree-milestone-01",
+            "01 Location events",
+            38,
+            "evidence-w01",
+            at(9, 40),
+        ),
+        (
+            "tree-milestone-02",
+            "02 Map prototype",
+            62,
+            "evidence-w02",
+            at(10, 20),
+        ),
     ] {
         tx.put(v1::Milestone {
             r#ref: r(tx, "tree_milestones", id),
             root_agent_id: AGENT_COORDINATOR.to_owned(),
             title: title.to_owned(),
             folded_count: turns,
-            evidence_ref: r(tx, "evidence", id),
-            folded_at: Some(ts(at(9, 30))),
+            evidence_ref: r(tx, "evidence", evidence),
+            folded_at: Some(ts(folded)),
         });
     }
-    for (index, text) in [
-        "Wire the courier ETA badge",
-        "Re-run replay after reconnect fix",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let id = format!("queue-coordinator-{}", index + 1);
-        tx.put(v1::QueueItem {
-            r#ref: r(tx, "queue", &id),
-            thread_id: format!("thread-{AGENT_COORDINATOR}"),
-            order_key: format!("{index:012}"),
-            message_ref: r(tx, "messages", text),
-            origin_device: "desktop".to_owned(),
-            held: false,
-            claim_id: None,
-        });
-    }
-    tx.put(v1::UsageSample {
-        r#ref: r(tx, "usage", "usage-coordinator-turn"),
-        event_id: "usage-coordinator-turn".to_owned(),
-        account_key: account_entity_key("codex", "team"),
-        agent_id: AGENT_COORDINATOR.to_owned(),
-        model_key: "gpt-5".to_owned(),
-        input_tokens: 60_000,
-        output_tokens: 110_000,
-        cached_tokens: 1_070_000,
-        cost_micros: Some(8_420_000),
-        occurred_at: Some(ts(at(10, 48))),
+    tx.put(v1::Watcher {
+        r#ref: r(tx, "watchers", WATCHER_PRS),
+        rule_ref: r(tx, "watch_rules", "rule-3-prs-every-30m"),
+        root_id: AGENT_PR_WATCH.to_owned(),
+        enabled: true,
+        last_run_at: Some(ts(at(10, 30))),
     });
+    for (id, agent_id, pid, label) in [
+        (
+            "proc-map-view-cargo",
+            AGENT_MAP_VIEW,
+            4411u32,
+            "cargo test -p delivery",
+        ),
+        (
+            "proc-events-compile",
+            AGENT_EVENTS,
+            4420,
+            "cargo build -p events",
+        ),
+    ] {
+        tx.put(v1::OwnedProcess {
+            r#ref: r(tx, "processes", id),
+            environment_id: ENV_LOCAL.to_owned(),
+            agent_id: agent_id.to_owned(),
+            pid,
+            start_identity: format!("{pid}@boot-1"),
+            command_label: label.to_owned(),
+            started_at: Some(ts(at(10, 40))),
+        });
+    }
+}
 
+fn seed_requests(tx: &mut Tx) {
     tx.put(v1::OwnerRequest {
-        r#ref: r(tx, "requests", REQUEST_REFRESH_INTERVAL),
+        r#ref: r(tx, "requests", REQUEST_REFRESH),
         source_id: AGENT_LOCATION_STREAM.to_owned(),
         origin: Some(v1::RequestOrigin::OwnerEscalation as i32),
-        route_ref: None,
+        route_ref: r(tx, "environments", ENV_LOCAL),
         blocking: true,
-        created_at: Some(ts(at(10, 40))),
+        created_at: Some(ts(at(10, 44))),
         body: Some(v1::owner_request::Body::Decision(v1::DecisionBody {
             question: "How often should we refresh the map?".to_owned(),
             options: vec![
@@ -807,89 +826,426 @@ pub fn seed(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
                     label: "Every 15s".into(),
                     recommended: false,
                 },
-                v1::DecisionOption {
-                    option_key: "custom".into(),
-                    label: "Custom".into(),
-                    recommended: false,
-                },
             ],
         })),
         resolution: None,
     });
     tx.put(v1::OwnerRequest {
-        r#ref: r(tx, "requests", REQUEST_MAP_SNAPSHOTS),
+        r#ref: r(tx, "requests", REQUEST_SNAPSHOTS),
         source_id: AGENT_REPLAY_TESTS.to_owned(),
-        origin: Some(v1::RequestOrigin::OwnerEscalation as i32),
-        route_ref: None,
+        origin: Some(v1::RequestOrigin::DirectOwner as i32),
+        route_ref: r(tx, "environments", ENV_STUDIO),
         blocking: false,
-        created_at: Some(ts(at(10, 44))),
+        created_at: Some(ts(at(10, 46))),
         body: Some(v1::owner_request::Body::Approval(v1::ApprovalBody {
             kind: Some(v1::ApprovalKind::Tool as i32),
             summary: "Allow map snapshots?".to_owned(),
-            detail_ref: None,
+            detail_ref: r(tx, "tool_calls", "tool-map-snapshot"),
         })),
         resolution: None,
     });
+}
 
-    seed_routing(tx, &local);
-    seed_plan(tx)?;
-    tx.put(v1::Watcher {
-        r#ref: r(tx, "watchers", WATCHER_PR),
-        rule_ref: r(tx, "watcher_rules", "prs-248-193-251-every-30m"),
-        root_id: AGENT_COORDINATOR.to_owned(),
-        enabled: true,
-        last_run_at: Some(ts(at(10, 30))),
+struct NodeSeed<'a> {
+    id: &'a str,
+    kind: PlanNodeKind,
+    revision: u64,
+    owner: &'a str,
+    reviewed_sha: Option<&'a str>,
+    review_count: u64,
+    review_slot: Option<&'a str>,
+    exclusive_resource: Option<&'a str>,
+    done: bool,
+}
+
+fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>) {
+    let approved = seed.reviewed_sha.is_some();
+    tx.put(v1::PlanNode {
+        id: seed.id.to_owned(),
+        revision: seed.revision,
+        kind: Some(seed.kind as i32),
+        structural_revision: 4,
+        review_generation: if seed.id == NODE_MAP_VIEW { 2 } else { 1 },
+        owner: seed.owner.to_owned(),
+        owned_files_ref: r(tx, "owned_files", seed.id),
+        worktree_ref: r(tx, "worktrees", &format!("wt-{}", seed.id)),
+        exclusive_resource: seed.exclusive_resource.map(str::to_owned),
+        reviewed_sha: seed.reviewed_sha.map(str::to_owned),
+        verdict: approved.then_some(v1::Verdict::Approve as i32),
+        review_count: seed.review_count,
+        review_slot_id: seed.review_slot.map(str::to_owned),
+        gate_ref: Some(tx.make_ref("lane_blockers", seed.id, 0)),
+    });
+    tx.internal().nodes.insert(
+        seed.id.to_owned(),
+        NodeMeta {
+            mission_id: MISSION_LIVE.to_owned(),
+            done: seed.done,
+            repo_id: "atlas-app".to_owned(),
+            attestation,
+        },
+    );
+}
+
+fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
+    use PlanNodeKind::{Build, Decision, Hotfix, Lane, Review, Seam};
+    let node = |id, kind, revision, owner| NodeSeed {
+        id,
+        kind,
+        revision,
+        owner,
+        reviewed_sha: None,
+        review_count: 0,
+        review_slot: None,
+        exclusive_resource: None,
+        done: false,
+    };
+    let nodes = [
+        NodeSeed {
+            reviewed_sha: Some("9f1c2e0"),
+            review_count: 1,
+            done: true,
+            ..node(NODE_POSITION_EVENT, Seam, 3, AGENT_EVENTS)
+        },
+        NodeSeed {
+            reviewed_sha: Some(HEAD_248),
+            review_count: 2,
+            review_slot: Some("slot-route-replay"),
+            ..node(NODE_MAP_VIEW, Lane, 7, AGENT_MAP_VIEW)
+        },
+        node(NODE_LOCATION_STREAM, Lane, 5, AGENT_LOCATION_STREAM),
+        node(NODE_FALLBACK_MARKER, Hotfix, 2, AGENT_CLIENT),
+        NodeSeed {
+            exclusive_resource: Some("ios-01"),
+            ..node(NODE_MOBILE_BUNDLE, Build, 4, AGENT_QUALITY)
+        },
+        NodeSeed {
+            reviewed_sha: Some(HEAD_248),
+            review_count: 2,
+            review_slot: Some("slot-route-replay"),
+            done: true,
+            ..node(NODE_ROUTE_REPLAY, Review, 6, AGENT_ROUTE_REPLAY)
+        },
+        node(NODE_REFRESH_INTERVAL, Decision, 1, AGENT_LOCATION_STREAM),
+    ];
+    for seed in &nodes {
+        let attestation = (seed.id == NODE_MAP_VIEW).then(|| Attestation {
+            head_sha: HEAD_248.to_owned(),
+            baseline_id: "baseline-main".to_owned(),
+            passed: Some(true),
+        });
+        plan_node(tx, seed, attestation);
+    }
+    tx.internal()
+        .review_slots
+        .insert("slot-route-replay".to_owned(), 2);
+    for (index, (from, to, output)) in [
+        (NODE_POSITION_EVENT, NODE_MAP_VIEW, "PositionEvent"),
+        (NODE_POSITION_EVENT, NODE_LOCATION_STREAM, "PositionEvent"),
+        (NODE_REFRESH_INTERVAL, NODE_LOCATION_STREAM, "RefreshPolicy"),
+        (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER, "LocationStream"),
+        (NODE_MAP_VIEW, NODE_ROUTE_REPLAY, "MapView"),
+        (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, "MapView"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("edge-{:02}", index + 1);
+        tx.put(v1::Edge {
+            r#ref: r(tx, "edges", &id),
+            prerequisite_id: from.to_owned(),
+            dependent_id: to.to_owned(),
+            required_output: output.to_owned(),
+        });
+    }
+    tx.put(v1::StructuralChange {
+        r#ref: r(tx, "structural_changes", "delta-04"),
+        structural_revision: 4,
+        kind: Some(v1::StructuralChangeKind::NodeAdded as i32),
+        subject: r(tx, "plan_nodes", NODE_FALLBACK_MARKER),
+        before_ref: None,
+        after_ref: Some(tx.make_ref("plan_nodes", NODE_FALLBACK_MARKER, 2)),
     });
 
-    for mission_id in [
-        MISSION_LIVE_COURIER,
-        MISSION_SEARCH_RANKING,
-        MISSION_ADDRESS_IMPORT,
-        MISSION_USAGE_EXPORT,
+    for (grant, path, holder) in [
+        (
+            "lock-stream",
+            "src/location/stream.rs",
+            NODE_LOCATION_STREAM,
+        ),
+        ("lock-map", "src/delivery/map.rs", NODE_MAP_VIEW),
     ] {
-        refresh_mission(tx, mission_id);
+        tx.put(v1::FileLock {
+            r#ref: r(tx, "file_locks", &format!("atlas-app:{path}")),
+            repo_id: "atlas-app".to_owned(),
+            canonical_path: path.to_owned(),
+            holder_lane_id: holder.to_owned(),
+            ownership_version: 3,
+            grant_ref: r(tx, "grants", &format!("grant-{grant}")),
+            acquired_at: Some(ts(at(10, 5))),
+        });
     }
-    tx.internal().seeded_atlas = true;
+
+    use v1::{FindingState, FollowUpKind, Severity, TriageDisposition};
+    let findings = [
+        (
+            FINDING_STREAM_CONFLICT,
+            NODE_LOCATION_STREAM,
+            Some(Severity::P0),
+            None,
+            FindingState::Open,
+            Some(TriageDisposition::FixNow),
+            "Stream file conflict",
+        ),
+        (
+            FINDING_RETRY_MARKER,
+            NODE_FALLBACK_MARKER,
+            Some(Severity::P1),
+            None,
+            FindingState::Assigned,
+            Some(TriageDisposition::HotfixSpawned),
+            "Retry loses last marker",
+        ),
+        (
+            FINDING_LABEL_PRECISION,
+            NODE_MAP_VIEW,
+            Some(Severity::P2),
+            None,
+            FindingState::Deferred,
+            Some(TriageDisposition::Deferred),
+            "Map label precision",
+        ),
+        (
+            FOLLOW_UP_RECONNECT_TIMER,
+            NODE_MAP_VIEW,
+            None,
+            Some(FollowUpKind::CorrectnessEdge),
+            FindingState::Open,
+            None,
+            "Guard reconnect timer against double-schedule on rapid flap",
+        ),
+        (
+            FOLLOW_UP_REPLAY_TEST,
+            NODE_MAP_VIEW,
+            None,
+            Some(FollowUpKind::TestGap),
+            FindingState::Open,
+            None,
+            "Add replay test for out-of-order GPS batch after reconnect",
+        ),
+    ];
+    for (id, lane, severity, kind, state, disposition, summary) in findings {
+        tx.put(v1::Finding {
+            r#ref: r(tx, "findings", id),
+            lane_id: lane.to_owned(),
+            review_id: "review-248-2".to_owned(),
+            reviewed_sha: HEAD_248.to_owned(),
+            kind: kind.map(|k| k as i32),
+            summary: summary.to_owned(),
+            evidence_ref: r(tx, "evidence", &format!("evidence-{id}")),
+            severity: severity.map(|s| s as i32),
+            state: Some(state as i32),
+            disposition: disposition.map(|d| d as i32),
+            actor_id: disposition.map(|_| "principal-owner".to_owned()),
+            reason: (disposition == Some(TriageDisposition::Deferred))
+                .then(|| "after launch".to_owned()),
+            revisit_when: None,
+            prerequisite: None,
+        });
+    }
+
+    tx.put(v1::MilestoneSummary {
+        r#ref: r(tx, "milestones", MILESTONE_01),
+        title: "Milestone 01".to_owned(),
+        boundary_node_id: NODE_POSITION_EVENT.to_owned(),
+        archived_count: 18,
+        live_blocker_count: 0,
+        evidence_ref: r(tx, "evidence", "evidence-milestone-01"),
+        compacted_at: Some(ts(at(9, 50))),
+    });
+    for index in 1..=18u64 {
+        let id = format!("archived-01-{index:02}");
+        let node_id = format!("node-m01-{index:02}");
+        let archived = v1::ArchivedNode {
+            r#ref: r(tx, "archived_plan_nodes", &id),
+            milestone_id: MILESTONE_01.to_owned(),
+            node_id: node_id.clone(),
+            range_ordinal: index,
+            final_revision: 3,
+            kind: Some(if index % 3 == 0 { Review } else { Lane } as i32),
+            reviewed_sha: format!("{:07x}", 0x51_0000 + index),
+            evidence_ref: r(tx, "evidence", &format!("evidence-m01-{index:02}")),
+        };
+        tx.sql
+            .execute(
+                "INSERT OR IGNORE INTO archived_plan_nodes (mission_id, node_id, milestone_id, range_ordinal, final_revision, body, archived_cursor)
+                 VALUES (?1, ?2, ?3, ?4, 3, ?5, ?6)",
+                params![MISSION_LIVE, node_id, MILESTONE_01, index as i64, archived.encode_to_vec(), tx.next_cursor as i64],
+            )
+            .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+    }
     Ok(())
 }
 
-fn seed_routing(tx: &mut Tx, local: &str) {
-    use HarnessConnection::{Available, Connected, Disabled};
-    let connected = [
-        ("claude", "Claude", "claude"),
-        ("antigravity", "Antigravity", "antigravity"),
-        ("opencode", "OpenCode", "opencode"),
-        ("codex", "Codex", "codex"),
-        ("lab-runner", "Lab runner", "acp"),
-        ("docs-bot", "Docs bot", "acp"),
-        (HARNESS_LOCAL_V1, "Local /v1 (vLLM · Studio)", "local-v1"),
+fn seed_prs(tx: &mut Tx) {
+    let prs = [
+        (
+            PR_248,
+            "atlas-app",
+            248u64,
+            NODE_MAP_VIEW,
+            "feat/live-map",
+            HEAD_248,
+            0u64,
+        ),
+        (
+            PR_193,
+            "atlas-app",
+            193,
+            NODE_LOCATION_STREAM,
+            "feat/map-tiles",
+            "4e7a913",
+            1,
+        ),
+        (
+            PR_251,
+            "atlas-app",
+            251,
+            NODE_FALLBACK_MARKER,
+            "feat/offline-banner",
+            "c0ffee1",
+            0,
+        ),
+        (PR_92, "beacon", 92, "", "fix/export-day", "7d3e5a2", 0),
     ];
-    for (key, label, adapter) in connected {
-        harness_row(tx, key, label, adapter, Connected);
+    for (id, repo, number, lane, branch, head, unresolved) in prs {
+        tx.put(v1::PullRequest {
+            r#ref: r(tx, "prs", id),
+            forge_key: "github".to_owned(),
+            repo_id: repo.to_owned(),
+            number,
+            lane_id: lane.to_owned(),
+            base: "main".to_owned(),
+            branch: branch.to_owned(),
+            head_sha: head.to_owned(),
+            checks_ref: r(tx, "pr_checks", id),
+            unresolved_count: unresolved,
+            queue_state: Some(v1::MergeQueueState::NotQueued as i32),
+            gate_ref: (!lane.is_empty()).then(|| tx.make_ref("lane_blockers", lane, 0)),
+        });
     }
-    for (key, label) in [
-        ("cursor", "Cursor"),
-        ("grok", "Grok"),
-        ("kiro", "Kiro"),
-        ("muse-code", "Muse Code"),
+    let mut check = |pr: &str, name: &str, head: &str, status: CheckStatus, log: &str| {
+        let id = format!("check-{pr}-{name}");
+        tx.put(v1::PrCheck {
+            r#ref: r(tx, "pr_checks", &id),
+            pr_id: pr.to_owned(),
+            name: name.to_owned(),
+            status: Some(status as i32),
+            head_sha: head.to_owned(),
+            log_ref: (!log.is_empty()).then(|| tx.make_ref("logs", log, 1)),
+            completed_at: Some(ts(epoch_time())),
+        });
+    };
+    for name in [
+        "build",
+        "clippy",
+        "fmt",
+        "unit",
+        "integration",
+        "replay_keeps_marker",
+        "android",
+        "ios",
     ] {
-        harness_row(tx, key, label, key, Available);
+        if name == "replay_keeps_marker" {
+            check(
+                PR_248,
+                name,
+                HEAD_248,
+                CheckStatus::Failure,
+                "tests/replay.rs:184",
+            );
+        } else {
+            check(PR_248, name, HEAD_248, CheckStatus::Success, "");
+        }
     }
+    for name in ["build", "unit"] {
+        check(PR_193, name, "4e7a913", CheckStatus::Success, "");
+        check(PR_251, name, "c0ffee1", CheckStatus::Success, "");
+    }
+    check(PR_92, "build", "7d3e5a2", CheckStatus::Success, "");
+    check(
+        PR_92,
+        "export::tests::preserves_local_day",
+        "7d3e5a2",
+        CheckStatus::Running,
+        "",
+    );
+}
+
+fn seed_routing(tx: &mut Tx) {
+    use HarnessConnection::{Available, Connected, Disabled};
+    let mut harnesses: Vec<(String, String, &str, HarnessConnection)> = vec![
+        (HARNESS_CLAUDE.into(), "Claude".into(), "claude", Connected),
+        (
+            HARNESS_ANTIGRAVITY.into(),
+            "Antigravity".into(),
+            "antigravity",
+            Connected,
+        ),
+        (
+            HARNESS_OPENCODE.into(),
+            "OpenCode".into(),
+            "opencode",
+            Connected,
+        ),
+        (HARNESS_CODEX.into(), "Codex".into(), "codex", Connected),
+        ("lab-runner".into(), "Lab runner".into(), "acp", Connected),
+        ("docs-bot".into(), "Docs bot".into(), "acp", Connected),
+        (
+            HARNESS_LOCAL_V1.into(),
+            "Local /v1 (vLLM · Studio)".into(),
+            "local-v1",
+            Connected,
+        ),
+        ("cursor".into(), "Cursor".into(), "cursor", Available),
+        ("grok".into(), "Grok".into(), "grok", Available),
+        ("kiro".into(), "Kiro".into(), "kiro", Available),
+        (
+            "muse-code".into(),
+            "Muse Code".into(),
+            "muse-code",
+            Available,
+        ),
+    ];
     for index in 1..=5 {
-        harness_row(
-            tx,
-            &format!("sample-{index:02}"),
-            &format!("Sample adapter {index:02}"),
+        harnesses.push((
+            format!("sample-{index:02}"),
+            format!("Sample adapter {index:02}"),
             "generic",
             Available,
-        );
+        ));
     }
-    harness_row(tx, "pi", "Pi", "pi", Disabled);
+    harnesses.push(("pi".into(), "Pi".into(), "pi", Disabled));
+    for (key, label, adapter, connection) in harnesses {
+        let mut record = harness::new_harness(tx, &key, &label, adapter, connection);
+        if connection == Connected {
+            record.handshake_verified = true;
+            record.permission_reviewed = true;
+        }
+        tx.put(record);
+    }
 
     for (harness_key, model_key, label, host) in [
-        ("claude", "claude-opus", "Claude Opus", local),
-        ("codex", "gpt-5", "GPT-5", local),
-        ("antigravity", "neon", "Neon", local),
+        (HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, "Claude Opus", ENV_LOCAL),
+        (HARNESS_CLAUDE, "claude-sonnet", "Claude Sonnet", ENV_LOCAL),
+        (HARNESS_CODEX, MODEL_GPT5, "GPT-5", ENV_LOCAL),
+        (HARNESS_ANTIGRAVITY, MODEL_NEON, "Neon", ENV_LOCAL),
+        (
+            HARNESS_OPENCODE,
+            "opencode-default",
+            "OpenCode default",
+            ENV_LOCAL,
+        ),
         (HARNESS_LOCAL_V1, MODEL_QWEN, "Qwen4-35B-A3B", ENV_STUDIO),
     ] {
         let _ = harness::install_models(
@@ -903,94 +1259,126 @@ fn seed_routing(tx: &mut Tx, local: &str) {
         );
     }
 
-    pool(tx, POOL_CODEX_ATLAS, "codex", "Codex Atlas", 3);
-    pool(tx, POOL_CLAUDE, "claude", "Claude", 2);
-    pool(tx, POOL_ANTIGRAVITY, "antigravity", "Antigravity", 1);
-    pool(tx, POOL_STUDIO_GPU, HARNESS_LOCAL_V1, "Studio GPU", 1);
+    let pools = [
+        (POOL_CLAUDE, HARNESS_CLAUDE, "Claude", 2),
+        (POOL_CODEX_ATLAS, HARNESS_CODEX, "Codex Atlas", 3),
+        (POOL_ANTIGRAVITY, HARNESS_ANTIGRAVITY, "Antigravity Main", 1),
+        (POOL_STUDIO_GPU, HARNESS_LOCAL_V1, "Studio GPU", 1),
+    ];
+    for (key, harness_key, label, accounts) in pools {
+        tx.put(v1::Pool {
+            r#ref: r(tx, "pools", key),
+            pool_key: key.to_owned(),
+            harness_key: harness_key.to_owned(),
+            label: label.to_owned(),
+            account_count: accounts,
+        });
+    }
+
     use AccountLifecycleStatus::{
         AccountStatusActive as Active, AccountStatusCooldown as Cooldown,
     };
-    account(
-        tx,
-        "codex",
-        "north",
-        "North",
-        POOL_CODEX_ATLAS,
-        Active,
-        0.38,
-        None,
-    );
-    account(
-        tx,
-        "codex",
-        "team",
-        "Team",
-        POOL_CODEX_ATLAS,
-        Active,
-        0.62,
-        None,
-    );
-    account(
-        tx,
-        "codex",
-        "studio",
-        "Studio",
-        POOL_CODEX_ATLAS,
-        Cooldown,
-        1.0,
-        Some(at(13, 0)),
-    );
-    account(
-        tx,
-        "claude",
-        "team",
-        "Team",
-        POOL_CLAUDE,
-        Active,
-        0.20,
-        None,
-    );
-    account(
-        tx,
-        "claude",
-        "personal",
-        "Personal",
-        POOL_CLAUDE,
-        Active,
-        0.45,
-        None,
-    );
-    account(
-        tx,
-        "antigravity",
-        "main",
-        "Main",
-        POOL_ANTIGRAVITY,
-        Active,
-        0.10,
-        None,
-    );
-    account(
-        tx,
-        HARNESS_LOCAL_V1,
-        "studio-gpu",
-        "Studio GPU",
-        POOL_STUDIO_GPU,
-        Active,
-        0.0,
-        None,
-    );
-    let gpu = account_entity_key(HARNESS_LOCAL_V1, "studio-gpu");
-    if let Some(mut record) = tx.get::<v1::Account>(&gpu).cloned() {
-        record.slots_used = Some(3);
-        record.slots_total = Some(4);
-        record.cache_rate = Some(0.89);
-        tx.put(record);
+    let accounts = [
+        (
+            ACCOUNT_CLAUDE_TEAM,
+            HARNESS_CLAUDE,
+            POOL_CLAUDE,
+            "Team",
+            Active,
+            None,
+            None,
+            None,
+        ),
+        (
+            ACCOUNT_CLAUDE_MAX,
+            HARNESS_CLAUDE,
+            POOL_CLAUDE,
+            "Max",
+            Active,
+            None,
+            None,
+            None,
+        ),
+        (
+            ACCOUNT_NORTH,
+            HARNESS_CODEX,
+            POOL_CODEX_ATLAS,
+            "North",
+            Active,
+            None,
+            None,
+            None,
+        ),
+        (
+            ACCOUNT_CODEX_TEAM,
+            HARNESS_CODEX,
+            POOL_CODEX_ATLAS,
+            "Team",
+            Active,
+            None,
+            None,
+            None,
+        ),
+        (
+            ACCOUNT_CODEX_STUDIO,
+            HARNESS_CODEX,
+            POOL_CODEX_ATLAS,
+            "Studio",
+            Cooldown,
+            Some(at(13, 12)),
+            None,
+            None,
+        ),
+        (
+            ACCOUNT_ANTIGRAVITY_MAIN,
+            HARNESS_ANTIGRAVITY,
+            POOL_ANTIGRAVITY,
+            "Main",
+            Active,
+            None,
+            None,
+            None,
+        ),
+        (
+            ACCOUNT_STUDIO_GPU,
+            HARNESS_LOCAL_V1,
+            POOL_STUDIO_GPU,
+            "Studio GPU",
+            Active,
+            None,
+            Some((3u64, 4u64)),
+            Some(0.89),
+        ),
+    ];
+    for (key, harness_key, pool, label, status, resets, slots, cache) in accounts {
+        tx.put(v1::Account {
+            r#ref: r(tx, "accounts", key),
+            harness_key: harness_key.to_owned(),
+            label: label.to_owned(),
+            health: Some(AccountHealth::Healthy as i32),
+            resets_at: resets.map(ts),
+            slots_used: slots.map(|s| s.0),
+            slots_total: slots.map(|s| s.1),
+            cache_rate: cache,
+            measured_at: Some(ts(epoch_time())),
+            quotas_ref: r(tx, "quotas", key),
+            status: Some(status as i32),
+            pending_status: None,
+        });
+        tx.internal().accounts.insert(
+            key.to_owned(),
+            AccountMeta {
+                pool_key: pool.to_owned(),
+                aimd_window: DEFAULT_ACCOUNT_CAPACITY,
+                aimd_capacity: DEFAULT_ACCOUNT_CAPACITY,
+                ..Default::default()
+            },
+        );
     }
     for (harness_key, count) in [
-        ("codex", 3),
-        ("claude", 2),
-        ("antigravity", 1),
+        (HARNESS_CLAUDE, 2),
+        (HARNESS_CODEX, 3),
+        (HARNESS_ANTIGRAVITY, 1),
         (HARNESS_LOCAL_V1, 1),
     ] {
         if let Some(mut record) = tx.get::<v1::Harness>(harness_key).cloned() {
@@ -998,392 +1386,124 @@ fn seed_routing(tx: &mut Tx, local: &str) {
             tx.put(record);
         }
     }
+    for (key, used, resets) in [
+        (ACCOUNT_NORTH, 0.38, at(14, 0)),
+        (ACCOUNT_CODEX_TEAM, 0.62, at(13, 30)),
+        (ACCOUNT_CODEX_STUDIO, 1.0, at(13, 12)),
+        (ACCOUNT_CLAUDE_TEAM, 0.41, at(15, 0)),
+        (ACCOUNT_CLAUDE_MAX, 0.12, at(15, 0)),
+    ] {
+        let id = format!("quota-{key}-5h");
+        tx.put(v1::QuotaWindow {
+            r#ref: r(tx, "quotas", &id),
+            account_key: key.to_owned(),
+            window_key: "five_hour".to_owned(),
+            used_fraction: used,
+            resets_at: Some(ts(resets)),
+            measured_at: Some(ts(epoch_time())),
+        });
+    }
 
     let north = [
-        AGENT_LOCATION_STREAM,
-        AGENT_CLIENT,
+        AGENT_MAP_VIEW,
         AGENT_EVENTS,
-        AGENT_QUALITY,
-        AGENT_OFFLINE_SUITE,
-        "agent-atlas-000",
-        "agent-atlas-001",
+        "agent-w001",
+        "agent-w002",
+        "agent-w003",
+        "agent-w004",
+        "agent-w005",
+        "agent-w006",
     ];
     let team = [
-        AGENT_COORDINATOR,
-        AGENT_PR_WATCH,
-        AGENT_REPLAY_TESTS,
+        AGENT_QUALITY,
+        AGENT_OFFLINE_SUITE,
         AGENT_ANDROID_TESTS,
-        AGENT_IOS_TESTS,
-        "agent-atlas-002",
+        "agent-w007",
+        "agent-w008",
+        "agent-w009",
     ];
-    for (index, agent_id) in north.iter().enumerate() {
-        pin(tx, agent_id, "north", 1);
-        route_event(
-            tx,
-            &format!("route-event-north-{index:02}"),
-            agent_id,
-            1,
+    for agent_id in north {
+        let generation = if agent_id == AGENT_MAP_VIEW { 2 } else { 1 };
+        pin(tx, agent_id, codex_route(), ACCOUNT_NORTH, generation);
+    }
+    for agent_id in team {
+        pin(tx, agent_id, codex_route(), ACCOUNT_CODEX_TEAM, 1);
+    }
+    for agent_id in [AGENT_COORDINATOR, AGENT_LOCATION_STREAM] {
+        pin(tx, agent_id, claude_route(), ACCOUNT_CLAUDE_TEAM, 1);
+    }
+    for (id, generation, kind, from, to, cause, when) in [
+        (
+            "route-map-view-1",
+            1u64,
             RouteEventKind::Pinned,
             None,
-            "north",
+            ACCOUNT_CODEX_STUDIO,
             None,
-            at(9, 0),
-        );
+            at(9, 58),
+        ),
+        (
+            "route-map-view-2",
+            2,
+            RouteEventKind::Rollover,
+            Some(ACCOUNT_CODEX_STUDIO),
+            ACCOUNT_NORTH,
+            Some(ErrorClass::MacroQuotaExhausted),
+            at(10, 42),
+        ),
+    ] {
+        tx.put(v1::RouteEvent {
+            r#ref: r(tx, "route_events", id),
+            agent_id: AGENT_MAP_VIEW.to_owned(),
+            pin_generation: generation,
+            kind: Some(kind as i32),
+            from_route: from.map(|_| codex_route()),
+            to_route: Some(codex_route()),
+            from_account_key: from.unwrap_or_default().to_owned(),
+            to_account_key: to.to_owned(),
+            cause: cause.map(|c| c as i32),
+            reason_code: if cause.is_some() {
+                "five_hour_cap".to_owned()
+            } else {
+                "spawn".to_owned()
+            },
+            occurred_at: Some(ts(when)),
+        });
     }
-    for (index, agent_id) in team.iter().enumerate() {
-        pin(tx, agent_id, "team", 1);
-        route_event(
-            tx,
-            &format!("route-event-team-{index:02}"),
-            agent_id,
-            1,
-            RouteEventKind::Pinned,
-            None,
-            "team",
-            None,
-            at(9, 0),
-        );
-    }
-    route_event(
-        tx,
-        "route-event-map-view-01",
-        AGENT_MAP_VIEW,
-        1,
-        RouteEventKind::Pinned,
-        None,
-        "studio",
-        None,
-        at(9, 5),
-    );
-    pin(tx, AGENT_MAP_VIEW, "north", 2);
-    route_event(
-        tx,
-        "route-event-map-view-02",
-        AGENT_MAP_VIEW,
-        2,
-        RouteEventKind::Rollover,
-        Some("studio"),
-        "north",
-        Some(ErrorClass::MacroQuotaExhausted),
-        at(10, 42),
-    );
 
-    tx.put(v1::Role {
-        r#ref: r(tx, "roles", ROLE_RESEARCHER),
-        role_key: ROLE_RESEARCHER.to_owned(),
-        label: "Researcher".to_owned(),
-        config_ref: None,
-    });
-    let chain_id = format!("chain-{POLICY_RESEARCHER}");
     tx.put(v1::FallbackPolicy {
-        r#ref: r(tx, "policies", POLICY_RESEARCHER),
-        scope: Some(v1::fallback_policy::Scope::RoleKey(
-            ROLE_RESEARCHER.to_owned(),
+        r#ref: r(tx, "policies", POLICY_CODEX_POOL),
+        scope: Some(v1::fallback_policy::Scope::PoolKey(
+            POOL_CODEX_ATLAS.to_owned(),
         )),
-        primary: Some(route(
-            local,
-            "claude",
-            "claude-opus",
-            POOL_CLAUDE,
-            RouteExecutionMode::LocalExecution,
-        )),
+        primary: Some(codex_route()),
         chain: Some(v1::FallbackChain {
-            r#ref: r(tx, "fallback_chains", &chain_id),
-            entry_count: 3,
+            r#ref: r(tx, "fallback_chains", "chain-codex-pool"),
+            entry_count: 0,
         }),
         trigger: Some(v1::FallbackTrigger {
             on_macro_quota: true,
-            on_provider_outage_after_secs: Some(300),
-            on_model_error: true,
-            on_offline_use_local: true,
+            on_provider_outage_after_secs: None,
+            on_model_error: false,
+            on_offline_use_local: false,
         }),
         failback: Some(v1::FailbackPolicy::FailbackNewAgentsImmediately as i32),
     });
-    let entries = [
-        route(
-            local,
-            "codex",
-            "gpt-5",
-            POOL_CODEX_ATLAS,
-            RouteExecutionMode::LocalExecution,
-        ),
-        route(
-            local,
-            "antigravity",
-            "neon",
-            POOL_ANTIGRAVITY,
-            RouteExecutionMode::LocalExecution,
-        ),
-        route(
-            ENV_STUDIO,
-            HARNESS_LOCAL_V1,
-            MODEL_QWEN,
-            POOL_STUDIO_GPU,
-            RouteExecutionMode::RemoteInferenceLocalExecution,
-        ),
-    ];
-    for (index, target) in entries.into_iter().enumerate() {
-        let ordinal = index as u64 + 1;
-        tx.put(v1::FallbackEntry {
-            r#ref: r(tx, "fallback_entries", &format!("{chain_id}/{ordinal:06}")),
-            ordinal,
-            route: Some(target),
-            trigger_override: None,
+    for (key, label) in [
+        ("coordinator", "Coordinator"),
+        ("lead", "Lead"),
+        ("worker", "Worker"),
+        ("reviewer", "Reviewer"),
+        ("watcher", "Watcher"),
+        (ROLE_PROBE, "Probe"),
+    ] {
+        tx.put(v1::Role {
+            r#ref: r(tx, "roles", key),
+            role_key: key.to_owned(),
+            label: label.to_owned(),
+            config_ref: r(tx, "role_configs", key),
         });
     }
-}
-
-fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    let passed = |head: &str| {
-        Some(Attestation {
-            head_sha: head.to_owned(),
-            baseline_id: "baseline-main".to_owned(),
-            passed: Some(true),
-        })
-    };
-    plan_node(
-        tx,
-        SEAM_POSITION_EVENT,
-        PlanNodeKind::Seam,
-        AGENT_EVENTS,
-        true,
-        None,
-        0,
-        None,
-    );
-    plan_node(
-        tx,
-        LANE_MAP_VIEW,
-        PlanNodeKind::Lane,
-        AGENT_MAP_VIEW,
-        false,
-        Some(HEAD_248),
-        2,
-        passed(HEAD_248),
-    );
-    plan_node(
-        tx,
-        LANE_LOCATION_STREAM,
-        PlanNodeKind::Lane,
-        AGENT_LOCATION_STREAM,
-        false,
-        None,
-        0,
-        None,
-    );
-    plan_node(
-        tx,
-        HOTFIX_FALLBACK_MARKER,
-        PlanNodeKind::Hotfix,
-        AGENT_CLIENT,
-        false,
-        None,
-        0,
-        None,
-    );
-    plan_node(
-        tx,
-        BUILD_MOBILE_BUNDLE,
-        PlanNodeKind::Build,
-        AGENT_QUALITY,
-        false,
-        None,
-        0,
-        None,
-    );
-    plan_node(
-        tx,
-        REVIEW_ROUTE_REPLAY,
-        PlanNodeKind::Review,
-        AGENT_ROUTE_REPLAY,
-        true,
-        None,
-        0,
-        None,
-    );
-    plan_node(
-        tx,
-        DECISION_REFRESH_INTERVAL,
-        PlanNodeKind::Decision,
-        AGENT_LOCATION_STREAM,
-        false,
-        None,
-        0,
-        None,
-    );
-    tx.internal()
-        .review_slots
-        .insert(format!("slot-{LANE_MAP_VIEW}"), 2);
-    edge(tx, SEAM_POSITION_EVENT, LANE_MAP_VIEW);
-    edge(tx, SEAM_POSITION_EVENT, LANE_LOCATION_STREAM);
-    edge(tx, LANE_MAP_VIEW, BUILD_MOBILE_BUNDLE);
-    edge(tx, DECISION_REFRESH_INTERVAL, LANE_LOCATION_STREAM);
-
-    tx.put(v1::FileLock {
-        r#ref: r(tx, "file_locks", "atlas-app:src/delivery/stream.rs"),
-        repo_id: "atlas-app".to_owned(),
-        canonical_path: "src/delivery/stream.rs".to_owned(),
-        holder_lane_id: LANE_LOCATION_STREAM.to_owned(),
-        ownership_version: 1,
-        grant_ref: r(tx, "grants", "grant-location-stream"),
-        acquired_at: Some(ts(at(9, 40))),
-    });
-
-    let review = format!("review-{LANE_MAP_VIEW}-2");
-    use v1::{FollowUpKind, Severity};
-    finding(
-        tx,
-        FINDING_RECONNECT_TIMER,
-        LANE_MAP_VIEW,
-        Some(FollowUpKind::CorrectnessEdge),
-        None,
-        "Guard reconnect timer against double-schedule on rapid flap",
-        &review,
-        "src/delivery/map.rs#L87-L89",
-    );
-    finding(
-        tx,
-        FINDING_REPLAY_GPS,
-        LANE_MAP_VIEW,
-        Some(FollowUpKind::TestGap),
-        None,
-        "Add replay test for out-of-order GPS batch after reconnect",
-        &review,
-        "tests/replay.rs#L184",
-    );
-    finding(
-        tx,
-        FINDING_STREAM_CONFLICT,
-        LANE_LOCATION_STREAM,
-        None,
-        Some(Severity::P0),
-        "Stream file conflict",
-        "review-lane-location-stream-1",
-        "src/delivery/stream.rs",
-    );
-    finding(
-        tx,
-        FINDING_RETRY_MARKER,
-        LANE_LOCATION_STREAM,
-        None,
-        Some(Severity::P1),
-        "Retry loses last marker",
-        "review-lane-location-stream-1",
-        "src/delivery/retry.rs",
-    );
-    finding(
-        tx,
-        FINDING_LABEL_PRECISION,
-        LANE_LOCATION_STREAM,
-        None,
-        Some(Severity::P2),
-        "Map label precision",
-        "review-lane-location-stream-1",
-        "src/delivery/label.rs",
-    );
-
-    pull_request(
-        tx,
-        PR_248,
-        "atlas-app",
-        248,
-        LANE_MAP_VIEW,
-        "feat/live-map",
-        HEAD_248,
-        2,
-    );
-    for name in [
-        "build",
-        "lint",
-        "typecheck",
-        "unit",
-        "android",
-        "ios",
-        "e2e",
-    ] {
-        check(tx, PR_248, name, HEAD_248, CheckStatus::Success, None);
-    }
-    check(
-        tx,
-        PR_248,
-        "replay_keeps_marker",
-        HEAD_248,
-        CheckStatus::Failure,
-        Some("tests/replay.rs:184"),
-    );
-    pull_request(
-        tx,
-        PR_193,
-        "atlas-app",
-        193,
-        "lane-map-tiles",
-        "feat/map-tiles",
-        "c4e19a0",
-        1,
-    );
-    check(tx, PR_193, "build", "c4e19a0", CheckStatus::Success, None);
-    pull_request(
-        tx,
-        PR_251,
-        "atlas-app",
-        251,
-        "lane-offline-banner",
-        "feat/offline-banner",
-        "9f03b7e",
-        0,
-    );
-    for name in ["build", "unit"] {
-        check(tx, PR_251, name, "9f03b7e", CheckStatus::Success, None);
-    }
-    pull_request(
-        tx,
-        PR_92,
-        "beacon",
-        92,
-        "lane-usage-export",
-        "feat/usage-export",
-        "5d2a8e1",
-        0,
-    );
-    check(
-        tx,
-        PR_92,
-        "export::tests::preserves_local_day",
-        "5d2a8e1",
-        CheckStatus::Running,
-        Some("src/export.rs:216"),
-    );
-
-    tx.put(v1::MilestoneSummary {
-        r#ref: r(tx, "milestones", MILESTONE_01),
-        title: "Milestone 01".to_owned(),
-        boundary_node_id: MILESTONE_01.to_owned(),
-        archived_count: 18,
-        live_blocker_count: 0,
-        evidence_ref: r(tx, "archived_plan_nodes", MILESTONE_01),
-        compacted_at: Some(ts(at(9, 45))),
-    });
-    for ordinal in 0..18u64 {
-        let node_id = format!("milestone-01-node-{ordinal:02}");
-        let archived = v1::ArchivedNode {
-            r#ref: Some(tx.make_ref("archived_plan_nodes", &node_id, 3)),
-            milestone_id: MILESTONE_01.to_owned(),
-            node_id: node_id.clone(),
-            range_ordinal: ordinal,
-            final_revision: 3,
-            kind: Some(PlanNodeKind::Lane as i32),
-            reviewed_sha: format!("a{ordinal:06x}"),
-            evidence_ref: r(tx, "evidence", &node_id),
-        };
-        tx.sql
-            .execute(
-                "INSERT OR IGNORE INTO archived_plan_nodes (mission_id, node_id, milestone_id, range_ordinal, final_revision, body, archived_cursor)
-                 VALUES (?1, ?2, ?3, ?4, 3, ?5, ?6)",
-                params![MISSION_LIVE_COURIER, node_id, MILESTONE_01, ordinal as i64, archived.encode_to_vec(), tx.next_cursor as i64],
-            )
-            .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
-    }
-    Ok(())
 }
 
 impl DaemonState {

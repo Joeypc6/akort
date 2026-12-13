@@ -1,0 +1,2263 @@
+//! High-performance 120fps left-to-right Agent Tree: culled canvas, LOD cards, zero-reflow L4 tray, cached minimap and outline mode.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::LazyLock;
+
+use gpui::{
+    AnyElement, BorderStyle, Bounds, ClickEvent, Context, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, outline, point, px, relative,
+    size,
+};
+use parking_lot::Mutex;
+
+use crate::components;
+use crate::layout::{LayoutMode, LayoutRects, Rect};
+use crate::perf::{
+    Camera, Lod, MINIMAP_BUCKETS_MAX, MinimapCache, TreeLayout, TreeMetrics, TreeNodeInput,
+    VisibleSet, cull, edge_curve, layout_tree, lod_for_zoom, rect_outline,
+};
+use crate::session::{
+    DensityMode, DesktopSession, DetailsSubView, PanelTab, PopoutSurface, WindowKey,
+};
+use crate::theme::{self, AgentState, Token};
+use crate::v1;
+use crate::views::{local, placed};
+
+pub const DOT_PITCH: f32 = 20.0;
+pub const TRAY_H: f32 = 28.0;
+pub const TRAY_MIN_ZOOM: f32 = 0.6;
+pub const TRAY_FULL_ZOOM: f32 = 1.0;
+pub const DECK_OFFSETS: [f32; 2] = [4.0, 8.0];
+pub const COMPACT_OUTLINE_WIDTH: f32 = 540.0;
+const MINIMAP_MARGIN: f32 = 12.0;
+const MINIMAP_PAD: f32 = 8.0;
+const ZOOM_STEP: f32 = 1.25;
+const ZOOM_MIN: f32 = 0.1;
+const ZOOM_MAX: f32 = 4.0;
+const MAX_VISIBLE_LAPTOP: usize = 8;
+const MAX_VISIBLE_WIDE: usize = 18;
+const FOLD_THRESHOLD: usize = 16;
+
+static TREE_CACHE: LazyLock<Mutex<TreeCache>> = LazyLock::new(|| Mutex::new(TreeCache::default()));
+static DRAG_STATE: LazyLock<Mutex<DragState>> = LazyLock::new(|| Mutex::new(DragState::None));
+
+#[derive(Debug, Clone, Copy, Default)]
+enum DragState {
+    #[default]
+    None,
+    Canvas {
+        start_mouse: (f32, f32),
+        start_pan: (f32, f32),
+    },
+    Minimap,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrayGeometry {
+    pub rect: Rect,
+    pub flipped_above: bool,
+    pub compact: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayActionKind {
+    Open,
+    Split,
+    Todos,
+    Focus,
+    Logs,
+    Pause,
+    Kill,
+    Stop,
+    StopSubtree,
+    More,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayAction {
+    pub kind: TrayActionKind,
+    pub label: &'static str,
+    pub danger: bool,
+    pub separator_before: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeStyle {
+    pub color: Token,
+    pub width: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeNavDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeTopology {
+    pub nodes: Vec<TreeNodeInput>,
+    pub folded_deck_counts: HashMap<String, usize>,
+    pub total_agents: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TopologyKey {
+    mission_id: String,
+    focused_subtree: Option<String>,
+    expanded_folded: bool,
+    metrics: TreeMetrics,
+    mode: LayoutMode,
+    density: DensityMode,
+    snapshot_revision: u64,
+    topology_hash: u64,
+}
+
+#[derive(Debug)]
+pub struct TreeCache {
+    key: Option<TopologyKey>,
+    pub topology_revision: u64,
+    pub state_revision: u64,
+    state_hash: u64,
+    pub layout: TreeLayout,
+    pub folded_deck_counts: HashMap<String, usize>,
+    pub total_agents: usize,
+    pub minimap: MinimapCache,
+}
+
+impl Default for TreeCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            topology_revision: 0,
+            state_revision: 0,
+            state_hash: 0,
+            layout: layout_tree(&[], TreeMetrics::DENSE),
+            folded_deck_counts: HashMap::new(),
+            total_agents: 0,
+            minimap: MinimapCache::default(),
+        }
+    }
+}
+
+impl TreeCache {
+    /// Syncs layout and minimap only when topology or agent states change; camera and hover are O(1) no-ops.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_from_snapshot(
+        &mut self,
+        mission_id: &str,
+        root_id: &str,
+        agents: &BTreeMap<String, v1::Agent>,
+        snapshot_revision: u64,
+        focused_subtree: Option<&str>,
+        expanded_folded: bool,
+        selected_id: Option<&str>,
+        mode: LayoutMode,
+        density: DensityMode,
+        metrics: TreeMetrics,
+    ) {
+        if let Some(key) = &self.key
+            && key.mission_id == mission_id
+            && key.snapshot_revision == snapshot_revision
+            && key.focused_subtree.as_deref() == focused_subtree
+            && key.expanded_folded == expanded_folded
+            && key.metrics == metrics
+            && key.mode == mode
+            && key.density == density
+            && selected_id.is_none_or(|id| self.layout.card(id).is_some() || expanded_folded)
+        {
+            return;
+        }
+
+        let topo = build_topology(
+            agents,
+            root_id,
+            focused_subtree,
+            expanded_folded,
+            selected_id,
+            mode,
+            density,
+        );
+        let topo_hash = hash_topology(&topo.nodes, &topo.folded_deck_counts, metrics);
+        let state_hash = hash_states(&topo.nodes);
+        let topology_changed = self.key.as_ref().is_none_or(|k| {
+            k.topology_hash != topo_hash
+                || k.metrics != metrics
+                || k.expanded_folded != expanded_folded
+                || k.focused_subtree.as_deref() != focused_subtree
+                || k.mission_id != mission_id
+        });
+        let state_changed = self.state_hash != state_hash;
+
+        if topology_changed {
+            self.topology_revision += 1;
+            if state_changed || self.state_revision == 0 {
+                self.state_revision += 1;
+            }
+            self.layout = layout_tree(&topo.nodes, metrics);
+            self.folded_deck_counts = topo.folded_deck_counts;
+            self.total_agents = topo.total_agents;
+            self.state_hash = state_hash;
+            self.minimap
+                .sync(&self.layout, self.topology_revision, self.state_revision);
+        } else if state_changed {
+            self.state_revision += 1;
+            if self.layout.cards.len() == topo.nodes.len()
+                && self
+                    .layout
+                    .cards
+                    .iter()
+                    .zip(&topo.nodes)
+                    .all(|(c, n)| c.id == n.id)
+            {
+                for (card, node) in self.layout.cards.iter_mut().zip(&topo.nodes) {
+                    card.state = node.state;
+                }
+            } else {
+                let states: HashMap<&str, AgentState> = topo
+                    .nodes
+                    .iter()
+                    .map(|n| (n.id.as_str(), n.state))
+                    .collect();
+                for card in &mut self.layout.cards {
+                    if let Some(&state) = states.get(card.id.as_str()) {
+                        card.state = state;
+                    }
+                }
+            }
+            self.state_hash = state_hash;
+            self.minimap
+                .sync(&self.layout, self.topology_revision, self.state_revision);
+        }
+
+        self.key = Some(TopologyKey {
+            mission_id: mission_id.to_owned(),
+            focused_subtree: focused_subtree.map(str::to_owned),
+            expanded_folded,
+            metrics,
+            mode,
+            density,
+            snapshot_revision,
+            topology_hash: topo_hash,
+        });
+    }
+}
+
+pub fn metrics_for_layout(layout: &LayoutRects, density: DensityMode) -> TreeMetrics {
+    match layout.mode {
+        LayoutMode::Portrait => TreeMetrics::PORTRAIT,
+        LayoutMode::Wide => TreeMetrics::WIDE,
+        LayoutMode::Laptop | LayoutMode::Expanded => match density {
+            DensityMode::Guided => TreeMetrics::GUIDED,
+            DensityMode::Dense => TreeMetrics::DENSE,
+        },
+    }
+}
+
+pub fn minimap_size(layout: &LayoutRects) -> (f32, f32) {
+    match layout.mode {
+        LayoutMode::Wide => (206.0, 150.0),
+        LayoutMode::Portrait => (160.0, 100.0),
+        LayoutMode::Laptop | LayoutMode::Expanded => (156.0, 116.0),
+    }
+}
+
+pub fn minimap_rect(viewport: Rect, layout: &LayoutRects) -> Rect {
+    let (w, h) = minimap_size(layout);
+    Rect::new(
+        (viewport.w - w - MINIMAP_MARGIN).max(MINIMAP_MARGIN),
+        (viewport.h - h - MINIMAP_MARGIN).max(MINIMAP_MARGIN),
+        w,
+        h,
+    )
+}
+
+pub fn use_outline_mode(outline_toggle: bool, layout: &LayoutRects) -> bool {
+    outline_toggle || layout.panel_body.w < COMPACT_OUTLINE_WIDTH
+}
+
+pub fn board_inset(layout: &LayoutRects, density: DensityMode) -> (f32, f32) {
+    match layout.mode {
+        LayoutMode::Wide => (81.0, 32.0),
+        LayoutMode::Portrait => (36.0, 28.0),
+        LayoutMode::Laptop | LayoutMode::Expanded => match density {
+            DensityMode::Dense => (10.0, 24.0),
+            DensityMode::Guided => (24.0, 32.0),
+        },
+    }
+}
+
+pub fn camera_for_session(session: &DesktopSession, layout: &LayoutRects) -> Camera {
+    let (ix, iy) = board_inset(layout, session.density);
+    Camera {
+        pan: (session.tree_pan.0 - ix, session.tree_pan.1 - iy),
+        zoom: session.tree_zoom.clamp(ZOOM_MIN, ZOOM_MAX),
+    }
+}
+
+pub fn write_camera_to_session(session: &mut DesktopSession, layout: &LayoutRects, camera: Camera) {
+    let (ix, iy) = board_inset(layout, session.density);
+    session.tree_pan = (camera.pan.0 + ix, camera.pan.1 + iy);
+    session.tree_zoom = camera.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+}
+
+pub fn fit_camera(world: Rect, viewport_w: f32, viewport_h: f32, padding: f32) -> Camera {
+    if world.w <= 0.0 || world.h <= 0.0 || viewport_w <= 0.0 || viewport_h <= 0.0 {
+        return Camera::default();
+    }
+    let avail_w = (viewport_w - padding * 2.0).max(64.0);
+    let avail_h = (viewport_h - padding * 2.0).max(64.0);
+    let zoom = (avail_w / world.w).min(avail_h / world.h).clamp(0.25, 1.0);
+    let screen_w = world.w * zoom;
+    let screen_h = world.h * zoom;
+    let margin_x = (viewport_w - screen_w) / 2.0;
+    let margin_y = (viewport_h - screen_h) / 2.0;
+    Camera {
+        pan: (world.x - margin_x / zoom, world.y - margin_y / zoom),
+        zoom,
+    }
+}
+
+/// Computes the screen-space L4 tray rect attached to a projected card with 0px gap, flipping above at viewport bottom.
+pub fn tray_geometry(card_screen: Rect, viewport_h: f32, zoom: f32) -> Option<TrayGeometry> {
+    if zoom < TRAY_MIN_ZOOM {
+        return None;
+    }
+    let y_below = card_screen.bottom();
+    let (y, flipped_above) = if y_below + TRAY_H <= viewport_h {
+        (y_below, false)
+    } else {
+        ((card_screen.y - TRAY_H).max(0.0), true)
+    };
+    let compact = zoom < TRAY_FULL_ZOOM || card_screen.w < 200.0;
+    Some(TrayGeometry {
+        rect: Rect::new(card_screen.x, y, card_screen.w, TRAY_H),
+        flipped_above,
+        compact,
+    })
+}
+
+pub fn tray_actions(role_key: &str, state: AgentState, compact: bool) -> Vec<TrayAction> {
+    let act = |kind, label, danger, separator_before| TrayAction {
+        kind,
+        label,
+        danger,
+        separator_before,
+    };
+    if role_key == "watcher" {
+        return if compact {
+            vec![
+                act(TrayActionKind::Logs, "Logs", false, false),
+                act(TrayActionKind::Pause, "Pause", false, false),
+                act(TrayActionKind::More, "⋯", false, false),
+            ]
+        } else {
+            vec![
+                act(TrayActionKind::Logs, "Logs", false, false),
+                act(TrayActionKind::Pause, "Pause", false, false),
+                act(TrayActionKind::Kill, "Kill", true, false),
+                act(TrayActionKind::More, "⋯", false, false),
+            ]
+        };
+    }
+    if (role_key == "lead" && state == AgentState::Waiting) || role_key == "coordinator" {
+        return if compact {
+            vec![
+                act(TrayActionKind::Open, "Open", false, false),
+                act(TrayActionKind::Focus, "Focus", false, false),
+                act(TrayActionKind::More, "⋯", false, false),
+            ]
+        } else {
+            vec![
+                act(TrayActionKind::Open, "Open", false, false),
+                act(TrayActionKind::Focus, "Focus", false, false),
+                act(TrayActionKind::StopSubtree, "Stop subtree", true, true),
+                act(TrayActionKind::More, "⋯", false, false),
+            ]
+        };
+    }
+    if compact {
+        vec![
+            act(TrayActionKind::Open, "Open", false, false),
+            act(TrayActionKind::Split, "Split", false, false),
+            act(TrayActionKind::More, "⋯", false, false),
+            act(TrayActionKind::Stop, "Stop", true, true),
+        ]
+    } else {
+        vec![
+            act(TrayActionKind::Open, "Open", false, false),
+            act(TrayActionKind::Split, "Split", false, false),
+            act(TrayActionKind::Todos, "Todos", false, false),
+            act(TrayActionKind::More, "⋯", false, false),
+            act(TrayActionKind::Stop, "Stop", true, true),
+        ]
+    }
+}
+
+pub fn edge_style(child_state: AgentState, on_active_path: bool) -> EdgeStyle {
+    if on_active_path || child_state == AgentState::NeedsYou {
+        EdgeStyle {
+            color: theme::ACCENT,
+            width: 2.0,
+        }
+    } else if child_state == AgentState::Running {
+        EdgeStyle {
+            color: AgentState::Running.color(),
+            width: 1.5,
+        }
+    } else if child_state == AgentState::Done {
+        EdgeStyle {
+            color: AgentState::Done.color(),
+            width: 1.5,
+        }
+    } else {
+        EdgeStyle {
+            color: theme::EDGE_IDLE,
+            width: 2.0,
+        }
+    }
+}
+
+/// Projects culled cards into viewport-local screen rects; depends strictly on layout and camera, never hover.
+pub fn project_visible_cards(
+    layout: &TreeLayout,
+    visible: &VisibleSet,
+    camera: &Camera,
+) -> Vec<(usize, Rect)> {
+    visible
+        .cards
+        .iter()
+        .map(|&idx| {
+            let r = layout.cards[idx].rect;
+            let (sx, sy) = camera.world_to_screen((r.x, r.y));
+            (idx, Rect::new(sx, sy, r.w * camera.zoom, r.h * camera.zoom))
+        })
+        .collect()
+}
+
+pub fn deck_backing_rects(card_screen: Rect, zoom: f32) -> [Rect; 2] {
+    [
+        Rect::new(
+            card_screen.x + DECK_OFFSETS[1] * zoom,
+            card_screen.y + DECK_OFFSETS[1] * zoom,
+            card_screen.w,
+            card_screen.h,
+        ),
+        Rect::new(
+            card_screen.x + DECK_OFFSETS[0] * zoom,
+            card_screen.y + DECK_OFFSETS[0] * zoom,
+            card_screen.w,
+            card_screen.h,
+        ),
+    ]
+}
+
+pub fn navigate_tree(
+    layout: &TreeLayout,
+    current_id: Option<&str>,
+    dir: TreeNavDir,
+    outline_mode: bool,
+) -> Option<String> {
+    if layout.cards.is_empty() {
+        return None;
+    }
+    let Some(current_id) = current_id else {
+        return Some(layout.cards[0].id.clone());
+    };
+    let Some(current_idx) = layout.cards.iter().position(|c| c.id == current_id) else {
+        return Some(layout.cards[0].id.clone());
+    };
+    if outline_mode && matches!(dir, TreeNavDir::Up | TreeNavDir::Down) {
+        let order = preorder_indices(layout);
+        let pos = order.iter().position(|&i| i == current_idx)?;
+        let next_pos = match dir {
+            TreeNavDir::Up => pos.saturating_sub(1),
+            TreeNavDir::Down => (pos + 1).min(order.len() - 1),
+            _ => pos,
+        };
+        return Some(layout.cards[order[next_pos]].id.clone());
+    }
+    match dir {
+        TreeNavDir::Left => layout.cards[current_idx]
+            .parent
+            .map(|p| layout.cards[p].id.clone())
+            .or_else(|| Some(current_id.to_owned())),
+        TreeNavDir::Right => {
+            let mut children: Vec<usize> = layout
+                .cards
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.parent == Some(current_idx))
+                .map(|(i, _)| i)
+                .collect();
+            children.sort_by(|a, b| layout.cards[*a].rect.y.total_cmp(&layout.cards[*b].rect.y));
+            children
+                .first()
+                .map(|&c| layout.cards[c].id.clone())
+                .or_else(|| Some(current_id.to_owned()))
+        }
+        TreeNavDir::Up | TreeNavDir::Down => {
+            let parent = layout.cards[current_idx].parent;
+            let depth = layout.cards[current_idx].depth;
+            let mut peers: Vec<usize> = layout
+                .cards
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.parent == parent)
+                .map(|(i, _)| i)
+                .collect();
+            if peers.len() <= 1 {
+                peers = layout
+                    .cards
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.depth == depth)
+                    .map(|(i, _)| i)
+                    .collect();
+            }
+            peers.sort_by(|a, b| layout.cards[*a].rect.y.total_cmp(&layout.cards[*b].rect.y));
+            let pos = peers.iter().position(|&i| i == current_idx)?;
+            let next_pos = match dir {
+                TreeNavDir::Up => pos.saturating_sub(1),
+                TreeNavDir::Down => (pos + 1).min(peers.len() - 1),
+                _ => pos,
+            };
+            Some(layout.cards[peers[next_pos]].id.clone())
+        }
+    }
+}
+
+pub fn build_topology(
+    agents: &BTreeMap<String, v1::Agent>,
+    root_id: &str,
+    focused_subtree: Option<&str>,
+    expanded_folded: bool,
+    selected_id: Option<&str>,
+    mode: LayoutMode,
+    _density: DensityMode,
+) -> TreeTopology {
+    let Some(effective_root) = focused_subtree
+        .and_then(|id| agents.get_key_value(id).map(|(k, _)| k.as_str()))
+        .or_else(|| agents.get_key_value(root_id).map(|(k, _)| k.as_str()))
+    else {
+        return TreeTopology {
+            nodes: Vec::new(),
+            folded_deck_counts: HashMap::new(),
+            total_agents: 0,
+        };
+    };
+
+    let mut children_map: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, agent) in agents {
+        if let Some(parent) = agent.parent_id.as_deref()
+            && agents.contains_key(parent)
+        {
+            children_map.entry(parent).or_default().push(id.as_str());
+        }
+    }
+    for kids in children_map.values_mut() {
+        kids.sort_by_key(|id| agent_sort_key(id, &agents[*id]));
+    }
+
+    let mut reachable: Vec<&str> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    queue.push_back(effective_root);
+    visited.insert(effective_root);
+    while let Some(id) = queue.pop_front() {
+        reachable.push(id);
+        if let Some(kids) = children_map.get(id) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+
+    let total_agents = reachable.len();
+    let mut visible_ids: HashSet<&str> = HashSet::new();
+    let mut folded_deck_counts: HashMap<String, usize> = HashMap::new();
+
+    if expanded_folded || total_agents <= FOLD_THRESHOLD {
+        visible_ids.extend(reachable.iter().copied());
+    } else {
+        let cap = match mode {
+            LayoutMode::Wide => MAX_VISIBLE_WIDE,
+            _ => MAX_VISIBLE_LAPTOP,
+        };
+        insert_with_ancestors(
+            agents,
+            &visited,
+            &mut visible_ids,
+            effective_root,
+            effective_root,
+        );
+        for &id in &reachable {
+            let state = DesktopSession::agent_state(&agents[id]).unwrap_or(AgentState::Waiting);
+            if matches!(state, AgentState::NeedsYou | AgentState::Failed) {
+                insert_with_ancestors(agents, &visited, &mut visible_ids, effective_root, id);
+            }
+        }
+        if let Some(sel) =
+            selected_id.and_then(|s| agents.get_key_value(s).map(|(k, _)| k.as_str()))
+        {
+            insert_with_ancestors(agents, &visited, &mut visible_ids, effective_root, sel);
+        }
+        for &id in &reachable {
+            if visible_ids.len() >= cap {
+                break;
+            }
+            insert_with_ancestors(agents, &visited, &mut visible_ids, effective_root, id);
+        }
+        let folded_total = total_agents.saturating_sub(visible_ids.len());
+        if folded_total > 0 {
+            let host = if visible_ids.contains("agent-client") {
+                "agent-client"
+            } else {
+                reachable
+                    .iter()
+                    .copied()
+                    .find(|&id| {
+                        id != effective_root
+                            && visible_ids.contains(id)
+                            && children_map
+                                .get(id)
+                                .is_some_and(|kids| kids.iter().any(|k| !visible_ids.contains(k)))
+                    })
+                    .unwrap_or(effective_root)
+            };
+            folded_deck_counts.insert(host.to_owned(), folded_total);
+        }
+    }
+
+    let mut nodes = Vec::with_capacity(visible_ids.len());
+    for (order, &id) in reachable.iter().enumerate() {
+        if !visible_ids.contains(id) {
+            continue;
+        }
+        let agent = &agents[id];
+        let parent_id = if id == effective_root {
+            None
+        } else {
+            agent
+                .parent_id
+                .as_deref()
+                .filter(|p| visible_ids.contains(p))
+                .map(str::to_owned)
+        };
+        nodes.push(TreeNodeInput {
+            id: id.to_owned(),
+            parent_id,
+            order: order as u64,
+            state: DesktopSession::agent_state(agent).unwrap_or(AgentState::Waiting),
+        });
+    }
+
+    TreeTopology {
+        nodes,
+        folded_deck_counts,
+        total_agents,
+    }
+}
+
+fn insert_with_ancestors<'a>(
+    agents: &'a BTreeMap<String, v1::Agent>,
+    visited: &HashSet<&'a str>,
+    visible_ids: &mut HashSet<&'a str>,
+    effective_root: &str,
+    target: &'a str,
+) {
+    let mut cur = Some(target);
+    while let Some(id) = cur {
+        if !visited.contains(id) {
+            break;
+        }
+        visible_ids.insert(id);
+        if id == effective_root {
+            break;
+        }
+        cur = agents.get(id).and_then(|a| a.parent_id.as_deref());
+    }
+}
+
+fn agent_sort_key<'a>(id: &'a str, agent: &'a v1::Agent) -> (u8, u8, &'a str) {
+    let generated_worker = u8::from(id.starts_with("agent-w"));
+    let named_rank = match id {
+        "agent-coordinator" => 0,
+        "agent-location-stream" => 1,
+        "agent-client" => 2,
+        "agent-pr-watch" => 3,
+        "agent-events" => 4,
+        "agent-map-view" => 5,
+        "agent-replay-tests" => 6,
+        "agent-route-replay" => 7,
+        "agent-quality" => 8,
+        "agent-geo-fence" => 9,
+        "agent-tile-cache" => 10,
+        "agent-ping-schema" => 11,
+        "agent-offline-suite" => 12,
+        "agent-android-tests" => 13,
+        "agent-ios-tests" => 14,
+        _ => match DesktopSession::agent_state(agent).unwrap_or(AgentState::Waiting) {
+            AgentState::NeedsYou | AgentState::Failed => 20,
+            AgentState::Running => 21,
+            AgentState::Waiting => 22,
+            AgentState::Queued => 23,
+            AgentState::Done => 24,
+            AgentState::Stopped => 25,
+        },
+    };
+    (generated_worker, named_rank, id)
+}
+
+fn hash_topology(
+    nodes: &[TreeNodeInput],
+    folded_counts: &HashMap<String, usize>,
+    metrics: TreeMetrics,
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    metrics.card_w.to_bits().hash(&mut h);
+    metrics.card_h.to_bits().hash(&mut h);
+    metrics.column_pitch.to_bits().hash(&mut h);
+    metrics.sibling_pitch.to_bits().hash(&mut h);
+    nodes.len().hash(&mut h);
+    for n in nodes {
+        n.id.hash(&mut h);
+        n.parent_id.hash(&mut h);
+        n.order.hash(&mut h);
+    }
+    let mut folded: Vec<(&String, &usize)> = folded_counts.iter().collect();
+    folded.sort_by_key(|(k, _)| *k);
+    folded.hash(&mut h);
+    h.finish()
+}
+
+fn hash_states(nodes: &[TreeNodeInput]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for n in nodes {
+        n.id.hash(&mut h);
+        n.state.index().hash(&mut h);
+    }
+    h.finish()
+}
+
+fn preorder_indices(layout: &TreeLayout) -> Vec<usize> {
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); layout.cards.len()];
+    let mut roots = Vec::new();
+    for (idx, card) in layout.cards.iter().enumerate() {
+        match card.parent {
+            Some(p) => kids[p].push(idx),
+            None => roots.push(idx),
+        }
+    }
+    for list in &mut kids {
+        list.sort_by(|a, b| layout.cards[*a].rect.y.total_cmp(&layout.cards[*b].rect.y));
+    }
+    roots.sort_by(|a, b| layout.cards[*a].rect.y.total_cmp(&layout.cards[*b].rect.y));
+    let mut out = Vec::with_capacity(layout.cards.len());
+    let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+    while let Some(idx) = stack.pop() {
+        out.push(idx);
+        for &child in kids[idx].iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+fn active_ancestry(layout: &TreeLayout, target_id: Option<&str>) -> HashSet<usize> {
+    let mut set = HashSet::new();
+    let Some(target) = target_id.and_then(|id| layout.cards.iter().position(|c| c.id == id)) else {
+        return set;
+    };
+    let mut cur = Some(target);
+    while let Some(idx) = cur {
+        set.insert(idx);
+        cur = layout.cards[idx].parent;
+    }
+    set
+}
+
+struct AgentDisplay {
+    summary: String,
+    stage_chip: String,
+    metric: String,
+    progress: f32,
+}
+
+fn agent_display(agent_id: &str, agent: &v1::Agent, session: &DesktopSession) -> AgentDisplay {
+    let state = DesktopSession::agent_state(agent).unwrap_or(AgentState::Waiting);
+    let open_request = session
+        .snapshot
+        .requests
+        .values()
+        .find(|req| req.source_id == agent_id && req.resolution.is_none());
+
+    let summary = if let Some(req) = open_request {
+        match &req.body {
+            Some(v1::owner_request::Body::Decision(_)) if agent_id == "agent-location-stream" => {
+                "Pick refresh interval".to_owned()
+            }
+            Some(v1::owner_request::Body::Decision(d)) => d.question.clone(),
+            Some(v1::owner_request::Body::Approval(a)) => a.summary.clone(),
+            _ => "Awaiting owner input".to_owned(),
+        }
+    } else {
+        match agent_id {
+            "agent-coordinator" => "Wave 03 · 4/6 leads done".to_owned(),
+            "agent-location-stream" => "Pick refresh interval".to_owned(),
+            "agent-client" => "Backfill on reconnect".to_owned(),
+            "agent-map-view" => "Hold last known point".to_owned(),
+            "agent-events" => "Stream position deltas".to_owned(),
+            "agent-pr-watch" => "Watch 3 PRs · every 30m".to_owned(),
+            "agent-replay-tests" => "Queued on Studio pool".to_owned(),
+            "agent-route-replay" => "Verified replay markers".to_owned(),
+            "agent-quality" => "Cross-platform test matrix".to_owned(),
+            _ => match state {
+                AgentState::Running => "Executing active task".to_owned(),
+                AgentState::Waiting => "Waiting on children".to_owned(),
+                AgentState::NeedsYou => "Decision required".to_owned(),
+                AgentState::Queued => "Queued for slot".to_owned(),
+                AgentState::Done => "Completed checks".to_owned(),
+                AgentState::Failed => "Execution failed".to_owned(),
+                AgentState::Stopped => "Stopped by operator".to_owned(),
+            },
+        }
+    };
+
+    let stage_chip = match agent_id {
+        "agent-location-stream" => "Spec 2/3".to_owned(),
+        "agent-pr-watch" => "Watch".to_owned(),
+        "agent-route-replay" => "Verify 4/4".to_owned(),
+        _ => match agent.role_key.as_str() {
+            "watcher" => "Watch".to_owned(),
+            "reviewer" => "Review 2/2".to_owned(),
+            _ => match state {
+                AgentState::Done => "Build 4/4".to_owned(),
+                AgentState::Queued => "Build 0/4".to_owned(),
+                _ => "Build 3/4".to_owned(),
+            },
+        },
+    };
+
+    let metric = match agent_id {
+        "agent-coordinator" => "128k · 42m".to_owned(),
+        "agent-location-stream" => "14k · $0.24".to_owned(),
+        "agent-client" => "18k · 3 cmds".to_owned(),
+        "agent-map-view" => "8k · 2 cmds".to_owned(),
+        "agent-events" => "22k · $0.38".to_owned(),
+        "agent-pr-watch" => session
+            .snapshot
+            .prs
+            .get(&session.selected_pr_id)
+            .map_or_else(|| "b21a4dc".to_owned(), |pr| pr.head_sha.clone()),
+        "agent-replay-tests" => "0k · queued".to_owned(),
+        "agent-route-replay" => "11k · $0.19".to_owned(),
+        _ => format!("{}k · {}", 4 + (agent_id.len() % 19), agent.role_key),
+    };
+
+    let progress = match state {
+        AgentState::Done => 1.0,
+        AgentState::Running => 0.72,
+        AgentState::Waiting => 0.66,
+        AgentState::NeedsYou => 0.58,
+        AgentState::Queued => 0.12,
+        AgentState::Failed => 0.45,
+        AgentState::Stopped => 0.35,
+    };
+
+    AgentDisplay {
+        summary,
+        stage_chip,
+        metric,
+        progress,
+    }
+}
+
+fn wave_status_label(session: &DesktopSession) -> String {
+    let root_id = session.coordinator_agent_id();
+    let latest = session
+        .snapshot
+        .waves
+        .values()
+        .filter(|w| root_id.as_deref().is_none_or(|r| w.parent_id == r))
+        .max_by_key(|w| w.generation);
+    match latest {
+        Some(w) => {
+            let barrier = if w.wake_receipt.is_some() {
+                "Barrier met"
+            } else {
+                "Barrier armed"
+            };
+            format!(
+                "Wave {:02} · {}/{} leads done · {barrier}",
+                w.generation, w.finished_count, w.required_count
+            )
+        }
+        None => "Wave 01 · Ready".to_owned(),
+    }
+}
+
+fn machine_badge_label(session: &DesktopSession) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for agent in session.snapshot.agents.values() {
+        let env_id = agent.execution_environment_id.as_str();
+        if env_id.is_empty() || !seen.insert(env_id) {
+            continue;
+        }
+        let short = match env_id {
+            "env-local" => "Local".to_owned(),
+            other => session
+                .snapshot
+                .environments
+                .get(other)
+                .map_or_else(|| other.to_owned(), |e| e.name.clone()),
+        };
+        if !labels.contains(&short) {
+            labels.push(short);
+        }
+    }
+    if labels.is_empty() {
+        "Local".to_owned()
+    } else {
+        labels.sort_by_key(|l| if l == "Local" { 0 } else { 1 });
+        labels.join(" + ")
+    }
+}
+
+/// Fills `layout.panel` (36px L1 toolbar + L0 canvas or keyboard-navigable outline).
+pub fn render_tree(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let metrics = metrics_for_layout(layout, session.density);
+    let root_id = session.coordinator_agent_id().unwrap_or_default();
+    let (tree_layout, folded_counts, minimap_snapshot) = {
+        let mut cache = TREE_CACHE.lock();
+        cache.sync_from_snapshot(
+            &session.active_mission_id,
+            &root_id,
+            &session.snapshot.agents,
+            session.snapshot.revision,
+            session.tree_focused_subtree.as_deref(),
+            session.tree_expanded_folded,
+            session.selected_agent_id.as_deref(),
+            layout.mode,
+            session.density,
+            metrics,
+        );
+        (
+            cache.layout.clone(),
+            cache.folded_deck_counts.clone(),
+            cache.minimap.clone(),
+        )
+    };
+
+    let outline_active = use_outline_mode(session.tree_outline_mode, layout);
+    let toolbar_rect = local(layout.panel_toolbar, layout.panel);
+    let body_rect = local(layout.panel_body, layout.panel);
+
+    let toolbar = render_toolbar(session, layout, &tree_layout, outline_active, cx);
+    let body = if outline_active {
+        render_outline(session, layout, &tree_layout, &folded_counts, cx)
+    } else {
+        render_canvas(
+            session,
+            layout,
+            body_rect,
+            &tree_layout,
+            &folded_counts,
+            &minimap_snapshot,
+            cx,
+        )
+    };
+
+    let nav_layout = tree_layout.clone();
+    div()
+        .id("tree-panel-root")
+        .relative()
+        .size_full()
+        .bg(theme::BG)
+        .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+            let dir = match event.keystroke.key.as_str() {
+                "up" => Some(TreeNavDir::Up),
+                "down" => Some(TreeNavDir::Down),
+                "left" => Some(TreeNavDir::Left),
+                "right" => Some(TreeNavDir::Right),
+                "enter" => {
+                    if let Some(agent_id) = s.selected_agent_id.clone() {
+                        let key = WindowKey {
+                            mission_id: s.active_mission_id.clone(),
+                            surface: PopoutSurface::Agent,
+                            target_id: agent_id,
+                        };
+                        s.open_or_focus_popout(key, window, cx);
+                    }
+                    return;
+                }
+                _ => None,
+            };
+            if let Some(dir) = dir
+                && let Some(next_id) = navigate_tree(
+                    &nav_layout,
+                    s.selected_agent_id.as_deref(),
+                    dir,
+                    outline_active,
+                )
+            {
+                s.select_agent(Some(next_id), cx);
+            }
+        }))
+        .child(placed(toolbar_rect).child(toolbar))
+        .child(placed(body_rect).child(body))
+        .into_any_element()
+}
+
+fn render_toolbar(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    tree_layout: &TreeLayout,
+    outline_active: bool,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = layout.type_bump;
+    let body_w = layout.panel_body.w;
+    let body_h = layout.panel_body.h;
+    let world = tree_layout.world;
+    let layout_copy = *layout;
+    let focused_active = session.tree_focused_subtree.is_some();
+
+    let segmented = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(24.0))
+        .p(px(2.0))
+        .rounded(px(6.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .child(
+            div()
+                .id("tree-mode-canvas")
+                .flex()
+                .items_center()
+                .h_full()
+                .px(px(8.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
+                .bg(if !outline_active {
+                    theme::RAISED
+                } else {
+                    theme::PANEL
+                })
+                .text_color(if !outline_active {
+                    theme::INK
+                } else {
+                    theme::MUTED
+                })
+                .child("Canvas")
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                    s.tree_outline_mode = false;
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .id("tree-mode-outline")
+                .flex()
+                .items_center()
+                .h_full()
+                .px(px(8.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
+                .bg(if outline_active {
+                    theme::RAISED
+                } else {
+                    theme::PANEL
+                })
+                .text_color(if outline_active {
+                    theme::INK
+                } else {
+                    theme::MUTED
+                })
+                .child("Outline")
+                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                    s.tree_outline_mode = true;
+                    cx.notify();
+                })),
+        );
+
+    let focus_btn = toolbar_btn("tree-focus-subtree", "Focus subtree", focused_active, bump)
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            if s.tree_focused_subtree.is_some() {
+                s.tree_focused_subtree = None;
+            } else {
+                s.tree_focused_subtree = s.selected_agent_id.clone().or_else(|| {
+                    s.snapshot
+                        .agents
+                        .values()
+                        .find(|a| a.parent_id.is_some())
+                        .and_then(|a| a.r#ref.as_ref())
+                        .map(|r| r.id.clone())
+                });
+            }
+            s.tree_pan = (0.0, 0.0);
+            cx.notify();
+        }));
+
+    let fit_btn = toolbar_btn("tree-fit", "Fit", false, bump).on_click(cx.listener(
+        move |s, _: &ClickEvent, _, cx| {
+            let cam = fit_camera(world, body_w, body_h, 28.0);
+            write_camera_to_session(s, &layout_copy, cam);
+            cx.notify();
+        },
+    ));
+
+    let popout_btn = toolbar_btn("tree-popout", "Pop out", false, bump).on_click(cx.listener(
+        |s, _: &ClickEvent, window, cx| {
+            let key = WindowKey {
+                mission_id: s.active_mission_id.clone(),
+                surface: PopoutSurface::Tree,
+                target_id: s.active_mission_id.clone(),
+            };
+            s.open_or_focus_popout(key, window, cx);
+        },
+    ));
+
+    let wave_chip = div()
+        .flex()
+        .items_center()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::LINE)
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::MUTED,
+            wave_status_label(session),
+        ));
+
+    let machine_badge = div()
+        .flex()
+        .items_center()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .bg(theme::RAISED)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::BODY,
+            machine_badge_label(session),
+        ));
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .size_full()
+        .px(px(10.0))
+        .gap(px(8.0))
+        .bg(theme::NAV)
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(segmented)
+                .child(focus_btn)
+                .child(fit_btn)
+                .child(popout_btn),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .overflow_hidden()
+                .child(wave_chip)
+                .child(machine_badge),
+        )
+        .into_any_element()
+}
+
+fn toolbar_btn(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    bump: f32,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(24.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .border_1()
+        .bg(if active { theme::TINT } else { theme::PANEL })
+        .border_color(if active {
+            theme::PRIMARY
+        } else {
+            theme::CARD_EDGE
+        })
+        .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
+        .text_color(if active { theme::INK } else { theme::BODY })
+        .hover(|s| s.border_color(theme::HOVER_EDGE))
+        .child(label)
+}
+
+fn render_canvas(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    body_rect: Rect,
+    tree_layout: &TreeLayout,
+    folded_counts: &HashMap<String, usize>,
+    minimap: &MinimapCache,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let camera = camera_for_session(session, layout);
+    let visible = cull(tree_layout, &camera, body_rect.w, body_rect.h);
+    let lod = lod_for_zoom(camera.zoom);
+    let active_target = session
+        .hovered_agent_id
+        .as_deref()
+        .or(session.selected_agent_id.as_deref());
+    let ancestry = active_ancestry(tree_layout, active_target);
+    let projected = project_visible_cards(tree_layout, &visible, &camera);
+
+    let bg_edges: Vec<([(f32, f32); 4], EdgeStyle)> = visible
+        .edges
+        .iter()
+        .map(|&(p_idx, c_idx)| {
+            let a = camera.world_to_screen(tree_layout.cards[p_idx].right_mid());
+            let b = camera.world_to_screen(tree_layout.cards[c_idx].left_mid());
+            let curve = edge_curve(a, b);
+            let on_path = ancestry.contains(&p_idx) && ancestry.contains(&c_idx);
+            let style = edge_style(tree_layout.cards[c_idx].state, on_path);
+            (curve, style)
+        })
+        .collect();
+
+    let dot_camera = camera;
+    let backdrop = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            paint_dot_grid(bounds, dot_camera, window);
+            paint_edges(bounds, &bg_edges, window);
+        },
+    )
+    .size_full();
+
+    let mut card_layer = div().absolute().left(px(0.0)).top(px(0.0)).size_full();
+    let mut tray_anchor: Option<(String, Rect)> = None;
+    for (idx, screen_rect) in projected {
+        let card = &tree_layout.cards[idx];
+        let folded = folded_counts.get(&card.id).copied().unwrap_or(0);
+        if folded > 0 {
+            for backing in deck_backing_rects(screen_rect, camera.zoom) {
+                card_layer = card_layer.child(
+                    placed(backing)
+                        .rounded(px(8.0 * camera.zoom.clamp(0.5, 1.0)))
+                        .bg(theme::PANEL)
+                        .border_1()
+                        .border_color(theme::LINE),
+                );
+            }
+        }
+        let selected = session.selected_agent_id.as_deref() == Some(card.id.as_str());
+        let hovered = session.hovered_agent_id.as_deref() == Some(card.id.as_str());
+        if active_target == Some(card.id.as_str()) {
+            tray_anchor = Some((card.id.clone(), screen_rect));
+        }
+        card_layer = card_layer.child(render_card(
+            session,
+            layout,
+            &card.id,
+            card.state,
+            screen_rect,
+            lod,
+            selected,
+            hovered,
+            folded,
+            cx,
+        ));
+    }
+
+    let tray_overlay = tray_anchor.and_then(|(agent_id, card_rect)| {
+        let geom = tray_geometry(card_rect, body_rect.h, camera.zoom)?;
+        let agent = session.agent(&agent_id)?;
+        let state = DesktopSession::agent_state(agent).unwrap_or(AgentState::Waiting);
+        Some(render_hover_tray(
+            layout,
+            &agent_id,
+            &agent.role_key,
+            state,
+            geom,
+            cx,
+        ))
+    });
+
+    let mm_rect = minimap_rect(body_rect, layout);
+    let minimap_el = render_minimap(layout, body_rect, mm_rect, minimap, camera, cx);
+    let zoom_controls = render_zoom_controls(layout, body_rect, camera, cx);
+
+    let layout_scroll = *layout;
+    let panel_origin = (layout.panel_body.x, layout.panel_body.y);
+
+    let mut stage = div()
+        .id("tree-canvas-stage")
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .bg(theme::BG)
+        .on_scroll(cx.listener(move |s, event: &ScrollEvent, _, cx| {
+            let (dx, dy) = match event.delta {
+                ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+                ScrollDelta::Lines(l) => (l.x * 24.0, l.y * 24.0),
+            };
+            let mut cam = camera_for_session(s, &layout_scroll);
+            let local_cursor = (
+                f32::from(event.position.x) - panel_origin.0,
+                f32::from(event.position.y) - panel_origin.1,
+            );
+            if event.modifiers.shift || dx.abs() > dy.abs() {
+                cam.pan.0 -= dx / cam.zoom;
+                cam.pan.1 -= dy / cam.zoom;
+            } else if dy.abs() > f32::EPSILON {
+                let factor = (1.0 + dy * 0.0025).clamp(0.8, 1.25);
+                cam.zoom_at(local_cursor, cam.zoom * factor);
+            }
+            write_camera_to_session(s, &layout_scroll, cam);
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|s, event: &MouseDownEvent, _, _| {
+                *DRAG_STATE.lock() = DragState::Canvas {
+                    start_mouse: (f32::from(event.position.x), f32::from(event.position.y)),
+                    start_pan: s.tree_pan,
+                };
+            }),
+        )
+        .on_mouse_move(cx.listener(move |s, event: &MouseMoveEvent, _, cx| {
+            if !event.dragging() {
+                return;
+            }
+            let state = *DRAG_STATE.lock();
+            if let DragState::Canvas {
+                start_mouse,
+                start_pan,
+            } = state
+            {
+                let zoom = s.tree_zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+                let dx = f32::from(event.position.x) - start_mouse.0;
+                let dy = f32::from(event.position.y) - start_mouse.1;
+                s.tree_pan = (start_pan.0 - dx / zoom, start_pan.1 - dy / zoom);
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseUpEvent, _, _| {
+                *DRAG_STATE.lock() = DragState::None;
+            }),
+        )
+        .child(backdrop)
+        .child(card_layer);
+
+    if let Some(tray) = tray_overlay {
+        stage = stage.child(tray);
+    }
+
+    stage
+        .child(zoom_controls)
+        .child(minimap_el)
+        .into_any_element()
+}
+
+fn paint_dot_grid(bounds: Bounds<Pixels>, camera: Camera, window: &mut Window) {
+    let step = (DOT_PITCH * camera.zoom).max(DOT_PITCH);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let ox = (-camera.pan.0 * camera.zoom).rem_euclid(step);
+    let oy = (-camera.pan.1 * camera.zoom).rem_euclid(step);
+    let dot_size = size(px(1.5), px(1.5));
+    let mut y = oy;
+    while y < h {
+        let mut x = ox;
+        while x < w {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                    dot_size,
+                ),
+                theme::DOTS,
+            ));
+            x += step;
+        }
+        y += step;
+    }
+}
+
+fn paint_edges(
+    bounds: Bounds<Pixels>,
+    edges: &[([(f32, f32); 4], EdgeStyle)],
+    window: &mut Window,
+) {
+    if edges.is_empty() {
+        return;
+    }
+    let mut buckets: Vec<(Token, f32, PathBuilder)> = Vec::with_capacity(4);
+    let origin = bounds.origin;
+    let to_pt = |p: (f32, f32)| point(origin.x + px(p.0), origin.y + px(p.1));
+
+    for &(curve, style) in edges {
+        let builder = if let Some(entry) = buckets
+            .iter_mut()
+            .find(|(c, w, _)| *c == style.color && (*w - style.width).abs() < 0.01)
+        {
+            &mut entry.2
+        } else {
+            buckets.push((
+                style.color,
+                style.width,
+                PathBuilder::stroke(px(style.width)),
+            ));
+            &mut buckets.last_mut().expect("just pushed").2
+        };
+        builder.move_to(to_pt(curve[0]));
+        builder.cubic_bezier_to(to_pt(curve[3]), to_pt(curve[1]), to_pt(curve[2]));
+    }
+
+    for (color, _, builder) in buckets {
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_card(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    agent_id: &str,
+    state: AgentState,
+    rect: Rect,
+    lod: Lod,
+    selected: bool,
+    hovered: bool,
+    folded_count: usize,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = layout.type_bump;
+    let Some(agent) = session.agent(agent_id) else {
+        return div().into_any_element();
+    };
+    let display = agent_display(agent_id, agent, session);
+    let reconnecting = theme::reconnecting_overlay(state, agent.overlay.as_ref());
+    let attempt = agent.overlay.as_ref().map(|o| o.attempt);
+    let id_click = agent_id.to_owned();
+    let id_right = agent_id.to_owned();
+    let id_hover = agent_id.to_owned();
+
+    let mut card = placed(rect)
+        .id(SharedString::from(format!("tree-card-{agent_id}")))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                s.select_agent(Some(id_click.clone()), cx);
+                if event.click_count >= 2 {
+                    let key = WindowKey {
+                        mission_id: s.active_mission_id.clone(),
+                        surface: PopoutSurface::Agent,
+                        target_id: id_click.clone(),
+                    };
+                    s.open_or_focus_popout(key, window, cx);
+                }
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                s.open_context_menu(
+                    id_right.clone(),
+                    (f32::from(event.position.x), f32::from(event.position.y)),
+                    cx,
+                );
+            }),
+        )
+        .on_hover(cx.listener(move |s, is_hovered: &bool, _, cx| {
+            if *is_hovered {
+                s.hover_agent(Some(id_hover.clone()), cx);
+            } else if s.hovered_agent_id.as_deref() == Some(id_hover.as_str()) {
+                s.hover_agent(None, cx);
+            }
+        }));
+
+    card = if selected {
+        card.border_2().border_color(theme::FOCUS)
+    } else if hovered {
+        card.border_1().border_color(theme::HOVER_EDGE)
+    } else {
+        card.border_1().border_color(theme::CARD_EDGE)
+    };
+
+    let top_bar = div().w_full().h(px(2.0)).flex_none().bg(state.color());
+
+    match lod {
+        Lod::Micro => {
+            let mut body = div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(6.0))
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER,
+                            theme::MUTED,
+                            theme::role_symbol(&agent.role_key),
+                        ))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER,
+                            state.color(),
+                            state.symbol(),
+                        )),
+                );
+            if matches!(state, AgentState::NeedsYou | AgentState::Failed) {
+                body = body.child(div().size(px(6.0)).rounded_full().bg(state.color()));
+            }
+            if folded_count > 0 {
+                body = body.child(components::mono(
+                    theme::size::MONO_COUNTER,
+                    theme::MUTED,
+                    format!("+{folded_count}"),
+                ));
+            }
+            card.child(top_bar).child(body).into_any_element()
+        }
+        Lod::Compact => {
+            let mut body = div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .p(px(8.0))
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .overflow_hidden()
+                                .child(components::mono(
+                                    theme::size::CHROME_SMALL,
+                                    theme::MUTED,
+                                    theme::role_symbol(&agent.role_key),
+                                ))
+                                .child(
+                                    components::text(
+                                        theme::size::CHROME + bump,
+                                        theme::INK,
+                                        agent.title.clone(),
+                                    )
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                                ),
+                        )
+                        .child(components::mono(
+                            theme::size::CHROME_SMALL,
+                            state.color(),
+                            state.symbol(),
+                        )),
+                );
+            if matches!(state, AgentState::NeedsYou | AgentState::Failed) {
+                body = body.child(
+                    components::text(theme::size::TRAY_LABEL, state.color(), state.label())
+                        .truncate(),
+                );
+            } else if reconnecting.is_some() {
+                body = body.child(components::reconnecting_badge(attempt));
+            } else if folded_count > 0 {
+                body = body.child(render_folded_chip(agent_id, folded_count, cx));
+            }
+            card.child(top_bar).child(body).into_any_element()
+        }
+        Lod::Full => {
+            let dense_card = rect.w < 200.0;
+            let title_size = if dense_card {
+                12.5
+            } else {
+                theme::size::NODE_TITLE
+            };
+            let pad = if dense_card { 8.0 } else { 10.0 };
+
+            let header = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .overflow_hidden()
+                        .child(if dense_card {
+                            components::role_tile(&agent.role_key)
+                                .size(px(20.0))
+                                .text_size(px(11.0))
+                        } else {
+                            components::role_tile(&agent.role_key)
+                        })
+                        .child(
+                            components::text(title_size + bump, theme::INK, agent.title.clone())
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate(),
+                        ),
+                )
+                .child(components::mono(
+                    theme::size::CHROME_SMALL + bump,
+                    state.color(),
+                    state.symbol(),
+                ));
+
+            let mut middle = div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .overflow_hidden()
+                .child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::MUTED,
+                        display.summary,
+                    )
+                    .truncate(),
+                );
+            if reconnecting.is_some() {
+                middle = middle.child(components::reconnecting_badge(attempt));
+            }
+
+            let meta_row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .overflow_hidden()
+                .child(if folded_count > 0 {
+                    render_folded_chip(agent_id, folded_count, cx).into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(18.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(theme::RAISED)
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::MUTED,
+                            display.stage_chip,
+                        ))
+                        .into_any_element()
+                })
+                .child(
+                    components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        display.metric,
+                    )
+                    .truncate(),
+                );
+
+            let progress_track = div()
+                .w_full()
+                .h(px(4.0))
+                .rounded(px(2.0))
+                .bg(theme::TRACK)
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(display.progress.clamp(0.0, 1.0)))
+                        .rounded(px(2.0))
+                        .bg(state.color()),
+                );
+
+            let body = div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_between()
+                .p(px(pad))
+                .gap(px(4.0))
+                .child(header)
+                .child(middle)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(meta_row)
+                        .child(progress_track),
+                );
+
+            card.child(top_bar).child(body).into_any_element()
+        }
+    }
+}
+
+fn render_folded_chip(
+    agent_id: &str,
+    folded_count: usize,
+    cx: &mut Context<DesktopSession>,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("tree-fold-{agent_id}")))
+        .flex()
+        .items_center()
+        .h(px(18.0))
+        .px(px(6.0))
+        .rounded(px(4.0))
+        .bg(theme::RAISED)
+        .border_1()
+        .border_color(theme::LINE)
+        .cursor_pointer()
+        .hover(|s| s.border_color(theme::HOVER_EDGE))
+        .child(components::mono(
+            theme::size::MONO_COUNTER,
+            theme::BODY,
+            format!("+{folded_count} folded"),
+        ))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|s, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                s.tree_expanded_folded = !s.tree_expanded_folded;
+                cx.notify();
+            }),
+        )
+}
+
+fn render_hover_tray(
+    layout: &LayoutRects,
+    agent_id: &str,
+    role_key: &str,
+    state: AgentState,
+    geom: TrayGeometry,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = layout.type_bump;
+    let actions = tray_actions(role_key, state, geom.compact);
+    let hover_id = agent_id.to_owned();
+    let tray_menu_pos = (
+        layout.panel_body.x + geom.rect.right() - 8.0,
+        layout.panel_body.y + geom.rect.bottom() + 4.0,
+    );
+
+    let mut tray = placed(geom.rect)
+        .id(SharedString::from(format!("tree-tray-{agent_id}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(6.0))
+        .gap(px(4.0))
+        .bg(theme::TRAY)
+        .border_1()
+        .border_color(theme::LIP)
+        .shadow_md()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+            }),
+        )
+        .on_hover(cx.listener(move |s, is_hovered: &bool, _, cx| {
+            if *is_hovered {
+                s.hover_agent(Some(hover_id.clone()), cx);
+            }
+        }));
+
+    tray = if geom.flipped_above {
+        tray.rounded_t(px(8.0))
+    } else {
+        tray.rounded_b(px(8.0))
+    };
+
+    let seam = div()
+        .absolute()
+        .left(px(0.0))
+        .right(px(0.0))
+        .h(px(1.0))
+        .bg(theme::HIGHLIGHT);
+    tray = tray.child(if geom.flipped_above {
+        seam.bottom(px(0.0))
+    } else {
+        seam.top(px(0.0))
+    });
+
+    let mut left_group = div().flex().flex_row().items_center().gap(px(4.0));
+    let mut right_group = div().flex().flex_row().items_center().gap(px(4.0));
+    let mut after_sep = false;
+
+    for (idx, action) in actions.into_iter().enumerate() {
+        if action.separator_before {
+            after_sep = true;
+        }
+        let target_id = agent_id.to_owned();
+        let kind = action.kind;
+        let btn = div()
+            .id(SharedString::from(format!("tray-{agent_id}-{idx}")))
+            .flex()
+            .items_center()
+            .h(px(20.0))
+            .px(px(5.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .font_family(theme::FONT_SANS)
+            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::BODY)
+            .hover(move |s| {
+                if action.danger {
+                    s.bg(theme::STATUS_RED).text_color(theme::DANGER)
+                } else {
+                    s.bg(theme::RAISED).text_color(theme::INK)
+                }
+            })
+            .child(action.label)
+            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                match kind {
+                    TrayActionKind::Open => {
+                        s.select_agent(Some(target_id.clone()), cx);
+                        let key = WindowKey {
+                            mission_id: s.active_mission_id.clone(),
+                            surface: PopoutSurface::Agent,
+                            target_id: target_id.clone(),
+                        };
+                        s.open_or_focus_popout(key, window, cx);
+                    }
+                    TrayActionKind::Split => {
+                        if !s.pinned_grid_ids.contains(&target_id) {
+                            if s.pinned_grid_ids.len() >= 4 {
+                                s.pinned_grid_ids.pop();
+                            }
+                            s.pinned_grid_ids.insert(0, target_id.clone());
+                        }
+                        s.select_agent(Some(target_id.clone()), cx);
+                        s.set_tab(PanelTab::Grid, cx);
+                    }
+                    TrayActionKind::Todos => {
+                        s.select_agent(Some(target_id.clone()), cx);
+                        s.active_details = DetailsSubView::Stages;
+                        s.set_tab(PanelTab::Details, cx);
+                    }
+                    TrayActionKind::Logs => {
+                        s.select_agent(Some(target_id.clone()), cx);
+                        s.active_details = DetailsSubView::Log;
+                        s.set_tab(PanelTab::Details, cx);
+                    }
+                    TrayActionKind::Focus => {
+                        s.tree_focused_subtree = Some(target_id.clone());
+                        s.tree_pan = (0.0, 0.0);
+                        s.select_agent(Some(target_id.clone()), cx);
+                    }
+                    TrayActionKind::More => {
+                        s.open_context_menu(target_id.clone(), tray_menu_pos, cx);
+                    }
+                    TrayActionKind::Stop
+                    | TrayActionKind::StopSubtree
+                    | TrayActionKind::Pause
+                    | TrayActionKind::Kill => {
+                        s.stop_agent(&target_id, cx);
+                    }
+                }
+            }));
+
+        if after_sep {
+            right_group = right_group.child(btn);
+        } else {
+            left_group = left_group.child(btn);
+        }
+    }
+
+    tray.child(left_group).child(right_group).into_any_element()
+}
+
+fn render_minimap(
+    layout: &LayoutRects,
+    body_rect: Rect,
+    mm_rect: Rect,
+    minimap: &MinimapCache,
+    camera: Camera,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let inner = Rect::new(
+        MINIMAP_PAD,
+        MINIMAP_PAD,
+        (mm_rect.w - MINIMAP_PAD * 2.0).max(1.0),
+        (mm_rect.h - MINIMAP_PAD * 2.0).max(1.0),
+    );
+    let cols = minimap.cols;
+    let rows = minimap.rows;
+    let buckets = minimap.buckets.clone();
+    let world = minimap.world;
+    let vp_rect = minimap.viewport_rect(&camera, body_rect.w, body_rect.h, inner);
+    debug_assert!(buckets.len() <= MINIMAP_BUCKETS_MAX);
+
+    let paint_map = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            if cols > 0 && rows > 0 && !buckets.is_empty() {
+                let cw = inner.w / cols as f32;
+                let ch = inner.h / rows as f32;
+                for (i, bucket) in buckets.iter().enumerate() {
+                    let Some(dom) = bucket.dominant() else {
+                        continue;
+                    };
+                    let col = i % cols;
+                    let row = i / cols;
+                    let alpha = (0.35 + (bucket.total().min(8) as f32) * 0.075).min(0.95);
+                    let cell = Bounds::new(
+                        point(
+                            bounds.origin.x + px(inner.x + col as f32 * cw + 1.0),
+                            bounds.origin.y + px(inner.y + row as f32 * ch + 1.0),
+                        ),
+                        size(px((cw - 2.0).max(2.0)), px((ch - 2.0).max(2.0))),
+                    );
+                    window.paint_quad(fill(cell, dom.color().alpha(alpha)));
+                }
+            }
+            // Camera update paints strictly this single stroked viewport rectangle (four lines).
+            let clamped = Rect::new(
+                vp_rect.x.clamp(inner.x, inner.right()),
+                vp_rect.y.clamp(inner.y, inner.bottom()),
+                vp_rect.w.min(inner.w).max(6.0),
+                vp_rect.h.min(inner.h).max(6.0),
+            );
+            let _ = rect_outline(clamped);
+            window.paint_quad(outline(
+                Bounds::new(
+                    point(
+                        bounds.origin.x + px(clamped.x),
+                        bounds.origin.y + px(clamped.y),
+                    ),
+                    size(px(clamped.w), px(clamped.h)),
+                ),
+                theme::PATH,
+                BorderStyle::Solid,
+            ));
+        },
+    )
+    .size_full();
+
+    let mm_origin = (
+        layout.panel_body.x + mm_rect.x + MINIMAP_PAD,
+        layout.panel_body.y + mm_rect.y + MINIMAP_PAD,
+    );
+    let layout_mm = *layout;
+    let pan_to_point =
+        move |s: &mut DesktopSession, pos: Point<Pixels>, cx: &mut Context<DesktopSession>| {
+            if world.w <= 0.0 || world.h <= 0.0 {
+                return;
+            }
+            let fx = ((f32::from(pos.x) - mm_origin.0) / inner.w).clamp(0.0, 1.0);
+            let fy = ((f32::from(pos.y) - mm_origin.1) / inner.h).clamp(0.0, 1.0);
+            let wx = world.x + fx * world.w;
+            let wy = world.y + fy * world.h;
+            let mut cam = camera_for_session(s, &layout_mm);
+            cam.pan = (
+                wx - body_rect.w / (2.0 * cam.zoom),
+                wy - body_rect.h / (2.0 * cam.zoom),
+            );
+            write_camera_to_session(s, &layout_mm, cam);
+            cx.notify();
+        };
+    let pan_move = pan_to_point;
+
+    placed(mm_rect)
+        .id("tree-minimap")
+        .rounded(px(8.0))
+        .bg(theme::NAV)
+        .border_1()
+        .border_color(theme::LINE)
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                *DRAG_STATE.lock() = DragState::Minimap;
+                pan_to_point(s, event.position, cx);
+            }),
+        )
+        .on_mouse_move(cx.listener(move |s, event: &MouseMoveEvent, _, cx| {
+            if event.dragging() && matches!(*DRAG_STATE.lock(), DragState::Minimap) {
+                pan_move(s, event.position, cx);
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseUpEvent, _, cx| {
+                cx.stop_propagation();
+                *DRAG_STATE.lock() = DragState::None;
+            }),
+        )
+        .child(paint_map)
+        .into_any_element()
+}
+
+fn render_zoom_controls(
+    layout: &LayoutRects,
+    body_rect: Rect,
+    camera: Camera,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = layout.type_bump;
+    let center = (body_rect.w / 2.0, body_rect.h / 2.0);
+    let layout_out = *layout;
+    let layout_in = *layout;
+    let pct = format!("{}%", (camera.zoom * 100.0).round() as i32);
+
+    div()
+        .absolute()
+        .left(px(MINIMAP_MARGIN))
+        .bottom(px(MINIMAP_MARGIN))
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(28.0))
+        .rounded(px(8.0))
+        .bg(theme::NAV)
+        .border_1()
+        .border_color(theme::LINE)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            div()
+                .id("tree-zoom-out")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.0))
+                .cursor_pointer()
+                .text_color(theme::BODY)
+                .hover(|s| s.text_color(theme::INK))
+                .child("−")
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    let mut cam = camera_for_session(s, &layout_out);
+                    cam.zoom_at(center, cam.zoom / ZOOM_STEP);
+                    write_camera_to_session(s, &layout_out, cam);
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .min_w(px(44.0))
+                .px(px(4.0))
+                .border_x_1()
+                .border_color(theme::HAIRLINE)
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::MUTED,
+                    pct,
+                )),
+        )
+        .child(
+            div()
+                .id("tree-zoom-in")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(28.0))
+                .cursor_pointer()
+                .text_color(theme::BODY)
+                .hover(|s| s.text_color(theme::INK))
+                .child("+")
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    let mut cam = camera_for_session(s, &layout_in);
+                    cam.zoom_at(center, cam.zoom * ZOOM_STEP);
+                    write_camera_to_session(s, &layout_in, cam);
+                    cx.notify();
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_outline(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    tree_layout: &TreeLayout,
+    folded_counts: &HashMap<String, usize>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = layout.type_bump;
+    let order = preorder_indices(tree_layout);
+    let mut list = div()
+        .id("tree-outline-list")
+        .flex()
+        .flex_col()
+        .size_full()
+        .overflow_y_scroll()
+        .bg(theme::BG)
+        .p(px(10.0))
+        .gap(px(2.0));
+
+    for idx in order {
+        let card = &tree_layout.cards[idx];
+        let Some(agent) = session.agent(&card.id) else {
+            continue;
+        };
+        let display = agent_display(&card.id, agent, session);
+        let selected = session.selected_agent_id.as_deref() == Some(card.id.as_str());
+        let reconnecting = theme::reconnecting_overlay(card.state, agent.overlay.as_ref());
+        let attempt = agent.overlay.as_ref().map(|o| o.attempt);
+        let folded = folded_counts.get(&card.id).copied().unwrap_or(0);
+        let select_id = card.id.clone();
+        let open_id = card.id.clone();
+
+        let mut row = div()
+            .id(SharedString::from(format!("outline-row-{}", card.id)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(px(34.0))
+            .pl(px(10.0 + card.depth as f32 * 20.0))
+            .pr(px(10.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .bg(if selected { theme::RAISED } else { theme::BG })
+            .border_1()
+            .border_color(if selected { theme::FOCUS } else { theme::BG })
+            .hover(|s| s.bg(theme::PANEL))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.select_agent(Some(select_id.clone()), cx);
+            }));
+
+        let mut left = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .overflow_hidden()
+            .child(components::role_tile(&agent.role_key).size(px(20.0)))
+            .child(
+                components::text(
+                    theme::size::CHROME + bump,
+                    if selected { theme::INK } else { theme::BODY },
+                    agent.title.clone(),
+                )
+                .font_weight(FontWeight::MEDIUM)
+                .truncate(),
+            )
+            .child(components::mono(
+                theme::size::CHROME_SMALL + bump,
+                card.state.color(),
+                format!("{} {}", card.state.symbol(), card.state.label()),
+            ));
+        if reconnecting.is_some() {
+            left = left.child(components::reconnecting_badge(attempt));
+        }
+        if folded > 0 {
+            left = left.child(render_folded_chip(&card.id, folded, cx));
+        }
+
+        let right = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(10.0))
+            .child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::TERTIARY,
+                display.metric,
+            ))
+            .child(
+                div()
+                    .id(SharedString::from(format!("outline-open-{}", card.id)))
+                    .flex()
+                    .items_center()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                    .text_color(theme::BODY)
+                    .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
+                    .child("Open")
+                    .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        s.select_agent(Some(open_id.clone()), cx);
+                        let key = WindowKey {
+                            mission_id: s.active_mission_id.clone(),
+                            surface: PopoutSurface::Agent,
+                            target_id: open_id.clone(),
+                        };
+                        s.open_or_focus_popout(key, window, cx);
+                    })),
+            );
+
+        row = row.child(left).child(right);
+        list = list.child(row);
+    }
+
+    list.into_any_element()
+}

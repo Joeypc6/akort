@@ -1,0 +1,952 @@
+use std::collections::BTreeMap;
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+use akort_gpui::layout::{LayoutMode, Rect, compute_layout};
+use akort_gpui::perf::{
+    Bucket, Camera, Lod, MINIMAP_BUCKETS_MAX, MinimapCache, TreeMetrics, TreeNodeInput, cull,
+    cull_rect, edge_curve, layout_tree, lod_for_zoom, rect_outline,
+};
+use akort_gpui::session::{DensityMode, PanelTab};
+use akort_gpui::theme::AgentState;
+use akort_gpui::v1;
+use akort_gpui::views::tree::{
+    TRAY_H, TrayActionKind, TreeCache, TreeNavDir, build_topology, deck_backing_rects, edge_style,
+    fit_camera, metrics_for_layout, minimap_size, navigate_tree, project_visible_cards,
+    tray_actions, tray_geometry, use_outline_mode,
+};
+
+fn make_broad_tree(leaves_and_leads: usize) -> Vec<TreeNodeInput> {
+    let mut nodes = Vec::with_capacity(leaves_and_leads + 1);
+    nodes.push(TreeNodeInput {
+        id: "root".to_owned(),
+        parent_id: None,
+        order: 0,
+        state: AgentState::Waiting,
+    });
+    for i in 0..leaves_and_leads {
+        let parent = if i < 20 {
+            "root".to_owned()
+        } else {
+            format!("n{}", i % 20)
+        };
+        nodes.push(TreeNodeInput {
+            id: format!("n{i}"),
+            parent_id: Some(parent),
+            order: (i + 1) as u64,
+            state: AgentState::ALL[i % AgentState::ALL.len()],
+        });
+    }
+    nodes
+}
+
+fn make_deep_tree(total: usize) -> Vec<TreeNodeInput> {
+    let mut nodes = Vec::with_capacity(total);
+    for i in 0..total {
+        let parent = if i == 0 {
+            None
+        } else {
+            Some(format!("d{}", (i - 1) / 2))
+        };
+        nodes.push(TreeNodeInput {
+            id: format!("d{i}"),
+            parent_id: parent,
+            order: i as u64,
+            state: AgentState::ALL[i % AgentState::ALL.len()],
+        });
+    }
+    nodes
+}
+
+/// Builds a tree of `branches * branch_size + 1` nodes where each branch occupies its own disjoint y-band.
+fn make_branch_tree(branches: usize, children_per_branch: usize) -> Vec<TreeNodeInput> {
+    let mut nodes = Vec::with_capacity(1 + branches * (1 + children_per_branch));
+    nodes.push(TreeNodeInput {
+        id: "root".to_owned(),
+        parent_id: None,
+        order: 0,
+        state: AgentState::Waiting,
+    });
+    for b in 0..branches {
+        let lead_id = format!("b{b:04}");
+        nodes.push(TreeNodeInput {
+            id: lead_id.clone(),
+            parent_id: Some("root".to_owned()),
+            order: b as u64,
+            state: AgentState::ALL[b % AgentState::ALL.len()],
+        });
+        for c in 0..children_per_branch {
+            nodes.push(TreeNodeInput {
+                id: format!("b{b:04}-c{c:04}"),
+                parent_id: Some(lead_id.clone()),
+                order: c as u64,
+                state: AgentState::ALL[(b + c) % AgentState::ALL.len()],
+            });
+        }
+    }
+    nodes
+}
+
+fn make_atlas_126_agents() -> BTreeMap<String, v1::Agent> {
+    let mut agents = BTreeMap::new();
+    let mut add =
+        |id: &str, parent: Option<&str>, title: &str, role: &str, state: v1::AgentState| {
+            agents.insert(
+                id.to_owned(),
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agent".to_owned(),
+                        id: id.to_owned(),
+                        revision: 1,
+                        environment_id: "env-local".to_owned(),
+                    }),
+                    parent_id: parent.map(str::to_owned),
+                    thread_id: format!("thread-{id}"),
+                    title: title.to_owned(),
+                    role_key: role.to_owned(),
+                    state: Some(state as i32),
+                    overlay: None,
+                    pin_ref: None,
+                    stage_ref: None,
+                    child_count: 0,
+                    wave_id: None,
+                    execution_environment_id: "env-local".to_owned(),
+                },
+            );
+        };
+
+    use v1::AgentState::{Done, NeedsYou, Queued, Running, Waiting};
+    add(
+        "agent-coordinator",
+        None,
+        "Coordinator",
+        "coordinator",
+        Waiting,
+    );
+    add(
+        "agent-location-stream",
+        Some("agent-coordinator"),
+        "Location stream",
+        "lead",
+        NeedsYou,
+    );
+    add(
+        "agent-client",
+        Some("agent-coordinator"),
+        "Client",
+        "lead",
+        Waiting,
+    );
+    add(
+        "agent-pr-watch",
+        Some("agent-coordinator"),
+        "PR watch",
+        "watcher",
+        Waiting,
+    );
+    add(
+        "agent-events",
+        Some("agent-coordinator"),
+        "Events",
+        "lead",
+        Running,
+    );
+    add(
+        "agent-map-view",
+        Some("agent-coordinator"),
+        "Map view",
+        "lead",
+        Running,
+    );
+    add(
+        "agent-replay-tests",
+        Some("agent-coordinator"),
+        "Replay tests",
+        "lead",
+        Queued,
+    );
+    add(
+        "agent-route-replay",
+        Some("agent-coordinator"),
+        "Route replay",
+        "reviewer",
+        Done,
+    );
+    add(
+        "agent-quality",
+        Some("agent-coordinator"),
+        "Quality",
+        "lead",
+        Running,
+    );
+    add(
+        "agent-geo-fence",
+        Some("agent-coordinator"),
+        "Geo fence",
+        "lead",
+        Done,
+    );
+    add(
+        "agent-tile-cache",
+        Some("agent-coordinator"),
+        "Tile cache",
+        "lead",
+        Done,
+    );
+    add(
+        "agent-ping-schema",
+        Some("agent-coordinator"),
+        "Ping schema",
+        "lead",
+        Done,
+    );
+    add(
+        "agent-offline-suite",
+        Some("agent-quality"),
+        "Offline suite",
+        "worker",
+        Running,
+    );
+    add(
+        "agent-android-tests",
+        Some("agent-quality"),
+        "Android tests",
+        "worker",
+        Running,
+    );
+    add(
+        "agent-ios-tests",
+        Some("agent-quality"),
+        "iOS tests",
+        "worker",
+        Waiting,
+    );
+
+    let parents = [
+        "agent-events",
+        "agent-map-view",
+        "agent-client",
+        "agent-location-stream",
+        "agent-quality",
+        "agent-route-replay",
+        "agent-geo-fence",
+        "agent-tile-cache",
+        "agent-ping-schema",
+    ];
+    for idx in 1..=111usize {
+        let id = format!("agent-w{idx:03}");
+        let state = match idx {
+            1..=13 => Running,
+            14..=15 => Waiting,
+            _ => Done,
+        };
+        add(
+            &id,
+            Some(parents[(idx - 1) % parents.len()]),
+            &format!("Worker {idx:03}"),
+            "worker",
+            state,
+        );
+    }
+    assert_eq!(agents.len(), 126);
+    agents
+}
+
+fn percentile(sorted: &[Duration], pct: f64) -> Duration {
+    assert!(!sorted.is_empty());
+    let idx = (((sorted.len() - 1) as f64) * pct).ceil() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+#[test]
+fn lod_transitions_and_tray_zoom_tiers() {
+    assert_eq!(lod_for_zoom(0.44), Lod::Micro);
+    assert_eq!(lod_for_zoom(0.45), Lod::Compact);
+    assert_eq!(lod_for_zoom(0.74), Lod::Compact);
+    assert_eq!(lod_for_zoom(0.75), Lod::Full);
+    assert_eq!(lod_for_zoom(1.0), Lod::Full);
+
+    let card = Rect::new(100.0, 200.0, 256.0, 120.0);
+    assert!(tray_geometry(card, 800.0, 0.44).is_none());
+    assert!(tray_geometry(card, 800.0, 0.59).is_none());
+
+    let compact = tray_geometry(card, 800.0, 0.75).expect("tray at 0.75");
+    assert!(compact.compact);
+    assert!(!compact.flipped_above);
+    assert_eq!(compact.rect, Rect::new(100.0, 320.0, 256.0, TRAY_H));
+
+    let full = tray_geometry(card, 800.0, 1.0).expect("tray at 1.0");
+    assert!(!full.compact);
+    assert!(!full.flipped_above);
+    assert_eq!(full.rect, Rect::new(100.0, 320.0, 256.0, TRAY_H));
+
+    let bottom_card = Rect::new(100.0, 680.0, 256.0, 120.0);
+    let flipped = tray_geometry(bottom_card, 810.0, 1.0).expect("flipped tray");
+    assert!(flipped.flipped_above);
+    assert_eq!(
+        flipped.rect,
+        Rect::new(100.0, 680.0 - TRAY_H, 256.0, TRAY_H)
+    );
+
+    let default_full = tray_actions("worker", AgentState::Running, false);
+    assert_eq!(
+        default_full.iter().map(|a| a.kind).collect::<Vec<_>>(),
+        vec![
+            TrayActionKind::Open,
+            TrayActionKind::Split,
+            TrayActionKind::Todos,
+            TrayActionKind::More,
+            TrayActionKind::Stop,
+        ]
+    );
+    assert!(default_full.last().unwrap().danger);
+
+    let watcher_full = tray_actions("watcher", AgentState::Waiting, false);
+    assert_eq!(
+        watcher_full.iter().map(|a| a.kind).collect::<Vec<_>>(),
+        vec![
+            TrayActionKind::Logs,
+            TrayActionKind::Pause,
+            TrayActionKind::Kill,
+            TrayActionKind::More,
+        ]
+    );
+
+    let lead_waiting = tray_actions("lead", AgentState::Waiting, false);
+    assert_eq!(
+        lead_waiting.iter().map(|a| a.kind).collect::<Vec<_>>(),
+        vec![
+            TrayActionKind::Open,
+            TrayActionKind::Focus,
+            TrayActionKind::StopSubtree,
+            TrayActionKind::More,
+        ]
+    );
+}
+
+#[test]
+fn viewport_culling_margin_and_crossing_edges() {
+    let visible = Rect::new(200.0, 100.0, 600.0, 400.0);
+    let expanded = cull_rect(visible);
+    assert_eq!(expanded, Rect::new(-100.0, -100.0, 1200.0, 800.0));
+
+    let nodes = vec![
+        TreeNodeInput {
+            id: "parent".to_owned(),
+            parent_id: None,
+            order: 0,
+            state: AgentState::Running,
+        },
+        TreeNodeInput {
+            id: "top".to_owned(),
+            parent_id: Some("parent".to_owned()),
+            order: 0,
+            state: AgentState::Done,
+        },
+        TreeNodeInput {
+            id: "bottom".to_owned(),
+            parent_id: Some("parent".to_owned()),
+            order: 1,
+            state: AgentState::NeedsYou,
+        },
+    ];
+    let metrics = TreeMetrics {
+        sibling_pitch: 12_000.0,
+        ..TreeMetrics::GUIDED
+    };
+    let layout = layout_tree(&nodes, metrics);
+    let (px, py) = layout.card("parent").unwrap().right_mid();
+    let camera = Camera {
+        pan: (px + 28.0, py - 15.0),
+        zoom: 1.0,
+    };
+    let culled = cull(&layout, &camera, 20.0, 30.0);
+    assert!(culled.cards.is_empty(), "both endpoints must be offscreen");
+    assert_eq!(
+        culled.edges.len(),
+        2,
+        "crossing edges must be retained even with both endpoints offscreen"
+    );
+
+    let live_style = edge_style(AgentState::NeedsYou, false);
+    assert_eq!(live_style.color.hex(), 0xAD8DFD);
+    assert_eq!(live_style.width, 2.0);
+    let run_style = edge_style(AgentState::Running, false);
+    assert_eq!(run_style.color.hex(), 0x72E0B0);
+    assert_eq!(run_style.width, 1.5);
+    let done_style = edge_style(AgentState::Done, false);
+    assert_eq!(done_style.color.hex(), 0xA9BBCF);
+    assert_eq!(done_style.width, 1.5);
+    let idle_style = edge_style(AgentState::Waiting, false);
+    assert_eq!(idle_style.color.hex(), 0x747682);
+    assert_eq!(idle_style.width, 2.0);
+}
+
+#[test]
+fn zoom_anchor_preservation_across_steps() {
+    let mut camera = Camera {
+        pan: (140.0, 85.0),
+        zoom: 1.0,
+    };
+    let anchor = (320.0, 210.0);
+    let initial_world = camera.screen_to_world(anchor);
+    for target_zoom in [0.44, 0.45, 0.74, 0.75, 1.0, 1.75, 2.5, 0.6] {
+        camera.zoom_at(anchor, target_zoom);
+        let after = camera.screen_to_world(anchor);
+        assert!(
+            (initial_world.0 - after.0).abs() < 1e-3 && (initial_world.1 - after.1).abs() < 1e-3,
+            "anchor drifted at zoom {target_zoom}: {initial_world:?} vs {after:?}"
+        );
+    }
+}
+
+#[test]
+fn zero_hover_and_selection_layout_shift() {
+    let agents = make_atlas_126_agents();
+    let layout_rect = compute_layout(
+        1440.0,
+        900.0,
+        DensityMode::Guided,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let metrics = metrics_for_layout(&layout_rect, DensityMode::Guided);
+
+    let mut cache = TreeCache::default();
+    cache.sync_from_snapshot(
+        "mission-live-courier",
+        "agent-coordinator",
+        &agents,
+        1,
+        None,
+        false,
+        None,
+        layout_rect.mode,
+        DensityMode::Guided,
+        metrics,
+    );
+    let camera = fit_camera(
+        cache.layout.world,
+        layout_rect.panel_body.w,
+        layout_rect.panel_body.h,
+        24.0,
+    );
+    let baseline_cards = cache.layout.cards.clone();
+    let baseline_visible = cull(
+        &cache.layout,
+        &camera,
+        layout_rect.panel_body.w,
+        layout_rect.panel_body.h,
+    );
+    let baseline_projected = project_visible_cards(&cache.layout, &baseline_visible, &camera);
+    let baseline_buckets = cache.minimap.buckets.clone();
+    let baseline_counts = (cache.minimap.rebuilds, cache.minimap.recounts);
+
+    for &(idx, card_screen) in &baseline_projected {
+        let hovered_id = cache.layout.cards[idx].id.clone();
+        cache.sync_from_snapshot(
+            "mission-live-courier",
+            "agent-coordinator",
+            &agents,
+            1,
+            None,
+            false,
+            Some(&hovered_id),
+            layout_rect.mode,
+            DensityMode::Guided,
+            metrics,
+        );
+        let after_visible = cull(
+            &cache.layout,
+            &camera,
+            layout_rect.panel_body.w,
+            layout_rect.panel_body.h,
+        );
+        let after_projected = project_visible_cards(&cache.layout, &after_visible, &camera);
+        assert_eq!(
+            cache.layout.cards, baseline_cards,
+            "card layout shifted on hover"
+        );
+        assert_eq!(
+            after_projected, baseline_projected,
+            "screen rects shifted on hover"
+        );
+        assert_eq!(cache.minimap.buckets, baseline_buckets);
+        assert_eq!(
+            (cache.minimap.rebuilds, cache.minimap.recounts),
+            baseline_counts
+        );
+
+        if let Some(tray) = tray_geometry(card_screen, layout_rect.panel_body.h, 1.0) {
+            assert_eq!(tray.rect.w, card_screen.w);
+            assert_eq!(tray.rect.h, TRAY_H);
+            if tray.flipped_above {
+                assert!((tray.rect.bottom() - card_screen.y).abs() < 1e-3);
+            } else {
+                assert!((tray.rect.y - card_screen.bottom()).abs() < 1e-3);
+            }
+        }
+    }
+}
+
+#[test]
+fn folded_deck_and_board_metrics_parity() {
+    let guided = compute_layout(
+        1440.0,
+        900.0,
+        DensityMode::Guided,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let dense = compute_layout(
+        1440.0,
+        900.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let wide = compute_layout(
+        2560.0,
+        1440.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let portrait = compute_layout(
+        1080.0,
+        1920.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let narrow = compute_layout(
+        480.0,
+        800.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+
+    assert_eq!(
+        metrics_for_layout(&guided, DensityMode::Guided),
+        TreeMetrics::GUIDED
+    );
+    assert_eq!(
+        metrics_for_layout(&dense, DensityMode::Dense),
+        TreeMetrics::DENSE
+    );
+    assert_eq!(
+        metrics_for_layout(&wide, DensityMode::Dense),
+        TreeMetrics::WIDE
+    );
+    assert_eq!(
+        metrics_for_layout(&portrait, DensityMode::Dense),
+        TreeMetrics::PORTRAIT
+    );
+
+    assert_eq!(minimap_size(&dense), (156.0, 116.0));
+    assert_eq!(minimap_size(&wide), (206.0, 150.0));
+    assert_eq!(minimap_size(&portrait), (160.0, 100.0));
+
+    assert!(!use_outline_mode(false, &dense));
+    assert!(!use_outline_mode(false, &portrait));
+    assert!(use_outline_mode(true, &dense));
+    assert!(use_outline_mode(false, &narrow));
+
+    let agents = make_atlas_126_agents();
+    let laptop_folded = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        false,
+        None,
+        LayoutMode::Laptop,
+        DensityMode::Dense,
+    );
+    assert_eq!(laptop_folded.total_agents, 126);
+    assert_eq!(laptop_folded.nodes.len(), 8);
+    assert_eq!(
+        laptop_folded.folded_deck_counts.get("agent-client"),
+        Some(&118)
+    );
+    assert!(
+        laptop_folded
+            .nodes
+            .iter()
+            .any(|n| n.id == "agent-location-stream")
+    );
+
+    let wide_folded = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        false,
+        None,
+        LayoutMode::Wide,
+        DensityMode::Dense,
+    );
+    assert_eq!(wide_folded.nodes.len(), 18);
+    assert_eq!(
+        wide_folded.folded_deck_counts.get("agent-client"),
+        Some(&108)
+    );
+
+    let expanded = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        true,
+        None,
+        LayoutMode::Laptop,
+        DensityMode::Dense,
+    );
+    assert_eq!(expanded.nodes.len(), 126);
+    assert!(expanded.folded_deck_counts.is_empty());
+
+    let card_screen = Rect::new(200.0, 120.0, 256.0, 120.0);
+    let [back_far, back_near] = deck_backing_rects(card_screen, 1.0);
+    assert_eq!(
+        (back_near.x - card_screen.x, back_near.y - card_screen.y),
+        (4.0, 4.0)
+    );
+    assert_eq!(
+        (back_far.x - card_screen.x, back_far.y - card_screen.y),
+        (8.0, 8.0)
+    );
+
+    let mut cache = TreeCache::default();
+    cache.sync_from_snapshot(
+        "mission-live-courier",
+        "agent-coordinator",
+        &agents,
+        1,
+        None,
+        false,
+        None,
+        LayoutMode::Laptop,
+        DensityMode::Dense,
+        TreeMetrics::DENSE,
+    );
+    assert_eq!((cache.minimap.rebuilds, cache.minimap.recounts), (1, 0));
+
+    // Expanding folded deck triggers topology rebuild.
+    cache.sync_from_snapshot(
+        "mission-live-courier",
+        "agent-coordinator",
+        &agents,
+        1,
+        None,
+        true,
+        None,
+        LayoutMode::Laptop,
+        DensityMode::Dense,
+        TreeMetrics::DENSE,
+    );
+    assert_eq!(cache.layout.cards.len(), 126);
+    assert_eq!(cache.minimap.rebuilds, 2);
+
+    // State-only mutation triggers recount without topology rebuild.
+    let mut updated = agents.clone();
+    updated.get_mut("agent-events").unwrap().state = Some(v1::AgentState::Done as i32);
+    cache.sync_from_snapshot(
+        "mission-live-courier",
+        "agent-coordinator",
+        &updated,
+        2,
+        None,
+        true,
+        None,
+        LayoutMode::Laptop,
+        DensityMode::Dense,
+        TreeMetrics::DENSE,
+    );
+    assert_eq!((cache.minimap.rebuilds, cache.minimap.recounts), (2, 1));
+}
+
+#[test]
+fn keyboard_navigation_canvas_and_outline_parity() {
+    let nodes = vec![
+        TreeNodeInput {
+            id: "root".to_owned(),
+            parent_id: None,
+            order: 0,
+            state: AgentState::Waiting,
+        },
+        TreeNodeInput {
+            id: "lead-a".to_owned(),
+            parent_id: Some("root".to_owned()),
+            order: 1,
+            state: AgentState::Running,
+        },
+        TreeNodeInput {
+            id: "lead-b".to_owned(),
+            parent_id: Some("root".to_owned()),
+            order: 2,
+            state: AgentState::Waiting,
+        },
+        TreeNodeInput {
+            id: "child-a1".to_owned(),
+            parent_id: Some("lead-a".to_owned()),
+            order: 3,
+            state: AgentState::Done,
+        },
+    ];
+    let layout = layout_tree(&nodes, TreeMetrics::GUIDED);
+
+    assert_eq!(
+        navigate_tree(&layout, Some("root"), TreeNavDir::Right, false).as_deref(),
+        Some("lead-a")
+    );
+    assert_eq!(
+        navigate_tree(&layout, Some("lead-a"), TreeNavDir::Down, false).as_deref(),
+        Some("lead-b")
+    );
+    assert_eq!(
+        navigate_tree(&layout, Some("lead-b"), TreeNavDir::Up, false).as_deref(),
+        Some("lead-a")
+    );
+    assert_eq!(
+        navigate_tree(&layout, Some("lead-a"), TreeNavDir::Right, false).as_deref(),
+        Some("child-a1")
+    );
+    assert_eq!(
+        navigate_tree(&layout, Some("child-a1"), TreeNavDir::Left, false).as_deref(),
+        Some("lead-a")
+    );
+
+    // Outline traverses in strict pre-order: root -> lead-a -> child-a1 -> lead-b.
+    let s1 = navigate_tree(&layout, Some("root"), TreeNavDir::Down, true).unwrap();
+    let s2 = navigate_tree(&layout, Some(&s1), TreeNavDir::Down, true).unwrap();
+    let s3 = navigate_tree(&layout, Some(&s2), TreeNavDir::Down, true).unwrap();
+    assert_eq!(
+        (s1.as_str(), s2.as_str(), s3.as_str()),
+        ("lead-a", "child-a1", "lead-b")
+    );
+}
+
+#[test]
+fn minimap_cache_bounded_and_camera_invariant() {
+    for count in [199usize, 2_499usize] {
+        let nodes = make_broad_tree(count);
+        let layout = layout_tree(&nodes, TreeMetrics::DENSE);
+        let mut cache = MinimapCache::default();
+        assert!(cache.sync(&layout, 1, 1));
+        assert!(
+            cache.buckets.len() <= MINIMAP_BUCKETS_MAX,
+            "buckets {} exceeded {MINIMAP_BUCKETS_MAX}",
+            cache.buckets.len()
+        );
+        assert_eq!(
+            cache.buckets.iter().map(Bucket::total).sum::<u32>() as usize,
+            nodes.len()
+        );
+
+        let mut camera = Camera::default();
+        let mm = Rect::new(0.0, 0.0, 206.0, 150.0);
+        for step in 0..150 {
+            camera.pan = (step as f32 * 13.0, step as f32 * 29.0);
+            camera.zoom_at((350.0, 220.0), 0.35 + (step % 12) as f32 * 0.12);
+            assert!(
+                !cache.sync(&layout, 1, 1),
+                "camera move must never rebuild cache"
+            );
+            let vp = cache.viewport_rect(&camera, 1490.0, 1330.0, mm);
+            assert_eq!(rect_outline(vp).len(), 4);
+        }
+        assert_eq!((cache.rebuilds, cache.recounts), (1, 0));
+
+        assert!(cache.sync(&layout, 1, 2));
+        assert_eq!((cache.rebuilds, cache.recounts), (1, 1));
+        assert!(cache.sync(&layout, 2, 2));
+        assert_eq!((cache.rebuilds, cache.recounts), (2, 1));
+    }
+}
+
+#[test]
+fn bench_120fps_tree_and_minimap() {
+    const WARMUP: usize = 30;
+    const ITERS: usize = 250;
+
+    // Tier 1: 200 expanded nodes, 199 edges — full topology layout + cull + minimap rebuild + viewport rect.
+    let tier1_cases = [
+        (
+            "200-broad-712px-full",
+            make_broad_tree(199),
+            TreeMetrics::DENSE,
+            712.0,
+            790.0,
+            1.0_f32,
+        ),
+        (
+            "200-broad-1490px-compact",
+            make_broad_tree(199),
+            TreeMetrics::WIDE,
+            1490.0,
+            1330.0,
+            0.6,
+        ),
+        (
+            "200-deep-1490px-micro",
+            make_deep_tree(200),
+            TreeMetrics::WIDE,
+            1490.0,
+            1330.0,
+            0.35,
+        ),
+    ];
+
+    for (name, nodes, metrics, vw, vh, zoom) in &tier1_cases {
+        assert_eq!(nodes.len(), 200);
+        let mut cache = MinimapCache::default();
+        let mm = Rect::new(0.0, 0.0, 206.0, 150.0);
+        let mut samples = Vec::with_capacity(ITERS);
+
+        for iter in 0..(WARMUP + ITERS) {
+            let rev = (iter + 1) as u64;
+            let camera = Camera {
+                pan: (0.0, (iter % 10) as f32 * 40.0),
+                zoom: *zoom,
+            };
+            let t0 = Instant::now();
+            let layout = layout_tree(black_box(nodes), *metrics);
+            let visible = cull(&layout, &camera, *vw, *vh);
+            let changed = cache.sync(&layout, rev, rev);
+            let vp = cache.viewport_rect(&camera, *vw, *vh, mm);
+            let lines = rect_outline(vp);
+            black_box((&visible.cards, &visible.edges, changed, lines));
+            let dt = t0.elapsed();
+            if iter >= WARMUP {
+                samples.push(dt);
+            }
+        }
+        samples.sort_unstable();
+        let p50 = percentile(&samples, 0.50);
+        let p95 = percentile(&samples, 0.95);
+        let p99 = percentile(&samples, 0.99);
+        assert_eq!(cache.rebuilds as usize, WARMUP + ITERS);
+        assert!(cache.buckets.len() <= MINIMAP_BUCKETS_MAX);
+        println!(
+            "[tier1] {name}: nodes=200 edges=199 buckets={} p50={:.1}us p95={:.1}us ({:.3}ms) p99={:.1}us",
+            cache.buckets.len(),
+            p50.as_secs_f64() * 1e6,
+            p95.as_secs_f64() * 1e6,
+            p95.as_secs_f64() * 1e3,
+            p99.as_secs_f64() * 1e6,
+        );
+        let budget = Duration::from_millis(2);
+        assert!(
+            p95 < budget,
+            "{name} p95 {:?} exceeded budget {:?}",
+            p95,
+            budget
+        );
+    }
+
+    // Tier 2: 2,001 expanded nodes vs 4,001 expanded nodes at identical visible density — camera pan/zoom + cached minimap.
+    let nodes_2k = make_branch_tree(100, 19); // 1 + 100 * 20 = 2,001 nodes
+    let nodes_4k = make_branch_tree(200, 19); // 1 + 200 * 20 = 4,001 nodes
+    assert_eq!(nodes_2k.len(), 2_001);
+    assert_eq!(nodes_4k.len(), 4_001);
+
+    let measure_camera_frames = |label: &str,
+                                 nodes: &[TreeNodeInput]|
+     -> (Duration, usize, usize) {
+        let layout = layout_tree(nodes, TreeMetrics::DENSE);
+        let mut minimap = MinimapCache::default();
+        assert!(minimap.sync(&layout, 1, 1));
+        assert!(minimap.buckets.len() <= MINIMAP_BUCKETS_MAX);
+        let mm = Rect::new(0.0, 0.0, 206.0, 150.0);
+        let (vw, vh) = (1490.0_f32, 1330.0_f32);
+        let mut samples = Vec::with_capacity(ITERS);
+        let mut total_visited = 0usize;
+        let mut total_visible_cards = 0usize;
+        let mut total_visible_edges = 0usize;
+
+        for iter in 0..(WARMUP + ITERS) {
+            let mut camera = Camera {
+                pan: (0.0, 4_000.0 + (iter % 25) as f32 * 45.0),
+                zoom: 1.0,
+            };
+            let target_zoom = match iter % 3 {
+                0 => 1.0,
+                1 => 0.65,
+                _ => 0.4,
+            };
+            camera.zoom_at((vw * 0.5, vh * 0.5), target_zoom);
+
+            let t0 = Instant::now();
+            let visible = cull(&layout, &camera, vw, vh);
+            let projected = project_visible_cards(&layout, &visible, &camera);
+            let curves: Vec<[(f32, f32); 4]> = visible
+                .edges
+                .iter()
+                .map(|&(p, c)| {
+                    edge_curve(
+                        camera.world_to_screen(layout.cards[p].right_mid()),
+                        camera.world_to_screen(layout.cards[c].left_mid()),
+                    )
+                })
+                .collect();
+            let rebuilt = minimap.sync(&layout, 1, 1);
+            let vp = minimap.viewport_rect(&camera, vw, vh, mm);
+            let lines = rect_outline(vp);
+            let _lod = lod_for_zoom(camera.zoom);
+            black_box((&projected, &curves, rebuilt, lines));
+            let dt = t0.elapsed();
+
+            assert!(!rebuilt, "camera frame must never rebuild minimap cache");
+            if iter >= WARMUP {
+                samples.push(dt);
+                total_visited += visible.visited;
+                total_visible_cards += visible.cards.len();
+                total_visible_edges += visible.edges.len();
+            }
+        }
+        assert_eq!((minimap.rebuilds, minimap.recounts), (1, 0));
+        samples.sort_unstable();
+        let p50 = percentile(&samples, 0.50);
+        let p95 = percentile(&samples, 0.95);
+        let p99 = percentile(&samples, 0.99);
+        let avg_visited = total_visited / ITERS;
+        let avg_cards = total_visible_cards / ITERS;
+        let avg_edges = total_visible_edges / ITERS;
+        println!(
+            "[tier2] {label}: nodes={} buckets={} rebuilds={} avg_cards={avg_cards} avg_edges={avg_edges} avg_visited={avg_visited} p50={:.1}us p95={:.1}us ({:.3}ms) p99={:.1}us",
+            nodes.len(),
+            minimap.buckets.len(),
+            minimap.rebuilds,
+            p50.as_secs_f64() * 1e6,
+            p95.as_secs_f64() * 1e6,
+            p95.as_secs_f64() * 1e3,
+            p99.as_secs_f64() * 1e6,
+        );
+        let budget = Duration::from_millis(4);
+        assert!(
+            p95 < budget,
+            "{label} p95 {:?} exceeded budget {:?}",
+            p95,
+            budget
+        );
+        (p95, avg_visited, minimap.buckets.len())
+    };
+
+    let (_p95_2k, visited_2k, buckets_2k) = measure_camera_frames("2001-nodes-camera", &nodes_2k);
+    let (_p95_4k, visited_4k, buckets_4k) = measure_camera_frames("4001-nodes-camera", &nodes_4k);
+
+    // Proof of O(visible + minimap_buckets): doubling offscreen branches keeps visited primitives bounded & constant.
+    assert!(buckets_2k <= MINIMAP_BUCKETS_MAX && buckets_4k <= MINIMAP_BUCKETS_MAX);
+    assert!(
+        visited_2k < 400 && visited_4k < 400,
+        "expected O(visible) culling, got visited_2k={visited_2k} visited_4k={visited_4k}"
+    );
+    assert_eq!(
+        visited_2k, visited_4k,
+        "offscreen branches must not increase per-frame visited primitives"
+    );
+}

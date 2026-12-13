@@ -1,0 +1,103 @@
+//! `StageBatch`: ordered chunks under one purpose, sealed in their own tables (never the state snapshot) once the digest matches.
+
+use akort_proto::v1;
+use akort_proto::v1::{IssueCode, StagePurpose};
+use rusqlite::params;
+
+use crate::error::{Rejection, invalid, issue};
+use crate::mission::enum_field;
+use crate::storage::{Accepted, Decision, Tx};
+
+pub const MAX_CHUNK: usize = 1024 * 1024;
+
+/// Content digest shared with `akort_client::staging::digest`: `fnv1a64:<16 hex>` over the body.
+pub fn digest(bytes: &[u8]) -> String {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let hash = bytes.iter().fold(OFFSET, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(PRIME)
+    });
+    format!("fnv1a64:{hash:016x}")
+}
+
+fn storage(_: rusqlite::Error) -> Rejection {
+    issue(IssueCode::Unsupported)
+}
+
+pub(crate) fn stage_batch(tx: &mut Tx, request: &v1::StageBatchRequest) -> Decision {
+    let purpose: StagePurpose = enum_field("purpose", request.purpose)?;
+    if request.batch_id.is_empty() || request.chunk.len() > MAX_CHUNK {
+        return Err(invalid());
+    }
+    let sealed: bool = tx
+        .sql
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM staged_batches WHERE batch_id = ?1)",
+            params![request.batch_id],
+            |row| row.get(0),
+        )
+        .map_err(storage)?;
+    let (count, first_purpose): (u64, Option<i32>) = tx
+        .sql
+        .query_row(
+            "SELECT COUNT(*), MIN(purpose) FROM staged_chunks WHERE batch_id = ?1",
+            params![request.batch_id],
+            |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)),
+        )
+        .map_err(storage)?;
+    if sealed || first_purpose.is_some_and(|p| p != purpose as i32) || count != request.ordinal {
+        return Err(invalid());
+    }
+    tx.sql
+        .execute(
+            "INSERT INTO staged_chunks (batch_id, ordinal, purpose, chunk) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                request.batch_id,
+                request.ordinal as i64,
+                purpose as i32,
+                request.chunk
+            ],
+        )
+        .map_err(storage)?;
+    if !request.final_chunk {
+        let chunk = tx.make_ref("staged_chunk", &request.batch_id, request.ordinal + 1);
+        return Ok(Accepted::intent(request.ordinal + 1, Some(chunk)));
+    }
+    let body: Vec<u8> = {
+        let mut statement = tx
+            .sql
+            .prepare("SELECT chunk FROM staged_chunks WHERE batch_id = ?1 ORDER BY ordinal")
+            .map_err(storage)?;
+        let chunks = statement
+            .query_map(params![request.batch_id], |row| row.get::<_, Vec<u8>>(0))
+            .map_err(storage)?;
+        let mut body = Vec::new();
+        for chunk in chunks {
+            body.extend(chunk.map_err(storage)?);
+        }
+        body
+    };
+    if digest(&body) != request.digest {
+        return Err(invalid());
+    }
+    tx.sql
+        .execute(
+            "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                request.batch_id,
+                purpose as i32,
+                request.digest,
+                body,
+                tx.next_cursor as i64
+            ],
+        )
+        .map_err(storage)?;
+    tx.sql
+        .execute(
+            "DELETE FROM staged_chunks WHERE batch_id = ?1",
+            params![request.batch_id],
+        )
+        .map_err(storage)?;
+    let sealed = tx.make_ref("staged_batch", &request.batch_id, 1);
+    Ok(Accepted::completed(1, Some(sealed)))
+}

@@ -15,8 +15,7 @@ use crate::mission::{
     revision, set_agent_state, target,
 };
 use crate::state::{
-    AccountMeta, AgentMeta, DaemonState, account_entity_key, account_health, account_status,
-    agent_state, ref_id,
+    AccountMeta, AgentMeta, DaemonState, account_health, account_status, agent_state, ref_id,
 };
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -116,11 +115,7 @@ fn pin_count(state: &DaemonState, account_key: &str) -> usize {
         .tables
         .pins
         .values()
-        .filter(|pin| {
-            pin.route.as_ref().is_some_and(|route| {
-                account_entity_key(&route.harness_key, &pin.account_key) == account_key
-            })
-        })
+        .filter(|pin| pin.account_key == account_key)
         .count()
 }
 
@@ -266,38 +261,30 @@ fn new_route_event(
     tx.put(event);
 }
 
-fn account_key_part(entity_key: &str) -> String {
-    entity_key
-        .split_once('/')
-        .map(|(_, account)| account.to_owned())
-        .unwrap_or_else(|| entity_key.to_owned())
-}
-
 /// Installs the agent's single active pin at `generation`, debiting one launch from the account window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn install_pin(
     tx: &mut Tx,
     agent_id: &str,
     route: v1::RouteTarget,
-    account_entity: &str,
+    account_key: &str,
     generation: u64,
     kind: RouteEventKind,
     cause: Option<ErrorClass>,
     reason: &str,
 ) -> v1::Pin {
     let previous = tx.get::<v1::Pin>(agent_id).cloned();
-    let account_key = account_key_part(account_entity);
     let pin = v1::Pin {
         r#ref: Some(tx.make_ref("pins", agent_id, generation)),
         agent_id: agent_id.to_owned(),
         route: Some(route.clone()),
-        account_key: account_key.clone(),
+        account_key: account_key.to_owned(),
         generation,
         checkpoint_ref: previous.as_ref().and_then(|p| p.checkpoint_ref.clone()),
         inference_slot_lease_id: None,
     };
     tx.put(pin.clone());
-    if let Some(meta) = tx.internal().accounts.get_mut(account_entity) {
+    if let Some(meta) = tx.internal().accounts.get_mut(account_key) {
         meta.launches_in_window += 1;
     }
     new_route_event(
@@ -306,7 +293,7 @@ pub(crate) fn install_pin(
         generation,
         kind,
         previous.as_ref(),
-        Some((&route, &account_key)),
+        Some((&route, account_key)),
         cause,
         reason,
     );
@@ -333,24 +320,17 @@ pub(crate) fn release_pin(tx: &mut Tx, agent_id: &str, kind: RouteEventKind, rea
         None,
         reason,
     );
-    let harness = pin
-        .route
-        .as_ref()
-        .map(|r| r.harness_key.clone())
-        .unwrap_or_default();
-    let account = account_entity_key(&harness, &pin.account_key);
-    complete_pending_disconnect(tx, &account);
+    complete_pending_disconnect(tx, &pin.account_key);
 }
 
-fn complete_pending_disconnect(tx: &mut Tx, account_entity: &str) {
-    let Some(mut account) = tx.get::<v1::Account>(account_entity).cloned() else {
+fn complete_pending_disconnect(tx: &mut Tx, account_key: &str) {
+    let Some(mut account) = tx.get::<v1::Account>(account_key).cloned() else {
         return;
     };
     let pending = account
         .pending_status
         .and_then(|raw| Status::try_from(raw).ok());
-    if pending == Some(Status::AccountStatusDisconnected)
-        && pin_count(tx.state(), account_entity) == 0
+    if pending == Some(Status::AccountStatusDisconnected) && pin_count(tx.state(), account_key) == 0
     {
         account.status = Some(Status::AccountStatusDisconnected as i32);
         account.pending_status = None;
@@ -478,6 +458,8 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     parent.child_count += 1;
     bump(&mut parent.r#ref);
     tx.put(parent);
+    tx.internal().agent_ordinal += 1;
+    let ordinal = tx.internal_ref().agent_ordinal;
     tx.internal().agents.insert(
         agent_id.clone(),
         AgentMeta {
@@ -485,6 +467,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             turn_id: format!("turn-{agent_id}-1"),
             policy_id: policy.as_ref().map(policy_id),
             route_ordinal: chosen.as_ref().map(|c| c.0).unwrap_or_default(),
+            ordinal,
             ..Default::default()
         },
     );
@@ -566,7 +549,7 @@ pub(crate) fn rollover(
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
     let pin = tx.get::<v1::Pin>(agent_id).cloned().ok_or_else(not_found)?;
     let route = pin.route.clone().unwrap_or_default();
-    let current_account = account_entity_key(&route.harness_key, &pin.account_key);
+    let current_account = pin.account_key.clone();
     let now = now_ms(tx);
     let tier1 = ranked_accounts(tx.state(), &route.pool_key, now)
         .into_iter()
@@ -665,8 +648,7 @@ pub(crate) fn report_provider_error(
     if pin.generation != observed_generation {
         return Ok(ErrorOutcome::Stale);
     }
-    let route = pin.route.clone().unwrap_or_default();
-    let account_entity = account_entity_key(&route.harness_key, &pin.account_key);
+    let account_key = pin.account_key.clone();
     let now = now_ms(tx);
     let reaction = react(class);
     let mut next_pin = None;
@@ -678,7 +660,7 @@ pub(crate) fn report_provider_error(
                 let meta = tx
                     .internal()
                     .accounts
-                    .entry(account_entity.clone())
+                    .entry(account_key.clone())
                     .or_default();
                 *meta.outage_since_ms.get_or_insert(now)
             };
@@ -699,7 +681,7 @@ pub(crate) fn report_provider_error(
         }
         ErrorClass::MicroRateLimit => {
             set_overlay(tx, agent_id, error);
-            let meta = tx.internal().accounts.entry(account_entity).or_default();
+            let meta = tx.internal().accounts.entry(account_key).or_default();
             aimd_halve(meta);
             meta.retry_after_until_ms = error.retry_after_ms.map(|ms| now + ms as i64);
         }
@@ -711,7 +693,7 @@ pub(crate) fn report_provider_error(
                     pin: None,
                 });
             };
-            if let Some(mut account) = tx.get::<v1::Account>(&account_entity).cloned() {
+            if let Some(mut account) = tx.get::<v1::Account>(&account_key).cloned() {
                 if account_status(&account) == Some(Status::AccountStatusActive) {
                     account.status = Some(Status::AccountStatusCooldown as i32);
                 }
@@ -751,12 +733,10 @@ pub(crate) fn report_provider_error(
 /// and apply each affected policy's failback mode. Never moves a healthy replacement pin.
 pub(crate) fn report_green(
     tx: &mut Tx,
-    harness_key: &str,
     account_key: &str,
 ) -> Result<Vec<String>, crate::error::Rejection> {
-    let account_entity = account_entity_key(harness_key, account_key);
     let mut account = tx
-        .get::<v1::Account>(&account_entity)
+        .get::<v1::Account>(account_key)
         .cloned()
         .ok_or_else(not_found)?;
     account.health = Some(AccountHealth::Healthy as i32);
@@ -770,20 +750,16 @@ pub(crate) fn report_green(
         account.status = Some(Status::AccountStatusActive as i32);
         account.resets_at = None;
     }
+    let harness_key = account.harness_key.clone();
     bump(&mut account.r#ref);
     tx.put(account);
-    if let Some(meta) = tx.internal().accounts.get_mut(&account_entity) {
+    if let Some(meta) = tx.internal().accounts.get_mut(account_key) {
         meta.outage_since_ms = None;
     }
     let pinned: Vec<String> = tx
         .rows::<v1::Pin>()
         .values()
-        .filter(|pin| {
-            pin.route
-                .as_ref()
-                .is_some_and(|r| r.harness_key == harness_key)
-                && pin.account_key == account_key
-        })
+        .filter(|pin| pin.account_key == account_key)
         .map(|pin| pin.agent_id.clone())
         .collect();
     for agent_id in &pinned {
@@ -792,7 +768,7 @@ pub(crate) fn report_green(
     let pool_key = tx
         .internal_ref()
         .accounts
-        .get(&account_entity)
+        .get(account_key)
         .map(|meta| meta.pool_key.clone())
         .unwrap_or_default();
     let policies: Vec<v1::FallbackPolicy> = tx
@@ -918,11 +894,13 @@ pub(crate) fn failback(tx: &mut Tx, request: &v1::FailbackRequest) -> Decision {
 
 pub(crate) fn advance_congestion_window(
     tx: &mut Tx,
-    harness_key: &str,
     account_key: &str,
 ) -> Result<u32, crate::error::Rejection> {
-    let key = account_entity_key(harness_key, account_key);
-    let meta = tx.internal().accounts.get_mut(&key).ok_or_else(not_found)?;
+    let meta = tx
+        .internal()
+        .accounts
+        .get_mut(account_key)
+        .ok_or_else(not_found)?;
     aimd_grow(meta);
     Ok(meta.aimd_window)
 }
@@ -943,7 +921,7 @@ pub(crate) fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) 
         .clone()
         .filter(|pool| !pool.is_empty())
         .unwrap_or_else(|| format!("{harness_key}-default"));
-    let entity = account_entity_key(&harness_key, &account_key);
+    let entity = account_key;
     let mut account = match tx.get::<v1::Account>(&entity).cloned() {
         Some(existing) => {
             let status = account_status(&existing);
@@ -976,7 +954,6 @@ pub(crate) fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) 
                 entity.clone(),
                 AccountMeta {
                     pool_key: pool_key.clone(),
-                    account_key: account_key.clone(),
                     aimd_window: DEFAULT_ACCOUNT_CAPACITY,
                     aimd_capacity: DEFAULT_ACCOUNT_CAPACITY,
                     ..Default::default()
@@ -985,7 +962,7 @@ pub(crate) fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) 
             v1::Account {
                 r#ref: Some(tx.make_ref("accounts", &entity, 0)),
                 harness_key: harness_key.clone(),
-                label: account_key.clone(),
+                label: entity.clone(),
                 ..Default::default()
             }
         }
@@ -1133,21 +1110,17 @@ pub(crate) fn set_fallback_chain(
 pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequest) -> Decision {
     let wanted: Status = enum_field("status", request.status)?;
     let drain: AccountDrainPolicy = enum_field("drain_policy", request.drain_policy)?;
-    let entity = account_entity_key(&request.harness_id, &request.account_id);
+    let entity = request.account_id.clone();
     let mut account = tx
         .get::<v1::Account>(&entity)
         .cloned()
+        .filter(|account| account.harness_key == request.harness_id)
         .ok_or_else(not_found)?;
     let current = account_status(&account).ok_or_else(invalid)?;
     let pins: Vec<String> = tx
         .rows::<v1::Pin>()
         .values()
-        .filter(|pin| {
-            pin.route
-                .as_ref()
-                .is_some_and(|r| r.harness_key == request.harness_id)
-                && pin.account_key == request.account_id
-        })
+        .filter(|pin| pin.account_key == entity)
         .map(|pin| pin.agent_id.clone())
         .collect();
     let healthy = account_health(&account) == Some(AccountHealth::Healthy);
@@ -1356,12 +1329,7 @@ fn decide_lead(tx: &mut Tx, recovery_id: &str, lead_id: &str) -> v1::RecoveryLea
         )
     } else {
         let blocked = tx.get::<v1::Pin>(lead_id).and_then(|pin| {
-            let harness = pin
-                .route
-                .as_ref()
-                .map(|r| r.harness_key.clone())
-                .unwrap_or_default();
-            let account = tx.get::<v1::Account>(&account_entity_key(&harness, &pin.account_key))?;
+            let account = tx.get::<v1::Account>(&pin.account_key)?;
             match (account_status(account), account_health(account)) {
                 (Some(Status::AccountStatusCooldown), _) => Some(ErrorClass::MacroQuotaExhausted),
                 (_, Some(AccountHealth::Unhealthy)) => Some(ErrorClass::ProviderOutage),

@@ -133,6 +133,8 @@ pub struct AgentMeta {
     pub policy_id: Option<String>,
     pub route_ordinal: u64,
     pub reconnect_attempts: u32,
+    /// Spawn order among the agent's depth peers; subtree pages sort by (depth, ordinal).
+    pub ordinal: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,7 +155,6 @@ pub struct NodeMeta {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountMeta {
     pub pool_key: String,
-    pub account_key: String,
     pub aimd_window: u32,
     pub aimd_capacity: u32,
     pub launches_in_window: u32,
@@ -180,6 +181,7 @@ pub struct ResourceMeta {
 pub struct InternalState {
     pub seeded_atlas: bool,
     pub sequence: u64,
+    pub agent_ordinal: u64,
     pub agents: BTreeMap<String, AgentMeta>,
     pub nodes: BTreeMap<String, NodeMeta>,
     pub accounts: BTreeMap<String, AccountMeta>,
@@ -252,8 +254,4 @@ pub fn account_health(account: &v1::Account) -> Option<v1::AccountHealth> {
     account
         .health
         .and_then(|s| v1::AccountHealth::try_from(s).ok())
-}
-
-pub fn account_entity_key(harness_key: &str, account_key: &str) -> String {
-    format!("{harness_key}/{account_key}")
 }

@@ -1,0 +1,384 @@
+//! Pure window geometry: resolves the locked logical rectangles from window size, density and fold state.
+
+use crate::session::{DensityMode, PanelTab};
+
+pub const CHROME_H: f32 = 40.0;
+pub const JUMP_STRIP_H: f32 = 32.0;
+pub const PANEL_TOOLBAR_H: f32 = 36.0;
+pub const STATUS_H: f32 = 34.0;
+pub const PORTRAIT_STATUS_H: f32 = 28.0;
+pub const SPLITTER_H: f32 = 8.0;
+pub const SPLITTER_GRIP: (f32, f32) = (40.0, 2.0);
+pub const PORTRAIT_TOP_FRACTION: f32 = 0.56;
+pub const PORTRAIT_COLUMN_MAX: f32 = 736.0;
+pub const PORTRAIT_COMPOSER_H: f32 = 104.0;
+pub const COMPOSER_H: f32 = 72.0;
+pub const COMPOSER_BOTTOM_GAP: f32 = 16.0;
+pub const FOLDED_RAIL_W: f32 = 60.0;
+pub const FOLDED_COORDINATOR_W: f32 = 512.0;
+pub const MANAGEMENT_RAIL_W: f32 = 236.0;
+pub const MANAGEMENT_LIST_W: f32 = 280.0;
+pub const LAPTOP_MIN: f32 = 1280.0;
+pub const EXPANDED_MIN: f32 = 1680.0;
+pub const WIDE_MIN: f32 = 2400.0;
+pub const WIDE_COORDINATOR_W: f32 = 800.0;
+pub const WIDE_RAIL_W: f32 = 270.0;
+pub const READING_MAX: f32 = 736.0;
+
+/// A logical-pixel rectangle; boundaries are rounded once here, never at paint.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    pub fn right(&self) -> f32 {
+        self.x + self.w
+    }
+
+    pub fn bottom(&self) -> f32 {
+        self.y + self.h
+    }
+
+    /// Splits off a band of `height` from the top, returning `(band, rest)`.
+    pub fn take_top(&self, height: f32) -> (Rect, Rect) {
+        let height = height.min(self.h);
+        (
+            Rect::new(self.x, self.y, self.w, height),
+            Rect::new(self.x, self.y + height, self.w, self.h - height),
+        )
+    }
+
+    /// A horizontally centered band of at most `max_w`, keeping `inset` from each side.
+    pub fn centered_column(&self, max_w: f32, inset: f32) -> Rect {
+        let w = (self.w - 2.0 * inset).min(max_w).max(0.0);
+        Rect::new(self.x + ((self.w - w) / 2.0).round(), self.y, w, self.h)
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+}
+
+/// Which locked width band resolved the geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutMode {
+    /// Below 1280px or taller than wide: panel above Coordinator, no rail.
+    Portrait,
+    /// 1280..1679.
+    Laptop,
+    /// 1680..2399, rail and Coordinator interpolated.
+    Expanded,
+    /// 2400 and up: Coordinator capped at 800, +1px type.
+    Wide,
+}
+
+/// Every rectangle a frame paints. There is no inspector column at any width.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutRects {
+    pub mode: LayoutMode,
+    pub window: Rect,
+    /// Unified 40px chrome: mission name, stage pill, Pause Tree and panel tabs.
+    pub chrome: Rect,
+    pub rail: Option<Rect>,
+    pub folded: bool,
+    /// Whole Coordinator body, including its jump strip and composer.
+    pub coordinator: Rect,
+    pub jump_strip: Rect,
+    pub reading_column: Rect,
+    pub composer: Rect,
+    /// Whole Control Panel body, including its toolbar.
+    pub panel: Rect,
+    pub panel_toolbar: Rect,
+    pub panel_body: Rect,
+    pub status: Rect,
+    /// Portrait only: draggable splitter and its centered grip.
+    pub splitter: Option<Rect>,
+    pub splitter_grip: Option<Rect>,
+    /// Management replaces Coordinator + panel with a master list and detail.
+    pub management_list: Option<Rect>,
+    pub management_detail: Option<Rect>,
+    /// Pixels added to every type size.
+    pub type_bump: f32,
+    pub composer_radius: f32,
+}
+
+/// Tabs whose content needs width fold the rail automatically inside the laptop band.
+pub fn tab_folds_rail(tab: PanelTab) -> bool {
+    matches!(
+        tab,
+        PanelTab::Grid | PanelTab::Plan | PanelTab::Prs | PanelTab::Details
+    )
+}
+
+pub fn mode_for(width: f32, height: f32) -> LayoutMode {
+    if width < LAPTOP_MIN || height > width {
+        LayoutMode::Portrait
+    } else if width < EXPANDED_MIN {
+        LayoutMode::Laptop
+    } else if width < WIDE_MIN {
+        LayoutMode::Expanded
+    } else {
+        LayoutMode::Wide
+    }
+}
+
+/// Expanded rail and Coordinator widths for a landscape band.
+fn expanded_columns(mode: LayoutMode, width: f32, density: DensityMode) -> (f32, f32) {
+    match mode {
+        LayoutMode::Laptop => match density {
+            DensityMode::Guided => (224.0, 566.0),
+            DensityMode::Dense => (212.0, 516.0),
+        },
+        LayoutMode::Expanded => {
+            let t = ((width - EXPANDED_MIN) / (WIDE_MIN - EXPANDED_MIN)).clamp(0.0, 1.0);
+            ((240.0 + 30.0 * t).round(), (700.0 + 80.0 * t).round())
+        }
+        LayoutMode::Wide | LayoutMode::Portrait => (WIDE_RAIL_W, WIDE_COORDINATOR_W),
+    }
+}
+
+pub fn compute_layout(
+    width: f32,
+    height: f32,
+    density: DensityMode,
+    sidebar_collapsed: bool,
+    active_tab: PanelTab,
+    management_open: bool,
+) -> LayoutRects {
+    let (width, height) = (width.round(), height.round());
+    let mode = mode_for(width, height);
+    if mode == LayoutMode::Portrait {
+        return portrait(width, height, management_open);
+    }
+    let window = Rect::new(0.0, 0.0, width, height);
+    let chrome = Rect::new(0.0, 0.0, width, CHROME_H);
+    let body_h = height - CHROME_H - STATUS_H;
+    let wide = mode == LayoutMode::Wide;
+    let type_bump = if wide {
+        crate::theme::WIDE_TYPE_BUMP
+    } else {
+        0.0
+    };
+    let composer_inset = if wide { 48.0 } else { 18.0 };
+    let reading_inset = if wide { 32.0 } else { 18.0 };
+
+    let (expanded_rail, expanded_coordinator) = expanded_columns(mode, width, density);
+    let folded = !management_open
+        && (sidebar_collapsed || (mode == LayoutMode::Laptop && tab_folds_rail(active_tab)));
+    let (rail_w, coordinator_w) = if management_open {
+        (MANAGEMENT_RAIL_W, 0.0)
+    } else if folded && mode == LayoutMode::Laptop {
+        (FOLDED_RAIL_W, FOLDED_COORDINATOR_W)
+    } else if folded {
+        (FOLDED_RAIL_W, expanded_coordinator)
+    } else {
+        (expanded_rail, expanded_coordinator)
+    };
+
+    let rail = Rect::new(0.0, CHROME_H, rail_w, height - CHROME_H);
+    let work_x = rail_w;
+    let status = Rect::new(work_x, height - STATUS_H, width - work_x, STATUS_H);
+
+    if management_open {
+        let list = Rect::new(work_x, CHROME_H, MANAGEMENT_LIST_W, body_h);
+        let detail = Rect::new(
+            work_x + MANAGEMENT_LIST_W,
+            CHROME_H,
+            width - work_x - MANAGEMENT_LIST_W,
+            body_h,
+        );
+        let (panel_toolbar, panel_body) = detail.take_top(PANEL_TOOLBAR_H);
+        let (jump_strip, _) = list.take_top(JUMP_STRIP_H);
+        return LayoutRects {
+            mode,
+            window,
+            chrome,
+            rail: Some(rail),
+            folded: false,
+            coordinator: list,
+            jump_strip,
+            reading_column: list,
+            composer: Rect::new(list.x, list.bottom(), list.w, 0.0),
+            panel: detail,
+            panel_toolbar,
+            panel_body,
+            status,
+            splitter: None,
+            splitter_grip: None,
+            management_list: Some(list),
+            management_detail: Some(detail),
+            type_bump,
+            composer_radius: 10.0,
+        };
+    }
+
+    let coordinator = Rect::new(work_x, CHROME_H, coordinator_w, body_h);
+    let panel = Rect::new(
+        work_x + coordinator_w,
+        CHROME_H,
+        width - work_x - coordinator_w,
+        body_h,
+    );
+    let (jump_strip, coordinator_rest) = coordinator.take_top(JUMP_STRIP_H);
+    let (panel_toolbar, panel_body) = panel.take_top(PANEL_TOOLBAR_H);
+    let composer_col = coordinator.centered_column(f32::INFINITY, composer_inset);
+    let composer = Rect::new(
+        composer_col.x,
+        coordinator.bottom() - COMPOSER_BOTTOM_GAP - COMPOSER_H,
+        composer_col.w,
+        COMPOSER_H,
+    );
+    let reading = coordinator_rest.centered_column(READING_MAX, reading_inset);
+    let reading_column = Rect::new(
+        reading.x,
+        reading.y,
+        reading.w,
+        composer.y - reading.y - COMPOSER_BOTTOM_GAP,
+    );
+
+    LayoutRects {
+        mode,
+        window,
+        chrome,
+        rail: Some(rail),
+        folded,
+        coordinator,
+        jump_strip,
+        reading_column,
+        composer,
+        panel,
+        panel_toolbar,
+        panel_body,
+        status,
+        splitter: None,
+        splitter_grip: None,
+        management_list: None,
+        management_detail: None,
+        type_bump,
+        composer_radius: 10.0,
+    }
+}
+
+/// A pop-out window gives its whole client area to one panel surface; there is no rail or Coordinator.
+pub fn popout_layout(width: f32, height: f32) -> LayoutRects {
+    let (width, height) = (width.round(), height.round());
+    let window = Rect::new(0.0, 0.0, width, height);
+    let (panel_toolbar, panel_body) = window.take_top(PANEL_TOOLBAR_H);
+    let empty = Rect::new(0.0, height, width, 0.0);
+    LayoutRects {
+        mode: mode_for(width, height),
+        window,
+        chrome: Rect::new(0.0, 0.0, width, 0.0),
+        rail: None,
+        folded: false,
+        coordinator: empty,
+        jump_strip: empty,
+        reading_column: empty,
+        composer: empty,
+        panel: window,
+        panel_toolbar,
+        panel_body,
+        status: empty,
+        splitter: None,
+        splitter_grip: None,
+        management_list: None,
+        management_detail: None,
+        type_bump: if width >= WIDE_MIN {
+            crate::theme::WIDE_TYPE_BUMP
+        } else {
+            0.0
+        },
+        composer_radius: 10.0,
+    }
+}
+
+fn portrait(width: f32, height: f32, management_open: bool) -> LayoutRects {
+    let window = Rect::new(0.0, 0.0, width, height);
+    let top_h = (PORTRAIT_TOP_FRACTION * height).round();
+    let chrome = Rect::new(0.0, 0.0, width, CHROME_H);
+    let panel = Rect::new(0.0, CHROME_H, width, top_h - CHROME_H);
+    let (panel_toolbar, panel_body) = panel.take_top(PANEL_TOOLBAR_H);
+    let splitter = Rect::new(0.0, top_h, width, SPLITTER_H);
+    let (grip_w, grip_h) = SPLITTER_GRIP;
+    let splitter_grip = Rect::new(
+        ((width - grip_w) / 2.0).round(),
+        top_h + ((SPLITTER_H - grip_h) / 2.0).round(),
+        grip_w,
+        grip_h,
+    );
+    let bottom_y = top_h + SPLITTER_H;
+    let bottom_h = height - bottom_y;
+    let coordinator = Rect::new(0.0, bottom_y, width, bottom_h - PORTRAIT_STATUS_H);
+    let status = Rect::new(0.0, height - PORTRAIT_STATUS_H, width, PORTRAIT_STATUS_H);
+    let (jump_strip, coordinator_rest) = coordinator.take_top(JUMP_STRIP_H);
+    let column = coordinator_rest.centered_column(PORTRAIT_COLUMN_MAX, 16.0);
+    let composer = Rect::new(
+        column.x,
+        coordinator.bottom() - COMPOSER_BOTTOM_GAP - PORTRAIT_COMPOSER_H,
+        column.w,
+        PORTRAIT_COMPOSER_H,
+    );
+    let reading_column = Rect::new(
+        column.x,
+        column.y,
+        column.w,
+        composer.y - column.y - COMPOSER_BOTTOM_GAP,
+    );
+    let management = management_open.then(|| Rect::new(0.0, CHROME_H, width, height - CHROME_H));
+    LayoutRects {
+        mode: LayoutMode::Portrait,
+        window,
+        chrome,
+        rail: None,
+        folded: false,
+        coordinator,
+        jump_strip,
+        reading_column,
+        composer,
+        panel,
+        panel_toolbar,
+        panel_body,
+        status,
+        splitter: Some(splitter),
+        splitter_grip: Some(splitter_grip),
+        management_list: None,
+        management_detail: management,
+        type_bump: 0.0,
+        composer_radius: 16.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_height_is_window_minus_74() {
+        let l = compute_layout(
+            1440.0,
+            900.0,
+            DensityMode::Dense,
+            false,
+            PanelTab::Tree,
+            false,
+        );
+        assert_eq!(l.coordinator.h, 826.0);
+        let l = compute_layout(
+            2560.0,
+            1440.0,
+            DensityMode::Dense,
+            false,
+            PanelTab::Tree,
+            false,
+        );
+        assert_eq!(l.panel.h, 1366.0);
+    }
+}

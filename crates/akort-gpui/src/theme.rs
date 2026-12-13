@@ -1,0 +1,310 @@
+//! Semantic OLED tokens, typography and the seven agent-state signals from `04-frontend-gpui.md`.
+
+use std::borrow::Cow;
+
+use gpui::{App, Background, Fill, Hsla, Pixels, Rgba, px, rgb};
+
+use crate::v1;
+
+/// An opaque sRGB token; converts into every GPUI paint type so views write `.bg(theme::PANEL)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Token(pub u32);
+
+impl Token {
+    pub const fn hex(self) -> u32 {
+        self.0
+    }
+
+    pub fn rgba(self) -> Rgba {
+        rgb(self.0)
+    }
+
+    pub fn hsla(self) -> Hsla {
+        self.rgba().into()
+    }
+
+    pub fn alpha(self, alpha: f32) -> Hsla {
+        let mut color = self.hsla();
+        color.a = alpha;
+        color
+    }
+}
+
+impl From<Token> for Rgba {
+    fn from(token: Token) -> Self {
+        token.rgba()
+    }
+}
+
+impl From<Token> for Hsla {
+    fn from(token: Token) -> Self {
+        token.hsla()
+    }
+}
+
+impl From<Token> for Fill {
+    fn from(token: Token) -> Self {
+        Fill::from(token.hsla())
+    }
+}
+
+impl From<Token> for Background {
+    fn from(token: Token) -> Self {
+        Background::from(token.hsla())
+    }
+}
+
+// Seven exhaustive elevations, L0..L6.
+pub const BG: Token = Token(0x000000);
+pub const NAV: Token = Token(0x0A0A0B);
+pub const PANEL: Token = Token(0x121214);
+pub const COMPOSER: Token = PANEL;
+pub const RAISED: Token = Token(0x18181B);
+pub const TRAY: Token = Token(0x1C1D21);
+pub const MENU: Token = Token(0x1F2024);
+pub const PALETTE: Token = Token(0x232428);
+pub const ELEVATIONS: [Token; 7] = [BG, NAV, PANEL, RAISED, TRAY, MENU, PALETTE];
+pub const TILE: Token = Token(0x161619);
+pub const DOTS: Token = Token(0x0D0D0F);
+
+pub const HAIRLINE: Token = Token(0x19191A);
+pub const LINE: Token = Token(0x262629);
+pub const CARD_EDGE: Token = Token(0x2A2A2C);
+pub const HOVER_EDGE: Token = Token(0x3D3D3F);
+pub const TRACK: Token = Token(0x2A2A2C);
+pub const EDGE: Token = Token(0x45454F);
+pub const INPUT_EDGE: Token = Token(0x666770);
+pub const EDGE_IDLE: Token = Token(0x747682);
+pub const PATH: Token = Token(0x7A7B8A);
+pub const LIP: Token = Token(0x36373B);
+pub const HIGHLIGHT: Token = Token(0x303136);
+
+pub const INK: Token = Token(0xF4F4F5);
+pub const BODY: Token = Token(0xD4D4DC);
+pub const MUTED: Token = Token(0xA1A1AA);
+pub const TERTIARY: Token = Token(0x8E8E98);
+pub const DISABLED: Token = Token(0x71717A);
+
+pub const PRIMARY: Token = Token(0x3064E8);
+pub const ON_PRIMARY: Token = Token(0xFFFFFF);
+pub const ACCENT: Token = Token(0xAD8DFD);
+pub const FOCUS: Token = Token(0xA689F1);
+pub const TINT: Token = Token(0x222F4A);
+pub const DANGER: Token = Token(0xF89CA8);
+pub const BRAND: Token = Token(0xE5A93B);
+pub const RECONNECT: Token = Token(0xF0A85B);
+pub const WARN: Token = STATUS_WARN;
+
+pub const STATUS_POSITIVE: Token = Token(0x153932);
+pub const STATUS_BLUE: Token = Token(0x1C2E4A);
+pub const STATUS_WARN: Token = Token(0x271F13);
+pub const STATUS_PURPLE: Token = Token(0x2D2542);
+pub const STATUS_RED: Token = Token(0x3E2228);
+
+/// Palette scrim: 64% pure black over the work area.
+pub const SCRIM_ALPHA: f32 = 0.64;
+
+pub const FONT_SANS: &str = "Inter";
+pub const FONT_MONO: &str = "JetBrains Mono";
+
+static INTER: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+static JETBRAINS_MONO: &[u8] = include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf");
+
+/// Registers the bundled variable faces before first measure; capture fails if this errors.
+pub fn load_bundled_fonts(cx: &App) -> gpui::Result<()> {
+    cx.text_system()
+        .add_fonts(vec![Cow::Borrowed(INTER), Cow::Borrowed(JETBRAINS_MONO)])
+}
+
+/// Type sizes in logical pixels at 1×, before the wide-display bump.
+pub mod size {
+    pub const CHROME: f32 = 12.5;
+    pub const CHROME_SMALL: f32 = 12.0;
+    pub const NODE_TITLE: f32 = 13.0;
+    pub const CONVERSATION: f32 = 13.5;
+    pub const CONVERSATION_LINE: f32 = 20.0;
+    pub const TRAY_LABEL: f32 = 11.5;
+    pub const MONO_COUNTER: f32 = 11.0;
+    pub const MONO_COUNTER_LINE: f32 = 16.0;
+    pub const MONO_LOG: f32 = 12.0;
+    pub const MONO_LOG_LINE: f32 = 18.0;
+    pub const SECTION: f32 = 11.0;
+    pub const HEADING: f32 = 15.0;
+}
+
+/// Wide displays (>= 2400 logical px) add 1px to every type size; geometry is unchanged.
+pub const WIDE_TYPE_BUMP: f32 = 1.0;
+
+/// Applies the layout's type bump to a base size.
+pub fn type_px(base: f32, bump: f32) -> Pixels {
+    px(base + bump)
+}
+
+/// The seven exhaustive agent states, in wire order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum AgentState {
+    Running,
+    Waiting,
+    NeedsYou,
+    Queued,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl AgentState {
+    pub const ALL: [AgentState; 7] = [
+        AgentState::Running,
+        AgentState::Waiting,
+        AgentState::NeedsYou,
+        AgentState::Queued,
+        AgentState::Done,
+        AgentState::Failed,
+        AgentState::Stopped,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn from_wire(state: Option<i32>) -> Option<Self> {
+        let state = v1::AgentState::try_from(state?).ok()?;
+        Some(match state {
+            v1::AgentState::Running => Self::Running,
+            v1::AgentState::Waiting => Self::Waiting,
+            v1::AgentState::NeedsYou => Self::NeedsYou,
+            v1::AgentState::Queued => Self::Queued,
+            v1::AgentState::Done => Self::Done,
+            v1::AgentState::Failed => Self::Failed,
+            v1::AgentState::Stopped => Self::Stopped,
+        })
+    }
+
+    pub const fn color(self) -> Token {
+        match self {
+            Self::Running => Token(0x72E0B0),
+            Self::Waiting => Token(0x93BBFF),
+            Self::NeedsYou => Token(0xFFCA6A),
+            Self::Queued => Token(0xC3ACFF),
+            Self::Done => Token(0xA9BBCF),
+            Self::Failed => Token(0xFF9292),
+            Self::Stopped => Token(0xBCC3CC),
+        }
+    }
+
+    /// Lucide glyph name from the visual contract.
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Running => "loader",
+            Self::Waiting => "git-fork",
+            Self::NeedsYou => "diamond-plus",
+            Self::Queued => "pause",
+            Self::Done => "circle-check",
+            Self::Failed => "circle-x",
+            Self::Stopped => "square",
+        }
+    }
+
+    /// Static text glyph used until vector icons land in `assets/icons/`.
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Running => "◌",
+            Self::Waiting => "⑂",
+            Self::NeedsYou => "◈",
+            Self::Queued => "⏸",
+            Self::Done => "✓",
+            Self::Failed => "✕",
+            Self::Stopped => "■",
+        }
+    }
+
+    /// Accessible state name.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Waiting => "Waiting",
+            Self::NeedsYou => "Needs you",
+            Self::Queued => "Queued",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+        }
+    }
+
+    /// Only Running, Waiting and Queued can carry the Reconnecting overlay.
+    pub const fn accepts_reconnecting(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting | Self::Queued)
+    }
+}
+
+/// The Reconnecting overlay badge: decorates a state, never an eighth bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconnectingStyle {
+    pub fill: Token,
+    pub text: Token,
+    pub glyph: &'static str,
+    pub symbol: &'static str,
+    pub label: &'static str,
+}
+
+pub const RECONNECTING: ReconnectingStyle = ReconnectingStyle {
+    fill: STATUS_WARN,
+    text: RECONNECT,
+    glyph: "rotate-cw",
+    symbol: "↻",
+    label: "Reconnecting",
+};
+
+/// Returns the overlay style when `state` may carry it and the wire overlay is present.
+pub fn reconnecting_overlay(
+    state: AgentState,
+    overlay: Option<&v1::ReconnectingOverlay>,
+) -> Option<ReconnectingStyle> {
+    (state.accepts_reconnecting() && overlay.is_some()).then_some(RECONNECTING)
+}
+
+/// Neutral role glyphs; roles never borrow state colors.
+pub fn role_symbol(role_key: &str) -> &'static str {
+    match role_key {
+        "coordinator" | "root" => "◆",
+        "lead" => "▲",
+        "build" | "builder" | "implementer" => "▣",
+        "review" | "reviewer" => "◎",
+        "verify" | "tester" | "test" => "✓",
+        "watcher" => "◉",
+        "probe" => "⌁",
+        "research" => "◇",
+        _ => "●",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seven_states_in_wire_order() {
+        for (index, state) in AgentState::ALL.iter().enumerate() {
+            assert_eq!(state.index(), index);
+            assert_eq!(AgentState::from_wire(Some(index as i32)), Some(*state));
+        }
+        assert_eq!(AgentState::from_wire(Some(7)), None);
+    }
+
+    #[test]
+    fn reconnecting_only_overlays_live_states() {
+        let overlay = v1::ReconnectingOverlay::default();
+        assert!(reconnecting_overlay(AgentState::Running, Some(&overlay)).is_some());
+        assert!(reconnecting_overlay(AgentState::Done, Some(&overlay)).is_none());
+        assert!(reconnecting_overlay(AgentState::Waiting, None).is_none());
+    }
+
+    #[test]
+    fn elevations_are_strictly_brighter() {
+        let luma = |t: Token| {
+            let [_, r, g, b] = t.hex().to_be_bytes();
+            u32::from(r) + u32::from(g) + u32::from(b)
+        };
+        assert!(ELEVATIONS.windows(2).all(|w| luma(w[0]) < luma(w[1])));
+    }
+}

@@ -24,7 +24,10 @@ const MAILBOX_DEPTH: usize = 256;
 const EVENT_FANOUT_DEPTH: usize = 1024;
 
 /// Append-only migrations: never rewrite a shipped entry, add a new numbered file instead.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_initial.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_initial.sql")),
+    (2, include_str!("../migrations/0002_staged_chunks.sql")),
+];
 
 #[derive(Debug, Clone)]
 pub struct CommitBatch {

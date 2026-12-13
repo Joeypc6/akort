@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = ["crates/akort-proto", "crates/akort-client", "crates/akort-daemon"]
+members = [
+    "crates/akort-proto",
+    "crates/akort-client",
+    "crates/akort-daemon",
+    "crates/akort-mobile-ffi",
+    "crates/akort-gpui",
+    "apps/desktop",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +20,7 @@ publish = false
 akort-proto = { path = "crates/akort-proto" }
 akort-client = { path = "crates/akort-client" }
 akort-daemon = { path = "crates/akort-daemon" }
+akort-gpui = { path = "crates/akort-gpui" }
 
 tonic = "0.14.10"
 tonic-prost = "0.14.10"
@@ -22,10 +30,6 @@ prost-types = "0.14.6"
 
 tokio = { version = "1.54", features = ["full"] }
 tokio-stream = "0.1"
-async-stream = "0.3"
-async-trait = "0.1"
-futures = "0.3"
-bytes = "1.10"
 
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }

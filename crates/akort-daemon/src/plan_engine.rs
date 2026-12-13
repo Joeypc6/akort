@@ -628,15 +628,17 @@ pub fn lane_blockers(
         if check.pr_id != ref_id(&pr.r#ref) || check.head_sha != head {
             continue;
         }
-        let status = check.status.and_then(|raw| CheckStatus::try_from(raw).ok());
-        if !matches!(status, Some(CheckStatus::Success | CheckStatus::Skipped)) {
-            out.push(blocker(
-                env,
-                lane_id,
-                check.r#ref.clone().unwrap_or_default(),
-                "check_not_green",
-            ));
-        }
+        let reason = match check.status.and_then(|raw| CheckStatus::try_from(raw).ok()) {
+            Some(CheckStatus::Success | CheckStatus::Skipped) => continue,
+            Some(CheckStatus::Pending | CheckStatus::Running) => "check_pending",
+            _ => "check_failed",
+        };
+        out.push(blocker(
+            env,
+            lane_id,
+            check.r#ref.clone().unwrap_or_default(),
+            reason,
+        ));
     }
     let attested = state
         .internal
@@ -841,7 +843,7 @@ pub(crate) fn observe_check(
     status: CheckStatus,
 ) -> Result<(), crate::error::Rejection> {
     tx.get::<v1::PullRequest>(pr_id).ok_or_else(not_found)?;
-    let id = format!("{pr_id}:{name}");
+    let id = format!("check-{pr_id}-{name}");
     let mut check = tx
         .get::<v1::PrCheck>(&id)
         .cloned()

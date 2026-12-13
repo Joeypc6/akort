@@ -15,7 +15,7 @@ use akort_proto::v1::tree_service_server::TreeService;
 use tonic::{Request, Response, Status};
 
 use crate::daemon::{Actor, AkortDaemon, Command};
-use crate::state::{DaemonState, Entity, account_entity_key, ref_id};
+use crate::state::{DaemonState, Entity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
 
 pub const ACTOR_HEADER: &str = "x-akort-actor";
@@ -254,11 +254,14 @@ service! {
     }
     lists {
         list_subtree(ListSubtreeRequest) -> ListSubtreeResponse |s, r| [format!("subtree:{}:{}:{}", r.root_id, r.min_depth, r.max_depth)] {
-            mission::descendants(s, &r.root_id)
+            sorted(mission::descendants(s, &r.root_id)
                 .into_iter()
                 .filter(|(_, depth)| *depth >= r.min_depth && (r.max_depth == 0 || *depth <= r.max_depth))
-                .filter_map(|(id, depth)| s.get::<v1::Agent>(&id).map(|agent| (format!("{depth:04}/{id}"), agent)))
-                .collect::<Vec<_>>()
+                .filter_map(|(id, depth)| {
+                    let ordinal = s.internal.agents.get(&id).map(|meta| meta.ordinal).unwrap_or_default();
+                    s.get::<v1::Agent>(&id).map(|agent| (format!("{depth:04}/{ordinal:012}/{id}"), agent))
+                })
+                .collect::<Vec<_>>())
         };
         list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse |s, r| [format!("ancestors:{}", r.agent_id)] {
             let mut rows = Vec::new();
@@ -448,7 +451,14 @@ service! {
         set_account_status(SetAccountStatusRequest);
     }
     lists {
-        list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse |s, _r| ["harnesses".into()] all::<v1::Harness>(s);
+        list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse |s, _r| ["harnesses".into()] {
+            sorted(s.rows::<v1::Harness>().iter()
+                .map(|(key, harness)| {
+                    let rank = harness.connection.unwrap_or(i32::MAX);
+                    (format!("{rank:010}/{}/{key}", harness.label.to_lowercase()), harness)
+                })
+                .collect())
+        };
         list_models(ListModelsRequest) -> ListModelsResponse |s, r| [format!("models:{}", opt(&r.harness_key))] {
             by::<v1::Model>(s, |model| r.harness_key.as_ref().is_none_or(|key| &model.harness_key == key))
         };
@@ -465,10 +475,7 @@ service! {
         list_pins(ListPinsRequest) -> ListPinsResponse |s, r| [format!("pins:{}:{}", opt(&r.account_key), opt(&r.agent_id))] {
             by::<v1::Pin>(s, |pin| {
                 r.agent_id.as_ref().is_none_or(|agent| &pin.agent_id == agent)
-                    && r.account_key.as_ref().is_none_or(|account| {
-                        &pin.account_key == account
-                            || pin.route.as_ref().is_some_and(|route| &account_entity_key(&route.harness_key, &pin.account_key) == account)
-                    })
+                    && r.account_key.as_ref().is_none_or(|account| &pin.account_key == account)
             })
         };
         list_quotas(ListQuotasRequest) -> ListQuotasResponse |s, r| [format!("quotas:{}", r.account_key)] {

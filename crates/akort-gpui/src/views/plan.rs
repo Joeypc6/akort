@@ -1,0 +1,1485 @@
+//! Plan: DAG canvas, list, findings, land lane triage gate and file ownership.
+
+use std::collections::HashMap;
+
+use akort_client::Command;
+use akort_client::shadow::atlas::{
+    HEAD_248, MILESTONE_01, NODE_FALLBACK_MARKER, NODE_LOCATION_STREAM, NODE_MAP_VIEW,
+    NODE_MOBILE_BUNDLE, NODE_POSITION_EVENT, NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY, PR_248,
+    STREAM_RS,
+};
+use gpui::{
+    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    PathBuilder, SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px,
+};
+
+use crate::components;
+use crate::layout::{self, LayoutRects};
+use crate::perf::edge_curve;
+use crate::session::{DesktopSession, PlanSubView};
+use crate::theme::{self, AgentState, Token};
+use crate::v1;
+
+const PLAN_REVISION: u64 = 12;
+const CARD_W: f32 = 244.0;
+const CARD_H: f32 = 76.0;
+const COL_PITCH: f32 = 286.0;
+const ROW_PITCH: f32 = 104.0;
+const CANVAS_PAD_X: f32 = 24.0;
+const CANVAS_PAD_Y: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeStatus {
+    Satisfied,
+    Live,
+    Waiting,
+}
+
+impl EdgeStatus {
+    const fn color(self) -> Token {
+        match self {
+            Self::Satisfied => AgentState::Done.color(),
+            Self::Live => AgentState::Running.color(),
+            Self::Waiting => AgentState::Waiting.color(),
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Satisfied => "Satisfied",
+            Self::Live => "Live",
+            Self::Waiting => "Waiting",
+        }
+    }
+}
+
+const DAG_EDGES: [(&str, &str, EdgeStatus); 6] = [
+    (NODE_POSITION_EVENT, NODE_MAP_VIEW, EdgeStatus::Satisfied),
+    (
+        NODE_POSITION_EVENT,
+        NODE_LOCATION_STREAM,
+        EdgeStatus::Satisfied,
+    ),
+    (
+        NODE_REFRESH_INTERVAL,
+        NODE_LOCATION_STREAM,
+        EdgeStatus::Waiting,
+    ),
+    (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER, EdgeStatus::Live),
+    (NODE_MAP_VIEW, NODE_ROUTE_REPLAY, EdgeStatus::Satisfied),
+    (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, EdgeStatus::Live),
+];
+
+/// Fills `layout.panel` (36px toolbar + active Plan sub-view body).
+pub fn render_plan(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = layout.type_bump;
+    let body = match session.plan_sub_view {
+        PlanSubView::Canvas => render_canvas(session, bump, cx),
+        PlanSubView::List => render_list(session, bump, cx),
+        PlanSubView::Findings => render_findings_view(session, bump, cx),
+        PlanSubView::LandLane => render_land_lane_view(session, bump, cx),
+        PlanSubView::Ownership => render_ownership_view(session, bump, cx),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .bg(theme::BG)
+        .font_family(theme::FONT_SANS)
+        .child(render_toolbar(session, bump, cx))
+        .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body))
+        .into_any_element()
+}
+
+fn render_toolbar(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let node_count = session.snapshot.plan_nodes.len();
+    let plan_findings = plan_findings_list(session).len();
+    let untriaged = total_untriaged(session);
+
+    let tabs = [
+        (PlanSubView::Canvas, "Canvas"),
+        (PlanSubView::List, "List"),
+        (PlanSubView::Findings, "Findings"),
+        (PlanSubView::LandLane, "Land Lane"),
+        (PlanSubView::Ownership, "Ownership"),
+    ];
+
+    let mut switcher = div().flex().flex_row().items_center().gap(px(4.0));
+    for (view, label) in tabs {
+        let active = session.plan_sub_view == view;
+        switcher = switcher.child(
+            components::pill_chip(label, active)
+                .id(("plan-subview", view as usize))
+                .cursor_pointer()
+                .on_click(cx.listener(move |session, _, _, cx| {
+                    session.plan_sub_view = view;
+                    cx.notify();
+                })),
+        );
+    }
+
+    let follow_up_pill = div()
+        .id("plan-toolbar-followups")
+        .flex()
+        .items_center()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded_full()
+        .border_1()
+        .cursor_pointer()
+        .font_family(theme::FONT_MONO)
+        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+        .font_weight(FontWeight::SEMIBOLD)
+        .bg(if untriaged > 0 {
+            theme::STATUS_WARN
+        } else {
+            theme::STATUS_POSITIVE
+        })
+        .border_color(if untriaged > 0 {
+            AgentState::NeedsYou.color()
+        } else {
+            AgentState::Running.color()
+        })
+        .text_color(if untriaged > 0 {
+            AgentState::NeedsYou.color()
+        } else {
+            AgentState::Running.color()
+        })
+        .child(format!("Follow-ups {untriaged}"))
+        .on_click(cx.listener(|session, _, _, cx| {
+            session.plan_sub_view = PlanSubView::Findings;
+            cx.notify();
+        }));
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .h(px(layout::PANEL_TOOLBAR_H))
+        .px(px(12.0))
+        .gap(px(8.0))
+        .bg(theme::NAV)
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::INK,
+                        format!("Revision {PLAN_REVISION} · {node_count} nodes"),
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                )
+                .child(switcher),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(toolbar_badge(
+                    "Spec reviewer · 2 pending",
+                    theme::RAISED,
+                    theme::MUTED,
+                    bump,
+                ))
+                .child(
+                    toolbar_badge(
+                        format!("Findings {plan_findings}"),
+                        theme::PANEL,
+                        theme::BODY,
+                        bump,
+                    )
+                    .id("plan-toolbar-findings")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|session, _, _, cx| {
+                        session.plan_sub_view = PlanSubView::Findings;
+                        cx.notify();
+                    })),
+                )
+                .child(follow_up_pill)
+                .child(
+                    toolbar_badge("Review delta", theme::PANEL, theme::BODY, bump)
+                        .id("plan-toolbar-delta")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|session, _, _, cx| {
+                            session.plan_sub_view = PlanSubView::List;
+                            cx.notify();
+                        })),
+                )
+                .child(toolbar_badge(
+                    "Milestone 01 · 18 verified",
+                    theme::PANEL,
+                    theme::TERTIARY,
+                    bump,
+                )),
+        )
+        .into_any_element()
+}
+
+fn toolbar_badge(label: impl Into<gpui::SharedString>, fill: Token, text: Token, bump: f32) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded_full()
+        .bg(fill)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .font_family(theme::FONT_SANS)
+        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+        .text_color(text)
+        .child(label.into())
+}
+
+fn render_canvas(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let nodes = ordered_plan_nodes(session);
+    let positions = dag_positions(&nodes);
+
+    type EdgeSegment = ((f32, f32), (f32, f32), Token);
+    let mut edge_segments: Vec<EdgeSegment> = Vec::new();
+    for (from_id, to_id, status) in DAG_EDGES {
+        if let (Some(&(fx, fy)), Some(&(tx, ty))) = (positions.get(from_id), positions.get(to_id)) {
+            edge_segments.push((
+                (fx + CARD_W, fy + CARD_H / 2.0),
+                (tx, ty + CARD_H / 2.0),
+                status.color(),
+            ));
+        }
+    }
+
+    let edge_layer = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let ox = f32::from(bounds.origin.x);
+            let oy = f32::from(bounds.origin.y);
+            for (a, b, color) in &edge_segments {
+                let [p0, p1, p2, p3] = edge_curve(*a, *b);
+                let mut builder = PathBuilder::stroke(px(1.5));
+                builder.move_to(point(px(ox + p0.0), px(oy + p0.1)));
+                builder.cubic_bezier_to(
+                    point(px(ox + p3.0), px(oy + p3.1)),
+                    point(px(ox + p1.0), px(oy + p1.1)),
+                    point(px(ox + p2.0), px(oy + p2.1)),
+                );
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, *color);
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full();
+
+    let mut graph_layer = div()
+        .relative()
+        .flex_1()
+        .w_full()
+        .bg(theme::BG)
+        .overflow_hidden()
+        .child(edge_layer);
+
+    for node in &nodes {
+        if let Some(&(x, y)) = positions.get(node.id.as_str()) {
+            graph_layer = graph_layer.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .child(render_dag_card(session, node, bump, cx)),
+            );
+        }
+    }
+
+    let legend = div()
+        .absolute()
+        .left(px(16.0))
+        .bottom(px(14.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(10.0))
+        .h(px(26.0))
+        .rounded(px(6.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .children(
+            [EdgeStatus::Satisfied, EdgeStatus::Live, EdgeStatus::Waiting]
+                .into_iter()
+                .map(|status| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(div().w(px(12.0)).h(px(2.0)).bg(status.color()))
+                        .child(components::text(
+                            theme::size::TRAY_LABEL + bump,
+                            theme::MUTED,
+                            status.label(),
+                        ))
+                }),
+        );
+
+    graph_layer = graph_layer.child(legend);
+
+    let footer = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .h(px(44.0))
+        .px(px(14.0))
+        .bg(theme::NAV)
+        .border_t_1()
+        .border_color(theme::HAIRLINE)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(theme::STATUS_RED)
+                        .font_family(theme::FONT_MONO)
+                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                        .text_color(AgentState::Failed.color())
+                        .child("Conflict"),
+                )
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::BODY,
+                    "stream.rs is also owned by Fallback marker.",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    components::secondary_button("plan-resolve-conflict", "Resolve conflict")
+                        .on_click(cx.listener(|session, _, _, cx| {
+                            session.plan_sub_view = PlanSubView::Ownership;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    components::primary_button("plan-run-ready", "Run ready").on_click(
+                        cx.listener(|session, _, _, cx| {
+                            let rpc =
+                                session.store.submit(Command::RunReady(v1::RunReadyRequest {
+                                    meta: Some(v1::CommandMeta::default()),
+                                    selection_ref: None,
+                                }));
+                            session.rt.spawn(rpc);
+                            cx.notify();
+                        }),
+                    ),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(graph_layer)
+        .child(footer)
+        .into_any_element()
+}
+
+fn render_dag_card(
+    session: &DesktopSession,
+    node: &v1::PlanNode,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let kind_label = plan_kind_label(node.kind);
+    let title = node_title(&node.id);
+    let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
+    let is_conflict = node.id == NODE_LOCATION_STREAM;
+    let owner_id = node.owner.clone();
+
+    div()
+        .id(SharedString::from(format!("plan-node-card-{}", node.id)))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .w(px(CARD_W))
+        .h(px(CARD_H))
+        .px(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(if is_conflict {
+            AgentState::Failed.color()
+        } else {
+            theme::CARD_EDGE
+        })
+        .hover(|s| s.border_color(theme::HOVER_EDGE))
+        .cursor_pointer()
+        .on_click(cx.listener(move |session, _, _, cx| {
+            session.select_agent(Some(owner_id.clone()), cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(theme::RAISED)
+                        .font_family(theme::FONT_SANS)
+                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::MUTED)
+                        .child(kind_label),
+                )
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    format!("rev {}", node.revision),
+                )),
+        )
+        .child(
+            div()
+                .font_family(theme::FONT_SANS)
+                .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::INK)
+                .child(title),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(badge_bg)
+                        .font_family(theme::FONT_MONO)
+                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                        .text_color(badge_fg)
+                        .child(badge_text),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_list(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let nodes = ordered_plan_nodes(session);
+    let mut rows = div().flex().flex_col().gap(px(6.0));
+    for node in &nodes {
+        let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
+        let owner_name = session
+            .agent(&node.owner)
+            .map_or(node.owner.as_str(), |a| a.title.as_str())
+            .to_owned();
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(9.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(theme::RAISED)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .text_color(theme::MUTED)
+                                .child(plan_kind_label(node.kind)),
+                        )
+                        .child(
+                            components::text(
+                                theme::size::NODE_TITLE + bump,
+                                theme::INK,
+                                node_title(&node.id),
+                            )
+                            .font_weight(FontWeight::MEDIUM),
+                        )
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::TERTIARY,
+                            format!("rev {}", node.revision),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::MUTED,
+                            owner_name,
+                        ))
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(badge_bg)
+                                .font_family(theme::FONT_MONO)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .text_color(badge_fg)
+                                .child(badge_text),
+                        ),
+                ),
+        );
+    }
+
+    let compaction_bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    components::text(
+                        theme::size::CHROME + bump,
+                        theme::INK,
+                        "Milestone 01 · 18 verified",
+                    )
+                    .font_weight(FontWeight::MEDIUM),
+                )
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::TERTIARY,
+                    "Folded verified interior anchored at Position event (0 live blockers).",
+                )),
+        )
+        .child(
+            components::secondary_button("plan-compact-interior", "Compact verified interior")
+                .on_click(cx.listener(|session, _, _, cx| {
+                    let selection = session
+                        .snapshot
+                        .plan_nodes
+                        .values()
+                        .filter(|n| n.verdict == Some(v1::Verdict::Approve as i32))
+                        .map(|n| v1::NodeRevisionPrecondition {
+                            node_id: n.id.clone(),
+                            expected_revision: n.revision,
+                        })
+                        .collect();
+                    let rpc = session.store.compact_plan(MILESTONE_01, selection);
+                    session.rt.spawn(rpc);
+                    cx.notify();
+                })),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .p(px(16.0))
+        .gap(px(12.0))
+        .child(compaction_bar)
+        .child(components::section_label("PLAN NODES"))
+        .child(rows)
+        .into_any_element()
+}
+
+fn render_findings_view(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .p(px(16.0))
+                .gap(px(14.0))
+                .overflow_hidden()
+                .child(render_follow_ups_section(session, bump, cx))
+                .child(render_plan_findings_section(session, bump)),
+        )
+        .child(render_land_lane_bar(session, bump, cx))
+        .into_any_element()
+}
+
+fn render_land_lane_view(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let untriaged = lane_untriaged_count(session, NODE_MAP_VIEW);
+    let checks_failing = pr_checks_failing(session, NODE_MAP_VIEW);
+    let head_sha = lane_head_sha(session, NODE_MAP_VIEW);
+
+    let stages = [
+        (
+            "Verify",
+            if checks_failing { "7/8 passed" } else { "Pass" },
+            !checks_failing,
+        ),
+        (
+            "Triage",
+            if untriaged > 0 { "Blocked" } else { "Cleared" },
+            untriaged == 0,
+        ),
+        ("Merge", "Pending", false),
+        ("Queue", "Pending", false),
+        ("Cleanup", "Pending", false),
+    ];
+
+    let header = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    components::text(
+                        theme::size::HEADING + bump,
+                        theme::INK,
+                        "Land Lane · Map view",
+                    )
+                    .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::MUTED,
+                    format!("PR #248 · head {head_sha}"),
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .children(stages.into_iter().map(|(name, status, ok)| {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(theme::RAISED)
+                        .border_1()
+                        .border_color(if ok {
+                            AgentState::Running.color()
+                        } else {
+                            theme::LINE
+                        })
+                        .child(components::text(
+                            theme::size::TRAY_LABEL + bump,
+                            theme::INK,
+                            name,
+                        ))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            if ok {
+                                AgentState::Running.color()
+                            } else {
+                                theme::TERTIARY
+                            },
+                            status,
+                        ))
+                })),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .p(px(16.0))
+                .gap(px(14.0))
+                .overflow_hidden()
+                .child(header)
+                .child(render_follow_ups_section(session, bump, cx))
+                .child(render_plan_findings_section(session, bump)),
+        )
+        .child(render_land_lane_bar(session, bump, cx))
+        .into_any_element()
+}
+
+fn render_follow_ups_section(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let follow_ups = follow_up_findings(session);
+    let untriaged = follow_ups
+        .iter()
+        .filter(|f| f.disposition.is_none() && f.state != Some(v1::FindingState::Resolved as i32))
+        .count();
+
+    let mut list = div().flex().flex_col().gap(px(8.0));
+    for finding in follow_ups {
+        let id = finding
+            .r#ref
+            .as_ref()
+            .map(|r| r.id.clone())
+            .unwrap_or_default();
+        let kind_text = follow_up_kind_label(finding.kind);
+        let confirmed_disp = finding
+            .disposition
+            .and_then(|d| v1::TriageDisposition::try_from(d).ok());
+        let pending_disp = session.snapshot.pending_triage(&id);
+        let status_pill = match (confirmed_disp, pending_disp) {
+            (Some(disp), _) => div()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(theme::STATUS_POSITIVE)
+                .font_family(theme::FONT_MONO)
+                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                .text_color(AgentState::Running.color())
+                .child(disposition_label(disp)),
+            (None, Some(disp)) => div()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(theme::STATUS_BLUE)
+                .font_family(theme::FONT_MONO)
+                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                .text_color(AgentState::Waiting.color())
+                .child(format!("{}…", disposition_label(disp))),
+            (None, None) => div()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(theme::STATUS_WARN)
+                .font_family(theme::FONT_MONO)
+                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                .text_color(AgentState::NeedsYou.color())
+                .child("untriaged"),
+        };
+
+        let actions = [
+            ("Fix now", v1::TriageDisposition::FixNow, None),
+            ("Bind lane", v1::TriageDisposition::BoundLane, None),
+            (
+                "Defer",
+                v1::TriageDisposition::Deferred,
+                Some("deferred in review"),
+            ),
+            ("Spawn hotfix", v1::TriageDisposition::HotfixSpawned, None),
+        ];
+
+        let mut btn_row = div().flex().flex_row().items_center().gap(px(6.0));
+        for (idx, (label, disp, reason)) in actions.into_iter().enumerate() {
+            let finding_id = id.clone();
+            let reason_owned = reason.map(str::to_owned);
+            let selected = confirmed_disp == Some(disp);
+            let btn_id = SharedString::from(format!("triage-btn-{id}-{idx}"));
+            let btn = if selected {
+                components::secondary_button(btn_id, label)
+                    .bg(theme::TINT)
+                    .border_color(theme::PRIMARY)
+                    .text_color(theme::INK)
+            } else {
+                components::secondary_button(btn_id, label)
+            };
+            btn_row = btn_row.child(btn.on_click(cx.listener(move |session, _, _, cx| {
+                session.triage_follow_up(&finding_id, disp, reason_owned.clone(), cx);
+            })));
+        }
+
+        list = list.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(if confirmed_disp.is_none() {
+                    AgentState::NeedsYou.color()
+                } else {
+                    theme::CARD_EDGE
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(theme::RAISED)
+                                        .font_family(theme::FONT_MONO)
+                                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme::ACCENT)
+                                        .child(kind_text),
+                                )
+                                .child(status_pill)
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::TERTIARY,
+                                    format!(
+                                        "{} · {}",
+                                        node_title(&finding.lane_id),
+                                        finding.reviewed_sha
+                                    ),
+                                )),
+                        ),
+                )
+                .child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::INK,
+                    finding.summary.clone(),
+                ))
+                .child(btn_row),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::section_label(format!(
+                    "Follow-ups to triage ({untriaged})"
+                )))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    "review_submit(follow_ups[])",
+                )),
+        )
+        .child(list)
+        .into_any_element()
+}
+
+fn render_plan_findings_section(session: &DesktopSession, bump: f32) -> AnyElement {
+    let findings = plan_findings_list(session);
+    let mut rows = div().flex().flex_col().gap(px(6.0));
+    for finding in findings {
+        let (sev_label, sev_bg, sev_fg) = match finding
+            .severity
+            .and_then(|s| v1::Severity::try_from(s).ok())
+        {
+            Some(v1::Severity::P0) => ("P0", theme::STATUS_RED, AgentState::Failed.color()),
+            Some(v1::Severity::P1) => ("P1", theme::STATUS_WARN, AgentState::NeedsYou.color()),
+            _ => ("P2", theme::RAISED, theme::MUTED),
+        };
+        let disp_text = finding
+            .disposition
+            .and_then(|d| v1::TriageDisposition::try_from(d).ok())
+            .map(disposition_label)
+            .unwrap_or("untriaged");
+
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(sev_bg)
+                                .font_family(theme::FONT_MONO)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(sev_fg)
+                                .child(sev_label),
+                        )
+                        .child(components::text(
+                            theme::size::CHROME + bump,
+                            theme::BODY,
+                            finding.summary.clone(),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::TERTIARY,
+                            node_title(&finding.lane_id),
+                        ))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::MUTED,
+                            disp_text,
+                        )),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(components::section_label("PLAN FINDINGS"))
+        .child(rows)
+        .into_any_element()
+}
+
+fn render_land_lane_bar(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let untriaged = lane_untriaged_count(session, NODE_MAP_VIEW);
+    let checks_failing = pr_checks_failing(session, NODE_MAP_VIEW);
+    let eligible = untriaged == 0 && !checks_failing;
+    let head_sha = lane_head_sha(session, NODE_MAP_VIEW);
+
+    let blocker_copy = if untriaged > 0 {
+        format!("Blocked: triage {untriaged} review follow-ups before landing")
+    } else if checks_failing {
+        "Blocked: 1 check failing (replay_keeps_marker) before landing".to_owned()
+    } else {
+        format!("Ready to land Map view at {head_sha}.")
+    };
+
+    let land_button = if eligible {
+        components::primary_button("plan-land-lane-cta", "Land Lane")
+            .on_click(cx.listener(move |session, _, _, cx| {
+                session.land_lane(NODE_MAP_VIEW, &head_sha, cx);
+            }))
+            .into_any_element()
+    } else {
+        div()
+            .id("plan-land-lane-disabled")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .h(px(28.0))
+            .px(px(12.0))
+            .rounded(px(7.0))
+            .bg(theme::NAV)
+            .border_1()
+            .border_color(theme::HAIRLINE)
+            .font_family(theme::FONT_SANS)
+            .text_size(theme::type_px(theme::size::CHROME, bump))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(theme::TERTIARY)
+            .child("Land Lane")
+            .into_any_element()
+    };
+
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .h(px(48.0))
+        .px(px(14.0))
+        .bg(theme::NAV)
+        .border_t_1()
+        .border_color(theme::HAIRLINE)
+        .child(components::text(
+            theme::size::CHROME + bump,
+            if eligible {
+                AgentState::Running.color()
+            } else {
+                theme::BODY
+            },
+            blocker_copy,
+        ))
+        .child(land_button)
+        .into_any_element()
+}
+
+fn render_ownership_view(
+    _session: &DesktopSession,
+    bump: f32,
+    _cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let locks = [
+        (
+            STREAM_RS,
+            "Location stream / Fallback marker",
+            "atlas-app",
+            "Exclusive · v3 · Conflict",
+            true,
+        ),
+        (
+            "src/delivery/map.rs",
+            "Map view",
+            "atlas-app",
+            "Exclusive · v3",
+            false,
+        ),
+        (
+            "tests/replay.rs",
+            "Route replay",
+            "atlas-app",
+            "Shared read · v2",
+            false,
+        ),
+        (
+            "ios/CourierMap.swift",
+            "Mobile bundle",
+            "atlas-app",
+            "Mutex · ios-01",
+            false,
+        ),
+    ];
+
+    let worktrees = [
+        ("atlas-app", "feat/live-map", "Map view", "Clean · b21a4dc"),
+        (
+            "atlas-app",
+            "feat/location-stream",
+            "Location stream",
+            "Conflict on stream.rs",
+        ),
+        ("atlas-api", "main", "Position event", "Verified · 9f1c2e0"),
+        (
+            "beacon",
+            "fix/export-day",
+            "Usage export",
+            "Running checks · 7d3e5a2",
+        ),
+    ];
+
+    let header_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .px(px(12.0))
+        .py(px(6.0))
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
+        .child(div().w(px(220.0)).child(components::section_label("FILE")))
+        .child(div().flex_1().child(components::section_label("OWNER")))
+        .child(
+            div()
+                .w(px(110.0))
+                .child(components::section_label("REPOSITORY")),
+        )
+        .child(div().w(px(170.0)).child(components::section_label("LOCK")));
+
+    let mut table = div()
+        .flex()
+        .flex_col()
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .child(header_row);
+
+    for (file, owner, repo, lock, conflict) in locks {
+        table = table.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .px(px(12.0))
+                .py(px(9.0))
+                .border_b_1()
+                .border_color(theme::HAIRLINE)
+                .child(div().w(px(220.0)).child(components::mono(
+                    theme::size::MONO_LOG + bump,
+                    theme::INK,
+                    file,
+                )))
+                .child(div().flex_1().child(components::text(
+                    theme::size::CHROME + bump,
+                    theme::BODY,
+                    owner,
+                )))
+                .child(div().w(px(110.0)).child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::MUTED,
+                    repo,
+                )))
+                .child(div().w(px(170.0)).child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    if conflict {
+                        AgentState::Failed.color()
+                    } else {
+                        theme::TERTIARY
+                    },
+                    lock,
+                ))),
+        );
+    }
+
+    let mut wt_list = div().flex().flex_col().gap(px(6.0));
+    for (repo, branch, owner, status) in worktrees {
+        wt_list = wt_list.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::INK,
+                            repo,
+                        ))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::ACCENT,
+                            branch,
+                        ))
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::MUTED,
+                            owner,
+                        )),
+                )
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    status,
+                )),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .p(px(16.0))
+        .gap(px(14.0))
+        .child(components::section_label("FILE OWNERSHIP LOCKS"))
+        .child(table)
+        .child(components::section_label("UMBRELLA WORKTREES"))
+        .child(wt_list)
+        .into_any_element()
+}
+
+fn ordered_plan_nodes(session: &DesktopSession) -> Vec<&v1::PlanNode> {
+    let preferred = [
+        NODE_POSITION_EVENT,
+        NODE_REFRESH_INTERVAL,
+        NODE_MAP_VIEW,
+        NODE_LOCATION_STREAM,
+        NODE_ROUTE_REPLAY,
+        NODE_MOBILE_BUNDLE,
+        NODE_FALLBACK_MARKER,
+    ];
+    let mut out: Vec<&v1::PlanNode> = Vec::with_capacity(session.snapshot.plan_nodes.len());
+    for id in preferred {
+        if let Some(node) = session.snapshot.plan_nodes.get(id) {
+            out.push(node);
+        }
+    }
+    for node in session.snapshot.plan_nodes.values() {
+        if !preferred.contains(&node.id.as_str()) {
+            out.push(node);
+        }
+    }
+    out
+}
+
+fn dag_positions<'a>(nodes: &[&'a v1::PlanNode]) -> HashMap<&'a str, (f32, f32)> {
+    let mut cols: [Vec<&str>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for node in nodes {
+        let col = match node.id.as_str() {
+            NODE_POSITION_EVENT | NODE_REFRESH_INTERVAL => 0,
+            NODE_MAP_VIEW | NODE_LOCATION_STREAM => 1,
+            _ => 2,
+        };
+        cols[col].push(node.id.as_str());
+    }
+    let mut map = HashMap::new();
+    for (col_idx, col_nodes) in cols.iter().enumerate() {
+        let x = CANVAS_PAD_X + col_idx as f32 * COL_PITCH;
+        let y_offset = if col_nodes.len() == 2 { 36.0 } else { 0.0 };
+        for (row_idx, &id) in col_nodes.iter().enumerate() {
+            let y = CANVAS_PAD_Y + y_offset + row_idx as f32 * ROW_PITCH;
+            map.insert(id, (x, y));
+        }
+    }
+    map
+}
+
+fn node_title(id: &str) -> String {
+    match id {
+        NODE_POSITION_EVENT => "Position event".to_owned(),
+        NODE_MAP_VIEW => "Map view".to_owned(),
+        NODE_LOCATION_STREAM => "Location stream".to_owned(),
+        NODE_FALLBACK_MARKER => "Fallback marker".to_owned(),
+        NODE_MOBILE_BUNDLE => "Mobile bundle".to_owned(),
+        NODE_ROUTE_REPLAY => "Route replay".to_owned(),
+        NODE_REFRESH_INTERVAL => "Refresh interval".to_owned(),
+        other => {
+            let trimmed = other.strip_prefix("node-").unwrap_or(other);
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => {
+                    format!(
+                        "{}{}",
+                        first.to_uppercase(),
+                        chars.as_str().replace('-', " ")
+                    )
+                }
+                None => other.to_owned(),
+            }
+        }
+    }
+}
+
+fn plan_kind_label(kind: Option<i32>) -> &'static str {
+    match kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok()) {
+        Some(v1::PlanNodeKind::Seam) => "Seam",
+        Some(v1::PlanNodeKind::Lane) => "Lane",
+        Some(v1::PlanNodeKind::Build) => "Build",
+        Some(v1::PlanNodeKind::Review) => "Review",
+        Some(v1::PlanNodeKind::Decision) => "Decision",
+        Some(v1::PlanNodeKind::Hotfix) => "Hotfix",
+        None => "Node",
+    }
+}
+
+fn node_status_badge(session: &DesktopSession, node: &v1::PlanNode) -> (String, Token, Token) {
+    if node.id == NODE_LOCATION_STREAM {
+        return (
+            "File conflict".to_owned(),
+            theme::STATUS_RED,
+            AgentState::Failed.color(),
+        );
+    }
+    if let Some(res) = &node.exclusive_resource {
+        return (
+            format!("Mutex · {res}"),
+            theme::STATUS_PURPLE,
+            AgentState::Queued.color(),
+        );
+    }
+    if node.id == NODE_ROUTE_REPLAY {
+        let sha = node.reviewed_sha.as_deref().unwrap_or(HEAD_248);
+        return (
+            format!("Pass · {}/3 · {sha}", node.review_count.max(2)),
+            theme::STATUS_POSITIVE,
+            AgentState::Running.color(),
+        );
+    }
+    if node.id == NODE_REFRESH_INTERVAL {
+        return (
+            "Needs you".to_owned(),
+            theme::STATUS_WARN,
+            AgentState::NeedsYou.color(),
+        );
+    }
+    if node.id == NODE_MAP_VIEW {
+        let untriaged = session.snapshot.untriaged(NODE_MAP_VIEW).len();
+        if untriaged > 0 {
+            return (
+                format!("{untriaged} follow-ups"),
+                theme::STATUS_WARN,
+                AgentState::NeedsYou.color(),
+            );
+        }
+    }
+    if node.verdict == Some(v1::Verdict::Approve as i32) {
+        let sha = node.reviewed_sha.as_deref().unwrap_or("ok");
+        return (
+            format!("Pass · {sha}"),
+            theme::STATUS_POSITIVE,
+            AgentState::Running.color(),
+        );
+    }
+    (
+        "Waiting".to_owned(),
+        theme::STATUS_BLUE,
+        AgentState::Waiting.color(),
+    )
+}
+
+fn plan_findings_list(session: &DesktopSession) -> Vec<&v1::Finding> {
+    let mut out: Vec<&v1::Finding> = session
+        .snapshot
+        .findings
+        .values()
+        .filter(|f| f.severity.is_some())
+        .collect();
+    out.sort_by_key(|f| f.severity.unwrap_or(99));
+    out
+}
+
+fn follow_up_findings(session: &DesktopSession) -> Vec<&v1::Finding> {
+    session
+        .snapshot
+        .findings
+        .values()
+        .filter(|f| f.kind.is_some())
+        .collect()
+}
+
+fn total_untriaged(session: &DesktopSession) -> usize {
+    session
+        .snapshot
+        .findings
+        .values()
+        .filter(|f| f.disposition.is_none() && f.state != Some(v1::FindingState::Resolved as i32))
+        .count()
+}
+
+fn lane_untriaged_count(session: &DesktopSession, lane_id: &str) -> usize {
+    session.snapshot.untriaged(lane_id).len()
+}
+
+fn pr_checks_failing(session: &DesktopSession, lane_id: &str) -> bool {
+    if let Some(gate) = session.snapshot.lane_gates.get(lane_id) {
+        return !gate.eligible && lane_untriaged_count(session, lane_id) == 0;
+    }
+    session.snapshot.prs.contains_key(PR_248) && lane_id == NODE_MAP_VIEW
+}
+
+fn lane_head_sha(session: &DesktopSession, lane_id: &str) -> String {
+    session
+        .snapshot
+        .prs
+        .values()
+        .find(|p| p.lane_id == lane_id)
+        .map(|p| p.head_sha.clone())
+        .unwrap_or_else(|| HEAD_248.to_owned())
+}
+
+fn follow_up_kind_label(kind: Option<i32>) -> &'static str {
+    match kind.and_then(|k| v1::FollowUpKind::try_from(k).ok()) {
+        Some(v1::FollowUpKind::CorrectnessEdge) => "correctness_edge",
+        Some(v1::FollowUpKind::TestGap) => "test_gap",
+        Some(v1::FollowUpKind::Invariant) => "invariant",
+        Some(v1::FollowUpKind::Cleanup) => "cleanup",
+        None => "follow_up",
+    }
+}
+
+fn disposition_label(disposition: v1::TriageDisposition) -> &'static str {
+    match disposition {
+        v1::TriageDisposition::FixNow => "Fix now",
+        v1::TriageDisposition::BoundLane => "Bound lane",
+        v1::TriageDisposition::Deferred => "Deferred",
+        v1::TriageDisposition::HotfixSpawned => "Hotfix spawned",
+    }
+}

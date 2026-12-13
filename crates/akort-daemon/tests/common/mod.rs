@@ -166,3 +166,98 @@ pub fn shutdown(daemon: Arc<AkortDaemon>) {
     daemon.shutdown();
     drop(daemon);
 }
+
+pub const POLICY_PROBE: &str = "policy-probe";
+
+fn local_route(
+    env: &str,
+    harness: &str,
+    model: &str,
+    pool: &str,
+    mode: v1::RouteExecutionMode,
+) -> v1::RouteTarget {
+    v1::RouteTarget {
+        environment_id: env.to_owned(),
+        harness_key: harness.to_owned(),
+        model_key: model.to_owned(),
+        pool_key: pool.to_owned(),
+        effort_key: None,
+        execution_mode: Some(mode as i32),
+    }
+}
+
+/// The Shadow tier-two scenario's policy: Claude primary, then Codex, Antigravity and Studio Qwen.
+pub async fn install_probe_policy(daemon: &AkortDaemon) {
+    use v1::RouteExecutionMode::{LocalExecution, RemoteInferenceLocalExecution};
+    let policy = v1::FallbackPolicy {
+        r#ref: Some(v1::Ref {
+            kind: "policies".into(),
+            id: POLICY_PROBE.into(),
+            ..Default::default()
+        }),
+        scope: Some(v1::fallback_policy::Scope::RoleKey(ids::ROLE_PROBE.into())),
+        primary: Some(local_route(
+            ids::ENV_LOCAL,
+            ids::HARNESS_CLAUDE,
+            ids::MODEL_CLAUDE_OPUS,
+            ids::POOL_CLAUDE,
+            LocalExecution,
+        )),
+        chain: None,
+        trigger: Some(v1::FallbackTrigger {
+            on_macro_quota: true,
+            on_provider_outage_after_secs: Some(300),
+            on_model_error: true,
+            on_offline_use_local: true,
+        }),
+        failback: Some(v1::FailbackPolicy::FailbackNewAgentsImmediately as i32),
+    };
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::SetFallbackPolicyRequest {
+                meta: meta(local(), 0),
+                policy: Some(policy),
+                entries_ref: None,
+            },
+        )
+        .await
+        .expect("set probe policy");
+    assert_accepted(&receipt);
+    let entries = [
+        local_route(
+            ids::ENV_LOCAL,
+            ids::HARNESS_CODEX,
+            ids::MODEL_GPT5,
+            ids::POOL_CODEX_ATLAS,
+            LocalExecution,
+        ),
+        local_route(
+            ids::ENV_LOCAL,
+            ids::HARNESS_ANTIGRAVITY,
+            ids::MODEL_NEON,
+            ids::POOL_ANTIGRAVITY,
+            LocalExecution,
+        ),
+        local_route(
+            ids::ENV_STUDIO,
+            ids::HARNESS_LOCAL_V1,
+            ids::MODEL_QWEN,
+            ids::POOL_STUDIO_GPU,
+            RemoteInferenceLocalExecution,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, route)| v1::FallbackEntry {
+        r#ref: None,
+        ordinal: index as u64 + 1,
+        route: Some(route),
+        trigger_override: None,
+    })
+    .collect();
+    daemon
+        .set_fallback_chain(POLICY_PROBE, entries)
+        .await
+        .expect("probe chain");
+}

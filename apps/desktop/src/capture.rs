@@ -1,0 +1,172 @@
+//! Headless board capture: await presented frames, grab the X11 client window losslessly, verify the PNG.
+
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::time::Duration;
+
+use akort_gpui::RootView;
+use gpui::{App, Task, Window, WindowHandle};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+/// Exit codes: 0 ok, 5 no frame / no window, 6 capture tool failed, 7 wrong or invalid PNG.
+pub const EXIT_NO_FRAME: u8 = 5;
+pub const EXIT_CAPTURE: u8 = 6;
+pub const EXIT_INVALID_PNG: u8 = 7;
+const FRAME_DEADLINE: Duration = Duration::from_secs(60);
+/// gpui_platform_linux 0.3.0 creates X11 windows at `origin.x + 2`; capture cancels it so the client fills a screen-sized Xvfb.
+pub const X11_CREATE_X_SHIFT: f32 = 2.0;
+
+/// Waits for the window, two presented frames and the capture, then quits with the outcome in `exit`.
+pub fn capture_after_open(
+    task: Task<gpui::Result<WindowHandle<RootView>>>,
+    path: PathBuf,
+    exit: Rc<Cell<u8>>,
+    cx: &mut App,
+) {
+    let deadline = cx.background_executor().timer(FRAME_DEADLINE);
+    let watchdog_exit = exit.clone();
+    cx.spawn(async move |cx| {
+        deadline.await;
+        eprintln!("capture: no presented frame within {FRAME_DEADLINE:?}");
+        watchdog_exit.set(EXIT_NO_FRAME);
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+
+    cx.spawn(async move |cx| {
+        let finish = |code: u8, cx: &mut gpui::AsyncApp| {
+            exit.set(code);
+            cx.update(|cx| cx.quit());
+        };
+        let handle = match task.await {
+            Ok(handle) => handle,
+            Err(error) => {
+                eprintln!("capture: window failed to open: {error:#}");
+                return finish(EXIT_NO_FRAME, cx);
+            }
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let scheduled = handle.update(cx, |_, window, _| {
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, _| {
+                    tx.send(window_target(window)).ok();
+                });
+                window.refresh();
+            });
+            window.refresh();
+        });
+        if scheduled.is_err() {
+            eprintln!("capture: window closed before its first frame");
+            return finish(EXIT_NO_FRAME, cx);
+        }
+        let (target, expected) = match rx.await {
+            Ok(Ok(target)) => target,
+            Ok(Err(error)) => {
+                eprintln!("capture: {error}");
+                return finish(EXIT_CAPTURE, cx);
+            }
+            Err(_) => {
+                eprintln!("capture: frame callback dropped");
+                return finish(EXIT_NO_FRAME, cx);
+            }
+        };
+        let output = path.clone();
+        let grabbed = cx
+            .background_executor()
+            .spawn(async move { grab_window(&target, &output) })
+            .await;
+        if let Err(error) = grabbed {
+            eprintln!("capture: {error}");
+            return finish(EXIT_CAPTURE, cx);
+        }
+        match png_dimensions(&path) {
+            Ok(actual) if actual == expected => {
+                println!("captured {} ({}x{})", path.display(), actual.0, actual.1);
+                finish(0, cx);
+            }
+            Ok(actual) => {
+                eprintln!("capture: expected {expected:?} px, got {actual:?}");
+                finish(EXIT_INVALID_PNG, cx);
+            }
+            Err(error) => {
+                eprintln!("capture: {error}");
+                finish(EXIT_INVALID_PNG, cx);
+            }
+        }
+    })
+    .detach();
+}
+
+/// The X11 window id and the physical client size the PNG must have.
+fn window_target(window: &Window) -> Result<(String, (u32, u32)), String> {
+    let raw = HasWindowHandle::window_handle(window)
+        .map_err(|e| format!("no native window handle: {e}"))?
+        .as_raw();
+    let id = match raw {
+        RawWindowHandle::Xlib(h) => format!("0x{:x}", h.window),
+        RawWindowHandle::Xcb(h) => format!("0x{:x}", h.window.get()),
+        other => return Err(format!("capture needs an X11 window, got {other:?}")),
+    };
+    let size = window.viewport_size();
+    let scale = window.scale_factor();
+    let physical = (
+        (f32::from(size.width) * scale).round() as u32,
+        (f32::from(size.height) * scale).round() as u32,
+    );
+    Ok((id, physical))
+}
+
+/// ImageMagick reads the client window from the X server as lossless PNG.
+fn grab_window(window_id: &str, path: &Path) -> Result<(), String> {
+    let output = Command::new("import")
+        .arg("-silent")
+        .arg("-window")
+        .arg(window_id)
+        .arg(format!("png:{}", path.display()))
+        .output()
+        .map_err(|e| format!("cannot run ImageMagick `import`: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`import` failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+/// Reads width and height from the PNG signature + IHDR chunk.
+pub fn png_dimensions(path: &Path) -> Result<(u32, u32), String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    parse_png_dimensions(&bytes).ok_or_else(|| format!("{} is not a valid PNG", path.display()))
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+    if bytes.len() < 24 || bytes[..8] != SIGNATURE || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let word =
+        |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some((word(16), word(20)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_ihdr_dimensions() {
+        let mut png = vec![
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0, 0, 0, 13,
+        ];
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1440u32.to_be_bytes());
+        png.extend_from_slice(&900u32.to_be_bytes());
+        assert_eq!(parse_png_dimensions(&png), Some((1440, 900)));
+        assert_eq!(parse_png_dimensions(b"not a png at all, really"), None);
+    }
+}
