@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#151518"/>
+      <stop offset="100%" stop-color="#0B0B0D"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18"/>
+      <stop offset="28%" stop-color="#FFFFFF" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+  <path d="M256,0 C392,0 444,0 478,34 C512,68 512,120 512,256 C512,392 512,444 478,478 C444,512 392,512 256,512 C120,512 68,512 34,478 C0,444 0,392 0,256 C0,120 0,68 34,34 C68,0 120,0 256,0 Z" fill="url(#bg)"/>
+  <path d="M256,1 C391.5,1 443.3,1 477.2,34.8 C511,68.7 511,120.5 511,256 C511,391.5 511,443.3 477.2,477.2 C443.3,511 391.5,511 256,511 C120.5,511 68.7,511 34.8,477.2 C1,443.3 1,391.5 1,256 C1,120.5 1,68.7 34.8,34.8 C68.7,1 120.5,1 256,1 Z" fill="none" stroke="url(#rim)" stroke-width="2"/>
+  <g transform="translate(64 64) scale(6)">
+    <path fill="#F4F4F5" d="M32 8H56V32H44V20H20V24H9.373A24 24 0 0 1 32 8Z"/>
+    <path fill="#F4F4F5" d="M32 56H8V32H20V44H44V40H54.627A24 24 0 0 1 32 56Z"/>
+    <path fill="#E5A93B" d="M28 28H36V36H28Z"/>
+  </g>
+</svg>
