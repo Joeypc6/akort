@@ -1,7 +1,7 @@
 //! The in-memory projection. Every row is a generated `akort.v1` message (or a small internal
 //! prost record) persisted in SQLite and rebuilt on open; `InternalState` holds host-only policy state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use akort_proto::v1;
 use akort_proto::v1::event::Change;
@@ -123,10 +123,16 @@ tables! {
     recovery_leads: v1::RecoveryLeadEntry => "recovery_leads", |v| format!("{}/{}", v.recovery_id, v.lead_id), change RecoveryLead;
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+fn default_turn_generation() -> u64 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMeta {
     pub mission_id: String,
     pub turn_id: String,
+    #[serde(default = "default_turn_generation")]
+    pub turn_generation: u64,
     pub explicit_stop: bool,
     pub recovery_paused: bool,
     pub failback_pending: bool,
@@ -138,6 +144,24 @@ pub struct AgentMeta {
     /// True only once `turn_boundary` affirmatively recorded the end of `turn_id`.
     #[serde(default)]
     pub turn_settled: bool,
+}
+
+impl Default for AgentMeta {
+    fn default() -> Self {
+        Self {
+            mission_id: String::new(),
+            turn_id: String::new(),
+            turn_generation: default_turn_generation(),
+            explicit_stop: false,
+            recovery_paused: false,
+            failback_pending: false,
+            policy_id: None,
+            route_ordinal: 0,
+            reconnect_attempts: 0,
+            ordinal: 0,
+            turn_settled: false,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,6 +234,10 @@ pub struct InternalState {
     /// Device ID to the SHA-256 hex digest of its paired credential.
     #[serde(default)]
     pub device_credentials: BTreeMap<String, String>,
+    #[serde(default)]
+    pub credential_verifier_version: u32,
+    #[serde(default)]
+    pub devices_requiring_repair: BTreeSet<String>,
     /// Unresolved remote inference reservations keyed by their reservation intent key.
     #[serde(default)]
     pub inference_reservations: BTreeMap<String, InferenceReservation>,

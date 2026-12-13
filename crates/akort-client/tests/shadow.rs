@@ -2343,43 +2343,122 @@ async fn failback_manual_waits_for_an_explicit_switch() {
 
 #[tokio::test]
 async fn handoff_requires_the_next_fence() {
-    let (c, _controls) = shadow();
-    let handoff = |fence: u64, dest: &str| {
+    let (c, controls) = shadow();
+    let mission_target = || v1::Target {
+        mission_id: Some(MISSION_LIVE.into()),
+        ..target()
+    };
+    let handoff = |fence: u64, dest: &str, checkpoint: Option<v1::Ref>| {
         let c = c.clone();
         let dest = dest.to_owned();
         async move {
             c.handoff_mission(v1::HandoffMissionRequest {
-                meta: meta(
-                    v1::Target {
-                        mission_id: Some(MISSION_LIVE.into()),
-                        ..target()
-                    },
-                    0,
-                ),
+                meta: meta(mission_target(), 0),
                 destination_id: dest,
-                checkpoint_ref: None,
+                checkpoint_ref: checkpoint,
                 handoff_fence: fence,
             })
             .await
             .unwrap()
         }
     };
+    let prepare = |dest: &str, epoch: u64, checkpoint: v1::Ref| {
+        let c = c.clone();
+        let dest = dest.to_owned();
+        async move {
+            c.prepare_transfer(v1::PrepareTransferRequest {
+                meta: meta(
+                    v1::Target {
+                        entity_id: Some(dest),
+                        ..mission_target()
+                    },
+                    epoch,
+                ),
+                transfer_ref: Some(checkpoint),
+            })
+            .await
+            .unwrap()
+        }
+    };
+
     assert_eq!(
-        issue_code(&handoff(1, ENV_STUDIO).await),
+        issue_code(&handoff(2, ENV_STUDIO, None).await),
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    let paused = c
+        .pause_tree(v1::PauseTreeRequest {
+            meta: meta(mission_target(), 0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&paused), v1::ReceiptPhase::Completed);
+    let ckpt1 = controls
+        .mission_checkpoint(MISSION_LIVE)
+        .expect("pause records checkpoint");
+
+    assert_eq!(
+        issue_code(&handoff(1, ENV_STUDIO, Some(ckpt1.clone())).await),
         Some(v1::IssueCode::RevisionConflict)
     );
     assert_eq!(
-        issue_code(&handoff(2, ENV_BUILD).await),
+        issue_code(&handoff(2, ENV_BUILD, Some(ckpt1.clone())).await),
         Some(v1::IssueCode::OwnershipUncertain)
     );
     assert_eq!(
-        phase(&handoff(2, ENV_STUDIO).await),
-        v1::ReceiptPhase::Completed
+        issue_code(&handoff(2, ENV_STUDIO, Some(ckpt1.clone())).await),
+        Some(v1::IssueCode::GateBlocked),
+        "unprepared handoff is blocked"
     );
+
+    let prepared = prepare(ENV_STUDIO, 1, ckpt1.clone()).await;
+    assert_eq!(phase(&prepared), v1::ReceiptPhase::Accepted);
+    let handoff_id = prepared.result.expect("handoff ref").id;
+
+    let unacked = handoff(2, ENV_STUDIO, Some(ckpt1.clone())).await;
+    assert_eq!(issue_code(&unacked), Some(v1::IssueCode::GateBlocked));
     assert_eq!(
-        phase(&handoff(3, ENV_LOCAL).await),
-        v1::ReceiptPhase::Completed,
-        "return also advances the fence"
+        unacked
+            .issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| b.kind.as_str()),
+        Some("transfer_acknowledgment")
+    );
+    controls
+        .confirm_transfer(&handoff_id)
+        .expect("confirm transfer");
+    assert_eq!(
+        phase(&handoff(2, ENV_STUDIO, Some(ckpt1)).await),
+        v1::ReceiptPhase::Accepted
+    );
+
+    let resumed = c
+        .resume_tree(v1::ResumeTreeRequest {
+            meta: meta(mission_target(), 0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&resumed), v1::ReceiptPhase::Completed);
+    let paused_return = c
+        .pause_tree(v1::PauseTreeRequest {
+            meta: meta(mission_target(), 0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&paused_return), v1::ReceiptPhase::Completed);
+    let ckpt2 = controls
+        .mission_checkpoint(MISSION_LIVE)
+        .expect("fresh checkpoint for return");
+    let prepared_return = prepare(ENV_LOCAL, 2, ckpt2.clone()).await;
+    assert_eq!(phase(&prepared_return), v1::ReceiptPhase::Accepted);
+    let return_id = prepared_return.result.expect("return handoff ref").id;
+    controls
+        .confirm_transfer(&return_id)
+        .expect("confirm return transfer");
+    assert_eq!(
+        phase(&handoff(3, ENV_LOCAL, Some(ckpt2)).await),
+        v1::ReceiptPhase::Accepted,
+        "return also advances the fence after prepare + confirm"
     );
 }
 

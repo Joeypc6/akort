@@ -589,7 +589,12 @@ impl Shared {
                 for id in pending {
                     if let Some(rec) = w.missions.get_mut(&id) {
                         rec.mission.pause_phase = Some(v1::PausePhase::Paused as i32);
-                        bump(&mut rec.mission.r#ref);
+                        let rev = bump(&mut rec.mission.r#ref);
+                        rec.checkpoint = Some(super::world::MissionCheckpoint {
+                            checkpoint_id: format!("ckpt-{id}-{rev}"),
+                            mission_revision: rev,
+                            owner_epoch: rec.owner_epoch,
+                        });
                         let mission = rec.mission.clone();
                         w.emit(Change::Mission(mission));
                     }

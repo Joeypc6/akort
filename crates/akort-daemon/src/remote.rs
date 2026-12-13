@@ -181,9 +181,14 @@ pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decis
         return Err(invalid());
     }
     let credential = crate::daemon::credential_digest(&identity.device_id, &identity.public_key);
-    tx.internal()
+    let internal = tx.internal();
+    internal
         .device_credentials
         .insert(identity.device_id.clone(), credential);
+    internal
+        .devices_requiring_repair
+        .remove(&identity.device_id);
+    internal.credential_verifier_version = crate::storage::CREDENTIAL_VERIFIER_VERSION;
     let device = v1::Device {
         r#ref: Some(tx.make_ref("devices", &identity.device_id, 1)),
         label: identity.label,
@@ -471,6 +476,15 @@ pub struct SlotLease {
     pub lease_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferReceipt {
+    pub transfer_id: String,
+    pub destination_environment_id: String,
+    pub preparation_revision: u64,
+    pub checkpoint_ref: v1::Ref,
+    pub next_epoch: u64,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum PeerError {
     #[error("peer unreachable: {0}")]
@@ -492,7 +506,7 @@ pub trait RemotePeer: Send + Sync {
         lease_id: String,
     ) -> Io<'_, Result<(), PeerError>>;
     /// Destination-side acceptance of a prepared mission transfer.
-    fn accept_transfer(&self, handoff: v1::Handoff) -> Io<'_, Result<(), PeerError>>;
+    fn accept_transfer(&self, handoff: v1::Handoff) -> Io<'_, Result<TransferReceipt, PeerError>>;
 }
 
 /// In-process peer onto another `AkortDaemon` (its own SQLite); can drop acknowledgments after the
@@ -560,16 +574,17 @@ impl RemotePeer for LoopbackPeer {
         })
     }
 
-    fn accept_transfer(&self, handoff: v1::Handoff) -> Io<'_, Result<(), PeerError>> {
+    fn accept_transfer(&self, handoff: v1::Handoff) -> Io<'_, Result<TransferReceipt, PeerError>> {
         Box::pin(async move {
-            self.host
+            let receipt = self
+                .host
                 .accept_inbound_transfer(handoff)
                 .await
                 .map_err(|status| PeerError::Rejected(status.message().to_owned()))?;
             if self.lose_ack() {
                 return Err(PeerError::Unreachable("acknowledgment lost".into()));
             }
-            Ok(())
+            Ok(receipt)
         })
     }
 }
@@ -756,7 +771,10 @@ pub enum ToolOutcome {
 use crate::error::issue_status as map_issue;
 
 /// Destination side: one receipt per transfer, bound to its latest preparation (revision, checkpoint, fence).
-fn accept_transfer(tx: &mut Tx, handoff: &v1::Handoff) -> Result<(), crate::error::Rejection> {
+fn accept_transfer(
+    tx: &mut Tx,
+    handoff: &v1::Handoff,
+) -> Result<TransferReceipt, crate::error::Rejection> {
     let handoff_id = crate::state::ref_id(&handoff.r#ref);
     if handoff_id.is_empty() || handoff.destination_environment_id != tx.env {
         return Err(issue(IssueCode::PermissionDenied));
@@ -783,6 +801,13 @@ fn accept_transfer(tx: &mut Tx, handoff: &v1::Handoff) -> Result<(), crate::erro
         owner_epoch: handoff.handoff_fence,
         ..Default::default()
     };
+    let transfer_receipt = TransferReceipt {
+        transfer_id: handoff_id.clone(),
+        destination_environment_id: tx.env.to_owned(),
+        preparation_revision: preparation,
+        checkpoint_ref: checkpoint.clone(),
+        next_epoch: handoff.handoff_fence,
+    };
     let id = format!("{}:transfer:{handoff_id}", handoff.source_environment_id);
     let mut receipt_ref = tx.make_ref("host_receipts", &id, 1);
     if let Some(existing) = tx.get::<v1::HostReceipt>(&id) {
@@ -791,7 +816,7 @@ fn accept_transfer(tx: &mut Tx, handoff: &v1::Handoff) -> Result<(), crate::erro
             && prior.result.as_ref() == Some(&checkpoint)
             && prior.target.as_ref() == Some(&binding)
         {
-            return Ok(());
+            return Ok(transfer_receipt);
         }
         if prior.revision >= preparation {
             return Err(revision_conflict(prior.revision));
@@ -812,11 +837,28 @@ fn accept_transfer(tx: &mut Tx, handoff: &v1::Handoff) -> Result<(), crate::erro
         }),
     };
     tx.put(receipt);
-    Ok(())
+    Ok(transfer_receipt)
+}
+
+fn transfer_receipt_matches(handoff: &v1::Handoff, receipt: &TransferReceipt) -> bool {
+    let handoff_id = crate::state::ref_id(&handoff.r#ref);
+    let preparation_revision = revision(&handoff.r#ref);
+    let Some(checkpoint) = handoff.checkpoint_ref.as_ref() else {
+        return false;
+    };
+    !handoff_id.is_empty()
+        && receipt.transfer_id == handoff_id
+        && receipt.destination_environment_id == handoff.destination_environment_id
+        && receipt.preparation_revision == preparation_revision
+        && receipt.checkpoint_ref == *checkpoint
+        && receipt.next_epoch == handoff.handoff_fence
 }
 
 impl AkortDaemon {
-    pub async fn accept_inbound_transfer(&self, handoff: v1::Handoff) -> Result<(), Status> {
+    pub async fn accept_inbound_transfer(
+        &self,
+        handoff: v1::Handoff,
+    ) -> Result<TransferReceipt, Status> {
         self.host(move |tx| accept_transfer(tx, &handoff))
             .await?
             .map_err(map_issue)
@@ -842,7 +884,12 @@ impl AkortDaemon {
         let mut last_error = None;
         for _ in 0..PEER_ATTEMPTS {
             match peer.accept_transfer(handoff.clone()).await {
-                Ok(()) => {
+                Ok(receipt) => {
+                    if !transfer_receipt_matches(&handoff, &receipt) {
+                        return Err(Status::failed_precondition(
+                            IssueCode::OwnershipUncertain.as_str_name(),
+                        ));
+                    }
                     let id = handoff_id.to_owned();
                     let sent = handoff.clone();
                     return self
@@ -852,13 +899,14 @@ impl AkortDaemon {
                             if current != sent {
                                 return Err(revision_conflict(revision(&current.r#ref)));
                             }
+                            if !transfer_receipt_matches(&current, &receipt) {
+                                return Err(issue(IssueCode::OwnershipUncertain));
+                            }
                             let ack = TransferAck {
-                                destination_environment_id: current
-                                    .destination_environment_id
-                                    .clone(),
-                                preparation_revision: revision(&current.r#ref),
-                                checkpoint_id: crate::state::ref_id(&current.checkpoint_ref),
-                                handoff_fence: current.handoff_fence,
+                                destination_environment_id: receipt.destination_environment_id,
+                                preparation_revision: receipt.preparation_revision,
+                                checkpoint_id: receipt.checkpoint_ref.id,
+                                handoff_fence: receipt.next_epoch,
                             };
                             tx.internal().transfer_acknowledgments.insert(id, ack);
                             Ok(current)
@@ -866,7 +914,10 @@ impl AkortDaemon {
                         .await?
                         .map_err(map_issue);
                 }
-                Err(error) => last_error = Some(error),
+                Err(PeerError::Rejected(reason)) => {
+                    return Err(Status::failed_precondition(reason));
+                }
+                Err(error @ PeerError::Unreachable(_)) => last_error = Some(error),
             }
         }
         Err(Status::unavailable(format!(

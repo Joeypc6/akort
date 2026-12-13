@@ -437,11 +437,18 @@ fn turn_reconciled(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Reject
     Ok(!pending_slot)
 }
 
-/// Starts a fresh turn so boundaries observed for an earlier turn can no longer settle it.
-pub(crate) fn begin_turn(tx: &mut Tx, agent_id: &str) {
-    let turn_id = tx.next_id(&format!("turn-{agent_id}"));
+/// Advances `turn_generation` on continuation while preserving `turn_id` for effect-ledger idempotency.
+pub(crate) fn continue_turn(tx: &mut Tx, agent_id: &str) {
+    let fallback_turn = tx.internal_ref().agents.get(agent_id).and_then(|meta| {
+        meta.turn_id
+            .is_empty()
+            .then(|| format!("turn-{agent_id}-1"))
+    });
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
-        meta.turn_id = turn_id;
+        if let Some(turn_id) = fallback_turn {
+            meta.turn_id = turn_id;
+        }
+        meta.turn_generation += 1;
         meta.turn_settled = false;
     }
 }
@@ -978,12 +985,12 @@ fn move_to_primary(
     Ok(next)
 }
 
-/// Records that the agent's current turn ended, then applies a pending next-turn failback.
-/// Records the end of `turn_id` observed on pin `pin_generation`; a delayed observation of any other turn or pin is stale.
+/// Records the end of `(turn_id, turn_generation)` on `pin_generation`; stale attempts or pins are rejected.
 pub(crate) fn turn_boundary(
     tx: &mut Tx,
     agent_id: &str,
     turn_id: &str,
+    turn_generation: u64,
     pin_generation: u64,
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
     let meta = tx
@@ -993,7 +1000,12 @@ pub(crate) fn turn_boundary(
         .cloned()
         .ok_or_else(not_found)?;
     let generation = tx.get::<v1::Pin>(agent_id).map(|pin| pin.generation);
-    if turn_id.is_empty() || meta.turn_id != turn_id || generation != Some(pin_generation) {
+    if turn_id.is_empty()
+        || meta.turn_id != turn_id
+        || turn_generation == 0
+        || meta.turn_generation != turn_generation
+        || generation != Some(pin_generation)
+    {
         return Err(issue(IssueCode::StaleTurn));
     }
     if !turn_reconciled(tx, agent_id)? {
@@ -1549,7 +1561,7 @@ fn decide_lead(tx: &mut Tx, recovery_id: &str, lead_id: &str) -> v1::RecoveryLea
             ),
             None => {
                 set_agent_state(tx, lead_id, AgentState::Running);
-                begin_turn(tx, lead_id);
+                continue_turn(tx, lead_id);
                 if let Some(meta) = tx.internal().agents.get_mut(lead_id) {
                     meta.recovery_paused = false;
                 }

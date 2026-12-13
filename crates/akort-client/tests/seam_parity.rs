@@ -1356,3 +1356,324 @@ async fn store_compact_plan_stages_selections_over_the_inline_limit() {
     assert_eq!(archived as usize, total - 2);
     b.close();
 }
+
+#[derive(Debug, PartialEq)]
+struct ScopeRejections {
+    send_mismatched_target: Option<v1::IssueCode>,
+    send_cross_target: Option<v1::IssueCode>,
+    send_wrong_purpose: Option<v1::IssueCode>,
+    queue_mismatched_target: Option<v1::IssueCode>,
+    queue_cross_target: Option<v1::IssueCode>,
+    queue_wrong_purpose: Option<v1::IssueCode>,
+    edit_mismatched_entity: Option<v1::IssueCode>,
+    edit_mismatched_thread: Option<v1::IssueCode>,
+    edit_mismatched_mission: Option<v1::IssueCode>,
+    edit_cross_target: Option<v1::IssueCode>,
+    edit_spoofed_target: Option<v1::IssueCode>,
+    edit_wrong_purpose: Option<v1::IssueCode>,
+    edit_canonical_accepted: bool,
+    edit_env_wide_accepted: bool,
+}
+
+async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
+    let snapshot = b.store.snapshot();
+    let client_thread = snapshot
+        .agents
+        .get(AGENT_CLIENT)
+        .expect("client agent")
+        .thread_id
+        .clone();
+    let idle_thread = snapshot
+        .agents
+        .get(AGENT_ROUTE_REPLAY)
+        .expect("idle agent")
+        .thread_id
+        .clone();
+    let base_target = || v1::Target {
+        environment_id: ENV_LOCAL.into(),
+        ..Default::default()
+    };
+    let thread_target = |agent: &str, thread: &str| v1::Target {
+        entity_id: Some(agent.into()),
+        thread_id: Some(thread.into()),
+        ..base_target()
+    };
+    let coordinator = thread_target(AGENT_COORDINATOR, THREAD_COORDINATOR);
+    let client = thread_target(AGENT_CLIENT, &client_thread);
+    let idle = thread_target(AGENT_ROUTE_REPLAY, &idle_thread);
+
+    let stage = |purpose: v1::StagePurpose, target: v1::Target, text: &str| {
+        let store = b.store.clone();
+        let bytes = text.as_bytes().to_vec();
+        async move {
+            store
+                .stage_for(purpose, target, bytes)
+                .await
+                .expect("stage batch")
+        }
+    };
+
+    let for_coordinator = stage(
+        v1::StagePurpose::MessageBody,
+        coordinator.clone(),
+        "for coordinator",
+    )
+    .await;
+    let for_client = stage(v1::StagePurpose::MessageBody, client.clone(), "for client").await;
+    let wrong_purpose_coord = stage(
+        v1::StagePurpose::Config,
+        coordinator.clone(),
+        "wrong purpose",
+    )
+    .await;
+    let wrong_purpose_idle =
+        stage(v1::StagePurpose::Config, idle.clone(), "wrong purpose idle").await;
+
+    let send_mismatched = b
+        .client
+        .send(v1::SendRequest {
+            meta: common::meta(thread_target(AGENT_ROUTE_REPLAY, &client_thread), 0),
+            message_ref: Some(for_client.clone()),
+        })
+        .await
+        .expect("send mismatched");
+    let send_cross = b
+        .client
+        .send(v1::SendRequest {
+            meta: common::meta(idle.clone(), 0),
+            message_ref: Some(for_coordinator.clone()),
+        })
+        .await
+        .expect("send cross target");
+    let send_wrong = b
+        .client
+        .send(v1::SendRequest {
+            meta: common::meta(idle, 0),
+            message_ref: Some(wrong_purpose_idle),
+        })
+        .await
+        .expect("send wrong purpose");
+
+    let queue_mismatched = b
+        .client
+        .queue(v1::QueueRequest {
+            meta: common::meta(thread_target(AGENT_COORDINATOR, &client_thread), 0),
+            message_ref: Some(for_coordinator.clone()),
+        })
+        .await
+        .expect("queue mismatched");
+    let queue_cross = b
+        .client
+        .queue(v1::QueueRequest {
+            meta: common::meta(client, 0),
+            message_ref: Some(for_coordinator.clone()),
+        })
+        .await
+        .expect("queue cross target");
+    let queue_wrong = b
+        .client
+        .queue(v1::QueueRequest {
+            meta: common::meta(coordinator.clone(), 0),
+            message_ref: Some(wrong_purpose_coord),
+        })
+        .await
+        .expect("queue wrong purpose");
+
+    let queued = b
+        .client
+        .queue(v1::QueueRequest {
+            meta: common::meta(coordinator, 0),
+            message_ref: Some(for_coordinator),
+        })
+        .await
+        .expect("queue valid");
+    assert_ne!(phase(&queued), v1::ReceiptPhase::Rejected);
+    let item_ref = queued.result.expect("queued ref");
+    let item_id = item_ref.id.clone();
+    let mut rev = item_ref.revision;
+
+    let edit_req = |target: v1::Target, expected_rev: u64, message: v1::Ref| v1::EditQueueRequest {
+        meta: common::meta(target, expected_rev),
+        item_id: item_id.clone(),
+        edit: Some(v1::edit_queue_request::Edit::ReplaceMessageRef(message)),
+        before_id: None,
+    };
+    let item_target = v1::Target {
+        entity_id: Some(item_id.clone()),
+        thread_id: Some(THREAD_COORDINATOR.into()),
+        ..base_target()
+    };
+    let canonical_item_target = v1::Target {
+        mission_id: Some(MISSION_LIVE.into()),
+        thread_id: Some(THREAD_COORDINATOR.into()),
+        entity_id: Some(item_id.clone()),
+        ..base_target()
+    };
+    let env_wide = stage(v1::StagePurpose::MessageBody, base_target(), "env wide").await;
+    let for_item = stage(
+        v1::StagePurpose::MessageBody,
+        canonical_item_target.clone(),
+        "for item",
+    )
+    .await;
+    let wrong_purpose_item = stage(
+        v1::StagePurpose::Config,
+        canonical_item_target,
+        "wrong item",
+    )
+    .await;
+    let spoofed_scope = v1::Target {
+        node_id: Some("node-spoof".into()),
+        ..base_target()
+    };
+    let for_spoof = stage(
+        v1::StagePurpose::MessageBody,
+        spoofed_scope.clone(),
+        "smuggled",
+    )
+    .await;
+
+    let edit_mismatched_entity = b
+        .client
+        .edit_queue(edit_req(
+            v1::Target {
+                entity_id: Some("queue-other".into()),
+                thread_id: Some(THREAD_COORDINATOR.into()),
+                ..base_target()
+            },
+            rev,
+            env_wide.clone(),
+        ))
+        .await
+        .expect("edit mismatched entity");
+    let edit_mismatched_thread = b
+        .client
+        .edit_queue(edit_req(
+            v1::Target {
+                entity_id: Some(item_id.clone()),
+                thread_id: Some(client_thread),
+                ..base_target()
+            },
+            rev,
+            env_wide.clone(),
+        ))
+        .await
+        .expect("edit mismatched thread");
+    let edit_mismatched_mission = b
+        .client
+        .edit_queue(edit_req(
+            v1::Target {
+                mission_id: Some(MISSION_SEARCH.into()),
+                entity_id: Some(item_id.clone()),
+                thread_id: Some(THREAD_COORDINATOR.into()),
+                ..base_target()
+            },
+            rev,
+            env_wide.clone(),
+        ))
+        .await
+        .expect("edit mismatched mission");
+    let edit_cross = b
+        .client
+        .edit_queue(edit_req(item_target.clone(), rev, for_client))
+        .await
+        .expect("edit cross target");
+    let edit_spoofed = b
+        .client
+        .edit_queue(edit_req(spoofed_scope, rev, for_spoof))
+        .await
+        .expect("edit spoofed target");
+    let edit_wrong = b
+        .client
+        .edit_queue(edit_req(item_target.clone(), rev, wrong_purpose_item))
+        .await
+        .expect("edit wrong purpose");
+
+    let edit_canonical = b
+        .client
+        .edit_queue(edit_req(item_target.clone(), rev, for_item))
+        .await
+        .expect("edit canonical");
+    if let Some(r) = edit_canonical.result.as_ref() {
+        rev = r.revision;
+    }
+    let edit_env_wide = b
+        .client
+        .edit_queue(edit_req(item_target, rev, env_wide))
+        .await
+        .expect("edit env wide");
+
+    let out = ScopeRejections {
+        send_mismatched_target: issue_code(&send_mismatched),
+        send_cross_target: issue_code(&send_cross),
+        send_wrong_purpose: issue_code(&send_wrong),
+        queue_mismatched_target: issue_code(&queue_mismatched),
+        queue_cross_target: issue_code(&queue_cross),
+        queue_wrong_purpose: issue_code(&queue_wrong),
+        edit_mismatched_entity: issue_code(&edit_mismatched_entity),
+        edit_mismatched_thread: issue_code(&edit_mismatched_thread),
+        edit_mismatched_mission: issue_code(&edit_mismatched_mission),
+        edit_cross_target: issue_code(&edit_cross),
+        edit_spoofed_target: issue_code(&edit_spoofed),
+        edit_wrong_purpose: issue_code(&edit_wrong),
+        edit_canonical_accepted: phase(&edit_canonical) != v1::ReceiptPhase::Rejected,
+        edit_env_wide_accepted: phase(&edit_env_wide) != v1::ReceiptPhase::Rejected,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn queue_and_edit_queue_scope_rejections_match() {
+    let seen = parity(queue_and_edit_queue_scope_rejections).await;
+    assert_eq!(
+        seen.send_mismatched_target,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.send_cross_target,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
+        seen.send_wrong_purpose,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.queue_mismatched_target,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.queue_cross_target,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
+        seen.queue_wrong_purpose,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.edit_mismatched_entity,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.edit_mismatched_thread,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.edit_mismatched_mission,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.edit_cross_target,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
+        seen.edit_spoofed_target,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
+        seen.edit_wrong_purpose,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert!(seen.edit_canonical_accepted);
+    assert!(seen.edit_env_wide_accepted);
+}

@@ -606,7 +606,11 @@ impl Shared {
             validate_route(&primary, &origin)?;
             let entries = match &req.entries_ref {
                 Some(_) => {
-                    let body = w.body_of(&req.entries_ref)?;
+                    let body = w.body_of_scoped(
+                        &req.entries_ref,
+                        v1::StagePurpose::FallbackChain,
+                        &ctx.target,
+                    )?;
                     staging::decode_rows::<v1::FallbackEntry>(&body)
                         .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
                 }
@@ -682,8 +686,8 @@ impl Shared {
     }
 
     pub(crate) fn register_harness(&self, req: v1::RegisterHarnessRequest) -> R<v1::Receipt> {
-        self.command("register_harness", &req, req.meta.as_ref(), |w, _| {
-            let body = w.body_of(&req.config_ref)?;
+        self.command("register_harness", &req, req.meta.as_ref(), |w, ctx| {
+            let body = w.body_of_scoped(&req.config_ref, v1::StagePurpose::Config, &ctx.target)?;
             let mut harness = v1::Harness::decode(body.as_slice())
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             if harness.harness_key.is_empty()

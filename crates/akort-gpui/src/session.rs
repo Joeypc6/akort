@@ -384,8 +384,11 @@ impl DesktopSession {
     }
 
     pub fn coordinator_thread_id(&self) -> Option<String> {
-        let root = self.coordinator_agent_id()?;
-        self.agent(&root).map(|a| a.thread_id.clone())
+        self.coordinator_thread_id_for_mission(&self.active_mission_id)
+    }
+
+    pub fn coordinator_thread_id_for_mission(&self, mission_id: &str) -> Option<String> {
+        coordinator_thread_id_in_snapshot(&self.snapshot, mission_id)
     }
 
     /// The agent the composer and Steer target: the selection, else the mission's Coordinator.
@@ -559,6 +562,24 @@ impl DesktopSession {
             self.store.set_draft(&thread, &text);
         }
         self.composer_draft = text;
+        cx.notify();
+    }
+
+    /// Appends `quote` to `mission_id`'s coordinator draft without clobbering another active mission.
+    pub fn append_quote_for_mission(
+        &mut self,
+        mission_id: &str,
+        quote: &str,
+        cx: &mut Context<Self>,
+    ) {
+        apply_quote_for_mission(
+            &self.store,
+            &self.snapshot,
+            &self.active_mission_id,
+            &mut self.composer_draft,
+            mission_id,
+            quote,
+        );
         cx.notify();
     }
 
@@ -944,6 +965,50 @@ impl DesktopSession {
     }
 }
 
+fn coordinator_thread_id_in_snapshot(snapshot: &StoreSnapshot, mission_id: &str) -> Option<String> {
+    let root = &snapshot.missions.get(mission_id)?.root_id;
+    snapshot.agents.get(root).map(|a| a.thread_id.clone())
+}
+
+fn append_quote_text(existing: &str, quote: &str) -> String {
+    if existing.trim().is_empty() {
+        quote.to_owned()
+    } else {
+        format!("{} {quote}", existing.trim_end())
+    }
+}
+
+fn apply_quote_for_mission(
+    store: &AkortStore,
+    snapshot: &StoreSnapshot,
+    active_mission_id: &str,
+    composer_draft: &mut String,
+    mission_id: &str,
+    quote: &str,
+) {
+    let is_active = mission_id == active_mission_id;
+    let coord_thread = coordinator_thread_id_in_snapshot(snapshot, mission_id);
+    let store_draft = if is_active {
+        None
+    } else {
+        coord_thread
+            .as_deref()
+            .and_then(|t| store.snapshot().drafts.get(t).cloned())
+    };
+    let existing = if is_active {
+        composer_draft.as_str()
+    } else {
+        store_draft.as_deref().unwrap_or("")
+    };
+    let next = append_quote_text(existing, quote);
+    if let Some(thread) = coord_thread {
+        store.set_draft(&thread, &next);
+    }
+    if is_active {
+        *composer_draft = next;
+    }
+}
+
 /// Store is live and the environment-wide interest has applied its snapshot.
 pub fn settled(snapshot: &StoreSnapshot) -> bool {
     snapshot.connection == akort_client::ConnectionState::Live
@@ -1097,6 +1162,111 @@ mod tests {
         assert_ne!(
             tree.interest_suffix(),
             key("mission-search", PopoutSurface::Tree, "mission-search").interest_suffix()
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinator_thread_and_quote_target_detached_mission_after_switch() {
+        use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_SEARCH};
+        use akort_client::{BackendMode, Collection, DeviceScope, InterestSpec, connect};
+
+        let connected = connect(BackendMode::Shadow)
+            .await
+            .expect("shadow backend connects");
+        let store = AkortStore::new(
+            connected.client,
+            DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-session-test".to_owned(),
+            },
+        );
+        let live_mission = bootstrap_store(&store).await.expect("store bootstraps");
+        assert_eq!(live_mission, MISSION_LIVE);
+
+        let live_root = store
+            .snapshot()
+            .missions
+            .get(MISSION_LIVE)
+            .expect("live mission present")
+            .root_id
+            .clone();
+        store.open_interest(InterestSpec {
+            interest_id: "popout-live-prs-tree".to_owned(),
+            collection: Collection::Agents,
+            target: v1::Target {
+                mission_id: Some(MISSION_LIVE.to_owned()),
+                entity_id: Some(live_root),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 200,
+        });
+
+        sync_mission_interests(&store, MISSION_SEARCH)
+            .await
+            .expect("switch to search mission");
+        let snapshot = store.snapshot();
+
+        let live_thread = coordinator_thread_id_in_snapshot(&snapshot, MISSION_LIVE)
+            .expect("detached live mission resolves its coordinator thread");
+        let search_thread = coordinator_thread_id_in_snapshot(&snapshot, MISSION_SEARCH)
+            .expect("active search mission resolves its coordinator thread");
+        assert_ne!(live_thread, search_thread);
+
+        let mut composer_draft = "search draft".to_owned();
+        apply_quote_for_mission(
+            &store,
+            &snapshot,
+            MISSION_SEARCH,
+            &mut composer_draft,
+            MISSION_LIVE,
+            "[quote a]",
+        );
+        assert_eq!(composer_draft, "search draft");
+        assert_eq!(
+            store
+                .snapshot()
+                .drafts
+                .get(&live_thread)
+                .map(String::as_str),
+            Some("[quote a]")
+        );
+
+        apply_quote_for_mission(
+            &store,
+            &snapshot,
+            MISSION_SEARCH,
+            &mut composer_draft,
+            MISSION_LIVE,
+            "[quote b]",
+        );
+        assert_eq!(composer_draft, "search draft");
+        assert_eq!(
+            store
+                .snapshot()
+                .drafts
+                .get(&live_thread)
+                .map(String::as_str),
+            Some("[quote a] [quote b]")
+        );
+
+        apply_quote_for_mission(
+            &store,
+            &snapshot,
+            MISSION_SEARCH,
+            &mut composer_draft,
+            MISSION_SEARCH,
+            "[quote c]",
+        );
+        assert_eq!(composer_draft, "search draft [quote c]");
+        assert_eq!(
+            store
+                .snapshot()
+                .drafts
+                .get(&search_thread)
+                .map(String::as_str),
+            Some("search draft [quote c]")
         );
     }
 }

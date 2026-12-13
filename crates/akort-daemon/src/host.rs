@@ -39,24 +39,38 @@ impl AkortDaemon {
             .await
     }
 
-    /// Settles turn `turn_id` observed on pin `pin_generation`; stale turns or pins are rejected.
+    /// Settles `(turn_id, turn_generation)` observed on pin `pin_generation`; stale attempts or pins are rejected.
     pub async fn turn_boundary(
         &self,
         agent_id: &str,
         turn_id: &str,
+        turn_generation: u64,
         pin_generation: u64,
     ) -> Result<Option<v1::Pin>, Status> {
         let (agent, turn) = (agent_id.to_owned(), turn_id.to_owned());
-        self.host_call(move |tx| scheduler::turn_boundary(tx, &agent, &turn, pin_generation))
-            .await
+        self.host_call(move |tx| {
+            scheduler::turn_boundary(tx, &agent, &turn, turn_generation, pin_generation)
+        })
+        .await
     }
 
-    /// The agent's active turn and current pin generation, as a turn-boundary observer must name them.
+    /// The agent's active logical turn and current pin generation.
     pub fn active_turn(&self, agent_id: &str) -> Option<(String, u64)> {
         self.read(|state| {
             let turn = state.internal.agents.get(agent_id)?.turn_id.clone();
             let generation = state.get::<v1::Pin>(agent_id)?.generation;
             Some((turn, generation))
+        })
+    }
+
+    /// The agent's active turn attempt generation, incremented on each new turn or continuation.
+    pub fn active_turn_generation(&self, agent_id: &str) -> Option<u64> {
+        self.read(|state| {
+            state
+                .internal
+                .agents
+                .get(agent_id)
+                .map(|m| m.turn_generation)
         })
     }
 

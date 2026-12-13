@@ -682,6 +682,7 @@ fn seed_mission_records(world: &mut World) {
                 },
                 owner_epoch: 1,
                 execution_environment_id: env.to_owned(),
+                checkpoint: None,
             },
         );
         world.labels.insert(id.to_owned(), title.to_owned());

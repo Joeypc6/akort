@@ -29,6 +29,19 @@ pub struct PopoutLocalState {
     pub pr_diff_open: bool,
 }
 
+impl PopoutLocalState {
+    pub fn dismiss_local_layer(&mut self) -> bool {
+        if self.pr_diff_open {
+            self.pr_diff_open = false;
+            if self.pr_sub_tab == PrSubTab::Changes {
+                self.pr_sub_tab = PrSubTab::Overview;
+            }
+            return true;
+        }
+        self.tree.selected_agent_id.take().is_some()
+    }
+}
+
 pub struct PopoutView {
     session: Entity<DesktopSession>,
     key: WindowKey,
@@ -145,7 +158,11 @@ impl Render for PopoutView {
                 .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
                     let ks = &event.keystroke;
                     if ks.key == "escape" {
-                        s.dismiss_top_layer(cx);
+                        local_for_keys.update(cx, |local, cx| {
+                            if local.dismiss_local_layer() {
+                                cx.notify();
+                            }
+                        });
                     } else if ks.modifiers.secondary(cx) && ks.key == "w" {
                         return_to_main(s, &key_for_keys, &local_for_keys, window, cx);
                     }
@@ -287,7 +304,7 @@ fn render_surface(
             layout.type_bump,
             cx,
         ),
-        PopoutSurface::Grid => grid::render_grid(session, layout, cx),
+        PopoutSurface::Grid => grid::render_grid_for_mission(session, &key.mission_id, layout, cx),
         PopoutSurface::Plan => plan::render_plan(session, layout, cx),
         PopoutSurface::Prs => prs::render_prs_for_target(
             session,
@@ -295,5 +312,51 @@ fn render_surface(
             &PrInteractionTarget::Popout(local.clone()),
             cx,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_dismisses_only_popout_local_layers_in_order() {
+        let mut local = PopoutLocalState {
+            mission_id: "mission-live-courier".to_owned(),
+            tree: TreeViewState {
+                selected_agent_id: Some("agent-map-view".to_owned()),
+                ..TreeViewState::default()
+            },
+            cache: TreeCache::default(),
+            selected_pr_id: "pr-248".to_owned(),
+            pr_sub_tab: PrSubTab::Changes,
+            pr_diff_open: true,
+        };
+
+        assert!(local.dismiss_local_layer());
+        assert!(!local.pr_diff_open);
+        assert_eq!(local.pr_sub_tab, PrSubTab::Overview);
+        assert_eq!(
+            local.tree.selected_agent_id.as_deref(),
+            Some("agent-map-view")
+        );
+
+        assert!(local.dismiss_local_layer());
+        assert!(local.tree.selected_agent_id.is_none());
+
+        assert!(!local.dismiss_local_layer());
+    }
+
+    #[test]
+    fn detached_grid_nested_popout_key_carries_detached_mission_id() {
+        let detached_grid_key = WindowKey {
+            mission_id: "mission-live-courier".to_owned(),
+            surface: PopoutSurface::Grid,
+            target_id: "grid".to_owned(),
+        };
+        let nested = grid::grid_pane_popout_key(&detached_grid_key.mission_id, "agent-map-view");
+        assert_eq!(nested.mission_id, "mission-live-courier");
+        assert_eq!(nested.surface, PopoutSurface::Agent);
+        assert_eq!(nested.target_id, "agent-map-view");
     }
 }

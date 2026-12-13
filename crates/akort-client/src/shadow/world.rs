@@ -77,8 +77,30 @@ pub(crate) struct StoredReceipt {
 #[derive(Debug, Clone)]
 pub(crate) struct StagedBatch {
     pub purpose: Option<i32>,
+    pub environment_id: String,
+    pub target_key: String,
     pub chunks: BTreeMap<u64, Vec<u8>>,
     pub sealed: Option<v1::Ref>,
+}
+
+pub(crate) fn target_key(target: &v1::Target) -> String {
+    [
+        ("project", &target.project_id),
+        ("mission", &target.mission_id),
+        ("node", &target.node_id),
+        ("thread", &target.thread_id),
+        ("turn", &target.turn_id),
+        ("entity", &target.entity_id),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        value
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(|v| format!("{name}={v}"))
+    })
+    .collect::<Vec<_>>()
+    .join(";")
 }
 
 #[derive(Debug, Clone)]
@@ -98,11 +120,30 @@ pub(crate) struct AgentRec {
     pub recovery_paused: bool,
 }
 
+pub(crate) const CHECKPOINT_KIND: &str = "checkpoints";
+pub(crate) const TRANSFER_ACK_KIND: &str = "transfer_acknowledgment";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissionCheckpoint {
+    pub checkpoint_id: String,
+    pub mission_revision: u64,
+    pub owner_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TransferAck {
+    pub destination_environment_id: String,
+    pub preparation_revision: u64,
+    pub checkpoint_id: String,
+    pub handoff_fence: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MissionRec {
     pub mission: v1::Mission,
     pub owner_epoch: u64,
     pub execution_environment_id: String,
+    pub checkpoint: Option<MissionCheckpoint>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +255,7 @@ pub(crate) struct World {
     pub waiters: BTreeMap<String, v1::Waiter>,
     pub host_receipts: BTreeMap<String, v1::HostReceipt>,
     pub handoffs: BTreeMap<String, v1::Handoff>,
+    pub transfer_acknowledgments: BTreeMap<String, TransferAck>,
 
     pub link_down: BTreeSet<String>,
     pub host_unreachable: BTreeSet<String>,
@@ -401,7 +443,18 @@ impl World {
         self.agents.get(agent_id).map(|a| a.mission_id.clone())
     }
 
-    fn thread_mission(&self, thread_id: &str) -> Option<String> {
+    pub fn mission_checkpoint(&self, mission_id: &str) -> Option<v1::Ref> {
+        let rec = self.missions.get(mission_id)?;
+        let checkpoint = rec.checkpoint.as_ref()?;
+        Some(v1::Ref {
+            kind: CHECKPOINT_KIND.to_owned(),
+            id: checkpoint.checkpoint_id.clone(),
+            revision: checkpoint.mission_revision,
+            environment_id: rec.execution_environment_id.clone(),
+        })
+    }
+
+    pub(crate) fn thread_mission(&self, thread_id: &str) -> Option<String> {
         self.agents
             .values()
             .find(|a| a.agent.thread_id == thread_id)

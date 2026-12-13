@@ -1278,14 +1278,14 @@ fn render_change_drawer(
                 ))
                 .child(
                     components::primary_button("pr-quote-selection", "Quote selection").on_click(
-                        cx.listener(move |session, _, _, cx| {
-                            let chip = format!("[quote src/delivery/map.rs:87-89 @ {quote_head}]");
-                            let next = if session.composer_draft.trim().is_empty() {
-                                chip
-                            } else {
-                                format!("{} {chip}", session.composer_draft.trim_end())
-                            };
-                            session.set_composer_draft(next, cx);
+                        cx.listener({
+                            let quote_target = target.clone();
+                            move |session, _, _, cx| {
+                                let target_mission_id = quote_target.mission_id(session, cx);
+                                let chip =
+                                    format!("[quote src/delivery/map.rs:87-89 @ {quote_head}]");
+                                session.append_quote_for_mission(&target_mission_id, &chip, cx);
+                            }
                         }),
                     ),
                 ),

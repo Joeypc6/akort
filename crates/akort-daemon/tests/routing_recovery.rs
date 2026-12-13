@@ -794,8 +794,23 @@ async fn keep_pins_disconnect_waits_for_both_pins_and_in_flight_reservations() {
 
 #[tokio::test]
 async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_current_turn() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use akort_daemon::Io;
+    use akort_daemon::remote::{ToolCall, ToolExecutor, ToolOutcome};
     use akort_daemon::server::AkortService;
     use akort_daemon::v1::tree_service_server::TreeService;
+
+    #[derive(Default)]
+    struct CountingExecutor(AtomicUsize);
+
+    impl ToolExecutor for CountingExecutor {
+        fn execute(&self, call: ToolCall) -> Io<'_, Result<String, String>> {
+            let count = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move { Ok(format!("{}:{count}", call.call_id)) })
+        }
+    }
+
     let dir = TestDir::new("stale-boundary");
     let clock = clock();
     let daemon = open_seeded(&dir, clock.clone());
@@ -803,11 +818,40 @@ async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_cur
     set_failback(&daemon, v1::FailbackPolicy::FailbackManual).await;
 
     let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
-    let (first_turn, first_generation) = daemon.active_turn(&agent).expect("turn 1");
+    let (first_turn, first_pin_generation) = daemon.active_turn(&agent).expect("turn 1");
+    let first_turn_generation = daemon
+        .active_turn_generation(&agent)
+        .expect("turn generation 1");
+    let executor = CountingExecutor::default();
+    let owner_epoch = daemon
+        .read(|s| {
+            akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE).map(|(epoch, _)| epoch)
+        })
+        .expect("owner epoch");
+    let first_call = daemon
+        .apply_tool_proposal(
+            ToolCall {
+                agent_id: agent.clone(),
+                turn_id: first_turn.clone(),
+                call_id: "call-pre-recovery".into(),
+                tool_key: "edit_file".into(),
+                arguments: "{}".into(),
+                owner_epoch,
+            },
+            &executor,
+        )
+        .await
+        .expect("initial tool call");
+    assert_eq!(
+        first_call,
+        ToolOutcome::Executed("ok:call-pre-recovery:1".into())
+    );
+    assert_eq!(executor.0.load(Ordering::SeqCst), 1);
+
     cool(&daemon, &clock, &agent).await;
     cool(&daemon, &clock, &agent).await;
     let fallback_pin = pin(&daemon, &agent);
-    assert_ne!(fallback_pin.generation, first_generation);
+    assert_ne!(fallback_pin.generation, first_pin_generation);
     clock.advance(Duration::seconds(120));
     daemon
         .report_green(ids::ACCOUNT_CLAUDE_MAX)
@@ -835,15 +879,20 @@ async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_cur
         async move { daemon.submit(&owner(), request).await.expect("force") }
     };
 
-    // A boundary observed on the pre-rollover pin is stale even for the same turn.
+    // A boundary observed on the pre-rollover pin is stale even for the same turn and generation.
     let stale_pin = daemon
-        .turn_boundary(&agent, &first_turn, first_generation)
+        .turn_boundary(
+            &agent,
+            &first_turn,
+            first_turn_generation,
+            first_pin_generation,
+        )
         .await
         .expect_err("stale pin generation");
     assert_eq!(stale_pin.message(), "ISSUE_CODE_STALE_TURN");
     assert_eq!(settled(), Some(false));
 
-    // Turn N starts (recovery continuation); the delayed end of turn N-1 cannot settle it.
+    // Recovery continuation keeps logical turn_id for effect-ledger reuse while bumping turn_generation.
     daemon
         .recovery_pause("rec-stale-boundary", vec![agent.clone()])
         .await
@@ -856,23 +905,70 @@ async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_cur
         }))
         .await
         .expect("resume all");
-    let (second_turn, generation) = daemon.active_turn(&agent).expect("turn 2");
-    assert_ne!(second_turn, first_turn, "a continuation starts a new turn");
-    assert_eq!(generation, fallback_pin.generation);
+    let (resumed_turn, pin_generation) = daemon.active_turn(&agent).expect("resumed turn");
+    let resumed_turn_generation = daemon
+        .active_turn_generation(&agent)
+        .expect("resumed turn generation");
+    assert_eq!(
+        resumed_turn, first_turn,
+        "recovery continuation preserves logical turn_id"
+    );
+    assert_eq!(
+        resumed_turn_generation,
+        first_turn_generation + 1,
+        "recovery continuation advances turn_generation"
+    );
+    assert_eq!(pin_generation, fallback_pin.generation);
 
-    let delayed = daemon
-        .turn_boundary(&agent, &first_turn, fallback_pin.generation)
+    // Replaying the committed tool call under the resumed logical turn reuses the ledger result.
+    let replayed_call = daemon
+        .apply_tool_proposal(
+            ToolCall {
+                agent_id: agent.clone(),
+                turn_id: resumed_turn.clone(),
+                call_id: "call-pre-recovery".into(),
+                tool_key: "edit_file".into(),
+                arguments: "{}".into(),
+                owner_epoch,
+            },
+            &executor,
+        )
         .await
-        .expect_err("delayed boundary of turn N-1");
+        .expect("replayed tool call after recovery");
+    assert_eq!(
+        replayed_call,
+        ToolOutcome::Reused("ok:call-pre-recovery:1".into())
+    );
+    assert_eq!(
+        executor.0.load(Ordering::SeqCst),
+        1,
+        "zero duplicate tool execution across recovery"
+    );
+
+    // A delayed boundary from the prior turn_generation cannot settle the resumed turn.
+    let delayed = daemon
+        .turn_boundary(
+            &agent,
+            &resumed_turn,
+            first_turn_generation,
+            fallback_pin.generation,
+        )
+        .await
+        .expect_err("delayed boundary of prior turn_generation");
     assert_eq!(delayed.message(), "ISSUE_CODE_STALE_TURN");
     assert_eq!(settled(), Some(false));
     assert_rejected(&failback().await, v1::IssueCode::OwnershipUncertain);
     assert_rejected(&force_drain().await, v1::IssueCode::OwnershipUncertain);
     assert_eq!(pin(&daemon, &agent), fallback_pin);
 
-    // The boundary of turn N on the current pin settles it and authorizes manual failback.
+    // The boundary of the resumed turn_generation on the current pin settles it and authorizes failback.
     daemon
-        .turn_boundary(&agent, &second_turn, fallback_pin.generation)
+        .turn_boundary(
+            &agent,
+            &resumed_turn,
+            resumed_turn_generation,
+            fallback_pin.generation,
+        )
         .await
         .expect("current boundary");
     assert_eq!(settled(), Some(true));

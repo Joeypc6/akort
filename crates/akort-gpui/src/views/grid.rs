@@ -200,9 +200,27 @@ fn next_unpinned_agent(session: &DesktopSession) -> Option<String> {
         .cloned()
 }
 
+pub fn grid_pane_popout_key(mission_id: &str, agent_id: &str) -> WindowKey {
+    WindowKey {
+        mission_id: mission_id.to_owned(),
+        surface: PopoutSurface::Agent,
+        target_id: agent_id.to_owned(),
+    }
+}
+
 /// Fills `layout.panel` (36px toolbar + 2x2 pinned agent grid).
 pub fn render_grid(
     session: &DesktopSession,
+    layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_grid_for_mission(session, &session.active_mission_id, layout, cx)
+}
+
+/// Renders the Grid bound to `mission_id` so detached Grid pop-outs stay pinned to their mission.
+pub fn render_grid_for_mission(
+    session: &DesktopSession,
+    mission_id: &str,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -228,7 +246,7 @@ pub fn render_grid(
         .or_else(|| panes.first().map(|p| p.id.clone()));
 
     let can_pin = pin_count < 4 && next_unpinned_agent(session).is_some();
-    let mission_id = session.active_mission_id.clone();
+    let grid_mission_id = mission_id.to_owned();
 
     let mut toolbar = div()
         .flex()
@@ -291,7 +309,7 @@ pub fn render_grid(
                 cx.listener(move |s, _: &ClickEvent, window: &mut Window, cx| {
                     s.open_or_focus_popout(
                         WindowKey {
-                            mission_id: mission_id.clone(),
+                            mission_id: grid_mission_id.clone(),
                             surface: PopoutSurface::Grid,
                             target_id: "grid".to_owned(),
                         },
@@ -347,7 +365,7 @@ pub fn render_grid(
             .p(px(12.0))
             .overflow_hidden()
             .when_some(pane, |el, p| {
-                el.child(render_pane(session, &p, true, true, bump, cx))
+                el.child(render_pane(session, mission_id, &p, true, true, bump, cx))
             })
     } else {
         let mut iter = panes.into_iter();
@@ -369,7 +387,7 @@ pub fn render_grid(
                 .gap(px(10.0))
                 .children(top_row.into_iter().map(|pane| {
                     let focused = focused_id.as_deref() == Some(pane.id.as_str());
-                    render_pane(session, &pane, focused, false, bump, cx)
+                    render_pane(session, mission_id, &pane, focused, false, bump, cx)
                 })),
         );
         if !bottom_row.is_empty() {
@@ -382,7 +400,7 @@ pub fn render_grid(
                     .gap(px(10.0))
                     .children(bottom_row.into_iter().map(|pane| {
                         let focused = focused_id.as_deref() == Some(pane.id.as_str());
-                        render_pane(session, &pane, focused, false, bump, cx)
+                        render_pane(session, mission_id, &pane, focused, false, bump, cx)
                     })),
             );
         }
@@ -402,6 +420,7 @@ pub fn render_grid(
 
 fn render_pane(
     session: &DesktopSession,
+    mission_id: &str,
     pane: &PaneModel,
     focused: bool,
     maximized: bool,
@@ -410,7 +429,6 @@ fn render_pane(
 ) -> AnyElement {
     let agent_id = pane.id.clone();
     let thread_id = pane.thread_id.clone();
-    let mission_id = session.active_mission_id.clone();
 
     let (thoughts_open, pane_draft) = cx
         .try_global::<GridUiState>()
@@ -510,8 +528,7 @@ fn render_pane(
             cx.notify();
         }));
 
-        let popout_id = agent_id.clone();
-        let popout_mission = mission_id.clone();
+        let popout_key = grid_pane_popout_key(mission_id, &agent_id);
         let popout_btn = components::secondary_button(
             SharedString::from(format!("grid-popout-{agent_id}")),
             "Pop out",
@@ -521,15 +538,7 @@ fn render_pane(
         .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
         .on_click(
             cx.listener(move |s, _: &ClickEvent, window: &mut Window, cx| {
-                s.open_or_focus_popout(
-                    WindowKey {
-                        mission_id: popout_mission.clone(),
-                        surface: PopoutSurface::Agent,
-                        target_id: popout_id.clone(),
-                    },
-                    window,
-                    cx,
-                );
+                s.open_or_focus_popout(popout_key.clone(), window, cx);
             }),
         );
 

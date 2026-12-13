@@ -466,6 +466,12 @@ impl Writer {
         }
     }
 
+    pub(crate) fn compact_after_scrub(&mut self) -> Result<(), DaemonError> {
+        self.conn
+            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
     fn publish(&mut self, batch: CommitBatch) {
         if batch.events.is_empty() {
             return;
@@ -624,6 +630,241 @@ fn replay_receipt(
     }))
 }
 
+pub const CREDENTIAL_VERIFIER_VERSION: u32 = 1;
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn redacted_verifier_hex(public_key: &str) -> Option<&str> {
+    public_key
+        .strip_prefix("sha256:")
+        .filter(|hex| is_sha256_hex(hex))
+}
+
+fn legacy_sha256_hex(raw_key: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(raw_key.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Idempotently scrubs unredacted pairing receipts and upgrades or invalidates legacy verifiers.
+pub(crate) fn scrub_legacy_pairing_credentials(
+    tx: &mut Tx,
+) -> Result<bool, crate::error::Rejection> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    struct PairingReceiptRow {
+        actor: String,
+        env: String,
+        request_id: String,
+        method: String,
+        request_bytes: Vec<u8>,
+        receipt_bytes: Vec<u8>,
+    }
+
+    let rows: Vec<PairingReceiptRow> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT actor, environment_id, client_request_id, method, request, receipt
+                 FROM receipts
+                 WHERE method IN ('PairDeviceRequest', 'BeginPairingRequest')
+                 ORDER BY committed_cursor ASC",
+            )
+            .map_err(|_| issue(v1::IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map([], |row| {
+                Ok(PairingReceiptRow {
+                    actor: row.get(0)?,
+                    env: row.get(1)?,
+                    request_id: row.get(2)?,
+                    method: row.get(3)?,
+                    request_bytes: row.get(4)?,
+                    receipt_bytes: row.get(5)?,
+                })
+            })
+            .map_err(|_| issue(v1::IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(v1::IssueCode::Unsupported))?
+    };
+
+    let mut scrubbed = false;
+    let mut recovered: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut confirmed_canonical: BTreeMap<String, String> = BTreeMap::new();
+
+    for PairingReceiptRow {
+        actor,
+        env,
+        request_id,
+        method,
+        request_bytes,
+        receipt_bytes,
+    } in rows
+    {
+        let accepted = v1::Receipt::decode(receipt_bytes.as_slice())
+            .map(|r| r.phase != Some(v1::ReceiptPhase::Rejected as i32))
+            .unwrap_or(false);
+        match method.as_str() {
+            "PairDeviceRequest" => {
+                let mut req = v1::PairDeviceRequest::decode(request_bytes.as_slice())
+                    .map_err(|_| crate::error::invalid())?;
+                let Some(identity) = req.identity.as_mut() else {
+                    continue;
+                };
+                if identity.public_key.is_empty() {
+                    continue;
+                }
+                if let Some(hex) = redacted_verifier_hex(&identity.public_key) {
+                    if accepted {
+                        confirmed_canonical.insert(identity.device_id.clone(), hex.to_owned());
+                    }
+                    continue;
+                }
+                let raw_key = identity.public_key.clone();
+                let device_id = identity.device_id.clone();
+                let canonical = crate::daemon::credential_digest(&device_id, &raw_key);
+                identity.public_key = format!("sha256:{canonical}");
+                let redacted_bytes = req.encode_to_vec();
+                let digest = digest_hex(&[method.as_bytes(), &redacted_bytes]);
+                tx.sql
+                    .execute(
+                        "UPDATE receipts SET request = ?1, digest = ?2
+                         WHERE actor = ?3 AND environment_id = ?4 AND client_request_id = ?5",
+                        params![redacted_bytes, digest, actor, env, request_id],
+                    )
+                    .map_err(|_| issue(v1::IssueCode::Unsupported))?;
+                scrubbed = true;
+                if accepted {
+                    recovered.insert(device_id, (raw_key, canonical));
+                }
+            }
+            "BeginPairingRequest" => {
+                let mut req = v1::BeginPairingRequest::decode(request_bytes.as_slice())
+                    .map_err(|_| crate::error::invalid())?;
+                let Some(identity) = req.identity.as_mut() else {
+                    continue;
+                };
+                if identity.public_key.is_empty()
+                    || redacted_verifier_hex(&identity.public_key).is_some()
+                {
+                    continue;
+                }
+                let canonical =
+                    crate::daemon::credential_digest(&identity.device_id, &identity.public_key);
+                identity.public_key = format!("sha256:{canonical}");
+                let redacted_bytes = req.encode_to_vec();
+                let digest = digest_hex(&[method.as_bytes(), &redacted_bytes]);
+                tx.sql
+                    .execute(
+                        "UPDATE receipts SET request = ?1, digest = ?2
+                         WHERE actor = ?3 AND environment_id = ?4 AND client_request_id = ?5",
+                        params![redacted_bytes, digest, actor, env, request_id],
+                    )
+                    .map_err(|_| issue(v1::IssueCode::Unsupported))?;
+                scrubbed = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut upgraded: BTreeSet<String> = BTreeSet::new();
+    for (device_id, (raw_key, canonical)) in &recovered {
+        let stored = tx.internal_ref().device_credentials.get(device_id).cloned();
+        let legacy = legacy_sha256_hex(raw_key);
+        let upgrade_needed = match stored.as_deref() {
+            Some(existing) if existing == canonical => {
+                upgraded.insert(device_id.clone());
+                if tx
+                    .internal_ref()
+                    .devices_requiring_repair
+                    .contains(device_id)
+                {
+                    tx.internal().devices_requiring_repair.remove(device_id);
+                }
+                false
+            }
+            Some(existing) if existing == legacy || existing == raw_key => true,
+            None => tx.get::<v1::Device>(device_id).is_some(),
+            Some(_) => false,
+        };
+        if upgrade_needed {
+            let internal = tx.internal();
+            internal
+                .device_credentials
+                .insert(device_id.clone(), canonical.clone());
+            internal.devices_requiring_repair.remove(device_id);
+            upgraded.insert(device_id.clone());
+            scrubbed = true;
+        }
+    }
+
+    let legacy_schema = tx.internal_ref().credential_verifier_version < CREDENTIAL_VERIFIER_VERSION;
+    let seeded_atlas = tx.internal_ref().seeded_atlas;
+    let unrecoverable: Vec<String> = tx
+        .internal_ref()
+        .device_credentials
+        .iter()
+        .filter_map(|(device_id, stored)| {
+            if upgraded.contains(device_id) {
+                return None;
+            }
+            if !is_sha256_hex(stored) {
+                return Some(device_id.clone());
+            }
+            if !legacy_schema {
+                return None;
+            }
+            let confirmed_by_receipt = confirmed_canonical
+                .get(device_id)
+                .is_some_and(|hex| hex == stored);
+            let confirmed_atlas = seeded_atlas
+                && stored
+                    == &crate::daemon::credential_digest(
+                        device_id,
+                        &format!("atlas-credential-{device_id}"),
+                    );
+            (!confirmed_by_receipt && !confirmed_atlas).then(|| device_id.clone())
+        })
+        .collect();
+
+    for device_id in unrecoverable {
+        let active_device = tx
+            .get::<v1::Device>(&device_id)
+            .is_some_and(|device| !device.revoked);
+        let internal = tx.internal();
+        internal.device_credentials.remove(&device_id);
+        if active_device {
+            internal.devices_requiring_repair.insert(device_id);
+        }
+        scrubbed = true;
+    }
+
+    if legacy_schema {
+        let missing_creds: Vec<String> = tx
+            .rows::<v1::Device>()
+            .iter()
+            .filter(|(id, device)| {
+                !device.revoked && !tx.internal_ref().device_credentials.contains_key(*id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let internal = tx.internal();
+        for device_id in missing_creds {
+            internal.devices_requiring_repair.insert(device_id);
+        }
+        internal.credential_verifier_version = CREDENTIAL_VERIFIER_VERSION;
+    }
+
+    Ok(scrubbed)
+}
+
 fn configure(conn: &Connection) -> Result<(), DaemonError> {
     let mode: String =
         conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
@@ -634,6 +875,7 @@ fn configure(conn: &Connection) -> Result<(), DaemonError> {
     }
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     Ok(())
 }

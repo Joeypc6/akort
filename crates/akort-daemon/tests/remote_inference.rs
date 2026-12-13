@@ -727,3 +727,171 @@ async fn transfer_acknowledgment_binds_one_preparation_and_checkpoint() {
     assert_accepted(&handed);
     assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
 }
+
+#[tokio::test]
+async fn confirm_transfer_rejects_mismatched_destination_transfer_receipt() {
+    use akort_daemon::Io;
+    use akort_daemon::remote::{
+        PeerError, RemotePeer, SlotLease, SlotReservation, TransferReceipt,
+    };
+
+    struct FakeReceiptPeer {
+        env: String,
+        receipt: TransferReceipt,
+    }
+
+    impl RemotePeer for FakeReceiptPeer {
+        fn environment_id(&self) -> &str {
+            &self.env
+        }
+
+        fn reserve_inference_slot(
+            &self,
+            _reservation: SlotReservation,
+        ) -> Io<'_, Result<SlotLease, PeerError>> {
+            Box::pin(async { Err(PeerError::Rejected("unused".into())) })
+        }
+
+        fn release_inference_slot(
+            &self,
+            _origin_environment_id: String,
+            _lease_id: String,
+        ) -> Io<'_, Result<(), PeerError>> {
+            Box::pin(async { Err(PeerError::Rejected("unused".into())) })
+        }
+
+        fn accept_transfer(
+            &self,
+            _handoff: v1::Handoff,
+        ) -> Io<'_, Result<TransferReceipt, PeerError>> {
+            let receipt = self.receipt.clone();
+            Box::pin(async move { Ok(receipt) })
+        }
+    }
+
+    let dir = TestDir::new("handoff-mismatched-receipt");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock);
+    let checkpoint = set_paused(&daemon, true).await.expect("checkpoint");
+    let prepared = daemon
+        .submit(
+            &owner(),
+            v1::PrepareTransferRequest {
+                meta: meta(
+                    v1::Target {
+                        entity_id: Some(ids::ENV_STUDIO.into()),
+                        ..mission(ids::MISSION_LIVE)
+                    },
+                    1,
+                ),
+                transfer_ref: Some(checkpoint.clone()),
+            },
+        )
+        .await
+        .expect("prepare transfer");
+    assert_accepted(&prepared);
+    let prepared_ref = prepared.result.expect("handoff ref");
+    let handoff_id = prepared_ref.id.clone();
+
+    let canonical = TransferReceipt {
+        transfer_id: handoff_id.clone(),
+        destination_environment_id: ids::ENV_STUDIO.into(),
+        preparation_revision: prepared_ref.revision,
+        checkpoint_ref: checkpoint.clone(),
+        next_epoch: 2,
+    };
+
+    let mismatched_cases = [
+        (
+            "wrong transfer_id",
+            TransferReceipt {
+                transfer_id: "handoff-other-2".into(),
+                ..canonical.clone()
+            },
+        ),
+        (
+            "wrong destination_environment_id",
+            TransferReceipt {
+                destination_environment_id: ids::ENV_LAB.into(),
+                ..canonical.clone()
+            },
+        ),
+        (
+            "wrong preparation_revision",
+            TransferReceipt {
+                preparation_revision: prepared_ref.revision + 1,
+                ..canonical.clone()
+            },
+        ),
+        (
+            "wrong checkpoint_ref",
+            TransferReceipt {
+                checkpoint_ref: v1::Ref {
+                    id: "ckpt-other".into(),
+                    ..checkpoint.clone()
+                },
+                ..canonical.clone()
+            },
+        ),
+        (
+            "wrong next_epoch",
+            TransferReceipt {
+                next_epoch: 3,
+                ..canonical.clone()
+            },
+        ),
+    ];
+
+    for (label, bad_receipt) in mismatched_cases {
+        let peer = FakeReceiptPeer {
+            env: ids::ENV_STUDIO.into(),
+            receipt: bad_receipt,
+        };
+        let err = daemon
+            .confirm_transfer(&handoff_id, &peer)
+            .await
+            .expect_err(label);
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{label}");
+        assert!(
+            daemon.read(|s| s.internal.transfer_acknowledgments.is_empty()),
+            "mismatched receipt ({label}) must not record an ack"
+        );
+        let refused = daemon
+            .submit(
+                &owner(),
+                v1::HandoffMissionRequest {
+                    meta: meta(mission(ids::MISSION_LIVE), 0),
+                    destination_id: ids::ENV_STUDIO.into(),
+                    checkpoint_ref: Some(checkpoint.clone()),
+                    handoff_fence: 2,
+                },
+            )
+            .await
+            .expect("handoff refused");
+        assert_rejected(&refused, v1::IssueCode::GateBlocked);
+        assert_eq!(owner_epoch(&daemon), Some((1, ids::ENV_LOCAL.to_owned())));
+    }
+
+    let valid_peer = FakeReceiptPeer {
+        env: ids::ENV_STUDIO.into(),
+        receipt: canonical,
+    };
+    daemon
+        .confirm_transfer(&handoff_id, &valid_peer)
+        .await
+        .expect("matching receipt accepted");
+    let handed = daemon
+        .submit(
+            &owner(),
+            v1::HandoffMissionRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                destination_id: ids::ENV_STUDIO.into(),
+                checkpoint_ref: Some(checkpoint),
+                handoff_fence: 2,
+            },
+        )
+        .await
+        .expect("handoff succeeds after valid receipt");
+    assert_accepted(&handed);
+    assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
+}

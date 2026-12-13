@@ -166,6 +166,91 @@ impl ShadowControls {
     pub fn session_count(&self) -> usize {
         self.shared.world.lock().sessions.len()
     }
+
+    /// The mission's recorded pause checkpoint, if the tree is currently paused.
+    pub fn mission_checkpoint(&self, mission_id: &str) -> Option<v1::Ref> {
+        self.shared.world.lock().mission_checkpoint(mission_id)
+    }
+
+    /// Records destination acceptance of a prepared transfer so `HandoffMission` can retire the source.
+    pub fn confirm_transfer(&self, handoff_id: &str) -> Result<v1::Handoff, ClientError> {
+        let mut w = self.shared.world.lock();
+        let handoff = w
+            .handoffs
+            .get(handoff_id)
+            .cloned()
+            .ok_or_else(|| ClientError::NotFound(format!("handoff {handoff_id}")))?;
+        if handoff.state != Some(v1::HandoffState::Preparing as i32) {
+            return Err(ClientError::InvalidArgument(
+                "handoff is not preparing".into(),
+            ));
+        }
+        let reachable = w
+            .environments
+            .get(&handoff.destination_environment_id)
+            .is_some_and(|e| {
+                e.stale_since.is_none()
+                    && !w
+                        .host_unreachable
+                        .contains(&handoff.destination_environment_id)
+            });
+        if !reachable {
+            return Err(ClientError::Transport(
+                "destination environment unreachable".into(),
+            ));
+        }
+        let preparation_revision = world::ref_rev(&handoff.r#ref);
+        let checkpoint = handoff
+            .checkpoint_ref
+            .clone()
+            .filter(|cp| !cp.id.is_empty())
+            .ok_or_else(|| ClientError::InvalidArgument("missing checkpoint".into()))?;
+        if preparation_revision == 0 || handoff.handoff_fence == 0 {
+            return Err(ClientError::InvalidArgument("invalid transfer".into()));
+        }
+        let ack = world::TransferAck {
+            destination_environment_id: handoff.destination_environment_id.clone(),
+            preparation_revision,
+            checkpoint_id: checkpoint.id.clone(),
+            handoff_fence: handoff.handoff_fence,
+        };
+        let receipt_id = format!("{}:transfer:{handoff_id}", handoff.source_environment_id);
+        let receipt_rev = w
+            .host_receipts
+            .get(&receipt_id)
+            .map(|r| world::ref_rev(&r.r#ref) + 1)
+            .unwrap_or(1);
+        w.host_receipts.insert(
+            receipt_id.clone(),
+            v1::HostReceipt {
+                r#ref: Some(world::rref(
+                    "host_receipts",
+                    &receipt_id,
+                    receipt_rev,
+                    &handoff.destination_environment_id,
+                )),
+                origin_environment_id: handoff.source_environment_id.clone(),
+                message_id: format!("transfer:{handoff_id}"),
+                receipt: Some(v1::Receipt {
+                    client_request_id: format!("transfer:{handoff_id}"),
+                    target: Some(v1::Target {
+                        environment_id: handoff.source_environment_id.clone(),
+                        mission_id: Some(handoff.mission_id.clone()),
+                        entity_id: Some(handoff_id.to_owned()),
+                        owner_epoch: handoff.handoff_fence,
+                        ..Default::default()
+                    }),
+                    phase: Some(v1::ReceiptPhase::Completed as i32),
+                    revision: preparation_revision,
+                    result: Some(checkpoint),
+                    ..Default::default()
+                }),
+            },
+        );
+        w.transfer_acknowledgments
+            .insert(handoff_id.to_owned(), ack);
+        Ok(handoff)
+    }
 }
 
 impl Shared {

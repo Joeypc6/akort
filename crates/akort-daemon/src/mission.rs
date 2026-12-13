@@ -318,6 +318,7 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     tx.put(item);
     if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
         meta.turn_id = turn_id;
+        meta.turn_generation += 1;
         meta.turn_settled = false;
     }
     let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
@@ -355,10 +356,24 @@ pub(crate) fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decisio
         .cloned()
         .ok_or_else(not_found)?;
     expect_revision(&request.meta, revision(&item.r#ref))?;
+    let mission_id = tx
+        .rows::<v1::Agent>()
+        .iter()
+        .find(|(_, agent)| agent.thread_id == item.thread_id)
+        .and_then(|(agent_id, _)| mission_of_agent(tx.state(), agent_id));
+    let stored_target = v1::Target {
+        environment_id: tx.env.to_owned(),
+        mission_id,
+        thread_id: Some(item.thread_id.clone()),
+        entity_id: Some(request.item_id.clone()),
+        ..Default::default()
+    };
     let consumer = target(&request.meta)?;
     let entity_ok = non_empty(&consumer.entity_id).is_none_or(|id| id == request.item_id);
     let thread_ok = non_empty(&consumer.thread_id).is_none_or(|thread| thread == item.thread_id);
-    if !entity_ok || !thread_ok {
+    let mission_ok = non_empty(&consumer.mission_id)
+        .is_none_or(|mission| stored_target.mission_id.as_deref() == Some(mission));
+    if !entity_ok || !thread_ok || !mission_ok {
         return Err(invalid());
     }
     if item.claim_id.is_some() {
@@ -366,7 +381,7 @@ pub(crate) fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decisio
     }
     match request.edit.as_ref().ok_or_else(invalid)? {
         Edit::ReplaceMessageRef(message) => {
-            verify_staged_message(tx, message, consumer)?;
+            verify_staged_message(tx, message, &stored_target)?;
             item.message_ref = Some(message.clone());
         }
         Edit::SetHeld(held) => item.held = *held,
@@ -626,7 +641,7 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
         return Err(issue(IssueCode::GateBlocked));
     }
     let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
-    scheduler::begin_turn(tx, &agent_id);
+    scheduler::continue_turn(tx, &agent_id);
     if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
         meta.explicit_stop = false;
         meta.recovery_paused = false;

@@ -674,7 +674,11 @@ fn render_machine_detail(
         .child(components::mono(
             theme::size::MONO_COUNTER + bump,
             theme::MUTED,
-            format!("{} active roots", live_env.active_roots),
+            if live_env.active_roots == 1 {
+                "1 active root".to_owned()
+            } else {
+                format!("{} active roots", live_env.active_roots)
+            },
         ));
 
     let topology_card = div()

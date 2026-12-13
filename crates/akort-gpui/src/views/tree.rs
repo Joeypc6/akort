@@ -1198,9 +1198,9 @@ fn agent_display(
         match agent_id {
             "agent-coordinator" => "Barrier · wave 03".to_owned(),
             "agent-location-stream" => "Pick refresh interval".to_owned(),
-            "agent-client" => "Backfill on reconnect".to_owned(),
+            "agent-client" => "Waiting on Map view".to_owned(),
             "agent-map-view" => "Hold last known point".to_owned(),
-            "agent-events" => "Stream position deltas".to_owned(),
+            "agent-events" => "Backfill on reconnect".to_owned(),
             "agent-pr-watch" => "Watch 3 PRs · every 30m".to_owned(),
             "agent-replay-tests" => "Queued on Studio pool".to_owned(),
             "agent-route-replay" => "Handed off to Root".to_owned(),

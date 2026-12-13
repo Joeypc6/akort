@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 
 use prost::Message;
 
-use super::world::{StagedBatch, World, bump, ref_id, ref_rev, rref, ts};
+use super::world::{
+    CHECKPOINT_KIND, MissionCheckpoint, MissionRec, StagedBatch, TRANSFER_ACK_KIND, TransferAck,
+    World, bump, ref_id, ref_rev, rref, target_key, ts,
+};
 use super::{Committed, Ctx, Rejection, Shared, check_revision, issue, revision_conflict};
 use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
@@ -81,10 +84,13 @@ unsupported!(
     link_environment(LinkEnvironmentRequest),
     unlink_environment(UnlinkEnvironmentRequest),
     dispatch_branch(DispatchBranchRequest),
-    prepare_transfer(PrepareTransferRequest),
     deliver_peer_message(DeliverPeerMessageRequest),
     force_release(ForceReleaseRequest),
 );
+
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|v| !v.is_empty())
+}
 
 impl World {
     pub(crate) fn agent_by_thread(&self, thread_id: &str) -> Option<String> {
@@ -95,31 +101,60 @@ impl World {
     }
 
     fn ctx_agent(&self, ctx: &Ctx) -> Result<String, Rejection> {
-        ctx.target
-            .entity_id
-            .clone()
-            .filter(|id| self.agents.contains_key(id))
-            .or_else(|| {
-                ctx.target
-                    .thread_id
-                    .as_deref()
-                    .and_then(|t| self.agent_by_thread(t))
-            })
-            .ok_or_else(|| issue(v1::IssueCode::NotFound))
+        let entity_id = non_empty(&ctx.target.entity_id);
+        let thread_id = non_empty(&ctx.target.thread_id);
+        let agent_id = match entity_id {
+            Some(id) if self.agents.contains_key(id) => id.to_owned(),
+            Some(_) => return Err(issue(v1::IssueCode::NotFound)),
+            None => match thread_id {
+                Some(t) => self
+                    .agent_by_thread(t)
+                    .ok_or_else(|| issue(v1::IssueCode::NotFound))?,
+                None => return Err(issue(v1::IssueCode::InvalidArgument)),
+            },
+        };
+        if thread_id.is_some_and(|t| t != self.agents[&agent_id].agent.thread_id) {
+            return Err(issue(v1::IssueCode::InvalidArgument));
+        }
+        Ok(agent_id)
     }
 
-    /// Resolves a message body by reference: a sealed staged batch or an existing message.
-    pub(crate) fn body_of(&self, r: &Option<v1::Ref>) -> Result<Vec<u8>, Rejection> {
+    /// Resolves a message or staged batch, enforcing sealed status, purpose and target scope.
+    pub(crate) fn body_of_scoped(
+        &self,
+        r: &Option<v1::Ref>,
+        expected_purpose: v1::StagePurpose,
+        consumer: &v1::Target,
+    ) -> Result<Vec<u8>, Rejection> {
         let r = r
             .as_ref()
             .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-        if r.kind == "staged_batch"
-            && self
+        if r.kind == "staged_batch" {
+            if r.id.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            if !r.environment_id.is_empty() && r.environment_id != self.env_id {
+                return Err(issue(v1::IssueCode::PermissionDenied));
+            }
+            let batch = self
                 .staged
                 .get(&r.id)
-                .is_none_or(|batch| batch.sealed.is_none())
-        {
-            return Err(issue(v1::IssueCode::InvalidArgument));
+                .ok_or_else(|| issue(v1::IssueCode::PermissionDenied))?;
+            let consumer_env = if consumer.environment_id.is_empty() {
+                self.env_id.as_str()
+            } else {
+                consumer.environment_id.as_str()
+            };
+            let target_ok = batch.target_key.is_empty() || batch.target_key == target_key(consumer);
+            if batch.environment_id != self.env_id || consumer_env != self.env_id || !target_ok {
+                return Err(issue(v1::IssueCode::PermissionDenied));
+            }
+            if batch.sealed.is_none() {
+                return Err(issue(v1::IssueCode::NotFound));
+            }
+            if batch.purpose != Some(expected_purpose as i32) {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
         }
         self.bodies
             .get(&r.id)
@@ -427,24 +462,44 @@ impl World {
 
 impl Shared {
     pub(crate) fn stage_batch(&self, req: v1::StageBatchRequest) -> R<v1::Receipt> {
-        self.command("stage_batch", &req, req.meta.as_ref(), |w, _| {
+        self.command("stage_batch", &req, req.meta.as_ref(), |w, ctx| {
             enum_of::<v1::StagePurpose>(req.purpose)?;
             if req.batch_id.is_empty() || req.chunk.len() > MAX_CHUNK {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
+            let env = if ctx.target.environment_id.is_empty() {
+                w.env_id.clone()
+            } else {
+                ctx.target.environment_id.clone()
+            };
+            let key = target_key(&ctx.target);
+            if req.ordinal == 0 {
+                if w.staged.contains_key(&req.batch_id) {
+                    return Err(issue(v1::IssueCode::InvalidArgument));
+                }
+                w.staged.insert(
+                    req.batch_id.clone(),
+                    StagedBatch {
+                        purpose: req.purpose,
+                        environment_id: env.clone(),
+                        target_key: key.clone(),
+                        chunks: Default::default(),
+                        sealed: None,
+                    },
+                );
+            }
             let batch = w
                 .staged
-                .entry(req.batch_id.clone())
-                .or_insert_with(|| StagedBatch {
-                    purpose: req.purpose,
-                    chunks: Default::default(),
-                    sealed: None,
-                });
+                .get_mut(&req.batch_id)
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
             if batch.sealed.is_some()
                 || batch.purpose != req.purpose
                 || batch.chunks.len() as u64 != req.ordinal
             {
                 return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            if batch.environment_id != env || batch.target_key != key {
+                return Err(issue(v1::IssueCode::PermissionDenied));
             }
             batch.chunks.insert(req.ordinal, req.chunk.clone());
             if !req.final_chunk {
@@ -486,13 +541,14 @@ impl Shared {
     pub(crate) fn send(&self, req: v1::SendRequest) -> R<v1::Receipt> {
         self.command("send", &req, req.meta.as_ref(), |w, ctx| {
             let agent_id = w.ctx_agent(ctx)?;
-            let body = w.body_of(&req.message_ref)?;
             let rec = &w.agents[&agent_id];
             let thread = rec.agent.thread_id.clone();
             let idle = is_terminal(state_of(&rec.agent));
             if !idle || !w.thread_queue(&thread).is_empty() {
                 return Err(blocked(w, "busy", &agent_id, 1));
             }
+            let body =
+                w.body_of_scoped(&req.message_ref, v1::StagePurpose::MessageBody, &ctx.target)?;
             let turn = w.next_id("turn");
             let r = w.append_transcript(
                 &thread,
@@ -512,7 +568,8 @@ impl Shared {
         self.command("queue", &req, req.meta.as_ref(), |w, ctx| {
             let agent_id = w.ctx_agent(ctx)?;
             check_revision(ctx.expected_revision, 0)?;
-            let body = w.body_of(&req.message_ref)?;
+            let body =
+                w.body_of_scoped(&req.message_ref, v1::StagePurpose::MessageBody, &ctx.target)?;
             let thread = w.agents[&agent_id].agent.thread_id.clone();
             let id = w.next_id("queue");
             let body_id = format!("body-{id}");
@@ -543,6 +600,21 @@ impl Shared {
                 .cloned()
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
             check_revision(ctx.expected_revision, ref_rev(&item.r#ref))?;
+            let stored_target = v1::Target {
+                environment_id: w.env_id.clone(),
+                mission_id: w.thread_mission(&item.thread_id),
+                thread_id: Some(item.thread_id.clone()),
+                entity_id: Some(req.item_id.clone()),
+                ..Default::default()
+            };
+            let entity_ok = non_empty(&ctx.target.entity_id).is_none_or(|id| id == req.item_id);
+            let thread_ok =
+                non_empty(&ctx.target.thread_id).is_none_or(|thread| thread == item.thread_id);
+            let mission_ok = non_empty(&ctx.target.mission_id)
+                .is_none_or(|mission| stored_target.mission_id.as_deref() == Some(mission));
+            if !entity_ok || !thread_ok || !mission_ok {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
             if item.claim_id.is_some() {
                 return Err(blocked(w, "queue_claimed", &req.item_id, 1));
             }
@@ -552,7 +624,8 @@ impl Shared {
                 .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?
             {
                 Edit::ReplaceMessageRef(r) => {
-                    let body = w.body_of(&Some(r))?;
+                    let body =
+                        w.body_of_scoped(&Some(r), v1::StagePurpose::MessageBody, &stored_target)?;
                     let body_id = format!("body-{}-{}", req.item_id, w.seq + 1);
                     w.seq += 1;
                     w.bodies.insert(body_id.clone(), body);
@@ -633,11 +706,17 @@ impl Shared {
                         .filter(|q| q.thread_id == thread && q.claim_id.is_none())
                         .cloned()
                         .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-                    let body = w.body_of(&item.message_ref)?;
+                    let body = w.body_of_scoped(
+                        &item.message_ref,
+                        v1::StagePurpose::MessageBody,
+                        &ctx.target,
+                    )?;
                     w.delete_queue(item_id);
                     body
                 }
-                None => w.body_of(&req.message_ref)?,
+                None => {
+                    w.body_of_scoped(&req.message_ref, v1::StagePurpose::MessageBody, &ctx.target)?
+                }
             };
             let turn = match method {
                 v1::SteerMethod::SendNow => req.turn_id.clone(),
@@ -681,9 +760,9 @@ impl Shared {
                 (Some(Body::Decision(d)), Answer::OptionKey(key)) => {
                     d.options.iter().any(|o| &o.option_key == key)
                 }
-                (Some(Body::Decision(_) | Body::Escalation(_)), Answer::CustomRef(r)) => {
-                    w.body_of(&Some(r.clone())).is_ok()
-                }
+                (Some(Body::Decision(_) | Body::Escalation(_)), Answer::CustomRef(r)) => w
+                    .body_of_scoped(&Some(r.clone()), v1::StagePurpose::MessageBody, &ctx.target)
+                    .is_ok(),
                 (Some(Body::Approval(_) | Body::Grant(_)), Answer::Approval(decision)) => {
                     v1::ApprovalDecision::try_from(*decision).is_ok()
                 }
@@ -833,7 +912,12 @@ impl Shared {
                 .get_mut(&id)
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
             rec.mission.pause_phase = Some(phase as i32);
-            bump(&mut rec.mission.r#ref);
+            let rev = bump(&mut rec.mission.r#ref);
+            rec.checkpoint = (phase == v1::PausePhase::Paused).then(|| MissionCheckpoint {
+                checkpoint_id: format!("ckpt-{id}-{rev}"),
+                mission_revision: rev,
+                owner_epoch: rec.owner_epoch,
+            });
             let mission = rec.mission.clone();
             let r = mission.r#ref.clone().unwrap_or_default();
             w.emit(Change::Mission(mission));
@@ -853,6 +937,7 @@ impl Shared {
                 .get_mut(&id)
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
             rec.mission.pause_phase = Some(v1::PausePhase::Live as i32);
+            rec.checkpoint = None;
             bump(&mut rec.mission.r#ref);
             let mission = rec.mission.clone();
             let r = mission.r#ref.clone().unwrap_or_default();
@@ -910,7 +995,8 @@ impl Shared {
         self.command("edit_node", &req, req.meta.as_ref(), |w, ctx| {
             let node_id = w.node_target(ctx)?;
             check_revision(ctx.expected_revision, w.nodes[&node_id].node.revision)?;
-            let body = w.body_of(&req.patch_ref)?;
+            let body =
+                w.body_of_scoped(&req.patch_ref, v1::StagePurpose::NodePatch, &ctx.target)?;
             let patch = v1::PlanNode::decode(body.as_slice())
                 .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             let rec = w
@@ -937,7 +1023,11 @@ impl Shared {
                 if !paths.is_empty() {
                     return Err(issue(v1::IssueCode::InvalidArgument));
                 }
-                let body = w.body_of(&req.batch_ref)?;
+                let body = w.body_of_scoped(
+                    &req.batch_ref,
+                    v1::StagePurpose::FileGrantPaths,
+                    &ctx.target,
+                )?;
                 paths = String::from_utf8_lossy(&body)
                     .lines()
                     .map(str::to_owned)
@@ -1073,7 +1163,11 @@ impl Shared {
             let mut follow_ups = verdict.follow_ups.clone();
             let mut blocking = verdict.blocking_findings.clone();
             if verdict.batch_ref.is_some() {
-                let body = w.body_of(&verdict.batch_ref)?;
+                let body = w.body_of_scoped(
+                    &verdict.batch_ref,
+                    v1::StagePurpose::ReviewVerdict,
+                    &ctx.target,
+                )?;
                 let sealed = v1::ReviewVerdict::decode(body.as_slice())
                     .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
                 follow_ups.extend(sealed.follow_ups);
@@ -1348,7 +1442,11 @@ impl Shared {
             let selection = match (req.selection.is_empty(), &req.selection_ref) {
                 (false, None) => req.selection.clone(),
                 (true, Some(_)) => {
-                    let body = w.body_of(&req.selection_ref)?;
+                    let body = w.body_of_scoped(
+                        &req.selection_ref,
+                        v1::StagePurpose::PlanCompactSelection,
+                        &ctx.target,
+                    )?;
                     staging::decode_rows::<v1::NodeRevisionPrecondition>(&body)
                         .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
                 }
@@ -1441,8 +1539,8 @@ impl Shared {
     }
 
     pub(crate) fn reply(&self, req: v1::ReplyRequest) -> R<v1::Receipt> {
-        self.command("reply", &req, req.meta.as_ref(), |w, _| {
-            w.body_of(&req.message_ref)?;
+        self.command("reply", &req, req.meta.as_ref(), |w, ctx| {
+            w.body_of_scoped(&req.message_ref, v1::StagePurpose::MessageBody, &ctx.target)?;
             let thread = w
                 .threads
                 .get(&req.thread_id)
@@ -1583,48 +1681,177 @@ impl Shared {
         })
     }
 
-    /// Only explicit handoff transfers execution authority, and only at the next monotonic fence.
-    pub(crate) fn handoff_mission(&self, req: v1::HandoffMissionRequest) -> R<v1::Receipt> {
-        self.command("handoff_mission", &req, req.meta.as_ref(), |w, ctx| {
-            let mission_id = ctx.target.mission_id.clone().unwrap_or_default();
+    pub(crate) fn prepare_transfer(&self, req: v1::PrepareTransferRequest) -> R<v1::Receipt> {
+        self.command("prepare_transfer", &req, req.meta.as_ref(), |w, ctx| {
+            let mission_id = ctx
+                .target
+                .mission_id
+                .clone()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
             let rec = w
                 .missions
                 .get(&mission_id)
                 .cloned()
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-            if req.handoff_fence != rec.owner_epoch + 1 {
+            let transfer = req
+                .transfer_ref
+                .clone()
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            verify_checkpoint(&rec, &transfer)?;
+            if (ctx.target.owner_epoch != 0 && ctx.target.owner_epoch != rec.owner_epoch)
+                || (ctx.expected_revision != 0 && ctx.expected_revision != rec.owner_epoch)
+            {
                 return Err(revision_conflict(rec.owner_epoch));
             }
-            let reachable = w.environments.get(&req.destination_id).is_some_and(|e| {
-                e.stale_since.is_none() && !w.host_unreachable.contains(&req.destination_id)
-            });
-            if !reachable {
+            let destination_id = ctx
+                .target
+                .entity_id
+                .clone()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            if destination_id == rec.execution_environment_id {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let destination = w
+                .environments
+                .get(&destination_id)
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            if destination.stale_since.is_some() || w.host_unreachable.contains(&destination_id) {
                 return Err(issue(v1::IssueCode::OwnershipUncertain));
             }
-            let id = w.next_id("handoff");
+            let next_fence = rec.owner_epoch + 1;
+            let id = format!("handoff-{mission_id}-{next_fence}");
+            let rev = w
+                .handoffs
+                .get(&id)
+                .map(|existing| ref_rev(&existing.r#ref))
+                .unwrap_or(0)
+                + 1;
+            let handoff_ref = w.r("handoffs", &id, rev);
             w.handoffs.insert(
                 id.clone(),
                 v1::Handoff {
-                    r#ref: Some(w.r("handoff", &id, 1)),
-                    mission_id: mission_id.clone(),
-                    source_environment_id: rec.execution_environment_id.clone(),
-                    destination_environment_id: req.destination_id.clone(),
-                    handoff_fence: req.handoff_fence,
-                    state: Some(v1::HandoffState::Transferred as i32),
-                    checkpoint_ref: req.checkpoint_ref.clone(),
+                    r#ref: Some(handoff_ref.clone()),
+                    mission_id,
+                    source_environment_id: rec.execution_environment_id,
+                    destination_environment_id: destination_id,
+                    handoff_fence: next_fence,
+                    state: Some(v1::HandoffState::Preparing as i32),
+                    checkpoint_ref: Some(transfer),
                     started_at: ts(w.now),
                 },
             );
+            w.transfer_acknowledgments.remove(&id);
+            Ok(Committed::accepted(handoff_ref))
+        })
+    }
+
+    /// Only explicit handoff transfers execution authority, and only after pause, preparation and destination ack.
+    pub(crate) fn handoff_mission(&self, req: v1::HandoffMissionRequest) -> R<v1::Receipt> {
+        self.command("handoff_mission", &req, req.meta.as_ref(), |w, ctx| {
+            let mission_id = ctx
+                .target
+                .mission_id
+                .clone()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            let rec = w
+                .missions
+                .get(&mission_id)
+                .cloned()
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            let checkpoint = req
+                .checkpoint_ref
+                .clone()
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            verify_checkpoint(&rec, &checkpoint)?;
+            if ctx.target.owner_epoch != 0 && ctx.target.owner_epoch != rec.owner_epoch {
+                return Err(revision_conflict(rec.owner_epoch));
+            }
+            if req.handoff_fence != rec.owner_epoch + 1 {
+                return Err(revision_conflict(rec.owner_epoch));
+            }
+            if req.destination_id.is_empty() || req.destination_id == rec.execution_environment_id {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let destination = w
+                .environments
+                .get(&req.destination_id)
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            if destination.stale_since.is_some() || w.host_unreachable.contains(&req.destination_id)
+            {
+                return Err(issue(v1::IssueCode::OwnershipUncertain));
+            }
+            if rec.mission.pause_phase != Some(v1::PausePhase::Paused as i32) {
+                return Err(issue(v1::IssueCode::GateBlocked));
+            }
+            let id = format!("handoff-{mission_id}-{}", req.handoff_fence);
+            let mut handoff = w
+                .handoffs
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| issue(v1::IssueCode::GateBlocked))?;
+            let prepared_matches = handoff.state == Some(v1::HandoffState::Preparing as i32)
+                && handoff.destination_environment_id == req.destination_id
+                && handoff.checkpoint_ref.as_ref().is_some_and(|cp| {
+                    cp.id == checkpoint.id
+                        && cp.kind == checkpoint.kind
+                        && cp.revision == checkpoint.revision
+                });
+            if !prepared_matches {
+                return Err(issue(v1::IssueCode::GateBlocked));
+            }
+            let prep_rev = ref_rev(&handoff.r#ref);
+            let expected = TransferAck {
+                destination_environment_id: req.destination_id.clone(),
+                preparation_revision: prep_rev,
+                checkpoint_id: checkpoint.id.clone(),
+                handoff_fence: req.handoff_fence,
+            };
+            if w.transfer_acknowledgments.get(&id) != Some(&expected) {
+                return Err(Box::new(v1::Issue {
+                    code: Some(v1::IssueCode::GateBlocked as i32),
+                    blockers: Some(w.r(TRANSFER_ACK_KIND, &id, prep_rev)),
+                    blocker_count: Some(1),
+                    ..Default::default()
+                }));
+            }
+            w.transfer_acknowledgments.remove(&id);
+            handoff.state = Some(v1::HandoffState::Fenced as i32);
+            handoff.checkpoint_ref = Some(checkpoint);
+            handoff.started_at = ts(w.now);
+            bump(&mut handoff.r#ref);
+            let result = handoff.r#ref.clone().unwrap_or_default();
+            w.handoffs.insert(id, handoff);
             let rec = w
                 .missions
                 .get_mut(&mission_id)
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
             rec.owner_epoch = req.handoff_fence;
             rec.execution_environment_id = req.destination_id.clone();
+            rec.checkpoint = None;
             bump(&mut rec.mission.r#ref);
             let mission = rec.mission.clone();
             w.emit(Change::Mission(mission));
-            Ok(Committed::completed(w.r("handoff", &id, 1)))
+            Ok(Committed::accepted(result))
         })
     }
+}
+
+fn verify_checkpoint(rec: &MissionRec, reference: &v1::Ref) -> Result<(), Rejection> {
+    let recorded = rec
+        .checkpoint
+        .as_ref()
+        .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+    let verified = reference.kind == CHECKPOINT_KIND
+        && reference.id == recorded.checkpoint_id
+        && reference.revision == recorded.mission_revision
+        && (reference.environment_id.is_empty()
+            || reference.environment_id == rec.execution_environment_id)
+        && recorded.owner_epoch == rec.owner_epoch;
+    if !verified {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    Ok(())
 }

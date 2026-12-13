@@ -264,6 +264,11 @@ pub async fn install_probe_policy(daemon: &AkortDaemon) {
 
 /// Reports the end of the agent's current turn on its current pin, as a live adapter would.
 pub async fn end_turn(daemon: &AkortDaemon, agent: &str) -> Result<Option<v1::Pin>, tonic::Status> {
-    let (turn, generation) = daemon.active_turn(agent).expect("active turn");
-    daemon.turn_boundary(agent, &turn, generation).await
+    let (turn, pin_generation) = daemon.active_turn(agent).expect("active turn");
+    let turn_generation = daemon
+        .active_turn_generation(agent)
+        .expect("active turn generation");
+    daemon
+        .turn_boundary(agent, &turn, turn_generation, pin_generation)
+        .await
 }

@@ -306,13 +306,18 @@ impl AkortDaemon {
                 clock: config.clock.clone(),
             },
             move |writer| {
-                writer
+                let scrubbed = writer
                     .internal(|tx| {
                         remote::register_self(tx, &name)?;
+                        let scrubbed = storage::scrub_legacy_pairing_credentials(tx)?;
                         plan_engine::backfill_outbox_targets(tx)?;
-                        remote::backfill_reservations(tx)
+                        remote::backfill_reservations(tx)?;
+                        Ok(scrubbed)
                     })?
                     .map_err(|issue| DaemonError::Invalid(format!("boot rejected: {issue:?}")))?;
+                if scrubbed {
+                    writer.compact_after_scrub()?;
+                }
                 if seed {
                     writer.internal(fixture::seed)?.map_err(|issue| {
                         DaemonError::Invalid(format!("seed rejected: {issue:?}"))
@@ -378,13 +383,22 @@ impl AkortDaemon {
             }
             return Ok(Actor::new("owner", device_id));
         }
-        let (device, stored) = self.read(|s| {
+        let (device, stored, requires_repair) = self.read(|s| {
             (
                 s.get::<v1::Device>(device_id).cloned(),
                 s.internal.device_credentials.get(device_id).cloned(),
+                s.internal.devices_requiring_repair.contains(device_id),
             )
         });
-        let (Some(device), Some(stored)) = (device, stored) else {
+        let Some(device) = device else {
+            return Err(Status::unauthenticated("unknown device"));
+        };
+        let Some(stored) = stored else {
+            if requires_repair {
+                return Err(Status::unauthenticated(
+                    "device credential requires re-pairing",
+                ));
+            }
             return Err(Status::unauthenticated("unknown device"));
         };
         let presented = credential_header
