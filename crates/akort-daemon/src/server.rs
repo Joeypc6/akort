@@ -20,6 +20,7 @@ use crate::{mission, paging, plan_engine, scheduler, stream};
 
 pub const ACTOR_HEADER: &str = "x-akort-actor";
 pub const DEVICE_HEADER: &str = "x-akort-device";
+pub const CREDENTIAL_HEADER: &str = "x-akort-credential";
 
 #[derive(Clone)]
 pub struct AkortService {
@@ -41,8 +42,12 @@ impl AkortService {
         let is_loopback = request
             .remote_addr()
             .is_none_or(|addr| addr.ip().is_loopback());
-        self.daemon
-            .authenticate(header(ACTOR_HEADER), header(DEVICE_HEADER), is_loopback)
+        self.daemon.authenticate(
+            header(ACTOR_HEADER),
+            header(DEVICE_HEADER),
+            header(CREDENTIAL_HEADER),
+            is_loopback,
+        )
     }
 
     async fn submit<C: Command>(

@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_client::{AkortStore, BackendMode, DeviceScope, connect, shadow::atlas::ENV_LOCAL, v1};
+use akort_client::{AkortStore, BackendMode, DeviceScope, connect, v1};
 use akort_gpui::session::{DesktopSession, bootstrap_store};
 use akort_gpui::{RootView, theme};
 use gpui::{
@@ -77,22 +77,8 @@ async fn open_backend(mode: BackendMode) -> Result<Backend, String> {
         .await
         .map_err(|_| "timed out reaching the daemon".to_owned())?
         .map_err(|e| e.to_string())?;
-    let chosen = response
-        .rows
-        .iter()
-        .find(|e| e.r#ref.as_ref().is_some_and(|r| r.id == ENV_LOCAL))
-        .or_else(|| {
-            response
-                .rows
-                .iter()
-                .find(|e| e.stale_since.is_none() && e.active_roots > 0)
-        })
-        .or_else(|| response.rows.iter().find(|e| e.stale_since.is_none()))
-        .or_else(|| response.rows.first());
-    let environment_id = chosen
-        .and_then(|e| e.r#ref.as_ref())
-        .map(|r| r.id.clone())
-        .ok_or_else(|| "daemon reported no environment".to_owned())?;
+    let environment_id = serving_environment_id(&response)
+        .ok_or_else(|| "daemon reported no serving environment".to_owned())?;
     let scope = DeviceScope {
         environment_id,
         principal_id: "principal-owner".to_owned(),
@@ -109,6 +95,20 @@ async fn open_backend(mode: BackendMode) -> Result<Backend, String> {
         label,
         mission_id,
     })
+}
+
+/// The daemon stamps its own environment on every list cursor; peer rows are only consulted when that stamp is absent.
+fn serving_environment_id(response: &v1::ListEnvironmentsResponse) -> Option<String> {
+    if let Some(at) = response.at.as_ref() {
+        return Some(at.environment_id.clone()).filter(|id| !id.is_empty());
+    }
+    response
+        .rows
+        .iter()
+        .find(|e| e.stale_since.is_none() && e.active_roots > 0)
+        .or_else(|| response.rows.iter().find(|e| e.stale_since.is_none()))
+        .and_then(|e| e.r#ref.as_ref())
+        .map(|r| r.id.clone())
 }
 
 fn run_app(args: cli::Args, rt: Arc<tokio::runtime::Runtime>, backend: Backend) -> ExitCode {
@@ -175,4 +175,59 @@ fn run_app(args: cli::Args, rt: Arc<tokio::runtime::Runtime>, backend: Backend) 
         cx.activate(true);
     });
     ExitCode::from(exit.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_row(id: &str, active_roots: u64) -> v1::Environment {
+        v1::Environment {
+            r#ref: Some(v1::Ref {
+                id: id.to_owned(),
+                ..Default::default()
+            }),
+            active_roots,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn serving_host_comes_from_the_cursor_not_a_local_peer_row() {
+        let response = v1::ListEnvironmentsResponse {
+            rows: vec![env_row("env-local", 3), env_row("env-custom-host", 0)],
+            page: None,
+            at: Some(v1::Cursor {
+                environment_id: "env-custom-host".to_owned(),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            serving_environment_id(&response).as_deref(),
+            Some("env-custom-host")
+        );
+    }
+
+    #[test]
+    fn empty_cursor_stamp_is_not_a_serving_host() {
+        let response = v1::ListEnvironmentsResponse {
+            rows: vec![env_row("env-local", 3)],
+            page: None,
+            at: Some(v1::Cursor::default()),
+        };
+        assert_eq!(serving_environment_id(&response), None);
+    }
+
+    #[test]
+    fn rows_are_consulted_only_without_a_cursor() {
+        let response = v1::ListEnvironmentsResponse {
+            rows: vec![env_row("env-idle", 0), env_row("env-busy", 2)],
+            page: None,
+            at: None,
+        };
+        assert_eq!(
+            serving_environment_id(&response).as_deref(),
+            Some("env-busy")
+        );
+    }
 }

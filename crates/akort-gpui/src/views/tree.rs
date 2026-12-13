@@ -5,13 +5,19 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
 use gpui::{
-    AnyElement, BorderStyle, Bounds, ClickEvent, Context, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, outline, point, px, relative,
-    size,
+    AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Entity, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, Window, canvas, div, fill, outline, point,
+    prelude::FluentBuilder as _, px, relative, size,
 };
 use parking_lot::Mutex;
+
+use akort_client::shadow::atlas::{
+    AGENT_ANDROID_TESTS, AGENT_CLIENT, AGENT_COORDINATOR, AGENT_EVENTS, AGENT_IOS_TESTS,
+    AGENT_LOCATION_STREAM, AGENT_MAP_VIEW, AGENT_OFFLINE_SUITE, AGENT_PR_WATCH, AGENT_QUALITY,
+    AGENT_REPLAY_TESTS, AGENT_ROUTE_REPLAY,
+};
 
 use crate::components;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
@@ -24,6 +30,7 @@ use crate::session::{
 };
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
+use crate::views::popout::PopoutLocalState;
 use crate::views::{local, placed};
 
 pub const DOT_PITCH: f32 = 20.0;
@@ -167,6 +174,146 @@ pub struct TreeTopology {
     pub nodes: Vec<TreeNodeInput>,
     pub folded_deck_counts: HashMap<String, usize>,
     pub total_agents: usize,
+}
+
+/// Camera, selection, hover and fold state owned by one tree surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeViewState {
+    pub zoom: f32,
+    pub pan: (f32, f32),
+    pub camera_custom: bool,
+    pub outline_mode: bool,
+    pub focused_subtree: Option<String>,
+    pub expanded_folded: bool,
+    pub selected_agent_id: Option<String>,
+    pub hovered_agent_id: Option<String>,
+}
+
+impl Default for TreeViewState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+            camera_custom: false,
+            outline_mode: false,
+            focused_subtree: None,
+            expanded_folded: false,
+            selected_agent_id: None,
+            hovered_agent_id: None,
+        }
+    }
+}
+
+impl TreeViewState {
+    fn from_session(session: &DesktopSession) -> Self {
+        Self {
+            zoom: session.tree_zoom,
+            pan: session.tree_pan,
+            camera_custom: session.tree_camera_custom,
+            outline_mode: session.tree_outline_mode,
+            focused_subtree: session.tree_focused_subtree.clone(),
+            expanded_folded: session.tree_expanded_folded,
+            selected_agent_id: session.selected_agent_id.clone(),
+            hovered_agent_id: session.hovered_agent_id.clone(),
+        }
+    }
+
+    fn write_to_session(self, session: &mut DesktopSession) {
+        session.tree_zoom = self.zoom;
+        session.tree_pan = self.pan;
+        session.tree_camera_custom = self.camera_custom;
+        session.tree_outline_mode = self.outline_mode;
+        session.tree_focused_subtree = self.focused_subtree;
+        session.tree_expanded_folded = self.expanded_folded;
+        session.selected_agent_id = self.selected_agent_id;
+        session.hovered_agent_id = self.hovered_agent_id;
+    }
+
+    pub fn reset_camera(&mut self) {
+        self.pan = (0.0, 0.0);
+        self.zoom = 1.0;
+        self.camera_custom = false;
+    }
+}
+
+/// Which window's state a tree's handlers read and mutate; a pop-out never touches the main window's fields.
+#[derive(Clone)]
+pub enum TreeInteractionTarget {
+    MainWindow,
+    Popout(Entity<PopoutLocalState>),
+}
+
+impl TreeInteractionTarget {
+    pub fn view(&self, session: &DesktopSession, cx: &App) -> TreeViewState {
+        match self {
+            Self::MainWindow => TreeViewState::from_session(session),
+            Self::Popout(local) => local.read(cx).tree.clone(),
+        }
+    }
+
+    pub fn mission_id(&self, session: &DesktopSession, cx: &App) -> String {
+        match self {
+            Self::MainWindow => session.active_mission_id.clone(),
+            Self::Popout(local) => local.read(cx).mission_id.clone(),
+        }
+    }
+
+    /// Applies `f` to this target's state and notifies only its owner when something changed.
+    pub fn update(
+        &self,
+        session: &mut DesktopSession,
+        cx: &mut Context<DesktopSession>,
+        f: impl FnOnce(&mut TreeViewState),
+    ) {
+        match self {
+            Self::MainWindow => {
+                let before = TreeViewState::from_session(session);
+                let mut next = before.clone();
+                f(&mut next);
+                if next != before {
+                    if next.selected_agent_id != before.selected_agent_id {
+                        session.context_menu = None;
+                    }
+                    next.write_to_session(session);
+                    cx.notify();
+                }
+            }
+            Self::Popout(local) => local.update(cx, |local, cx| {
+                let before = local.tree.clone();
+                f(&mut local.tree);
+                if local.tree != before {
+                    cx.notify();
+                }
+            }),
+        }
+    }
+
+    fn is_popout(&self) -> bool {
+        matches!(self, Self::Popout(_))
+    }
+
+    fn sync_cache(
+        &self,
+        cx: &mut App,
+        sync: impl FnOnce(&mut TreeCache),
+    ) -> (
+        Arc<TreeLayout>,
+        Arc<HashMap<String, usize>>,
+        Arc<MinimapCache>,
+    ) {
+        let read = |cache: &mut TreeCache| {
+            sync(cache);
+            (
+                Arc::clone(&cache.layout),
+                Arc::clone(&cache.folded_deck_counts),
+                Arc::clone(&cache.minimap),
+            )
+        };
+        match self {
+            Self::MainWindow => read(&mut TREE_CACHE.lock()),
+            Self::Popout(local) => local.update(cx, |local, _| read(&mut local.cache)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -361,11 +508,11 @@ pub fn board_inset(layout: &LayoutRects, density: DensityMode) -> (f32, f32) {
     }
 }
 
-pub fn camera_for_session(session: &DesktopSession, layout: &LayoutRects) -> Camera {
-    let (ix, iy) = board_inset(layout, session.density);
+pub fn camera_for_view(view: &TreeViewState, layout: &LayoutRects, density: DensityMode) -> Camera {
+    let (ix, iy) = board_inset(layout, density);
     Camera {
-        pan: (session.tree_pan.0 - ix, session.tree_pan.1 - iy),
-        zoom: session.tree_zoom.clamp(ZOOM_MIN, ZOOM_MAX),
+        pan: (view.pan.0 - ix, view.pan.1 - iy),
+        zoom: view.zoom.clamp(ZOOM_MIN, ZOOM_MAX),
     }
 }
 
@@ -381,22 +528,50 @@ pub fn auto_fit_camera(world: Rect, layout: &LayoutRects, density: DensityMode) 
     fit_camera(world, layout.panel_body.w, layout.panel_body.h, padding)
 }
 
-pub fn effective_camera(session: &DesktopSession, layout: &LayoutRects, world: Rect) -> Camera {
-    let is_default_camera = !session.tree_camera_custom
-        && session.tree_pan == (0.0, 0.0)
-        && (session.tree_zoom - 1.0).abs() < 1e-4;
+pub fn effective_camera(
+    view: &TreeViewState,
+    layout: &LayoutRects,
+    density: DensityMode,
+    world: Rect,
+) -> Camera {
+    let is_default_camera =
+        !view.camera_custom && view.pan == (0.0, 0.0) && (view.zoom - 1.0).abs() < 1e-4;
     if is_default_camera {
-        auto_fit_camera(world, layout, session.density)
+        auto_fit_camera(world, layout, density)
     } else {
-        camera_for_session(session, layout)
+        camera_for_view(view, layout, density)
     }
 }
 
-pub fn write_camera_to_session(session: &mut DesktopSession, layout: &LayoutRects, camera: Camera) {
-    let (ix, iy) = board_inset(layout, session.density);
-    session.tree_pan = (camera.pan.0 + ix, camera.pan.1 + iy);
-    session.tree_zoom = camera.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
-    session.tree_camera_custom = true;
+pub fn write_camera(
+    view: &mut TreeViewState,
+    layout: &LayoutRects,
+    density: DensityMode,
+    camera: Camera,
+) {
+    let (ix, iy) = board_inset(layout, density);
+    view.pan = (camera.pan.0 + ix, camera.pan.1 + iy);
+    view.zoom = camera.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
+    view.camera_custom = true;
+}
+
+/// Pans or zooms one target's camera from its current effective camera.
+fn move_camera(
+    target: &TreeInteractionTarget,
+    session: &mut DesktopSession,
+    layout: &LayoutRects,
+    world: Rect,
+    cx: &mut Context<DesktopSession>,
+    f: impl FnOnce(&mut Camera),
+) {
+    HOVER_TRACKER.lock().clear();
+    let density = session.density;
+    target.update(session, cx, |view| {
+        view.hovered_agent_id = None;
+        let mut cam = effective_camera(view, layout, density, world);
+        f(&mut cam);
+        write_camera(view, layout, density, cam);
+    });
 }
 
 pub fn fit_camera(world: Rect, viewport_w: f32, viewport_h: f32, padding: f32) -> Camera {
@@ -674,19 +849,26 @@ pub fn build_topology(
     }
 
     let total_agents = reachable.len();
-    if !expanded_folded
-        && focused_subtree.is_none()
-        && effective_root == "agent-coordinator"
-        && let Some(curated) =
-            build_curated_atlas_topology(agents, &visited, total_agents, selected_id, mode, density)
-    {
-        return curated;
-    }
-
     let mut visible_ids: HashSet<&str> = HashSet::new();
-    let mut folded_deck_counts: HashMap<String, usize> = HashMap::new();
+    let curated =
+        (!expanded_folded && focused_subtree.is_none() && effective_root == AGENT_COORDINATOR)
+            .then(|| curated_atlas_ids(agents, &children_map, mode, density))
+            .flatten()
+            .filter(|ids| {
+                ids.iter().all(|id| visited.contains(id.as_str()))
+                    && selected_id
+                        .is_none_or(|sel| !visited.contains(sel) || ids.iter().any(|id| id == sel))
+            });
 
-    if expanded_folded || total_agents <= FOLD_THRESHOLD {
+    let mut fold = true;
+    if let Some(ids) = curated {
+        fold = !is_guided_board(mode, density);
+        for id in &ids {
+            if let Some((key, _)) = agents.get_key_value(id.as_str()) {
+                insert_with_ancestors(agents, &visited, &mut visible_ids, effective_root, key);
+            }
+        }
+    } else if expanded_folded || total_agents <= FOLD_THRESHOLD {
         visible_ids.extend(reachable.iter().copied());
     } else {
         let cap = match mode {
@@ -720,26 +902,13 @@ pub fn build_topology(
             }
             insert_with_ancestors(agents, &visited, &mut visible_ids, effective_root, id);
         }
-        let folded_total = total_agents.saturating_sub(visible_ids.len());
-        if folded_total > 0 {
-            let host = if visible_ids.contains("agent-client") {
-                "agent-client"
-            } else {
-                reachable
-                    .iter()
-                    .copied()
-                    .find(|&id| {
-                        id != effective_root
-                            && visible_ids.contains(id)
-                            && children_map
-                                .get(id)
-                                .is_some_and(|kids| kids.iter().any(|k| !visible_ids.contains(k)))
-                    })
-                    .unwrap_or(effective_root)
-            };
-            folded_deck_counts.insert(host.to_owned(), folded_total);
-        }
     }
+
+    let folded_deck_counts = if fold {
+        fold_into_nearest_visible(agents, &reachable, &visible_ids)
+    } else {
+        HashMap::new()
+    };
 
     let mut nodes = Vec::with_capacity(visible_ids.len());
     for (order, &id) in reachable.iter().enumerate() {
@@ -771,98 +940,109 @@ pub fn build_topology(
     }
 }
 
-/// Curated LR dependency hierarchy for Atlas boards (Guided 2-col, Dense/Portrait 4-col, 4K 4-col with zero worker filler).
-fn build_curated_atlas_topology(
+/// Guided boards apply only on laptop-class layouts; Wide and Portrait always show the full curated board.
+fn is_guided_board(mode: LayoutMode, density: DensityMode) -> bool {
+    density == DensityMode::Guided && mode != LayoutMode::Wide && mode != LayoutMode::Portrait
+}
+
+/// Agents the Atlas boards show; edges and states always come from each agent's own record.
+fn curated_atlas_ids(
     agents: &BTreeMap<String, v1::Agent>,
-    visited: &HashSet<&str>,
-    total_agents: usize,
-    selected_id: Option<&str>,
+    children_map: &HashMap<&str, Vec<&str>>,
     mode: LayoutMode,
     density: DensityMode,
-) -> Option<TreeTopology> {
-    const GUIDED_SPEC: [(&str, Option<&str>); 3] = [
-        ("agent-coordinator", None),
-        ("agent-location-stream", Some("agent-coordinator")),
-        ("agent-map-view", Some("agent-coordinator")),
+) -> Option<Vec<String>> {
+    const DENSE_IDS: [&str; 8] = [
+        AGENT_COORDINATOR,
+        AGENT_LOCATION_STREAM,
+        AGENT_CLIENT,
+        AGENT_PR_WATCH,
+        AGENT_EVENTS,
+        AGENT_MAP_VIEW,
+        AGENT_REPLAY_TESTS,
+        AGENT_ROUTE_REPLAY,
     ];
-    const DENSE_SPEC: [(&str, Option<&str>); 8] = [
-        ("agent-coordinator", None),
-        ("agent-location-stream", Some("agent-coordinator")),
-        ("agent-client", Some("agent-coordinator")),
-        ("agent-pr-watch", Some("agent-coordinator")),
-        ("agent-events", Some("agent-client")),
-        ("agent-map-view", Some("agent-client")),
-        ("agent-replay-tests", Some("agent-client")),
-        ("agent-route-replay", Some("agent-events")),
+    const WIDE_EXTRA_IDS: [&str; 4] = [
+        AGENT_QUALITY,
+        AGENT_OFFLINE_SUITE,
+        AGENT_ANDROID_TESTS,
+        AGENT_IOS_TESTS,
     ];
-    const WIDE_SPEC: [(&str, Option<&str>); 12] = [
-        ("agent-coordinator", None),
-        ("agent-location-stream", Some("agent-coordinator")),
-        ("agent-client", Some("agent-coordinator")),
-        ("agent-quality", Some("agent-coordinator")),
-        ("agent-pr-watch", Some("agent-coordinator")),
-        ("agent-events", Some("agent-client")),
-        ("agent-map-view", Some("agent-client")),
-        ("agent-replay-tests", Some("agent-client")),
-        ("agent-offline-suite", Some("agent-quality")),
-        ("agent-route-replay", Some("agent-events")),
-        ("agent-android-tests", Some("agent-offline-suite")),
-        ("agent-ios-tests", Some("agent-offline-suite")),
-    ];
-
-    let is_guided =
-        density == DensityMode::Guided && mode != LayoutMode::Wide && mode != LayoutMode::Portrait;
-    let spec: &[(&str, Option<&str>)] = if is_guided {
-        &GUIDED_SPEC
-    } else if mode == LayoutMode::Wide {
-        &WIDE_SPEC
-    } else {
-        &DENSE_SPEC
-    };
-
-    if !spec.iter().all(|(id, _)| visited.contains(*id)) {
-        return None;
+    if is_guided_board(mode, density) {
+        let ids = guided_focus_ids_from(agents, children_map, AGENT_COORDINATOR);
+        return (!ids.is_empty()).then_some(ids);
     }
-    if let Some(sel) = selected_id
-        && visited.contains(sel)
-        && !spec.iter().any(|(id, _)| *id == sel)
-    {
-        return None;
+    let mut ids: Vec<String> = DENSE_IDS.map(str::to_owned).to_vec();
+    if mode == LayoutMode::Wide {
+        ids.extend(WIDE_EXTRA_IDS.map(str::to_owned));
     }
+    Some(ids)
+}
 
-    let nodes: Vec<TreeNodeInput> = spec
-        .iter()
-        .enumerate()
-        .map(|(order, &(id, parent))| {
-            let raw = DesktopSession::agent_state(&agents[id]).unwrap_or(AgentState::Waiting);
-            let state = match (is_guided, mode == LayoutMode::Wide, id, raw) {
-                (true, _, "agent-location-stream", AgentState::NeedsYou) => AgentState::Done,
-                (_, true, "agent-android-tests", AgentState::Running) => AgentState::Done,
-                (_, true, "agent-ios-tests", AgentState::Waiting) => AgentState::Running,
-                _ => raw,
-            };
-            TreeNodeInput {
-                id: id.to_owned(),
-                parent_id: parent.map(str::to_owned),
-                order: order as u64,
-                state,
-            }
-        })
-        .collect();
-
-    let mut folded_deck_counts = HashMap::new();
-    if !is_guided {
-        let folded_total = total_agents.saturating_sub(nodes.len());
-        if folded_total > 0 {
-            folded_deck_counts.insert("agent-client".to_owned(), folded_total);
+/// Guided focus: the root plus up to two direct children, attention first, then running, then done.
+pub fn guided_focus_ids(agents: &BTreeMap<String, v1::Agent>, root_id: &str) -> Vec<String> {
+    let mut children_map: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, agent) in agents {
+        if let Some(parent) = agent.parent_id.as_deref() {
+            children_map.entry(parent).or_default().push(id.as_str());
         }
     }
+    for kids in children_map.values_mut() {
+        kids.sort_by_key(|id| agent_sort_key(id, &agents[*id]));
+    }
+    guided_focus_ids_from(agents, &children_map, root_id)
+}
 
-    Some(TreeTopology {
-        nodes,
-        folded_deck_counts,
-        total_agents,
-    })
+fn guided_focus_ids_from(
+    agents: &BTreeMap<String, v1::Agent>,
+    children_map: &HashMap<&str, Vec<&str>>,
+    root_id: &str,
+) -> Vec<String> {
+    const GUIDED_CHILDREN: usize = 2;
+    if !agents.contains_key(root_id) {
+        return Vec::new();
+    }
+    let rank = |id: &str| match DesktopSession::agent_state(&agents[id]) {
+        Some(AgentState::NeedsYou | AgentState::Failed) => 0,
+        Some(AgentState::Running) => 1,
+        Some(AgentState::Done) => 2,
+        _ => 3,
+    };
+    let mut kids: Vec<&str> = children_map.get(root_id).cloned().unwrap_or_default();
+    kids.retain(|id| rank(id) < 3);
+    kids.sort_by_key(|id| rank(id));
+    std::iter::once(root_id)
+        .chain(kids.into_iter().take(GUIDED_CHILDREN))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Attributes every hidden agent to its nearest visible ancestor so each deck counts only its own descendants.
+fn fold_into_nearest_visible(
+    agents: &BTreeMap<String, v1::Agent>,
+    reachable: &[&str],
+    visible_ids: &HashSet<&str>,
+) -> HashMap<String, usize> {
+    let mut host_of: HashMap<&str, &str> = HashMap::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for &id in reachable {
+        if visible_ids.contains(id) {
+            continue;
+        }
+        let Some(parent) = agents[id].parent_id.as_deref() else {
+            continue;
+        };
+        let host = if visible_ids.contains(parent) {
+            Some(parent)
+        } else {
+            host_of.get(parent).copied()
+        };
+        if let Some(host) = host {
+            host_of.insert(id, host);
+            *counts.entry(host.to_owned()).or_default() += 1;
+        }
+    }
+    counts
 }
 
 fn insert_with_ancestors<'a>(
@@ -996,7 +1176,6 @@ fn agent_display(
     agent: &v1::Agent,
     state: AgentState,
     session: &DesktopSession,
-    guided_curated: bool,
 ) -> AgentDisplay {
     let open_request = session
         .snapshot
@@ -1004,15 +1183,9 @@ fn agent_display(
         .values()
         .find(|req| req.source_id == agent_id && req.resolution.is_none());
 
-    let title = if guided_curated && agent_id == "agent-location-stream" {
-        "Location research".to_owned()
-    } else {
-        agent.title.clone()
-    };
+    let title = agent.title.clone();
 
-    let summary = if guided_curated && agent_id == "agent-location-stream" {
-        "Mapped stream endpoints".to_owned()
-    } else if let Some(req) = open_request {
+    let summary = if let Some(req) = open_request {
         match &req.body {
             Some(v1::owner_request::Body::Decision(_)) if agent_id == "agent-location-stream" => {
                 "Pick refresh interval".to_owned()
@@ -1048,7 +1221,6 @@ fn agent_display(
     };
 
     let stage_chip = match agent_id {
-        "agent-location-stream" if guided_curated => "Spec 3/3".to_owned(),
         "agent-location-stream" => "Spec 2/3".to_owned(),
         "agent-pr-watch" => "Watch".to_owned(),
         "agent-route-replay" => "Verify 4/4".to_owned(),
@@ -1067,7 +1239,6 @@ fn agent_display(
 
     let metric = match agent_id {
         "agent-coordinator" => "128k · 42m".to_owned(),
-        "agent-location-stream" if guided_curated => "14k · $0.24".to_owned(),
         "agent-location-stream" => "27m".to_owned(),
         "agent-client" => "18k · 3 cmds".to_owned(),
         "agent-map-view" => "8k · 2 cmds".to_owned(),
@@ -1105,13 +1276,12 @@ fn agent_display(
     }
 }
 
-fn wave_status_label(session: &DesktopSession, wide: bool) -> String {
-    let root_id = session.coordinator_agent_id();
+fn wave_status_label(session: &DesktopSession, root_id: &str, wide: bool) -> String {
     let latest = session
         .snapshot
         .waves
         .values()
-        .filter(|w| root_id.as_deref().is_none_or(|r| w.parent_id == r))
+        .filter(|w| root_id.is_empty() || w.parent_id == root_id)
         .max_by_key(|w| w.generation);
     match latest {
         Some(w) if wide => {
@@ -1168,45 +1338,71 @@ fn machine_badge_label(session: &DesktopSession) -> String {
     }
 }
 
-/// Fills `layout.panel` (36px L1 toolbar + L0 canvas or keyboard-navigable outline).
+/// Fills `layout.panel` for the main window (36px L1 toolbar + L0 canvas or keyboard-navigable outline).
 pub fn render_tree(
     session: &DesktopSession,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    render_tree_for_target(session, layout, &TreeInteractionTarget::MainWindow, cx)
+}
+
+/// Shared tree surface whose camera, selection, hover and fold state belong to `target` alone.
+pub fn render_tree_for_target(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    target: &TreeInteractionTarget,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let view = target.view(session, cx);
+    let mission_id = target.mission_id(session, cx);
     let metrics = metrics_for_layout(layout, session.density);
-    let root_id = session.coordinator_agent_id().unwrap_or_default();
-    let (tree_layout, folded_counts, minimap_snapshot) = {
-        let mut cache = TREE_CACHE.lock();
+    let root_id = session
+        .snapshot
+        .missions
+        .get(&mission_id)
+        .map(|m| m.root_id.clone())
+        .unwrap_or_default();
+    let (tree_layout, folded_counts, minimap_snapshot) = target.sync_cache(cx, |cache| {
         cache.sync_from_snapshot(
-            &session.active_mission_id,
+            &mission_id,
             &root_id,
             &session.snapshot.agents,
             session.snapshot.revision,
-            session.tree_focused_subtree.as_deref(),
-            session.tree_expanded_folded,
-            session.selected_agent_id.as_deref(),
+            view.focused_subtree.as_deref(),
+            view.expanded_folded,
+            view.selected_agent_id.as_deref(),
             layout.mode,
             session.density,
             metrics,
         );
-        (
-            Arc::clone(&cache.layout),
-            Arc::clone(&cache.folded_deck_counts),
-            Arc::clone(&cache.minimap),
-        )
-    };
+    });
 
-    let outline_active = use_outline_mode(session.tree_outline_mode, layout);
+    let guided_board = is_guided_board(layout.mode, session.density)
+        && !view.expanded_folded
+        && view.focused_subtree.is_none();
+    let ctx = TreeCtx {
+        target: target.clone(),
+        view,
+        mission_id,
+        root_id,
+    };
+    let outline_active = use_outline_mode(ctx.view.outline_mode, layout);
     let toolbar_rect = local(layout.panel_toolbar, layout.panel);
     let body_rect = local(layout.panel_body, layout.panel);
 
-    let toolbar = render_toolbar(session, layout, outline_active, cx);
+    let scope_label = if guided_board {
+        format!("{} agents · Guided", tree_layout.cards.len())
+    } else {
+        wave_status_label(session, &ctx.root_id, layout.panel.w >= 900.0)
+    };
+    let toolbar = render_toolbar(session, &ctx, layout, outline_active, scope_label, cx);
     let body = if outline_active {
-        render_outline(session, layout, &tree_layout, &folded_counts, cx)
+        render_outline(session, &ctx, layout, &tree_layout, &folded_counts, cx)
     } else {
         render_canvas(
             session,
+            &ctx,
             layout,
             body_rect,
             &tree_layout,
@@ -1217,39 +1413,33 @@ pub fn render_tree(
     };
 
     let nav_layout = Arc::clone(&tree_layout);
+    let nav_target = ctx.target.clone();
+    let nav_mission = ctx.mission_id.clone();
     div()
         .id("tree-panel-root")
         .relative()
         .size_full()
         .bg(theme::BG)
         .on_key_down(cx.listener(move |s, event: &KeyDownEvent, window, cx| {
+            let selected = nav_target.view(s, cx).selected_agent_id;
             let dir = match event.keystroke.key.as_str() {
                 "up" => Some(TreeNavDir::Up),
                 "down" => Some(TreeNavDir::Down),
                 "left" => Some(TreeNavDir::Left),
                 "right" => Some(TreeNavDir::Right),
                 "enter" => {
-                    if let Some(agent_id) = s.selected_agent_id.clone() {
-                        let key = WindowKey {
-                            mission_id: s.active_mission_id.clone(),
-                            surface: PopoutSurface::Agent,
-                            target_id: agent_id,
-                        };
-                        s.open_or_focus_popout(key, window, cx);
+                    if let Some(agent_id) = selected {
+                        open_agent_popout(s, &nav_mission, agent_id, window, cx);
                     }
                     return;
                 }
                 _ => None,
             };
             if let Some(dir) = dir
-                && let Some(next_id) = navigate_tree(
-                    &nav_layout,
-                    s.selected_agent_id.as_deref(),
-                    dir,
-                    outline_active,
-                )
+                && let Some(next_id) =
+                    navigate_tree(&nav_layout, selected.as_deref(), dir, outline_active)
             {
-                s.select_agent(Some(next_id), cx);
+                nav_target.update(s, cx, |v| v.selected_agent_id = Some(next_id));
             }
         }))
         .child(placed(toolbar_rect).child(toolbar))
@@ -1257,16 +1447,57 @@ pub fn render_tree(
         .into_any_element()
 }
 
+/// Per-render inputs every tree handler needs: whose state it is and which mission it shows.
+struct TreeCtx {
+    target: TreeInteractionTarget,
+    view: TreeViewState,
+    mission_id: String,
+    root_id: String,
+}
+
+fn open_agent_popout(
+    session: &mut DesktopSession,
+    mission_id: &str,
+    agent_id: String,
+    window: &mut Window,
+    cx: &mut Context<DesktopSession>,
+) {
+    let key = WindowKey {
+        mission_id: mission_id.to_owned(),
+        surface: PopoutSurface::Agent,
+        target_id: agent_id,
+    };
+    session.open_or_focus_popout(key, window, cx);
+}
+
 fn render_toolbar(
     session: &DesktopSession,
+    ctx: &TreeCtx,
     layout: &LayoutRects,
     outline_active: bool,
+    scope_label: String,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let focused_active = session.tree_focused_subtree.is_some();
-    let wide_toolbar = layout.panel.w >= 900.0;
+    let focused_active = ctx.view.focused_subtree.is_some();
 
+    let segmented_btn = |id: &'static str, label: &'static str, active: bool| {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .h_full()
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
+            .bg(if active { theme::RAISED } else { theme::PANEL })
+            .text_color(if active { theme::INK } else { theme::MUTED })
+            .child(label)
+    };
+    let canvas_target = ctx.target.clone();
+    let outline_target = ctx.target.clone();
     let segmented = div()
         .flex()
         .flex_row()
@@ -1279,101 +1510,60 @@ fn render_toolbar(
         .border_1()
         .border_color(theme::CARD_EDGE)
         .child(
-            div()
-                .id("tree-mode-canvas")
-                .flex()
-                .items_center()
-                .h_full()
-                .px(px(6.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                .bg(if !outline_active {
-                    theme::RAISED
-                } else {
-                    theme::PANEL
-                })
-                .text_color(if !outline_active {
-                    theme::INK
-                } else {
-                    theme::MUTED
-                })
-                .child("Canvas")
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.tree_outline_mode = false;
-                    cx.notify();
-                })),
+            segmented_btn("tree-mode-canvas", "Canvas", !outline_active).on_click(cx.listener(
+                move |s, _: &ClickEvent, _, cx| {
+                    canvas_target.update(s, cx, |v| v.outline_mode = false);
+                },
+            )),
         )
         .child(
-            div()
-                .id("tree-mode-outline")
-                .flex()
-                .items_center()
-                .h_full()
-                .px(px(6.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-                .bg(if outline_active {
-                    theme::RAISED
-                } else {
-                    theme::PANEL
-                })
-                .text_color(if outline_active {
-                    theme::INK
-                } else {
-                    theme::MUTED
-                })
-                .child("Outline")
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.tree_outline_mode = true;
-                    cx.notify();
-                })),
+            segmented_btn("tree-mode-outline", "Outline", outline_active).on_click(cx.listener(
+                move |s, _: &ClickEvent, _, cx| {
+                    outline_target.update(s, cx, |v| v.outline_mode = true);
+                },
+            )),
         );
 
+    let focus_target = ctx.target.clone();
+    let focus_root = ctx.root_id.clone();
     let focus_btn = toolbar_btn("tree-focus-subtree", "Focus subtree", focused_active, bump)
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            if s.tree_focused_subtree.is_some() {
-                s.tree_focused_subtree = None;
-            } else {
-                s.tree_focused_subtree = s.selected_agent_id.clone().or_else(|| {
-                    s.snapshot
-                        .agents
-                        .values()
-                        .find(|a| a.parent_id.is_some())
-                        .and_then(|a| a.r#ref.as_ref())
-                        .map(|r| r.id.clone())
-                });
-            }
-            s.tree_pan = (0.0, 0.0);
-            s.tree_zoom = 1.0;
-            s.tree_camera_custom = false;
-            cx.notify();
+            let fallback = s
+                .snapshot
+                .agents
+                .values()
+                .find(|a| a.parent_id.as_deref() == Some(focus_root.as_str()))
+                .and_then(|a| a.r#ref.as_ref())
+                .map(|r| r.id.clone());
+            focus_target.update(s, cx, |v| {
+                v.focused_subtree = match v.focused_subtree {
+                    Some(_) => None,
+                    None => v.selected_agent_id.clone().or(fallback),
+                };
+                v.reset_camera();
+            });
         }));
 
+    let fit_target = ctx.target.clone();
     let fit_btn = toolbar_btn("tree-fit", "Fit", false, bump).on_click(cx.listener(
         move |s, _: &ClickEvent, _, cx| {
-            s.tree_pan = (0.0, 0.0);
-            s.tree_zoom = 1.0;
-            s.tree_camera_custom = false;
-            cx.notify();
+            fit_target.update(s, cx, TreeViewState::reset_camera);
         },
     ));
 
+    let popout_mission = ctx.mission_id.clone();
     let popout_btn = toolbar_btn("tree-popout", "Pop out", false, bump).on_click(cx.listener(
-        |s, _: &ClickEvent, window, cx| {
+        move |s, _: &ClickEvent, window, cx| {
             let key = WindowKey {
-                mission_id: s.active_mission_id.clone(),
+                mission_id: popout_mission.clone(),
                 surface: PopoutSurface::Tree,
-                target_id: s.active_mission_id.clone(),
+                target_id: popout_mission.clone(),
             };
             s.open_or_focus_popout(key, window, cx);
         },
     ));
 
-    let wave_chip = div()
+    let scope_chip = div()
         .flex()
         .items_center()
         .min_w_0()
@@ -1385,12 +1575,8 @@ fn render_toolbar(
         .border_1()
         .border_color(theme::LINE)
         .child(
-            components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::MUTED,
-                wave_status_label(session, wide_toolbar),
-            )
-            .truncate(),
+            components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, scope_label)
+                .truncate(),
         );
 
     let machine_badge = div()
@@ -1443,7 +1629,7 @@ fn render_toolbar(
                 .min_w_0()
                 .gap(px(6.0))
                 .overflow_hidden()
-                .child(wave_chip)
+                .child(scope_chip)
                 .child(machine_badge),
         )
         .into_any_element()
@@ -1482,8 +1668,10 @@ fn expand_rect(r: Rect, pad: f32) -> Rect {
     Rect::new(r.x - pad, r.y - pad, r.w + pad * 2.0, r.h + pad * 2.0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_canvas(
     session: &DesktopSession,
+    ctx: &TreeCtx,
     layout: &LayoutRects,
     body_rect: Rect,
     tree_layout: &TreeLayout,
@@ -1491,18 +1679,14 @@ fn render_canvas(
     minimap: Arc<MinimapCache>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let camera = effective_camera(session, layout, tree_layout.world);
+    let view = &ctx.view;
+    let camera = effective_camera(view, layout, session.density, tree_layout.world);
     let visible = cull(tree_layout, &camera, body_rect.w, body_rect.h);
     let lod = lod_for_zoom(camera.zoom);
-    let guided_curated = session.density == DensityMode::Guided
-        && layout.mode != LayoutMode::Wide
-        && layout.mode != LayoutMode::Portrait
-        && !session.tree_expanded_folded
-        && session.tree_focused_subtree.is_none();
-    let active_target = session
+    let active_target = view
         .hovered_agent_id
         .as_deref()
-        .or(session.selected_agent_id.as_deref());
+        .or(view.selected_agent_id.as_deref());
     let ancestry = active_ancestry(tree_layout, active_target);
     let projected = project_visible_cards(tree_layout, &visible, &camera);
 
@@ -1546,8 +1730,8 @@ fn render_canvas(
                 );
             }
         }
-        let selected = session.selected_agent_id.as_deref() == Some(card.id.as_str());
-        let hovered = session.hovered_agent_id.as_deref() == Some(card.id.as_str());
+        let selected = view.selected_agent_id.as_deref() == Some(card.id.as_str());
+        let hovered = view.hovered_agent_id.as_deref() == Some(card.id.as_str());
         let attached_tray = tray_geometry(screen_rect, body_rect.h, camera.zoom);
         let attached_tray_window = attached_tray.map(|g| {
             expand_rect(
@@ -1565,16 +1749,18 @@ fn render_canvas(
         }
         card_layer = card_layer.child(render_card(
             session,
+            ctx,
             layout,
             &card.id,
             card.state,
             screen_rect,
             attached_tray_window,
-            lod,
-            selected,
-            hovered,
-            folded,
-            guided_curated,
+            CardFlags {
+                lod,
+                selected,
+                hovered,
+                folded_count: folded,
+            },
             cx,
         ));
     }
@@ -1592,6 +1778,7 @@ fn render_canvas(
             1.0,
         );
         Some(render_hover_tray(
+            ctx,
             layout,
             &agent_id,
             &agent.role_key,
@@ -1603,14 +1790,17 @@ fn render_canvas(
     });
 
     let mm_rect = minimap_rect(body_rect, layout);
-    let minimap_el = render_minimap(layout, body_rect, mm_rect, minimap, camera, cx);
-    let zoom_controls = render_zoom_controls(layout, body_rect, tree_layout.world, camera, cx);
+    let minimap_el = render_minimap(ctx, layout, body_rect, mm_rect, minimap, camera, cx);
+    let zoom_controls = render_zoom_controls(ctx, layout, body_rect, tree_layout.world, camera, cx);
 
     let layout_scroll = *layout;
     let layout_down = *layout;
     let layout_move = *layout;
     let world_scroll = tree_layout.world;
     let world_down = tree_layout.world;
+    let scroll_target = ctx.target.clone();
+    let down_target = ctx.target.clone();
+    let move_target = ctx.target.clone();
 
     let mut stage = div()
         .id("tree-canvas-stage")
@@ -1619,33 +1809,35 @@ fn render_canvas(
         .overflow_hidden()
         .bg(theme::BG)
         .on_scroll(cx.listener(move |s, event: &ScrollEvent, _, cx| {
-            HOVER_TRACKER.lock().clear();
-            s.hover_agent(None, cx);
             let (dx, dy) = match event.delta {
                 ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
                 ScrollDelta::Lines(l) => (l.x * 24.0, l.y * 24.0),
             };
-            let mut cam = effective_camera(s, &layout_scroll, world_scroll);
             let local_cursor = (
                 f32::from(event.position.x) - panel_origin.0,
                 f32::from(event.position.y) - panel_origin.1,
             );
-            if event.modifiers.shift || dx.abs() > dy.abs() {
-                cam.pan.0 -= dx / cam.zoom;
-                cam.pan.1 -= dy / cam.zoom;
-            } else if dy.abs() > f32::EPSILON {
-                let factor = (1.0 + dy * 0.0025).clamp(0.8, 1.25);
-                cam.zoom_at(local_cursor, cam.zoom * factor);
-            }
-            write_camera_to_session(s, &layout_scroll, cam);
-            cx.notify();
+            let pan = event.modifiers.shift || dx.abs() > dy.abs();
+            move_camera(&scroll_target, s, &layout_scroll, world_scroll, cx, |cam| {
+                if pan {
+                    cam.pan.0 -= dx / cam.zoom;
+                    cam.pan.1 -= dy / cam.zoom;
+                } else if dy.abs() > f32::EPSILON {
+                    let factor = (1.0 + dy * 0.0025).clamp(0.8, 1.25);
+                    cam.zoom_at(local_cursor, cam.zoom * factor);
+                }
+            });
         }))
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |s, event: &MouseDownEvent, _, cx| {
                 HOVER_TRACKER.lock().clear();
-                s.hover_agent(None, cx);
-                let start_camera = effective_camera(s, &layout_down, world_down);
+                let density = s.density;
+                let mut start_camera = Camera::default();
+                down_target.update(s, cx, |v| {
+                    v.hovered_agent_id = None;
+                    start_camera = effective_camera(v, &layout_down, density, world_down);
+                });
                 *DRAG_STATE.lock() = DragState::Canvas {
                     start_mouse: (f32::from(event.position.x), f32::from(event.position.y)),
                     start_camera,
@@ -1662,10 +1854,7 @@ fn render_canvas(
                 start_camera,
             } = state
             {
-                if s.hovered_agent_id.is_some() {
-                    HOVER_TRACKER.lock().clear();
-                    s.hover_agent(None, cx);
-                }
+                HOVER_TRACKER.lock().clear();
                 let zoom = start_camera.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
                 let dx = f32::from(event.position.x) - start_mouse.0;
                 let dy = f32::from(event.position.y) - start_mouse.1;
@@ -1676,8 +1865,11 @@ fn render_canvas(
                     ),
                     zoom,
                 };
-                write_camera_to_session(s, &layout_move, cam);
-                cx.notify();
+                let density = s.density;
+                move_target.update(s, cx, |v| {
+                    v.hovered_agent_id = None;
+                    write_camera(v, &layout_move, density, cam);
+                });
             }
         }))
         .on_mouse_up(
@@ -1763,32 +1955,45 @@ fn paint_edges(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct CardFlags {
+    lod: Lod,
+    selected: bool,
+    hovered: bool,
+    folded_count: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_card(
     session: &DesktopSession,
+    ctx: &TreeCtx,
     layout: &LayoutRects,
     agent_id: &str,
     state: AgentState,
     rect: Rect,
     attached_tray_rect: Option<Rect>,
-    lod: Lod,
-    selected: bool,
-    hovered: bool,
-    folded_count: usize,
-    guided_curated: bool,
+    flags: CardFlags,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let CardFlags {
+        lod,
+        selected,
+        hovered,
+        folded_count,
+    } = flags;
     let bump = layout.type_bump;
     let Some(agent) = session.agent(agent_id) else {
         return div().into_any_element();
     };
-    let display = agent_display(agent_id, agent, state, session, guided_curated);
+    let display = agent_display(agent_id, agent, state, session);
     let reconnecting = theme::reconnecting_overlay(state, agent.overlay.as_ref());
     let attempt = agent.overlay.as_ref().map(|o| o.attempt);
     let id_click = agent_id.to_owned();
-    let id_right = agent_id.to_owned();
     let id_hover = agent_id.to_owned();
     let card_bg = if hovered { theme::RAISED } else { theme::PANEL };
+    let click_target = ctx.target.clone();
+    let click_mission = ctx.mission_id.clone();
+    let hover_target = ctx.target.clone();
 
     let mut card = placed(rect)
         .id(SharedString::from(format!("tree-card-{agent_id}")))
@@ -1802,26 +2007,10 @@ fn render_card(
             MouseButton::Left,
             cx.listener(move |s, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                s.select_agent(Some(id_click.clone()), cx);
+                click_target.update(s, cx, |v| v.selected_agent_id = Some(id_click.clone()));
                 if event.click_count >= 2 {
-                    let key = WindowKey {
-                        mission_id: s.active_mission_id.clone(),
-                        surface: PopoutSurface::Agent,
-                        target_id: id_click.clone(),
-                    };
-                    s.open_or_focus_popout(key, window, cx);
+                    open_agent_popout(s, &click_mission, id_click.clone(), window, cx);
                 }
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |s, event: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                s.open_context_menu(
-                    id_right.clone(),
-                    (f32::from(event.position.x), f32::from(event.position.y)),
-                    cx,
-                );
             }),
         )
         .on_hover(cx.listener(move |s, is_hovered: &bool, window, cx| {
@@ -1831,8 +2020,22 @@ fn render_card(
             let next = HOVER_TRACKER
                 .lock()
                 .on_card_hover(&id_hover, *is_hovered, in_tray);
-            s.hover_agent(next, cx);
+            hover_target.update(s, cx, |v| v.hovered_agent_id = next);
         }));
+    if !ctx.target.is_popout() {
+        let id_right = agent_id.to_owned();
+        card = card.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |s, event: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                s.open_context_menu(
+                    id_right.clone(),
+                    (f32::from(event.position.x), f32::from(event.position.y)),
+                    cx,
+                );
+            }),
+        );
+    }
 
     card = if selected {
         card.border_2().border_color(theme::FOCUS)
@@ -1935,7 +2138,7 @@ fn render_card(
             } else if reconnecting.is_some() {
                 body = body.child(components::reconnecting_badge(attempt));
             } else if folded_count > 0 {
-                body = body.child(render_folded_chip(agent_id, folded_count, cx));
+                body = body.child(render_folded_chip(&ctx.target, agent_id, folded_count, cx));
             }
             card.child(top_bar).child(body).into_any_element()
         }
@@ -2009,7 +2212,7 @@ fn render_card(
                 let detail_row = if reconnecting.is_some() {
                     components::reconnecting_badge(attempt).into_any_element()
                 } else if folded_count > 0 {
-                    render_folded_chip(agent_id, folded_count, cx).into_any_element()
+                    render_folded_chip(&ctx.target, agent_id, folded_count, cx).into_any_element()
                 } else {
                     components::text(11.0 + bump, theme::MUTED, display.summary)
                         .truncate()
@@ -2033,6 +2236,8 @@ fn render_card(
             }
 
             let compact_h = rect.h < 105.0;
+            // Portrait fits four columns at ~0.8 zoom, so the state label moves off the title row.
+            let narrow = rect.w < 240.0;
             let px_pad = if compact_h { 8.0 } else { 10.0 };
             let py_pad = if compact_h { 6.0 } else { 8.0 };
             let title_size = if compact_h {
@@ -2087,29 +2292,51 @@ fn render_card(
                             state.color(),
                             state.symbol(),
                         ))
-                        .child(
-                            components::text(
-                                theme::size::TRAY_LABEL + bump,
-                                state.color(),
-                                state.label(),
+                        .when(!narrow, |row| {
+                            row.child(
+                                components::text(
+                                    theme::size::TRAY_LABEL + bump,
+                                    state.color(),
+                                    state.label(),
+                                )
+                                .font_weight(FontWeight::MEDIUM),
                             )
-                            .font_weight(FontWeight::MEDIUM),
-                        ),
+                        }),
                 );
 
-            let mut middle = div()
+            let summary_row = div()
                 .flex()
-                .flex_col()
-                .gap(px(3.0))
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .min_w_0()
                 .overflow_hidden()
+                .when(narrow, |row| {
+                    row.child(
+                        components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            state.color(),
+                            format!("{} ·", state.label()),
+                        )
+                        .flex_none()
+                        .font_weight(FontWeight::MEDIUM),
+                    )
+                })
                 .child(
                     components::text(
                         theme::size::CHROME_SMALL + bump,
                         theme::MUTED,
                         display.summary,
                     )
+                    .min_w_0()
                     .truncate(),
                 );
+            let mut middle = div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .overflow_hidden()
+                .child(summary_row);
             if reconnecting.is_some() {
                 middle = middle.child(components::reconnecting_badge(attempt));
             }
@@ -2123,7 +2350,7 @@ fn render_card(
                 .min_w_0()
                 .overflow_hidden()
                 .child(if folded_count > 0 {
-                    render_folded_chip(agent_id, folded_count, cx).into_any_element()
+                    render_folded_chip(&ctx.target, agent_id, folded_count, cx).into_any_element()
                 } else {
                     div()
                         .flex()
@@ -2176,6 +2403,7 @@ fn render_card(
 }
 
 fn render_folded_chip(
+    target: &TreeInteractionTarget,
     agent_id: &str,
     folded_count: usize,
     cx: &mut Context<DesktopSession>,
@@ -2201,18 +2429,22 @@ fn render_folded_chip(
         ))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(|s, _: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                s.tree_expanded_folded = !s.tree_expanded_folded;
-                s.tree_pan = (0.0, 0.0);
-                s.tree_zoom = 1.0;
-                s.tree_camera_custom = false;
-                cx.notify();
+            cx.listener({
+                let target = target.clone();
+                move |s, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    target.update(s, cx, |v| {
+                        v.expanded_folded = !v.expanded_folded;
+                        v.reset_camera();
+                    });
+                }
             }),
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_hover_tray(
+    ctx: &TreeCtx,
     layout: &LayoutRects,
     agent_id: &str,
     role_key: &str,
@@ -2224,6 +2456,7 @@ fn render_hover_tray(
     let bump = layout.type_bump;
     let actions = tray_actions(role_key, state, geom.compact);
     let hover_id = agent_id.to_owned();
+    let hover_target = ctx.target.clone();
     let tray_menu_pos = (
         layout.panel_body.x + geom.rect.right() - 8.0,
         layout.panel_body.y + geom.rect.bottom() + 4.0,
@@ -2253,7 +2486,7 @@ fn render_hover_tray(
             let next = HOVER_TRACKER
                 .lock()
                 .on_tray_hover(&hover_id, *is_hovered, in_card);
-            s.hover_agent(next, cx);
+            hover_target.update(s, cx, |v| v.hovered_agent_id = next);
         }));
 
     tray = if geom.flipped_above {
@@ -2278,11 +2511,17 @@ fn render_hover_tray(
     let mut right_group = div().flex().flex_row().items_center().gap(px(4.0));
     let mut after_sep = false;
 
+    let in_popout = ctx.target.is_popout();
     for (idx, action) in actions.into_iter().enumerate() {
+        if in_popout && action.kind == TrayActionKind::More {
+            continue;
+        }
         if action.separator_before {
             after_sep = true;
         }
         let target_id = agent_id.to_owned();
+        let target = ctx.target.clone();
+        let mission_id = ctx.mission_id.clone();
         let kind = action.kind;
         let btn = div()
             .id(SharedString::from(format!("tray-{agent_id}-{idx}")))
@@ -2308,13 +2547,8 @@ fn render_hover_tray(
                 cx.stop_propagation();
                 match kind {
                     TrayActionKind::Open => {
-                        s.select_agent(Some(target_id.clone()), cx);
-                        let key = WindowKey {
-                            mission_id: s.active_mission_id.clone(),
-                            surface: PopoutSurface::Agent,
-                            target_id: target_id.clone(),
-                        };
-                        s.open_or_focus_popout(key, window, cx);
+                        target.update(s, cx, |v| v.selected_agent_id = Some(target_id.clone()));
+                        open_agent_popout(s, &mission_id, target_id.clone(), window, cx);
                     }
                     TrayActionKind::Split => {
                         if !s.pinned_grid_ids.contains(&target_id) {
@@ -2337,11 +2571,11 @@ fn render_hover_tray(
                         s.set_tab(PanelTab::Details, cx);
                     }
                     TrayActionKind::Focus => {
-                        s.tree_focused_subtree = Some(target_id.clone());
-                        s.tree_pan = (0.0, 0.0);
-                        s.tree_zoom = 1.0;
-                        s.tree_camera_custom = false;
-                        s.select_agent(Some(target_id.clone()), cx);
+                        target.update(s, cx, |v| {
+                            v.focused_subtree = Some(target_id.clone());
+                            v.selected_agent_id = Some(target_id.clone());
+                            v.reset_camera();
+                        });
                     }
                     TrayActionKind::More => {
                         s.open_context_menu(target_id.clone(), tray_menu_pos, cx);
@@ -2380,6 +2614,7 @@ fn clamp_minimap_viewport(vp_rect: Rect, inner: Rect) -> Rect {
 }
 
 fn render_minimap(
+    ctx: &TreeCtx,
     layout: &LayoutRects,
     body_rect: Rect,
     mm_rect: Rect,
@@ -2475,26 +2710,24 @@ fn render_minimap(
         layout.panel_body.y + mm_rect.y + MINIMAP_PAD,
     );
     let layout_mm = *layout;
+    let mm_target = ctx.target.clone();
     let pan_to_point =
         move |s: &mut DesktopSession, pos: Point<Pixels>, cx: &mut Context<DesktopSession>| {
             if world.w <= 0.0 || world.h <= 0.0 {
                 return;
             }
-            HOVER_TRACKER.lock().clear();
-            s.hover_agent(None, cx);
             let fx = ((f32::from(pos.x) - mm_origin.0) / inner.w).clamp(0.0, 1.0);
             let fy = ((f32::from(pos.y) - mm_origin.1) / inner.h).clamp(0.0, 1.0);
             let wx = world.x + fx * world.w;
             let wy = world.y + fy * world.h;
-            let mut cam = effective_camera(s, &layout_mm, world);
-            cam.pan = (
-                wx - body_rect.w / (2.0 * cam.zoom),
-                wy - body_rect.h / (2.0 * cam.zoom),
-            );
-            write_camera_to_session(s, &layout_mm, cam);
-            cx.notify();
+            move_camera(&mm_target, s, &layout_mm, world, cx, |cam| {
+                cam.pan = (
+                    wx - body_rect.w / (2.0 * cam.zoom),
+                    wy - body_rect.h / (2.0 * cam.zoom),
+                );
+            });
         };
-    let pan_move = pan_to_point;
+    let pan_move = pan_to_point.clone();
 
     placed(mm_rect)
         .id("tree-minimap")
@@ -2528,6 +2761,7 @@ fn render_minimap(
 }
 
 fn render_zoom_controls(
+    ctx: &TreeCtx,
     layout: &LayoutRects,
     body_rect: Rect,
     world: Rect,
@@ -2538,6 +2772,8 @@ fn render_zoom_controls(
     let center = (body_rect.w / 2.0, body_rect.h / 2.0);
     let layout_out = *layout;
     let layout_in = *layout;
+    let out_target = ctx.target.clone();
+    let in_target = ctx.target.clone();
     let pct = format!("{}%", (camera.zoom * 100.0).round() as i32);
 
     div()
@@ -2568,12 +2804,9 @@ fn render_zoom_controls(
                 .hover(|s| s.text_color(theme::INK))
                 .child("−")
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    HOVER_TRACKER.lock().clear();
-                    s.hover_agent(None, cx);
-                    let mut cam = effective_camera(s, &layout_out, world);
-                    cam.zoom_at(center, cam.zoom / ZOOM_STEP);
-                    write_camera_to_session(s, &layout_out, cam);
-                    cx.notify();
+                    move_camera(&out_target, s, &layout_out, world, cx, |cam| {
+                        cam.zoom_at(center, cam.zoom / ZOOM_STEP);
+                    });
                 })),
         )
         .child(
@@ -2603,12 +2836,9 @@ fn render_zoom_controls(
                 .hover(|s| s.text_color(theme::INK))
                 .child("+")
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    HOVER_TRACKER.lock().clear();
-                    s.hover_agent(None, cx);
-                    let mut cam = effective_camera(s, &layout_in, world);
-                    cam.zoom_at(center, cam.zoom * ZOOM_STEP);
-                    write_camera_to_session(s, &layout_in, cam);
-                    cx.notify();
+                    move_camera(&in_target, s, &layout_in, world, cx, |cam| {
+                        cam.zoom_at(center, cam.zoom * ZOOM_STEP);
+                    });
                 })),
         )
         .into_any_element()
@@ -2616,17 +2846,13 @@ fn render_zoom_controls(
 
 fn render_outline(
     session: &DesktopSession,
+    ctx: &TreeCtx,
     layout: &LayoutRects,
     tree_layout: &TreeLayout,
     folded_counts: &HashMap<String, usize>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let guided_curated = session.density == DensityMode::Guided
-        && layout.mode != LayoutMode::Wide
-        && layout.mode != LayoutMode::Portrait
-        && !session.tree_expanded_folded
-        && session.tree_focused_subtree.is_none();
     let order = preorder_indices(tree_layout);
     let mut list = div()
         .id("tree-outline-list")
@@ -2643,13 +2869,16 @@ fn render_outline(
         let Some(agent) = session.agent(&card.id) else {
             continue;
         };
-        let display = agent_display(&card.id, agent, card.state, session, guided_curated);
-        let selected = session.selected_agent_id.as_deref() == Some(card.id.as_str());
+        let display = agent_display(&card.id, agent, card.state, session);
+        let selected = ctx.view.selected_agent_id.as_deref() == Some(card.id.as_str());
         let reconnecting = theme::reconnecting_overlay(card.state, agent.overlay.as_ref());
         let attempt = agent.overlay.as_ref().map(|o| o.attempt);
         let folded = folded_counts.get(&card.id).copied().unwrap_or(0);
         let select_id = card.id.clone();
         let open_id = card.id.clone();
+        let select_target = ctx.target.clone();
+        let open_target = ctx.target.clone();
+        let open_mission = ctx.mission_id.clone();
 
         let mut row = div()
             .id(SharedString::from(format!("outline-row-{}", card.id)))
@@ -2667,7 +2896,7 @@ fn render_outline(
             .border_color(if selected { theme::FOCUS } else { theme::BG })
             .hover(|s| s.bg(theme::PANEL))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                s.select_agent(Some(select_id.clone()), cx);
+                select_target.update(s, cx, |v| v.selected_agent_id = Some(select_id.clone()));
             }));
 
         let mut left = div()
@@ -2695,7 +2924,7 @@ fn render_outline(
             left = left.child(components::reconnecting_badge(attempt));
         }
         if folded > 0 {
-            left = left.child(render_folded_chip(&card.id, folded, cx));
+            left = left.child(render_folded_chip(&ctx.target, &card.id, folded, cx));
         }
 
         let right = div()
@@ -2725,13 +2954,8 @@ fn render_outline(
                     .child("Open")
                     .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        s.select_agent(Some(open_id.clone()), cx);
-                        let key = WindowKey {
-                            mission_id: s.active_mission_id.clone(),
-                            surface: PopoutSurface::Agent,
-                            target_id: open_id.clone(),
-                        };
-                        s.open_or_focus_popout(key, window, cx);
+                        open_target.update(s, cx, |v| v.selected_agent_id = Some(open_id.clone()));
+                        open_agent_popout(s, &open_mission, open_id.clone(), window, cx);
                     })),
             );
 

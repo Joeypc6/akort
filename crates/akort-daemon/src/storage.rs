@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::clock::digest_hex;
 use crate::error::{DaemonError, issue};
 use crate::state::{DaemonState, Entity, InternalState, Tables};
+use crate::stream::{EventScope, event_scope, receipt_scope};
 
 pub const DATABASE_FILE: &str = "akortd.sqlite3";
 const INTERNAL_SNAPSHOT_KEY: &str = "internal";
@@ -27,11 +28,15 @@ const EVENT_FANOUT_DEPTH: usize = 1024;
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("../migrations/0001_initial.sql")),
     (2, include_str!("../migrations/0002_staged_chunks.sql")),
+    (
+        3,
+        include_str!("../migrations/0003_outbox_targets_event_scope.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone)]
 pub struct CommitBatch {
-    pub events: Vec<(u64, v1::Event)>,
+    pub events: Vec<(u64, v1::Event, EventScope)>,
     pub head: u64,
 }
 
@@ -85,6 +90,8 @@ struct RowWrite {
 struct OutboxIntent {
     key: String,
     kind: String,
+    target_kind: &'static str,
+    target_id: String,
     payload: Vec<u8>,
 }
 
@@ -100,7 +107,7 @@ pub struct Tx<'a> {
     pub next_cursor: u64,
     undo: Vec<Undo>,
     writes: Vec<RowWrite>,
-    events: Vec<Change>,
+    events: Vec<(Change, EventScope)>,
     outbox: Vec<OutboxIntent>,
     internal_backup: Option<InternalState>,
 }
@@ -130,6 +137,7 @@ impl<'a> Tx<'a> {
         });
         let body = value.encode_to_vec();
         let previous = T::table_mut(&mut self.state.tables).insert(key.clone(), value);
+        let scope = event_scope(self.state, &event);
         let undo_key = key.clone();
         self.undo.push(Box::new(move |tables| {
             let table = T::table_mut(tables);
@@ -147,10 +155,19 @@ impl<'a> Tx<'a> {
             key,
             body: Some(body),
         });
-        self.events.push(event);
+        self.events.push((event, scope));
     }
 
+    /// Removes a row; its deletion event keeps the scope of the row's last value.
     pub fn remove<T: Entity>(&mut self, key: &str) -> Option<T> {
+        let deleted = Change::Deleted(v1::Ref {
+            kind: T::KIND.to_owned(),
+            id: key.to_owned(),
+            revision: 0,
+            environment_id: self.env.to_owned(),
+        });
+        let last = T::table(&self.state.tables).get(key)?.change();
+        let scope = event_scope(self.state, last.as_ref().unwrap_or(&deleted));
         let previous = T::table_mut(&mut self.state.tables).remove(key)?;
         let restore = previous.clone();
         let undo_key = key.to_owned();
@@ -162,12 +179,7 @@ impl<'a> Tx<'a> {
             key: key.to_owned(),
             body: None,
         });
-        self.events.push(Change::Deleted(v1::Ref {
-            kind: T::KIND.to_owned(),
-            id: key.to_owned(),
-            revision: 0,
-            environment_id: self.env.to_owned(),
-        }));
+        self.events.push((deleted, scope));
         Some(previous)
     }
 
@@ -183,14 +195,23 @@ impl<'a> Tx<'a> {
     }
 
     pub fn emit(&mut self, change: Change) {
-        self.events.push(change);
+        let scope = event_scope(self.state, &change);
+        self.events.push((change, scope));
     }
 
-    /// Records an idempotent effect intent; a repeated key keeps the first intent.
-    pub fn enqueue(&mut self, key: impl Into<String>, kind: impl Into<String>, payload: Vec<u8>) {
+    /// Records an idempotent effect intent against its target entity; a repeated key keeps the first.
+    pub fn enqueue(
+        &mut self,
+        key: impl Into<String>,
+        kind: impl Into<String>,
+        target: (&'static str, &str),
+        payload: Vec<u8>,
+    ) {
         self.outbox.push(OutboxIntent {
             key: key.into(),
             kind: kind.into(),
+            target_kind: target.0,
+            target_id: target.1.to_owned(),
             payload,
         });
     }
@@ -225,7 +246,7 @@ impl<'a> Tx<'a> {
 struct Staged {
     undo: Vec<Undo>,
     writes: Vec<RowWrite>,
-    events: Vec<Change>,
+    events: Vec<(Change, EventScope)>,
     outbox: Vec<OutboxIntent>,
     internal_backup: Option<InternalState>,
 }
@@ -468,7 +489,7 @@ fn flush(
 ) -> Result<CommitBatch, DaemonError> {
     let mut cursor = head;
     let mut events = Vec::with_capacity(staged.events.len() + 1);
-    let mut changes: Vec<Change> = std::mem::take(&mut staged.events);
+    let mut changes = std::mem::take(&mut staged.events);
     if let Some(receipt) = receipt {
         let receipt_cursor = head + changes.len() as u64 + 1;
         receipt.committed_at = Some(v1::Cursor {
@@ -476,9 +497,9 @@ fn flush(
             stream_epoch: epoch.to_owned(),
             cursor: receipt_cursor,
         });
-        changes.push(Change::Receipt(receipt.clone()));
+        changes.push((Change::Receipt(receipt.clone()), receipt_scope(receipt)));
     }
-    for change in changes {
+    for (change, scope) in changes {
         cursor += 1;
         let (kind, id) = change_identity(&change);
         let event = v1::Event {
@@ -487,8 +508,8 @@ fn flush(
             change: Some(change),
         };
         sql.execute(
-            "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 env,
                 epoch,
@@ -497,10 +518,11 @@ fn flush(
                 kind,
                 id,
                 event.client_request_id,
-                event.encode_to_vec()
+                event.encode_to_vec(),
+                scope.encode_to_vec()
             ],
         )?;
-        events.push((cursor, event));
+        events.push((cursor, event, scope));
     }
     for write in staged.writes.drain(..) {
         persist_row(sql, &write, cursor)?;
@@ -518,8 +540,15 @@ fn flush(
     }
     for intent in staged.outbox.drain(..) {
         sql.execute(
-            "INSERT OR IGNORE INTO outbox (intent_key, kind, payload, state, created_cursor) VALUES (?1, ?2, ?3, 'pending', ?4)",
-            params![intent.key, intent.kind, intent.payload, cursor as i64],
+            "INSERT OR IGNORE INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![
+                intent.key,
+                intent.kind,
+                intent.target_kind,
+                intent.target_id,
+                intent.payload,
+                cursor as i64
+            ],
         )?;
     }
     Ok(CommitBatch {
@@ -903,9 +932,9 @@ pub fn read_events(
     after: u64,
     through: u64,
     limit: usize,
-) -> Result<Vec<(u64, v1::Event)>, DaemonError> {
+) -> Result<Vec<(u64, v1::Event, Option<EventScope>)>, DaemonError> {
     let mut stmt = conn.prepare(
-        "SELECT cursor, body FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2 AND cursor > ?3 AND cursor <= ?4 ORDER BY cursor LIMIT ?5",
+        "SELECT cursor, body, scope FROM event_log WHERE environment_id = ?1 AND stream_epoch = ?2 AND cursor > ?3 AND cursor <= ?4 ORDER BY cursor LIMIT ?5",
     )?;
     let mut rows = stmt.query(params![
         env,
@@ -918,7 +947,11 @@ pub fn read_events(
     while let Some(row) = rows.next()? {
         let cursor: i64 = row.get(0)?;
         let body: Vec<u8> = row.get(1)?;
-        events.push((cursor as u64, v1::Event::decode(body.as_slice())?));
+        let scope: Option<Vec<u8>> = row.get(2)?;
+        let scope = scope
+            .map(|bytes| EventScope::decode(bytes.as_slice()))
+            .transpose()?;
+        events.push((cursor as u64, v1::Event::decode(body.as_slice())?, scope));
     }
     Ok(events)
 }

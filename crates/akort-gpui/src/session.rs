@@ -166,6 +166,27 @@ pub struct WindowKey {
     pub target_id: String,
 }
 
+impl WindowKey {
+    /// Stable, interest-ID-safe identity for per-window store subscriptions.
+    pub fn interest_suffix(&self) -> String {
+        let raw = format!(
+            "{}-{}-{}",
+            self.mission_id,
+            self.surface.label(),
+            self.target_id
+        );
+        raw.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    }
+}
+
 /// Opening is reserved synchronously so repeat requests coalesce until the OS window exists.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum WindowSlot {
@@ -239,6 +260,8 @@ pub struct DesktopSession {
     pub tree_focused_subtree: Option<String>,
     pub tree_expanded_folded: bool,
     pub window_registry: HashMap<WindowKey, WindowSlot>,
+    /// Bumped on every mission switch; a delayed switch task applies only while it still matches.
+    pub mission_switch_seq: u64,
     /// Last failed mutation or window open, shown until the next success.
     pub last_error: Option<String>,
 
@@ -330,6 +353,7 @@ impl DesktopSession {
             tree_focused_subtree: None,
             tree_expanded_folded: false,
             window_registry: HashMap::new(),
+            mission_switch_seq: 0,
             last_error: None,
             _store_listener: store_listener,
             _window_closed: window_closed,
@@ -423,6 +447,8 @@ impl DesktopSession {
 
     /// Switches active mission and opens fresh tree, queue and transcript interests on the store.
     pub fn select_mission(&mut self, mission_id: String, cx: &mut Context<Self>) {
+        self.mission_switch_seq += 1;
+        let seq = self.mission_switch_seq;
         self.active_mission_id = mission_id.clone();
         self.active_management = None;
         self.selected_agent_id = None;
@@ -442,10 +468,6 @@ impl DesktopSession {
         let root_id = mission.root_id.clone();
         let store = self.store.clone();
         open_mission_tree_interest(&store, &mission_id, &root_id);
-        let expected_gen = store
-            .snapshot()
-            .interest("tree")
-            .map_or(0, |i| i.generation);
 
         if let Some(thread_id) = self
             .snapshot
@@ -460,39 +482,56 @@ impl DesktopSession {
                 .get(&thread_id)
                 .cloned()
                 .unwrap_or_default();
-        } else {
-            self.composer_draft.clear();
-            let target_mission = mission_id;
-            let handle = self.rt.spawn(async move {
-                let wait = store.wait_for({
-                    let root_id = root_id.clone();
-                    move |s| {
-                        interest_live_at_least(s, "tree", expected_gen)
-                            && s.agents.contains_key(&root_id)
-                    }
-                });
-                let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
-                    .await
-                    .ok()?
-                    .ok()?;
-                let thread_id = snapshot.agents.get(&root_id)?.thread_id.clone();
-                open_coordinator_thread_interests(&store, &thread_id);
-                let draft = snapshot.drafts.get(&thread_id).cloned().unwrap_or_default();
-                Some((target_mission, draft))
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Some((target_mission, draft))) = handle.await {
-                    this.update(cx, |session, cx| {
-                        if session.active_mission_id == target_mission {
-                            session.composer_draft = draft;
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            cx.notify();
+            return;
         }
+
+        self.composer_draft.clear();
+        let expected_gen = store
+            .snapshot()
+            .interest("tree")
+            .map_or(0, |i| i.generation);
+        let handle = self.rt.spawn(async move {
+            let wait = store.wait_for({
+                let root_id = root_id.clone();
+                move |s| {
+                    interest_live_at_least(s, "tree", expected_gen)
+                        && s.agents.contains_key(&root_id)
+                }
+            });
+            let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+                .await
+                .ok()?
+                .ok()?;
+            let thread_id = snapshot.agents.get(&root_id)?.thread_id.clone();
+            let draft = snapshot.drafts.get(&thread_id).cloned().unwrap_or_default();
+            Some((thread_id, draft))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Some((thread_id, draft))) = handle.await {
+                this.update(cx, |session, cx| {
+                    session.finish_mission_switch(seq, &thread_id, draft, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Opens the Coordinator's queue and transcript only if no later mission switch superseded `seq`.
+    fn finish_mission_switch(
+        &mut self,
+        seq: u64,
+        thread_id: &str,
+        draft: String,
+        cx: &mut Context<Self>,
+    ) {
+        if seq != self.mission_switch_seq {
+            return;
+        }
+        open_coordinator_thread_interests(&self.store, thread_id);
+        self.composer_draft = draft;
         cx.notify();
     }
 
@@ -1021,4 +1060,43 @@ pub async fn bootstrap_store(store: &AkortStore) -> Result<String, akort_client:
         .map_or(String::new(), |r| r.id.clone());
     sync_mission_interests(store, &mission_id).await?;
     Ok(mission_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(mission_id: &str, surface: PopoutSurface, target_id: &str) -> WindowKey {
+        WindowKey {
+            mission_id: mission_id.to_owned(),
+            surface,
+            target_id: target_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn interest_suffix_is_stable_sanitized_and_unique_per_key() {
+        let tree = key(
+            "mission-live-courier",
+            PopoutSurface::Tree,
+            "mission-live-courier",
+        );
+        assert_eq!(
+            tree.interest_suffix(),
+            "mission-live-courier-tree-mission-live-courier"
+        );
+        let agent = key(
+            "mission-live-courier",
+            PopoutSurface::Agent,
+            "agent/Map view",
+        );
+        assert_eq!(
+            agent.interest_suffix(),
+            "mission-live-courier-agent-agent-map-view"
+        );
+        assert_ne!(
+            tree.interest_suffix(),
+            key("mission-search", PopoutSurface::Tree, "mission-search").interest_suffix()
+        );
+    }
 }

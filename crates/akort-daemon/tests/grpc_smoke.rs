@@ -82,10 +82,10 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .await
         .expect("subtree")
         .into_inner();
-    assert_eq!(subtree.rows.len(), 12, "Coordinator plus eleven leads");
+    assert_eq!(subtree.rows.len(), 8, "Coordinator plus seven direct leads");
     assert_eq!(
         subtree.page.as_ref().and_then(|p| p.total_count_hint),
-        Some(12)
+        Some(8)
     );
     let full = tree
         .list_subtree(v1::ListSubtreeRequest {
@@ -383,33 +383,75 @@ async fn token_for_harness(
         .next_page_token
 }
 
-fn with_device<T>(value: T, device: &str) -> tonic::Request<T> {
+fn with_device<T>(value: T, device: &str, credential: Option<&str>) -> tonic::Request<T> {
     let mut request = tonic::Request::new(value);
     request.metadata_mut().insert(
         akort_daemon::server::DEVICE_HEADER,
         device.parse().expect("header"),
     );
+    if let Some(credential) = credential {
+        request.metadata_mut().insert(
+            akort_daemon::server::CREDENTIAL_HEADER,
+            credential.parse().expect("header"),
+        );
+    }
     request
 }
 
+fn list_missions_request() -> v1::ListMissionsRequest {
+    v1::ListMissionsRequest {
+        window: window(10, ""),
+    }
+}
+
+fn phone_stream_request(
+    device: &str,
+    credential: Option<&str>,
+) -> (
+    tokio::sync::mpsc::Sender<v1::ClientFrame>,
+    tonic::Request<tokio_stream::wrappers::ReceiverStream<v1::ClientFrame>>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(8);
+    let request = with_device(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+        device,
+        credential,
+    );
+    (tx, request)
+}
+
 #[tokio::test]
-async fn revoked_and_unknown_devices_rejected_on_unary_and_sync_events() {
+async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
     let dir = TestDir::new("auth-revoke");
     let daemon = open_seeded(&dir, clock());
+    let phone = ids::DEVICE_PHONE;
+    let valid = Some(ids::DEVICE_PHONE_CREDENTIAL);
     assert_eq!(
         daemon
-            .authenticate(None, None, false)
+            .authenticate(None, None, None, false)
             .expect_err("non-loopback without credentials")
             .code(),
         tonic::Code::Unauthenticated
     );
     assert_eq!(
         daemon
-            .authenticate(None, Some("desktop-local"), false)
+            .authenticate(None, Some("desktop-local"), None, false)
             .expect_err("non-loopback claiming trusted local")
             .code(),
         tonic::Code::Unauthenticated
     );
+    assert_eq!(
+        daemon
+            .authenticate(None, Some(phone), None, true)
+            .expect_err("loopback does not vouch for a paired device")
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let authenticated = daemon
+        .authenticate(None, Some(phone), valid, false)
+        .expect("remote phone with its credential");
+    assert_eq!(authenticated.device, phone);
+    assert_eq!(authenticated.principal, "principal-owner");
 
     let strict_dir = TestDir::new("auth-strict");
     let strict_daemon = akort_daemon::AkortDaemon::open(
@@ -421,7 +463,7 @@ async fn revoked_and_unknown_devices_rejected_on_unary_and_sync_events() {
     .expect("open strict daemon");
     assert_eq!(
         strict_daemon
-            .authenticate(None, None, true)
+            .authenticate(None, None, None, true)
             .expect_err("disabled trusted local requires credentials")
             .code(),
         tonic::Code::Unauthenticated
@@ -445,45 +487,77 @@ async fn revoked_and_unknown_devices_rejected_on_unary_and_sync_events() {
         .connect()
         .await
         .expect("connect");
-
     let mut missions = MissionServiceClient::new(channel.clone());
+    let mut streams = EventStreamServiceClient::new(channel.clone());
+
     let unknown_unary = missions
-        .list_missions(with_device(
-            v1::ListMissionsRequest {
-                window: window(10, ""),
-            },
-            "device-unknown",
-        ))
+        .list_missions(with_device(list_missions_request(), "device-unknown", None))
         .await
         .expect_err("unknown device rejected on unary");
     assert_eq!(unknown_unary.code(), tonic::Code::Unauthenticated);
-
-    let (_unknown_tx, unknown_rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(4);
-    let unknown_stream = EventStreamServiceClient::new(channel.clone())
-        .sync_events(with_device(
-            tokio_stream::wrappers::ReceiverStream::new(unknown_rx),
-            "device-unknown",
-        ))
+    let (_unknown_tx, unknown_request) = phone_stream_request("device-unknown", None);
+    let unknown_stream = streams
+        .sync_events(unknown_request)
         .await
         .expect_err("unknown device rejected on sync_events");
     assert_eq!(unknown_stream.code(), tonic::Code::Unauthenticated);
 
-    missions
-        .list_missions(with_device(
-            v1::ListMissionsRequest {
-                window: window(10, ""),
-            },
-            "device-phone",
-        ))
+    // (a) the device ID alone is not a credential.
+    let bare_unary = missions
+        .list_missions(with_device(list_missions_request(), phone, None))
         .await
-        .expect("paired phone allowed before revocation");
+        .expect_err("paired phone without credential rejected");
+    assert_eq!(bare_unary.code(), tonic::Code::Unauthenticated);
+    let (_bare_tx, bare_request) = phone_stream_request(phone, None);
+    let bare_stream = streams
+        .sync_events(bare_request)
+        .await
+        .expect_err("paired phone stream without credential rejected");
+    assert_eq!(bare_stream.code(), tonic::Code::Unauthenticated);
 
-    let (phone_tx, phone_rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(8);
-    let mut phone_stream = EventStreamServiceClient::new(channel.clone())
-        .sync_events(with_device(
-            tokio_stream::wrappers::ReceiverStream::new(phone_rx),
-            "device-phone",
-        ))
+    // (b) a wrong credential is rejected on both paths.
+    let wrong = Some("atlas-credential-device-pixel");
+    let wrong_unary = missions
+        .list_missions(with_device(list_missions_request(), phone, wrong))
+        .await
+        .expect_err("wrong credential rejected");
+    assert_eq!(wrong_unary.code(), tonic::Code::Unauthenticated);
+    let (_wrong_tx, wrong_request) = phone_stream_request(phone, wrong);
+    let wrong_stream = streams
+        .sync_events(wrong_request)
+        .await
+        .expect_err("wrong credential rejected on sync_events");
+    assert_eq!(wrong_stream.code(), tonic::Code::Unauthenticated);
+
+    // (c) the paired credential succeeds; commands are stamped with the authenticated device only.
+    missions
+        .list_missions(with_device(list_missions_request(), phone, valid))
+        .await
+        .expect("paired phone with credential allowed");
+    let mut own = queue("phone-own");
+    own.meta.as_mut().expect("meta").device_id = phone.into();
+    missions
+        .queue(with_device(own, phone, valid))
+        .await
+        .expect("command naming its own device");
+    let mut spoofed = queue("phone-spoof");
+    spoofed.meta.as_mut().expect("meta").device_id = "device-pixel".into();
+    let spoof = missions
+        .queue(with_device(spoofed, phone, valid))
+        .await
+        .expect_err("meta.device_id must match the authenticated device");
+    assert_eq!(spoof.code(), tonic::Code::PermissionDenied);
+    let mut local_spoof = queue("local-spoof");
+    local_spoof.meta.as_mut().expect("meta").device_id = phone.into();
+    let local_spoofed = missions
+        .queue(local_spoof)
+        .await
+        .expect_err("trusted local cannot claim a paired device");
+    assert_eq!(local_spoofed.code(), tonic::Code::PermissionDenied);
+
+    let (phone_tx, phone_request) = phone_stream_request(phone, valid);
+    let mut phone_stream = streams
+        .sync_events(phone_request)
         .await
         .expect("paired phone stream")
         .into_inner();
@@ -504,10 +578,11 @@ async fn revoked_and_unknown_devices_rejected_on_unary_and_sync_events() {
     assert!(matches!(next(&mut phone_stream).await, In::Ready(_)));
     assert!(matches!(next(&mut phone_stream).await, In::CaughtUp(_)));
 
+    // (d) revocation rejects unary calls and terminates the open stream at once.
     let revoked = EnvironmentServiceClient::new(channel.clone())
         .revoke_device(v1::RevokeDeviceRequest {
             meta: meta(local(), 0),
-            device_id: "device-phone".into(),
+            device_id: phone.into(),
         })
         .await
         .expect("revoke device")
@@ -523,30 +598,22 @@ async fn revoked_and_unknown_devices_rejected_on_unary_and_sync_events() {
     assert!(terminated.message().contains("device revoked"));
 
     let unary_after = missions
-        .list_missions(with_device(
-            v1::ListMissionsRequest {
-                window: window(10, ""),
-            },
-            "device-phone",
-        ))
+        .list_missions(with_device(list_missions_request(), phone, valid))
         .await
         .expect_err("revoked device rejected on unary list");
     assert_eq!(unary_after.code(), tonic::Code::PermissionDenied);
 
     let mut bad_cmd = queue("blocked");
-    bad_cmd.meta.as_mut().expect("meta").device_id = "device-phone".into();
+    bad_cmd.meta.as_mut().expect("meta").device_id = phone.into();
     let cmd_after = missions
-        .queue(with_device(bad_cmd, "device-phone"))
+        .queue(with_device(bad_cmd, phone, valid))
         .await
         .expect_err("revoked device rejected on unary command");
     assert_eq!(cmd_after.code(), tonic::Code::PermissionDenied);
 
-    let (_new_tx, new_rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(4);
-    let stream_after = EventStreamServiceClient::new(channel.clone())
-        .sync_events(with_device(
-            tokio_stream::wrappers::ReceiverStream::new(new_rx),
-            "device-phone",
-        ))
+    let (_new_tx, new_request) = phone_stream_request(phone, valid);
+    let stream_after = streams
+        .sync_events(new_request)
         .await
         .expect_err("revoked device rejected on new sync_events");
     assert_eq!(stream_after.code(), tonic::Code::PermissionDenied);
@@ -776,4 +843,154 @@ fn paging_enforces_byte_budget_on_first_row() {
     )
     .expect_err("second page fails on oversized first row");
     assert_eq!(page2_err.code(), tonic::Code::ResourceExhausted);
+}
+
+type Frames = akort_daemon::stream::Outbound;
+
+async fn next_local(frames: &mut Frames) -> In {
+    tokio::time::timeout(Duration::from_secs(10), frames.next())
+        .await
+        .expect("frame within deadline")
+        .expect("stream open")
+        .expect("frame ok")
+        .frame
+        .expect("frame body")
+}
+
+fn open_interest(
+    daemon: &std::sync::Arc<akort_daemon::AkortDaemon>,
+    thread: &str,
+    after_cursor: Option<u64>,
+) -> (
+    tokio::sync::mpsc::Sender<Result<v1::ClientFrame, tonic::Status>>,
+    Frames,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<v1::ClientFrame, tonic::Status>>(4);
+    let frames = akort_daemon::stream::sync_events(
+        daemon.clone(),
+        owner(),
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    );
+    tx.try_send(Ok(v1::ClientFrame {
+        frame: Some(Out::Subscribe(v1::SubscribeRequest {
+            interest_id: format!("thread:{thread}"),
+            generation: 1,
+            target: Some(v1::Target {
+                thread_id: Some(thread.into()),
+                ..local()
+            }),
+            collection: String::new(),
+            filter: String::new(),
+            after_cursor,
+            stream_epoch: Some(daemon.stream_epoch().into()),
+        })),
+    }))
+    .expect("subscribe");
+    (tx, frames)
+}
+
+/// Deltas delivered up to the `CaughtUp` frame at `head`, as (kind, id, deleted).
+async fn deltas_until(frames: &mut Frames, head: u64) -> Vec<(String, String, bool)> {
+    let mut seen = Vec::new();
+    loop {
+        match next_local(frames).await {
+            In::Delta(delta) => {
+                let change = delta.event.and_then(|e| e.change).expect("change");
+                let (kind, id) = akort_daemon::storage::change_identity(&change);
+                seen.push((kind, id, matches!(change, v1::event::Change::Deleted(_))));
+            }
+            In::CaughtUp(caught) if caught.cursor >= head => return seen,
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleted_queue_and_transcript_rows_reach_only_their_threads_live_and_on_replay() {
+    let dir = TestDir::new("stream-delete-scope");
+    let daemon = open_seeded(&dir, clock());
+    let other_thread = daemon
+        .read(|s| {
+            s.get::<v1::Agent>(ids::AGENT_CLIENT)
+                .map(|a| a.thread_id.clone())
+        })
+        .expect("client thread");
+    assert_ne!(other_thread, ids::THREAD_COORDINATOR);
+    let transcript_id = daemon
+        .read(|s| {
+            s.tables
+                .transcript
+                .iter()
+                .find(|(_, item)| item.thread_id == ids::THREAD_COORDINATOR)
+                .map(|(id, _)| id.clone())
+        })
+        .expect("coordinator transcript item");
+    let start = daemon.head();
+
+    let (_coord_tx, mut coord) = open_interest(&daemon, ids::THREAD_COORDINATOR, None);
+    let (_other_tx, mut other) = open_interest(&daemon, &other_thread, None);
+    for frames in [&mut coord, &mut other] {
+        assert!(matches!(next_local(frames).await, In::Ready(_)));
+        assert!(matches!(next_local(frames).await, In::CaughtUp(_)));
+    }
+
+    let queued = daemon
+        .submit(&owner(), queue("scoped-delete"))
+        .await
+        .expect("queue");
+    assert_accepted(&queued);
+    let item_id = queued.result.expect("queue ref").id;
+    let removed = daemon
+        .submit(
+            &owner(),
+            v1::EditQueueRequest {
+                meta: meta(entity(&item_id), 1),
+                item_id: item_id.clone(),
+                edit: Some(v1::edit_queue_request::Edit::Remove(v1::QueueRemove {})),
+                before_id: None,
+            },
+        )
+        .await
+        .expect("remove queue item");
+    assert_accepted(&removed);
+    let doomed = transcript_id.clone();
+    daemon
+        .host(move |tx| {
+            tx.remove::<v1::TranscriptItem>(&doomed);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("delete transcript item");
+    let head = daemon.head();
+
+    let deleted = |seen: &[(String, String, bool)], kind: &str, id: &str| {
+        seen.iter()
+            .any(|(k, i, removed)| k == kind && i == id && *removed)
+    };
+    let live_coord = deltas_until(&mut coord, head).await;
+    assert!(deleted(&live_coord, "queue", &item_id));
+    assert!(deleted(&live_coord, "transcript", &transcript_id));
+    let live_other = deltas_until(&mut other, head).await;
+    assert!(
+        live_other
+            .iter()
+            .all(|(kind, _, _)| kind != "queue" && kind != "transcript"),
+        "unrelated thread saw {live_other:?}"
+    );
+
+    let (_replay_coord_tx, mut replay_coord) =
+        open_interest(&daemon, ids::THREAD_COORDINATOR, Some(start));
+    let (_replay_other_tx, mut replay_other) = open_interest(&daemon, &other_thread, Some(start));
+    for frames in [&mut replay_coord, &mut replay_other] {
+        assert!(matches!(next_local(frames).await, In::Ready(_)));
+    }
+    let replay_coord_seen = deltas_until(&mut replay_coord, head).await;
+    let replay_other_seen = deltas_until(&mut replay_other, head).await;
+    assert_eq!(
+        replay_coord_seen, live_coord,
+        "replay filters by the same stored scope"
+    );
+    assert_eq!(replay_other_seen, live_other);
+    shutdown(daemon);
 }

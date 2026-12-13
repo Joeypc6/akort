@@ -1,12 +1,13 @@
 //! Plan: DAG canvas, list, findings, land lane triage gate and file ownership.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use akort_client::Command;
 use akort_client::shadow::atlas::{
     AGENT_MAP_VIEW, CHECK_REPLAY_KEEPS_MARKER, HEAD_248, MILESTONE_01, NODE_FALLBACK_MARKER,
     NODE_LOCATION_STREAM, NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, NODE_POSITION_EVENT,
-    NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY, PR_248, STREAM_RS,
+    NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY, PR_248, STREAM_RS, THREAD_MAP_VIEW,
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
@@ -51,21 +52,29 @@ impl EdgeStatus {
     }
 }
 
-const DAG_EDGES: [(&str, &str, EdgeStatus); 6] = [
+static MAP_VIEW_ASSIGNED: AtomicBool = AtomicBool::new(false);
+
+const DAG_EDGES: [(&str, &str, EdgeStatus); 8] = [
     (NODE_POSITION_EVENT, NODE_MAP_VIEW, EdgeStatus::Satisfied),
     (
         NODE_POSITION_EVENT,
         NODE_LOCATION_STREAM,
         EdgeStatus::Satisfied,
     ),
-    (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, EdgeStatus::Live),
-    (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER, EdgeStatus::Live),
-    (NODE_MOBILE_BUNDLE, NODE_ROUTE_REPLAY, EdgeStatus::Satisfied),
     (
-        NODE_FALLBACK_MARKER,
         NODE_REFRESH_INTERVAL,
+        NODE_LOCATION_STREAM,
         EdgeStatus::Waiting,
     ),
+    (
+        NODE_REFRESH_INTERVAL,
+        NODE_FALLBACK_MARKER,
+        EdgeStatus::Waiting,
+    ),
+    (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, EdgeStatus::Live),
+    (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER, EdgeStatus::Live),
+    (NODE_MAP_VIEW, NODE_ROUTE_REPLAY, EdgeStatus::Live),
+    (NODE_FALLBACK_MARKER, NODE_ROUTE_REPLAY, EdgeStatus::Waiting),
 ];
 
 /// Fills `layout.panel` (36px toolbar + active Plan sub-view body).
@@ -792,14 +801,96 @@ fn render_land_lane_view(
                 .gap(px(14.0))
                 .overflow_y_scroll()
                 .child(header)
-                .child(render_verification_failure_card(bump, cx))
+                .child(render_verification_failure_card(session, bump, cx))
                 .child(render_follow_ups_section(session, bump, cx)),
         )
         .child(render_land_lane_bar(session, bump, cx))
         .into_any_element()
 }
 
-fn render_verification_failure_card(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+fn render_verification_failure_card(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let land_eligible = lane_untriaged_count(session, NODE_MAP_VIEW) == 0
+        && !pr_checks_failing(session, NODE_MAP_VIEW);
+    let assigned = MAP_VIEW_ASSIGNED.load(Ordering::Relaxed);
+
+    let assign_button = if land_eligible {
+        components::secondary_button("land-assign-map-view", "Assign to Map view")
+    } else {
+        components::primary_button("land-assign-map-view", "Assign to Map view")
+    }
+    .on_click(cx.listener(|session, _, _, cx| {
+        let thread_id = session
+            .agent(AGENT_MAP_VIEW)
+            .map(|a| a.thread_id.clone())
+            .unwrap_or_else(|| THREAD_MAP_VIEW.to_owned());
+        let message = format!(
+            "Fix failing check {CHECK_REPLAY_KEEPS_MARKER} at tests/replay.rs:184: Expected Some(Marker {{ lat: 37.7749, lng: -122.4194, fallback: true }}), received None when out-of-order seq 41 < last_seq 42."
+        );
+        let rpc = session.store.enter_message(&thread_id, &message);
+        let handle = session.rt.spawn(rpc);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                match outcome {
+                    Ok(Ok(receipt)) if receipt.issue.is_none() => {
+                        MAP_VIEW_ASSIGNED.store(true, Ordering::Relaxed);
+                        session.last_error = None;
+                    }
+                    Ok(Ok(receipt)) => {
+                        let code = receipt
+                            .issue
+                            .and_then(|i| i.code)
+                            .and_then(|c| v1::IssueCode::try_from(c).ok());
+                        session.last_error = Some(format!("assign to Map view: rejected ({code:?})"));
+                    }
+                    Ok(Err(error)) => {
+                        session.last_error = Some(format!("assign to Map view: {error}"));
+                    }
+                    Err(join) => {
+                        session.last_error = Some(format!("assign to Map view: {join}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }));
+
+    let mut right_actions = div().flex().flex_row().items_center().gap(px(6.0));
+    if assigned {
+        right_actions = right_actions.child(
+            div()
+                .id("land-assigned-badge")
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(theme::STATUS_POSITIVE)
+                .border_1()
+                .border_color(AgentState::Running.color())
+                .font_family(theme::FONT_MONO)
+                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(AgentState::Running.color())
+                .child("Assigned to Map view"),
+        );
+    }
+    right_actions = right_actions.child(assign_button).child(
+        components::secondary_button("land-retry-verification", "Retry verification").on_click(
+            cx.listener(|session, _, _, cx| {
+                let rpc = session.store.submit(Command::RunReady(v1::RunReadyRequest {
+                    meta: Some(v1::CommandMeta::default()),
+                    selection_ref: None,
+                }));
+                session.rt.spawn(rpc);
+                cx.notify();
+            }),
+        ),
+    );
     div()
         .flex()
         .flex_col()
@@ -885,42 +976,7 @@ fn render_verification_failure_card(bump: f32, cx: &mut Context<DesktopSession>)
                         }),
                     ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            components::secondary_button(
-                                "land-assign-map-view",
-                                "Assign to Map view",
-                            )
-                            .on_click(cx.listener(
-                                |session, _, _, cx| {
-                                    session.select_agent(Some(AGENT_MAP_VIEW.to_owned()), cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            components::secondary_button(
-                                "land-retry-verification",
-                                "Retry verification",
-                            )
-                            .on_click(cx.listener(
-                                |session, _, _, cx| {
-                                    let rpc = session.store.submit(Command::RunReady(
-                                        v1::RunReadyRequest {
-                                            meta: Some(v1::CommandMeta::default()),
-                                            selection_ref: None,
-                                        },
-                                    ));
-                                    session.rt.spawn(rpc);
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                ),
+                .child(right_actions),
         )
         .into_any_element()
 }
@@ -1449,13 +1505,14 @@ fn dag_positions<'a>(
     let mut cols: [Vec<&str>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for node in nodes {
         let col = match node.id.as_str() {
-            NODE_POSITION_EVENT => 0,
+            NODE_POSITION_EVENT | NODE_REFRESH_INTERVAL => 0,
             NODE_MAP_VIEW | NODE_LOCATION_STREAM => 1,
             NODE_MOBILE_BUNDLE | NODE_FALLBACK_MARKER => 2,
             _ => 3,
         };
         cols[col].push(node.id.as_str());
     }
+    cols[0].sort_by_key(|id| usize::from(*id != NODE_POSITION_EVENT));
     cols[1].sort_by_key(|id| usize::from(*id != NODE_MAP_VIEW));
     cols[2].sort_by_key(|id| usize::from(*id != NODE_MOBILE_BUNDLE));
     cols[3].sort_by_key(|id| usize::from(*id != NODE_ROUTE_REPLAY));

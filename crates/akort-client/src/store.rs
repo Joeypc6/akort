@@ -20,6 +20,8 @@ const OUTBOUND_CAPACITY: usize = 1024;
 const ROUTE_EVENT_RESIDENCY: usize = 1000;
 const SEEN_EVENT_IDS: usize = 4096;
 const MAX_STAGE_CHUNK: usize = 512 * 1024;
+/// Largest compaction selection sent inline; anything bigger is staged as a sealed manifest.
+pub const INLINE_COMPACT_SELECTION: usize = 512;
 const RESUME_GROUP: usize = 100;
 const MAX_BACKOFF_MS: u64 = 30_000;
 
@@ -787,8 +789,18 @@ impl AkortStore {
         })
     }
 
-    /// Seals bytes through `StageBatch` chunks and returns the sealed reference.
+    /// Seals bytes environment-wide; prefer `stage_for` with the consuming command's target.
     pub fn stage(&self, purpose: v1::StagePurpose, bytes: Vec<u8>) -> Rpc<v1::Ref> {
+        self.stage_for(purpose, self.target(), bytes)
+    }
+
+    /// Seals bytes through `StageBatch` chunks consumable only by this principal's commands for `target`.
+    pub fn stage_for(
+        &self,
+        purpose: v1::StagePurpose,
+        target: v1::Target,
+        bytes: Vec<u8>,
+    ) -> Rpc<v1::Ref> {
         let store = self.clone();
         Box::pin(async move {
             let batch_id = akort_proto::new_request_id();
@@ -802,7 +814,7 @@ impl AkortStore {
             let mut sealed = None;
             for (ordinal, chunk) in chunks.into_iter().enumerate() {
                 let request = v1::StageBatchRequest {
-                    meta: store.meta(store.target(), 0),
+                    meta: store.meta(target.clone(), 0),
                     batch_id: batch_id.clone(),
                     purpose: Some(purpose as i32),
                     ordinal: ordinal as u64,
@@ -838,11 +850,16 @@ impl AkortStore {
         let store = self.clone();
         let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
         Box::pin(async move {
+            let target = store.thread_target(&thread_id);
             let message_ref = store
-                .stage(v1::StagePurpose::MessageBody, text.clone().into_bytes())
+                .stage_for(
+                    v1::StagePurpose::MessageBody,
+                    target.clone(),
+                    text.clone().into_bytes(),
+                )
                 .await?;
             let request = v1::QueueRequest {
-                meta: store.meta(store.thread_target(&thread_id), 0),
+                meta: store.meta(target, 0),
                 message_ref: Some(message_ref),
             };
             Inner::submit(
@@ -858,11 +875,16 @@ impl AkortStore {
         let store = self.clone();
         let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
         Box::pin(async move {
+            let target = store.thread_target(&thread_id);
             let message_ref = store
-                .stage(v1::StagePurpose::MessageBody, text.into_bytes())
+                .stage_for(
+                    v1::StagePurpose::MessageBody,
+                    target.clone(),
+                    text.into_bytes(),
+                )
                 .await?;
             let request = v1::SendRequest {
-                meta: store.meta(store.thread_target(&thread_id), 0),
+                meta: store.meta(target, 0),
                 message_ref: Some(message_ref),
             };
             store.submit(Command::Send(request)).await
@@ -952,16 +974,21 @@ impl AkortStore {
         let store = self.clone();
         let (agent_id, turn_id) = (agent_id.to_owned(), turn_id.to_owned());
         Box::pin(async move {
+            let target = store.agent_target(&agent_id);
             let message_ref = match text {
                 Some(text) => Some(
                     store
-                        .stage(v1::StagePurpose::MessageBody, text.into_bytes())
+                        .stage_for(
+                            v1::StagePurpose::MessageBody,
+                            target.clone(),
+                            text.into_bytes(),
+                        )
                         .await?,
                 ),
                 None => None,
             };
             let request = v1::SteerRequest {
-                meta: store.meta(store.agent_target(&agent_id), 0),
+                meta: store.meta(target, 0),
                 turn_id,
                 method: Some(method as i32),
                 message_ref,
@@ -1111,22 +1138,39 @@ impl AkortStore {
         self.submit(Command::LandLane(request))
     }
 
+    /// Compacts `selection`; more than `INLINE_COMPACT_SELECTION` rows go through a staged manifest.
     pub fn compact_plan(
         &self,
         milestone_id: &str,
         selection: Vec<v1::NodeRevisionPrecondition>,
     ) -> Rpc<v1::Receipt> {
-        let target = v1::Target {
-            entity_id: Some(milestone_id.to_owned()),
-            ..self.target()
-        };
-        let request = v1::CompactPlanRequest {
-            meta: self.meta(target, 0),
-            milestone_id: milestone_id.to_owned(),
-            selection,
-            selection_ref: None,
-        };
-        self.submit(Command::CompactPlan(request))
+        let store = self.clone();
+        let milestone_id = milestone_id.to_owned();
+        Box::pin(async move {
+            let target = v1::Target {
+                entity_id: Some(milestone_id.clone()),
+                ..store.target()
+            };
+            let (selection, selection_ref) = if selection.len() > INLINE_COMPACT_SELECTION {
+                let staged = store
+                    .stage_for(
+                        v1::StagePurpose::PlanCompactSelection,
+                        target.clone(),
+                        staging::encode_rows(&selection),
+                    )
+                    .await?;
+                (Vec::new(), Some(staged))
+            } else {
+                (selection, None)
+            };
+            let request = v1::CompactPlanRequest {
+                meta: store.meta(target, 0),
+                milestone_id,
+                selection,
+                selection_ref,
+            };
+            store.submit(Command::CompactPlan(request)).await
+        })
     }
 
     /// Fetches the lane gate and caches it until a plan, finding or PR change invalidates it.

@@ -14,9 +14,10 @@ use akort_gpui::session::{DensityMode, PanelTab, bootstrap_store, sync_mission_i
 use akort_gpui::theme::AgentState;
 use akort_gpui::v1;
 use akort_gpui::views::tree::{
-    HoverTracker, TRAY_H, TrayActionKind, TreeCache, TreeNavDir, auto_fit_camera, build_topology,
-    deck_backing_rects, edge_style, fit_camera, metrics_for_layout, minimap_rect, minimap_size,
-    navigate_tree, project_visible_cards, tray_actions, tray_geometry, use_outline_mode,
+    HoverTracker, TRAY_H, TrayActionKind, TreeCache, TreeNavDir, TreeTopology, TreeViewState,
+    auto_fit_camera, build_topology, deck_backing_rects, edge_style, effective_camera, fit_camera,
+    guided_focus_ids, metrics_for_layout, minimap_rect, minimap_size, navigate_tree,
+    project_visible_cards, tray_actions, tray_geometry, use_outline_mode, write_camera,
 };
 
 fn make_broad_tree(leaves_and_leads: usize) -> Vec<TreeNodeInput> {
@@ -149,28 +150,28 @@ fn make_atlas_126_agents() -> BTreeMap<String, v1::Agent> {
     );
     add(
         "agent-events",
-        Some("agent-coordinator"),
+        Some("agent-location-stream"),
         "Events",
         "lead",
         Running,
     );
     add(
         "agent-map-view",
-        Some("agent-coordinator"),
+        Some("agent-client"),
         "Map view",
         "lead",
         Running,
     );
     add(
         "agent-replay-tests",
-        Some("agent-coordinator"),
+        Some("agent-events"),
         "Replay tests",
         "lead",
         Queued,
     );
     add(
         "agent-route-replay",
-        Some("agent-coordinator"),
+        Some("agent-map-view"),
         "Route replay",
         "reviewer",
         Done,
@@ -212,17 +213,17 @@ fn make_atlas_126_agents() -> BTreeMap<String, v1::Agent> {
     );
     add(
         "agent-android-tests",
-        Some("agent-quality"),
+        Some("agent-offline-suite"),
         "Android tests",
         "worker",
-        Running,
+        Done,
     );
     add(
         "agent-ios-tests",
-        Some("agent-quality"),
+        Some("agent-offline-suite"),
         "iOS tests",
         "worker",
-        Waiting,
+        Running,
     );
 
     let parents = [
@@ -253,6 +254,52 @@ fn make_atlas_126_agents() -> BTreeMap<String, v1::Agent> {
     }
     assert_eq!(agents.len(), 126);
     agents
+}
+
+fn true_state(agent: &v1::Agent) -> AgentState {
+    AgentState::from_wire(agent.state).unwrap_or(AgentState::Waiting)
+}
+
+fn assert_states_are_true(agents: &BTreeMap<String, v1::Agent>, topo: &TreeTopology) {
+    for node in &topo.nodes {
+        assert_eq!(
+            node.state,
+            true_state(&agents[&node.id]),
+            "{} must render its true state",
+            node.id
+        );
+    }
+}
+
+fn assert_edges_are_real(agents: &BTreeMap<String, v1::Agent>, topo: &TreeTopology) {
+    for node in &topo.nodes {
+        assert_eq!(
+            node.parent_id, agents[&node.id].parent_id,
+            "{} must hang from its real parent",
+            node.id
+        );
+    }
+}
+
+/// Every hidden agent is counted once, on its nearest visible ancestor.
+fn assert_folded_decks_are_honest(agents: &BTreeMap<String, v1::Agent>, topo: &TreeTopology) {
+    let visible: std::collections::HashSet<&str> =
+        topo.nodes.iter().map(|n| n.id.as_str()).collect();
+    let mut expected: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (id, _) in agents
+        .iter()
+        .filter(|(id, _)| !visible.contains(id.as_str()))
+    {
+        let mut cur = agents[id].parent_id.as_deref();
+        while let Some(p) = cur {
+            if visible.contains(p) {
+                *expected.entry(p.to_owned()).or_default() += 1;
+                break;
+            }
+            cur = agents[p].parent_id.as_deref();
+        }
+    }
+    assert_eq!(topo.folded_deck_counts, expected);
 }
 
 fn percentile(sorted: &[Duration], pct: f64) -> Duration {
@@ -586,9 +633,10 @@ fn folded_deck_and_board_metrics_parity() {
     );
     assert_eq!(laptop_folded.total_agents, 126);
     assert_eq!(laptop_folded.nodes.len(), 8);
+    assert_folded_decks_are_honest(&agents, &laptop_folded);
     assert_eq!(
-        laptop_folded.folded_deck_counts.get("agent-client"),
-        Some(&118)
+        laptop_folded.folded_deck_counts.values().sum::<usize>(),
+        118
     );
     assert!(
         laptop_folded
@@ -614,10 +662,8 @@ fn folded_deck_and_board_metrics_parity() {
             .all(|n| !n.id.starts_with("agent-w")),
         "4K board must contain zero generic worker filler cards"
     );
-    assert_eq!(
-        wide_folded.folded_deck_counts.get("agent-client"),
-        Some(&114)
-    );
+    assert_folded_decks_are_honest(&agents, &wide_folded);
+    assert_eq!(wide_folded.folded_deck_counts.values().sum::<usize>(), 114);
 
     let expanded = build_topology(
         &agents,
@@ -729,6 +775,7 @@ fn curated_board_topologies_camera_framing_and_tray_clearance() {
     );
     assert_eq!(guided_topo.nodes.len(), 3);
     assert!(guided_topo.folded_deck_counts.is_empty());
+    assert_states_are_true(&agents, &guided_topo);
     let guided_layout = layout_tree(&guided_topo.nodes, TreeMetrics::GUIDED);
     assert_eq!(guided_layout.card("agent-coordinator").unwrap().depth, 0);
     assert_eq!(
@@ -737,20 +784,27 @@ fn curated_board_topologies_camera_framing_and_tray_clearance() {
     );
     assert_eq!(
         guided_layout.card("agent-location-stream").unwrap().state,
-        AgentState::Done
+        AgentState::NeedsYou
     );
-    assert_eq!(guided_layout.card("agent-map-view").unwrap().depth, 1);
+    assert_eq!(guided_layout.card("agent-quality").unwrap().depth, 1);
+    assert_eq!(
+        guided_layout.card("agent-quality").unwrap().state,
+        AgentState::Running
+    );
     let guided_cam = auto_fit_camera(guided_layout.world, &guided_rect, DensityMode::Guided);
-    let map_pos = guided_layout.card("agent-map-view").unwrap().rect;
-    let (_, map_y) = guided_cam.world_to_screen((map_pos.x, map_pos.y));
-    let map_bottom = map_y + map_pos.h * guided_cam.zoom;
+    let lowest = guided_layout
+        .cards
+        .iter()
+        .map(|c| c.rect.y + c.rect.h)
+        .fold(f32::MIN, f32::max);
+    let (_, lowest_bottom) = guided_cam.world_to_screen((0.0, lowest));
     let mm = minimap_rect(
         Rect::new(0.0, 0.0, guided_rect.panel_body.w, guided_rect.panel_body.h),
         &guided_rect,
     );
     assert!(
-        map_bottom < mm.y,
-        "Guided Map view bottom ({map_bottom}) must clear minimap top ({})",
+        lowest_bottom < mm.y,
+        "Guided lowest card bottom ({lowest_bottom}) must clear minimap top ({})",
         mm.y
     );
 
@@ -772,6 +826,8 @@ fn curated_board_topologies_camera_framing_and_tray_clearance() {
         dense_rect.mode,
         DensityMode::Dense,
     );
+    assert_states_are_true(&agents, &dense_topo);
+    assert_edges_are_real(&agents, &dense_topo);
     let dense_layout = layout_tree(&dense_topo.nodes, TreeMetrics::DENSE);
     assert_eq!(dense_layout.card("agent-coordinator").unwrap().depth, 0);
     assert_eq!(dense_layout.card("agent-location-stream").unwrap().depth, 1);
@@ -779,7 +835,7 @@ fn curated_board_topologies_camera_framing_and_tray_clearance() {
     assert_eq!(dense_layout.card("agent-pr-watch").unwrap().depth, 1);
     assert_eq!(dense_layout.card("agent-events").unwrap().depth, 2);
     assert_eq!(dense_layout.card("agent-map-view").unwrap().depth, 2);
-    assert_eq!(dense_layout.card("agent-replay-tests").unwrap().depth, 2);
+    assert_eq!(dense_layout.card("agent-replay-tests").unwrap().depth, 3);
     assert_eq!(dense_layout.card("agent-route-replay").unwrap().depth, 3);
     let dense_cam = auto_fit_camera(dense_layout.world, &dense_rect, DensityMode::Dense);
     for card in &dense_layout.cards {
@@ -801,17 +857,22 @@ fn curated_board_topologies_camera_framing_and_tray_clearance() {
             dense_rect.panel_body.h
         );
     }
+    let events_r = dense_layout.card("agent-events").unwrap().rect;
     let map_r = dense_layout.card("agent-map-view").unwrap().rect;
-    let replay_r = dense_layout.card("agent-replay-tests").unwrap().rect;
-    let (mx, my) = dense_cam.world_to_screen((map_r.x, map_r.y));
-    let map_screen = Rect::new(mx, my, map_r.w * dense_cam.zoom, map_r.h * dense_cam.zoom);
-    let (_, ry) = dense_cam.world_to_screen((replay_r.x, replay_r.y));
-    let tray = tray_geometry(map_screen, dense_rect.panel_body.h, dense_cam.zoom)
-        .expect("Map view tray visible at Dense zoom");
+    let (ex, ey) = dense_cam.world_to_screen((events_r.x, events_r.y));
+    let events_screen = Rect::new(
+        ex,
+        ey,
+        events_r.w * dense_cam.zoom,
+        events_r.h * dense_cam.zoom,
+    );
+    let (_, my) = dense_cam.world_to_screen((map_r.x, map_r.y));
+    let tray = tray_geometry(events_screen, dense_rect.panel_body.h, dense_cam.zoom)
+        .expect("Events tray visible at Dense zoom");
     assert!(!tray.flipped_above);
     assert!(
-        ry - tray.rect.bottom() >= 8.0,
-        "Map view tray bottom ({}) must clear Replay tests top ({ry}) by >= 8px",
+        my - tray.rect.bottom() >= 8.0,
+        "Events tray bottom ({}) must clear Map view top ({my}) by >= 8px",
         tray.rect.bottom()
     );
 
@@ -833,6 +894,8 @@ fn curated_board_topologies_camera_framing_and_tray_clearance() {
         wide_rect.mode,
         DensityMode::Dense,
     );
+    assert_states_are_true(&agents, &wide_topo);
+    assert_edges_are_real(&agents, &wide_topo);
     let wide_layout = layout_tree(&wide_topo.nodes, TreeMetrics::WIDE);
     assert_eq!(wide_layout.cards.len(), 12);
     assert_eq!(wide_layout.card("agent-coordinator").unwrap().depth, 0);
@@ -1328,5 +1391,71 @@ fn bench_120fps_tree_and_minimap() {
     assert_eq!(
         visited_2k, visited_4k,
         "offscreen branches must not increase per-frame visited primitives"
+    );
+}
+
+#[test]
+fn guided_focus_keeps_true_states_and_direct_children() {
+    let mut agents = make_atlas_126_agents();
+    let ids = guided_focus_ids(&agents, "agent-coordinator");
+    assert_eq!(
+        ids,
+        [
+            "agent-coordinator",
+            "agent-location-stream",
+            "agent-quality"
+        ]
+    );
+    for id in &ids[1..] {
+        assert_eq!(agents[id].parent_id.as_deref(), Some("agent-coordinator"));
+    }
+
+    agents.get_mut("agent-location-stream").unwrap().state = Some(v1::AgentState::Done as i32);
+    let ids = guided_focus_ids(&agents, "agent-coordinator");
+    assert_eq!(
+        ids,
+        [
+            "agent-coordinator",
+            "agent-quality",
+            "agent-location-stream"
+        ]
+    );
+    let topo = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        false,
+        None,
+        LayoutMode::Laptop,
+        DensityMode::Guided,
+    );
+    assert_states_are_true(&agents, &topo);
+}
+
+#[test]
+fn camera_writes_stay_inside_the_owning_view_state() {
+    let layout = compute_layout(
+        1100.0,
+        820.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let world = Rect::new(0.0, 0.0, 900.0, 600.0);
+    let main = TreeViewState::default();
+    let mut popout = TreeViewState::default();
+    let mut cam = effective_camera(&popout, &layout, DensityMode::Dense, world);
+    cam.zoom_at((100.0, 100.0), cam.zoom * 1.25);
+    write_camera(&mut popout, &layout, DensityMode::Dense, cam);
+    assert!(popout.camera_custom);
+    assert_eq!(main, TreeViewState::default());
+    let reread = effective_camera(&popout, &layout, DensityMode::Dense, world);
+    assert!((reread.zoom - cam.zoom).abs() < 1e-4);
+    assert!((reread.pan.0 - cam.pan.0).abs() < 1e-3 && (reread.pan.1 - cam.pan.1).abs() < 1e-3);
+    popout.reset_camera();
+    assert_eq!(
+        effective_camera(&popout, &layout, DensityMode::Dense, world),
+        effective_camera(&main, &layout, DensityMode::Dense, world)
     );
 }

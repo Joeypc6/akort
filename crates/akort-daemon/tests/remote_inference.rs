@@ -169,6 +169,10 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
     assert!(studio.read(|s| s.tables.handoffs.is_empty()));
 
     // Failback with a lost release acknowledgment releases the one lease idempotently.
+    local
+        .turn_boundary(&agent_id)
+        .await
+        .expect("turn boundary before failback");
     peer.drop_next_acks(1);
     let back = local
         .failback_from_remote(&agent_id, &peer)
@@ -261,17 +265,59 @@ async fn route_execution_mode_must_match_the_hosts() {
     assert_eq!(chain, 3, "rejected chains leave the committed chain intact");
 }
 
+async fn linked_studio(
+    dir: &TestDir,
+    clock: std::sync::Arc<akort_daemon::clock::ManualClock>,
+) -> std::sync::Arc<AkortDaemon> {
+    let studio = open_plain(dir, ids::ENV_STUDIO, clock);
+    let linked = studio
+        .submit(
+            &owner(),
+            v1::LinkEnvironmentRequest {
+                meta: meta(target(ids::ENV_STUDIO), 0),
+                route_ref: Some(v1::Ref {
+                    kind: "tailscale".into(),
+                    id: "local.tailnet.ts.net".into(),
+                    revision: 0,
+                    environment_id: ids::ENV_LOCAL.into(),
+                }),
+            },
+        )
+        .await
+        .expect("link origin");
+    assert_accepted(&linked);
+    studio
+}
+
+fn owner_epoch(daemon: &AkortDaemon) -> Option<(u64, String)> {
+    daemon.read(|s| akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE))
+}
+
 #[tokio::test]
 async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_claims() {
     let dir = TestDir::new("handoff-fence");
-    let daemon = open_seeded(&dir, clock());
+    let studio_dir = TestDir::new("handoff-studio");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+    let studio = linked_studio(&studio_dir, clock).await;
+    let peer = LoopbackPeer::new(studio.clone());
     let executor = CountingExecutor::default();
+    let to_studio = || v1::Target {
+        entity_id: Some(ids::ENV_STUDIO.into()),
+        ..mission(ids::MISSION_LIVE)
+    };
 
     let mission_rev = daemon.read(|s| {
         s.get::<v1::Mission>(ids::MISSION_LIVE)
             .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
             .expect("mission")
     });
+    assert!(
+        daemon
+            .read(|s| akort_daemon::remote::mission_checkpoint(s, ids::MISSION_LIVE))
+            .is_none(),
+        "a running mission has no checkpoint"
+    );
     let paused = daemon
         .submit(
             &owner(),
@@ -282,13 +328,42 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
         .await
         .expect("pause");
     assert_accepted(&paused);
+    let checkpoint = daemon
+        .read(|s| akort_daemon::remote::mission_checkpoint(s, ids::MISSION_LIVE))
+        .expect("pause records a checkpoint");
 
-    let checkpoint = v1::Ref {
+    // (a) A non-empty but unrecorded checkpoint is rejected by both steps.
+    let arbitrary = v1::Ref {
         kind: "checkpoints".into(),
         id: "ckpt-live-001".into(),
         revision: 1,
-        environment_id: ids::ENV_STUDIO.into(),
+        environment_id: ids::ENV_LOCAL.into(),
     };
+    let forged_prepare = daemon
+        .submit(
+            &owner(),
+            v1::PrepareTransferRequest {
+                meta: meta(to_studio(), 1),
+                transfer_ref: Some(arbitrary.clone()),
+            },
+        )
+        .await
+        .expect("forged prepare");
+    assert_rejected(&forged_prepare, v1::IssueCode::InvalidArgument);
+    let forged_handoff = daemon
+        .submit(
+            &owner(),
+            v1::HandoffMissionRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                destination_id: ids::ENV_STUDIO.into(),
+                checkpoint_ref: Some(arbitrary),
+                handoff_fence: 2,
+            },
+        )
+        .await
+        .expect("forged handoff");
+    assert_rejected(&forged_handoff, v1::IssueCode::InvalidArgument);
+
     let unprepared = daemon
         .submit(
             &owner(),
@@ -307,7 +382,7 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
         .submit(
             &owner(),
             v1::PrepareTransferRequest {
-                meta: meta(mission(ids::MISSION_LIVE), 1),
+                meta: meta(to_studio(), 1),
                 transfer_ref: Some(checkpoint.clone()),
             },
         )
@@ -320,24 +395,29 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
         Some(v1::HandoffState::Preparing as i32)
     );
 
-    let wrong_ckpt = daemon
+    // (b) Without the destination's acknowledgment the source is not retired.
+    let unacked = daemon
         .submit(
             &owner(),
             v1::HandoffMissionRequest {
                 meta: meta(mission(ids::MISSION_LIVE), 0),
                 destination_id: ids::ENV_STUDIO.into(),
-                checkpoint_ref: Some(v1::Ref {
-                    kind: "checkpoints".into(),
-                    id: "ckpt-mismatch".into(),
-                    revision: 1,
-                    environment_id: ids::ENV_STUDIO.into(),
-                }),
+                checkpoint_ref: Some(checkpoint.clone()),
                 handoff_fence: 2,
             },
         )
         .await
-        .expect("wrong checkpoint");
-    assert_rejected(&wrong_ckpt, v1::IssueCode::GateBlocked);
+        .expect("unacknowledged handoff");
+    assert_rejected(&unacked, v1::IssueCode::GateBlocked);
+    assert_eq!(
+        unacked
+            .issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| (b.kind.as_str(), b.id.as_str())),
+        Some((akort_daemon::remote::TRANSFER_ACK_KIND, handoff_id.as_str()))
+    );
+    assert_eq!(owner_epoch(&daemon), Some((1, ids::ENV_LOCAL.to_owned())));
 
     let bad_epoch_claim = daemon
         .apply_tool_proposal(
@@ -361,6 +441,23 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
     );
     assert_eq!(executor.0.load(Ordering::SeqCst), 0);
 
+    // The destination accepts over the authenticated peer transport, surviving a lost ack.
+    peer.drop_next_acks(1);
+    daemon
+        .confirm_transfer(&handoff_id, &peer)
+        .await
+        .expect("destination acknowledges");
+    assert_eq!(
+        count(
+            &studio,
+            &format!(
+                "SELECT COUNT(*) FROM entities WHERE kind = 'host_receipts' AND id = 'env-local:transfer:{handoff_id}'"
+            )
+        ),
+        1
+    );
+
+    // (c) Verified checkpoint plus acknowledgment advances the epoch.
     let handed = daemon
         .submit(
             &owner(),
@@ -374,10 +471,7 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
         .await
         .expect("handoff");
     assert_accepted(&handed);
-    assert_eq!(
-        daemon.read(|s| akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE)),
-        Some((2, ids::ENV_STUDIO.to_owned()))
-    );
+    assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
     assert_eq!(
         daemon.read(|s| s.get::<v1::Handoff>(&handoff_id).and_then(|h| h.state)),
         Some(v1::HandoffState::Fenced as i32)
@@ -404,4 +498,97 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
             .contains("ISSUE_CODE_REVISION_CONFLICT")
     );
     assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn superseded_reservation_keeps_blocking_its_original_account_until_released() {
+    let local_dir = TestDir::new("res-origin");
+    let studio_dir = TestDir::new("res-studio");
+    let clock = clock();
+    let local = open_seeded(&local_dir, clock.clone());
+    install_probe_policy(&local).await;
+    let studio = linked_studio(&studio_dir, clock).await;
+    let agent_id = spawn_researcher(&local).await;
+
+    // Every acknowledgment is lost: the reservation stays unresolved on the remote account.
+    let peer = LoopbackPeer::new(studio.clone());
+    peer.drop_next_acks(3);
+    let held = local
+        .fallback_to_remote_inference(&agent_id, 3, Some(v1::ErrorClass::ProviderOutage), &peer)
+        .await
+        .expect_err("reservation held for reconciliation");
+    assert_eq!(held.code(), tonic::Code::Unavailable);
+    let remote_pin = local
+        .read(|s| s.get::<v1::Pin>(&agent_id).cloned())
+        .expect("remote pin");
+    let account = remote_pin.account_key.clone();
+    let harness = remote_pin
+        .route
+        .as_ref()
+        .expect("route")
+        .harness_key
+        .clone();
+
+    // Removing the pin must not drop the reservation from its original account's detachment gate.
+    let stopped = local
+        .submit(
+            &owner(),
+            v1::StopAgentRequest {
+                meta: meta(entity(&agent_id), 0),
+                turn_id: String::new(),
+            },
+        )
+        .await
+        .expect("stop");
+    assert_accepted(&stopped);
+    assert!(local.read(|s| s.get::<v1::Pin>(&agent_id).is_none()));
+    let status = || {
+        local.read(|s| {
+            s.get::<v1::Account>(&account)
+                .map(|a| (a.status, a.pending_status))
+                .expect("account")
+        })
+    };
+    let keep = local
+        .submit(
+            &owner(),
+            v1::SetAccountStatusRequest {
+                harness_id: harness,
+                account_id: account.clone(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+                idempotency_key: rid(),
+            },
+        )
+        .await
+        .expect("keep pins disconnect");
+    assert_accepted(&keep);
+    assert_eq!(
+        status(),
+        (
+            Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32),
+            Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+        ),
+        "the unresolved reservation still holds its original account"
+    );
+
+    local
+        .release_inference_reservation(&agent_id, remote_pin.generation, &peer)
+        .await
+        .expect("release superseded reservation");
+    assert_eq!(
+        status(),
+        (
+            Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+            None
+        )
+    );
+    assert_eq!(
+        count(
+            &studio,
+            "SELECT COUNT(*) FROM inference_slot_leases WHERE state = 'released'"
+        ),
+        1
+    );
+    assert!(local.read(|s| s.internal.inference_reservations.is_empty()));
 }

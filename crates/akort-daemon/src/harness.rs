@@ -179,6 +179,7 @@ pub(crate) fn discover_models(tx: &mut Tx, request: &v1::DiscoverModelsRequest) 
             tx.request_id.unwrap_or_default()
         ),
         "discover_models",
+        ("harnesses", &harness_key),
         Vec::new(),
     );
     Ok(Accepted::intent(

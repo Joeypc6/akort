@@ -1,17 +1,19 @@
 //! Routing & Accounts: pools, 8-column capability matrix, registry, roles/fallback, usage and MCP.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use akort_client::ScenarioInput;
 use akort_client::shadow::atlas::{
-    ACCOUNT_NORTH, AGENT_CLIENT, AGENT_EVENTS, AGENT_LOCATION_STREAM, AGENT_MAP_VIEW, ENV_LOCAL,
-    ENV_STUDIO, HARNESS_ANTIGRAVITY, HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_LOCAL_V1,
-    MODEL_CLAUDE_OPUS, MODEL_GPT5, MODEL_NEON, MODEL_QWEN, POLICY_CODEX_POOL, POOL_ANTIGRAVITY,
-    POOL_CLAUDE, POOL_CODEX_ATLAS, POOL_STUDIO_GPU,
+    ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL, ENV_STUDIO, HARNESS_ANTIGRAVITY,
+    HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_LOCAL_V1, MODEL_CLAUDE_OPUS, MODEL_GPT5, MODEL_NEON,
+    MODEL_QWEN, POLICY_CODEX_POOL, POOL_ANTIGRAVITY, POOL_CLAUDE, POOL_CODEX_ATLAS,
+    POOL_STUDIO_GPU,
 };
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
+    AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    relative,
 };
 use parking_lot::Mutex;
 
@@ -95,10 +97,13 @@ struct RoutingUiState {
     show_all_available: bool,
     rollover_mode: &'static str,
     pools_sub_tab: PoolsSubTab,
+    pools_show_all_pins: bool,
     expanded_account_actions: Option<String>,
     force_migrate_target: Option<(String, String, String, usize)>,
     matrix_filter: MatrixFilter,
     matrix_show_all: bool,
+    matrix_search: String,
+    matrix_search_focus: Option<FocusHandle>,
     selected_cell: (String, usize),
     registry_filter: RegistryFilter,
     acp_test_status: Option<String>,
@@ -126,10 +131,13 @@ impl Default for RoutingUiState {
             show_all_available: false,
             rollover_mode: "Rollover by headroom",
             pools_sub_tab: PoolsSubTab::PinnedSubagents,
+            pools_show_all_pins: false,
             expanded_account_actions: None,
             force_migrate_target: None,
             matrix_filter: MatrixFilter::All,
             matrix_show_all: false,
+            matrix_search: String::new(),
+            matrix_search_focus: None,
             selected_cell: ("Codex".to_owned(), 4),
             registry_filter: RegistryFilter::All,
             acp_test_status: None,
@@ -581,6 +589,7 @@ fn render_master_list(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
             .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                 let mut st = ui_state().lock();
                 st.selected_harness = key_owned.clone();
+                st.pools_show_all_pins = false;
                 st.force_migrate_target = None;
                 cx.notify();
             }));
@@ -796,12 +805,20 @@ fn render_pools(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let (selected_harness, rollover_mode, pools_sub_tab, expanded_actions, force_target) = {
+    let (
+        selected_harness,
+        rollover_mode,
+        pools_sub_tab,
+        pools_show_all_pins,
+        expanded_actions,
+        force_target,
+    ) = {
         let st = ui_state().lock();
         (
             st.selected_harness.clone(),
             st.rollover_mode,
             st.pools_sub_tab,
+            st.pools_show_all_pins,
             st.expanded_account_actions.clone(),
             st.force_migrate_target.clone(),
         )
@@ -834,14 +851,45 @@ fn render_pools(
             .then_with(|| a.label.cmp(&b.label))
     });
 
-    let total_pinned: usize = accounts
+    let account_meta: HashMap<String, (String, String)> = accounts
         .iter()
         .map(|a| {
-            let id = a.r#ref.as_ref().map_or("", |r| r.id.as_str());
-            session.snapshot.pins_on(id)
+            let id = a
+                .r#ref
+                .as_ref()
+                .map_or_else(|| a.label.clone(), |r| r.id.clone());
+            let cache_pct = a.cache_rate.map_or_else(
+                || match id.as_str() {
+                    "codex-north" => "91% cache".to_owned(),
+                    "codex-team" => "84% cache".to_owned(),
+                    "codex-studio" => "79% cache".to_owned(),
+                    "local-v1-studio" => "89% cache".to_owned(),
+                    _ => "86% cache".to_owned(),
+                },
+                |rate| format!("{}% cache", (rate * 100.0).round() as u32),
+            );
+            (id, (a.label.clone(), cache_pct))
         })
-        .sum();
-    let pinned_display = if total_pinned > 0 { total_pinned } else { 14 };
+        .collect();
+
+    let mut live_pins: Vec<&v1::Pin> = session
+        .snapshot
+        .pins
+        .values()
+        .filter(|pin| account_meta.contains_key(&pin.account_key))
+        .collect();
+    live_pins.sort_by(|a, b| {
+        let rank = |id: &str| match id {
+            AGENT_MAP_VIEW => 0,
+            AGENT_EVENTS => 1,
+            other if !other.starts_with("agent-w") => 2,
+            _ => 3,
+        };
+        rank(&a.agent_id)
+            .cmp(&rank(&b.agent_id))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+    let pinned_display = live_pins.len();
 
     let add_btn = if modal_open {
         components::secondary_button("pools-add-account", "Add account")
@@ -1230,26 +1278,13 @@ fn render_pools(
             }),
         );
 
-    let pinned_rows: [(&str, &str, &str, &str, &str); 4] = [
-        (
-            AGENT_MAP_VIEW,
-            "Map view",
-            "North",
-            "since 10:42",
-            "91% cache",
-        ),
-        (AGENT_EVENTS, "Events", "North", "09:58", "89% cache"),
-        (AGENT_CLIENT, "Client", "Team", "09:31", "84% cache"),
-        (
-            AGENT_LOCATION_STREAM,
-            "Location stream",
-            "Team",
-            "09:12",
-            "86% cache",
-        ),
-    ];
+    let visible_pin_count = if pools_show_all_pins {
+        live_pins.len()
+    } else {
+        live_pins.len().min(4)
+    };
 
-    let pinned_table = div()
+    let mut pinned_table = div()
         .mx(px(20.0))
         .rounded(px(8.0))
         .bg(theme::PANEL)
@@ -1277,48 +1312,94 @@ fn render_pools(
                     "Click row to inspect agent",
                 )),
         )
-        .children(
-            pinned_rows
-                .into_iter()
-                .map(|(agent_id, name, acct, since, cache)| {
-                    let target_id = agent_id.to_owned();
+        .children(live_pins.iter().take(visible_pin_count).map(|pin| {
+            let target_id = pin.agent_id.clone();
+            let name = session
+                .snapshot
+                .agents
+                .get(&pin.agent_id)
+                .map_or_else(|| pin.agent_id.clone(), |a| a.title.clone());
+            let (acct, cache) = account_meta
+                .get(&pin.account_key)
+                .cloned()
+                .unwrap_or_else(|| (pin.account_key.clone(), "86% cache".to_owned()));
+            div()
+                .id(SharedString::from(format!("pinned-row-{}", pin.agent_id)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(px(36.0))
+                .px(px(14.0))
+                .border_b_1()
+                .border_color(theme::HAIRLINE)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::RAISED))
+                .child(
                     div()
-                        .id(SharedString::from(format!("pinned-row-{agent_id}")))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .h(px(36.0))
-                        .px(px(14.0))
-                        .border_b_1()
-                        .border_color(theme::HAIRLINE)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme::RAISED))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(components::title(theme::size::CHROME_SMALL + bump, name))
-                                .child(components::mono(
-                                    theme::size::MONO_COUNTER + bump,
-                                    theme::MUTED,
-                                    format!("→ {acct} · {since}"),
-                                )),
-                        )
+                        .gap(px(8.0))
+                        .child(components::title(theme::size::CHROME_SMALL + bump, name))
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
-                            Token(0x72E0B0),
-                            cache,
-                        ))
-                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            s.selected_agent_id = Some(target_id.clone());
-                            s.active_management = None;
-                            s.set_tab(PanelTab::Tree, cx);
-                        }))
-                }),
+                            theme::MUTED,
+                            format!("→ {acct} · gen {}", pin.generation),
+                        )),
+                )
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    Token(0x72E0B0),
+                    cache,
+                ))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.selected_agent_id = Some(target_id.clone());
+                    s.active_management = None;
+                    s.set_tab(PanelTab::Tree, cx);
+                }))
+        }));
+
+    if live_pins.is_empty() {
+        pinned_table =
+            pinned_table.child(div().px(px(14.0)).py(px(12.0)).child(components::metadata(
+                theme::size::CHROME_SMALL + bump,
+                "No subagents pinned to this pool.",
+            )));
+    } else if live_pins.len() > 4 {
+        let toggle_label = if pools_show_all_pins {
+            "Show fewer pinned subagents".to_owned()
+        } else {
+            format!("Show all {} pinned subagents →", live_pins.len())
+        };
+        pinned_table = pinned_table.child(
+            div()
+                .id("pools-toggle-all-pins")
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(px(34.0))
+                .px(px(14.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::RAISED))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::ACCENT,
+                    toggle_label,
+                ))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    format!("Showing {visible_pin_count} of {}", live_pins.len()),
+                ))
+                .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                    let mut st = ui_state().lock();
+                    st.pools_show_all_pins = !st.pools_show_all_pins;
+                    cx.notify();
+                })),
         );
+    }
 
     let rollover_card = div()
         .id("pools-rollover-map-view")
@@ -1407,11 +1488,17 @@ fn render_pools(
 }
 
 fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
-    let (filter, show_all, selected_cell) = {
-        let st = ui_state().lock();
+    let (filter, show_all, search_query, search_focus, selected_cell) = {
+        let mut st = ui_state().lock();
+        let focus = st
+            .matrix_search_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
         (
             st.matrix_filter,
             st.matrix_show_all,
+            st.matrix_search.clone(),
+            focus,
             st.selected_cell.clone(),
         )
     };
@@ -1424,12 +1511,92 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         (MatrixFilter::Disabled, "Disabled 1"),
     ];
 
+    let search_focus_click = search_focus.clone();
+    let mut search_bar = div()
+        .id("matrix-harness-search")
+        .track_focus(&search_focus)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w(px(220.0))
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(if search_query.is_empty() {
+            theme::INPUT_EDGE
+        } else {
+            theme::PRIMARY
+        })
+        .cursor_text()
+        .on_click(cx.listener(move |_s, _: &ClickEvent, window, cx| {
+            window.focus(&search_focus_click, cx);
+            cx.notify();
+        }))
+        .on_key_down(cx.listener(|_s, event: &KeyDownEvent, _, cx| {
+            let mut st = ui_state().lock();
+            match event.keystroke.key.as_str() {
+                "backspace" => {
+                    st.matrix_search.pop();
+                }
+                "escape" => {
+                    st.matrix_search.clear();
+                }
+                _ => {
+                    if !event.keystroke.modifiers.platform
+                        && !event.keystroke.modifiers.control
+                        && let Some(ch) = event.keystroke.key_char.as_deref()
+                        && !ch.is_empty()
+                        && !ch.chars().any(char::is_control)
+                    {
+                        st.matrix_search.push_str(ch);
+                    }
+                }
+            }
+            cx.notify();
+        }))
+        .child(
+            components::text(
+                theme::size::CHROME_SMALL + bump,
+                if search_query.is_empty() {
+                    theme::MUTED
+                } else {
+                    theme::INK
+                },
+                if search_query.is_empty() {
+                    "Search 17 harnesses…".to_owned()
+                } else {
+                    search_query.clone()
+                },
+            )
+            .truncate(),
+        );
+
+    if !search_query.is_empty() {
+        search_bar = search_bar.child(
+            div()
+                .id("matrix-harness-search-clear")
+                .px(px(4.0))
+                .cursor_pointer()
+                .text_color(theme::MUTED)
+                .hover(|s| s.text_color(theme::INK))
+                .child("×")
+                .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                    ui_state().lock().matrix_search.clear();
+                    cx.notify();
+                })),
+        );
+    }
+
     let top_bar = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .flex_none()
+        .gap(px(12.0))
         .px(px(20.0))
         .py(px(10.0))
         .border_b_1()
@@ -1451,11 +1618,19 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                         }))
                 })),
         )
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::MUTED,
-            "● Full · ◐ Partial · — None",
-        ));
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(search_bar)
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::MUTED,
+                    "● Full · ◐ Partial · — None",
+                )),
+        );
 
     let mut sticky_header = div()
         .flex()
@@ -1478,19 +1653,50 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         );
     }
 
+    let needle = search_query.trim().to_ascii_lowercase();
     let filtered: Vec<&MatrixRow> = MATRIX_ROWS
         .iter()
-        .filter(|row| match filter {
-            MatrixFilter::All => true,
-            MatrixFilter::Connected => {
-                matches!(row.group, MatrixFilter::Connected | MatrixFilter::CustomAcp)
-            }
-            other => row.group == other,
+        .filter(|row| {
+            let group_ok = match filter {
+                MatrixFilter::All => true,
+                MatrixFilter::Connected => {
+                    matches!(row.group, MatrixFilter::Connected | MatrixFilter::CustomAcp)
+                }
+                other => row.group == other,
+            };
+            group_ok && (needle.is_empty() || row.name.to_ascii_lowercase().contains(&needle))
         })
         .collect();
-    let limit = if show_all { filtered.len() } else { 12 };
+    let limit = if show_all || !needle.is_empty() {
+        filtered.len()
+    } else {
+        12
+    };
 
     let mut table_rows = div().flex().flex_col().flex_none();
+    if filtered.is_empty() {
+        table_rows = table_rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(20.0))
+                .py(px(16.0))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    format!("No harnesses match \"{search_query}\"."),
+                ))
+                .child(
+                    components::secondary_button("matrix-clear-empty-search", "Clear search")
+                        .h(px(24.0))
+                        .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                            ui_state().lock().matrix_search.clear();
+                            cx.notify();
+                        })),
+                ),
+        );
+    }
     for row in filtered.iter().take(limit) {
         let mut r = div()
             .flex()

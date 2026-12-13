@@ -176,6 +176,7 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
         MissionMeta {
             owner_epoch: 1,
             owner_environment_id: env,
+            checkpoint: None,
         },
     );
     let mission = v1::Mission {
@@ -247,7 +248,9 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     if busy || backlog {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let body_bytes = crate::staging::read_sealed(tx, &message, v1::StagePurpose::MessageBody)?;
+    let consumer = target(&request.meta)?.clone();
+    let body_bytes =
+        crate::staging::read_sealed(tx, &message, v1::StagePurpose::MessageBody, &consumer)?;
     let full_text = String::from_utf8(body_bytes).map_err(|_| invalid())?;
     let (text, continuation_ref) = if full_text.len() > MAX_INLINE_EXCERPT {
         (
@@ -284,6 +287,7 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     tx.put(item);
     if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
         meta.turn_id = turn_id;
+        meta.turn_settled = false;
     }
     let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
@@ -585,6 +589,7 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
     if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
         meta.explicit_stop = false;
         meta.recovery_paused = false;
+        meta.turn_settled = false;
     }
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(rev, agent.r#ref))
@@ -621,6 +626,15 @@ fn set_pause(tx: &mut Tx, meta_field: &Option<v1::CommandMeta>, pause: bool) -> 
     let rev = bump(&mut mission.r#ref);
     let result = mission.r#ref.clone();
     tx.put(mission);
+    if let Some(owner) = tx.internal().missions.get_mut(&mission_id) {
+        let owner_epoch = owner.owner_epoch;
+        owner.checkpoint =
+            (next == v1::PausePhase::Paused).then(|| crate::state::MissionCheckpoint {
+                checkpoint_id: format!("ckpt-{mission_id}-{rev}"),
+                mission_revision: rev,
+                owner_epoch,
+            });
+    }
     Ok(Accepted::completed(rev, result))
 }
 

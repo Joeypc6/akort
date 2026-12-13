@@ -39,8 +39,14 @@ impl Live {
     async fn start() -> Self {
         let dir = std::env::temp_dir().join(format!("akort-seam-{}", uuid::Uuid::now_v7()));
         let clock = Arc::new(ManualClock::new(epoch_time()));
-        let daemon = AkortDaemon::open(DaemonConfig::new(&dir).with_clock(clock).with_atlas_seed())
-            .expect("open seeded daemon");
+        // The loopback client authenticates as the same device its store stamps on every command.
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(clock)
+                .with_atlas_seed()
+                .with_trusted_local_device(Some(common::DEVICE.to_owned())),
+        )
+        .expect("open seeded daemon");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind loopback");
@@ -507,7 +513,7 @@ async fn bootstrap_tree_harnesses_and_pools_match() {
     let seen = parity(bootstrap).await;
     assert_eq!(seen.connection, ConnectionState::Live);
     assert_eq!(seen.missions.len(), 4);
-    assert_eq!(seen.leads.len(), 11);
+    assert_eq!(seen.leads.len(), 7);
     assert_eq!(seen.pins, (8, 6, 2));
     assert_eq!(seen.untriaged_map_view.len(), 2);
     assert_eq!(seen.queue, ["queue-001", "queue-002"]);
@@ -1264,4 +1270,89 @@ async fn staged_fallback_policy_and_send_body_match() {
         seen.transcript_texts,
         ["Verify staged transcript body text"]
     );
+}
+
+#[tokio::test]
+async fn store_compact_plan_stages_selections_over_the_inline_limit() {
+    let b = backend(Kind::Grpc).await;
+    let Driver::Live(live) = &b.driver else {
+        unreachable!("gRPC backend")
+    };
+    let daemon = live.daemon.clone();
+    let total = akort_client::INLINE_COMPACT_SELECTION + 88;
+    let lanes: Vec<String> = (0..total).map(|i| format!("bulk-{i:05}")).collect();
+    let seeded = lanes.clone();
+    daemon
+        .host(move |tx| {
+            for id in seeded {
+                tx.internal().nodes.insert(
+                    id.clone(),
+                    akort_daemon::state::NodeMeta {
+                        mission_id: MISSION_LIVE.into(),
+                        done: true,
+                        repo_id: "atlas-app".into(),
+                        attestation: None,
+                    },
+                );
+                tx.put(v1::PlanNode {
+                    id,
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    revision: 1,
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("seed lanes");
+    let staged_selections = || {
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .query_ledger(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM staged_batches WHERE purpose = ?1",
+                        [v1::StagePurpose::PlanCompactSelection as i32],
+                        |row| row.get::<_, i64>(0),
+                    )?)
+                })
+                .await
+                .expect("count staged selections")
+        }
+    };
+    let precondition = |id: &String| v1::NodeRevisionPrecondition {
+        node_id: id.clone(),
+        expected_revision: 1,
+    };
+
+    let small = within(b.store.compact_plan(
+        "milestone-small",
+        lanes[..2].iter().map(precondition).collect(),
+    ))
+    .await
+    .expect("inline compact");
+    assert_ne!(phase(&small), v1::ReceiptPhase::Rejected);
+    assert_eq!(staged_selections().await, 0, "small selections stay inline");
+
+    let large = within(b.store.compact_plan(
+        "milestone-large",
+        lanes[2..].iter().map(precondition).collect(),
+    ))
+    .await
+    .expect("staged compact");
+    assert_ne!(phase(&large), v1::ReceiptPhase::Rejected, "{large:?}");
+    assert_eq!(staged_selections().await, 1, "large selections are staged");
+    let archived = daemon
+        .query_ledger(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM archived_plan_nodes WHERE milestone_id = 'milestone-large'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .await
+        .expect("archived");
+    assert_eq!(archived as usize, total - 2);
+    b.close();
 }

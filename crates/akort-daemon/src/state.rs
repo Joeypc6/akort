@@ -135,6 +135,9 @@ pub struct AgentMeta {
     pub reconnect_attempts: u32,
     /// Spawn order among the agent's depth peers; subtree pages sort by (depth, ordinal).
     pub ordinal: u64,
+    /// True only once `turn_boundary` affirmatively recorded the end of `turn_id`.
+    #[serde(default)]
+    pub turn_settled: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +172,16 @@ pub struct AccountMeta {
 pub struct MissionMeta {
     pub owner_epoch: u64,
     pub owner_environment_id: String,
+    /// Recorded when the tree reaches `Paused`; cleared when it runs again.
+    #[serde(default)]
+    pub checkpoint: Option<MissionCheckpoint>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionCheckpoint {
+    pub checkpoint_id: String,
+    pub mission_revision: u64,
+    pub owner_epoch: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,7 +206,34 @@ pub struct InternalState {
     pub resources: BTreeMap<String, ResourceMeta>,
     pub pairing_codes: BTreeMap<String, PairingCode>,
     #[serde(default)]
-    pub staged_owners: BTreeMap<String, String>,
+    pub staged_bindings: BTreeMap<String, StagedBinding>,
+    /// Device ID to the SHA-256 hex digest of its paired credential.
+    #[serde(default)]
+    pub device_credentials: BTreeMap<String, String>,
+    /// Unresolved remote inference reservations keyed by their reservation intent key.
+    #[serde(default)]
+    pub inference_reservations: BTreeMap<String, InferenceReservation>,
+    /// Handoff ID to the destination environment that acknowledged the prepared transfer.
+    #[serde(default)]
+    pub transfer_acks: BTreeMap<String, String>,
+}
+
+/// Who may consume a staged batch, fixed when its first chunk is admitted.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedBinding {
+    pub principal_id: String,
+    pub environment_id: String,
+    pub target_key: String,
+}
+
+/// One remote inference reservation, bound to the account and pin generation that made it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InferenceReservation {
+    pub agent_id: String,
+    pub turn_id: String,
+    pub account_key: String,
+    pub pin_generation: u64,
+    pub lease_id: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

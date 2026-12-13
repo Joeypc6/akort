@@ -20,6 +20,9 @@ use crate::state::{
 use crate::storage::Tx;
 
 pub mod ids {
+    pub const DEVICE_PHONE: &str = "device-phone";
+    /// Paired credential of `device-phone`; every seeded device's is `atlas-credential-<device id>`.
+    pub const DEVICE_PHONE_CREDENTIAL: &str = "atlas-credential-device-phone";
     pub const ENV_LOCAL: &str = "env-local";
     pub const ENV_STUDIO: &str = "env-studio";
     pub const ENV_LAB: &str = "env-lab";
@@ -299,6 +302,10 @@ fn seed_environments(tx: &mut Tx) {
             last_seen: Some(ts(epoch_time())),
             revoked: false,
         });
+        let credential = crate::daemon::credential_digest(&format!("atlas-credential-{id}"));
+        tx.internal()
+            .device_credentials
+            .insert(id.to_owned(), credential);
     }
     tx.internal().resources.insert(
         INFERENCE_SLOT_RESOURCE.to_owned(),
@@ -355,24 +362,46 @@ fn seed_projects_and_agents(tx: &mut Tx) {
         ),
         lead(AGENT_CLIENT, "Client", "lead", Waiting, 2, ENV_LOCAL),
         lead(AGENT_PR_WATCH, "PR watch", "watcher", Waiting, 3, ENV_LOCAL),
-        lead(AGENT_EVENTS, "Events", "lead", Running, 4, ENV_LOCAL),
-        lead(AGENT_MAP_VIEW, "Map view", "lead", Running, 5, ENV_LOCAL),
-        lead(
-            AGENT_REPLAY_TESTS,
-            "Replay tests",
-            "lead",
-            Queued,
-            6,
-            ENV_STUDIO,
-        ),
-        lead(
-            AGENT_ROUTE_REPLAY,
-            "Route replay",
-            "reviewer",
-            Done,
-            7,
-            ENV_LOCAL,
-        ),
+        AgentSeed {
+            id: AGENT_EVENTS,
+            parent: Some(AGENT_LOCATION_STREAM),
+            title: "Events",
+            role: "lead",
+            state: Running,
+            mission: live,
+            ordinal: 1,
+            env: ENV_LOCAL,
+        },
+        AgentSeed {
+            id: AGENT_MAP_VIEW,
+            parent: Some(AGENT_CLIENT),
+            title: "Map view",
+            role: "lead",
+            state: Running,
+            mission: live,
+            ordinal: 2,
+            env: ENV_LOCAL,
+        },
+        AgentSeed {
+            id: AGENT_REPLAY_TESTS,
+            parent: Some(AGENT_EVENTS),
+            title: "Replay tests",
+            role: "lead",
+            state: Queued,
+            mission: live,
+            ordinal: 1,
+            env: ENV_STUDIO,
+        },
+        AgentSeed {
+            id: AGENT_ROUTE_REPLAY,
+            parent: Some(AGENT_MAP_VIEW),
+            title: "Route replay",
+            role: "reviewer",
+            state: Done,
+            mission: live,
+            ordinal: 2,
+            env: ENV_LOCAL,
+        },
         lead(AGENT_QUALITY, "Quality", "lead", Running, 8, ENV_LOCAL),
         lead("agent-geo-fence", "Geo fence", "lead", Done, 9, ENV_LOCAL),
         lead(
@@ -398,27 +427,27 @@ fn seed_projects_and_agents(tx: &mut Tx) {
             role: "worker",
             state: Running,
             mission: live,
-            ordinal: 1,
+            ordinal: 3,
             env: ENV_LOCAL,
         },
         AgentSeed {
             id: AGENT_ANDROID_TESTS,
-            parent: Some(AGENT_QUALITY),
+            parent: Some(AGENT_OFFLINE_SUITE),
             title: "Android tests",
             role: "worker",
-            state: Running,
+            state: Done,
             mission: live,
-            ordinal: 2,
+            ordinal: 3,
             env: ENV_STUDIO,
         },
         AgentSeed {
             id: AGENT_IOS_TESTS,
-            parent: Some(AGENT_QUALITY),
+            parent: Some(AGENT_OFFLINE_SUITE),
             title: "iOS tests",
             role: "worker",
-            state: Waiting,
+            state: Running,
             mission: live,
-            ordinal: 3,
+            ordinal: 4,
             env: ENV_LOCAL,
         },
         AgentSeed {
@@ -516,7 +545,7 @@ fn seed_projects_and_agents(tx: &mut Tx) {
         let id = format!("agent-w{index:03}");
         let state = match index {
             1..=13 => Running,
-            14..=15 => Waiting,
+            14..=16 => Waiting,
             _ => Done,
         };
         agent(
@@ -601,6 +630,7 @@ fn seed_missions(tx: &mut Tx) {
             MissionMeta {
                 owner_epoch: 1,
                 owner_environment_id: owner_env.to_owned(),
+                checkpoint: None,
             },
         );
     }

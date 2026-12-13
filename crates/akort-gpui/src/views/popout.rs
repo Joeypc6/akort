@@ -1,10 +1,11 @@
 //! Pop-out window: one surface of the shared session in its own OS window; closing it never stops work.
 
 use akort_client::shadow::atlas::{ENV_LOCAL, PROJECT_ATLAS, PROJECT_BEACON};
+use akort_client::{Collection, InterestSpec};
 use gpui::{
-    AnyElement, ClickEvent, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, px,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, FocusHandle, FontWeight,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 
 use crate::brand;
@@ -12,34 +13,29 @@ use crate::components;
 use crate::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
 use crate::session::{DesktopSession, PanelTab, PopoutSurface, WindowKey};
 use crate::theme;
+use crate::v1;
+use crate::views::tree::{TreeCache, TreeInteractionTarget, TreeViewState};
 use crate::views::{coordinator, grid, placed, plan, prs, tree};
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PopoutCamera {
-    pub zoom: f32,
-    pub pan: (f32, f32),
-}
-
-impl Default for PopoutCamera {
-    fn default() -> Self {
-        Self {
-            zoom: 1.0,
-            pan: (0.0, 0.0),
-        }
-    }
+/// Window-local tree state; only this pop-out's handlers mutate it.
+#[derive(Debug, Default)]
+pub struct PopoutLocalState {
+    pub mission_id: String,
+    pub tree: TreeViewState,
+    pub cache: TreeCache,
 }
 
 pub struct PopoutView {
     session: Entity<DesktopSession>,
     key: WindowKey,
-    camera: PopoutCamera,
-    selected_agent_id: Option<String>,
-    scroll: (f32, f32),
+    local: Entity<PopoutLocalState>,
     focus: FocusHandle,
     _observe: Subscription,
+    _observe_local: Subscription,
 }
 
 impl PopoutView {
+    /// Opens a per-window agents interest for `key.mission_id` and closes it when this view is released.
     pub fn new(
         session: Entity<DesktopSession>,
         key: WindowKey,
@@ -47,18 +43,49 @@ impl PopoutView {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&session, |_, _, cx| cx.notify());
+        let local = cx.new(|_| PopoutLocalState {
+            mission_id: key.mission_id.clone(),
+            tree: TreeViewState {
+                selected_agent_id: matches!(key.surface, PopoutSurface::Agent)
+                    .then(|| key.target_id.clone()),
+                ..TreeViewState::default()
+            },
+            cache: TreeCache::default(),
+        });
+        let observe_local = cx.observe(&local, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let selected_agent_id =
-            matches!(key.surface, PopoutSurface::Agent).then(|| key.target_id.clone());
+
+        let store = session.read(cx).store.clone();
+        let interest_id = popout_interest_id(&key);
+        let root_id = session
+            .read(cx)
+            .snapshot
+            .missions
+            .get(&key.mission_id)
+            .map(|m| m.root_id.clone())
+            .unwrap_or_default();
+        store.open_interest(InterestSpec {
+            interest_id: interest_id.clone(),
+            collection: Collection::Agents,
+            target: v1::Target {
+                mission_id: Some(key.mission_id.clone()),
+                entity_id: (!root_id.is_empty()).then_some(root_id),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 200,
+        });
+        cx.on_release(move |_, _| store.close_interest(&interest_id))
+            .detach();
+
         Self {
             session,
             key,
-            camera: PopoutCamera::default(),
-            selected_agent_id,
-            scroll: (0.0, 0.0),
+            local,
             focus,
             _observe: observe,
+            _observe_local: observe_local,
         }
     }
 
@@ -66,17 +93,13 @@ impl PopoutView {
         &self.key
     }
 
-    pub fn camera(&self) -> PopoutCamera {
-        self.camera
+    pub fn local_state(&self) -> &Entity<PopoutLocalState> {
+        &self.local
     }
+}
 
-    pub fn selected_agent_id(&self) -> Option<&str> {
-        self.selected_agent_id.as_deref()
-    }
-
-    pub fn scroll(&self) -> (f32, f32) {
-        self.scroll
-    }
+pub fn popout_interest_id(key: &WindowKey) -> String {
+    format!("popout-{}-tree", key.interest_suffix())
 }
 
 impl Render for PopoutView {
@@ -93,20 +116,10 @@ impl Render for PopoutView {
 
         let key = self.key.clone();
         let key_for_keys = key.clone();
-        let camera = self.camera;
-        let selected_agent_id = self.selected_agent_id.clone();
-        let scroll = self.scroll;
+        let local = self.local.clone();
         let body = self.session.update(cx, |session, cx| {
             let chrome = render_popout_chrome(session, &key, &layout, cx);
-            let surface = render_surface_bound(
-                session,
-                &key,
-                &layout,
-                camera,
-                selected_agent_id.as_deref(),
-                scroll,
-                cx,
-            );
+            let surface = render_surface(session, &key, &layout, &local, cx);
             div()
                 .relative()
                 .size_full()
@@ -230,18 +243,21 @@ fn popout_breadcrumb(session: &DesktopSession, key: &WindowKey) -> String {
     format!("{project_name} · {mission_title} · {target} · {machine}")
 }
 
-/// Renders the pop-out's surface into `layout.panel`, strictly bound to `key` and local state.
-pub fn render_surface(
-    session: &DesktopSession,
+/// Renders the pop-out's surface into `layout.panel`, bound to `key` and this window's local state.
+fn render_surface(
+    session: &mut DesktopSession,
     key: &WindowKey,
     layout: &LayoutRects,
+    local: &Entity<PopoutLocalState>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     match key.surface {
-        PopoutSurface::Tree => tree::render_tree(session, layout, cx),
-        PopoutSurface::Grid => grid::render_grid(session, layout, cx),
-        PopoutSurface::Plan => plan::render_plan(session, layout, cx),
-        PopoutSurface::Prs => prs::render_prs(session, layout, cx),
+        PopoutSurface::Tree => tree::render_tree_for_target(
+            session,
+            layout,
+            &TreeInteractionTarget::Popout(local.clone()),
+            cx,
+        ),
         PopoutSurface::Agent => coordinator::render_agent_surface(
             session,
             &key.target_id,
@@ -249,47 +265,30 @@ pub fn render_surface(
             layout.type_bump,
             cx,
         ),
+        PopoutSurface::Grid | PopoutSurface::Plan | PopoutSurface::Prs => {
+            render_mission_projected(session, key, layout, cx)
+        }
     }
 }
 
-fn render_surface_bound(
+/// Grid, Plan and PRs read the session's mission and PR selection, so this render projects the key's values and restores them.
+fn render_mission_projected(
     session: &mut DesktopSession,
     key: &WindowKey,
     layout: &LayoutRects,
-    camera: PopoutCamera,
-    selected_agent_id: Option<&str>,
-    _scroll: (f32, f32),
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    // Temporarily project the pop-out's immutable WindowKey and local state without mutating main-window state.
     let saved_mission = std::mem::replace(&mut session.active_mission_id, key.mission_id.clone());
-    let saved_agent = std::mem::replace(
-        &mut session.selected_agent_id,
-        match key.surface {
-            PopoutSurface::Agent => Some(key.target_id.clone()),
-            _ => selected_agent_id.map(str::to_owned),
-        },
-    );
-    let saved_pr = if key.surface == PopoutSurface::Prs {
-        Some(std::mem::replace(
-            &mut session.selected_pr_id,
-            key.target_id.clone(),
-        ))
-    } else {
-        None
+    let saved_pr = (key.surface == PopoutSurface::Prs)
+        .then(|| std::mem::replace(&mut session.selected_pr_id, key.target_id.clone()));
+    let element = match key.surface {
+        PopoutSurface::Grid => grid::render_grid(session, layout, cx),
+        PopoutSurface::Plan => plan::render_plan(session, layout, cx),
+        _ => prs::render_prs(session, layout, cx),
     };
-    let saved_zoom = std::mem::replace(&mut session.tree_zoom, camera.zoom);
-    let saved_pan = std::mem::replace(&mut session.tree_pan, camera.pan);
-
-    let element = render_surface(session, key, layout, cx);
-
     session.active_mission_id = saved_mission;
-    session.selected_agent_id = saved_agent;
     if let Some(pr) = saved_pr {
         session.selected_pr_id = pr;
     }
-    session.tree_zoom = saved_zoom;
-    session.tree_pan = saved_pan;
-
     element
 }

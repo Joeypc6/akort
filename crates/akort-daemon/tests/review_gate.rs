@@ -278,4 +278,66 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         ),
         1
     );
+
+    // The pending landing intent targets the lane, so the lane cannot be folded out from under it.
+    let lane_done = daemon
+        .submit(
+            &owner(),
+            v1::MarkDoneRequest {
+                meta: meta(
+                    node(ids::NODE_MAP_VIEW),
+                    node_revision(&daemon, ids::NODE_MAP_VIEW),
+                ),
+            },
+        )
+        .await
+        .expect("lane done");
+    assert_accepted(&lane_done);
+    let grants: std::collections::BTreeMap<String, v1::Ref> = daemon.read(|s| {
+        s.tables
+            .file_locks
+            .values()
+            .filter(|lock| lock.holder_lane_id == ids::NODE_MAP_VIEW)
+            .filter_map(|lock| lock.grant_ref.clone())
+            .map(|grant| (grant.id.clone(), grant))
+            .collect()
+    });
+    for grant in grants.into_values() {
+        let released = daemon
+            .submit(
+                &owner(),
+                v1::ReleaseFilesRequest {
+                    meta: meta(node(ids::NODE_MAP_VIEW), 0),
+                    grant_ref: Some(grant),
+                },
+            )
+            .await
+            .expect("release grant");
+        assert_accepted(&released);
+    }
+    let fold = daemon
+        .submit(
+            &owner(),
+            v1::CompactPlanRequest {
+                meta: meta(entity("milestone-landing"), 0),
+                milestone_id: "milestone-landing".into(),
+                selection: vec![v1::NodeRevisionPrecondition {
+                    node_id: ids::NODE_MAP_VIEW.into(),
+                    expected_revision: node_revision(&daemon, ids::NODE_MAP_VIEW),
+                }],
+                selection_ref: None,
+            },
+        )
+        .await
+        .expect("compact during landing");
+    assert_rejected(&fold, IssueCode::GateBlocked);
+    assert_eq!(
+        fold.issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| b.kind.as_str()),
+        Some("outbox")
+    );
+    assert_eq!(blocker_count(&fold), 1);
+    assert!(daemon.read(|s| s.get::<v1::PlanNode>(ids::NODE_MAP_VIEW).is_some()));
 }

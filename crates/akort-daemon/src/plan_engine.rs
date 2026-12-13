@@ -17,6 +17,7 @@ use crate::state::{DaemonState, NodeMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
 pub const MAX_GRANT_PATHS: usize = 512;
+/// Cap on inline `CompactPlanRequest.selection`; larger selections go through a staged `selection_ref`.
 pub const MAX_COMPACT_SELECTION: usize = 4096;
 
 fn node_target(meta_field: &Option<v1::CommandMeta>) -> Result<String, crate::error::Rejection> {
@@ -257,6 +258,7 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     tx.enqueue(
         format!("verify:{lane_id}:{}", request.head_sha),
         "plan_verify_lane",
+        ("plan_nodes", &lane_id),
         Vec::new(),
     );
     Ok(Accepted::intent(
@@ -772,6 +774,7 @@ pub(crate) fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision 
     tx.enqueue(
         landing_key.clone(),
         "land_lane",
+        ("plan_nodes", &lane_id),
         request.head_sha.clone().into_bytes(),
     );
     Ok(Accepted::intent(
@@ -800,6 +803,7 @@ pub(crate) fn retry_landing(tx: &mut Tx, request: &v1::RetryLandingRequest) -> D
     tx.enqueue(
         format!("{}#retry{rev}", stage_ref.id),
         "retry_landing",
+        ("plan_nodes", &stage.lane_id),
         Vec::new(),
     );
     let result = stage.r#ref.clone();
@@ -912,19 +916,57 @@ fn is_archived(
     .map_err(|_| issue(IssueCode::Unsupported))
 }
 
-fn pending_verifications(
+/// Boot: binds landing intents written before outbox targets existed to their lane.
+pub(crate) fn backfill_outbox_targets(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
+    let untargeted: Vec<(String, String)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key, kind FROM outbox WHERE target_id = '' AND kind IN ('land_lane', 'retry_landing')",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    for (key, kind) in untargeted {
+        let stage_prefix = match kind.as_str() {
+            "land_lane" => format!("{key}:"),
+            _ => key.split("#retry").next().unwrap_or_default().to_owned(),
+        };
+        let lane = tx
+            .rows::<v1::LandingStage>()
+            .range(stage_prefix.clone()..)
+            .take_while(|(id, _)| id.starts_with(&stage_prefix))
+            .map(|(_, stage)| stage.lane_id.clone())
+            .next()
+            .ok_or_else(not_found)?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET target_kind = 'plan_nodes', target_id = ?2 WHERE intent_key = ?1",
+                params![key, lane],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+    }
+    Ok(())
+}
+
+/// Every unfinished outbox intent (verify, land, retry, effect, ...) targeting one of the nodes.
+fn pending_lane_intents(
     sql: &rusqlite::Connection,
     node_ids: &[String],
 ) -> Result<u64, crate::error::Rejection> {
+    let mut stmt = sql
+        .prepare_cached(
+            "SELECT COUNT(*) FROM outbox WHERE target_kind = 'plan_nodes' AND target_id = ?1 AND state != 'done'",
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
     let mut count = 0u64;
     for node_id in node_ids {
-        let prefix = format!("verify:{node_id}:");
-        let found: i64 = sql
-            .query_row(
-                "SELECT COUNT(*) FROM outbox WHERE kind = 'plan_verify_lane' AND state != 'done' AND substr(intent_key, 1, length(?1)) = ?1",
-                params![prefix],
-                |row| row.get(0),
-            )
+        let found: i64 = stmt
+            .query_row(params![node_id], |row| row.get(0))
             .map_err(|_| issue(IssueCode::Unsupported))?;
         count += found as u64;
     }
@@ -986,7 +1028,12 @@ pub(crate) fn claim_effect(
             params![effect_key, mission_id, node_id, tx.next_cursor as i64],
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
-    tx.enqueue(effect_key.to_owned(), "effect", Vec::new());
+    tx.enqueue(
+        effect_key.to_owned(),
+        "effect",
+        ("plan_nodes", node_id),
+        Vec::new(),
+    );
     Ok(1)
 }
 
@@ -1061,15 +1108,21 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         return Err(invalid());
     }
     let selection = match (request.selection.is_empty(), &request.selection_ref) {
-        (false, None) => request.selection.clone(),
-        (true, Some(selection_ref)) => crate::staging::read_rows::<v1::NodeRevisionPrecondition>(
-            tx,
-            selection_ref,
-            v1::StagePurpose::PlanCompactSelection,
-        )?,
+        (false, None) if request.selection.len() <= MAX_COMPACT_SELECTION => {
+            request.selection.clone()
+        }
+        (true, Some(selection_ref)) => {
+            let consumer = meta.target.clone().ok_or_else(invalid)?;
+            crate::staging::read_rows::<v1::NodeRevisionPrecondition>(
+                tx,
+                selection_ref,
+                v1::StagePurpose::PlanCompactSelection,
+                &consumer,
+            )?
+        }
         _ => return Err(invalid()),
     };
-    if selection.is_empty() || selection.len() > MAX_COMPACT_SELECTION {
+    if selection.is_empty() {
         return Err(invalid());
     }
     if tx
@@ -1147,14 +1200,6 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
     let mission_id = mission_id.unwrap_or_default();
     let id_list: Vec<String> = ids.iter().cloned().collect();
 
-    let pending_verify = pending_verifications(tx.sql, &id_list)?;
-    if pending_verify > 0 {
-        return Err(gate_blocked(
-            tx.make_ref("attestations", &request.milestone_id, 0),
-            pending_verify,
-        ));
-    }
-
     // file_locks: no active ownership grant held by a selected node.
     let grants = tx
         .rows::<v1::FileLock>()
@@ -1189,6 +1234,14 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         return Err(gate_blocked(
             tx.make_ref("effect_ledger", &request.milestone_id, 0),
             claims,
+        ));
+    }
+
+    let pending_effects = pending_lane_intents(tx.sql, &id_list)?;
+    if pending_effects > 0 {
+        return Err(gate_blocked(
+            tx.make_ref("outbox", &request.milestone_id, 0),
+            pending_effects,
         ));
     }
 

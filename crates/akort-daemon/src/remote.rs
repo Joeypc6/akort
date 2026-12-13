@@ -16,7 +16,7 @@ use crate::daemon::AkortDaemon;
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::{bump, pause_phase, required, revision, target};
 use crate::scheduler;
-use crate::state::{PairingCode, agent_state};
+use crate::state::{InferenceReservation, MissionMeta, PairingCode, agent_state};
 use crate::storage::{Accepted, Decision, Tx};
 
 pub const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
@@ -177,6 +177,13 @@ pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decis
     if pending.expires_at_ms < now || pending.device_id != identity.device_id {
         return Err(issue(IssueCode::PermissionDenied));
     }
+    if identity.public_key.is_empty() {
+        return Err(invalid());
+    }
+    let credential = crate::daemon::credential_digest(&identity.public_key);
+    tx.internal()
+        .device_credentials
+        .insert(identity.device_id.clone(), credential);
     let device = v1::Device {
         r#ref: Some(tx.make_ref("devices", &identity.device_id, 1)),
         label: identity.label,
@@ -238,8 +245,47 @@ pub(crate) fn deliver_peer_message(
     Ok(Accepted::completed(1, result))
 }
 
-fn valid_checkpoint(reference: &v1::Ref) -> bool {
-    !reference.id.is_empty() && !reference.kind.is_empty()
+pub const CHECKPOINT_KIND: &str = "checkpoints";
+/// Blocker kind naming the destination acknowledgment a handoff still needs before source retirement.
+pub const TRANSFER_ACK_KIND: &str = "transfer_acknowledgment";
+
+/// The mission's recorded pause checkpoint as a reference, if the tree is paused on this host.
+pub fn mission_checkpoint(state: &crate::state::DaemonState, mission_id: &str) -> Option<v1::Ref> {
+    let checkpoint = state
+        .internal
+        .missions
+        .get(mission_id)?
+        .checkpoint
+        .as_ref()?;
+    let env = state
+        .get::<v1::Mission>(mission_id)
+        .and_then(|mission| mission.r#ref.as_ref())
+        .map(|r| r.environment_id.clone())
+        .unwrap_or_default();
+    Some(v1::Ref {
+        kind: CHECKPOINT_KIND.to_owned(),
+        id: checkpoint.checkpoint_id.clone(),
+        revision: checkpoint.mission_revision,
+        environment_id: env,
+    })
+}
+
+/// Accepts only the checkpoint this host recorded when the mission paused under the current epoch.
+fn verify_checkpoint(
+    tx: &Tx,
+    owner: &MissionMeta,
+    reference: &v1::Ref,
+) -> Result<(), crate::error::Rejection> {
+    let recorded = owner.checkpoint.as_ref().ok_or_else(invalid)?;
+    let verified = reference.kind == CHECKPOINT_KIND
+        && reference.id == recorded.checkpoint_id
+        && reference.revision == recorded.mission_revision
+        && (reference.environment_id.is_empty() || reference.environment_id == tx.env)
+        && recorded.owner_epoch == owner.owner_epoch;
+    if !verified {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 pub(crate) fn prepare_transfer(tx: &mut Tx, request: &v1::PrepareTransferRequest) -> Decision {
@@ -251,9 +297,6 @@ pub(crate) fn prepare_transfer(tx: &mut Tx, request: &v1::PrepareTransferRequest
         .cloned()
         .ok_or_else(not_found)?;
     let transfer = request.transfer_ref.clone().ok_or_else(invalid)?;
-    if !valid_checkpoint(&transfer) {
-        return Err(invalid());
-    }
     let owner = tx
         .internal_ref()
         .missions
@@ -263,17 +306,14 @@ pub(crate) fn prepare_transfer(tx: &mut Tx, request: &v1::PrepareTransferRequest
     if owner.owner_environment_id != tx.env {
         return Err(issue(IssueCode::OwnershipUncertain));
     }
+    verify_checkpoint(tx, &owner, &transfer)?;
     if (tgt.owner_epoch != 0 && tgt.owner_epoch != owner.owner_epoch)
         || (meta.expected_revision != 0 && meta.expected_revision != owner.owner_epoch)
     {
         return Err(revision_conflict(owner.owner_epoch));
     }
-    let destination_id = tgt
-        .entity_id
-        .clone()
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| transfer.environment_id.clone());
-    if destination_id.is_empty() || destination_id == tx.env {
+    let destination_id = required(tgt.entity_id.as_ref())?;
+    if destination_id == tx.env {
         return Err(invalid());
     }
     let destination = tx
@@ -301,9 +341,11 @@ pub(crate) fn prepare_transfer(tx: &mut Tx, request: &v1::PrepareTransferRequest
     };
     let result = handoff.r#ref.clone();
     tx.put(handoff);
+    tx.internal().transfer_acks.remove(&id);
     tx.enqueue(
         format!("prepare-transfer:{mission_id}:{next_fence}"),
         "prepare_transfer",
+        ("missions", &mission_id),
         Vec::new(),
     );
     Ok(Accepted::intent(next_fence, result))
@@ -317,15 +359,13 @@ pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) 
         .cloned()
         .ok_or_else(not_found)?;
     let checkpoint = request.checkpoint_ref.clone().ok_or_else(invalid)?;
-    if !valid_checkpoint(&checkpoint) {
-        return Err(invalid());
-    }
     let owner = tx
         .internal_ref()
         .missions
         .get(&mission_id)
         .cloned()
         .unwrap_or_default();
+    verify_checkpoint(tx, &owner, &checkpoint)?;
     if tgt.owner_epoch != 0 && tgt.owner_epoch != owner.owner_epoch {
         return Err(revision_conflict(owner.owner_epoch));
     }
@@ -372,6 +412,13 @@ pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) 
     if !prepared_matches {
         return Err(issue(IssueCode::GateBlocked));
     }
+    if tx.internal_ref().transfer_acks.get(&id) != Some(&request.destination_id) {
+        return Err(crate::error::gate_blocked(
+            tx.make_ref(TRANSFER_ACK_KIND, &id, revision(&handoff.r#ref)),
+            1,
+        ));
+    }
+    tx.internal().transfer_acks.remove(&id);
     handoff.state = Some(v1::HandoffState::Fenced as i32);
     handoff.checkpoint_ref = Some(checkpoint);
     handoff.started_at = Some(ts(tx.now));
@@ -383,11 +430,13 @@ pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) 
     if let Some(meta) = tx.internal().missions.get_mut(&mission_id) {
         meta.owner_epoch = fence;
         meta.owner_environment_id = destination_id;
+        meta.checkpoint = None;
     }
     mark_intent_done(tx, &format!("prepare-transfer:{mission_id}:{fence}"))?;
     tx.enqueue(
         format!("handoff-grant:{mission_id}:{fence}"),
         "handoff_grant",
+        ("missions", &mission_id),
         Vec::new(),
     );
     Ok(Accepted::intent(fence, result))
@@ -435,6 +484,8 @@ pub trait RemotePeer: Send + Sync {
         origin_environment_id: String,
         lease_id: String,
     ) -> Io<'_, Result<(), PeerError>>;
+    /// Destination-side acceptance of a prepared mission transfer.
+    fn accept_transfer(&self, handoff: v1::Handoff) -> Io<'_, Result<(), PeerError>>;
 }
 
 /// In-process peer onto another `AkortDaemon` (its own SQLite); can drop acknowledgments after the
@@ -501,6 +552,19 @@ impl RemotePeer for LoopbackPeer {
             Ok(())
         })
     }
+
+    fn accept_transfer(&self, handoff: v1::Handoff) -> Io<'_, Result<(), PeerError>> {
+        Box::pin(async move {
+            self.host
+                .accept_inbound_transfer(handoff)
+                .await
+                .map_err(|status| PeerError::Rejected(status.message().to_owned()))?;
+            if self.lose_ack() {
+                return Err(PeerError::Unreachable("acknowledgment lost".into()));
+            }
+            Ok(())
+        })
+    }
 }
 
 pub(crate) fn enqueue_slot_reservation(tx: &mut Tx, agent_id: &str, pin: &v1::Pin) {
@@ -513,19 +577,80 @@ pub(crate) fn enqueue_slot_reservation(tx: &mut Tx, agent_id: &str, pin: &v1::Pi
     let reservation = SlotReservation {
         origin_environment_id: tx.env.to_owned(),
         agent_id: agent_id.to_owned(),
-        turn_id,
+        turn_id: turn_id.clone(),
         pin_generation: pin.generation,
     };
+    tx.internal().inference_reservations.insert(
+        reservation.intent_key(),
+        InferenceReservation {
+            agent_id: agent_id.to_owned(),
+            turn_id,
+            account_key: pin.account_key.clone(),
+            pin_generation: pin.generation,
+            lease_id: None,
+        },
+    );
     let payload = serde_json::to_vec(&reservation).unwrap_or_default();
-    tx.enqueue(reservation.intent_key(), "inference_slot_reserve", payload);
+    tx.enqueue(
+        reservation.intent_key(),
+        "inference_slot_reserve",
+        ("agents", agent_id),
+        payload,
+    );
 }
 
 pub(crate) fn enqueue_slot_release(tx: &mut Tx, agent_id: &str, lease_id: &str) {
     tx.enqueue(
         format!("inference-release:{lease_id}"),
         "inference_slot_release",
+        ("agents", agent_id),
         agent_id.as_bytes().to_vec(),
     );
+}
+
+/// Boot: binds pre-record reservation intents to the account their pin generation was installed on.
+pub(crate) fn backfill_reservations(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
+    let payloads: Vec<(String, Vec<u8>)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key, payload FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        rows.collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    for (key, payload) in payloads {
+        if tx.internal_ref().inference_reservations.contains_key(&key) {
+            continue;
+        }
+        let reservation: SlotReservation =
+            serde_json::from_slice(&payload).map_err(|_| invalid())?;
+        let account_key = tx
+            .rows::<v1::RouteEvent>()
+            .values()
+            .find(|event| {
+                event.agent_id == reservation.agent_id
+                    && event.pin_generation == reservation.pin_generation
+                    && !event.to_account_key.is_empty()
+            })
+            .map(|event| event.to_account_key.clone())
+            .ok_or_else(not_found)?;
+        tx.internal().inference_reservations.insert(
+            key,
+            InferenceReservation {
+                agent_id: reservation.agent_id,
+                turn_id: reservation.turn_id,
+                account_key,
+                pin_generation: reservation.pin_generation,
+                lease_id: None,
+            },
+        );
+    }
+    Ok(())
 }
 
 fn mark_intent_done(tx: &Tx, key: &str) -> Result<(), crate::error::Rejection> {
@@ -623,7 +748,91 @@ pub enum ToolOutcome {
 
 use crate::error::issue_status as map_issue;
 
+/// Destination side: records a peer receipt for a transfer from a linked origin addressed to this host.
+fn accept_transfer(tx: &mut Tx, handoff: &v1::Handoff) -> Result<(), crate::error::Rejection> {
+    let handoff_id = crate::state::ref_id(&handoff.r#ref);
+    if handoff_id.is_empty() || handoff.destination_environment_id != tx.env {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    if tx
+        .get::<v1::Environment>(&handoff.source_environment_id)
+        .is_none()
+    {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let id = format!("{}:transfer:{handoff_id}", handoff.source_environment_id);
+    if tx.get::<v1::HostReceipt>(&id).is_some() {
+        return Ok(());
+    }
+    let receipt = v1::HostReceipt {
+        r#ref: Some(tx.make_ref("host_receipts", &id, 1)),
+        origin_environment_id: handoff.source_environment_id.clone(),
+        message_id: format!("transfer:{handoff_id}"),
+        receipt: Some(v1::Receipt {
+            client_request_id: format!("transfer:{handoff_id}"),
+            phase: Some(v1::ReceiptPhase::Completed as i32),
+            revision: handoff.handoff_fence,
+            result: handoff.checkpoint_ref.clone(),
+            ..Default::default()
+        }),
+    };
+    tx.put(receipt);
+    Ok(())
+}
+
 impl AkortDaemon {
+    pub async fn accept_inbound_transfer(&self, handoff: v1::Handoff) -> Result<(), Status> {
+        self.host(move |tx| accept_transfer(tx, &handoff))
+            .await?
+            .map_err(map_issue)
+    }
+
+    /// Records the destination's peer-authenticated acceptance that `HandoffMission` requires before retiring the source.
+    pub async fn confirm_transfer(
+        &self,
+        handoff_id: &str,
+        peer: &dyn RemotePeer,
+    ) -> Result<v1::Handoff, Status> {
+        let handoff = self
+            .read(|state| state.get::<v1::Handoff>(handoff_id).cloned())
+            .ok_or_else(|| Status::not_found("handoff"))?;
+        if handoff.state != Some(v1::HandoffState::Preparing as i32)
+            || handoff.source_environment_id != self.environment_id()
+            || handoff.destination_environment_id != peer.environment_id()
+        {
+            return Err(Status::failed_precondition(
+                IssueCode::GateBlocked.as_str_name(),
+            ));
+        }
+        let mut last_error = None;
+        for _ in 0..PEER_ATTEMPTS {
+            match peer.accept_transfer(handoff.clone()).await {
+                Ok(()) => {
+                    let id = handoff_id.to_owned();
+                    let sent = handoff.clone();
+                    return self
+                        .host(move |tx| {
+                            let current =
+                                tx.get::<v1::Handoff>(&id).cloned().ok_or_else(not_found)?;
+                            if current != sent {
+                                return Err(revision_conflict(revision(&current.r#ref)));
+                            }
+                            let destination = current.destination_environment_id.clone();
+                            tx.internal().transfer_acks.insert(id, destination);
+                            Ok(current)
+                        })
+                        .await?
+                        .map_err(map_issue);
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(Status::unavailable(format!(
+            "destination transfer acknowledgment required before source retirement: {}",
+            last_error.map(|e| e.to_string()).unwrap_or_default()
+        )))
+    }
+
     pub async fn serve_inference_slot(
         &self,
         reservation: SlotReservation,
@@ -759,22 +968,32 @@ impl AkortDaemon {
                     let agent = agent_id.to_owned();
                     let key = reservation.intent_key();
                     let generation = reservation.pin_generation;
-                    return self
+                    let attached = self
                         .host(move |tx| {
                             let mut pin =
                                 tx.get::<v1::Pin>(&agent).cloned().ok_or_else(not_found)?;
                             if pin.generation != generation {
-                                return Err(revision_conflict(pin.generation));
+                                // Superseded: keep the reservation on its original account until released.
+                                if let Some(held) =
+                                    tx.internal().inference_reservations.get_mut(&key)
+                                {
+                                    held.lease_id = Some(lease.lease_id);
+                                }
+                                return Ok(Err(pin.generation));
                             }
                             pin.inference_slot_lease_id = Some(lease.lease_id);
-                            let account_key = pin.account_key.clone();
                             tx.put(pin.clone());
                             mark_intent_done(tx, &key)?;
-                            scheduler::complete_pending_disconnect(tx, &account_key)?;
-                            Ok(pin)
+                            let resolved = tx.internal().inference_reservations.remove(&key);
+                            if let Some(resolved) = resolved {
+                                scheduler::complete_pending_disconnect(tx, &resolved.account_key)?;
+                            }
+                            scheduler::complete_pending_disconnect(tx, &pin.account_key)?;
+                            Ok(Ok(pin))
                         })
                         .await?
-                        .map_err(map_issue);
+                        .map_err(map_issue)?;
+                    return attached.map_err(|current| map_issue(revision_conflict(current)));
                 }
                 Err(error) => last_error = Some(error),
             }
@@ -783,6 +1002,61 @@ impl AkortDaemon {
             "inference slot reservation held for reconciliation: {}",
             last_error.map(|e| e.to_string()).unwrap_or_default()
         )))
+    }
+
+    /// Resolves a superseded reservation: learns and releases its peer lease, then frees its original account.
+    pub async fn release_inference_reservation(
+        &self,
+        agent_id: &str,
+        pin_generation: u64,
+        peer: &dyn RemotePeer,
+    ) -> Result<(), Status> {
+        let found = self.read(|state| {
+            let current = state.get::<v1::Pin>(agent_id).map(|pin| pin.generation);
+            let held = state
+                .internal
+                .inference_reservations
+                .iter()
+                .find(|(_, r)| r.agent_id == agent_id && r.pin_generation == pin_generation)
+                .map(|(key, r)| (key.clone(), r.clone()));
+            (current, held)
+        });
+        let (current, Some((key, held))) = found else {
+            return Ok(());
+        };
+        if current == Some(pin_generation) {
+            return Err(Status::failed_precondition(
+                IssueCode::GateBlocked.as_str_name(),
+            ));
+        }
+        let origin = self.environment_id().to_owned();
+        let lease_id = match held.lease_id {
+            Some(lease_id) => lease_id,
+            None => {
+                let reservation = SlotReservation {
+                    origin_environment_id: origin.clone(),
+                    agent_id: held.agent_id.clone(),
+                    turn_id: held.turn_id.clone(),
+                    pin_generation,
+                };
+                peer.reserve_inference_slot(reservation)
+                    .await
+                    .map_err(|error| Status::unavailable(error.to_string()))?
+                    .lease_id
+            }
+        };
+        peer.release_inference_slot(origin, lease_id)
+            .await
+            .map_err(|error| Status::unavailable(error.to_string()))?;
+        self.host(move |tx| {
+            mark_intent_done(tx, &key)?;
+            if let Some(released) = tx.internal().inference_reservations.remove(&key) {
+                scheduler::complete_pending_disconnect(tx, &released.account_key)?;
+            }
+            Ok(())
+        })
+        .await?
+        .map_err(map_issue)
     }
 
     /// Returns inference to the primary route and releases the remote slot idempotently; ownership,

@@ -18,7 +18,7 @@ use crate::layout::{LayoutMode, LayoutRects, Rect};
 use crate::session::{DensityMode, DesktopSession, PanelTab};
 use crate::theme::{self, AgentState};
 use crate::v1;
-use crate::views::{local, placed};
+use crate::views::{local, placed, tree};
 
 const WAVE_STRIP_W: f32 = 24.0;
 const EXPANDED_WAVE_LIMIT: usize = 8;
@@ -473,14 +473,33 @@ fn render_thread_column(
         .px(px(12.0))
         .py(px(10.0));
 
+    let mut strip_ids: Vec<String> = Vec::new();
     if is_portrait {
         if let Some(bar) = render_portrait_needs_you_bar(session, bump, cx) {
             col = col.child(bar);
         }
-        col = col.child(render_portrait_agent_strip(session, thread_id, bump, cx));
+        strip_ids = portrait_strip_agent_ids(session, thread_id);
+        col = col.child(render_portrait_agent_strip(session, &strip_ids, bump, cx));
     }
 
     if is_guided {
+        let root_id = session.coordinator_agent_id().unwrap_or_default();
+        let focus_ids: Vec<String> = tree::guided_focus_ids(&session.snapshot.agents, &root_id)
+            .into_iter()
+            .filter(|id| *id != root_id)
+            .collect();
+        let titles: Vec<&str> = focus_ids
+            .iter()
+            .filter_map(|id| session.agent(id).map(|a| a.title.as_str()))
+            .collect();
+        let opener = if titles.is_empty() {
+            "Planning the first wave. I'll check in once the contract is ready or if I need a decision.".to_owned()
+        } else {
+            format!(
+                "Starting with {}. I'll check in once the contract is ready or if I need a decision.",
+                titles.join(" and ")
+            )
+        };
         col = col
             .child(render_message_block(
                 "You",
@@ -493,31 +512,16 @@ fn render_thread_column(
             .child(render_message_block(
                 "Coordinator",
                 "10:24",
-                "Starting with Location research and Map view. I'll check in once the contract is ready or if I need a decision.",
+                &opener,
                 false,
                 None,
                 bump,
-            ))
-            .child(render_guided_spawn_summary(
-                session,
-                AGENT_LOCATION_STREAM,
-                "Location research",
-                AgentState::Done,
-                "lead",
-                "Lead · Stage 1/4 · Claude / Team",
-                bump,
-                cx,
-            ))
-            .child(render_guided_spawn_summary(
-                session,
-                AGENT_MAP_VIEW,
-                "Map view",
-                AgentState::Running,
-                "build",
-                "Builder · Stage 1/4 · Codex / North",
-                bump,
-                cx,
             ));
+        for agent_id in &focus_ids {
+            if let Some(card) = render_spawn_card(session, agent_id, bump, cx) {
+                col = col.child(card);
+            }
+        }
 
         for extra in extra_live_messages(session, thread_id) {
             col = col.child(render_message_block("You", "now", &extra, true, None, bump));
@@ -608,7 +612,7 @@ fn render_thread_column(
 
             if jump_filter != JumpFilter::Decisions {
                 let spawn_ids = wave_spawn_agent_ids(session, thread_id, is_dense);
-                for agent_id in spawn_ids {
+                for agent_id in spawn_ids.into_iter().filter(|id| !strip_ids.contains(id)) {
                     if let Some(card) = render_spawn_card(session, &agent_id, bump, cx) {
                         col = col.child(card);
                     }
@@ -722,14 +726,18 @@ fn render_portrait_needs_you_bar(
     )
 }
 
+fn portrait_strip_agent_ids(session: &DesktopSession, thread_id: &str) -> Vec<String> {
+    let mut ids = wave_spawn_agent_ids(session, thread_id, false);
+    ids.truncate(2);
+    ids
+}
+
 fn render_portrait_agent_strip(
     session: &DesktopSession,
-    thread_id: &str,
+    ids: &[String],
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let mut ids = wave_spawn_agent_ids(session, thread_id, false);
-    ids.truncate(2);
     let mut strip = div()
         .flex()
         .flex_row()
@@ -740,89 +748,11 @@ fn render_portrait_agent_strip(
         .gap(px(8.0));
 
     for agent_id in ids {
-        if let Some(card) = render_spawn_card(session, &agent_id, bump, cx) {
+        if let Some(card) = render_spawn_card(session, agent_id, bump, cx) {
             strip = strip.child(div().flex_1().min_w_0().overflow_hidden().child(card));
         }
     }
     strip.into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_guided_spawn_summary(
-    session: &DesktopSession,
-    agent_id: &str,
-    title: &str,
-    state: AgentState,
-    role_key: &str,
-    subtitle: &str,
-    bump: f32,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let selected = session.selected_agent_id.as_deref() == Some(agent_id);
-    let target_id = agent_id.to_owned();
-
-    div()
-        .id(SharedString::from(format!("guided-spawn-{agent_id}")))
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(10.0))
-        .h(px(56.0))
-        .px(px(12.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(if selected { theme::ACCENT } else { theme::LINE })
-        .hover(|s| s.border_color(theme::HOVER_EDGE))
-        .cursor_pointer()
-        .child(components::role_tile(role_key).flex_none())
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .w_full()
-                        .min_w_0()
-                        .gap(px(8.0))
-                        .child(
-                            components::text(
-                                theme::size::NODE_TITLE + bump,
-                                theme::INK,
-                                title.to_owned(),
-                            )
-                            .font_weight(FontWeight::MEDIUM)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate(),
-                        )
-                        .child(components::status_badge(state).flex_none()),
-                )
-                .child(
-                    components::text(
-                        theme::size::CHROME_SMALL + bump,
-                        theme::MUTED,
-                        subtitle.to_owned(),
-                    )
-                    .w_full()
-                    .min_w_0()
-                    .truncate(),
-                ),
-        )
-        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            s.select_agent(Some(target_id.clone()), cx);
-        }))
-        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]

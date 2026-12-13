@@ -172,6 +172,7 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
     tx.enqueue(
         format!("revoke:{}:{}", request.lease_id, request.fence),
         "lease_revocation",
+        ("leases", &request.lease_id),
         Vec::new(),
     );
     promote_waiters(tx, &lease.resource_key);
@@ -206,6 +207,7 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
     tx.enqueue(
         format!("kill:{}:{}", process_ref.id, process.start_identity),
         "kill_process",
+        ("processes", &process_ref.id),
         process.pid.to_le_bytes().to_vec(),
     );
     Ok(Accepted::intent(1, process.r#ref))

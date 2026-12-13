@@ -722,10 +722,10 @@ async fn atlas_fixture_matches_the_reviewed_scene() {
             "Location stream",
             "Client",
             "PR watch",
-            "Events",
-            "Map view",
-            "Replay tests",
-            "Route replay"
+            "Quality",
+            "Geo fence",
+            "Tile cache",
+            "Ping schema"
         ]
     );
     let states: Vec<v1::AgentState> = visible.rows.iter().map(state).collect();
@@ -733,7 +733,7 @@ async fn atlas_fixture_matches_the_reviewed_scene() {
     assert_eq!(
         states,
         [
-            Waiting, NeedsYou, Waiting, Waiting, Running, Running, Queued, Done
+            Waiting, NeedsYou, Waiting, Waiting, Running, Done, Done, Done
         ]
     );
 
@@ -1654,7 +1654,7 @@ async fn completions_for_a_disconnected_parent_queue_until_link_up() {
     inject(
         &controls,
         ScenarioInput::LinkDown {
-            agent_ids: vec![AGENT_COORDINATOR.into()],
+            agent_ids: vec![AGENT_LOCATION_STREAM.into()],
         },
     )
     .await;

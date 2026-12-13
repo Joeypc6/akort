@@ -243,6 +243,22 @@ pub struct AkortDaemon {
     trusted_local_device: Option<String>,
 }
 
+/// SHA-256 hex digest under which a device credential is stored; the secret itself never persists.
+pub fn credential_digest(credential: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(credential.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn credential_matches(stored_digest: &str, presented: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let presented = credential_digest(presented);
+    stored_digest.len() == presented.len()
+        && bool::from(stored_digest.as_bytes().ct_eq(presented.as_bytes()))
+}
+
 impl AkortDaemon {
     /// Opens the state directory: migrations, machine identity, projection load, self-registration
     /// and (when configured) the one-time Atlas seed, all before any listener is served.
@@ -257,7 +273,11 @@ impl AkortDaemon {
             },
             move |writer| {
                 writer
-                    .internal(|tx| remote::register_self(tx, &name))?
+                    .internal(|tx| {
+                        remote::register_self(tx, &name)?;
+                        plan_engine::backfill_outbox_targets(tx)?;
+                        remote::backfill_reservations(tx)
+                    })?
                     .map_err(|issue| DaemonError::Invalid(format!("boot rejected: {issue:?}")))?;
                 if seed {
                     writer.internal(fixture::seed)?.map_err(|issue| {
@@ -287,73 +307,61 @@ impl AkortDaemon {
         })
     }
 
+    /// Trusted local needs loopback plus the configured device; every other device presents its paired credential.
     pub fn authenticate(
         &self,
         actor_header: Option<&str>,
         device_header: Option<&str>,
+        credential_header: Option<&str>,
         is_loopback: bool,
     ) -> Result<Actor, Status> {
         let actor_header = actor_header.filter(|v| !v.is_empty());
-        let device_header = device_header.filter(|v| !v.is_empty());
-        match device_header {
-            Some(device_id) => {
-                if let Some(device) = self.read(|s| s.get::<v1::Device>(device_id).cloned()) {
-                    return Self::verify_registered_device(&device, device_id, actor_header);
-                }
-                if is_loopback && self.trusted_local_device.as_deref() == Some(device_id) {
-                    if let Some(claimed) = actor_header
-                        && claimed != "owner"
-                    {
-                        return Err(Status::unauthenticated(
-                            "actor does not match trusted local principal",
-                        ));
-                    }
-                    return Ok(Actor::new("owner", device_id));
-                }
-                Err(Status::unauthenticated("unknown device"))
+        let credential_header = credential_header.filter(|v| !v.is_empty());
+        let local_device = self.trusted_local_device.as_deref();
+        let device_id = match device_header.filter(|v| !v.is_empty()) {
+            Some(device_id) => device_id,
+            None if is_loopback => local_device
+                .ok_or_else(|| Status::unauthenticated("device credentials required"))?,
+            None => return Err(Status::unauthenticated("device credentials required")),
+        };
+        if is_loopback && local_device == Some(device_id) && credential_header.is_none() {
+            if self.is_device_revoked(device_id) {
+                return Err(Status::permission_denied("device revoked"));
             }
-            None => {
-                let Some(local_device) = self.trusted_local_device.as_deref() else {
-                    return Err(Status::unauthenticated("device credentials required"));
-                };
-                if !is_loopback {
-                    return Err(Status::unauthenticated("device credentials required"));
-                }
-                if let Some(device) = self.read(|s| s.get::<v1::Device>(local_device).cloned()) {
-                    return Self::verify_registered_device(&device, local_device, actor_header);
-                }
-                if let Some(claimed) = actor_header
-                    && claimed != "owner"
-                {
-                    return Err(Status::unauthenticated(
-                        "actor does not match trusted local principal",
-                    ));
-                }
-                Ok(Actor::new("owner", local_device))
+            if actor_header.is_some_and(|claimed| claimed != "owner") {
+                return Err(Status::unauthenticated(
+                    "actor does not match trusted local principal",
+                ));
             }
+            return Ok(Actor::new("owner", device_id));
         }
-    }
-
-    fn verify_registered_device(
-        device: &v1::Device,
-        device_id: &str,
-        actor_header: Option<&str>,
-    ) -> Result<Actor, Status> {
+        let (device, stored) = self.read(|s| {
+            (
+                s.get::<v1::Device>(device_id).cloned(),
+                s.internal.device_credentials.get(device_id).cloned(),
+            )
+        });
+        let (Some(device), Some(stored)) = (device, stored) else {
+            return Err(Status::unauthenticated("unknown device"));
+        };
+        let presented = credential_header
+            .ok_or_else(|| Status::unauthenticated("device credential required"))?;
+        if !credential_matches(&stored, presented) {
+            return Err(Status::unauthenticated("device credential rejected"));
+        }
         if device.revoked {
             return Err(Status::permission_denied("device revoked"));
         }
         let principal = if device.principal_id.is_empty() {
-            actor_header.unwrap_or("owner").to_owned()
+            "owner".to_owned()
         } else {
-            if let Some(claimed) = actor_header
-                && claimed != device.principal_id
-            {
-                return Err(Status::unauthenticated(
-                    "actor does not match registered device principal",
-                ));
-            }
             device.principal_id.clone()
         };
+        if actor_header.is_some_and(|claimed| claimed != principal) {
+            return Err(Status::unauthenticated(
+                "actor does not match registered device principal",
+            ));
+        }
         Ok(Actor::new(principal, device_id))
     }
 
@@ -399,15 +407,19 @@ impl AkortDaemon {
             return Err(Status::permission_denied("device revoked"));
         }
         let identity = request.identity(&self.store.env)?;
-        if let Some(device) = identity.device.as_deref()
-            && self.is_device_revoked(device)
+        if identity
+            .device
+            .as_deref()
+            .is_some_and(|device| device != actor.device)
         {
-            return Err(Status::permission_denied("device revoked"));
+            return Err(Status::permission_denied(
+                "meta.device_id does not match the authenticated device",
+            ));
         }
         let envelope = CommandEnvelope {
             method: C::METHOD,
             actor: actor.principal.clone(),
-            device: identity.device.unwrap_or_else(|| actor.device.clone()),
+            device: actor.device.clone(),
             request_id: identity.request_id,
             target: Some(identity.target),
             request: request.encode_to_vec(),

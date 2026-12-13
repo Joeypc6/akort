@@ -75,7 +75,7 @@ pub fn meta(target: v1::Target, expected_revision: u64) -> Option<v1::CommandMet
         client_request_id: rid(),
         target: Some(target),
         expected_revision,
-        device_id: "desktop".to_owned(),
+        device_id: owner().device,
     })
 }
 

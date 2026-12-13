@@ -552,6 +552,28 @@ async fn account_drain_and_disconnect_lifecycle() {
         .expect("disable");
     assert_rejected(&disabled, v1::IssueCode::GateBlocked);
 
+    let in_flight = daemon
+        .submit(&owner(), set(AccountStatusDisconnected, Force, rid()))
+        .await
+        .expect("force mid-turn");
+    assert_rejected(&in_flight, v1::IssueCode::OwnershipUncertain);
+    assert_eq!(
+        in_flight.issue.as_ref().and_then(|i| i.blocker_count),
+        Some(8),
+        "running turns without a recorded boundary are not safe to migrate"
+    );
+    let north_agents: Vec<String> = daemon.read(|s| {
+        s.tables
+            .pins
+            .values()
+            .filter(|p| p.account_key == ids::ACCOUNT_NORTH)
+            .map(|p| p.agent_id.clone())
+            .collect()
+    });
+    for agent in &north_agents {
+        daemon.turn_boundary(agent).await.expect("turn boundary");
+    }
+
     let force_key = rid();
     let events_before = daemon.read(|s| s.tables.route_events.len());
     let forced = daemon
@@ -663,10 +685,34 @@ async fn manual_failback_and_force_drain_require_reconciled_turn_boundary() {
     assert_rejected(&blocked_force, v1::IssueCode::OwnershipUncertain);
     assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_NORTH);
 
+    assert_eq!(
+        daemon
+            .turn_boundary(&agent)
+            .await
+            .expect_err("no boundary while the overlay is open")
+            .message(),
+        "ISSUE_CODE_OWNERSHIP_UNCERTAIN"
+    );
     daemon
         .report_green(ids::ACCOUNT_NORTH)
         .await
         .expect("reconcile overlay");
+
+    // Reconciled but the turn never ended: an empty effect ledger alone is not a safe boundary.
+    let mid_turn = daemon
+        .submit(
+            &owner(),
+            v1::FailbackRequest {
+                meta: meta(entity(&agent), 0),
+                pin_generation: fallback_pin.generation,
+            },
+        )
+        .await
+        .expect("manual failback mid-turn");
+    assert_rejected(&mid_turn, v1::IssueCode::OwnershipUncertain);
+    assert_eq!(pin(&daemon, &agent).generation, fallback_pin.generation);
+
+    daemon.turn_boundary(&agent).await.expect("turn boundary");
     let manual = daemon
         .submit(
             &owner(),

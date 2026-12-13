@@ -322,34 +322,21 @@ pub(crate) fn release_pin(tx: &mut Tx, agent_id: &str, kind: RouteEventKind, rea
     let _ = complete_pending_disconnect(tx, &pin.account_key);
 }
 
-fn in_flight_reservations(tx: &Tx, account_key: &str) -> Result<u64, crate::error::Rejection> {
+/// Explicit account slots plus unresolved remote reservations recorded against this account.
+fn in_flight_reservations(tx: &Tx, account_key: &str) -> u64 {
     let explicit = tx
         .internal_ref()
         .accounts
         .get(account_key)
         .map(|meta| u64::from(meta.in_flight_reservations))
         .unwrap_or(0);
-    let mut stmt = tx
-        .sql
-        .prepare(
-            "SELECT payload FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'",
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, Vec<u8>>(0))
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    let mut pending_remote = 0u64;
-    for row in rows {
-        let bytes = row.map_err(|_| issue(IssueCode::Unsupported))?;
-        if let Ok(res) = serde_json::from_slice::<crate::remote::SlotReservation>(&bytes)
-            && tx
-                .get::<v1::Pin>(&res.agent_id)
-                .is_some_and(|pin| pin.account_key == account_key)
-        {
-            pending_remote += 1;
-        }
-    }
-    Ok(explicit + pending_remote)
+    let pending_remote = tx
+        .internal_ref()
+        .inference_reservations
+        .values()
+        .filter(|reservation| reservation.account_key == account_key)
+        .count() as u64;
+    explicit + pending_remote
 }
 
 pub(crate) fn reserve_account_slot(
@@ -401,7 +388,7 @@ pub(crate) fn complete_pending_disconnect(
         .and_then(|raw| Status::try_from(raw).ok());
     if pending == Some(Status::AccountStatusDisconnected)
         && pin_count(tx.state(), account_key) == 0
-        && in_flight_reservations(tx, account_key)? == 0
+        && in_flight_reservations(tx, account_key) == 0
     {
         account.status = Some(Status::AccountStatusDisconnected as i32);
         account.pending_status = None;
@@ -441,27 +428,23 @@ fn turn_reconciled(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Reject
     if pending_reattach > 0 {
         return Ok(false);
     }
-    if let (Some(pin), Some(meta)) = (
-        tx.get::<v1::Pin>(agent_id),
-        tx.internal_ref().agents.get(agent_id),
-    ) {
-        let slot_key = format!(
-            "inference-slot:{}:{}:{}",
-            tx.env, meta.turn_id, pin.generation
-        );
-        let pending_slot: i64 = tx
-            .sql
-            .query_row(
-                "SELECT COUNT(*) FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done' AND intent_key = ?1",
-                params![slot_key],
-                |row| row.get(0),
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        if pending_slot > 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let generation = tx.get::<v1::Pin>(agent_id).map(|pin| pin.generation);
+    let pending_slot = tx
+        .internal_ref()
+        .inference_reservations
+        .values()
+        .any(|r| r.agent_id == agent_id && Some(r.pin_generation) == generation);
+    Ok(!pending_slot)
+}
+
+/// A manual migration point: the turn ended affirmatively and nothing it started is still open.
+fn turn_safe(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    let settled = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.turn_settled);
+    Ok(settled && turn_reconciled(tx, agent_id)?)
 }
 
 pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
@@ -593,6 +576,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             policy_id: policy.as_ref().map(policy_id),
             route_ordinal: chosen.as_ref().map(|c| c.0).unwrap_or_default(),
             ordinal,
+            turn_settled: chosen.is_none(),
             ..Default::default()
         },
     );
@@ -839,6 +823,7 @@ pub(crate) fn report_provider_error(
             tx.enqueue(
                 format!("reattach:{agent_id}:{}:{turn}", pin.generation),
                 "reattach",
+                ("agents", agent_id),
                 Vec::new(),
             );
             clear_overlay(tx, agent_id);
@@ -984,20 +969,27 @@ fn move_to_primary(
     Ok(next)
 }
 
+/// Records that the agent's current turn ended, then applies a pending next-turn failback.
 pub(crate) fn turn_boundary(
     tx: &mut Tx,
     agent_id: &str,
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
-    let pending = tx
+    let meta = tx
         .internal_ref()
         .agents
         .get(agent_id)
-        .is_some_and(|meta| meta.failback_pending);
-    if !pending {
-        return Ok(None);
-    }
+        .cloned()
+        .ok_or_else(not_found)?;
     if !turn_reconciled(tx, agent_id)? {
         return Err(issue(IssueCode::OwnershipUncertain));
+    }
+    if !meta.turn_settled
+        && let Some(meta) = tx.internal().agents.get_mut(agent_id)
+    {
+        meta.turn_settled = true;
+    }
+    if !meta.failback_pending {
+        return Ok(None);
     }
     move_to_primary(tx, agent_id, "failback_next_turn").map(Some)
 }
@@ -1011,7 +1003,7 @@ pub(crate) fn failback(tx: &mut Tx, request: &v1::FailbackRequest) -> Decision {
     if pin.generation != request.pin_generation {
         return Err(revision_conflict(pin.generation));
     }
-    if !turn_reconciled(tx, &agent_id)? {
+    if !turn_safe(tx, &agent_id)? {
         return Err(issue(IssueCode::OwnershipUncertain));
     }
     let next = move_to_primary(tx, &agent_id, "failback_manual")?;
@@ -1198,10 +1190,12 @@ pub(crate) fn set_fallback_policy(tx: &mut Tx, request: &v1::SetFallbackPolicyRe
     }
     let staged_entries = match &request.entries_ref {
         Some(entries_ref) => {
+            let consumer = target(&request.meta)?.clone();
             let entries = crate::staging::read_rows::<v1::FallbackEntry>(
                 tx,
                 entries_ref,
                 v1::StagePurpose::FallbackChain,
+                &consumer,
             )?;
             validate_fallback_entries(&entries, tx.env)?;
             Some(entries)
@@ -1317,7 +1311,7 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
             account.pending_status = None;
         }
         (_, Status::AccountStatusDisabled) => {
-            let reservations = in_flight_reservations(tx, &entity)?;
+            let reservations = in_flight_reservations(tx, &entity);
             if !pins.is_empty() || reservations > 0 {
                 return Err(
                     issue(IssueCode::GateBlocked).with_count(pins.len() as u64 + reservations)
@@ -1328,7 +1322,7 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
         }
         (_, Status::AccountStatusDisconnected) => match drain {
             AccountDrainPolicy::AccountDrainKeepPins => {
-                if pins.is_empty() && in_flight_reservations(tx, &entity)? == 0 {
+                if pins.is_empty() && in_flight_reservations(tx, &entity) == 0 {
                     account.status = Some(Status::AccountStatusDisconnected as i32);
                     account.pending_status = None;
                 } else {
@@ -1340,7 +1334,7 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
                 let mut uncertain = 0u64;
                 let mut first_uncertain = None;
                 for agent_id in &pins {
-                    if !turn_reconciled(tx, agent_id)? {
+                    if !turn_safe(tx, agent_id)? {
                         uncertain += 1;
                         if first_uncertain.is_none() {
                             first_uncertain =
@@ -1541,10 +1535,12 @@ fn decide_lead(tx: &mut Tx, recovery_id: &str, lead_id: &str) -> v1::RecoveryLea
                 set_agent_state(tx, lead_id, AgentState::Running);
                 if let Some(meta) = tx.internal().agents.get_mut(lead_id) {
                     meta.recovery_paused = false;
+                    meta.turn_settled = false;
                 }
                 tx.enqueue(
                     format!("resume:{recovery_id}:{lead_id}"),
                     "resume",
+                    ("agents", lead_id),
                     Vec::new(),
                 );
                 if !meta.mission_id.is_empty() {

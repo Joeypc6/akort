@@ -13,7 +13,7 @@ fn create_project(daemon_env: &str, request_id: &str) -> v1::CreateProjectReques
             client_request_id: request_id.to_owned(),
             target: Some(target(daemon_env)),
             expected_revision: 0,
-            device_id: "desktop".into(),
+            device_id: "desktop-local".into(),
         }),
         workspace_ref: Some(v1::Ref {
             kind: "workspaces".into(),
@@ -51,7 +51,7 @@ async fn receipts_events_and_projection_survive_restart() {
                 ..target(ENV)
             }),
             expected_revision: 0,
-            device_id: "desktop".into(),
+            device_id: "desktop-local".into(),
         }),
         goal: "Live courier tracking".into(),
         stages_ref: None,
@@ -80,7 +80,7 @@ async fn receipts_events_and_projection_survive_restart() {
                 ..target(ENV)
             }),
             expected_revision: 0,
-            device_id: "phone".into(),
+            device_id: "desktop-local".into(),
         }),
         message_ref: Some(v1::Ref {
             kind: "messages".into(),
@@ -146,7 +146,7 @@ async fn receipts_events_and_projection_survive_restart() {
             &owner(),
             v1::ReceiptQuery {
                 environment_id: ENV.into(),
-                device_id: "phone".into(),
+                device_id: "desktop-local".into(),
                 client_request_id: queue_rid.clone(),
             },
         )
@@ -161,7 +161,7 @@ async fn receipts_events_and_projection_survive_restart() {
             &owner(),
             v1::ReceiptQuery {
                 environment_id: ENV.into(),
-                device_id: "phone".into(),
+                device_id: "desktop-local".into(),
                 client_request_id: rid(),
             },
         )
@@ -186,7 +186,11 @@ async fn receipts_events_and_projection_survive_restart() {
         events.windows(2).all(|pair| pair[0].0 + 1 == pair[1].0),
         "dense monotonic cursors"
     );
-    let (last_cursor, last) = events.last().expect("events");
+    assert!(
+        events.iter().all(|(_, _, scope)| scope.is_some()),
+        "every event persists its scope"
+    );
+    let (last_cursor, last, _) = events.last().expect("events");
     assert_eq!(*last_cursor, head_before);
     assert!(matches!(
         last.change,

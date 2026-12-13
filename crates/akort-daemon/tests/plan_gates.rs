@@ -5,6 +5,7 @@ use akort_daemon::plan_engine::SettleOutcome;
 use akort_daemon::v1;
 use akort_daemon::v1::IssueCode;
 use common::*;
+use prost::Message;
 
 async fn add_lane(daemon: &akort_daemon::AkortDaemon, id: &str) {
     daemon
@@ -600,4 +601,226 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
         .expect_err("recreating archived node id must fail");
     assert_eq!(recreate.code(), tonic::Code::FailedPrecondition);
     assert!(recreate.message().contains("ISSUE_CODE_REVISION_CONFLICT"));
+}
+
+fn compact_ref(milestone: &str, selection_ref: v1::Ref) -> v1::CompactPlanRequest {
+    v1::CompactPlanRequest {
+        meta: meta(entity(milestone), 0),
+        milestone_id: milestone.into(),
+        selection: vec![],
+        selection_ref: Some(selection_ref),
+    }
+}
+
+fn stage_chunk(
+    target: v1::Target,
+    batch_id: &str,
+    ordinal: u64,
+    chunk: Vec<u8>,
+    digest: &str,
+    final_chunk: bool,
+) -> v1::StageBatchRequest {
+    v1::StageBatchRequest {
+        meta: meta(target, 0),
+        batch_id: batch_id.into(),
+        purpose: Some(v1::StagePurpose::PlanCompactSelection as i32),
+        ordinal,
+        digest: digest.into(),
+        chunk,
+        final_chunk,
+    }
+}
+
+#[tokio::test]
+async fn staged_batches_bind_principal_host_and_target_from_the_first_chunk() {
+    let dir = TestDir::new("stage-binding");
+    let daemon = open_seeded(&dir, clock());
+    for id in ["bind-a", "bind-b"] {
+        add_lane(&daemon, id).await;
+        mark_done(&daemon, id).await;
+    }
+    let mut body = Vec::new();
+    for id in ["bind-a", "bind-b"] {
+        v1::NodeRevisionPrecondition {
+            node_id: id.into(),
+            expected_revision: node_revision(&daemon, id),
+        }
+        .encode_length_delimited(&mut body)
+        .expect("encode");
+    }
+    let digest = akort_daemon::staging::digest(&body);
+    let (head, tail) = body.split_at(body.len() / 2);
+    let principal_b = akort_daemon::Actor::new("principal-b", owner().device);
+    let batch = rid();
+
+    let first = daemon
+        .submit(
+            &owner(),
+            stage_chunk(
+                entity("milestone-x"),
+                &batch,
+                0,
+                head.to_vec(),
+                &digest,
+                false,
+            ),
+        )
+        .await
+        .expect("first chunk");
+    assert_accepted(&first);
+    let foreign_chunk = daemon
+        .submit(
+            &principal_b,
+            stage_chunk(
+                entity("milestone-x"),
+                &batch,
+                1,
+                tail.to_vec(),
+                &digest,
+                true,
+            ),
+        )
+        .await
+        .expect("chunk from another principal");
+    assert_rejected(&foreign_chunk, IssueCode::PermissionDenied);
+    let retargeted_chunk = daemon
+        .submit(
+            &owner(),
+            stage_chunk(
+                entity("milestone-y"),
+                &batch,
+                1,
+                tail.to_vec(),
+                &digest,
+                true,
+            ),
+        )
+        .await
+        .expect("chunk for another target");
+    assert_rejected(&retargeted_chunk, IssueCode::PermissionDenied);
+    let sealed = daemon
+        .submit(
+            &owner(),
+            stage_chunk(
+                entity("milestone-x"),
+                &batch,
+                1,
+                tail.to_vec(),
+                &digest,
+                true,
+            ),
+        )
+        .await
+        .expect("final chunk");
+    assert_accepted(&sealed);
+    let sealed = sealed.result.expect("sealed ref");
+
+    let other_principal = daemon
+        .submit(&principal_b, compact_ref("milestone-x", sealed.clone()))
+        .await
+        .expect("principal B consumes");
+    assert_rejected(&other_principal, IssueCode::PermissionDenied);
+    let other_target = daemon
+        .submit(&owner(), compact_ref("milestone-y", sealed.clone()))
+        .await
+        .expect("target Y consumes");
+    assert_rejected(&other_target, IssueCode::PermissionDenied);
+    assert!(daemon.read(|s| s.get::<v1::PlanNode>("bind-a").is_some()));
+
+    let folded = daemon
+        .submit(&owner(), compact_ref("milestone-x", sealed))
+        .await
+        .expect("bound consumer");
+    assert_accepted(&folded);
+    assert!(daemon.read(|s| s.get::<v1::PlanNode>("bind-a").is_none()));
+}
+
+#[tokio::test]
+async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
+    let dir = TestDir::new("compact-large");
+    let daemon = open_seeded(&dir, clock());
+    let total = akort_daemon::plan_engine::MAX_COMPACT_SELECTION + 4;
+    let ids: Vec<String> = (0..total).map(|i| format!("bulk-{i:05}")).collect();
+    let seeded = ids.clone();
+    daemon
+        .host(move |tx| {
+            for id in seeded {
+                tx.internal().nodes.insert(
+                    id.clone(),
+                    akort_daemon::state::NodeMeta {
+                        mission_id: ids::MISSION_LIVE.into(),
+                        done: true,
+                        repo_id: "atlas-app".into(),
+                        attestation: None,
+                    },
+                );
+                tx.put(v1::PlanNode {
+                    id,
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    revision: 1,
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("seed bulk lanes");
+    let selection: Vec<v1::NodeRevisionPrecondition> = ids
+        .iter()
+        .map(|id| v1::NodeRevisionPrecondition {
+            node_id: id.clone(),
+            expected_revision: 1,
+        })
+        .collect();
+
+    let inline = daemon
+        .submit(
+            &owner(),
+            v1::CompactPlanRequest {
+                meta: meta(entity("milestone-bulk"), 0),
+                milestone_id: "milestone-bulk".into(),
+                selection: selection.clone(),
+                selection_ref: None,
+            },
+        )
+        .await
+        .expect("inline over cap");
+    assert_rejected(&inline, IssueCode::InvalidArgument);
+
+    let mut body = Vec::new();
+    for row in &selection {
+        row.encode_length_delimited(&mut body).expect("encode");
+    }
+    let staged = daemon
+        .submit(
+            &owner(),
+            v1::StageBatchRequest {
+                meta: meta(entity("milestone-bulk"), 0),
+                batch_id: rid(),
+                purpose: Some(v1::StagePurpose::PlanCompactSelection as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(&body),
+                chunk: body,
+                final_chunk: true,
+            },
+        )
+        .await
+        .expect("stage selection");
+    assert_accepted(&staged);
+    let folded = daemon
+        .submit(
+            &owner(),
+            compact_ref("milestone-bulk", staged.result.expect("sealed")),
+        )
+        .await
+        .expect("staged compact");
+    assert_accepted(&folded);
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM archived_plan_nodes WHERE milestone_id = 'milestone-bulk'"
+        ),
+        total as i64
+    );
 }

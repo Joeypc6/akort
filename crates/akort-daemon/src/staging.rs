@@ -6,7 +6,8 @@ use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
 use crate::error::{Rejection, invalid, issue, not_found};
-use crate::mission::enum_field;
+use crate::mission::{enum_field, target};
+use crate::state::StagedBinding;
 use crate::storage::{Accepted, Decision, Tx};
 
 pub const MAX_CHUNK: usize = 1024 * 1024;
@@ -23,6 +24,27 @@ pub fn digest(bytes: &[u8]) -> String {
 
 fn storage(_: rusqlite::Error) -> Rejection {
     issue(IssueCode::Unsupported)
+}
+
+/// Canonical scope of a target below its environment; empty means environment-wide.
+pub fn target_key(target: &v1::Target) -> String {
+    [
+        ("project", &target.project_id),
+        ("mission", &target.mission_id),
+        ("node", &target.node_id),
+        ("thread", &target.thread_id),
+        ("turn", &target.turn_id),
+        ("entity", &target.entity_id),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        value
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(|v| format!("{name}={v}"))
+    })
+    .collect::<Vec<_>>()
+    .join(";")
 }
 
 pub(crate) fn stage_batch(tx: &mut Tx, request: &v1::StageBatchRequest) -> Decision {
@@ -48,6 +70,19 @@ pub(crate) fn stage_batch(tx: &mut Tx, request: &v1::StageBatchRequest) -> Decis
         .map_err(storage)?;
     if sealed || first_purpose.is_some_and(|p| p != purpose as i32) || count != request.ordinal {
         return Err(invalid());
+    }
+    let tgt = target(&request.meta)?;
+    let binding = StagedBinding {
+        principal_id: tx.actor.to_owned(),
+        environment_id: tgt.environment_id.clone(),
+        target_key: target_key(tgt),
+    };
+    if request.ordinal == 0 {
+        tx.internal()
+            .staged_bindings
+            .insert(request.batch_id.clone(), binding);
+    } else if tx.internal_ref().staged_bindings.get(&request.batch_id) != Some(&binding) {
+        return Err(issue(IssueCode::PermissionDenied));
     }
     tx.sql
         .execute(
@@ -99,18 +134,16 @@ pub(crate) fn stage_batch(tx: &mut Tx, request: &v1::StageBatchRequest) -> Decis
             params![request.batch_id],
         )
         .map_err(storage)?;
-    let actor = tx.actor.to_owned();
-    tx.internal()
-        .staged_owners
-        .insert(request.batch_id.clone(), actor);
     let sealed = tx.make_ref("staged_batch", &request.batch_id, 1);
     Ok(Accepted::completed(1, Some(sealed)))
 }
 
+/// Reads a sealed batch for `consumer`: same principal, host and target (unless staged environment-wide).
 pub(crate) fn read_sealed(
     tx: &Tx,
     reference: &v1::Ref,
     expected_purpose: StagePurpose,
+    consumer: &v1::Target,
 ) -> Result<Vec<u8>, Rejection> {
     if reference.kind != "staged_batch" || reference.id.is_empty() {
         return Err(invalid());
@@ -118,9 +151,16 @@ pub(crate) fn read_sealed(
     if !reference.environment_id.is_empty() && reference.environment_id != tx.env {
         return Err(issue(IssueCode::PermissionDenied));
     }
-    if let Some(owner) = tx.internal_ref().staged_owners.get(&reference.id)
-        && tx.actor != "host"
-        && owner != tx.actor
+    let binding = tx
+        .internal_ref()
+        .staged_bindings
+        .get(&reference.id)
+        .ok_or_else(|| issue(IssueCode::PermissionDenied))?;
+    let target_ok = binding.target_key.is_empty() || binding.target_key == target_key(consumer);
+    if binding.principal_id != tx.actor
+        || binding.environment_id != tx.env
+        || consumer.environment_id != tx.env
+        || !target_ok
     {
         return Err(issue(IssueCode::PermissionDenied));
     }
@@ -144,8 +184,9 @@ pub(crate) fn read_rows<M: Message + Default>(
     tx: &Tx,
     reference: &v1::Ref,
     expected_purpose: StagePurpose,
+    consumer: &v1::Target,
 ) -> Result<Vec<M>, Rejection> {
-    let bytes = read_sealed(tx, reference, expected_purpose)?;
+    let bytes = read_sealed(tx, reference, expected_purpose, consumer)?;
     let mut slice = bytes.as_slice();
     let mut rows = Vec::new();
     while !slice.is_empty() {

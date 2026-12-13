@@ -2,7 +2,10 @@
 
 use std::sync::OnceLock;
 
-use akort_client::shadow::atlas::{ENV_BUILD, ENV_HOME, ENV_LAB, ENV_LOCAL, ENV_STUDIO};
+use akort_client::shadow::atlas::{
+    ENV_BUILD, ENV_HOME, ENV_LAB, ENV_LOCAL, ENV_STUDIO, MISSION_USAGE, PROJECT_ATLAS,
+    PROJECT_BEACON,
+};
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
@@ -62,17 +65,21 @@ fn env_transport_label(env_id: &str) -> &'static str {
     }
 }
 
+fn env_latency_label(env: &v1::Environment) -> String {
+    if env.stale_since.is_some() {
+        return "Offline".to_owned();
+    }
+    match env.latency_ms {
+        Some(0) => "<1 ms".to_owned(),
+        Some(ms) => format!("{ms} ms"),
+        None => "Offline".to_owned(),
+    }
+}
+
 fn env_summary(env: &v1::Environment) -> String {
     let id = env_id_of(env);
     let transport = env_transport_label(id);
-    if env.stale_since.is_some() {
-        return format!("{transport} · Offline");
-    }
-    match env.latency_ms {
-        Some(0) => format!("{transport} · <1 ms"),
-        Some(ms) => format!("{transport} · {ms} ms"),
-        None => transport.to_owned(),
-    }
+    format!("{transport} · {}", env_latency_label(env))
 }
 
 fn env_workspace_path(env_id: &str) -> &'static str {
@@ -128,62 +135,95 @@ fn live_environments(session: &DesktopSession) -> Vec<&v1::Environment> {
 struct RouteRow {
     kind: &'static str,
     address: &'static str,
-    latency: &'static str,
+    latency: String,
     active: bool,
 }
 
-fn routes_for(env_id: &str) -> Vec<RouteRow> {
+fn routes_for(env: &v1::Environment) -> Vec<RouteRow> {
+    let env_id = env_id_of(env);
+    let active_latency = env_latency_label(env);
     match env_id {
         ENV_LOCAL => vec![RouteRow {
             kind: "Local",
             address: "unix:///run/akortd.sock",
-            latency: "<1 ms",
+            latency: active_latency,
             active: true,
         }],
         ENV_STUDIO => vec![
             RouteRow {
                 kind: "SSH",
                 address: "studio.local",
-                latency: "28 ms",
+                latency: active_latency,
                 active: true,
             },
             RouteRow {
                 kind: "LAN",
                 address: "192.168.1.20",
-                latency: "6 ms",
+                latency: "6 ms".to_owned(),
                 active: false,
             },
             RouteRow {
                 kind: "Tailscale",
                 address: "studio · your tailnet",
-                latency: "34 ms",
+                latency: "34 ms".to_owned(),
                 active: false,
             },
             RouteRow {
                 kind: "Self-hosted relay",
                 address: "relay.home.lan",
-                latency: "61 ms",
+                latency: "61 ms".to_owned(),
                 active: false,
             },
         ],
         ENV_LAB => vec![RouteRow {
             kind: "LAN",
             address: "192.168.1.40",
-            latency: "4 ms",
+            latency: active_latency,
             active: true,
         }],
         ENV_HOME => vec![RouteRow {
             kind: "Self-hosted relay",
             address: "relay.home.lan",
-            latency: "61 ms",
+            latency: active_latency,
             active: true,
         }],
         _ => vec![RouteRow {
             kind: "Tailscale",
             address: "build-host · your tailnet",
-            latency: "Offline",
+            latency: active_latency,
             active: false,
         }],
+    }
+}
+
+fn mission_environment_id<'a>(session: &'a DesktopSession, mission: &'a v1::Mission) -> &'a str {
+    if let Some(root) = session.snapshot.agents.get(&mission.root_id)
+        && !root.execution_environment_id.is_empty()
+    {
+        return root.execution_environment_id.as_str();
+    }
+    let id = mission.r#ref.as_ref().map_or("", |r| r.id.as_str());
+    if id == MISSION_USAGE {
+        return ENV_STUDIO;
+    }
+    mission
+        .r#ref
+        .as_ref()
+        .map(|r| r.environment_id.as_str())
+        .filter(|env| !env.is_empty())
+        .unwrap_or(ENV_LOCAL)
+}
+
+fn mission_display_title(mission: &v1::Mission) -> String {
+    let project = match mission.project_id.as_str() {
+        PROJECT_ATLAS => Some("Atlas"),
+        PROJECT_BEACON => Some("Beacon"),
+        "" => None,
+        other => Some(other),
+    };
+    match project {
+        Some(name) => format!("{name} / {}", mission.title),
+        None => mission.title.clone(),
     }
 }
 
@@ -546,13 +586,9 @@ fn render_machine_detail(
     let dest_id = env_id_of(live_env).to_owned();
     let machine_name = live_env.name.clone();
     let online = live_env.stale_since.is_none();
-    let routes = routes_for(&dest_id);
+    let routes = routes_for(live_env);
     let transport = env_transport_label(&dest_id);
-    let latency_label = match live_env.latency_ms {
-        Some(0) => "<1 ms".to_owned(),
-        Some(ms) => format!("{ms} ms"),
-        None => "Offline".to_owned(),
-    };
+    let latency_label = env_latency_label(live_env);
     let topology_line = if dest_id == ENV_LOCAL {
         format!("This Mac  ── Local {latency_label} ──▶  Origin WAL")
     } else {
@@ -592,9 +628,10 @@ fn render_machine_detail(
         .snapshot
         .missions
         .values()
+        .filter(|m| mission_environment_id(session, m) == dest_id)
         .filter_map(|m| {
             let running = m.counts.map_or(0, |c| c.running);
-            (running > 0).then(|| (m.title.clone(), running))
+            (running > 0).then(|| (mission_display_title(m), running))
         })
         .take(3)
         .collect();
@@ -852,38 +889,70 @@ fn render_machine_detail(
                         components::secondary_button("env-handoff", "Hand off thread")
                             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                             let mission_id = s.active_mission_id.clone();
-                            let fence = {
-                                let mut st = ui_state().lock();
-                                st.handoff_fence += 1;
-                                st.status_note = Some(format!(
-                                    "Fenced handoff requested to {handoff_name} (handoff_fence={})",
-                                    st.handoff_fence
-                                ));
-                                st.handoff_fence
-                            };
-                            let source_env = if s.snapshot.environment_id.is_empty() {
-                                ENV_LOCAL.to_owned()
-                            } else {
-                                s.snapshot.environment_id.clone()
-                            };
-                            let checkpoint_ref = s
+                            let Some(checkpoint_ref) = s
                                 .snapshot
                                 .pins
                                 .values()
                                 .find_map(|p| p.checkpoint_ref.clone())
-                                .unwrap_or_else(|| v1::Ref {
-                                    kind: "checkpoint".to_owned(),
-                                    id: format!("ckpt-{mission_id}-{fence}"),
-                                    revision: fence,
-                                    environment_id: source_env,
-                                });
+                            else {
+                                ui_state().lock().status_note = Some(
+                                    "Handoff requires prepared destination acknowledgment before source retirement"
+                                        .to_owned(),
+                                );
+                                cx.notify();
+                                return;
+                            };
+                            let next_fence = {
+                                let mut st = ui_state().lock();
+                                let next = st.handoff_fence + 1;
+                                st.status_note = Some(format!(
+                                    "Submitting fenced handoff to {handoff_name} (handoff_fence={next})…"
+                                ));
+                                next
+                            };
                             let rpc = s.store.handoff_mission(
                                 &mission_id,
                                 &handoff_dest,
                                 Some(checkpoint_ref),
-                                fence,
+                                next_fence,
                             );
-                            s.rt.spawn(rpc);
+                            let dest_name = handoff_name.clone();
+                            let handle = s.rt.spawn(rpc);
+                            cx.spawn(async move |this, cx| {
+                                let outcome = handle.await;
+                                this.update(cx, |session, cx| {
+                                    let mut st = ui_state().lock();
+                                    match outcome {
+                                        Ok(Ok(receipt)) if receipt.issue.is_none() => {
+                                            st.handoff_fence = next_fence;
+                                            st.status_note = Some(format!(
+                                                "Fenced handoff confirmed to {dest_name} (handoff_fence={next_fence})"
+                                            ));
+                                            session.last_error = None;
+                                        }
+                                        Ok(Ok(receipt)) => {
+                                            let code = receipt
+                                                .issue
+                                                .and_then(|i| i.code)
+                                                .and_then(|c| v1::IssueCode::try_from(c).ok());
+                                            st.status_note = Some(format!(
+                                                "Handoff blocked ({code:?}): prepared destination acknowledgment required before source retirement"
+                                            ));
+                                        }
+                                        Ok(Err(error)) => {
+                                            st.status_note = Some(format!("Handoff failed: {error}"));
+                                            session.last_error = Some(format!("handoff: {error}"));
+                                        }
+                                        Err(join) => {
+                                            st.status_note = Some(format!("Handoff failed: {join}"));
+                                        }
+                                    }
+                                    drop(st);
+                                    cx.notify();
+                                })
+                                .ok();
+                            })
+                            .detach();
                             cx.notify();
                         })),
                     )
