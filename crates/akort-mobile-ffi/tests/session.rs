@@ -137,6 +137,7 @@ fn observer_receives_updates_and_stops_cleanly_on_close() {
     assert!(saw_offline);
 
     session.close();
+    while rx.try_recv().is_ok() {}
     let count_at_close = count.load(Ordering::SeqCst);
 
     // Mutate after close and verify zero stale emissions.

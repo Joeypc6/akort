@@ -157,7 +157,19 @@ pub(crate) fn read_sealed(
         .staged_bindings
         .get(&reference.id)
         .ok_or_else(|| issue(IssueCode::PermissionDenied))?;
-    let target_ok = binding.target_key.is_empty() || binding.target_key == target_key(consumer);
+    let thread_entity_only_ok = consumer.thread_id.is_some()
+        && consumer.entity_id.is_some()
+        && binding.target_key
+            == target_key(&v1::Target {
+                environment_id: consumer.environment_id.clone(),
+                mission_id: None,
+                thread_id: consumer.thread_id.clone(),
+                entity_id: consumer.entity_id.clone(),
+                ..Default::default()
+            });
+    let target_ok = binding.target_key.is_empty()
+        || binding.target_key == target_key(consumer)
+        || thread_entity_only_ok;
     if binding.principal_id != tx.actor
         || binding.environment_id != tx.env
         || consumer.environment_id != tx.env

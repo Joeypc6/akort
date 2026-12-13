@@ -785,6 +785,26 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                 };
                 let raw_key = identity.public_key.clone();
                 let device_id = identity.device_id.clone();
+                let stored_verifier = tx
+                    .internal_ref()
+                    .device_credentials
+                    .get(&device_id)
+                    .cloned();
+                if let Some(hex) = redacted_verifier_hex(&raw_key)
+                    && stored_verifier.as_deref() == Some(hex)
+                {
+                    tx.sql
+                        .execute(
+                            "UPDATE receipts SET format_version = ?1
+                             WHERE actor = ?2 AND environment_id = ?3 AND client_request_id = ?4",
+                            params![RECEIPT_FORMAT_VERSION, actor, env, request_id],
+                        )
+                        .map_err(|_| issue(v1::IssueCode::Unsupported))?;
+                    if accepted {
+                        confirmed_canonical.insert(device_id, hex.to_owned());
+                    }
+                    continue;
+                }
                 let canonical = crate::daemon::credential_digest(&device_id, &raw_key);
                 identity.public_key = format!("sha256:{canonical}");
                 let redacted_bytes = req.encode_to_vec();
@@ -822,6 +842,23 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                         .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                     continue;
                 };
+                let stored_verifier = tx
+                    .internal_ref()
+                    .device_credentials
+                    .get(&identity.device_id)
+                    .cloned();
+                if let Some(hex) = redacted_verifier_hex(&identity.public_key)
+                    && stored_verifier.as_deref() == Some(hex)
+                {
+                    tx.sql
+                        .execute(
+                            "UPDATE receipts SET format_version = ?1
+                             WHERE actor = ?2 AND environment_id = ?3 AND client_request_id = ?4",
+                            params![RECEIPT_FORMAT_VERSION, actor, env, request_id],
+                        )
+                        .map_err(|_| issue(v1::IssueCode::Unsupported))?;
+                    continue;
+                }
                 let canonical =
                     crate::daemon::credential_digest(&identity.device_id, &identity.public_key);
                 identity.public_key = format!("sha256:{canonical}");

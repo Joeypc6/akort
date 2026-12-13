@@ -160,7 +160,19 @@ impl World {
             } else {
                 consumer.environment_id.as_str()
             };
-            let target_ok = batch.target_key.is_empty() || batch.target_key == target_key(consumer);
+            let thread_entity_only_ok = consumer.thread_id.is_some()
+                && consumer.entity_id.is_some()
+                && batch.target_key
+                    == target_key(&v1::Target {
+                        environment_id: consumer.environment_id.clone(),
+                        mission_id: None,
+                        thread_id: consumer.thread_id.clone(),
+                        entity_id: consumer.entity_id.clone(),
+                        ..Default::default()
+                    });
+            let target_ok = batch.target_key.is_empty()
+                || batch.target_key == target_key(consumer)
+                || thread_entity_only_ok;
             if batch.environment_id != self.env_id || consumer_env != self.env_id || !target_ok {
                 return Err(issue(v1::IssueCode::PermissionDenied));
             }
