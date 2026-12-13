@@ -117,7 +117,7 @@ pub fn render_prs(
     let drawer_open = session.pr_diff_open || session.pr_sub_tab == PrSubTab::Changes;
 
     let body = match session.pr_sub_tab {
-        PrSubTab::Overview => render_ai_review_guide(session, selected, bump),
+        PrSubTab::Overview => render_ai_review_guide(session, selected, bump, cx),
         PrSubTab::Checks => render_checks(session, selected, bump, cx),
         PrSubTab::Threads => render_threads(selected, bump),
         PrSubTab::Changes => render_changes_list(session, bump, cx),
@@ -384,37 +384,205 @@ fn render_ai_review_guide(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
     bump: f32,
+    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let head = pr.map_or(HEAD_248, |p| p.head_sha.as_str());
+    let branch = pr.map_or("feat/live-map", |p| p.branch.as_str());
     let untriaged = pr_untriaged_count(session);
 
-    let files = [
+    let narrative_card = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::section_label("AI REVIEW NARRATIVE"))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    format!("{branch} · head {head}"),
+                )),
+        )
+        .child(components::text(
+            theme::size::CHROME + bump,
+            theme::BODY,
+            "Guards out-of-order GPS batches with last_seq in CourierMap::apply_batch, preserves the fallback marker across reconnects, adds stream backoff in stream.rs, and wires PositionEvent into ios/CourierMap.swift with 8 route replay fixtures.",
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .pt(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme::STATUS_WARN)
+                                .font_family(theme::FONT_MONO)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .text_color(AgentState::NeedsYou.color())
+                                .child("Risk · Stream"),
+                        )
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::BODY,
+                            "src/location/stream.rs overlaps Fallback marker lock; confirm single reconnect timer on network flap.",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme::RAISED)
+                                .font_family(theme::FONT_MONO)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .text_color(theme::ACCENT)
+                                .child("Gate"),
+                        )
+                        .child(components::text(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::MUTED,
+                            format!(
+                                "Route replay passed 2/3 reviews; {untriaged} review follow-ups require triage before landing."
+                            ),
+                        )),
+                ),
+        );
+
+    let failed_ci_card = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(theme::STATUS_RED)
+        .border_1()
+        .border_color(AgentState::Failed.color())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(theme::BG)
+                                .font_family(theme::FONT_MONO)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AgentState::Failed.color())
+                                .child("✕ Failed CI"),
+                        )
+                        .child(
+                            components::mono(
+                                theme::size::MONO_LOG + bump,
+                                theme::INK,
+                                CHECK_REPLAY_KEEPS_MARKER,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                )
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    AgentState::Failed.color(),
+                    "7/8 passed · tests/replay.rs:184",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .bg(theme::BG)
+                .border_1()
+                .border_color(theme::LINE)
+                .child(components::mono(
+                    theme::size::MONO_LOG + bump,
+                    AgentState::Running.color(),
+                    "Expected: Some(Marker { lat: 37.7749, lng: -122.4194, fallback: true })",
+                ))
+                .child(components::mono(
+                    theme::size::MONO_LOG + bump,
+                    AgentState::Failed.color(),
+                    "Received: None (marker cleared when out-of-order seq 41 < last_seq 42)",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::BODY,
+                    "Blocks Merge queue and Land Lane until replay_keeps_marker passes.",
+                ))
+                .child(
+                    components::secondary_button("pr-overview-view-checks", "View checks (8)")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(|session, _, _, cx| {
+                            session.pr_sub_tab = PrSubTab::Checks;
+                            cx.notify();
+                        })),
+                ),
+        );
+
+    let threads_preview = [
         (
-            "src/delivery/map.rs",
-            "+14 −3",
-            "Guards out-of-order GPS batches with last_seq and keeps fallback marker on empty tick.",
+            "src/delivery/map.rs:87-89",
+            "Open · 2 comments",
+            "Confirm ordered_latest preserves the previous marker when an older GPS batch arrives after reconnect.",
         ),
         (
-            "src/location/stream.rs",
-            "+21 −7",
-            "Reconnect backoff loop; verify single active timer on rapid network flap.",
-        ),
-        (
-            "tests/replay.rs",
-            "+41 −0",
-            "Adds courier route replay fixtures; replay_keeps_marker failing at line 184.",
-        ),
-        (
-            "ios/CourierMap.swift",
-            "+8 −2",
-            "Consumes new PositionEvent payload and preserves marker annotation.",
+            "tests/replay.rs:184",
+            "Open · 1 comment",
+            "replay_keeps_marker asserts non-empty marker after out-of-order replay batch.",
         ),
     ];
 
-    let mut file_cards = div().flex().flex_col().gap(px(6.0));
-    for (path, stat, note) in files {
-        file_cards = file_cards.child(
+    let mut thread_cards = div().flex().flex_col().gap(px(6.0));
+    for (idx, (loc, meta, summary)) in threads_preview.into_iter().enumerate() {
+        thread_cards = thread_cards.child(
             div()
+                .id(("pr-overview-thread", idx))
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -423,6 +591,12 @@ fn render_ai_review_guide(
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
+                .hover(|s| s.border_color(theme::HOVER_EDGE))
+                .cursor_pointer()
+                .on_click(cx.listener(|session, _, _, cx| {
+                    session.pr_sub_tab = PrSubTab::Threads;
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .flex()
@@ -431,50 +605,41 @@ fn render_ai_review_guide(
                         .justify_between()
                         .child(components::mono(
                             theme::size::MONO_LOG + bump,
-                            theme::INK,
-                            path,
+                            theme::ACCENT,
+                            loc,
                         ))
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::TERTIARY,
-                            stat,
+                            meta,
                         )),
                 )
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,
                     theme::BODY,
-                    note,
+                    summary,
                 )),
         );
     }
 
-    let evidence_card = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .bg(theme::PANEL)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
-        .child(components::section_label("RISK NOTES & VERIFICATION EVIDENCE"))
-        .child(components::text(
-            theme::size::CHROME + bump,
-            theme::BODY,
-            format!(
-                "Bound to head {head}. Route replay passed 2/3 reviews; 7 of 8 checks passed (replay_keeps_marker failed at tests/replay.rs:184). {untriaged} review follow-ups require triage before landing."
-            ),
-        ));
-
     div()
+        .id("pr-overview-scroll")
         .flex()
         .flex_col()
         .size_full()
         .p(px(16.0))
         .gap(px(12.0))
-        .child(components::section_label("AI REVIEW GUIDE · CHANGED FILES"))
-        .child(file_cards)
-        .child(evidence_card)
+        .overflow_y_scroll()
+        .child(narrative_card)
+        .child(failed_ci_card)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(components::section_label("UNRESOLVED THREADS (2)"))
+                .child(thread_cards),
+        )
         .into_any_element()
 }
 

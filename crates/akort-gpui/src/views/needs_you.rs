@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use akort_client::shadow::atlas::{BEACON_FAILING_CHECK, PR_92};
+use akort_client::shadow::atlas::{AGENT_LOCATION_STREAM, PR_92};
 use gpui::{
     AnyElement, ClickEvent, Context, FontWeight, Global, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
@@ -49,7 +49,6 @@ struct NeedsYouUiState {
     chosen_options: HashMap<String, String>,
     custom_answers: HashMap<String, String>,
     expanded_commands: HashSet<String>,
-    beacon_ci_handled: bool,
     beacon_ci_logs_open: bool,
 }
 
@@ -107,16 +106,9 @@ pub fn render_needs_you(
     let total_count = open.len();
     let blocking_count = open.iter().filter(|r| r.blocking).count();
 
-    let (filter, select_mode, selected_count, beacon_handled) = cx
+    let (filter, select_mode, selected_count) = cx
         .try_global::<NeedsYouUiState>()
-        .map(|s| {
-            (
-                s.filter,
-                s.select_mode,
-                s.selected_ids.len(),
-                s.beacon_ci_handled,
-            )
-        })
+        .map(|s| (s.filter, s.select_mode, s.selected_ids.len()))
         .unwrap_or_default();
 
     let count_label = format!(
@@ -199,15 +191,8 @@ pub fn render_needs_you(
         .copied()
         .filter(|r| matches_filter(r, filter))
         .collect();
-    let has_live_ci = open
-        .iter()
-        .any(|r| matches!(r.body, Some(v1::owner_request::Body::FailedCi(_))));
-    let show_beacon_ci = !open.is_empty()
-        && !has_live_ci
-        && !beacon_handled
-        && matches!(filter, InboxFilter::All | InboxFilter::Ci);
 
-    let body = if filtered.is_empty() && !show_beacon_ci {
+    let body = if filtered.is_empty() {
         render_empty_state(total_count == 0, filter, bump, cx)
     } else {
         let mut primary_used = false;
@@ -272,20 +257,6 @@ pub fn render_needs_you(
                 }
                 None => {}
             }
-        }
-
-        if show_beacon_ci {
-            let use_primary = !primary_used;
-            cards = cards.child(render_failed_ci_card(
-                None,
-                PR_92,
-                BEACON_FAILING_CHECK,
-                "src/export.rs:216",
-                use_primary,
-                select_mode,
-                bump,
-                cx,
-            ));
         }
 
         cards.into_any_element()
@@ -567,7 +538,7 @@ fn render_decision_card(
         .child(components::text(
             theme::size::CHROME + bump,
             if custom_text.is_empty() {
-                theme::DISABLED
+                theme::TERTIARY
             } else {
                 theme::INK
             },
@@ -633,6 +604,71 @@ fn render_decision_card(
         ))
         .child(send_btn);
 
+    let is_location_stream = req.source_id == AGENT_LOCATION_STREAM;
+    let mission_context = if is_location_stream {
+        "Atlas · Live courier tracking · Spec 2/3".to_owned()
+    } else {
+        session
+            .active_mission()
+            .map_or_else(|| "Atlas".to_owned(), |m| format!("Atlas · {}", m.title))
+    };
+    let blocking_consequence = if is_location_stream {
+        Some("Blocks Client lead and Map view refresh cadence until answered")
+    } else if req.blocking {
+        Some("Blocks downstream mission lanes until answered")
+    } else {
+        None
+    };
+
+    let mut content = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(14.0))
+        .child(header)
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::TERTIARY,
+            mission_context,
+        ))
+        .child(
+            components::text(
+                theme::size::HEADING + bump,
+                theme::INK,
+                decision.question.clone(),
+            )
+            .font_weight(FontWeight::SEMIBOLD),
+        );
+
+    if let Some(consequence) = blocking_consequence {
+        content = content.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .bg(theme::STATUS_WARN)
+                .border_1()
+                .border_color(theme::LINE)
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    AgentState::NeedsYou.color(),
+                    AgentState::NeedsYou.symbol(),
+                ))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::BODY,
+                    consequence,
+                )),
+        );
+    }
+
+    content = content.child(options_col).child(custom_input).child(footer);
+
     div()
         .flex()
         .flex_row()
@@ -647,26 +683,7 @@ fn render_decision_card(
                 .flex_none()
                 .bg(AgentState::NeedsYou.color()),
         )
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .p(px(14.0))
-                .child(header)
-                .child(
-                    components::text(
-                        theme::size::HEADING + bump,
-                        theme::INK,
-                        decision.question.clone(),
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(options_col)
-                .child(custom_input)
-                .child(footer),
-        )
+        .child(content)
         .into_any_element()
 }
 
@@ -909,9 +926,6 @@ fn render_failed_ci_card(
                 },
                 cx,
             );
-        } else {
-            cx.default_global::<NeedsYouUiState>().beacon_ci_handled = true;
-            cx.notify();
         }
     }));
 
@@ -1050,9 +1064,6 @@ fn render_failed_ci_card(
                                         },
                                         cx,
                                     );
-                                } else {
-                                    cx.default_global::<NeedsYouUiState>().beacon_ci_handled = true;
-                                    cx.notify();
                                 }
                             },
                         )),

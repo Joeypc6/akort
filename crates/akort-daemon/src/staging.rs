@@ -2,9 +2,10 @@
 
 use akort_proto::v1;
 use akort_proto::v1::{IssueCode, StagePurpose};
-use rusqlite::params;
+use prost::Message;
+use rusqlite::{OptionalExtension, params};
 
-use crate::error::{Rejection, invalid, issue};
+use crate::error::{Rejection, invalid, issue, not_found};
 use crate::mission::enum_field;
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -98,6 +99,57 @@ pub(crate) fn stage_batch(tx: &mut Tx, request: &v1::StageBatchRequest) -> Decis
             params![request.batch_id],
         )
         .map_err(storage)?;
+    let actor = tx.actor.to_owned();
+    tx.internal()
+        .staged_owners
+        .insert(request.batch_id.clone(), actor);
     let sealed = tx.make_ref("staged_batch", &request.batch_id, 1);
     Ok(Accepted::completed(1, Some(sealed)))
+}
+
+pub(crate) fn read_sealed(
+    tx: &Tx,
+    reference: &v1::Ref,
+    expected_purpose: StagePurpose,
+) -> Result<Vec<u8>, Rejection> {
+    if reference.kind != "staged_batch" || reference.id.is_empty() {
+        return Err(invalid());
+    }
+    if !reference.environment_id.is_empty() && reference.environment_id != tx.env {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    if let Some(owner) = tx.internal_ref().staged_owners.get(&reference.id)
+        && tx.actor != "host"
+        && owner != tx.actor
+    {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let row: Option<(i32, String, Vec<u8>)> = tx
+        .sql
+        .query_row(
+            "SELECT purpose, digest, body FROM staged_batches WHERE batch_id = ?1",
+            params![reference.id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let (purpose, saved_digest, body) = row.ok_or_else(not_found)?;
+    if purpose != expected_purpose as i32 || digest(&body) != saved_digest {
+        return Err(invalid());
+    }
+    Ok(body)
+}
+
+pub(crate) fn read_rows<M: Message + Default>(
+    tx: &Tx,
+    reference: &v1::Ref,
+    expected_purpose: StagePurpose,
+) -> Result<Vec<M>, Rejection> {
+    let bytes = read_sealed(tx, reference, expected_purpose)?;
+    let mut slice = bytes.as_slice();
+    let mut rows = Vec::new();
+    while !slice.is_empty() {
+        rows.push(M::decode_length_delimited(&mut slice).map_err(|_| invalid())?);
+    }
+    Ok(rows)
 }

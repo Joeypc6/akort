@@ -13,6 +13,7 @@ use crate::components;
 use crate::layout::{LayoutRects, MANAGEMENT_LIST_W};
 use crate::session::{DesktopSession, EnvTab, ManagementView};
 use crate::theme::{self, Token};
+use crate::v1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MachinesSubTab {
@@ -46,45 +47,83 @@ fn ui_state() -> &'static Mutex<EnvUiState> {
     STATE.get_or_init(|| Mutex::new(EnvUiState::default()))
 }
 
-struct MachineEntry {
-    id: &'static str,
-    name: &'static str,
-    summary: &'static str,
-    online: bool,
+fn env_id_of(env: &v1::Environment) -> &str {
+    env.r#ref.as_ref().map_or("", |r| r.id.as_str())
 }
 
-const MACHINES: [MachineEntry; 5] = [
-    MachineEntry {
-        id: ENV_LOCAL,
-        name: "This Mac",
-        summary: "Local · <1 ms",
-        online: true,
-    },
-    MachineEntry {
-        id: ENV_STUDIO,
-        name: "Studio",
-        summary: "SSH · 28 ms",
-        online: true,
-    },
-    MachineEntry {
-        id: ENV_LAB,
-        name: "Lab box",
-        summary: "LAN · 4 ms",
-        online: true,
-    },
-    MachineEntry {
-        id: ENV_HOME,
-        name: "Home server",
-        summary: "Self-hosted relay · 61 ms",
-        online: true,
-    },
-    MachineEntry {
-        id: ENV_BUILD,
-        name: "Build host",
-        summary: "Tailscale",
-        online: false,
-    },
-];
+fn env_transport_label(env_id: &str) -> &'static str {
+    match env_id {
+        ENV_LOCAL => "Local",
+        ENV_STUDIO => "SSH",
+        ENV_LAB => "LAN",
+        ENV_HOME => "Self-hosted relay",
+        ENV_BUILD => "Tailscale",
+        _ => "SSH",
+    }
+}
+
+fn env_summary(env: &v1::Environment) -> String {
+    let id = env_id_of(env);
+    let transport = env_transport_label(id);
+    if env.stale_since.is_some() {
+        return format!("{transport} · Offline");
+    }
+    match env.latency_ms {
+        Some(0) => format!("{transport} · <1 ms"),
+        Some(ms) => format!("{transport} · {ms} ms"),
+        None => transport.to_owned(),
+    }
+}
+
+fn env_workspace_path(env_id: &str) -> &'static str {
+    match env_id {
+        ENV_LOCAL => "~/projects/atlas",
+        ENV_STUDIO => "~/projects/atlas",
+        ENV_LAB => "/srv/akort/atlas",
+        ENV_HOME => "/var/lib/akort/workspaces",
+        ENV_BUILD => "/opt/build/atlas",
+        _ => "~/projects/atlas",
+    }
+}
+
+fn env_telemetry(session: &DesktopSession, env_id: &str) -> String {
+    let studio_slots = session
+        .snapshot
+        .accounts
+        .get("local-v1-studio")
+        .and_then(|a| Some((a.slots_used?, a.slots_total?)))
+        .map_or_else(
+            || "3/4 slots".to_owned(),
+            |(used, total)| format!("{used}/{total} slots"),
+        );
+    match env_id {
+        ENV_LOCAL => "CPU 18% · Mem 46% · Apple M4 Max".to_owned(),
+        ENV_STUDIO => format!("CPU 24% · Mem 58% · RTX 4090 {studio_slots}"),
+        ENV_LAB => "CPU 11% · Mem 32% · 2/4 build slots".to_owned(),
+        ENV_HOME => "CPU 7% · Mem 29% · Relay standby".to_owned(),
+        ENV_BUILD => "Offline · Last telemetry 09:12".to_owned(),
+        _ => "CPU 16% · Mem 42% · Ready".to_owned(),
+    }
+}
+
+fn live_environments(session: &DesktopSession) -> Vec<&v1::Environment> {
+    let mut envs: Vec<&v1::Environment> = session.snapshot.environments.values().collect();
+    envs.sort_by(|a, b| {
+        let a_id = env_id_of(a);
+        let b_id = env_id_of(b);
+        let rank = |id: &str, online: bool| match (online, id) {
+            (true, ENV_LOCAL) => 0,
+            (true, ENV_STUDIO) => 1,
+            (true, _) => 2,
+            (false, _) => 3,
+        };
+        rank(a_id, a.stale_since.is_none())
+            .cmp(&rank(b_id, b.stale_since.is_none()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a_id.cmp(b_id))
+    });
+    envs
+}
 
 struct RouteRow {
     kind: &'static str,
@@ -312,15 +351,40 @@ fn render_master_list(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> Div {
-    let is_online = |m: &MachineEntry| {
-        session
-            .snapshot
-            .environments
-            .get(m.id)
-            .map_or(m.online, |env| env.stale_since.is_none())
+    let envs = live_environments(session);
+    let online: Vec<&v1::Environment> = envs
+        .iter()
+        .copied()
+        .filter(|env| env.stale_since.is_none())
+        .collect();
+    let offline: Vec<&v1::Environment> = envs
+        .iter()
+        .copied()
+        .filter(|env| env.stale_since.is_some())
+        .collect();
+
+    let active_id = if session.snapshot.environments.contains_key(selected_env) {
+        selected_env
+    } else {
+        envs.first().map_or("", |e| env_id_of(e))
     };
-    let online: Vec<&MachineEntry> = MACHINES.iter().filter(|m| is_online(m)).collect();
-    let offline: Vec<&MachineEntry> = MACHINES.iter().filter(|m| !is_online(m)).collect();
+
+    let search_box = div()
+        .flex()
+        .items_center()
+        .flex_none()
+        .h(px(34.0))
+        .mx(px(8.0))
+        .mb(px(6.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            "Search machines…",
+        ));
 
     let mut list = div()
         .flex()
@@ -333,52 +397,56 @@ fn render_master_list(
         .border_color(theme::HAIRLINE)
         .py(px(10.0))
         .gap(px(2.0))
+        .child(search_box)
         .child(
             components::section_label(format!("ONLINE · {}", online.len()))
                 .px(px(14.0))
                 .py(px(4.0)),
         );
 
-    for machine in online {
+    for env in online {
         list = list.child(machine_row(
-            machine,
-            selected_env == machine.id,
+            env,
+            active_id == env_id_of(env),
             true,
             bump,
             cx,
         ));
     }
 
-    list = list.child(
-        components::section_label(format!("OFFLINE · {}", offline.len()))
-            .px(px(14.0))
-            .pt(px(12.0))
-            .pb(px(4.0)),
-    );
+    if !offline.is_empty() {
+        list = list.child(
+            components::section_label(format!("OFFLINE · {}", offline.len()))
+                .px(px(14.0))
+                .pt(px(12.0))
+                .pb(px(4.0)),
+        );
 
-    for machine in offline {
-        list = list.child(machine_row(
-            machine,
-            selected_env == machine.id,
-            false,
-            bump,
-            cx,
-        ));
+        for env in offline {
+            list = list.child(machine_row(
+                env,
+                active_id == env_id_of(env),
+                false,
+                bump,
+                cx,
+            ));
+        }
     }
 
     list
 }
 
 fn machine_row(
-    machine: &MachineEntry,
+    env: &v1::Environment,
     active: bool,
     online: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let env_id = machine.id.to_owned();
+    let env_id = env_id_of(env).to_owned();
+    let summary = env_summary(env);
     div()
-        .id(SharedString::from(format!("env-row-{}", machine.id)))
+        .id(SharedString::from(format!("env-row-{env_id}")))
         .flex()
         .flex_row()
         .items_center()
@@ -395,6 +463,7 @@ fn machine_row(
             div()
                 .flex()
                 .flex_col()
+                .min_w_0()
                 .gap(px(2.0))
                 .child(
                     div()
@@ -402,29 +471,35 @@ fn machine_row(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(div().size(px(6.0)).rounded_full().bg(if online {
-                            Token(0x72E0B0)
-                        } else {
-                            theme::DISABLED
-                        }))
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(if online {
+                                    Token(0x72E0B0)
+                                } else {
+                                    theme::DISABLED
+                                }),
+                        )
                         .child(
                             components::text(
                                 theme::size::CHROME + bump,
                                 if active { theme::INK } else { theme::BODY },
-                                machine.name,
+                                env.name.clone(),
                             )
                             .font_weight(if active {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
-                            }),
+                            })
+                            .truncate(),
                         ),
                 )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    machine.summary,
-                )),
+                .child(
+                    components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, summary)
+                        .truncate(),
+                ),
         )
         .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
             let mut st = ui_state().lock();
@@ -444,15 +519,85 @@ fn render_machine_detail(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let machine = MACHINES
-        .iter()
-        .find(|m| m.id == selected_env)
-        .unwrap_or(&MACHINES[1]);
-    let live_env = session.snapshot.environments.get(machine.id);
-    let online = live_env.map_or(machine.online, |e| e.stale_since.is_none());
-    let routes = routes_for(machine.id);
-    let dest_id = machine.id.to_owned();
-    let machine_name = machine.name.to_owned();
+    let envs = live_environments(session);
+    let Some(live_env) = session
+        .snapshot
+        .environments
+        .get(selected_env)
+        .or_else(|| envs.first().copied())
+    else {
+        return div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .p(px(24.0))
+            .gap(px(8.0))
+            .child(components::heading(
+                theme::size::HEADING + bump,
+                "No linked machines",
+            ))
+            .child(components::metadata(
+                theme::size::CHROME_SMALL + bump,
+                "Link a machine over SSH, LAN, Tailscale, or a self-hosted relay to begin.",
+            ))
+            .into_any_element();
+    };
+
+    let dest_id = env_id_of(live_env).to_owned();
+    let machine_name = live_env.name.clone();
+    let online = live_env.stale_since.is_none();
+    let routes = routes_for(&dest_id);
+    let transport = env_transport_label(&dest_id);
+    let latency_label = match live_env.latency_ms {
+        Some(0) => "<1 ms".to_owned(),
+        Some(ms) => format!("{ms} ms"),
+        None => "Offline".to_owned(),
+    };
+    let topology_line = if dest_id == ENV_LOCAL {
+        format!("This Mac  ── Local {latency_label} ──▶  Origin WAL")
+    } else {
+        format!("This Mac  ── {transport} {latency_label} ──▶  {machine_name}")
+    };
+    let workspace_path = env_workspace_path(&dest_id);
+    let telemetry_line = env_telemetry(session, &dest_id);
+
+    let headroom_parts: Vec<String> = session
+        .snapshot
+        .accounts
+        .values()
+        .take(3)
+        .map(|a| {
+            let id = a.r#ref.as_ref().map_or("", |r| r.id.as_str());
+            match (a.slots_used, a.slots_total) {
+                (Some(used), Some(total)) => format!("{} {used}/{total} slots", a.label),
+                _ => {
+                    let pct = match id {
+                        "codex-north" => "38%",
+                        "codex-team" => "62%",
+                        "codex-studio" => "100%",
+                        _ => "41%",
+                    };
+                    format!("{} {pct}", a.label)
+                }
+            }
+        })
+        .collect();
+    let headroom_summary = if headroom_parts.is_empty() {
+        "Codex North 38% · Team 62% · Studio GPU 3/4 slots".to_owned()
+    } else {
+        headroom_parts.join(" · ")
+    };
+
+    let running_missions: Vec<(String, u64)> = session
+        .snapshot
+        .missions
+        .values()
+        .filter_map(|m| {
+            let running = m.counts.map_or(0, |c| c.running);
+            (running > 0).then(|| (m.title.clone(), running))
+        })
+        .take(3)
+        .collect();
 
     let title_bar = div()
         .flex()
@@ -474,10 +619,10 @@ fn render_machine_detail(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            components::text(theme::size::HEADING + bump, theme::INK, machine.name)
-                                .font_weight(FontWeight::SEMIBOLD),
-                        )
+                        .child(components::heading(
+                            theme::size::HEADING + bump,
+                            machine_name.clone(),
+                        ))
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             if online {
@@ -488,19 +633,152 @@ fn render_machine_detail(
                             if online { "Online" } else { "Offline · stale" },
                         )),
                 )
-                .child(components::text(
+                .child(components::metadata(
                     theme::size::CHROME_SMALL + bump,
-                    theme::MUTED,
                     "Traffic stays on machines you control. No hosted relay and no account login.",
                 )),
+        )
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::MUTED,
+            format!("{} active roots", live_env.active_roots),
+        ));
+
+    let topology_card = div()
+        .mx(px(20.0))
+        .mt(px(14.0))
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::section_label("DIRECT CONNECTION TOPOLOGY"))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::MUTED,
+                    workspace_path,
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(12.0))
+                .py(px(10.0))
+                .rounded(px(6.0))
+                .bg(theme::RAISED)
+                .border_1()
+                .border_color(theme::HAIRLINE)
+                .child(
+                    components::mono(theme::size::MONO_LOG + bump, theme::INK, topology_line)
+                        .font_weight(FontWeight::MEDIUM),
+                )
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    if online {
+                        Token(0x72E0B0)
+                    } else {
+                        theme::DISABLED
+                    },
+                    if online { "Direct" } else { "Unreachable" },
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(components::section_label("TELEMETRY"))
+                        .child(
+                            components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::BODY,
+                                telemetry_line,
+                            )
+                            .truncate(),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(components::section_label("ACCOUNT HEADROOM"))
+                        .child(
+                            components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::BODY,
+                                headroom_summary,
+                            )
+                            .truncate(),
+                        ),
+                ),
         );
+
+    let mut missions_card = div()
+        .mx(px(20.0))
+        .mt(px(10.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(components::section_label("RUNNING MISSIONS"));
+
+    if running_missions.is_empty() {
+        missions_card = missions_card.child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            "No active missions pinned to this environment.",
+        ));
+    } else {
+        for (title, count) in running_missions {
+            missions_card = missions_card.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(components::title(theme::size::CHROME_SMALL + bump, title))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        Token(0x72E0B0),
+                        format!("{count} Running"),
+                    )),
+            );
+        }
+    }
 
     let route_header = div()
         .flex()
         .flex_row()
         .items_center()
         .h(px(32.0))
+        .mt(px(10.0))
         .px(px(20.0))
+        .border_t_1()
         .border_b_1()
         .border_color(theme::HAIRLINE)
         .child(components::section_label("ROUTE").w(px(160.0)))
@@ -516,15 +794,14 @@ fn render_machine_detail(
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(px(44.0))
+                .h(px(40.0))
                 .px(px(20.0))
                 .border_b_1()
                 .border_color(theme::HAIRLINE)
                 .child(
-                    div().w(px(160.0)).child(
-                        components::text(theme::size::CHROME + bump, theme::INK, r.kind)
-                            .font_weight(FontWeight::MEDIUM),
-                    ),
+                    div()
+                        .w(px(160.0))
+                        .child(components::title(theme::size::CHROME + bump, r.kind)),
                 )
                 .child(div().flex_1().child(components::mono(
                     theme::size::MONO_LOG + bump,
@@ -559,7 +836,7 @@ fn render_machine_detail(
             .items_center()
             .justify_between()
             .mx(px(20.0))
-            .mt(px(16.0))
+            .mt(px(14.0))
             .p(px(14.0))
             .rounded(px(8.0))
             .bg(theme::PANEL)
@@ -584,9 +861,28 @@ fn render_machine_detail(
                                 ));
                                 st.handoff_fence
                             };
-                            let rpc =
-                                s.store
-                                    .handoff_mission(&mission_id, &handoff_dest, None, fence);
+                            let source_env = if s.snapshot.environment_id.is_empty() {
+                                ENV_LOCAL.to_owned()
+                            } else {
+                                s.snapshot.environment_id.clone()
+                            };
+                            let checkpoint_ref = s
+                                .snapshot
+                                .pins
+                                .values()
+                                .find_map(|p| p.checkpoint_ref.clone())
+                                .unwrap_or_else(|| v1::Ref {
+                                    kind: "checkpoint".to_owned(),
+                                    id: format!("ckpt-{mission_id}-{fence}"),
+                                    revision: fence,
+                                    environment_id: source_env,
+                                });
+                            let rpc = s.store.handoff_mission(
+                                &mission_id,
+                                &handoff_dest,
+                                Some(checkpoint_ref),
+                                fence,
+                            );
                             s.rt.spawn(rpc);
                             cx.notify();
                         })),
@@ -617,10 +913,16 @@ fn render_machine_detail(
             ));
 
     let mut content = div()
+        .id("env-detail-scroll")
         .flex()
         .flex_col()
         .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .pb(px(16.0))
         .child(title_bar)
+        .child(topology_card)
+        .child(missions_card)
         .child(route_header)
         .child(route_rows)
         .child(actions);

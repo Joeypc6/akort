@@ -238,54 +238,153 @@ pub(crate) fn deliver_peer_message(
     Ok(Accepted::completed(1, result))
 }
 
-/// The only operation that moves execution authority: requires a quiesced (paused) mission and the
-/// next monotonic `handoff_fence`, which becomes the mission owner epoch.
-pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) -> Decision {
-    let mission_id = required(target(&request.meta)?.mission_id.as_ref())?;
-    let mission = tx
+fn valid_checkpoint(reference: &v1::Ref) -> bool {
+    !reference.id.is_empty() && !reference.kind.is_empty()
+}
+
+pub(crate) fn prepare_transfer(tx: &mut Tx, request: &v1::PrepareTransferRequest) -> Decision {
+    let meta = crate::mission::meta(&request.meta)?;
+    let tgt = target(&request.meta)?;
+    let mission_id = required(tgt.mission_id.as_ref())?;
+    let _mission = tx
         .get::<v1::Mission>(&mission_id)
         .cloned()
         .ok_or_else(not_found)?;
-    let checkpoint = request.checkpoint_ref.clone().ok_or_else(invalid)?;
+    let transfer = request.transfer_ref.clone().ok_or_else(invalid)?;
+    if !valid_checkpoint(&transfer) {
+        return Err(invalid());
+    }
     let owner = tx
         .internal_ref()
         .missions
         .get(&mission_id)
         .cloned()
         .unwrap_or_default();
+    if owner.owner_environment_id != tx.env {
+        return Err(issue(IssueCode::OwnershipUncertain));
+    }
+    if (tgt.owner_epoch != 0 && tgt.owner_epoch != owner.owner_epoch)
+        || (meta.expected_revision != 0 && meta.expected_revision != owner.owner_epoch)
+    {
+        return Err(revision_conflict(owner.owner_epoch));
+    }
+    let destination_id = tgt
+        .entity_id
+        .clone()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| transfer.environment_id.clone());
+    if destination_id.is_empty() || destination_id == tx.env {
+        return Err(invalid());
+    }
+    let destination = tx
+        .get::<v1::Environment>(&destination_id)
+        .ok_or_else(invalid)?;
+    if destination.stale_since.is_some() {
+        return Err(issue(IssueCode::OwnershipUncertain));
+    }
+    let next_fence = owner.owner_epoch + 1;
+    let id = format!("handoff-{mission_id}-{next_fence}");
+    let rev = tx
+        .get::<v1::Handoff>(&id)
+        .map(|existing| revision(&existing.r#ref))
+        .unwrap_or(0)
+        + 1;
+    let handoff = v1::Handoff {
+        r#ref: Some(tx.make_ref("handoffs", &id, rev)),
+        mission_id: mission_id.clone(),
+        source_environment_id: tx.env.to_owned(),
+        destination_environment_id: destination_id,
+        handoff_fence: next_fence,
+        state: Some(v1::HandoffState::Preparing as i32),
+        checkpoint_ref: Some(transfer),
+        started_at: Some(ts(tx.now)),
+    };
+    let result = handoff.r#ref.clone();
+    tx.put(handoff);
+    tx.enqueue(
+        format!("prepare-transfer:{mission_id}:{next_fence}"),
+        "prepare_transfer",
+        Vec::new(),
+    );
+    Ok(Accepted::intent(next_fence, result))
+}
+
+pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) -> Decision {
+    let tgt = target(&request.meta)?;
+    let mission_id = required(tgt.mission_id.as_ref())?;
+    let mission = tx
+        .get::<v1::Mission>(&mission_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let checkpoint = request.checkpoint_ref.clone().ok_or_else(invalid)?;
+    if !valid_checkpoint(&checkpoint) {
+        return Err(invalid());
+    }
+    let owner = tx
+        .internal_ref()
+        .missions
+        .get(&mission_id)
+        .cloned()
+        .unwrap_or_default();
+    if tgt.owner_epoch != 0 && tgt.owner_epoch != owner.owner_epoch {
+        return Err(revision_conflict(owner.owner_epoch));
+    }
     if request.handoff_fence != owner.owner_epoch + 1 {
         return Err(revision_conflict(owner.owner_epoch));
     }
     if owner.owner_environment_id != tx.env {
         return Err(issue(IssueCode::OwnershipUncertain));
     }
-    if request.destination_id == tx.env
-        || tx.get::<v1::Environment>(&request.destination_id).is_none()
-    {
+    if request.destination_id.is_empty() || request.destination_id == tx.env {
         return Err(invalid());
+    }
+    let destination = tx
+        .get::<v1::Environment>(&request.destination_id)
+        .ok_or_else(invalid)?;
+    if destination.stale_since.is_some() {
+        return Err(issue(IssueCode::OwnershipUncertain));
     }
     if pause_phase(&mission) != v1::PausePhase::Paused {
         return Err(issue(IssueCode::GateBlocked));
     }
+    let unsettled: i64 = tx
+        .sql
+        .query_row(
+            "SELECT COUNT(*) FROM effect_ledger WHERE mission_id = ?1 AND state = 'claimed'",
+            params![mission_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if unsettled > 0 {
+        return Err(issue(IssueCode::OwnershipUncertain).with_count(unsettled as u64));
+    }
     let id = format!("handoff-{mission_id}-{}", request.handoff_fence);
-    let handoff = v1::Handoff {
-        r#ref: Some(tx.make_ref("handoffs", &id, 1)),
-        mission_id: mission_id.clone(),
-        source_environment_id: tx.env.to_owned(),
-        destination_environment_id: request.destination_id.clone(),
-        handoff_fence: request.handoff_fence,
-        state: Some(v1::HandoffState::Fenced as i32),
-        checkpoint_ref: Some(checkpoint),
-        started_at: Some(ts(tx.now)),
-    };
+    let mut handoff = tx
+        .get::<v1::Handoff>(&id)
+        .cloned()
+        .ok_or_else(|| issue(IssueCode::GateBlocked))?;
+    let prepared_matches = handoff.state == Some(v1::HandoffState::Preparing as i32)
+        && handoff.destination_environment_id == request.destination_id
+        && handoff
+            .checkpoint_ref
+            .as_ref()
+            .is_some_and(|cp| cp.id == checkpoint.id && cp.kind == checkpoint.kind);
+    if !prepared_matches {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    handoff.state = Some(v1::HandoffState::Fenced as i32);
+    handoff.checkpoint_ref = Some(checkpoint);
+    handoff.started_at = Some(ts(tx.now));
+    bump(&mut handoff.r#ref);
     let result = handoff.r#ref.clone();
     tx.put(handoff);
-    let destination = request.destination_id.clone();
+    let destination_id = request.destination_id.clone();
     let fence = request.handoff_fence;
     if let Some(meta) = tx.internal().missions.get_mut(&mission_id) {
         meta.owner_epoch = fence;
-        meta.owner_environment_id = destination;
+        meta.owner_environment_id = destination_id;
     }
+    mark_intent_done(tx, &format!("prepare-transfer:{mission_id}:{fence}"))?;
     tx.enqueue(
         format!("handoff-grant:{mission_id}:{fence}"),
         "handoff_grant",
@@ -505,6 +604,7 @@ pub struct ToolCall {
     pub call_id: String,
     pub tool_key: String,
     pub arguments: String,
+    pub owner_epoch: u64,
 }
 
 /// Executes a tool on the origin host's worktree; only reached after the origin claimed the call.
@@ -667,8 +767,10 @@ impl AkortDaemon {
                                 return Err(revision_conflict(pin.generation));
                             }
                             pin.inference_slot_lease_id = Some(lease.lease_id);
+                            let account_key = pin.account_key.clone();
                             tx.put(pin.clone());
                             mark_intent_done(tx, &key)?;
+                            scheduler::complete_pending_disconnect(tx, &account_key)?;
                             Ok(pin)
                         })
                         .await?
@@ -739,8 +841,6 @@ impl AkortDaemon {
         Ok(pin)
     }
 
-    /// Processes a tool proposal (from local or remote inference) through the origin's stable
-    /// (turn, call) key: claim, execute once after commit, settle with the result.
     pub async fn apply_tool_proposal(
         &self,
         call: ToolCall,
@@ -749,6 +849,26 @@ impl AkortDaemon {
         let claim = call.clone();
         let decision = self
             .host(move |tx| {
+                let agent = tx.get::<v1::Agent>(&claim.agent_id).ok_or_else(not_found)?;
+                let mission_id = tx
+                    .internal_ref()
+                    .agents
+                    .get(&claim.agent_id)
+                    .map(|meta| meta.mission_id.clone())
+                    .ok_or_else(not_found)?;
+                let mission_meta = tx
+                    .internal_ref()
+                    .missions
+                    .get(&mission_id)
+                    .ok_or_else(not_found)?;
+                if claim.owner_epoch == 0 || claim.owner_epoch != mission_meta.owner_epoch {
+                    return Err(revision_conflict(mission_meta.owner_epoch));
+                }
+                if mission_meta.owner_environment_id != tx.env
+                    || agent.execution_environment_id != tx.env
+                {
+                    return Err(issue(IssueCode::OwnershipUncertain));
+                }
                 let reused: Option<String> = tx
                     .sql
                     .query_row(
@@ -761,10 +881,6 @@ impl AkortDaemon {
                 if let Some(outcome) = reused {
                     return Ok(Some(ToolOutcome::Reused(outcome)));
                 }
-                let agent = tx.get::<v1::Agent>(&claim.agent_id).ok_or_else(not_found)?;
-                if agent.execution_environment_id != tx.env {
-                    return Err(issue(IssueCode::OwnershipUncertain));
-                }
                 let key = format!("tool:{}:{}", claim.turn_id, claim.call_id);
                 let claimed: Option<String> = tx
                     .sql
@@ -774,16 +890,10 @@ impl AkortDaemon {
                 if claimed.is_some() {
                     return Ok(Some(ToolOutcome::Held));
                 }
-                let mission = tx
-                    .internal_ref()
-                    .agents
-                    .get(&claim.agent_id)
-                    .map(|meta| meta.mission_id.clone())
-                    .unwrap_or_default();
                 tx.sql
                     .execute(
-                        "INSERT INTO effect_ledger (effect_key, mission_id, target_kind, target_id, claim_generation, state, claimed_cursor) VALUES (?1, ?2, 'agents', ?3, 1, 'claimed', ?4)",
-                        params![key, mission, claim.agent_id, tx.next_cursor as i64],
+                        "INSERT INTO effect_ledger (effect_key, mission_id, target_kind, target_id, claim_generation, state, claimed_cursor) VALUES (?1, ?2, 'agents', ?3, ?4, 'claimed', ?5)",
+                        params![key, mission_id, claim.agent_id, claim.owner_epoch as i64, tx.next_cursor as i64],
                     )
                     .map_err(|_| issue(IssueCode::Unsupported))?;
                 Ok(None)
@@ -800,6 +910,23 @@ impl AkortDaemon {
         };
         let settled = outcome.clone();
         self.host(move |tx| {
+            let mission_id = tx
+                .internal_ref()
+                .agents
+                .get(&call.agent_id)
+                .map(|meta| meta.mission_id.clone())
+                .ok_or_else(not_found)?;
+            let mission_meta = tx
+                .internal_ref()
+                .missions
+                .get(&mission_id)
+                .ok_or_else(not_found)?;
+            if call.owner_epoch != mission_meta.owner_epoch {
+                return Err(revision_conflict(mission_meta.owner_epoch));
+            }
+            if mission_meta.owner_environment_id != tx.env {
+                return Err(issue(IssueCode::OwnershipUncertain));
+            }
             let generation = tx.get::<v1::Pin>(&call.agent_id).map(|pin| pin.generation).unwrap_or_default();
             let key = format!("tool:{}:{}", call.turn_id, call.call_id);
             tx.sql
@@ -808,12 +935,16 @@ impl AkortDaemon {
                     params![call.turn_id, call.call_id, call.agent_id, call.tool_key, tx.env, settled, generation as i64, tx.next_cursor as i64],
                 )
                 .map_err(|_| issue(IssueCode::Unsupported))?;
-            tx.sql
+            let updated = tx
+                .sql
                 .execute(
-                    "UPDATE effect_ledger SET state = 'settled', outcome = ?2, settled_cursor = ?3 WHERE effect_key = ?1",
-                    params![key, settled, tx.next_cursor as i64],
+                    "UPDATE effect_ledger SET state = 'settled', outcome = ?2, settled_cursor = ?3 WHERE effect_key = ?1 AND claim_generation = ?4",
+                    params![key, settled, tx.next_cursor as i64, call.owner_epoch as i64],
                 )
                 .map_err(|_| issue(IssueCode::Unsupported))?;
+            if updated == 0 {
+                return Err(revision_conflict(mission_meta.owner_epoch));
+            }
             if let Some(mut agent) = tx.get::<v1::Agent>(&call.agent_id).cloned() {
                 bump(&mut agent.r#ref);
                 tx.put(agent);

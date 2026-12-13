@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use akort_client::{
     AppliedCursor, ClientError, DeviceScope, DeviceStorage, LocalBatch, LocalState, PendingIntent,
@@ -69,16 +70,18 @@ impl ScopedBlob {
     }
 }
 
+type ScopeLock = Arc<Mutex<Option<ScopedBlob>>>;
+
 pub struct MobileDeviceStorage {
     dir: Option<PathBuf>,
-    state: Mutex<BTreeMap<DeviceScope, ScopedBlob>>,
+    scopes: Mutex<BTreeMap<DeviceScope, ScopeLock>>,
 }
 
 impl MobileDeviceStorage {
     pub fn in_memory() -> Self {
         Self {
             dir: None,
-            state: Mutex::new(BTreeMap::new()),
+            scopes: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -88,8 +91,16 @@ impl MobileDeviceStorage {
         })?;
         Ok(Self {
             dir: Some(dir),
-            state: Mutex::new(BTreeMap::new()),
+            scopes: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    fn scope_lock(&self, scope: &DeviceScope) -> ScopeLock {
+        self.scopes
+            .lock()
+            .entry(scope.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
     }
 
     fn scope_file(dir: &Path, scope: &DeviceScope) -> PathBuf {
@@ -102,28 +113,55 @@ impl MobileDeviceStorage {
         dir.join(format!("{key}.json"))
     }
 
-    fn load_blob(&self, scope: &DeviceScope) -> Result<ScopedBlob, MobileError> {
-        let mut guard = self.state.lock();
-        if let Some(blob) = guard.get(scope) {
-            return Ok(blob.clone());
-        }
-        let blob = if let Some(dir) = &self.dir {
-            let path = Self::scope_file(dir, scope);
-            if path.exists() {
-                let raw = fs::read(&path).map_err(|e| MobileError::Storage {
-                    message: format!("read {}: {e}", path.display()),
-                })?;
-                serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
-                    message: format!("decode {}: {e}", path.display()),
-                })?
-            } else {
-                ScopedBlob::default()
-            }
-        } else {
-            ScopedBlob::default()
+    fn read_scope_from_disk(&self, scope: &DeviceScope) -> Result<ScopedBlob, MobileError> {
+        let Some(dir) = &self.dir else {
+            return Ok(ScopedBlob::default());
         };
-        guard.insert(scope.clone(), blob.clone());
-        Ok(blob)
+        let path = Self::scope_file(dir, scope);
+        if !path.exists() {
+            return Ok(ScopedBlob::default());
+        }
+        let raw = fs::read(&path).map_err(|e| MobileError::Storage {
+            message: format!("read {}: {e}", path.display()),
+        })?;
+        serde_json::from_slice(&raw).map_err(|e| MobileError::Storage {
+            message: format!("decode {}: {e}", path.display()),
+        })
+    }
+
+    fn read_blob<T>(
+        &self,
+        scope: &DeviceScope,
+        f: impl FnOnce(&ScopedBlob) -> T,
+    ) -> Result<T, MobileError> {
+        let lock = self.scope_lock(scope);
+        let mut slot = lock.lock();
+        if slot.is_none() {
+            *slot = Some(self.read_scope_from_disk(scope)?);
+        }
+        let blob = slot.as_ref().ok_or_else(|| MobileError::Internal {
+            message: "scope slot unexpectedly empty".to_owned(),
+        })?;
+        Ok(f(blob))
+    }
+
+    fn update_blob<T>(
+        &self,
+        scope: &DeviceScope,
+        mutate: impl FnOnce(&mut ScopedBlob) -> (bool, T),
+    ) -> Result<T, MobileError> {
+        let lock = self.scope_lock(scope);
+        let mut slot = lock.lock();
+        let mut blob = match slot.as_ref() {
+            Some(cached) => cached.clone(),
+            None => self.read_scope_from_disk(scope)?,
+        };
+        let (dirty, output) = mutate(&mut blob);
+        if dirty {
+            self.persist_blob(scope, &blob)?;
+        }
+        *slot = Some(blob);
+        Ok(output)
     }
 
     fn persist_blob(&self, scope: &DeviceScope, blob: &ScopedBlob) -> Result<(), MobileError> {
@@ -135,12 +173,19 @@ impl MobileDeviceStorage {
         let encoded = serde_json::to_vec(blob).map_err(|e| MobileError::Storage {
             message: format!("encode outbox: {e}"),
         })?;
-        fs::write(&tmp, encoded).map_err(|e| MobileError::Storage {
-            message: format!("write {}: {e}", tmp.display()),
-        })?;
-        fs::rename(&tmp, &path).map_err(|e| MobileError::Storage {
-            message: format!("rename to {}: {e}", path.display()),
-        })
+        if let Err(e) = fs::write(&tmp, encoded) {
+            let _ = fs::remove_file(&tmp);
+            return Err(MobileError::Storage {
+                message: format!("write {}: {e}", tmp.display()),
+            });
+        }
+        if let Err(e) = fs::rename(&tmp, &path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(MobileError::Storage {
+                message: format!("rename to {}: {e}", path.display()),
+            });
+        }
+        Ok(())
     }
 
     pub fn enqueue_offline_queue(
@@ -167,18 +212,17 @@ impl MobileDeviceStorage {
             environment_id: scope.environment_id.clone(),
             device_id: scope.device_id.clone(),
         };
-        let mut blob = self.load_blob(scope)?;
-        blob.offline_queue.push(entry.clone());
-        self.persist_blob(scope, &blob)?;
-        self.state.lock().insert(scope.clone(), blob);
-        Ok(entry)
+        self.update_blob(scope, |blob| {
+            blob.offline_queue.push(entry.clone());
+            (true, entry)
+        })
     }
 
     pub fn list_offline_queue(
         &self,
         scope: &DeviceScope,
     ) -> Result<Vec<MobileOutboxEntry>, MobileError> {
-        Ok(self.load_blob(scope)?.offline_queue)
+        self.read_blob(scope, |blob| blob.offline_queue.clone())
     }
 
     pub fn remove_offline_queue(
@@ -186,65 +230,60 @@ impl MobileDeviceStorage {
         scope: &DeviceScope,
         client_request_id: &str,
     ) -> Result<(), MobileError> {
-        let mut blob = self.load_blob(scope)?;
-        let before = blob.offline_queue.len();
-        blob.offline_queue
-            .retain(|entry| entry.client_request_id != client_request_id);
-        if blob.offline_queue.len() != before {
-            self.persist_blob(scope, &blob)?;
-            self.state.lock().insert(scope.clone(), blob);
-        }
-        Ok(())
+        self.update_blob(scope, |blob| {
+            let before = blob.offline_queue.len();
+            blob.offline_queue
+                .retain(|entry| entry.client_request_id != client_request_id);
+            (blob.offline_queue.len() != before, ())
+        })
     }
 
     pub fn offline_pending_count(&self, scope: &DeviceScope) -> usize {
-        self.load_blob(scope)
-            .map_or(0, |blob| blob.offline_queue.len())
+        self.read_blob(scope, |blob| blob.offline_queue.len())
+            .unwrap_or(0)
     }
 }
 
 impl DeviceStorage for MobileDeviceStorage {
     fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
         let result = self
-            .load_blob(&scope)
-            .map(|blob| blob.to_local_state())
+            .read_blob(&scope, ScopedBlob::to_local_state)
             .map_err(|e| ClientError::DeviceStorage(e.to_string()));
         Box::pin(async move { result })
     }
 
     fn commit(&self, batch: LocalBatch) -> Rpc<()> {
-        let result = (|| {
-            let mut blob = self
-                .load_blob(&batch.scope)
-                .map_err(|e| ClientError::DeviceStorage(e.to_string()))?;
-            for cursor in batch.put_cursors {
-                blob.cursors.insert(
-                    cursor.interest_id.clone(),
-                    StoredCursor {
-                        interest_id: cursor.interest_id,
-                        stream_epoch: cursor.stream_epoch,
-                        cursor: cursor.cursor,
-                    },
-                );
-            }
-            for intent in batch.put_intents {
-                blob.intents.insert(
-                    intent.client_request_id.clone(),
-                    StoredIntent {
-                        client_request_id: intent.client_request_id,
-                        method: intent.method,
-                        payload: intent.payload,
-                    },
-                );
-            }
-            for id in batch.remove_intents {
-                blob.intents.remove(&id);
-            }
-            self.persist_blob(&batch.scope, &blob)
-                .map_err(|e| ClientError::DeviceStorage(e.to_string()))?;
-            self.state.lock().insert(batch.scope, blob);
-            Ok(())
-        })();
+        let result = self
+            .update_blob(&batch.scope, |blob| {
+                let dirty = !batch.put_cursors.is_empty()
+                    || !batch.put_intents.is_empty()
+                    || !batch.remove_intents.is_empty();
+                for cursor in batch.put_cursors {
+                    blob.cursors.insert(
+                        cursor.interest_id.clone(),
+                        StoredCursor {
+                            interest_id: cursor.interest_id,
+                            stream_epoch: cursor.stream_epoch,
+                            cursor: cursor.cursor,
+                        },
+                    );
+                }
+                for intent in batch.put_intents {
+                    blob.intents.insert(
+                        intent.client_request_id.clone(),
+                        StoredIntent {
+                            client_request_id: intent.client_request_id,
+                            method: intent.method,
+                            payload: intent.payload,
+                        },
+                    );
+                }
+                for id in batch.remove_intents {
+                    blob.intents.remove(&id);
+                }
+                (dirty, ())
+            })
+            .map_err(|e| ClientError::DeviceStorage(e.to_string()));
         Box::pin(async move { result })
     }
 }

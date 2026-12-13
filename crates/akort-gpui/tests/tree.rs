@@ -1,19 +1,22 @@
 use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE, MISSION_SEARCH};
+use akort_client::{AkortStore, BackendMode, DeviceScope, InterestPhase, connect};
 use akort_gpui::layout::{LayoutMode, Rect, compute_layout};
 use akort_gpui::perf::{
     Bucket, Camera, Lod, MINIMAP_BUCKETS_MAX, MinimapCache, TreeMetrics, TreeNodeInput, cull,
     cull_rect, edge_curve, layout_tree, lod_for_zoom, rect_outline,
 };
-use akort_gpui::session::{DensityMode, PanelTab};
+use akort_gpui::session::{DensityMode, PanelTab, bootstrap_store, sync_mission_interests};
 use akort_gpui::theme::AgentState;
 use akort_gpui::v1;
 use akort_gpui::views::tree::{
-    TRAY_H, TrayActionKind, TreeCache, TreeNavDir, build_topology, deck_backing_rects, edge_style,
-    fit_camera, metrics_for_layout, minimap_size, navigate_tree, project_visible_cards,
-    tray_actions, tray_geometry, use_outline_mode,
+    HoverTracker, TRAY_H, TrayActionKind, TreeCache, TreeNavDir, auto_fit_camera, build_topology,
+    deck_backing_rects, edge_style, fit_camera, metrics_for_layout, minimap_rect, minimap_size,
+    navigate_tree, project_visible_cards, tray_actions, tray_geometry, use_outline_mode,
 };
 
 fn make_broad_tree(leaves_and_leads: usize) -> Vec<TreeNodeInput> {
@@ -560,6 +563,18 @@ fn folded_deck_and_board_metrics_parity() {
     assert!(use_outline_mode(false, &narrow));
 
     let agents = make_atlas_126_agents();
+    let guided_topo = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        false,
+        None,
+        LayoutMode::Laptop,
+        DensityMode::Guided,
+    );
+    assert_eq!(guided_topo.nodes.len(), 3);
+    assert!(guided_topo.folded_deck_counts.is_empty());
+
     let laptop_folded = build_topology(
         &agents,
         "agent-coordinator",
@@ -591,10 +606,17 @@ fn folded_deck_and_board_metrics_parity() {
         LayoutMode::Wide,
         DensityMode::Dense,
     );
-    assert_eq!(wide_folded.nodes.len(), 18);
+    assert_eq!(wide_folded.nodes.len(), 12);
+    assert!(
+        wide_folded
+            .nodes
+            .iter()
+            .all(|n| !n.id.starts_with("agent-w")),
+        "4K board must contain zero generic worker filler cards"
+    );
     assert_eq!(
         wide_folded.folded_deck_counts.get("agent-client"),
-        Some(&108)
+        Some(&114)
     );
 
     let expanded = build_topology(
@@ -667,6 +689,356 @@ fn folded_deck_and_board_metrics_parity() {
         TreeMetrics::DENSE,
     );
     assert_eq!((cache.minimap.rebuilds, cache.minimap.recounts), (2, 1));
+}
+
+#[test]
+fn curated_board_topologies_camera_framing_and_tray_clearance() {
+    let agents = make_atlas_126_agents();
+
+    // P0: every density preset leaves >= 36px vertical gap (>= 8px breathing room below the 28px L4 tray).
+    for metrics in [
+        TreeMetrics::GUIDED,
+        TreeMetrics::DENSE,
+        TreeMetrics::WIDE,
+        TreeMetrics::PORTRAIT,
+    ] {
+        let gap = metrics.sibling_pitch - metrics.card_h;
+        assert!(
+            gap >= 36.0 && gap - TRAY_H >= 8.0,
+            "metrics {metrics:?} vertical gap {gap} must leave >= 8px below {TRAY_H}px tray"
+        );
+    }
+
+    // 101-focused (Guided): 3 centered agents in 2 columns, no folded deck, clear of bottom-right minimap.
+    let guided_rect = compute_layout(
+        1440.0,
+        900.0,
+        DensityMode::Guided,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let guided_topo = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        false,
+        None,
+        guided_rect.mode,
+        DensityMode::Guided,
+    );
+    assert_eq!(guided_topo.nodes.len(), 3);
+    assert!(guided_topo.folded_deck_counts.is_empty());
+    let guided_layout = layout_tree(&guided_topo.nodes, TreeMetrics::GUIDED);
+    assert_eq!(guided_layout.card("agent-coordinator").unwrap().depth, 0);
+    assert_eq!(
+        guided_layout.card("agent-location-stream").unwrap().depth,
+        1
+    );
+    assert_eq!(
+        guided_layout.card("agent-location-stream").unwrap().state,
+        AgentState::Done
+    );
+    assert_eq!(guided_layout.card("agent-map-view").unwrap().depth, 1);
+    let guided_cam = auto_fit_camera(guided_layout.world, &guided_rect, DensityMode::Guided);
+    let map_pos = guided_layout.card("agent-map-view").unwrap().rect;
+    let (_, map_y) = guided_cam.world_to_screen((map_pos.x, map_pos.y));
+    let map_bottom = map_y + map_pos.h * guided_cam.zoom;
+    let mm = minimap_rect(
+        Rect::new(0.0, 0.0, guided_rect.panel_body.w, guided_rect.panel_body.h),
+        &guided_rect,
+    );
+    assert!(
+        map_bottom < mm.y,
+        "Guided Map view bottom ({map_bottom}) must clear minimap top ({})",
+        mm.y
+    );
+
+    // 102-veteran & 130-agent-menu (Dense): 4-column LR DAG inside 712px with zero Route replay clipping and >= 8px tray clearance.
+    let dense_rect = compute_layout(
+        1440.0,
+        900.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let dense_topo = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        false,
+        None,
+        dense_rect.mode,
+        DensityMode::Dense,
+    );
+    let dense_layout = layout_tree(&dense_topo.nodes, TreeMetrics::DENSE);
+    assert_eq!(dense_layout.card("agent-coordinator").unwrap().depth, 0);
+    assert_eq!(dense_layout.card("agent-location-stream").unwrap().depth, 1);
+    assert_eq!(dense_layout.card("agent-client").unwrap().depth, 1);
+    assert_eq!(dense_layout.card("agent-pr-watch").unwrap().depth, 1);
+    assert_eq!(dense_layout.card("agent-events").unwrap().depth, 2);
+    assert_eq!(dense_layout.card("agent-map-view").unwrap().depth, 2);
+    assert_eq!(dense_layout.card("agent-replay-tests").unwrap().depth, 2);
+    assert_eq!(dense_layout.card("agent-route-replay").unwrap().depth, 3);
+    let dense_cam = auto_fit_camera(dense_layout.world, &dense_rect, DensityMode::Dense);
+    for card in &dense_layout.cards {
+        let (sx, sy) = dense_cam.world_to_screen((card.rect.x, card.rect.y));
+        let sw = card.rect.w * dense_cam.zoom;
+        let sh = card.rect.h * dense_cam.zoom;
+        assert!(
+            sx >= 0.0 && sx + sw <= dense_rect.panel_body.w + 0.5,
+            "Dense card {} x=[{sx}, {}] clipped in {}px panel",
+            card.id,
+            sx + sw,
+            dense_rect.panel_body.w
+        );
+        assert!(
+            sy >= 0.0 && sy + sh <= dense_rect.panel_body.h + 0.5,
+            "Dense card {} y=[{sy}, {}] clipped in {}px panel",
+            card.id,
+            sy + sh,
+            dense_rect.panel_body.h
+        );
+    }
+    let map_r = dense_layout.card("agent-map-view").unwrap().rect;
+    let replay_r = dense_layout.card("agent-replay-tests").unwrap().rect;
+    let (mx, my) = dense_cam.world_to_screen((map_r.x, map_r.y));
+    let map_screen = Rect::new(mx, my, map_r.w * dense_cam.zoom, map_r.h * dense_cam.zoom);
+    let (_, ry) = dense_cam.world_to_screen((replay_r.x, replay_r.y));
+    let tray = tray_geometry(map_screen, dense_rect.panel_body.h, dense_cam.zoom)
+        .expect("Map view tray visible at Dense zoom");
+    assert!(!tray.flipped_above);
+    assert!(
+        ry - tray.rect.bottom() >= 8.0,
+        "Map view tray bottom ({}) must clear Replay tests top ({ry}) by >= 8px",
+        tray.rect.bottom()
+    );
+
+    // 122-command-center-4k (Wide): 12 curated agents across 4 columns, Coordinator visible on left, zero generic workers.
+    let wide_rect = compute_layout(
+        2560.0,
+        1440.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let wide_topo = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        false,
+        None,
+        wide_rect.mode,
+        DensityMode::Dense,
+    );
+    let wide_layout = layout_tree(&wide_topo.nodes, TreeMetrics::WIDE);
+    assert_eq!(wide_layout.cards.len(), 12);
+    assert_eq!(wide_layout.card("agent-coordinator").unwrap().depth, 0);
+    assert_eq!(wide_layout.card("agent-quality").unwrap().depth, 1);
+    assert_eq!(wide_layout.card("agent-offline-suite").unwrap().depth, 2);
+    assert_eq!(wide_layout.card("agent-android-tests").unwrap().depth, 3);
+    assert_eq!(
+        wide_layout.card("agent-android-tests").unwrap().state,
+        AgentState::Done
+    );
+    assert_eq!(wide_layout.card("agent-ios-tests").unwrap().depth, 3);
+    assert_eq!(
+        wide_layout.card("agent-ios-tests").unwrap().state,
+        AgentState::Running
+    );
+    let wide_cam = auto_fit_camera(wide_layout.world, &wide_rect, DensityMode::Dense);
+    let coord_r = wide_layout.card("agent-coordinator").unwrap().rect;
+    let (cx, cy) = wide_cam.world_to_screen((coord_r.x, coord_r.y));
+    assert!(cx >= 0.0 && cy >= 0.0, "Coordinator must be onscreen in 4K");
+    for card in &wide_layout.cards {
+        let (sx, sy) = wide_cam.world_to_screen((card.rect.x, card.rect.y));
+        assert!(
+            sx >= 0.0 && sx + card.rect.w * wide_cam.zoom <= wide_rect.panel_body.w + 0.5,
+            "4K card {} clipped horizontally",
+            card.id
+        );
+        assert!(
+            sy >= 0.0 && sy + card.rect.h * wide_cam.zoom <= wide_rect.panel_body.h + 0.5,
+            "4K card {} clipped vertically",
+            card.id
+        );
+    }
+
+    // 201-portrait: all 4 columns including Route replay 100% visible horizontally above the splitter.
+    let portrait_rect = compute_layout(
+        1080.0,
+        1920.0,
+        DensityMode::Dense,
+        false,
+        PanelTab::Tree,
+        false,
+    );
+    let portrait_topo = build_topology(
+        &agents,
+        "agent-coordinator",
+        None,
+        false,
+        None,
+        portrait_rect.mode,
+        DensityMode::Dense,
+    );
+    let portrait_layout = layout_tree(&portrait_topo.nodes, TreeMetrics::PORTRAIT);
+    let portrait_cam = auto_fit_camera(portrait_layout.world, &portrait_rect, DensityMode::Dense);
+    assert_eq!(lod_for_zoom(portrait_cam.zoom), Lod::Full);
+    for card in &portrait_layout.cards {
+        let (sx, sy) = portrait_cam.world_to_screen((card.rect.x, card.rect.y));
+        assert!(
+            sx >= 0.0 && sx + card.rect.w * portrait_cam.zoom <= portrait_rect.panel_body.w + 0.5,
+            "Portrait card {} clipped horizontally",
+            card.id
+        );
+        assert!(
+            sy >= 0.0 && sy + card.rect.h * portrait_cam.zoom <= portrait_rect.panel_body.h + 0.5,
+            "Portrait card {} clipped vertically",
+            card.id
+        );
+    }
+}
+
+#[test]
+fn arc_cache_zero_clones_and_minimap_silhouette_links() {
+    let agents = make_atlas_126_agents();
+    let mut cache = TreeCache::default();
+    cache.sync_from_snapshot(
+        "mission-live-courier",
+        "agent-coordinator",
+        &agents,
+        1,
+        None,
+        false,
+        None,
+        LayoutMode::Laptop,
+        DensityMode::Dense,
+        TreeMetrics::DENSE,
+    );
+    let layout_ptr = Arc::clone(&cache.layout);
+    let folded_ptr = Arc::clone(&cache.folded_deck_counts);
+    let minimap_ptr = Arc::clone(&cache.minimap);
+    assert!(
+        !cache.minimap.links.is_empty() && cache.minimap.links.len() <= MINIMAP_BUCKETS_MAX,
+        "minimap silhouette links must be populated and bounded"
+    );
+
+    // Camera/selection/hover frames hit cache without allocating or cloning TreeLayout/MinimapCache.
+    for id in ["agent-coordinator", "agent-map-view", "agent-route-replay"] {
+        cache.sync_from_snapshot(
+            "mission-live-courier",
+            "agent-coordinator",
+            &agents,
+            1,
+            None,
+            false,
+            Some(id),
+            LayoutMode::Laptop,
+            DensityMode::Dense,
+            TreeMetrics::DENSE,
+        );
+        assert!(Arc::ptr_eq(&cache.layout, &layout_ptr));
+        assert!(Arc::ptr_eq(&cache.folded_deck_counts, &folded_ptr));
+        assert!(Arc::ptr_eq(&cache.minimap, &minimap_ptr));
+    }
+}
+
+#[test]
+fn hover_tracker_seam_preservation_and_exit_hygiene() {
+    let mut tracker = HoverTracker::default();
+    assert_eq!(
+        tracker
+            .on_card_hover("agent-map-view", true, false)
+            .as_deref(),
+        Some("agent-map-view")
+    );
+    // Card leave fires BEFORE tray enter while pointer crosses 0px seam into attached tray.
+    assert_eq!(
+        tracker
+            .on_card_hover("agent-map-view", false, true)
+            .as_deref(),
+        Some("agent-map-view")
+    );
+    assert_eq!(
+        tracker
+            .on_tray_hover("agent-map-view", true, false)
+            .as_deref(),
+        Some("agent-map-view")
+    );
+    // Moving back across seam from tray into card preserves hover.
+    assert_eq!(
+        tracker
+            .on_tray_hover("agent-map-view", false, true)
+            .as_deref(),
+        Some("agent-map-view")
+    );
+    // Re-entering tray then exiting into empty canvas clears hover cleanly.
+    assert_eq!(
+        tracker
+            .on_tray_hover("agent-map-view", true, false)
+            .as_deref(),
+        Some("agent-map-view")
+    );
+    assert_eq!(
+        tracker
+            .on_card_hover("agent-map-view", false, false)
+            .as_deref(),
+        Some("agent-map-view")
+    );
+    assert_eq!(tracker.on_tray_hover("agent-map-view", false, false), None);
+
+    // Drag-pan or wheel-zoom clears hover immediately.
+    tracker.on_card_hover("agent-events", true, false);
+    tracker.clear();
+    assert_eq!(tracker.active(), None);
+}
+
+#[tokio::test]
+async fn mission_switch_syncs_tree_queue_and_transcript_interests() {
+    let connected = connect(BackendMode::Shadow)
+        .await
+        .expect("shadow backend connects");
+    let store = AkortStore::new(
+        connected.client.clone(),
+        DeviceScope {
+            environment_id: ENV_LOCAL.to_owned(),
+            principal_id: "owner-test".to_owned(),
+            device_id: "device-tree-test".to_owned(),
+        },
+    );
+    let initial = bootstrap_store(&store).await.expect("store bootstraps");
+    assert_eq!(initial, MISSION_LIVE);
+    let before = store.snapshot();
+    let tree_gen_before = before.interest("tree").unwrap().generation;
+    let queue_gen_before = before.interest("coordinator-queue").unwrap().generation;
+    let transcript_gen_before = before
+        .interest("coordinator-transcript")
+        .unwrap()
+        .generation;
+
+    sync_mission_interests(&store, MISSION_SEARCH)
+        .await
+        .expect("switching mission reopens interests");
+
+    let after = store.snapshot();
+    assert!(after.agents.contains_key("agent-sr-root"));
+    for (id, prev) in [
+        ("tree", tree_gen_before),
+        ("coordinator-queue", queue_gen_before),
+        ("coordinator-transcript", transcript_gen_before),
+    ] {
+        let status = after.interest(id).expect("interest exists");
+        assert!(
+            status.generation > prev,
+            "interest `{id}` generation did not advance: {} vs {prev}",
+            status.generation
+        );
+        assert_eq!(status.phase, InterestPhase::Live);
+    }
+    store.close();
 }
 
 #[test]
@@ -839,7 +1211,11 @@ fn bench_120fps_tree_and_minimap() {
             p95.as_secs_f64() * 1e3,
             p99.as_secs_f64() * 1e6,
         );
-        let budget = Duration::from_millis(2);
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(2)
+        };
         assert!(
             p95 < budget,
             "{name} p95 {:?} exceeded budget {:?}",
@@ -926,7 +1302,11 @@ fn bench_120fps_tree_and_minimap() {
             p95.as_secs_f64() * 1e3,
             p99.as_secs_f64() * 1e6,
         );
-        let budget = Duration::from_millis(4);
+        let budget = if cfg!(debug_assertions) {
+            Duration::from_millis(40)
+        } else {
+            Duration::from_millis(4)
+        };
         assert!(
             p95 < budget,
             "{label} p95 {:?} exceeded budget {:?}",

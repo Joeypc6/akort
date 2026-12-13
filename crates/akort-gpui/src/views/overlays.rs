@@ -460,6 +460,7 @@ fn render_command_palette(
 
     let search_bar = div()
         .w_full()
+        .flex_none()
         .h(px(40.0))
         .px(px(10.0))
         .flex()
@@ -497,6 +498,7 @@ fn render_command_palette(
     let chips_row = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .justify_between()
         .gap(px(8.0))
@@ -530,14 +532,17 @@ fn render_command_palette(
         ));
 
     let mut list = div()
+        .id("palette-results-scroll")
         .flex_1()
+        .min_h_0()
         .flex()
         .flex_col()
         .gap(px(2.0))
         .py(px(4.0))
-        .overflow_hidden();
+        .overflow_y_scroll();
 
     let mut highlighted = false;
+    let mut visible_count: usize = 0;
     let mut take_highlight = || {
         if !highlighted {
             highlighted = true;
@@ -549,7 +554,12 @@ fn render_command_palette(
 
     if scope.is_none() || scope == Some("/") {
         let mut recent_rows = Vec::new();
-        for (id, mission) in session.snapshot.missions.iter().take(2) {
+        for (id, mission) in session
+            .snapshot
+            .missions
+            .iter()
+            .take(if scope == Some("/") { 5 } else { 1 })
+        {
             if matches_query(&mission.title) {
                 recent_rows.push((id.clone(), mission.title.clone()));
             }
@@ -566,23 +576,23 @@ fn render_command_palette(
             );
             for (mission_id, title) in recent_rows {
                 let is_active = take_highlight();
+                visible_count += 1;
                 list = list.child(
                     palette_row(
                         format!("palette-mission-{mission_id}"),
                         "◆",
                         theme::ACCENT,
-                        title,
+                        title.clone(),
+                        None,
                         "Mission",
-                        "Atlas",
+                        format!("Atlas · {title}"),
                         is_active,
                         bump,
                     )
                     .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.active_mission_id = mission_id.clone();
-                        s.active_management = None;
                         s.command_palette_open = false;
                         s.command_palette_query.clear();
-                        cx.notify();
+                        s.select_mission(mission_id.clone(), cx);
                     })),
                 );
             }
@@ -610,15 +620,23 @@ fn render_command_palette(
                     .map_or_else(|| agent.title.clone(), |r| r.id.clone());
                 let state = DesktopSession::agent_state(agent).unwrap_or(AgentState::Running);
                 let is_active = take_highlight();
-                let metric = format!("{} · {}", agent.role_key, state.label());
+                visible_count += 1;
+                let role_label = capitalize_role(&agent.role_key);
+                let parent_crumb = agent
+                    .parent_id
+                    .as_deref()
+                    .and_then(|pid| session.agent(pid))
+                    .map(|p| format!("{} · {role_label}", p.title))
+                    .unwrap_or_else(|| format!("{mission_breadcrumb} · {role_label}"));
                 list = list.child(
                     palette_row(
                         format!("palette-agent-{id}"),
-                        state.symbol(),
-                        state.color(),
+                        theme::role_symbol(&agent.role_key),
+                        theme::BODY,
                         agent.title.clone(),
-                        metric,
-                        mission_breadcrumb.clone(),
+                        Some(state),
+                        role_label,
+                        parent_crumb,
                         is_active,
                         bump,
                     )
@@ -637,6 +655,7 @@ fn render_command_palette(
                     .id("palette-show-all-agents")
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .items_center()
                     .justify_between()
                     .h(px(28.0))
@@ -669,14 +688,16 @@ fn render_command_palette(
             }
             let pr_id = id.clone();
             let is_active = take_highlight();
+            visible_count += 1;
             list = list.child(
                 palette_row(
                     format!("palette-pr-{id}"),
                     "#",
                     theme::ACCENT,
                     label,
+                    None,
                     pr.head_sha.clone(),
-                    pr.repo_id.clone(),
+                    format!("{} · Pull request", pr.repo_id),
                     is_active,
                     bump,
                 )
@@ -704,6 +725,7 @@ fn render_command_palette(
                 continue;
             }
             let is_active = take_highlight();
+            visible_count += 1;
             let pins = session.snapshot.pins_on(id);
             list = list.child(
                 palette_row(
@@ -711,6 +733,7 @@ fn render_command_palette(
                     "~",
                     theme::MUTED,
                     label,
+                    None,
                     format!("{pins} pins"),
                     "Routing & Accounts",
                     is_active,
@@ -740,14 +763,16 @@ fn render_command_palette(
         );
         if matches_query(pause_label) {
             let is_active = take_highlight();
+            visible_count += 1;
             list = list.child(
                 palette_row(
                     "palette-cmd-pause-tree",
                     ">",
                     theme::MUTED,
                     pause_label,
+                    None,
                     "Mission",
-                    "Workspace",
+                    mission_breadcrumb.clone(),
                     is_active,
                     bump,
                 )
@@ -760,14 +785,16 @@ fn render_command_palette(
         }
         if matches_query("Open Route Picker") {
             let is_active = take_highlight();
+            visible_count += 1;
             list = list.child(
                 palette_row(
                     "palette-cmd-route-picker",
                     ">",
                     theme::MUTED,
                     "Open Route Picker",
+                    None,
                     "Routing",
-                    "Composer",
+                    "Composer · Route override",
                     is_active,
                     bump,
                 )
@@ -784,10 +811,12 @@ fn render_command_palette(
     let footer = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .justify_between()
         .h(px(34.0))
         .px(px(12.0))
+        .bg(theme::PALETTE)
         .border_t_1()
         .border_color(theme::HAIRLINE)
         .child(
@@ -799,7 +828,12 @@ fn render_command_palette(
                 .child(footer_hint("↵", "Open", bump))
                 .child(footer_hint("⌘↵", "Split", bump))
                 .child(footer_hint("⌘K", "Actions", bump)),
-        );
+        )
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::TERTIARY,
+            format!("{visible_count} shown · ↕ Scroll"),
+        ));
 
     placed(rect)
         .child(
@@ -812,6 +846,7 @@ fn render_command_palette(
                 .child(
                     div()
                         .flex_1()
+                        .min_h_0()
                         .flex()
                         .flex_col()
                         .px(px(10.0))
@@ -827,24 +862,41 @@ fn render_command_palette(
         .into_any_element()
 }
 
+fn capitalize_role(role: &str) -> String {
+    let mut chars = role.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => "Agent".to_owned(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn palette_row(
     id: impl Into<gpui::ElementId>,
     glyph: &'static str,
     glyph_color: theme::Token,
     title: impl Into<SharedString>,
+    status: Option<AgentState>,
     metric: impl Into<SharedString>,
     breadcrumb: impl Into<SharedString>,
     active: bool,
     bump: f32,
 ) -> gpui::Stateful<Div> {
+    let right = match status {
+        Some(state) => components::status_badge(state).into_any_element(),
+        None => components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, metric)
+            .flex_none()
+            .into_any_element(),
+    };
     let mut row = div()
         .id(id)
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .justify_between()
-        .h(px(48.0))
+        .gap(px(10.0))
+        .h(px(42.0))
         .px(px(10.0))
         .rounded(px(8.0))
         .cursor_pointer()
@@ -855,15 +907,19 @@ fn palette_row(
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
+                .flex_1()
                 .min_w_0()
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .justify_center()
                         .size(px(24.0))
                         .rounded(px(6.0))
                         .bg(theme::TILE)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
                         .text_size(px(theme::size::CHROME + bump))
                         .text_color(glyph_color)
                         .child(glyph),
@@ -873,26 +929,15 @@ fn palette_row(
                         .flex()
                         .flex_col()
                         .min_w_0()
+                        .flex_1()
+                        .child(components::title(theme::size::NODE_TITLE + bump, title).truncate())
                         .child(
-                            components::text(theme::size::NODE_TITLE + bump, theme::INK, title)
-                                .font_weight(FontWeight::MEDIUM)
+                            components::metadata(theme::size::TRAY_LABEL + bump, breadcrumb)
                                 .truncate(),
-                        )
-                        .child(
-                            components::text(
-                                theme::size::TRAY_LABEL + bump,
-                                theme::TERTIARY,
-                                breadcrumb,
-                            )
-                            .truncate(),
                         ),
                 ),
         )
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::MUTED,
-            metric,
-        ));
+        .child(right);
     if active {
         row = row.bg(theme::HIGHLIGHT);
     }
@@ -1136,12 +1181,27 @@ fn route_row(
 
 fn menu_item(
     id: impl Into<gpui::ElementId>,
+    icon: &'static str,
     label: &'static str,
     shortcut: Option<&'static str>,
     danger: bool,
+    focused: bool,
     bump: f32,
 ) -> gpui::Stateful<Div> {
-    let text_color = if danger { theme::DANGER } else { theme::BODY };
+    let text_color = if danger {
+        theme::DANGER
+    } else if focused {
+        theme::INK
+    } else {
+        theme::BODY
+    };
+    let icon_color = if danger {
+        theme::DANGER
+    } else if focused {
+        theme::INK
+    } else {
+        theme::MUTED
+    };
     let mut row = div()
         .id(id)
         .flex()
@@ -1154,9 +1214,31 @@ fn menu_item(
         .cursor_pointer()
         .hover(|s| s.bg(theme::HIGHLIGHT))
         .child(
-            components::text(theme::size::NODE_TITLE + bump, text_color, label)
-                .font_weight(FontWeight::MEDIUM),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .w(px(14.0))
+                        .font_family(theme::FONT_MONO)
+                        .text_size(px(theme::size::CHROME_SMALL + bump))
+                        .text_color(icon_color)
+                        .child(icon),
+                )
+                .child(
+                    components::text(theme::size::NODE_TITLE + bump, text_color, label)
+                        .font_weight(FontWeight::MEDIUM),
+                ),
         );
+    if focused {
+        row = row.bg(theme::RAISED);
+    }
     if let Some(key) = shortcut {
         row = row.child(
             components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, key)
@@ -1212,27 +1294,56 @@ fn render_context_menu(
                         .flex_col()
                         .p(px(6.0))
                         .child(
-                            menu_item("ctx-open-panel", "Open in Panel", Some("↵"), false, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-open-panel",
+                                "▸",
+                                "Open in Panel",
+                                Some("↵"),
+                                false,
+                                true,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     s.selected_agent_id = Some(id_open.clone());
                                     s.context_menu = None;
                                     s.set_tab(PanelTab::Tree, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            menu_item("ctx-open-split", "Open in split", Some("⌘↵"), false, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-open-split",
+                                "‖",
+                                "Open in split",
+                                Some("⌘↵"),
+                                false,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     s.selected_agent_id = Some(id_split.clone());
                                     if !s.pinned_grid_ids.contains(&id_split) {
                                         s.pinned_grid_ids.push(id_split.clone());
                                     }
                                     s.context_menu = None;
                                     s.set_tab(PanelTab::Grid, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            menu_item("ctx-pop-out", "Pop out window", Some("⇧⌘O"), false, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
+                            menu_item(
+                                "ctx-pop-out",
+                                "↗",
+                                "Pop out window",
+                                Some("⇧⌘O"),
+                                false,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, window, cx| {
                                     s.context_menu = None;
                                     s.open_or_focus_popout(
                                         WindowKey {
@@ -1243,46 +1354,89 @@ fn render_context_menu(
                                         window,
                                         cx,
                                     );
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            menu_item("ctx-pin-grid", "Pin to Grid", Some("⇧⌘G"), false, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-pin-grid",
+                                "▪",
+                                "Pin to Grid",
+                                Some("⇧⌘G"),
+                                false,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     if !s.pinned_grid_ids.contains(&id_pin) {
                                         s.pinned_grid_ids.push(id_pin.clone());
                                     }
                                     s.context_menu = None;
                                     s.set_tab(PanelTab::Grid, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(menu_divider())
                         .child(
-                            menu_item("ctx-follow-up", "Send follow-up", Some("F"), false, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-follow-up",
+                                "→",
+                                "Send follow-up",
+                                Some("F"),
+                                false,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     s.select_agent(Some(id_followup.clone()), cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            menu_item("ctx-steer-now", "Steer now", Some("⇧↵"), false, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-steer-now",
+                                "»",
+                                "Steer now",
+                                Some("⇧↵"),
+                                false,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     s.selected_agent_id = Some(id_steer.clone());
                                     s.context_menu = None;
                                     s.steer_now(cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            menu_item("ctx-focus-subtree", "Focus subtree", Some("Z"), false, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-focus-subtree",
+                                "◎",
+                                "Focus subtree",
+                                Some("Z"),
+                                false,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     s.tree_focused_subtree = Some(id_subtree.clone());
                                     s.context_menu = None;
                                     s.set_tab(PanelTab::Tree, cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
                             menu_item(
                                 "ctx-view-logs",
+                                "≡",
                                 "View logs & details",
                                 Some("D"),
+                                false,
                                 false,
                                 bump,
                             )
@@ -1299,8 +1453,10 @@ fn render_context_menu(
                         .child(
                             menu_item(
                                 "ctx-copy-link",
+                                "⌘",
                                 "Copy thread link",
                                 Some("⇧⌘C"),
+                                false,
                                 false,
                                 bump,
                             )
@@ -1315,32 +1471,61 @@ fn render_context_menu(
                             )),
                         )
                         .child(
-                            menu_item("ctx-copy-id", "Copy agent ID", None, false, bump).on_click(
-                                cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-copy-id",
+                                "#",
+                                "Copy agent ID",
+                                None,
+                                false,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         id_copy.clone(),
                                     ));
                                     s.context_menu = None;
                                     cx.notify();
-                                }),
-                            ),
+                                },
+                            )),
                         )
                         .child(menu_divider())
                         .child(
-                            menu_item("ctx-restart", "Restart (fresh context)", None, true, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-restart",
+                                "↻",
+                                "Restart (fresh context)",
+                                None,
+                                true,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     s.selected_agent_id = Some(id_restart.clone());
                                     s.composer_steer_native = false;
                                     s.context_menu = None;
                                     s.steer_now(cx);
-                                })),
+                                },
+                            )),
                         )
                         .child(
-                            menu_item("ctx-stop-agent", "Stop agent", Some("⌘."), true, bump)
-                                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            menu_item(
+                                "ctx-stop-agent",
+                                "■",
+                                "Stop agent",
+                                Some("⌘."),
+                                true,
+                                false,
+                                bump,
+                            )
+                            .on_click(cx.listener(
+                                move |s, _: &ClickEvent, _, cx| {
                                     s.context_menu = None;
                                     s.stop_agent(&id_stop, cx);
-                                })),
+                                },
+                            )),
                         ),
                 ),
         )

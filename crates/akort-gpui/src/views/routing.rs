@@ -4,9 +4,10 @@ use std::sync::OnceLock;
 
 use akort_client::ScenarioInput;
 use akort_client::shadow::atlas::{
-    ACCOUNT_NORTH, ENV_LOCAL, ENV_STUDIO, HARNESS_ANTIGRAVITY, HARNESS_CLAUDE, HARNESS_CODEX,
-    HARNESS_LOCAL_V1, MODEL_CLAUDE_OPUS, MODEL_GPT5, MODEL_NEON, MODEL_QWEN, POLICY_CODEX_POOL,
-    POOL_ANTIGRAVITY, POOL_CLAUDE, POOL_CODEX_ATLAS, POOL_STUDIO_GPU,
+    ACCOUNT_NORTH, AGENT_CLIENT, AGENT_EVENTS, AGENT_LOCATION_STREAM, AGENT_MAP_VIEW, ENV_LOCAL,
+    ENV_STUDIO, HARNESS_ANTIGRAVITY, HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_LOCAL_V1,
+    MODEL_CLAUDE_OPUS, MODEL_GPT5, MODEL_NEON, MODEL_QWEN, POLICY_CODEX_POOL, POOL_ANTIGRAVITY,
+    POOL_CLAUDE, POOL_CODEX_ATLAS, POOL_STUDIO_GPU,
 };
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, InteractiveElement, IntoElement,
@@ -16,7 +17,7 @@ use parking_lot::Mutex;
 
 use crate::components;
 use crate::layout::{LayoutRects, MANAGEMENT_LIST_W};
-use crate::session::{DesktopSession, ManagementView, RoutingTab};
+use crate::session::{DesktopSession, ManagementView, PanelTab, RoutingTab};
 use crate::theme::{self, Token};
 use crate::v1;
 
@@ -70,6 +71,13 @@ impl McpPermission {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoolsSubTab {
+    Overview,
+    PinnedSubagents,
+    RolloverLog,
+}
+
 #[derive(Debug, Clone)]
 struct ChainDraft {
     harness_key: String,
@@ -78,6 +86,7 @@ struct ChainDraft {
     environment_id: String,
     display_label: String,
     pool_badge: String,
+    health_meter: String,
     execution_mode: v1::RouteExecutionMode,
 }
 
@@ -85,6 +94,8 @@ struct RoutingUiState {
     selected_harness: String,
     show_all_available: bool,
     rollover_mode: &'static str,
+    pools_sub_tab: PoolsSubTab,
+    expanded_account_actions: Option<String>,
     force_migrate_target: Option<(String, String, String, usize)>,
     matrix_filter: MatrixFilter,
     matrix_show_all: bool,
@@ -102,6 +113,7 @@ struct RoutingUiState {
     pool_sticky_cache: bool,
     pool_keep_micro_429: bool,
     pool_exhaust_tier1: bool,
+    shadow_sim_open: bool,
     usage_scope: UsageScope,
     mcp_permissions: [McpPermission; 4],
     pi_enabled: bool,
@@ -113,6 +125,8 @@ impl Default for RoutingUiState {
             selected_harness: HARNESS_CODEX.to_owned(),
             show_all_available: false,
             rollover_mode: "Rollover by headroom",
+            pools_sub_tab: PoolsSubTab::PinnedSubagents,
+            expanded_account_actions: None,
             force_migrate_target: None,
             matrix_filter: MatrixFilter::All,
             matrix_show_all: false,
@@ -130,6 +144,7 @@ impl Default for RoutingUiState {
             pool_sticky_cache: true,
             pool_keep_micro_429: true,
             pool_exhaust_tier1: true,
+            shadow_sim_open: false,
             usage_scope: UsageScope::Tree,
             mcp_permissions: [
                 McpPermission::Allow,
@@ -150,7 +165,8 @@ fn default_chain() -> Vec<ChainDraft> {
             pool_key: POOL_CLAUDE.to_owned(),
             environment_id: ENV_LOCAL.to_owned(),
             display_label: "Claude · Opus".to_owned(),
-            pool_badge: "[Team]".to_owned(),
+            pool_badge: "Team".to_owned(),
+            health_meter: "38%".to_owned(),
             execution_mode: v1::RouteExecutionMode::LocalExecution,
         },
         ChainDraft {
@@ -159,7 +175,8 @@ fn default_chain() -> Vec<ChainDraft> {
             pool_key: POOL_CODEX_ATLAS.to_owned(),
             environment_id: ENV_LOCAL.to_owned(),
             display_label: "Codex · GPT-5".to_owned(),
-            pool_badge: "[North]".to_owned(),
+            pool_badge: "North".to_owned(),
+            health_meter: "62%".to_owned(),
             execution_mode: v1::RouteExecutionMode::LocalExecution,
         },
         ChainDraft {
@@ -168,7 +185,8 @@ fn default_chain() -> Vec<ChainDraft> {
             pool_key: POOL_ANTIGRAVITY.to_owned(),
             environment_id: ENV_LOCAL.to_owned(),
             display_label: "Antigravity · Neon".to_owned(),
-            pool_badge: "[Main]".to_owned(),
+            pool_badge: "Main".to_owned(),
+            health_meter: "14%".to_owned(),
             execution_mode: v1::RouteExecutionMode::LocalExecution,
         },
         ChainDraft {
@@ -177,7 +195,8 @@ fn default_chain() -> Vec<ChainDraft> {
             pool_key: POOL_STUDIO_GPU.to_owned(),
             environment_id: ENV_STUDIO.to_owned(),
             display_label: "Local /v1 · Qwen4-35B-A3B".to_owned(),
-            pool_badge: "[Studio GPU · Remote inference / Origin WAL]".to_owned(),
+            pool_badge: "Studio GPU".to_owned(),
+            health_meter: "3/4 slots".to_owned(),
             execution_mode: v1::RouteExecutionMode::RemoteInferenceLocalExecution,
         },
     ]
@@ -361,7 +380,8 @@ pub fn render_routing(
         _ => RoutingTab::Pools,
     };
     let bump = layout.type_bump;
-    let show_master = layout.management_list.is_some();
+    let show_master =
+        layout.management_list.is_some() && !matches!(tab, RoutingTab::Matrix | RoutingTab::Roles);
 
     let header = render_header(tab, bump, cx);
     let detail = match tab {
@@ -729,43 +749,46 @@ fn render_master_list(bump: f32, cx: &mut Context<DesktopSession>) -> Div {
 fn lifecycle_badge(
     status: v1::AccountLifecycleStatus,
     pending: Option<v1::AccountLifecycleStatus>,
+    resets_str: &str,
     bump: f32,
 ) -> Div {
     let (label, fill, text) = match status {
         v1::AccountLifecycleStatus::AccountStatusActive => {
-            ("ACTIVE", theme::STATUS_POSITIVE, Token(0x72E0B0))
+            ("Active".to_owned(), theme::STATUS_POSITIVE, Token(0x72E0B0))
         }
         v1::AccountLifecycleStatus::AccountStatusDraining => {
-            ("DRAINING", theme::STATUS_WARN, theme::RECONNECT)
+            ("Draining".to_owned(), theme::STATUS_WARN, theme::RECONNECT)
         }
-        v1::AccountLifecycleStatus::AccountStatusCooldown => {
-            ("COOLDOWN", theme::STATUS_WARN, Token(0xFFCA6A))
-        }
+        v1::AccountLifecycleStatus::AccountStatusCooldown => (
+            format!("Cooldown {resets_str}"),
+            theme::STATUS_WARN,
+            Token(0xFFCA6A),
+        ),
         v1::AccountLifecycleStatus::AccountStatusDisabled => {
-            ("DISABLED", theme::RAISED, theme::MUTED)
+            ("Disabled".to_owned(), theme::RAISED, theme::MUTED)
         }
         v1::AccountLifecycleStatus::AccountStatusDisconnected => {
-            ("DISCONNECTED", theme::STATUS_RED, theme::DANGER)
+            ("Disconnected".to_owned(), theme::STATUS_RED, theme::DANGER)
         }
     };
     let text_str: SharedString = match pending {
         Some(v1::AccountLifecycleStatus::AccountStatusDisconnected) => {
-            format!("{label} → DISCONNECT").into()
+            format!("{label} → Disconnect").into()
         }
         _ => label.into(),
     };
     div()
         .flex()
+        .flex_none()
         .items_center()
-        .h(px(20.0))
-        .px(px(6.0))
+        .h(px(22.0))
+        .px(px(8.0))
         .rounded(px(5.0))
         .bg(fill)
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            text,
-            text_str,
-        ))
+        .child(
+            components::text(theme::size::TRAY_LABEL + bump, text, text_str)
+                .font_weight(FontWeight::MEDIUM),
+        )
 }
 
 fn render_pools(
@@ -773,11 +796,13 @@ fn render_pools(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let (selected_harness, rollover_mode, force_target) = {
+    let (selected_harness, rollover_mode, pools_sub_tab, expanded_actions, force_target) = {
         let st = ui_state().lock();
         (
             st.selected_harness.clone(),
             st.rollover_mode,
+            st.pools_sub_tab,
+            st.expanded_account_actions.clone(),
             st.force_migrate_target.clone(),
         )
     };
@@ -838,17 +863,12 @@ fn render_pools(
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
-                .child(
-                    components::text(
-                        theme::size::HEADING + bump,
-                        theme::INK,
-                        "Codex · Account pool",
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(components::text(
+                .child(components::heading(
+                    theme::size::HEADING + bump,
+                    "Codex · Account pool",
+                ))
+                .child(components::metadata(
                     theme::size::CHROME_SMALL + bump,
-                    theme::MUTED,
                     "Official harness · 3 accounts · Native steer · Cache stats",
                 )),
         )
@@ -891,13 +911,13 @@ fn render_pools(
         .px(px(20.0))
         .border_b_1()
         .border_color(theme::HAIRLINE)
-        .child(components::section_label("ACCOUNT").w(px(110.0)))
-        .child(components::section_label("PINNED").w(px(72.0)))
-        .child(components::section_label("QUOTA · 5H WINDOW").w(px(170.0)))
-        .child(components::section_label("RESETS").w(px(86.0)))
+        .child(components::section_label("ACCOUNT").w(px(116.0)))
+        .child(components::section_label("PINNED").w(px(80.0)))
+        .child(components::section_label("QUOTA · 5H WINDOW").flex_1())
+        .child(components::section_label("RESETS").w(px(90.0)))
         .child(components::section_label("CACHE READS").w(px(96.0)))
         .child(components::section_label("STATUS").w(px(136.0)))
-        .child(components::section_label("ACTIONS").flex_1());
+        .child(components::section_label("ACTION").w(px(84.0)));
 
     let mut rows = div().flex().flex_col();
     for account in accounts {
@@ -938,7 +958,9 @@ fn render_pools(
         } else {
             v1::AccountLifecycleStatus::AccountStatusDraining
         };
+        let menu_open = expanded_actions.as_deref() == Some(account_id.as_str());
 
+        let toggle_id = account_id.clone();
         let h_drain = harness_id.clone();
         let a_drain = account_id.clone();
         let h_disc = harness_id.clone();
@@ -956,20 +978,20 @@ fn render_pools(
             .border_b_1()
             .border_color(theme::HAIRLINE)
             .child(
-                div().w(px(110.0)).child(
-                    components::text(theme::size::CHROME + bump, theme::INK, label)
-                        .font_weight(FontWeight::MEDIUM),
-                ),
+                div()
+                    .w(px(116.0))
+                    .child(components::title(theme::size::CHROME + bump, label.clone())),
             )
-            .child(div().w(px(72.0)).child(components::mono(
+            .child(div().w(px(80.0)).child(components::mono(
                 theme::size::MONO_COUNTER + bump,
                 theme::BODY,
                 format!("{pins} pins"),
             )))
             .child(
                 div()
-                    .w(px(170.0))
-                    .pr(px(16.0))
+                    .flex_1()
+                    .min_w_0()
+                    .pr(px(18.0))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
@@ -980,7 +1002,7 @@ fn render_pools(
                     ))
                     .child(components::progress_bar(quota_pct, bar_fill)),
             )
-            .child(div().w(px(86.0)).child(components::mono(
+            .child(div().w(px(90.0)).child(components::mono(
                 theme::size::MONO_COUNTER + bump,
                 theme::MUTED,
                 resets_str,
@@ -995,76 +1017,125 @@ fn render_pools(
                     .w(px(136.0))
                     .flex()
                     .items_center()
-                    .child(lifecycle_badge(status, pending, bump)),
+                    .child(lifecycle_badge(status, pending, resets_str, bump)),
             )
             .child(
+                div().w(px(84.0)).flex().justify_end().child(
+                    components::secondary_button(
+                        SharedString::from(format!("acct-menu-{account_id}")),
+                        if menu_open { "Close ▴" } else { "⋯" },
+                    )
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                        let mut st = ui_state().lock();
+                        if st.expanded_account_actions.as_deref() == Some(toggle_id.as_str()) {
+                            st.expanded_account_actions = None;
+                        } else {
+                            st.expanded_account_actions = Some(toggle_id.clone());
+                        }
+                        cx.notify();
+                    })),
+                ),
+            );
+        rows = rows.child(row);
+
+        if menu_open {
+            rows = rows.child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .flex_1()
+                    .justify_between()
+                    .px(px(20.0))
+                    .py(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_b_1()
+                    .border_color(theme::HAIRLINE)
+                    .child(components::metadata(
+                        theme::size::CHROME_SMALL + bump,
+                        format!("{label} lifecycle actions · {pins} active pins"),
+                    ))
                     .child(
-                        components::secondary_button(
-                            SharedString::from(format!("drain-{account_id}")),
-                            drain_label,
-                        )
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .on_click(cx.listener(
-                            move |s, _: &ClickEvent, _, cx| {
-                                s.set_account_status(
-                                    &h_drain,
-                                    &a_drain,
-                                    drain_next,
-                                    v1::AccountDrainPolicy::AccountDrainKeepPins,
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(
-                        components::secondary_button(
-                            SharedString::from(format!("disconnect-{account_id}")),
-                            "Disconnect",
-                        )
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .on_click(cx.listener(
-                            move |s, _: &ClickEvent, _, cx| {
-                                s.set_account_status(
-                                    &h_disc,
-                                    &a_disc,
-                                    v1::AccountLifecycleStatus::AccountStatusDisconnected,
-                                    v1::AccountDrainPolicy::AccountDrainKeepPins,
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(
-                        components::danger_button(
-                            SharedString::from(format!("force-migrate-{account_id}")),
-                            "Force migrate",
-                        )
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .on_click(cx.listener(
-                            move |_s, _: &ClickEvent, _, cx| {
-                                ui_state().lock().force_migrate_target =
-                                    Some((h_force.clone(), a_force.clone(), l_force.clone(), pins));
-                                cx.notify();
-                            },
-                        )),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                components::secondary_button(
+                                    SharedString::from(format!("drain-{account_id}")),
+                                    drain_label,
+                                )
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(
+                                    move |s, _: &ClickEvent, _, cx| {
+                                        ui_state().lock().expanded_account_actions = None;
+                                        s.set_account_status(
+                                            &h_drain,
+                                            &a_drain,
+                                            drain_next,
+                                            v1::AccountDrainPolicy::AccountDrainKeepPins,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                components::secondary_button(
+                                    SharedString::from(format!("disconnect-{account_id}")),
+                                    "Disconnect",
+                                )
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(
+                                    move |s, _: &ClickEvent, _, cx| {
+                                        ui_state().lock().expanded_account_actions = None;
+                                        s.set_account_status(
+                                            &h_disc,
+                                            &a_disc,
+                                            v1::AccountLifecycleStatus::AccountStatusDisconnected,
+                                            v1::AccountDrainPolicy::AccountDrainKeepPins,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                components::danger_button(
+                                    SharedString::from(format!("force-migrate-{account_id}")),
+                                    "Force migrate",
+                                )
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .on_click(cx.listener(
+                                    move |_s, _: &ClickEvent, _, cx| {
+                                        let mut st = ui_state().lock();
+                                        st.expanded_account_actions = None;
+                                        st.force_migrate_target = Some((
+                                            h_force.clone(),
+                                            a_force.clone(),
+                                            l_force.clone(),
+                                            pins,
+                                        ));
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     ),
             );
-        rows = rows.child(row);
+        }
     }
 
     let mut content = div()
+        .id("pools-detail-scroll")
         .flex()
         .flex_col()
         .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .pb(px(16.0))
         .child(header)
         .child(sticky_bar)
         .child(table_header)
@@ -1090,24 +1161,20 @@ fn render_pools(
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child(
-                            components::text(
-                                theme::size::CHROME + bump,
-                                theme::INK,
-                                format!("Force migrate {a_label} ({pin_count} active pins)?"),
-                            )
-                            .font_weight(FontWeight::SEMIBOLD),
-                        )
-                        .child(components::text(
+                        .child(components::heading(
+                            theme::size::CHROME + bump,
+                            format!("Force migrate {a_label} ({pin_count} active pins)?"),
+                        ))
+                        .child(components::metadata(
                             theme::size::CHROME_SMALL + bump,
-                            theme::MUTED,
-                            "Disconnecting with ACCOUNT_DRAIN_FORCE_MIGRATE_PINS moves pinned subagents and may forfeit warm prompt cache.",
+                            "Force migrating moves pinned subagents to another account and may forfeit warm prompt cache.",
                         )),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_none()
                         .gap(px(8.0))
                         .child(
                             components::secondary_button("force-cancel", "Cancel")
@@ -1133,42 +1200,210 @@ fn render_pools(
         );
     }
 
-    let rollover_footer = div()
+    let sub_tabs = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(20.0))
+        .pt(px(16.0))
+        .pb(px(10.0))
+        .children(
+            [
+                (PoolsSubTab::Overview, "Overview".to_owned()),
+                (
+                    PoolsSubTab::PinnedSubagents,
+                    format!("Pinned subagents ({pinned_display})"),
+                ),
+                (PoolsSubTab::RolloverLog, "Rollover log".to_owned()),
+            ]
+            .into_iter()
+            .map(|(target, label)| {
+                div()
+                    .id(SharedString::from(format!("pools-subtab-{label}")))
+                    .cursor_pointer()
+                    .child(components::pill_chip(label, pools_sub_tab == target))
+                    .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                        ui_state().lock().pools_sub_tab = target;
+                        cx.notify();
+                    }))
+            }),
+        );
+
+    let pinned_rows: [(&str, &str, &str, &str, &str); 4] = [
+        (
+            AGENT_MAP_VIEW,
+            "Map view",
+            "North",
+            "since 10:42",
+            "91% cache",
+        ),
+        (AGENT_EVENTS, "Events", "North", "09:58", "89% cache"),
+        (AGENT_CLIENT, "Client", "Team", "09:31", "84% cache"),
+        (
+            AGENT_LOCATION_STREAM,
+            "Location stream",
+            "Team",
+            "09:12",
+            "86% cache",
+        ),
+    ];
+
+    let pinned_table = div()
+        .mx(px(20.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(px(30.0))
+                .px(px(14.0))
+                .border_b_1()
+                .border_color(theme::HAIRLINE)
+                .child(components::section_label(format!(
+                    "PINNED SUBAGENTS ({pinned_display})"
+                )))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    "Click row to inspect agent",
+                )),
+        )
+        .children(
+            pinned_rows
+                .into_iter()
+                .map(|(agent_id, name, acct, since, cache)| {
+                    let target_id = agent_id.to_owned();
+                    div()
+                        .id(SharedString::from(format!("pinned-row-{agent_id}")))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .h(px(36.0))
+                        .px(px(14.0))
+                        .border_b_1()
+                        .border_color(theme::HAIRLINE)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::RAISED))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(components::title(theme::size::CHROME_SMALL + bump, name))
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::MUTED,
+                                    format!("→ {acct} · {since}"),
+                                )),
+                        )
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            Token(0x72E0B0),
+                            cache,
+                        ))
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            s.selected_agent_id = Some(target_id.clone());
+                            s.active_management = None;
+                            s.set_tab(PanelTab::Tree, cx);
+                        }))
+                }),
+        );
+
+    let rollover_card = div()
+        .id("pools-rollover-map-view")
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .mx(px(20.0))
-        .mt(px(16.0))
+        .mt(px(12.0))
         .p(px(12.0))
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
         .border_color(theme::CARD_EDGE)
+        .cursor_pointer()
+        .hover(|s| s.border_color(theme::HOVER_EDGE).bg(theme::RAISED))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
+                .min_w_0()
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     Token(0xFFCA6A),
-                    "ROLLOVER",
+                    "10:42 ROLLOVER",
                 ))
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::BODY,
-                    "10:42 Studio hit its 5h limit. Map view rolled over to North automatically.",
-                )),
+                .child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::BODY,
+                        "Studio hit its 5h limit. Map view rolled over to North automatically.",
+                    )
+                    .truncate(),
+                ),
         )
         .child(components::mono(
             theme::size::MONO_COUNTER + bump,
-            theme::MUTED,
-            format!("Pinned subagents {pinned_display}"),
-        ));
+            theme::ACCENT,
+            "Open Map view →",
+        ))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+            s.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+            s.active_management = None;
+            s.set_tab(PanelTab::Tree, cx);
+        }));
 
-    content.child(rollover_footer).into_any_element()
+    let sub_body = match pools_sub_tab {
+        PoolsSubTab::Overview => div()
+            .flex()
+            .flex_col()
+            .child(pinned_table)
+            .child(rollover_card),
+        PoolsSubTab::PinnedSubagents => div()
+            .flex()
+            .flex_col()
+            .child(pinned_table)
+            .child(rollover_card),
+        PoolsSubTab::RolloverLog => div().flex().flex_col().child(rollover_card).child(
+            div()
+                .mx(px(20.0))
+                .mt(px(8.0))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    "09:58 Events pinned to North (headroom 68% · warm cache 89%).",
+                ))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    "Pin kept",
+                )),
+        ),
+    };
+
+    content.child(sub_tabs).child(sub_body).into_any_element()
 }
 
 fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
@@ -1194,6 +1429,7 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .flex_row()
         .items_center()
         .justify_between()
+        .flex_none()
         .px(px(20.0))
         .py(px(10.0))
         .border_b_1()
@@ -1231,7 +1467,7 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .bg(theme::NAV)
         .border_b_1()
         .border_color(theme::HAIRLINE)
-        .child(components::section_label("HARNESS").w(px(190.0)));
+        .child(components::section_label("HARNESS").w(px(220.0)));
     for col in MATRIX_COLS {
         sticky_header = sticky_header.child(
             div()
@@ -1254,7 +1490,7 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .collect();
     let limit = if show_all { filtered.len() } else { 12 };
 
-    let mut table_rows = div().flex().flex_col().flex_1().min_h_0().overflow_hidden();
+    let mut table_rows = div().flex().flex_col().flex_none();
     for row in filtered.iter().take(limit) {
         let mut r = div()
             .flex()
@@ -1265,13 +1501,21 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
             .border_b_1()
             .border_color(theme::HAIRLINE)
             .child(
-                div().w(px(190.0)).child(
-                    components::text(theme::size::CHROME_SMALL + bump, theme::BODY, row.name)
-                        .font_weight(if row.name == "Local Endpoint (/v1)" {
-                            FontWeight::MEDIUM
+                div().w(px(220.0)).child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        if row.name == "Local Endpoint (/v1)" {
+                            theme::INK
                         } else {
-                            FontWeight::NORMAL
-                        }),
+                            theme::BODY
+                        },
+                        row.name,
+                    )
+                    .font_weight(if row.name == "Local Endpoint (/v1)" {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    }),
                 ),
             );
         for (col_idx, level) in row.caps.into_iter().enumerate() {
@@ -1334,35 +1578,49 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .get(selected_cell.1)
         .copied()
         .unwrap_or("Resume");
-    let inspector_text = format!(
-        "{} · {col_name} · {} — {}",
-        selected_cell.0,
-        sel_level.label(),
-        cell_note(&selected_cell.0, selected_cell.1, sel_level)
-    );
-
     let inspector = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
         .flex_none()
-        .h(px(40.0))
-        .px(px(20.0))
+        .mx(px(20.0))
+        .mt(px(10.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
         .bg(theme::PANEL)
-        .border_t_1()
-        .border_color(theme::HAIRLINE)
-        .child(components::text(
-            theme::size::CHROME_SMALL + bump,
-            theme::INK,
-            inspector_text,
-        ));
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(components::mono(
+                    theme::size::CHROME + bump,
+                    sel_level.color(),
+                    sel_level.symbol(),
+                ))
+                .child(components::title(
+                    theme::size::CHROME_SMALL + bump,
+                    format!("{} · {col_name} · {}", selected_cell.0, sel_level.label()),
+                ))
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    cell_note(&selected_cell.0, selected_cell.1, sel_level),
+                )),
+        );
 
     div()
+        .id("matrix-scroll")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
+        .overflow_y_scroll()
+        .pb(px(16.0))
         .child(top_bar)
         .child(sticky_header)
         .child(table_rows)
@@ -1641,6 +1899,7 @@ fn render_roles(
         pool_sticky,
         pool_micro,
         pool_tier1,
+        shadow_sim_open,
     ) = {
         let st = ui_state().lock();
         (
@@ -1655,6 +1914,7 @@ fn render_roles(
             st.pool_sticky_cache,
             st.pool_keep_micro_429,
             st.pool_exhaust_tier1,
+            st.shadow_sim_open,
         )
     };
 
@@ -1669,7 +1929,7 @@ fn render_roles(
         .flex()
         .flex_col()
         .flex_none()
-        .w(px(176.0))
+        .w(px(220.0))
         .h_full()
         .bg(theme::NAV)
         .border_r_1()
@@ -1678,22 +1938,32 @@ fn render_roles(
         .gap(px(2.0))
         .child(
             components::section_label("ROLES · 12")
-                .px(px(12.0))
+                .px(px(14.0))
                 .pb(px(6.0)),
         )
         .children(roles.into_iter().map(|role| {
             let active = selected_role == role;
             let role_owned = role.to_owned();
+            let role_key = role.to_ascii_lowercase();
             div()
                 .id(SharedString::from(format!("role-item-{role}")))
                 .flex()
+                .flex_row()
                 .items_center()
-                .h(px(30.0))
-                .mx(px(6.0))
+                .gap(px(8.0))
+                .h(px(32.0))
+                .mx(px(8.0))
                 .px(px(10.0))
                 .rounded(px(6.0))
                 .cursor_pointer()
                 .bg(if active { theme::RAISED } else { theme::NAV })
+                .border_1()
+                .border_color(if active { theme::CARD_EDGE } else { theme::NAV })
+                .child(components::mono(
+                    theme::size::CHROME_SMALL + bump,
+                    if active { theme::INK } else { theme::TERTIARY },
+                    theme::role_symbol(&role_key),
+                ))
                 .child(
                     components::text(
                         theme::size::CHROME_SMALL + bump,
@@ -1717,6 +1987,7 @@ fn render_roles(
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(12.0))
         .pb(px(10.0))
         .border_b_1()
         .border_color(theme::HAIRLINE)
@@ -1726,23 +1997,37 @@ fn render_roles(
                 .flex_row()
                 .items_center()
                 .gap(px(10.0))
+                .min_w_0()
+                .child(components::role_tile(&selected_role.to_ascii_lowercase()))
                 .child(
-                    components::text(
-                        theme::size::HEADING + bump,
-                        theme::INK,
-                        selected_role.clone(),
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(components::pill_chip(
-                    format!("Mission → Role → Pool · Atlas · Revision {policy_rev}"),
-                    false,
-                )),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(components::heading(
+                                    theme::size::HEADING + bump,
+                                    selected_role.clone(),
+                                ))
+                                .child(components::pill_chip("High · Native steer", true)),
+                        )
+                        .child(components::metadata(
+                            theme::size::CHROME_SMALL + bump,
+                            format!("Mission → Role → Pool · Atlas · Revision {policy_rev}"),
+                        )),
+                ),
         )
         .child(
             div()
                 .flex()
                 .flex_row()
+                .flex_none()
                 .gap(px(8.0))
                 .child(
                     components::secondary_button("chain-add", "Add fallback").on_click(
@@ -1755,7 +2040,8 @@ fn render_roles(
                                     pool_key: POOL_CLAUDE.to_owned(),
                                     environment_id: ENV_LOCAL.to_owned(),
                                     display_label: "Claude · Sonnet".to_owned(),
-                                    pool_badge: "[Max]".to_owned(),
+                                    pool_badge: "Max".to_owned(),
+                                    health_meter: "28%".to_owned(),
                                     execution_mode: v1::RouteExecutionMode::LocalExecution,
                                 });
                             }
@@ -1840,15 +2126,21 @@ fn render_roles(
             let mode_tag = match entry.execution_mode {
                 v1::RouteExecutionMode::LocalExecution => "Local execution",
                 v1::RouteExecutionMode::RemoteInferenceLocalExecution => {
-                    "Remote inference / Origin WAL"
+                    "Remote inference · Origin WAL"
                 }
+            };
+            let meter_color = if entry.health_meter.contains("62%") {
+                Token(0xFFCA6A)
+            } else {
+                Token(0x72E0B0)
             };
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(38.0))
+                .gap(px(10.0))
+                .h(px(40.0))
                 .px(px(12.0))
                 .rounded(px(7.0))
                 .bg(theme::PANEL)
@@ -1860,42 +2152,64 @@ fn render_roles(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::ACCENT,
-                            format!("{}.", idx + 1),
-                        ))
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
                         .child(
-                            components::text(
-                                theme::size::CHROME + bump,
-                                theme::INK,
-                                entry.display_label,
+                            components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::ACCENT,
+                                format!("{}.", idx + 1),
                             )
-                            .font_weight(FontWeight::MEDIUM),
+                            .flex_none(),
                         )
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::MUTED,
-                            entry.pool_badge,
-                        ))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::TERTIARY,
-                            mode_tag,
-                        )),
+                        .child(
+                            components::title(theme::size::CHROME + bump, entry.display_label)
+                                .truncate(),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(5.0))
+                                .h(px(20.0))
+                                .px(px(7.0))
+                                .rounded(px(5.0))
+                                .bg(theme::RAISED)
+                                .border_1()
+                                .border_color(theme::HAIRLINE)
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::BODY,
+                                    entry.pool_badge,
+                                ))
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    meter_color,
+                                    entry.health_meter,
+                                )),
+                        )
+                        .child(
+                            components::metadata(theme::size::CHROME_SMALL + bump, mode_tag)
+                                .truncate(),
+                        ),
                 )
                 .child(
                     div()
                         .flex()
                         .flex_row()
+                        .items_center()
+                        .flex_none()
                         .gap(px(4.0))
                         .child(
                             components::secondary_button(
                                 SharedString::from(format!("chain-up-{idx}")),
-                                "Up",
+                                "↑",
                             )
-                            .h(px(22.0))
-                            .px(px(6.0))
+                            .h(px(24.0))
+                            .px(px(7.0))
                             .on_click(cx.listener(
                                 move |_s, _: &ClickEvent, _, cx| {
                                     if idx > 0 {
@@ -1908,15 +2222,32 @@ fn render_roles(
                         .child(
                             components::secondary_button(
                                 SharedString::from(format!("chain-down-{idx}")),
-                                "Down",
+                                "↓",
                             )
-                            .h(px(22.0))
-                            .px(px(6.0))
+                            .h(px(24.0))
+                            .px(px(7.0))
                             .on_click(cx.listener(
                                 move |_s, _: &ClickEvent, _, cx| {
                                     let mut st = ui_state().lock();
                                     if idx + 1 < chain_len && idx + 1 < st.chain.len() {
                                         st.chain.swap(idx, idx + 1);
+                                        cx.notify();
+                                    }
+                                },
+                            )),
+                        )
+                        .child(
+                            components::secondary_button(
+                                SharedString::from(format!("chain-remove-{idx}")),
+                                "×",
+                            )
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .on_click(cx.listener(
+                                move |_s, _: &ClickEvent, _, cx| {
+                                    let mut st = ui_state().lock();
+                                    if st.chain.len() > 1 && idx < st.chain.len() {
+                                        st.chain.remove(idx);
                                         cx.notify();
                                     }
                                 },
@@ -1940,7 +2271,10 @@ fn render_roles(
                     div()
                         .id("trig-macro")
                         .cursor_pointer()
-                        .child(components::pill_chip("on_macro_quota", on_macro_quota))
+                        .child(components::pill_chip(
+                            "Macro quota exhausted",
+                            on_macro_quota,
+                        ))
                         .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
                             st.on_macro_quota = !st.on_macro_quota;
@@ -1953,8 +2287,8 @@ fn render_roles(
                         .cursor_pointer()
                         .child(components::pill_chip(
                             match outage_after_secs {
-                                Some(s) => format!("on_provider_outage_after_secs: {s}s"),
-                                None => "on_provider_outage_after_secs: Off".to_owned(),
+                                Some(s) => format!("Provider outage · {s}s"),
+                                None => "Provider outage · Off".to_owned(),
                             },
                             outage_after_secs.is_some(),
                         ))
@@ -1972,7 +2306,7 @@ fn render_roles(
                     div()
                         .id("trig-model-err")
                         .cursor_pointer()
-                        .child(components::pill_chip("on_model_error", on_model_error))
+                        .child(components::pill_chip("Model error", on_model_error))
                         .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
                             st.on_model_error = !st.on_model_error;
@@ -1984,7 +2318,7 @@ fn render_roles(
                         .id("trig-offline")
                         .cursor_pointer()
                         .child(components::pill_chip(
-                            "on_offline_use_local",
+                            "Offline → Local GPU",
                             on_offline_use_local,
                         ))
                         .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
@@ -1998,10 +2332,10 @@ fn render_roles(
     let failback_options: [(v1::FailbackPolicy, &'static str); 3] = [
         (
             v1::FailbackPolicy::FailbackNewAgentsImmediately,
-            "NewAgentsImmediately",
+            "New agents immediately",
         ),
-        (v1::FailbackPolicy::FailbackNextTurn, "NextTurn"),
-        (v1::FailbackPolicy::FailbackManual, "Manual"),
+        (v1::FailbackPolicy::FailbackNextTurn, "Next safe turn"),
+        (v1::FailbackPolicy::FailbackManual, "Manual confirm"),
     ];
     let failback_bar = div()
         .flex()
@@ -2025,9 +2359,8 @@ fn render_roles(
                         }))
                 })),
         )
-        .child(components::text(
+        .child(components::metadata(
             theme::size::CHROME_SMALL + bump,
-            theme::TERTIARY,
             match failback_policy {
                 v1::FailbackPolicy::FailbackNewAgentsImmediately => {
                     "New spawns return to primary on green while active fallback pins stay intact for prompt cache."
@@ -2093,40 +2426,100 @@ fn render_roles(
                 ),
         );
 
+    let guidelines_preview = match scope {
+        GuidelinesScope::Global => {
+            "Prefer smallest diff that satisfies the contract. Keep prompt cache warm across follow-ups."
+        }
+        GuidelinesScope::Repository => {
+            "Run targeted crate checks before handback. Keep WAL ownership strictly on the origin machine."
+        }
+        GuidelinesScope::RootTree => {
+            "Coordinate file ownership with sibling lanes before modifying shared routing contracts."
+        }
+    };
+
     let guidelines = div()
         .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
+        .flex_col()
+        .gap(px(8.0))
         .pt(px(4.0))
-        .child(components::section_label("GUIDELINES SCOPE"))
         .child(
-            div().flex().flex_row().gap(px(6.0)).children(
-                [
-                    (GuidelinesScope::Global, "Global"),
-                    (GuidelinesScope::Repository, "Repository"),
-                    (GuidelinesScope::RootTree, "Root tree"),
-                ]
-                .into_iter()
-                .map(|(sc, label)| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::section_label("GUIDELINES"))
+                .child(
+                    div().flex().flex_row().gap(px(6.0)).children(
+                        [
+                            (GuidelinesScope::Global, "Global"),
+                            (GuidelinesScope::Repository, "Repository"),
+                            (GuidelinesScope::RootTree, "Root tree"),
+                        ]
+                        .into_iter()
+                        .map(|(sc, label)| {
+                            div()
+                                .id(SharedString::from(format!("guide-scope-{label}")))
+                                .cursor_pointer()
+                                .child(components::pill_chip(label, scope == sc))
+                                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                                    ui_state().lock().guidelines_scope = sc;
+                                    cx.notify();
+                                }))
+                        }),
+                    ),
+                ),
+        )
+        .child(
+            div()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
                     div()
-                        .id(SharedString::from(format!("guide-scope-{label}")))
-                        .cursor_pointer()
-                        .child(components::pill_chip(label, scope == sc))
-                        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                            ui_state().lock().guidelines_scope = sc;
-                            cx.notify();
-                        }))
-                }),
-            ),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::BODY,
+                            format!("Atlas · Revision {policy_rev}"),
+                        ))
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(theme::STATUS_POSITIVE)
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    Token(0x72E0B0),
+                                    "+2 / −1 vs Global",
+                                )),
+                        ),
+                )
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    guidelines_preview,
+                )),
         );
 
     let mut right = div()
+        .id("roles-editor-scroll")
         .flex()
         .flex_col()
         .flex_1()
         .min_w_0()
-        .p(px(16.0))
+        .min_h_0()
+        .overflow_y_scroll()
+        .p(px(18.0))
         .gap(px(12.0))
         .child(header)
         .child(chain_list)
@@ -2136,81 +2529,124 @@ fn render_roles(
         .child(guidelines);
 
     if session.is_shadow() {
-        let shadow_bar = div()
+        let mut disclosure = div()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .p(px(10.0))
-            .rounded(px(8.0))
-            .bg(theme::STATUS_WARN)
-            .border_1()
-            .border_color(theme::RECONNECT)
-            .child(components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::RECONNECT,
-                "SHADOW SIMULATION",
-            ))
+            .flex_col()
+            .gap(px(8.0))
+            .pt(px(6.0))
+            .border_t_1()
+            .border_color(theme::HAIRLINE)
             .child(
+                div()
+                    .id("shadow-sim-disclosure")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme::PANEL))
+                    .child(components::metadata(
+                        theme::size::CHROME_SMALL + bump,
+                        if shadow_sim_open {
+                            "Dev fault simulator ▴"
+                        } else {
+                            "Dev fault simulator ▾"
+                        },
+                    ))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        "Shadow only",
+                    ))
+                    .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                        let mut st = ui_state().lock();
+                        st.shadow_sim_open = !st.shadow_sim_open;
+                        cx.notify();
+                    })),
+            );
+
+        if shadow_sim_open {
+            disclosure = disclosure.child(
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(6.0))
+                    .items_center()
+                    .justify_between()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme::STATUS_WARN)
+                    .border_1()
+                    .border_color(theme::RECONNECT)
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::RECONNECT,
+                        "FAULT INJECTION",
+                    ))
                     .child(
-                        components::secondary_button("sim-outage", "Outage")
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                s.inject_scenario(
-                                    ScenarioInput::ProviderOutage {
-                                        account_key: ACCOUNT_NORTH.to_owned(),
-                                    },
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        components::secondary_button("sim-429", "Micro-429")
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                s.inject_scenario(
-                                    ScenarioInput::MicroRateLimit {
-                                        account_key: ACCOUNT_NORTH.to_owned(),
-                                        retry_after_ms: 4_000,
-                                    },
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        components::secondary_button("sim-macro", "Macro Quota")
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                s.inject_scenario(
-                                    ScenarioInput::MacroQuotaExhausted {
-                                        account_key: ACCOUNT_NORTH.to_owned(),
-                                    },
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(
-                        components::secondary_button("sim-restore", "Restore Green")
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                                s.inject_scenario(
-                                    ScenarioInput::ProviderRecovered {
-                                        account_key: ACCOUNT_NORTH.to_owned(),
-                                    },
-                                    cx,
-                                );
-                            })),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(6.0))
+                            .child(
+                                components::secondary_button("sim-outage", "Outage")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                                        s.inject_scenario(
+                                            ScenarioInput::ProviderOutage {
+                                                account_key: ACCOUNT_NORTH.to_owned(),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                components::secondary_button("sim-429", "Micro-429")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                                        s.inject_scenario(
+                                            ScenarioInput::MicroRateLimit {
+                                                account_key: ACCOUNT_NORTH.to_owned(),
+                                                retry_after_ms: 4_000,
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                components::secondary_button("sim-macro", "Macro Quota")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                                        s.inject_scenario(
+                                            ScenarioInput::MacroQuotaExhausted {
+                                                account_key: ACCOUNT_NORTH.to_owned(),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                components::secondary_button("sim-restore", "Restore Green")
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                                        s.inject_scenario(
+                                            ScenarioInput::ProviderRecovered {
+                                                account_key: ACCOUNT_NORTH.to_owned(),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            ),
                     ),
             );
-        right = right.child(shadow_bar);
+        }
+        right = right.child(disclosure);
     }
 
     div()

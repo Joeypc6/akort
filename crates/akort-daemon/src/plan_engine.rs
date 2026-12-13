@@ -36,7 +36,6 @@ fn put_node(tx: &mut Tx, mut node: v1::PlanNode) -> u64 {
     rev
 }
 
-/// Adds a live plan node at revision 1 (Root and planners call this through the host writer).
 pub(crate) fn add_node(
     tx: &mut Tx,
     mission_id: &str,
@@ -46,6 +45,9 @@ pub(crate) fn add_node(
     let _: PlanNodeKind = enum_field("node.kind", node.kind)?;
     if node.id.is_empty() || tx.get::<v1::PlanNode>(&node.id).is_some() {
         return Err(invalid());
+    }
+    if is_node_archived(tx.sql, &node.id)? {
+        return Err(issue(IssueCode::RevisionConflict));
     }
     node.revision = 1;
     node.gate_ref = Some(tx.make_ref("lane_blockers", &node.id, 0));
@@ -267,7 +269,6 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     ))
 }
 
-/// Verification adapter observation for the exact head the lane asked to verify.
 pub(crate) fn record_verification(
     tx: &mut Tx,
     lane_id: &str,
@@ -278,6 +279,12 @@ pub(crate) fn record_verification(
     match &mut meta.attestation {
         Some(attestation) if attestation.head_sha == head_sha => {
             attestation.passed = Some(passed);
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
+                    params![format!("verify:{lane_id}:{head_sha}")],
+                )
+                .map_err(|_| issue(IssueCode::Unsupported))?;
             Ok(())
         }
         _ => Err(issue(IssueCode::StaleTurn)),
@@ -876,6 +883,20 @@ pub enum SettleOutcome {
     AlreadyObserved,
 }
 
+pub(crate) fn is_node_archived(
+    sql: &rusqlite::Connection,
+    node_id: &str,
+) -> Result<bool, crate::error::Rejection> {
+    sql.query_row(
+        "SELECT 1 FROM archived_plan_nodes WHERE node_id = ?1 LIMIT 1",
+        params![node_id],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|found| found.is_some())
+    .map_err(|_| issue(IssueCode::Unsupported))
+}
+
 fn is_archived(
     sql: &rusqlite::Connection,
     mission_id: &str,
@@ -889,6 +910,46 @@ fn is_archived(
     .optional()
     .map(|found| found.is_some())
     .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+fn pending_verifications(
+    sql: &rusqlite::Connection,
+    node_ids: &[String],
+) -> Result<u64, crate::error::Rejection> {
+    let mut count = 0u64;
+    for node_id in node_ids {
+        let prefix = format!("verify:{node_id}:");
+        let found: i64 = sql
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'plan_verify_lane' AND state != 'done' AND substr(intent_key, 1, length(?1)) = ?1",
+                params![prefix],
+                |row| row.get(0),
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        count += found as u64;
+    }
+    Ok(count)
+}
+
+fn open_blocking_findings(state: &DaemonState, lane_id: &str) -> u64 {
+    state
+        .tables
+        .findings
+        .values()
+        .filter(|finding| {
+            let blocking = matches!(
+                finding
+                    .severity
+                    .and_then(|raw| v1::Severity::try_from(raw).ok()),
+                Some(v1::Severity::P0 | v1::Severity::P1)
+            );
+            let open = matches!(
+                finding_state(finding),
+                Some(v1::FindingState::Open | v1::FindingState::Assigned)
+            );
+            finding.lane_id == lane_id && finding.kind.is_none() && blocking && open
+        })
+        .count() as u64
 }
 
 /// Claims an effect against a live node; a claim racing after the node was folded fails.
@@ -988,8 +1049,6 @@ pub(crate) fn settle_effect(
     Ok(SettleOutcome::Settled)
 }
 
-/// Atomic `plan_compact`: validates the explicit manifest under `plan_engine → file_locks → leases →
-/// effect_ledger`, then folds the verified interior into immutable tombstones in one commit.
 pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Decision {
     let meta = meta(&request.meta)?;
     if request.milestone_id.is_empty() {
@@ -1001,10 +1060,16 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
     {
         return Err(invalid());
     }
-    if request.selection_ref.is_some() {
-        return Err(unsupported());
-    }
-    if request.selection.is_empty() || request.selection.len() > MAX_COMPACT_SELECTION {
+    let selection = match (request.selection.is_empty(), &request.selection_ref) {
+        (false, None) => request.selection.clone(),
+        (true, Some(selection_ref)) => crate::staging::read_rows::<v1::NodeRevisionPrecondition>(
+            tx,
+            selection_ref,
+            v1::StagePurpose::PlanCompactSelection,
+        )?,
+        _ => return Err(invalid()),
+    };
+    if selection.is_empty() || selection.len() > MAX_COMPACT_SELECTION {
         return Err(invalid());
     }
     if tx
@@ -1014,11 +1079,10 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
         return Err(issue(IssueCode::RevisionConflict));
     }
 
-    // plan_engine: exact membership, revisions, verification and blockers.
-    let mut selected: Vec<v1::PlanNode> = Vec::with_capacity(request.selection.len());
+    let mut selected: Vec<v1::PlanNode> = Vec::with_capacity(selection.len());
     let mut ids = BTreeSet::new();
     let mut mission_id: Option<String> = None;
-    for precondition in &request.selection {
+    for precondition in &selection {
         if precondition.node_id.is_empty()
             || precondition.expected_revision == 0
             || !ids.insert(precondition.node_id.clone())
@@ -1045,18 +1109,51 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
                 1,
             ));
         }
+        if matches!(
+            node_meta.attestation.as_ref(),
+            Some(att) if att.passed != Some(true)
+        ) {
+            return Err(gate_blocked(
+                tx.make_ref("attestations", &node.id, node.revision),
+                1,
+            ));
+        }
         match &mission_id {
             None => mission_id = Some(node_meta.mission_id.clone()),
             Some(existing) if *existing != node_meta.mission_id => return Err(invalid()),
             Some(_) => {}
         }
-        if !untriaged(tx.state(), &node.id).is_empty() {
-            return Err(gate_blocked(tx.make_ref("lane_triage", &node.id, 0), 1));
+        let untriaged_count = untriaged(tx.state(), &node.id).len() as u64;
+        if untriaged_count > 0 {
+            return Err(gate_blocked(
+                tx.make_ref("lane_triage", &node.id, 0),
+                untriaged_count,
+            ));
+        }
+        let blockers = if lane_pr(tx.state(), &node.id).is_some() {
+            lane_blockers(tx.state(), tx.env, &node.id, None).len() as u64
+        } else {
+            prerequisite_blockers(tx.state(), tx.env, &node.id).len() as u64
+                + open_blocking_findings(tx.state(), &node.id)
+        };
+        if blockers > 0 {
+            return Err(gate_blocked(
+                tx.make_ref("lane_blockers", &node.id, node.revision),
+                blockers,
+            ));
         }
         selected.push(node);
     }
     let mission_id = mission_id.unwrap_or_default();
     let id_list: Vec<String> = ids.iter().cloned().collect();
+
+    let pending_verify = pending_verifications(tx.sql, &id_list)?;
+    if pending_verify > 0 {
+        return Err(gate_blocked(
+            tx.make_ref("attestations", &request.milestone_id, 0),
+            pending_verify,
+        ));
+    }
 
     // file_locks: no active ownership grant held by a selected node.
     let grants = tx

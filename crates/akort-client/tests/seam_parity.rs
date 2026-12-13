@@ -314,6 +314,7 @@ struct Bootstrap {
     plan_nodes: Vec<String>,
     waves: Vec<(String, u64, u64)>,
     environments: Vec<(String, String)>,
+    coordinator_spawns: Vec<(String, String, String)>,
     banner: bool,
 }
 
@@ -409,6 +410,46 @@ async fn bootstrap(b: Backend) -> Bootstrap {
     let labels: Vec<&str> = codex_atlas_accounts.iter().map(|a| a.1.as_str()).collect();
     assert_eq!(labels, ["North", "Studio", "Team"]);
 
+    let mut transcript_rows = Vec::new();
+    let mut transcript_token = String::new();
+    loop {
+        let page = b
+            .client
+            .list_transcript(v1::ListTranscriptRequest {
+                window: Some(v1::Window {
+                    target: Some(v1::Target {
+                        environment_id: ENV_LOCAL.into(),
+                        thread_id: Some(THREAD_COORDINATOR.into()),
+                        ..Default::default()
+                    }),
+                    page: Some(v1::PageRequest {
+                        page_size: 50,
+                        page_token: transcript_token.clone(),
+                    }),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .expect("coordinator transcript");
+        transcript_rows.extend(page.rows);
+        let info = page.page.expect("transcript page info");
+        if !info.has_more {
+            break;
+        }
+        transcript_token = info.next_page_token;
+    }
+    let coordinator_spawns: Vec<(String, String, String)> = transcript_rows
+        .iter()
+        .filter_map(|item| match item.body.as_ref() {
+            Some(v1::transcript_item::Body::Spawn(spawn)) => Some((
+                spawn.child_agent_id.clone(),
+                spawn.role_key.clone(),
+                spawn.title.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+
     let snapshot = b.store.snapshot();
     assert_eq!(snapshot.agents.len() as u64, LIVE_COURIER_AGENT_COUNT);
     assert!(snapshot.agents.contains_key(AGENT_COORDINATOR));
@@ -454,6 +495,7 @@ async fn bootstrap(b: Backend) -> Bootstrap {
             .iter()
             .map(|(id, e)| (id.clone(), e.name.clone()))
             .collect(),
+        coordinator_spawns,
         banner: snapshot.recovery_banner().is_some(),
     };
     b.close();
@@ -469,6 +511,22 @@ async fn bootstrap_tree_harnesses_and_pools_match() {
     assert_eq!(seen.pins, (8, 6, 2));
     assert_eq!(seen.untriaged_map_view.len(), 2);
     assert_eq!(seen.queue, ["queue-001", "queue-002"]);
+    let spawn_ids: Vec<&str> = seen
+        .coordinator_spawns
+        .iter()
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    assert_eq!(
+        spawn_ids,
+        [
+            AGENT_EVENTS,
+            AGENT_MAP_VIEW,
+            AGENT_ROUTE_REPLAY,
+            "agent-geo-fence",
+            "agent-tile-cache",
+            "agent-ping-schema",
+        ]
+    );
     assert!(!seen.banner);
 }
 
@@ -1049,4 +1107,161 @@ async fn shutdown_drains_cleanly_and_later_calls_fail_without_fallback() {
         .await
         .expect_err("stopped daemon must fail");
     assert!(error.is_transport(), "{error:?}");
+}
+
+#[derive(Debug, PartialEq)]
+struct StagedCommands {
+    policy_phase: v1::ReceiptPhase,
+    chain_entry_count: u64,
+    entry_routes: Vec<Option<v1::RouteTarget>>,
+    send_accepted: bool,
+    transcript_texts: Vec<String>,
+}
+
+async fn staged_fallback_and_send(b: Backend) -> StagedCommands {
+    use v1::RouteExecutionMode::{LocalExecution, RemoteInferenceLocalExecution};
+    let policy_id = "policy-seam-staged";
+    let primary = v1::RouteTarget {
+        environment_id: ENV_LOCAL.into(),
+        harness_key: HARNESS_CLAUDE.into(),
+        model_key: MODEL_CLAUDE_OPUS.into(),
+        pool_key: POOL_CLAUDE.into(),
+        effort_key: None,
+        execution_mode: Some(LocalExecution as i32),
+    };
+    let entries = vec![
+        v1::FallbackEntry {
+            r#ref: None,
+            ordinal: 1,
+            route: Some(v1::RouteTarget {
+                environment_id: ENV_LOCAL.into(),
+                harness_key: HARNESS_CODEX.into(),
+                model_key: MODEL_GPT5.into(),
+                pool_key: POOL_CODEX_ATLAS.into(),
+                effort_key: None,
+                execution_mode: Some(LocalExecution as i32),
+            }),
+            trigger_override: None,
+        },
+        v1::FallbackEntry {
+            r#ref: None,
+            ordinal: 2,
+            route: Some(v1::RouteTarget {
+                environment_id: ENV_STUDIO.into(),
+                harness_key: HARNESS_LOCAL_V1.into(),
+                model_key: MODEL_QWEN.into(),
+                pool_key: POOL_STUDIO_GPU.into(),
+                effort_key: None,
+                execution_mode: Some(RemoteInferenceLocalExecution as i32),
+            }),
+            trigger_override: None,
+        },
+    ];
+    let policy = v1::FallbackPolicy {
+        r#ref: Some(v1::Ref {
+            kind: "policies".into(),
+            id: policy_id.into(),
+            revision: 0,
+            environment_id: ENV_LOCAL.into(),
+        }),
+        scope: Some(v1::fallback_policy::Scope::RoleKey(ROLE_PROBE.into())),
+        primary: Some(primary),
+        chain: None,
+        trigger: Some(v1::FallbackTrigger {
+            on_macro_quota: true,
+            on_provider_outage_after_secs: Some(300),
+            on_model_error: true,
+            on_offline_use_local: true,
+        }),
+        failback: Some(v1::FailbackPolicy::FailbackNextTurn as i32),
+    };
+    let policy_receipt = b
+        .store
+        .set_fallback_policy(policy, entries)
+        .await
+        .expect("set fallback policy with staged entries");
+    let policies = b
+        .client
+        .list_policies(v1::ListPoliciesRequest {
+            window: window(50, ""),
+        })
+        .await
+        .expect("list policies");
+    let stored = policies
+        .rows
+        .iter()
+        .find(|p| rid(&p.r#ref) == policy_id)
+        .expect("stored policy");
+    let chain = stored.chain.as_ref().expect("fallback chain");
+    let chain_id = rid(&chain.r#ref);
+    let listed_entries = b
+        .client
+        .list_fallback_entries(v1::ListFallbackEntriesRequest {
+            window: window(50, ""),
+            chain_id,
+        })
+        .await
+        .expect("list fallback entries");
+    let entry_routes: Vec<Option<v1::RouteTarget>> = listed_entries
+        .rows
+        .into_iter()
+        .map(|entry| entry.route)
+        .collect();
+
+    let thread_id = "thread-route-replay";
+    let body = "Verify staged transcript body text";
+    let send_receipt = b
+        .store
+        .send_message(thread_id, body)
+        .await
+        .expect("send staged message");
+    let transcript = b
+        .client
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(thread_id.into()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 50,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("list transcript after send");
+    let transcript_texts: Vec<String> = transcript
+        .rows
+        .into_iter()
+        .filter_map(|item| match item.body {
+            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text),
+            _ => None,
+        })
+        .collect();
+
+    let out = StagedCommands {
+        policy_phase: phase(&policy_receipt),
+        chain_entry_count: chain.entry_count,
+        entry_routes,
+        send_accepted: phase(&send_receipt) != v1::ReceiptPhase::Rejected,
+        transcript_texts,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn staged_fallback_policy_and_send_body_match() {
+    let seen = parity(staged_fallback_and_send).await;
+    assert_eq!(seen.policy_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.chain_entry_count, 2);
+    assert_eq!(seen.entry_routes.len(), 2);
+    assert!(seen.send_accepted);
+    assert_eq!(
+        seen.transcript_texts,
+        ["Verify staged transcript body text"]
+    );
 }

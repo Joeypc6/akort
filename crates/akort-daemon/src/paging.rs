@@ -186,7 +186,15 @@ fn page_rows<T: Message + Clone>(
             break;
         }
         let len = row.encoded_len();
-        if !out.is_empty() && bytes + len > MAX_PAGE_BYTES {
+        if len > MAX_PAGE_BYTES {
+            if out.is_empty() {
+                return Err(Status::resource_exhausted(format!(
+                    "row exceeds page byte budget ({len} > {MAX_PAGE_BYTES} bytes)"
+                )));
+            }
+            break;
+        }
+        if bytes + len > MAX_PAGE_BYTES {
             break;
         }
         bytes += len;

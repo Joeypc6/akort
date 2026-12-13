@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::components;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
-use crate::session::{DensityMode, DesktopSession};
+use crate::session::{DensityMode, DesktopSession, PanelTab};
 use crate::theme::{self, AgentState};
 use crate::v1;
 use crate::views::{local, placed};
@@ -87,7 +87,7 @@ pub fn render_coordinator_with_state(
         ui,
         cx,
     );
-    let composer = render_composer(session, layout, &root_id, cx);
+    let composer = render_composer(session, layout, &root_id, false, cx);
 
     div()
         .relative()
@@ -161,6 +161,9 @@ pub fn render_agent_surface(
     let mut transcript = div()
         .id("popout-agent-thread")
         .flex_1()
+        .min_w_0()
+        .w_full()
+        .overflow_hidden()
         .overflow_y_scroll()
         .flex()
         .flex_col()
@@ -175,6 +178,9 @@ pub fn render_agent_surface(
         let route_text = agent_route_summary(session, agent_id);
         transcript = transcript.child(
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .p(px(12.0))
                 .rounded(px(8.0))
                 .bg(theme::PANEL)
@@ -187,7 +193,11 @@ pub fn render_agent_surface(
                 )),
         );
     } else {
-        transcript = transcript.children(items.into_iter().map(|line| div().child(line)));
+        transcript = transcript.children(
+            items
+                .into_iter()
+                .map(|line| div().w_full().min_w_0().overflow_hidden().child(line)),
+        );
     }
 
     let composer_layout = LayoutRects {
@@ -226,7 +236,13 @@ pub fn render_agent_surface(
                 .h(px(88.0))
                 .px(px(16.0))
                 .pb(px(16.0))
-                .child(render_composer(session, &composer_layout, agent_id, cx)),
+                .child(render_composer(
+                    session,
+                    &composer_layout,
+                    agent_id,
+                    true,
+                    cx,
+                )),
         )
         .into_any_element()
 }
@@ -335,8 +351,8 @@ fn render_reading_area(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
+    let is_guided = session.density == DensityMode::Guided && layout.mode != LayoutMode::Wide;
     let has_attention = !session.snapshot.open_requests().is_empty();
-    let wave_strip = render_wave_index_strip(expanded_waves, has_attention, ui, bump, cx);
     let thread_col = render_thread_column(
         session,
         layout,
@@ -348,13 +364,22 @@ fn render_reading_area(
         cx,
     );
 
-    div()
+    let mut area = div()
         .flex()
         .flex_row()
         .size_full()
-        .child(wave_strip)
-        .child(thread_col)
-        .into_any_element()
+        .min_w_0()
+        .overflow_hidden();
+    if !is_guided && layout.mode != LayoutMode::Portrait {
+        area = area.child(render_wave_index_strip(
+            expanded_waves,
+            has_attention,
+            ui,
+            bump,
+            cx,
+        ));
+    }
+    area.child(thread_col).into_any_element()
 }
 
 fn render_wave_index_strip(
@@ -435,77 +460,27 @@ fn render_thread_column(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let is_dense = session.density == DensityMode::Dense || layout.mode == LayoutMode::Wide;
+    let is_guided = session.density == DensityMode::Guided && layout.mode != LayoutMode::Wide;
+    let is_dense = !is_guided;
+    let is_portrait = layout.mode == LayoutMode::Portrait;
     let mut col = div()
-        .id("coordinator-thread")
-        .flex_1()
-        .h_full()
-        .overflow_y_scroll()
         .flex()
         .flex_col()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap(px(10.0))
-        .pl(px(12.0))
-        .pr(px(4.0))
+        .px(px(12.0))
         .py(px(10.0));
 
-    if jump_filter != JumpFilter::Errors {
-        col = col
-            .child(render_folded_wave(
-                session,
-                thread_id,
-                WAVE_01,
-                "01 Location events · 38 turns",
-                "3/3 done",
-                expanded_waves.contains(WAVE_01),
-                ui,
-                bump,
-                cx,
-            ))
-            .child(render_folded_wave(
-                session,
-                thread_id,
-                WAVE_02,
-                "02 Map prototype · 62 turns",
-                "4/4 done",
-                expanded_waves.contains(WAVE_02),
-                ui,
-                bump,
-                cx,
-            ));
+    if is_portrait {
+        if let Some(bar) = render_portrait_needs_you_bar(session, bump, cx) {
+            col = col.child(bar);
+        }
+        col = col.child(render_portrait_agent_strip(session, thread_id, bump, cx));
     }
 
-    let (w3_done, w3_req) = session
-        .snapshot
-        .waves
-        .get(WAVE_03)
-        .map_or((4, 6), |w| (w.finished_count, w.required_count));
-    col = col.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .pt(px(2.0))
-            .child(components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::ACCENT,
-                "03",
-            ))
-            .child(
-                components::text(theme::size::SECTION + bump, theme::ACCENT, "LIVE UPDATES")
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(div().flex_1().h(px(1.0)).bg(theme::HAIRLINE))
-            .child(components::mono(
-                theme::size::MONO_COUNTER + bump,
-                theme::TERTIARY,
-                format!("{w3_done}/{w3_req} leads done · Barrier armed"),
-            )),
-    );
-
-    if jump_filter == JumpFilter::Errors {
-        col = col.child(render_rollover_line(session, bump));
-    } else {
+    if is_guided {
         col = col
             .child(render_message_block(
                 "You",
@@ -518,35 +493,143 @@ fn render_thread_column(
             .child(render_message_block(
                 "Coordinator",
                 "10:24",
-                "Splitting into Wave 03: Location stream, Map view, Client, Events, and Replay tests. I'll hold the barrier until all leads report back and flag any API contract questions.",
+                "Starting with Location research and Map view. I'll check in once the contract is ready or if I need a decision.",
                 false,
                 None,
                 bump,
-            ));
-
-        if jump_filter != JumpFilter::Decisions {
-            let spawn_ids = wave_spawn_agent_ids(session, thread_id, is_dense);
-            for agent_id in spawn_ids {
-                if let Some(card) = render_spawn_card(session, &agent_id, bump, cx) {
-                    col = col.child(card);
-                }
-            }
-            col = col.child(render_rollover_line(session, bump));
-        }
-
-        if is_dense {
-            col = col.child(render_message_block(
-                "Coordinator",
-                "10:47",
-                "Wave 03 · 4/6 leads done · Barrier armed. Map view rolled over cleanly to North; Location stream is waiting on the refresh cadence.",
-                false,
-                Some("Replay evidence · 8 cases"),
+            ))
+            .child(render_guided_spawn_summary(
+                session,
+                AGENT_LOCATION_STREAM,
+                "Location research",
+                AgentState::Done,
+                "lead",
+                "Lead · Stage 1/4 · Claude / Team",
                 bump,
+                cx,
+            ))
+            .child(render_guided_spawn_summary(
+                session,
+                AGENT_MAP_VIEW,
+                "Map view",
+                AgentState::Running,
+                "build",
+                "Builder · Stage 1/4 · Codex / North",
+                bump,
+                cx,
             ));
-        }
 
         for extra in extra_live_messages(session, thread_id) {
             col = col.child(render_message_block("You", "now", &extra, true, None, bump));
+        }
+    } else {
+        if jump_filter != JumpFilter::Errors {
+            col = col
+                .child(render_folded_wave(
+                    session,
+                    thread_id,
+                    WAVE_01,
+                    "01 Location events · 38 turns",
+                    "3/3 done",
+                    expanded_waves.contains(WAVE_01),
+                    ui,
+                    bump,
+                    cx,
+                ))
+                .child(render_folded_wave(
+                    session,
+                    thread_id,
+                    WAVE_02,
+                    "02 Map prototype · 62 turns",
+                    "4/4 done",
+                    expanded_waves.contains(WAVE_02),
+                    ui,
+                    bump,
+                    cx,
+                ));
+        }
+
+        let (w3_done, w3_req) = session
+            .snapshot
+            .waves
+            .get(WAVE_03)
+            .map_or((4, 6), |w| (w.finished_count, w.required_count));
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .gap(px(8.0))
+                .pt(px(2.0))
+                .child(
+                    components::mono(theme::size::MONO_COUNTER + bump, theme::ACCENT, "03")
+                        .flex_none(),
+                )
+                .child(
+                    components::text(theme::size::SECTION + bump, theme::ACCENT, "LIVE UPDATES")
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .flex_none(),
+                )
+                .child(div().flex_1().min_w(px(8.0)).h(px(1.0)).bg(theme::HAIRLINE))
+                .child(
+                    components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        format!("{w3_done}/{w3_req} leads done · Barrier armed"),
+                    )
+                    .min_w_0()
+                    .truncate(),
+                ),
+        );
+
+        if jump_filter == JumpFilter::Errors {
+            col = col.child(render_rollover_line(session, bump));
+        } else {
+            col = col
+                .child(render_message_block(
+                    "You",
+                    "10:23",
+                    "Ship live courier tracking on iOS and Android without breaking offline replay. Keep the map responsive when pings spike.",
+                    true,
+                    None,
+                    bump,
+                ))
+                .child(render_message_block(
+                    "Coordinator",
+                    "10:24",
+                    "Splitting into Wave 03: Location stream, Map view, Client, Events, and Replay tests. I'll hold the barrier until all leads report back and flag any API contract questions.",
+                    false,
+                    None,
+                    bump,
+                ));
+
+            if jump_filter != JumpFilter::Decisions {
+                let spawn_ids = wave_spawn_agent_ids(session, thread_id, is_dense);
+                for agent_id in spawn_ids {
+                    if let Some(card) = render_spawn_card(session, &agent_id, bump, cx) {
+                        col = col.child(card);
+                    }
+                }
+                col = col.child(render_rollover_line(session, bump));
+            }
+
+            if is_dense {
+                col = col.child(render_message_block(
+                    "Coordinator",
+                    "10:47",
+                    "Wave 03 · 4/6 leads done · Barrier armed. Map view rolled over cleanly to North; Location stream is waiting on the refresh cadence.",
+                    false,
+                    Some("Replay evidence · 8 cases"),
+                    bump,
+                ));
+            }
+
+            for extra in extra_live_messages(session, thread_id) {
+                col = col.child(render_message_block("You", "now", &extra, true, None, bump));
+            }
         }
     }
 
@@ -562,7 +645,184 @@ fn render_thread_column(
         ));
     }
 
-    col.into_any_element()
+    div()
+        .id("coordinator-thread")
+        .flex_1()
+        .min_w_0()
+        .w_full()
+        .h_full()
+        .overflow_hidden()
+        .overflow_y_scroll()
+        .child(col)
+        .into_any_element()
+}
+
+fn render_portrait_needs_you_bar(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Option<AnyElement> {
+    let request = session.snapshot.open_requests().into_iter().next()?;
+    let source = session
+        .agent(&request.source_id)
+        .map_or("Location stream", |a| a.title.as_str());
+    let question = match &request.body {
+        Some(v1::owner_request::Body::Decision(d)) if !d.question.is_empty() => d.question.as_str(),
+        Some(v1::owner_request::Body::Escalation(e)) if !e.question.is_empty() => {
+            e.question.as_str()
+        }
+        _ => "How often should we refresh the map?",
+    };
+    let line = format!("{source} · {question}");
+
+    Some(
+        div()
+            .id("portrait-needs-you-bar")
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .bg(theme::STATUS_WARN)
+            .border_1()
+            .border_color(AgentState::NeedsYou.color())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .overflow_hidden()
+                    .child(components::status_badge(AgentState::NeedsYou).flex_none())
+                    .child(
+                        components::text(theme::size::CHROME_SMALL + bump, theme::INK, line)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    ),
+            )
+            .child(
+                components::secondary_button("portrait-answer-btn", "Answer")
+                    .flex_none()
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                        s.set_tab(PanelTab::NeedsYou, cx);
+                    })),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_portrait_agent_strip(
+    session: &DesktopSession,
+    thread_id: &str,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let mut ids = wave_spawn_agent_ids(session, thread_id, false);
+    ids.truncate(2);
+    let mut strip = div()
+        .flex()
+        .flex_row()
+        .items_stretch()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap(px(8.0));
+
+    for agent_id in ids {
+        if let Some(card) = render_spawn_card(session, &agent_id, bump, cx) {
+            strip = strip.child(div().flex_1().min_w_0().overflow_hidden().child(card));
+        }
+    }
+    strip.into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_guided_spawn_summary(
+    session: &DesktopSession,
+    agent_id: &str,
+    title: &str,
+    state: AgentState,
+    role_key: &str,
+    subtitle: &str,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let selected = session.selected_agent_id.as_deref() == Some(agent_id);
+    let target_id = agent_id.to_owned();
+
+    div()
+        .id(SharedString::from(format!("guided-spawn-{agent_id}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap(px(10.0))
+        .h(px(56.0))
+        .px(px(12.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(if selected { theme::ACCENT } else { theme::LINE })
+        .hover(|s| s.border_color(theme::HOVER_EDGE))
+        .cursor_pointer()
+        .child(components::role_tile(role_key).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .w_full()
+                        .min_w_0()
+                        .gap(px(8.0))
+                        .child(
+                            components::text(
+                                theme::size::NODE_TITLE + bump,
+                                theme::INK,
+                                title.to_owned(),
+                            )
+                            .font_weight(FontWeight::MEDIUM)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                        )
+                        .child(components::status_badge(state).flex_none()),
+                )
+                .child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::MUTED,
+                        subtitle.to_owned(),
+                    )
+                    .w_full()
+                    .min_w_0()
+                    .truncate(),
+                ),
+        )
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            s.select_agent(Some(target_id.clone()), cx);
+        }))
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -585,6 +845,10 @@ fn render_folded_wave(
         .flex_row()
         .items_center()
         .justify_between()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap(px(8.0))
         .h(px(29.0))
         .px(px(10.0))
         .rounded(px(6.0))
@@ -595,26 +859,39 @@ fn render_folded_wave(
         .cursor_pointer()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .items_center()
+                .overflow_hidden()
                 .gap(px(8.0))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    if expanded { "▾" } else { "▸" },
-                ))
-                .child(components::text(
-                    theme::size::CHROME_SMALL + bump,
-                    theme::MUTED,
-                    title.to_owned(),
-                )),
+                .child(
+                    components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        theme::TERTIARY,
+                        if expanded { "▾" } else { "▸" },
+                    )
+                    .flex_none(),
+                )
+                .child(
+                    components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::MUTED,
+                        title.to_owned(),
+                    )
+                    .min_w_0()
+                    .truncate(),
+                ),
         )
-        .child(components::mono(
-            theme::size::MONO_COUNTER + bump,
-            theme::TERTIARY,
-            summary.to_owned(),
-        ))
+        .child(
+            components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::TERTIARY,
+                summary.to_owned(),
+            )
+            .flex_none(),
+        )
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
             if let Some(ui_entity) = &ui_clone {
                 ui_entity.update(cx, |s, cx| {
@@ -685,12 +962,17 @@ fn render_message_block(
     let mut block = div()
         .flex()
         .flex_col()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap(px(4.0))
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
+                .w_full()
+                .min_w_0()
                 .gap(px(8.0))
                 .child(
                     components::text(
@@ -708,6 +990,9 @@ fn render_message_block(
         )
         .child(
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .text_size(theme::type_px(theme::size::CONVERSATION, bump))
                 .line_height(px(theme::size::CONVERSATION_LINE + bump))
                 .text_color(if is_user { theme::INK } else { theme::BODY })
@@ -793,6 +1078,8 @@ fn render_spawn_card(
         .flex()
         .flex_row()
         .items_center()
+        .w_full()
+        .min_w_0()
         .gap(px(8.0))
         .child(
             components::text(
@@ -800,12 +1087,15 @@ fn render_spawn_card(
                 theme::INK,
                 agent.title.clone(),
             )
-            .font_weight(FontWeight::MEDIUM),
+            .font_weight(FontWeight::MEDIUM)
+            .flex_1()
+            .min_w_0()
+            .truncate(),
         )
-        .child(components::status_badge(state));
+        .child(components::status_badge(state).flex_none());
     if overlay.is_some() {
         let attempt = agent.overlay.as_ref().map(|o| o.attempt);
-        top_row = top_row.child(components::reconnecting_badge(attempt));
+        top_row = top_row.child(components::reconnecting_badge(attempt).flex_none());
     }
 
     let card = div()
@@ -813,6 +1103,9 @@ fn render_spawn_card(
         .flex()
         .flex_row()
         .items_center()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap(px(10.0))
         .h(px(56.0))
         .px(px(12.0))
@@ -822,10 +1115,11 @@ fn render_spawn_card(
         .border_color(if selected { theme::ACCENT } else { theme::LINE })
         .hover(|s| s.border_color(theme::HOVER_EDGE))
         .cursor_pointer()
-        .child(components::role_tile(&agent.role_key))
+        .child(components::role_tile(&agent.role_key).flex_none())
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(3.0))
@@ -833,6 +1127,8 @@ fn render_spawn_card(
                 .child(top_row)
                 .child(
                     components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, subtitle)
+                        .w_full()
+                        .min_w_0()
                         .truncate(),
                 ),
         )
@@ -864,20 +1160,23 @@ fn render_rollover_line(session: &DesktopSession, bump: f32) -> AnyElement {
     div()
         .flex()
         .flex_row()
-        .items_center()
+        .items_start()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .gap(px(8.0))
         .px(px(4.0))
         .py(px(2.0))
-        .child(components::mono(
-            theme::size::CHROME + bump,
-            AgentState::Waiting.color(),
-            "⇄",
-        ))
-        .child(components::text(
-            theme::size::CHROME + bump,
-            theme::MUTED,
-            text,
-        ))
+        .child(
+            components::mono(theme::size::CHROME + bump, AgentState::Waiting.color(), "⇄")
+                .flex_none(),
+        )
+        .child(
+            components::text(theme::size::CHROME + bump, theme::MUTED, text)
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden(),
+        )
         .into_any_element()
 }
 
@@ -1051,6 +1350,7 @@ fn render_composer(
     session: &DesktopSession,
     layout: &LayoutRects,
     target_agent_id: &str,
+    standalone_popout: bool,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
@@ -1058,25 +1358,33 @@ fn render_composer(
     let route_pill_label = composer_route_pill_label(session, target_agent_id);
     let overlay_owns_focus =
         session.command_palette_open || session.route_picker_open || session.context_menu.is_some();
+    let panel_owns_primary = !standalone_popout && session.active_tab != PanelTab::Tree;
+    let queue_is_primary = !overlay_owns_focus && !panel_owns_primary;
     let stop_target = target_agent_id.to_owned();
 
-    let queue_cta = if overlay_owns_focus {
-        components::secondary_button("composer-queue", "Queue")
-    } else {
+    let queue_cta = if queue_is_primary {
         components::primary_button("composer-queue", "Queue")
+    } else {
+        components::secondary_button("composer-queue", "Queue")
     }
+    .flex_none()
     .w(px(77.0))
     .h(px(28.0))
+    .px(px(10.0))
     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.send_or_queue_draft(cx)));
 
     let controls_left = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_row()
         .items_center()
+        .overflow_hidden()
         .gap(px(6.0))
         .child(
             div()
                 .id("composer-attach")
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1094,12 +1402,15 @@ fn render_composer(
         .child(
             div()
                 .id("composer-route-pill")
+                .min_w_0()
+                .flex_shrink(1.0)
+                .overflow_hidden()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(4.0))
                 .h(px(28.0))
-                .px(px(10.0))
+                .px(px(8.0))
                 .rounded(px(7.0))
                 .bg(theme::RAISED)
                 .border_1()
@@ -1112,12 +1423,11 @@ fn render_composer(
                 .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
                 .text_color(theme::BODY)
                 .cursor_pointer()
-                .child(route_pill_label)
-                .child(components::text(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    "▾",
-                ))
+                .child(div().min_w_0().truncate().child(route_pill_label))
+                .child(
+                    components::text(theme::size::MONO_COUNTER + bump, theme::TERTIARY, "▾")
+                        .flex_none(),
+                )
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.route_picker_open = !s.route_picker_open;
                     cx.notify();
@@ -1126,6 +1436,7 @@ fn render_composer(
         .child(
             div()
                 .id("composer-steer-mode")
+                .flex_none()
                 .flex()
                 .items_center()
                 .h(px(28.0))
@@ -1150,22 +1461,25 @@ fn render_composer(
         );
 
     let controls_right = div()
+        .flex_none()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
         .child(
             components::danger_button("composer-stop", "Stop")
-                .w(px(63.0))
+                .flex_none()
                 .h(px(28.0))
+                .px(px(10.0))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     s.stop_agent(&stop_target, cx);
                 })),
         )
         .child(
             components::secondary_button("composer-steer", "Steer")
-                .w(px(66.0))
+                .flex_none()
                 .h(px(28.0))
+                .px(px(10.0))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.steer_now(cx))),
         )
         .child(queue_cta);
@@ -1175,6 +1489,7 @@ fn render_composer(
         .flex_col()
         .justify_between()
         .size_full()
+        .overflow_hidden()
         .px(px(12.0))
         .py(px(10.0))
         .rounded(px(layout.composer_radius))
@@ -1184,10 +1499,11 @@ fn render_composer(
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .truncate()
                 .text_size(theme::type_px(theme::size::CONVERSATION, bump))
                 .text_color(if draft.is_empty() {
-                    theme::DISABLED
+                    theme::TERTIARY
                 } else {
                     theme::INK
                 })
@@ -1203,7 +1519,9 @@ fn render_composer(
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap(px(8.0))
+                .w_full()
+                .min_w_0()
+                .gap(px(6.0))
                 .child(controls_left)
                 .child(controls_right),
         )
@@ -1236,13 +1554,12 @@ fn composer_route_pill_label(session: &DesktopSession, agent_id: &str) -> String
         && let Some(route) = &pin.route
     {
         return format!(
-            "{} · {} · {}",
+            "{} · {}",
             harness_display(&route.harness_key),
             model_display(&route.model_key),
-            account_short_name(&pin.account_key)
         );
     }
-    "Codex · GPT-5 · North".to_owned()
+    "Codex · GPT-5".to_owned()
 }
 
 fn agent_route_summary(session: &DesktopSession, agent_id: &str) -> String {

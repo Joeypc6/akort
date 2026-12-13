@@ -161,6 +161,8 @@ pub struct AccountMeta {
     pub retry_after_until_ms: Option<i64>,
     pub outage_since_ms: Option<i64>,
     pub drain_request: Option<String>,
+    #[serde(default)]
+    pub in_flight_reservations: u32,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +192,8 @@ pub struct InternalState {
     pub policy_active_ordinal: BTreeMap<String, u64>,
     pub resources: BTreeMap<String, ResourceMeta>,
     pub pairing_codes: BTreeMap<String, PairingCode>,
+    #[serde(default)]
+    pub staged_owners: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

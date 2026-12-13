@@ -219,6 +219,12 @@ pub fn render_grid(
         .as_ref()
         .filter(|id| panes.iter().any(|p| &p.id == *id))
         .cloned()
+        .or_else(|| {
+            panes
+                .iter()
+                .find(|p| p.id == AGENT_MAP_VIEW)
+                .map(|p| p.id.clone())
+        })
         .or_else(|| panes.first().map(|p| p.id.clone()));
 
     let can_pin = pin_count < 4 && next_unpinned_agent(session).is_some();
@@ -460,193 +466,243 @@ fn render_pane(
             .truncate(),
         );
 
-    let mode_chip = div()
-        .flex()
-        .items_center()
-        .h(px(20.0))
-        .px(px(6.0))
-        .rounded(px(5.0))
-        .bg(theme::RAISED)
-        .border_1()
-        .border_color(theme::LINE)
+    let header = if focused {
+        let mode_chip = div()
+            .flex()
+            .items_center()
+            .h(px(20.0))
+            .px(px(6.0))
+            .rounded(px(5.0))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::LINE)
+            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+            .text_color(theme::MUTED)
+            .child(pane.steer_label);
+
+        let stage_pill = div()
+            .flex()
+            .items_center()
+            .h(px(20.0))
+            .px(px(7.0))
+            .rounded_full()
+            .bg(theme::TILE)
+            .border_1()
+            .border_color(theme::CARD_EDGE)
+            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+            .text_color(theme::BODY)
+            .child(pane.stage.clone());
+
+        let unpin_id = agent_id.clone();
+        let unpin_btn = components::secondary_button(
+            SharedString::from(format!("grid-unpin-{agent_id}")),
+            "Unpin",
+        )
+        .h(px(24.0))
+        .px(px(8.0))
         .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-        .text_color(theme::MUTED)
-        .child(pane.steer_label);
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            s.pinned_grid_ids.retain(|id| id != &unpin_id);
+            let ui = cx.default_global::<GridUiState>();
+            if ui.maximized_agent_id.as_deref() == Some(unpin_id.as_str()) {
+                ui.maximized_agent_id = None;
+            }
+            cx.notify();
+        }));
 
-    let stage_pill = div()
-        .flex()
-        .items_center()
-        .h(px(20.0))
-        .px(px(7.0))
-        .rounded_full()
-        .bg(theme::TILE)
-        .border_1()
-        .border_color(theme::CARD_EDGE)
+        let popout_id = agent_id.clone();
+        let popout_mission = mission_id.clone();
+        let popout_btn = components::secondary_button(
+            SharedString::from(format!("grid-popout-{agent_id}")),
+            "Pop out",
+        )
+        .h(px(24.0))
+        .px(px(8.0))
         .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-        .text_color(theme::BODY)
-        .child(pane.stage.clone());
-
-    let unpin_id = agent_id.clone();
-    let unpin_btn = components::secondary_button(
-        SharedString::from(format!("grid-unpin-{agent_id}")),
-        "Unpin",
-    )
-    .h(px(24.0))
-    .px(px(8.0))
-    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-        s.pinned_grid_ids.retain(|id| id != &unpin_id);
-        let ui = cx.default_global::<GridUiState>();
-        if ui.maximized_agent_id.as_deref() == Some(unpin_id.as_str()) {
-            ui.maximized_agent_id = None;
-        }
-        cx.notify();
-    }));
-
-    let max_id = agent_id.clone();
-    let max_btn = components::secondary_button(
-        SharedString::from(format!("grid-max-{agent_id}")),
-        if maximized { "Restore" } else { "Expand" },
-    )
-    .h(px(24.0))
-    .px(px(8.0))
-    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-        let ui = cx.default_global::<GridUiState>();
-        if ui.maximized_agent_id.as_deref() == Some(max_id.as_str()) {
-            ui.maximized_agent_id = None;
-        } else {
-            ui.maximized_agent_id = Some(max_id.clone());
-        }
-        cx.notify();
-    }));
-
-    let popout_id = agent_id.clone();
-    let popout_mission = mission_id.clone();
-    let popout_btn = components::secondary_button(
-        SharedString::from(format!("grid-popout-{agent_id}")),
-        "Pop out",
-    )
-    .h(px(24.0))
-    .px(px(8.0))
-    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-    .on_click(
-        cx.listener(move |s, _: &ClickEvent, window: &mut Window, cx| {
-            s.open_or_focus_popout(
-                WindowKey {
-                    mission_id: popout_mission.clone(),
-                    surface: PopoutSurface::Agent,
-                    target_id: popout_id.clone(),
-                },
-                window,
-                cx,
-            );
-        }),
-    );
-
-    let header_top = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .child(role_tile)
-        .child(title_block)
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(4.0))
-                .flex_none()
-                .child(max_btn)
-                .child(unpin_btn)
-                .child(popout_btn),
+        .on_click(
+            cx.listener(move |s, _: &ClickEvent, window: &mut Window, cx| {
+                s.open_or_focus_popout(
+                    WindowKey {
+                        mission_id: popout_mission.clone(),
+                        surface: PopoutSurface::Agent,
+                        target_id: popout_id.clone(),
+                    },
+                    window,
+                    cx,
+                );
+            }),
         );
 
-    let mut header_badges = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .gap(px(6.0))
-        .child(components::status_badge(pane.state));
-    if let Some(attempt) = pane.reconnecting_attempt {
-        header_badges = header_badges.child(components::reconnecting_badge(Some(attempt)));
-    }
-    header_badges = header_badges.child(mode_chip).child(stage_pill);
-
-    let header = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .p(px(10.0))
-        .border_b_1()
-        .border_color(theme::HAIRLINE)
-        .child(header_top)
-        .child(header_badges);
-
-    let thoughts_id = agent_id.clone();
-    let command_row = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .h(px(22.0))
+        let mut actions = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .flex_none();
+        if maximized {
+            let max_id = agent_id.clone();
+            actions = actions.child(
+                components::secondary_button(
+                    SharedString::from(format!("grid-max-{agent_id}")),
+                    "Restore",
+                )
+                .h(px(24.0))
                 .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(theme::RAISED)
-                .border_1()
-                .border_color(theme::LINE)
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    pane.command_chip.clone(),
-                )),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("grid-thoughts-{agent_id}")))
-                .flex()
-                .items_center()
-                .h(px(22.0))
-                .px(px(8.0))
-                .rounded(px(6.0))
-                .bg(if thoughts_open {
-                    theme::TINT
-                } else {
-                    theme::TILE
-                })
-                .border_1()
-                .border_color(if thoughts_open {
-                    theme::PRIMARY
-                } else {
-                    theme::CARD_EDGE
-                })
                 .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
-                .text_color(if thoughts_open {
-                    theme::INK
-                } else {
-                    theme::MUTED
-                })
-                .cursor_pointer()
-                .child(if thoughts_open {
-                    "Thoughts · Hide"
-                } else {
-                    "Thoughts"
-                })
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     let ui = cx.default_global::<GridUiState>();
-                    if !ui.expanded_thoughts.remove(&thoughts_id) {
-                        ui.expanded_thoughts.insert(thoughts_id.clone());
+                    if ui.maximized_agent_id.as_deref() == Some(max_id.as_str()) {
+                        ui.maximized_agent_id = None;
                     }
                     cx.notify();
                 })),
+            );
+        }
+        actions = actions.child(unpin_btn).child(popout_btn);
+
+        let header_top = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(role_tile)
+            .child(title_block)
+            .child(actions);
+
+        let mut header_badges = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap(px(6.0))
+            .child(components::status_badge(pane.state));
+        if let Some(attempt) = pane.reconnecting_attempt {
+            header_badges = header_badges.child(components::reconnecting_badge(Some(attempt)));
+        }
+        header_badges = header_badges.child(mode_chip).child(stage_pill);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(10.0))
+            .border_b_1()
+            .border_color(theme::HAIRLINE)
+            .child(header_top)
+            .child(header_badges)
+    } else {
+        let more_focus_id = agent_id.clone();
+        let mut right_meta = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_none()
+            .child(components::status_badge(pane.state));
+        if let Some(attempt) = pane.reconnecting_attempt {
+            right_meta = right_meta.child(components::reconnecting_badge(Some(attempt)));
+        }
+        right_meta = right_meta.child(
+            div()
+                .id(SharedString::from(format!("grid-more-{agent_id}")))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.0))
+                .rounded(px(5.0))
+                .text_size(theme::type_px(theme::size::CHROME, bump))
+                .text_color(theme::TERTIARY)
+                .hover(|s| s.bg(theme::RAISED).text_color(theme::INK))
+                .cursor_pointer()
+                .child("⋯")
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.select_agent(Some(more_focus_id.clone()), cx);
+                })),
         );
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .p(px(10.0))
+            .border_b_1()
+            .border_color(theme::HAIRLINE)
+            .child(role_tile)
+            .child(title_block)
+            .child(right_meta)
+    };
+
+    let command_chip_el = div()
+        .flex()
+        .items_center()
+        .h(px(22.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .bg(theme::RAISED)
+        .border_1()
+        .border_color(theme::LINE)
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::MUTED,
+            pane.command_chip.clone(),
+        ));
+
+    let command_row = if focused {
+        let thoughts_id = agent_id.clone();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(command_chip_el)
+            .child(
+                div()
+                    .id(SharedString::from(format!("grid-thoughts-{agent_id}")))
+                    .flex()
+                    .items_center()
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(if thoughts_open {
+                        theme::TINT
+                    } else {
+                        theme::TILE
+                    })
+                    .border_1()
+                    .border_color(if thoughts_open {
+                        theme::PRIMARY
+                    } else {
+                        theme::CARD_EDGE
+                    })
+                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                    .text_color(if thoughts_open {
+                        theme::INK
+                    } else {
+                        theme::MUTED
+                    })
+                    .cursor_pointer()
+                    .child(if thoughts_open {
+                        "Thoughts · Hide"
+                    } else {
+                        "Thoughts"
+                    })
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let ui = cx.default_global::<GridUiState>();
+                        if !ui.expanded_thoughts.remove(&thoughts_id) {
+                            ui.expanded_thoughts.insert(thoughts_id.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+    } else {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .child(command_chip_el)
+    };
 
     let mut body = div()
         .flex_1()
@@ -665,7 +721,7 @@ fn render_pane(
         )
         .child(command_row);
 
-    if thoughts_open {
+    if focused && thoughts_open {
         body = body.child(
             div()
                 .p(px(8.0))
@@ -712,7 +768,7 @@ fn render_pane(
                     .child(components::text(
                         theme::size::CHROME + bump,
                         if draft_text.is_empty() {
-                            theme::DISABLED
+                            theme::TERTIARY
                         } else {
                             theme::INK
                         },
@@ -820,7 +876,7 @@ fn render_pane(
                     .child(
                         components::text(
                             theme::size::CHROME_SMALL + bump,
-                            theme::DISABLED,
+                            theme::TERTIARY,
                             format!("Message {}…", pane.title),
                         )
                         .truncate(),

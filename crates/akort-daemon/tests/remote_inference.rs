@@ -125,6 +125,7 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
         call_id: "call-apply-eta".into(),
         tool_key: "edit_file".into(),
         arguments: "{\"path\":\"src/delivery/eta.rs\"}".into(),
+        owner_epoch: 1,
     };
     let first = local
         .apply_tool_proposal(call.clone(), &executor)
@@ -258,4 +259,149 @@ async fn route_execution_mode_must_match_the_hosts() {
             .count()
     });
     assert_eq!(chain, 3, "rejected chains leave the committed chain intact");
+}
+
+#[tokio::test]
+async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_claims() {
+    let dir = TestDir::new("handoff-fence");
+    let daemon = open_seeded(&dir, clock());
+    let executor = CountingExecutor::default();
+
+    let mission_rev = daemon.read(|s| {
+        s.get::<v1::Mission>(ids::MISSION_LIVE)
+            .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+            .expect("mission")
+    });
+    let paused = daemon
+        .submit(
+            &owner(),
+            v1::PauseTreeRequest {
+                meta: meta(mission(ids::MISSION_LIVE), mission_rev),
+            },
+        )
+        .await
+        .expect("pause");
+    assert_accepted(&paused);
+
+    let checkpoint = v1::Ref {
+        kind: "checkpoints".into(),
+        id: "ckpt-live-001".into(),
+        revision: 1,
+        environment_id: ids::ENV_STUDIO.into(),
+    };
+    let unprepared = daemon
+        .submit(
+            &owner(),
+            v1::HandoffMissionRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                destination_id: ids::ENV_STUDIO.into(),
+                checkpoint_ref: Some(checkpoint.clone()),
+                handoff_fence: 2,
+            },
+        )
+        .await
+        .expect("unprepared handoff");
+    assert_rejected(&unprepared, v1::IssueCode::GateBlocked);
+
+    let prepared = daemon
+        .submit(
+            &owner(),
+            v1::PrepareTransferRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 1),
+                transfer_ref: Some(checkpoint.clone()),
+            },
+        )
+        .await
+        .expect("prepare transfer");
+    assert_accepted(&prepared);
+    let handoff_id = prepared.result.expect("handoff ref").id;
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::Handoff>(&handoff_id).and_then(|h| h.state)),
+        Some(v1::HandoffState::Preparing as i32)
+    );
+
+    let wrong_ckpt = daemon
+        .submit(
+            &owner(),
+            v1::HandoffMissionRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                destination_id: ids::ENV_STUDIO.into(),
+                checkpoint_ref: Some(v1::Ref {
+                    kind: "checkpoints".into(),
+                    id: "ckpt-mismatch".into(),
+                    revision: 1,
+                    environment_id: ids::ENV_STUDIO.into(),
+                }),
+                handoff_fence: 2,
+            },
+        )
+        .await
+        .expect("wrong checkpoint");
+    assert_rejected(&wrong_ckpt, v1::IssueCode::GateBlocked);
+
+    let bad_epoch_claim = daemon
+        .apply_tool_proposal(
+            ToolCall {
+                agent_id: ids::AGENT_EVENTS.into(),
+                turn_id: "turn-events-01".into(),
+                call_id: "call-bad-epoch".into(),
+                tool_key: "edit_file".into(),
+                arguments: "{}".into(),
+                owner_epoch: 99,
+            },
+            &executor,
+        )
+        .await
+        .expect_err("mismatched epoch claim rejected");
+    assert_eq!(bad_epoch_claim.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        bad_epoch_claim
+            .message()
+            .contains("ISSUE_CODE_REVISION_CONFLICT")
+    );
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
+
+    let handed = daemon
+        .submit(
+            &owner(),
+            v1::HandoffMissionRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                destination_id: ids::ENV_STUDIO.into(),
+                checkpoint_ref: Some(checkpoint),
+                handoff_fence: 2,
+            },
+        )
+        .await
+        .expect("handoff");
+    assert_accepted(&handed);
+    assert_eq!(
+        daemon.read(|s| akort_daemon::remote::mission_owner_epoch(s, ids::MISSION_LIVE)),
+        Some((2, ids::ENV_STUDIO.to_owned()))
+    );
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::Handoff>(&handoff_id).and_then(|h| h.state)),
+        Some(v1::HandoffState::Fenced as i32)
+    );
+
+    let stale_claim = daemon
+        .apply_tool_proposal(
+            ToolCall {
+                agent_id: ids::AGENT_EVENTS.into(),
+                turn_id: "turn-events-01".into(),
+                call_id: "call-stale-epoch".into(),
+                tool_key: "edit_file".into(),
+                arguments: "{}".into(),
+                owner_epoch: 1,
+            },
+            &executor,
+        )
+        .await
+        .expect_err("stale epoch rejected after handoff");
+    assert_eq!(stale_claim.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        stale_claim
+            .message()
+            .contains("ISSUE_CODE_REVISION_CONFLICT")
+    );
+    assert_eq!(executor.0.load(Ordering::SeqCst), 0);
 }

@@ -234,6 +234,7 @@ pub struct DesktopSession {
     pub recovery_banner_dismissed: bool,
     pub tree_zoom: f32,
     pub tree_pan: (f32, f32),
+    pub tree_camera_custom: bool,
     pub tree_outline_mode: bool,
     pub tree_focused_subtree: Option<String>,
     pub tree_expanded_folded: bool,
@@ -324,6 +325,7 @@ impl DesktopSession {
             recovery_banner_dismissed: false,
             tree_zoom: 1.0,
             tree_pan: (0.0, 0.0),
+            tree_camera_custom: false,
             tree_outline_mode: false,
             tree_focused_subtree: None,
             tree_expanded_folded: false,
@@ -413,6 +415,84 @@ impl DesktopSession {
 
     pub fn set_density(&mut self, density: DensityMode, cx: &mut Context<Self>) {
         self.density = density;
+        self.tree_pan = (0.0, 0.0);
+        self.tree_zoom = 1.0;
+        self.tree_camera_custom = false;
+        cx.notify();
+    }
+
+    /// Switches active mission and opens fresh tree, queue and transcript interests on the store.
+    pub fn select_mission(&mut self, mission_id: String, cx: &mut Context<Self>) {
+        self.active_mission_id = mission_id.clone();
+        self.active_management = None;
+        self.selected_agent_id = None;
+        self.hovered_agent_id = None;
+        self.context_menu = None;
+        self.tree_focused_subtree = None;
+        self.tree_expanded_folded = false;
+        self.tree_pan = (0.0, 0.0);
+        self.tree_zoom = 1.0;
+        self.tree_camera_custom = false;
+
+        let Some(mission) = self.snapshot.missions.get(&mission_id).cloned() else {
+            self.composer_draft.clear();
+            cx.notify();
+            return;
+        };
+        let root_id = mission.root_id.clone();
+        let store = self.store.clone();
+        open_mission_tree_interest(&store, &mission_id, &root_id);
+        let expected_gen = store
+            .snapshot()
+            .interest("tree")
+            .map_or(0, |i| i.generation);
+
+        if let Some(thread_id) = self
+            .snapshot
+            .agents
+            .get(&root_id)
+            .map(|a| a.thread_id.clone())
+        {
+            open_coordinator_thread_interests(&store, &thread_id);
+            self.composer_draft = self
+                .snapshot
+                .drafts
+                .get(&thread_id)
+                .cloned()
+                .unwrap_or_default();
+        } else {
+            self.composer_draft.clear();
+            let target_mission = mission_id;
+            let handle = self.rt.spawn(async move {
+                let wait = store.wait_for({
+                    let root_id = root_id.clone();
+                    move |s| {
+                        interest_live_at_least(s, "tree", expected_gen)
+                            && s.agents.contains_key(&root_id)
+                    }
+                });
+                let snapshot = tokio::time::timeout(std::time::Duration::from_secs(10), wait)
+                    .await
+                    .ok()?
+                    .ok()?;
+                let thread_id = snapshot.agents.get(&root_id)?.thread_id.clone();
+                open_coordinator_thread_interests(&store, &thread_id);
+                let draft = snapshot.drafts.get(&thread_id).cloned().unwrap_or_default();
+                Some((target_mission, draft))
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Some((target_mission, draft))) = handle.await {
+                    this.update(cx, |session, cx| {
+                        if session.active_mission_id == target_mission {
+                            session.composer_draft = draft;
+                            cx.notify();
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -739,12 +819,23 @@ impl DesktopSession {
         use ManagementView::{Environments, NewMission, Routing};
         let mut tab = PanelTab::Tree;
         let mut management = None;
+        self.selected_agent_id = None;
+        self.hovered_agent_id = None;
+        self.context_menu = None;
+        self.tree_pan = (0.0, 0.0);
+        self.tree_zoom = 1.0;
+        self.tree_camera_custom = false;
         match view_stem {
             "101-focused" => {
                 self.density = DensityMode::Guided;
-                self.selected_agent_id = Some(AGENT_LOCATION_STREAM.to_owned());
             }
-            "102-veteran" => self.density = DensityMode::Dense,
+            "102-veteran" | "122-command-center-4k" => {
+                self.density = DensityMode::Dense;
+                self.hovered_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+            }
+            "201-portrait" => {
+                self.density = DensityMode::Dense;
+            }
             "103-grid" => tab = PanelTab::Grid,
             "104-plan" => {
                 tab = PanelTab::Plan;
@@ -797,10 +888,12 @@ impl DesktopSession {
             "128-usage" => management = Some(Routing(RoutingTab::Usage)),
             "129-command-palette" => self.command_palette_open = true,
             "130-agent-menu" => {
+                self.density = DensityMode::Dense;
                 self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+                self.hovered_agent_id = Some(AGENT_MAP_VIEW.to_owned());
                 self.context_menu = Some(ContextMenuState {
                     agent_id: AGENT_MAP_VIEW.to_owned(),
-                    position: (1096.0, 412.0),
+                    position: (832.0, 468.0),
                 });
             }
             _ => {}
@@ -819,15 +912,98 @@ pub fn settled(snapshot: &StoreSnapshot) -> bool {
 }
 
 fn interest_live(snapshot: &StoreSnapshot, interest_id: &str) -> bool {
-    snapshot
-        .interest(interest_id)
-        .is_some_and(|i| i.phase == akort_client::InterestPhase::Live && i.applied_cursor.is_some())
+    interest_live_at_least(snapshot, interest_id, 0)
+}
+
+fn interest_live_at_least(snapshot: &StoreSnapshot, interest_id: &str, min_gen: u64) -> bool {
+    snapshot.interest(interest_id).is_some_and(|i| {
+        i.generation >= min_gen
+            && i.phase == akort_client::InterestPhase::Live
+            && i.applied_cursor.is_some()
+    })
+}
+
+fn open_mission_tree_interest(store: &AkortStore, mission_id: &str, root_id: &str) {
+    use akort_client::{Collection, InterestSpec};
+    store.open_interest(InterestSpec {
+        interest_id: "tree".to_owned(),
+        collection: Collection::Agents,
+        target: v1::Target {
+            mission_id: Some(mission_id.to_owned()),
+            entity_id: Some(root_id.to_owned()),
+            ..Default::default()
+        },
+        filter: String::new(),
+        page_size: 200,
+    });
+}
+
+fn open_coordinator_thread_interests(store: &AkortStore, thread_id: &str) {
+    use akort_client::{Collection, InterestSpec};
+    for (interest_id, collection) in [
+        ("coordinator-queue", Collection::Queue),
+        ("coordinator-transcript", Collection::Transcript),
+    ] {
+        store.open_interest(InterestSpec {
+            interest_id: interest_id.to_owned(),
+            collection,
+            target: v1::Target {
+                thread_id: Some(thread_id.to_owned()),
+                ..Default::default()
+            },
+            filter: String::new(),
+            page_size: 200,
+        });
+    }
+}
+
+/// Opens fresh `tree`, `coordinator-queue` and `coordinator-transcript` interests for `mission_id` and waits until live.
+pub async fn sync_mission_interests(
+    store: &AkortStore,
+    mission_id: &str,
+) -> Result<(), akort_client::ClientError> {
+    let snapshot = store.snapshot();
+    let Some(mission) = snapshot.missions.get(mission_id).cloned() else {
+        return Ok(());
+    };
+    open_mission_tree_interest(store, mission_id, &mission.root_id);
+    let tree_gen = store
+        .snapshot()
+        .interest("tree")
+        .map_or(0, |i| i.generation);
+    let root_id = mission.root_id.clone();
+    let snapshot = store
+        .wait_for(move |s| {
+            interest_live_at_least(s, "tree", tree_gen) && s.agents.contains_key(&root_id)
+        })
+        .await?;
+    let Some(thread_id) = snapshot
+        .agents
+        .get(&mission.root_id)
+        .map(|a| a.thread_id.clone())
+    else {
+        return Ok(());
+    };
+    open_coordinator_thread_interests(store, &thread_id);
+    let snap = store.snapshot();
+    let q_gen = snap
+        .interest("coordinator-queue")
+        .map_or(0, |i| i.generation);
+    let t_gen = snap
+        .interest("coordinator-transcript")
+        .map_or(0, |i| i.generation);
+    store
+        .wait_for(move |s| {
+            interest_live_at_least(s, "coordinator-queue", q_gen)
+                && interest_live_at_least(s, "coordinator-transcript", t_gen)
+        })
+        .await?;
+    Ok(())
 }
 
 /// Starts the store and opens the main window's interests in dependency order: environment, the
 /// mission tree, then the Coordinator queue and transcript. Returns the active mission ID (empty when none).
 pub async fn bootstrap_store(store: &AkortStore) -> Result<String, akort_client::ClientError> {
-    use akort_client::{Collection, InterestSpec};
     store.open_environment_interest();
     store.start();
     let snapshot = store.wait_for(settled).await?;
@@ -843,44 +1019,6 @@ pub async fn bootstrap_store(store: &AkortStore) -> Result<String, akort_client:
         .r#ref
         .as_ref()
         .map_or(String::new(), |r| r.id.clone());
-    store.open_interest(InterestSpec {
-        interest_id: "tree".to_owned(),
-        collection: Collection::Agents,
-        target: v1::Target {
-            mission_id: Some(mission_id.clone()),
-            entity_id: Some(mission.root_id.clone()),
-            ..Default::default()
-        },
-        filter: String::new(),
-        page_size: 200,
-    });
-    let snapshot = store.wait_for(|s| interest_live(s, "tree")).await?;
-    let Some(thread_id) = snapshot
-        .agents
-        .get(&mission.root_id)
-        .map(|a| a.thread_id.clone())
-    else {
-        return Ok(mission_id);
-    };
-    for (interest_id, collection) in [
-        ("coordinator-queue", Collection::Queue),
-        ("coordinator-transcript", Collection::Transcript),
-    ] {
-        store.open_interest(InterestSpec {
-            interest_id: interest_id.to_owned(),
-            collection,
-            target: v1::Target {
-                thread_id: Some(thread_id.clone()),
-                ..Default::default()
-            },
-            filter: String::new(),
-            page_size: 200,
-        });
-    }
-    store
-        .wait_for(|s| {
-            interest_live(s, "coordinator-queue") && interest_live(s, "coordinator-transcript")
-        })
-        .await?;
+    sync_mission_interests(store, &mission_id).await?;
     Ok(mission_id)
 }

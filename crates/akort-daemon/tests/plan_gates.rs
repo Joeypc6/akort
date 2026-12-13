@@ -357,3 +357,247 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
     assert_eq!(ids, ["fold-a", "fold-b", "fold-c"]);
     assert!(range.iter().all(|node| node.final_revision == 2));
 }
+
+async fn stage_rows<M: prost::Message>(
+    daemon: &akort_daemon::AkortDaemon,
+    purpose: v1::StagePurpose,
+    rows: &[M],
+) -> v1::Ref {
+    let mut body = Vec::new();
+    for row in rows {
+        row.encode_length_delimited(&mut body).expect("encode row");
+    }
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::StageBatchRequest {
+                meta: meta(local(), 0),
+                batch_id: rid(),
+                purpose: Some(purpose as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(&body),
+                chunk: body,
+                final_chunk: true,
+            },
+        )
+        .await
+        .expect("stage batch");
+    assert_accepted(&receipt);
+    receipt.result.expect("sealed batch ref")
+}
+
+#[tokio::test]
+async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards_archived_ids() {
+    let dir = TestDir::new("compact-staged");
+    let daemon = open_seeded(&dir, clock());
+    for id in ["stage-a", "stage-b"] {
+        add_lane(&daemon, id).await;
+        mark_done(&daemon, id).await;
+    }
+
+    let preconditions = vec![
+        v1::NodeRevisionPrecondition {
+            node_id: "stage-a".into(),
+            expected_revision: node_revision(&daemon, "stage-a"),
+        },
+        v1::NodeRevisionPrecondition {
+            node_id: "stage-b".into(),
+            expected_revision: node_revision(&daemon, "stage-b"),
+        },
+    ];
+    let wrong_purpose = stage_rows(&daemon, v1::StagePurpose::MessageBody, &preconditions).await;
+    let bad_compact = daemon
+        .submit(
+            &owner(),
+            v1::CompactPlanRequest {
+                meta: meta(entity("milestone-staged"), 0),
+                milestone_id: "milestone-staged".into(),
+                selection: vec![],
+                selection_ref: Some(wrong_purpose),
+            },
+        )
+        .await
+        .expect("wrong purpose");
+    assert_rejected(&bad_compact, IssueCode::InvalidArgument);
+
+    let staged_ref = stage_rows(
+        &daemon,
+        v1::StagePurpose::PlanCompactSelection,
+        &preconditions,
+    )
+    .await;
+
+    let verify = daemon
+        .submit(
+            &owner(),
+            v1::PlanVerifyLaneRequest {
+                meta: meta(node("stage-a"), 0),
+                head_sha: "abc1234".into(),
+                baseline_ref: Some(v1::Ref {
+                    kind: "baselines".into(),
+                    id: "main".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("verify lane");
+    assert_accepted(&verify);
+
+    let pending_blocked = daemon
+        .submit(
+            &owner(),
+            v1::CompactPlanRequest {
+                meta: meta(entity("milestone-staged"), 0),
+                milestone_id: "milestone-staged".into(),
+                selection: vec![],
+                selection_ref: Some(staged_ref.clone()),
+            },
+        )
+        .await
+        .expect("compact while verify pending");
+    assert_rejected(&pending_blocked, IssueCode::GateBlocked);
+
+    daemon
+        .record_verification("stage-a", "abc1234", false)
+        .await
+        .expect("record failed verify");
+    let failed_blocked = daemon
+        .submit(
+            &owner(),
+            v1::CompactPlanRequest {
+                meta: meta(entity("milestone-staged"), 0),
+                milestone_id: "milestone-staged".into(),
+                selection: vec![],
+                selection_ref: Some(staged_ref.clone()),
+            },
+        )
+        .await
+        .expect("compact while verify failed");
+    assert_rejected(&failed_blocked, IssueCode::GateBlocked);
+
+    daemon
+        .record_verification("stage-a", "abc1234", true)
+        .await
+        .expect("record passed verify");
+
+    let review_blocker = daemon
+        .submit(
+            &owner(),
+            v1::ReviewSubmitRequest {
+                meta: meta(node("stage-b"), node_revision(&daemon, "stage-b")),
+                reviewed_sha: "abc1234".into(),
+                review_slot_id: "slot-stage-b".into(),
+                review_generation: 0,
+                verdict: Some(v1::ReviewVerdict {
+                    verdict: Some(v1::Verdict::RequestChanges as i32),
+                    blocking_findings: vec![v1::FindingInput {
+                        severity: Some(v1::Severity::P0 as i32),
+                        summary: "must resolve before fold".into(),
+                        affected_node_id: "stage-b".into(),
+                        evidence_ref: None,
+                    }],
+                    follow_ups: vec![],
+                    batch_ref: None,
+                }),
+            },
+        )
+        .await
+        .expect("review submit");
+    assert_accepted(&review_blocker);
+
+    let preconditions_updated = vec![
+        v1::NodeRevisionPrecondition {
+            node_id: "stage-a".into(),
+            expected_revision: node_revision(&daemon, "stage-a"),
+        },
+        v1::NodeRevisionPrecondition {
+            node_id: "stage-b".into(),
+            expected_revision: node_revision(&daemon, "stage-b"),
+        },
+    ];
+    let updated_ref = stage_rows(
+        &daemon,
+        v1::StagePurpose::PlanCompactSelection,
+        &preconditions_updated,
+    )
+    .await;
+    let finding_blocked = daemon
+        .submit(
+            &owner(),
+            v1::CompactPlanRequest {
+                meta: meta(entity("milestone-staged"), 0),
+                milestone_id: "milestone-staged".into(),
+                selection: vec![],
+                selection_ref: Some(updated_ref.clone()),
+            },
+        )
+        .await
+        .expect("compact with open P0 finding");
+    assert_rejected(&finding_blocked, IssueCode::GateBlocked);
+
+    let finding_id = daemon.read(|s| {
+        s.tables
+            .findings
+            .iter()
+            .find(|(_, f)| f.lane_id == "stage-b")
+            .map(|(id, _)| id.clone())
+            .expect("blocking finding")
+    });
+    let resolved = daemon
+        .submit(
+            &owner(),
+            v1::UpdateFindingRequest {
+                meta: meta(entity(&finding_id), finding_revision(&daemon, &finding_id)),
+                state: Some(v1::FindingState::Resolved as i32),
+                evidence_ref: None,
+            },
+        )
+        .await
+        .expect("resolve finding");
+    assert_accepted(&resolved);
+
+    let folded = daemon
+        .submit(
+            &owner(),
+            v1::CompactPlanRequest {
+                meta: meta(entity("milestone-staged"), 0),
+                milestone_id: "milestone-staged".into(),
+                selection: vec![],
+                selection_ref: Some(updated_ref),
+            },
+        )
+        .await
+        .expect("compact with staged selection");
+    assert_accepted(&folded);
+
+    let archived_lease = daemon
+        .submit(
+            &owner(),
+            v1::AcquireLeaseRequest {
+                meta: meta(local(), 0),
+                resource_key: "cargo-build".into(),
+                holder_id: "stage-a".into(),
+                slots: 1,
+            },
+        )
+        .await
+        .expect("lease for archived node");
+    assert_rejected(&archived_lease, IssueCode::GateBlocked);
+
+    let recreate = daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "atlas-app",
+            v1::PlanNode {
+                id: "stage-a".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                owner: ids::AGENT_EVENTS.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("recreating archived node id must fail");
+    assert_eq!(recreate.code(), tonic::Code::FailedPrecondition);
+    assert!(recreate.message().contains("ISSUE_CODE_REVISION_CONFLICT"));
+}

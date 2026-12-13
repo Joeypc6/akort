@@ -16,11 +16,11 @@ use crate::{fixture, harness, mission, plan_engine, process, remote, scheduler, 
 
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
-    /// Machine identity for a fresh state directory; an existing directory must match it.
     pub environment_id: Option<String>,
     pub environment_name: String,
     pub seed_atlas: bool,
     pub clock: Arc<dyn Clock>,
+    pub trusted_local_device: Option<String>,
 }
 
 impl DaemonConfig {
@@ -31,7 +31,13 @@ impl DaemonConfig {
             environment_name: "Local".to_owned(),
             seed_atlas: false,
             clock: Arc::new(SystemClock),
+            trusted_local_device: Some("desktop-local".to_owned()),
         }
+    }
+
+    pub fn with_trusted_local_device(mut self, device: Option<String>) -> Self {
+        self.trusted_local_device = device;
+        self
     }
 
     pub fn with_environment(mut self, id: impl Into<String>, name: impl Into<String>) -> Self {
@@ -71,7 +77,7 @@ impl Actor {
     }
 
     pub fn owner() -> Self {
-        Self::new("owner", "local")
+        Self::new("owner", "desktop-local")
     }
 }
 
@@ -200,7 +206,7 @@ commands! {
     UnlinkEnvironmentRequest => remote::unlink_environment;
     DispatchBranchRequest => not_served;
     HandoffMissionRequest => remote::handoff_mission;
-    PrepareTransferRequest => not_served;
+    PrepareTransferRequest => remote::prepare_transfer;
     DeliverPeerMessageRequest => remote::deliver_peer_message;
     AcquireLeaseRequest => process::acquire_lease;
     ReleaseLeaseRequest => process::release_lease;
@@ -234,6 +240,7 @@ impl Command for v1::SetAccountStatusRequest {
 pub struct AkortDaemon {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
+    trusted_local_device: Option<String>,
 }
 
 impl AkortDaemon {
@@ -264,7 +271,90 @@ impl AkortDaemon {
         Ok(Arc::new(Self {
             store,
             clock: config.clock,
+            trusted_local_device: config.trusted_local_device,
         }))
+    }
+
+    pub fn trusted_local_device(&self) -> Option<&str> {
+        self.trusted_local_device.as_deref()
+    }
+
+    pub fn is_device_revoked(&self, device_id: &str) -> bool {
+        self.read(|state| {
+            state
+                .get::<v1::Device>(device_id)
+                .is_some_and(|device| device.revoked)
+        })
+    }
+
+    pub fn authenticate(
+        &self,
+        actor_header: Option<&str>,
+        device_header: Option<&str>,
+        is_loopback: bool,
+    ) -> Result<Actor, Status> {
+        let actor_header = actor_header.filter(|v| !v.is_empty());
+        let device_header = device_header.filter(|v| !v.is_empty());
+        match device_header {
+            Some(device_id) => {
+                if let Some(device) = self.read(|s| s.get::<v1::Device>(device_id).cloned()) {
+                    return Self::verify_registered_device(&device, device_id, actor_header);
+                }
+                if is_loopback && self.trusted_local_device.as_deref() == Some(device_id) {
+                    if let Some(claimed) = actor_header
+                        && claimed != "owner"
+                    {
+                        return Err(Status::unauthenticated(
+                            "actor does not match trusted local principal",
+                        ));
+                    }
+                    return Ok(Actor::new("owner", device_id));
+                }
+                Err(Status::unauthenticated("unknown device"))
+            }
+            None => {
+                let Some(local_device) = self.trusted_local_device.as_deref() else {
+                    return Err(Status::unauthenticated("device credentials required"));
+                };
+                if !is_loopback {
+                    return Err(Status::unauthenticated("device credentials required"));
+                }
+                if let Some(device) = self.read(|s| s.get::<v1::Device>(local_device).cloned()) {
+                    return Self::verify_registered_device(&device, local_device, actor_header);
+                }
+                if let Some(claimed) = actor_header
+                    && claimed != "owner"
+                {
+                    return Err(Status::unauthenticated(
+                        "actor does not match trusted local principal",
+                    ));
+                }
+                Ok(Actor::new("owner", local_device))
+            }
+        }
+    }
+
+    fn verify_registered_device(
+        device: &v1::Device,
+        device_id: &str,
+        actor_header: Option<&str>,
+    ) -> Result<Actor, Status> {
+        if device.revoked {
+            return Err(Status::permission_denied("device revoked"));
+        }
+        let principal = if device.principal_id.is_empty() {
+            actor_header.unwrap_or("owner").to_owned()
+        } else {
+            if let Some(claimed) = actor_header
+                && claimed != device.principal_id
+            {
+                return Err(Status::unauthenticated(
+                    "actor does not match registered device principal",
+                ));
+            }
+            device.principal_id.clone()
+        };
+        Ok(Actor::new(principal, device_id))
     }
 
     pub fn environment_id(&self) -> &str {
@@ -300,13 +390,20 @@ impl AkortDaemon {
         read(&self.store.state.read())
     }
 
-    /// Submits a client command through the writer with durable idempotent replay by request ID.
     pub async fn submit<C: Command>(
         &self,
         actor: &Actor,
         request: C,
     ) -> Result<v1::Receipt, Status> {
+        if self.is_device_revoked(&actor.device) {
+            return Err(Status::permission_denied("device revoked"));
+        }
         let identity = request.identity(&self.store.env)?;
+        if let Some(device) = identity.device.as_deref()
+            && self.is_device_revoked(device)
+        {
+            return Err(Status::permission_denied("device revoked"));
+        }
         let envelope = CommandEnvelope {
             method: C::METHOD,
             actor: actor.principal.clone(),
@@ -338,6 +435,11 @@ impl AkortDaemon {
         actor: &Actor,
         query: v1::ReceiptQuery,
     ) -> Result<v1::ReceiptLookup, Status> {
+        if self.is_device_revoked(&actor.device)
+            || (!query.device_id.is_empty() && self.is_device_revoked(&query.device_id))
+        {
+            return Err(Status::permission_denied("device revoked"));
+        }
         if query.environment_id != self.store.env {
             return Err(Status::not_found("environment is not served by this host"));
         }

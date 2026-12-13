@@ -4,29 +4,27 @@ use std::collections::HashMap;
 
 use akort_client::Command;
 use akort_client::shadow::atlas::{
-    HEAD_248, MILESTONE_01, NODE_FALLBACK_MARKER, NODE_LOCATION_STREAM, NODE_MAP_VIEW,
-    NODE_MOBILE_BUNDLE, NODE_POSITION_EVENT, NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY, PR_248,
-    STREAM_RS,
+    AGENT_MAP_VIEW, CHECK_REPLAY_KEEPS_MARKER, HEAD_248, MILESTONE_01, NODE_FALLBACK_MARKER,
+    NODE_LOCATION_STREAM, NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, NODE_POSITION_EVENT,
+    NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY, PR_248, STREAM_RS,
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
     PathBuilder, SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px,
+    relative,
 };
 
 use crate::components;
 use crate::layout::{self, LayoutRects};
 use crate::perf::edge_curve;
-use crate::session::{DesktopSession, PlanSubView};
+use crate::session::{DesktopSession, PanelTab, PlanSubView, PrSubTab};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
 
 const PLAN_REVISION: u64 = 12;
-const CARD_W: f32 = 244.0;
-const CARD_H: f32 = 76.0;
-const COL_PITCH: f32 = 286.0;
-const ROW_PITCH: f32 = 104.0;
-const CANVAS_PAD_X: f32 = 24.0;
-const CANVAS_PAD_Y: f32 = 24.0;
+const CARD_H: f32 = 112.0;
+const CANVAS_PAD_X: f32 = 16.0;
+const CANVAS_COL_GAP: f32 = 22.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EdgeStatus {
@@ -60,14 +58,14 @@ const DAG_EDGES: [(&str, &str, EdgeStatus); 6] = [
         NODE_LOCATION_STREAM,
         EdgeStatus::Satisfied,
     ),
+    (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, EdgeStatus::Live),
+    (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER, EdgeStatus::Live),
+    (NODE_MOBILE_BUNDLE, NODE_ROUTE_REPLAY, EdgeStatus::Satisfied),
     (
+        NODE_FALLBACK_MARKER,
         NODE_REFRESH_INTERVAL,
-        NODE_LOCATION_STREAM,
         EdgeStatus::Waiting,
     ),
-    (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER, EdgeStatus::Live),
-    (NODE_MAP_VIEW, NODE_ROUTE_REPLAY, EdgeStatus::Satisfied),
-    (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, EdgeStatus::Live),
 ];
 
 /// Fills `layout.panel` (36px toolbar + active Plan sub-view body).
@@ -78,7 +76,7 @@ pub fn render_plan(
 ) -> AnyElement {
     let bump = layout.type_bump;
     let body = match session.plan_sub_view {
-        PlanSubView::Canvas => render_canvas(session, bump, cx),
+        PlanSubView::Canvas => render_canvas(session, layout, bump, cx),
         PlanSubView::List => render_list(session, bump, cx),
         PlanSubView::Findings => render_findings_view(session, bump, cx),
         PlanSubView::LandLane => render_land_lane_view(session, bump, cx),
@@ -101,15 +99,13 @@ fn render_toolbar(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let node_count = session.snapshot.plan_nodes.len();
-    let plan_findings = plan_findings_list(session).len();
     let untriaged = total_untriaged(session);
 
     let tabs = [
         (PlanSubView::Canvas, "Canvas"),
         (PlanSubView::List, "List"),
         (PlanSubView::Findings, "Findings"),
-        (PlanSubView::LandLane, "Land Lane"),
-        (PlanSubView::Ownership, "Ownership"),
+        (PlanSubView::LandLane, "Land"),
     ];
 
     let mut switcher = div().flex().flex_row().items_center().gap(px(4.0));
@@ -118,6 +114,9 @@ fn render_toolbar(
         switcher = switcher.child(
             components::pill_chip(label, active)
                 .id(("plan-subview", view as usize))
+                .h(px(22.0))
+                .px(px(8.0))
+                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
                 .cursor_pointer()
                 .on_click(cx.listener(move |session, _, _, cx| {
                     session.plan_sub_view = view;
@@ -131,7 +130,7 @@ fn render_toolbar(
         .flex()
         .items_center()
         .h(px(22.0))
-        .px(px(8.0))
+        .px(px(7.0))
         .rounded_full()
         .border_1()
         .cursor_pointer()
@@ -166,8 +165,8 @@ fn render_toolbar(
         .justify_between()
         .flex_none()
         .h(px(layout::PANEL_TOOLBAR_H))
-        .px(px(12.0))
-        .gap(px(8.0))
+        .px(px(10.0))
+        .gap(px(6.0))
         .bg(theme::NAV)
         .border_b_1()
         .border_color(theme::HAIRLINE)
@@ -177,12 +176,12 @@ fn render_toolbar(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .child(
                     components::mono(
                         theme::size::MONO_COUNTER + bump,
                         theme::INK,
-                        format!("Revision {PLAN_REVISION} · {node_count} nodes"),
+                        format!("Rev {PLAN_REVISION} · {node_count}"),
                     )
                     .font_weight(FontWeight::MEDIUM),
                 )
@@ -194,26 +193,6 @@ fn render_toolbar(
                 .flex_row()
                 .items_center()
                 .gap(px(6.0))
-                .child(toolbar_badge(
-                    "Spec reviewer · 2 pending",
-                    theme::RAISED,
-                    theme::MUTED,
-                    bump,
-                ))
-                .child(
-                    toolbar_badge(
-                        format!("Findings {plan_findings}"),
-                        theme::PANEL,
-                        theme::BODY,
-                        bump,
-                    )
-                    .id("plan-toolbar-findings")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|session, _, _, cx| {
-                        session.plan_sub_view = PlanSubView::Findings;
-                        cx.notify();
-                    })),
-                )
                 .child(follow_up_pill)
                 .child(
                     toolbar_badge("Review delta", theme::PANEL, theme::BODY, bump)
@@ -225,7 +204,7 @@ fn render_toolbar(
                         })),
                 )
                 .child(toolbar_badge(
-                    "Milestone 01 · 18 verified",
+                    "M01 · 18 verified",
                     theme::PANEL,
                     theme::TERTIARY,
                     bump,
@@ -239,7 +218,7 @@ fn toolbar_badge(label: impl Into<gpui::SharedString>, fill: Token, text: Token,
         .flex()
         .items_center()
         .h(px(22.0))
-        .px(px(8.0))
+        .px(px(7.0))
         .rounded_full()
         .bg(fill)
         .border_1()
@@ -252,18 +231,24 @@ fn toolbar_badge(label: impl Into<gpui::SharedString>, fill: Token, text: Token,
 
 fn render_canvas(
     session: &DesktopSession,
+    layout: &LayoutRects,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let nodes = ordered_plan_nodes(session);
-    let positions = dag_positions(&nodes);
+    let canvas_w = layout.panel_body.w.max(820.0);
+    let canvas_h = (layout.panel_body.h - 44.0).max(460.0);
+    let card_w = ((canvas_w - 2.0 * CANVAS_PAD_X - 3.0 * CANVAS_COL_GAP) / 4.0)
+        .floor()
+        .clamp(184.0, 232.0);
+    let positions = dag_positions(&nodes, canvas_w, canvas_h, card_w);
 
     type EdgeSegment = ((f32, f32), (f32, f32), Token);
     let mut edge_segments: Vec<EdgeSegment> = Vec::new();
     for (from_id, to_id, status) in DAG_EDGES {
         if let (Some(&(fx, fy)), Some(&(tx, ty))) = (positions.get(from_id), positions.get(to_id)) {
             edge_segments.push((
-                (fx + CARD_W, fy + CARD_H / 2.0),
+                (fx + card_w, fy + CARD_H / 2.0),
                 (tx, ty + CARD_H / 2.0),
                 status.color(),
             ));
@@ -309,7 +294,7 @@ fn render_canvas(
                     .absolute()
                     .left(px(x))
                     .top(px(y))
-                    .child(render_dag_card(session, node, bump, cx)),
+                    .child(render_dag_card(session, node, card_w, bump, cx)),
             );
         }
     }
@@ -422,12 +407,13 @@ fn render_canvas(
 fn render_dag_card(
     session: &DesktopSession,
     node: &v1::PlanNode,
+    card_w: f32,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let kind_label = plan_kind_label(node.kind);
     let title = node_title(&node.id);
-    let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
+    let meta = dag_card_meta(session, node);
     let is_conflict = node.id == NODE_LOCATION_STREAM;
     let owner_id = node.owner.clone();
 
@@ -435,11 +421,8 @@ fn render_dag_card(
         .id(SharedString::from(format!("plan-node-card-{}", node.id)))
         .flex()
         .flex_col()
-        .justify_between()
-        .w(px(CARD_W))
+        .w(px(card_w))
         .h(px(CARD_H))
-        .px(px(10.0))
-        .py(px(8.0))
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
@@ -448,59 +431,89 @@ fn render_dag_card(
         } else {
             theme::CARD_EDGE
         })
+        .overflow_hidden()
         .hover(|s| s.border_color(theme::HOVER_EDGE))
         .cursor_pointer()
         .on_click(cx.listener(move |session, _, _, cx| {
             session.select_agent(Some(owner_id.clone()), cx);
         }))
+        .child(div().w_full().h(px(2.0)).flex_none().bg(meta.state.color()))
         .child(
             div()
+                .flex_1()
                 .flex()
-                .flex_row()
-                .items_center()
+                .flex_col()
                 .justify_between()
+                .px(px(10.0))
+                .py(px(8.0))
                 .child(
                     div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(theme::RAISED)
-                        .font_family(theme::FONT_SANS)
-                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::MUTED)
-                        .child(kind_label),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme::RAISED)
+                                .font_family(theme::FONT_SANS)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::MUTED)
+                                .child(kind_label),
+                        )
+                        .child(
+                            components::mono(
+                                theme::size::MONO_COUNTER + bump,
+                                theme::TERTIARY,
+                                meta.progress_label,
+                            )
+                            .truncate(),
+                        ),
                 )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    format!("rev {}", node.revision),
-                )),
-        )
-        .child(
-            div()
-                .font_family(theme::FONT_SANS)
-                .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(theme::INK)
-                .child(title),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
                 .child(
                     div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(badge_bg)
-                        .font_family(theme::FONT_MONO)
-                        .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                        .text_color(badge_fg)
-                        .child(badge_text),
+                        .font_family(theme::FONT_SANS)
+                        .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme::INK)
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div().flex().flex_row().items_center().gap(px(4.0)).child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(meta.badge_bg)
+                            .font_family(theme::FONT_MONO)
+                            .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                            .text_color(meta.badge_fg)
+                            .child(meta.state.symbol())
+                            .child(meta.badge_text),
+                    ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .bg(theme::TRACK)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(meta.progress.clamp(0.0, 1.0)))
+                                .rounded(px(2.0))
+                                .bg(meta.state.color()),
+                        ),
                 ),
         )
         .into_any_element()
@@ -771,17 +784,144 @@ fn render_land_lane_view(
         .size_full()
         .child(
             div()
+                .id("plan-land-lane-scroll")
                 .flex_1()
                 .flex()
                 .flex_col()
                 .p(px(16.0))
                 .gap(px(14.0))
-                .overflow_hidden()
+                .overflow_y_scroll()
                 .child(header)
-                .child(render_follow_ups_section(session, bump, cx))
-                .child(render_plan_findings_section(session, bump)),
+                .child(render_verification_failure_card(bump, cx))
+                .child(render_follow_ups_section(session, bump, cx)),
         )
         .child(render_land_lane_bar(session, bump, cx))
+        .into_any_element()
+}
+
+fn render_verification_failure_card(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .p(px(12.0))
+        .rounded(px(8.0))
+        .bg(theme::STATUS_RED)
+        .border_1()
+        .border_color(AgentState::Failed.color())
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(theme::BG)
+                                .font_family(theme::FONT_MONO)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(AgentState::Failed.color())
+                                .child("✕ Verification failure"),
+                        )
+                        .child(
+                            components::mono(
+                                theme::size::MONO_LOG + bump,
+                                theme::INK,
+                                CHECK_REPLAY_KEEPS_MARKER,
+                            )
+                            .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                )
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    AgentState::Failed.color(),
+                    "tests/replay.rs:184",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .p(px(10.0))
+                .rounded(px(6.0))
+                .bg(theme::BG)
+                .border_1()
+                .border_color(theme::LINE)
+                .child(components::mono(
+                    theme::size::MONO_LOG + bump,
+                    AgentState::Running.color(),
+                    "Expected: Some(Marker { lat: 37.7749, lng: -122.4194, fallback: true })",
+                ))
+                .child(components::mono(
+                    theme::size::MONO_LOG + bump,
+                    AgentState::Failed.color(),
+                    "Received: None (marker cleared when out-of-order seq 41 < last_seq 42)",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    components::secondary_button("land-open-report", "Open report").on_click(
+                        cx.listener(|session, _, _, cx| {
+                            session.pr_sub_tab = PrSubTab::Checks;
+                            session.set_tab(PanelTab::Prs, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            components::secondary_button(
+                                "land-assign-map-view",
+                                "Assign to Map view",
+                            )
+                            .on_click(cx.listener(
+                                |session, _, _, cx| {
+                                    session.select_agent(Some(AGENT_MAP_VIEW.to_owned()), cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            components::secondary_button(
+                                "land-retry-verification",
+                                "Retry verification",
+                            )
+                            .on_click(cx.listener(
+                                |session, _, _, cx| {
+                                    let rpc = session.store.submit(Command::RunReady(
+                                        v1::RunReadyRequest {
+                                            meta: Some(v1::CommandMeta::default()),
+                                            selection_ref: None,
+                                        },
+                                    ));
+                                    session.rt.spawn(rpc);
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 
@@ -1300,26 +1440,138 @@ fn ordered_plan_nodes(session: &DesktopSession) -> Vec<&v1::PlanNode> {
     out
 }
 
-fn dag_positions<'a>(nodes: &[&'a v1::PlanNode]) -> HashMap<&'a str, (f32, f32)> {
-    let mut cols: [Vec<&str>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+fn dag_positions<'a>(
+    nodes: &[&'a v1::PlanNode],
+    canvas_w: f32,
+    canvas_h: f32,
+    card_w: f32,
+) -> HashMap<&'a str, (f32, f32)> {
+    let mut cols: [Vec<&str>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for node in nodes {
         let col = match node.id.as_str() {
-            NODE_POSITION_EVENT | NODE_REFRESH_INTERVAL => 0,
+            NODE_POSITION_EVENT => 0,
             NODE_MAP_VIEW | NODE_LOCATION_STREAM => 1,
-            _ => 2,
+            NODE_MOBILE_BUNDLE | NODE_FALLBACK_MARKER => 2,
+            _ => 3,
         };
         cols[col].push(node.id.as_str());
     }
+    cols[1].sort_by_key(|id| usize::from(*id != NODE_MAP_VIEW));
+    cols[2].sort_by_key(|id| usize::from(*id != NODE_MOBILE_BUNDLE));
+    cols[3].sort_by_key(|id| usize::from(*id != NODE_ROUTE_REPLAY));
+
+    let col_pitch = ((canvas_w - 2.0 * CANVAS_PAD_X - card_w) / 3.0)
+        .floor()
+        .max(card_w + 16.0);
+    let usable_h = (canvas_h - 56.0).max(2.0 * CARD_H + 64.0);
+    let free_two = (usable_h - 2.0 * CARD_H).max(48.0);
+    let row0_y = (free_two * 0.28).round();
+    let row1_y = (row0_y + CARD_H + free_two * 0.44).round();
+    let center_y = ((usable_h - CARD_H) * 0.48).round();
+
     let mut map = HashMap::new();
     for (col_idx, col_nodes) in cols.iter().enumerate() {
-        let x = CANVAS_PAD_X + col_idx as f32 * COL_PITCH;
-        let y_offset = if col_nodes.len() == 2 { 36.0 } else { 0.0 };
+        let x = CANVAS_PAD_X + col_idx as f32 * col_pitch;
         for (row_idx, &id) in col_nodes.iter().enumerate() {
-            let y = CANVAS_PAD_Y + y_offset + row_idx as f32 * ROW_PITCH;
+            let y = if col_nodes.len() == 1 {
+                center_y
+            } else if row_idx == 0 {
+                row0_y
+            } else {
+                row1_y + (row_idx - 1) as f32 * (CARD_H + 18.0)
+            };
             map.insert(id, (x, y));
         }
     }
     map
+}
+
+struct DagCardMeta {
+    state: AgentState,
+    badge_text: String,
+    badge_bg: Token,
+    badge_fg: Token,
+    progress_label: String,
+    progress: f32,
+}
+
+fn dag_card_meta(session: &DesktopSession, node: &v1::PlanNode) -> DagCardMeta {
+    match node.id.as_str() {
+        NODE_POSITION_EVENT => DagCardMeta {
+            state: AgentState::Done,
+            badge_text: "Verified".to_owned(),
+            badge_bg: theme::STATUS_POSITIVE,
+            badge_fg: AgentState::Running.color(),
+            progress_label: "Spec 3/3".to_owned(),
+            progress: 1.0,
+        },
+        NODE_MAP_VIEW => DagCardMeta {
+            state: AgentState::Running,
+            badge_text: "Approved".to_owned(),
+            badge_bg: theme::STATUS_POSITIVE,
+            badge_fg: AgentState::Running.color(),
+            progress_label: "Build 3/4".to_owned(),
+            progress: 0.75,
+        },
+        NODE_LOCATION_STREAM => DagCardMeta {
+            state: AgentState::Failed,
+            badge_text: "File conflict".to_owned(),
+            badge_bg: theme::STATUS_RED,
+            badge_fg: AgentState::Failed.color(),
+            progress_label: "Spec 2/3".to_owned(),
+            progress: 0.67,
+        },
+        NODE_FALLBACK_MARKER => DagCardMeta {
+            state: AgentState::Waiting,
+            badge_text: "In review".to_owned(),
+            badge_bg: theme::STATUS_BLUE,
+            badge_fg: AgentState::Waiting.color(),
+            progress_label: "Review 1/3".to_owned(),
+            progress: 0.33,
+        },
+        NODE_MOBILE_BUNDLE => {
+            let res = node.exclusive_resource.as_deref().unwrap_or("ios-01");
+            DagCardMeta {
+                state: AgentState::Queued,
+                badge_text: format!("Mutex · {res}"),
+                badge_bg: theme::STATUS_PURPLE,
+                badge_fg: AgentState::Queued.color(),
+                progress_label: "0/4".to_owned(),
+                progress: 0.08,
+            }
+        }
+        NODE_ROUTE_REPLAY => {
+            let sha = node.reviewed_sha.as_deref().unwrap_or(HEAD_248);
+            let count = node.review_count.max(2);
+            DagCardMeta {
+                state: AgentState::Running,
+                badge_text: format!("Pass · {count}/3 · {sha}"),
+                badge_bg: theme::STATUS_POSITIVE,
+                badge_fg: AgentState::Running.color(),
+                progress_label: format!("{count}/3"),
+                progress: (count as f32 / 3.0).clamp(0.0, 1.0),
+            }
+        }
+        NODE_REFRESH_INTERVAL => DagCardMeta {
+            state: AgentState::NeedsYou,
+            badge_text: "Needs you".to_owned(),
+            badge_bg: theme::STATUS_WARN,
+            badge_fg: AgentState::NeedsYou.color(),
+            progress_label: "Blocking".to_owned(),
+            progress: 0.5,
+        },
+        _ => {
+            let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
+            DagCardMeta {
+                state: AgentState::Waiting,
+                badge_text,
+                badge_bg,
+                badge_fg,
+                progress_label: format!("rev {}", node.revision),
+                progress: 0.5,
+            }
+        }
+    }
 }
 
 fn node_title(id: &str) -> String {

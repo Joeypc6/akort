@@ -606,3 +606,144 @@ async fn account_drain_and_disconnect_lifecycle() {
         (Some(AccountStatusActive as i32), None)
     );
 }
+
+#[tokio::test]
+async fn manual_failback_and_force_drain_require_reconciled_turn_boundary() {
+    let dir = TestDir::new("turn-boundary");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+    install_probe_policy(&daemon).await;
+    set_failback(&daemon, v1::FailbackPolicy::FailbackManual).await;
+
+    let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    cool(&daemon, &clock, &agent).await;
+    cool(&daemon, &clock, &agent).await;
+    let fallback_pin = pin(&daemon, &agent);
+    assert_eq!(fallback_pin.account_key, ids::ACCOUNT_NORTH);
+
+    clock.advance(Duration::seconds(120));
+    daemon
+        .report_green(ids::ACCOUNT_CLAUDE_MAX)
+        .await
+        .expect("primary green");
+
+    report(
+        &daemon,
+        &agent,
+        error(ErrorClass::TransientNetwork, None, None),
+    )
+    .await;
+
+    let blocked_failback = daemon
+        .submit(
+            &owner(),
+            v1::FailbackRequest {
+                meta: meta(entity(&agent), 0),
+                pin_generation: fallback_pin.generation,
+            },
+        )
+        .await
+        .expect("manual failback with uncertain turn");
+    assert_rejected(&blocked_failback, v1::IssueCode::OwnershipUncertain);
+    assert_eq!(pin(&daemon, &agent).generation, fallback_pin.generation);
+
+    let blocked_force = daemon
+        .submit(
+            &owner(),
+            v1::SetAccountStatusRequest {
+                harness_id: ids::HARNESS_CODEX.into(),
+                account_id: ids::ACCOUNT_NORTH.into(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainForceMigratePins as i32),
+                idempotency_key: rid(),
+            },
+        )
+        .await
+        .expect("force drain with uncertain turn");
+    assert_rejected(&blocked_force, v1::IssueCode::OwnershipUncertain);
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_NORTH);
+
+    daemon
+        .report_green(ids::ACCOUNT_NORTH)
+        .await
+        .expect("reconcile overlay");
+    let manual = daemon
+        .submit(
+            &owner(),
+            v1::FailbackRequest {
+                meta: meta(entity(&agent), 0),
+                pin_generation: fallback_pin.generation,
+            },
+        )
+        .await
+        .expect("manual failback after reconcile");
+    assert_accepted(&manual);
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
+}
+
+#[tokio::test]
+async fn keep_pins_disconnect_waits_for_both_pins_and_in_flight_reservations() {
+    let dir = TestDir::new("keep-pins-res");
+    let daemon = open_seeded(&dir, clock());
+    let status = |key: &str| {
+        daemon.read(|s| {
+            s.get::<v1::Account>(key)
+                .map(|a| (a.status, a.pending_status))
+                .expect("account")
+        })
+    };
+    let pins_on_max = daemon.read(|s| {
+        s.tables
+            .pins
+            .values()
+            .filter(|p| p.account_key == ids::ACCOUNT_CLAUDE_MAX)
+            .count()
+    });
+    assert_eq!(pins_on_max, 0);
+
+    assert_eq!(
+        daemon
+            .reserve_account_slot(ids::ACCOUNT_CLAUDE_MAX)
+            .await
+            .expect("reserve"),
+        1
+    );
+    let keep = daemon
+        .submit(
+            &owner(),
+            v1::SetAccountStatusRequest {
+                harness_id: ids::HARNESS_CLAUDE.into(),
+                account_id: ids::ACCOUNT_CLAUDE_MAX.into(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+                idempotency_key: rid(),
+            },
+        )
+        .await
+        .expect("keep pins disconnect");
+    assert_accepted(&keep);
+    assert_eq!(
+        status(ids::ACCOUNT_CLAUDE_MAX),
+        (
+            Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32),
+            Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+        ),
+        "must remain draining while in-flight reservation > 0"
+    );
+
+    assert_eq!(
+        daemon
+            .release_account_reservation(ids::ACCOUNT_CLAUDE_MAX)
+            .await
+            .expect("release reservation"),
+        0
+    );
+    assert_eq!(
+        status(ids::ACCOUNT_CLAUDE_MAX),
+        (
+            Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+            None,
+        ),
+        "disconnects once both pins and in-flight reservations reach 0"
+    );
+}

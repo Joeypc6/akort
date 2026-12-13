@@ -9,7 +9,7 @@ use akort_proto::v1::{
 use rusqlite::{OptionalExtension, params};
 
 use crate::clock::{digest_hex, from_ts, ts};
-use crate::error::{invalid, issue, not_found, revision_conflict, unsupported};
+use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::{
     bump, enum_field, expect_revision, mission_of_agent, pause_phase, refresh_mission, required,
     revision, set_agent_state, target,
@@ -305,7 +305,6 @@ pub(crate) fn install_pin(
     pin
 }
 
-/// Drops the agent's pin, recording the route event and completing any pending keep-pins disconnect.
 pub(crate) fn release_pin(tx: &mut Tx, agent_id: &str, kind: RouteEventKind, reason: &str) {
     let Some(pin) = tx.remove::<v1::Pin>(agent_id) else {
         return;
@@ -320,23 +319,149 @@ pub(crate) fn release_pin(tx: &mut Tx, agent_id: &str, kind: RouteEventKind, rea
         None,
         reason,
     );
-    complete_pending_disconnect(tx, &pin.account_key);
+    let _ = complete_pending_disconnect(tx, &pin.account_key);
 }
 
-fn complete_pending_disconnect(tx: &mut Tx, account_key: &str) {
+fn in_flight_reservations(tx: &Tx, account_key: &str) -> Result<u64, crate::error::Rejection> {
+    let explicit = tx
+        .internal_ref()
+        .accounts
+        .get(account_key)
+        .map(|meta| u64::from(meta.in_flight_reservations))
+        .unwrap_or(0);
+    let mut stmt = tx
+        .sql
+        .prepare(
+            "SELECT payload FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'",
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, Vec<u8>>(0))
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let mut pending_remote = 0u64;
+    for row in rows {
+        let bytes = row.map_err(|_| issue(IssueCode::Unsupported))?;
+        if let Ok(res) = serde_json::from_slice::<crate::remote::SlotReservation>(&bytes)
+            && tx
+                .get::<v1::Pin>(&res.agent_id)
+                .is_some_and(|pin| pin.account_key == account_key)
+        {
+            pending_remote += 1;
+        }
+    }
+    Ok(explicit + pending_remote)
+}
+
+pub(crate) fn reserve_account_slot(
+    tx: &mut Tx,
+    account_key: &str,
+) -> Result<u32, crate::error::Rejection> {
+    let account = tx
+        .get::<v1::Account>(account_key)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if account_status(&account) != Some(Status::AccountStatusActive) {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    let meta = tx
+        .internal()
+        .accounts
+        .entry(account_key.to_owned())
+        .or_default();
+    meta.in_flight_reservations += 1;
+    Ok(meta.in_flight_reservations)
+}
+
+pub(crate) fn release_account_reservation(
+    tx: &mut Tx,
+    account_key: &str,
+) -> Result<u32, crate::error::Rejection> {
+    let remaining = {
+        let meta = tx
+            .internal()
+            .accounts
+            .get_mut(account_key)
+            .ok_or_else(not_found)?;
+        meta.in_flight_reservations = meta.in_flight_reservations.saturating_sub(1);
+        meta.in_flight_reservations
+    };
+    complete_pending_disconnect(tx, account_key)?;
+    Ok(remaining)
+}
+
+pub(crate) fn complete_pending_disconnect(
+    tx: &mut Tx,
+    account_key: &str,
+) -> Result<(), crate::error::Rejection> {
     let Some(mut account) = tx.get::<v1::Account>(account_key).cloned() else {
-        return;
+        return Ok(());
     };
     let pending = account
         .pending_status
         .and_then(|raw| Status::try_from(raw).ok());
-    if pending == Some(Status::AccountStatusDisconnected) && pin_count(tx.state(), account_key) == 0
+    if pending == Some(Status::AccountStatusDisconnected)
+        && pin_count(tx.state(), account_key) == 0
+        && in_flight_reservations(tx, account_key)? == 0
     {
         account.status = Some(Status::AccountStatusDisconnected as i32);
         account.pending_status = None;
         bump(&mut account.r#ref);
         tx.put(account);
     }
+    Ok(())
+}
+
+fn turn_reconciled(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    if tx
+        .get::<v1::Agent>(agent_id)
+        .is_some_and(|agent| agent.overlay.is_some())
+    {
+        return Ok(false);
+    }
+    let unsettled_effects: i64 = tx
+        .sql
+        .query_row(
+            "SELECT COUNT(*) FROM effect_ledger WHERE target_kind = 'agents' AND target_id = ?1 AND state = 'claimed'",
+            params![agent_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if unsettled_effects > 0 {
+        return Ok(false);
+    }
+    let reattach_prefix = format!("reattach:{agent_id}:");
+    let pending_reattach: i64 = tx
+        .sql
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE kind = 'reattach' AND state != 'done' AND substr(intent_key, 1, length(?1)) = ?1",
+            params![reattach_prefix],
+            |row| row.get(0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if pending_reattach > 0 {
+        return Ok(false);
+    }
+    if let (Some(pin), Some(meta)) = (
+        tx.get::<v1::Pin>(agent_id),
+        tx.internal_ref().agents.get(agent_id),
+    ) {
+        let slot_key = format!(
+            "inference-slot:{}:{}:{}",
+            tx.env, meta.turn_id, pin.generation
+        );
+        let pending_slot: i64 = tx
+            .sql
+            .query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done' AND intent_key = ?1",
+                params![slot_key],
+                |row| row.get(0),
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        if pending_slot > 0 {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
@@ -750,6 +875,7 @@ pub(crate) fn report_green(
         account.status = Some(Status::AccountStatusActive as i32);
         account.resets_at = None;
     }
+    let active_after = account_status(&account) == Some(Status::AccountStatusActive);
     let harness_key = account.harness_key.clone();
     bump(&mut account.r#ref);
     tx.put(account);
@@ -764,6 +890,9 @@ pub(crate) fn report_green(
         .collect();
     for agent_id in &pinned {
         clear_overlay(tx, agent_id);
+    }
+    if !active_after {
+        return Ok(Vec::new());
     }
     let pool_key = tx
         .internal_ref()
@@ -855,7 +984,6 @@ fn move_to_primary(
     Ok(next)
 }
 
-/// Safe turn boundary: applies a pending `FAILBACK_NEXT_TURN` move once.
 pub(crate) fn turn_boundary(
     tx: &mut Tx,
     agent_id: &str,
@@ -868,6 +996,9 @@ pub(crate) fn turn_boundary(
     if !pending {
         return Ok(None);
     }
+    if !turn_reconciled(tx, agent_id)? {
+        return Err(issue(IssueCode::OwnershipUncertain));
+    }
     move_to_primary(tx, agent_id, "failback_next_turn").map(Some)
 }
 
@@ -879,6 +1010,9 @@ pub(crate) fn failback(tx: &mut Tx, request: &v1::FailbackRequest) -> Decision {
         .ok_or_else(not_found)?;
     if pin.generation != request.pin_generation {
         return Err(revision_conflict(pin.generation));
+    }
+    if !turn_reconciled(tx, &agent_id)? {
+        return Err(issue(IssueCode::OwnershipUncertain));
     }
     let next = move_to_primary(tx, &agent_id, "failback_manual")?;
     if let Some(policy_id) = tx
@@ -977,11 +1111,70 @@ pub(crate) fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) 
     Ok(Accepted::completed(rev, result))
 }
 
+fn validate_fallback_entries(
+    entries: &[v1::FallbackEntry],
+    env: &str,
+) -> Result<(), crate::error::Rejection> {
+    let mut seen_ordinals = std::collections::BTreeSet::new();
+    let mut seen_routes = std::collections::BTreeSet::new();
+    for entry in entries {
+        let route = entry.route.as_ref().ok_or_else(invalid)?;
+        validate_route(route, env)?;
+        if entry.ordinal == 0 || !seen_ordinals.insert(entry.ordinal) {
+            return Err(invalid());
+        }
+        let route_key = format!(
+            "{}|{}|{}|{}",
+            route.environment_id, route.harness_key, route.model_key, route.pool_key
+        );
+        if !seen_routes.insert(route_key) {
+            return Err(invalid());
+        }
+        if entry
+            .trigger_override
+            .as_ref()
+            .and_then(|t| t.on_provider_outage_after_secs)
+            == Some(0)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn replace_fallback_entries(
+    tx: &mut Tx,
+    chain_id: &str,
+    entries: Vec<v1::FallbackEntry>,
+    previous_rev: u64,
+) -> v1::FallbackChain {
+    let prefix = format!("{chain_id}/");
+    let stale: Vec<String> = tx
+        .rows::<v1::FallbackEntry>()
+        .keys()
+        .filter(|key| key.starts_with(&prefix))
+        .cloned()
+        .collect();
+    for key in stale {
+        tx.remove::<v1::FallbackEntry>(&key);
+    }
+    let count = entries.len() as u64;
+    for mut entry in entries {
+        entry.r#ref = Some(tx.make_ref(
+            "fallback_entries",
+            &format!("{chain_id}/{:06}", entry.ordinal),
+            1,
+        ));
+        tx.put(entry);
+    }
+    v1::FallbackChain {
+        r#ref: Some(tx.make_ref("fallback_chains", chain_id, previous_rev + 1)),
+        entry_count: count,
+    }
+}
+
 pub(crate) fn set_fallback_policy(tx: &mut Tx, request: &v1::SetFallbackPolicyRequest) -> Decision {
     let mut policy = request.policy.clone().ok_or_else(invalid)?;
-    if request.entries_ref.is_some() {
-        return Err(unsupported());
-    }
     if policy.scope.is_none() {
         return Err(invalid());
     }
@@ -1003,6 +1196,18 @@ pub(crate) fn set_fallback_policy(tx: &mut Tx, request: &v1::SetFallbackPolicyRe
     {
         return Err(invalid());
     }
+    let staged_entries = match &request.entries_ref {
+        Some(entries_ref) => {
+            let entries = crate::staging::read_rows::<v1::FallbackEntry>(
+                tx,
+                entries_ref,
+                v1::StagePurpose::FallbackChain,
+            )?;
+            validate_fallback_entries(&entries, tx.env)?;
+            Some(entries)
+        }
+        None => None,
+    };
     let id = ref_id(&policy.r#ref);
     let id = if id.is_empty() {
         tx.next_id("policy")
@@ -1014,13 +1219,27 @@ pub(crate) fn set_fallback_policy(tx: &mut Tx, request: &v1::SetFallbackPolicyRe
         .map(|existing| revision(&existing.r#ref))
         .unwrap_or(0);
     expect_revision(&request.meta, current)?;
-    let chain = tx
+    let existing_chain = tx
         .get::<v1::FallbackPolicy>(&id)
-        .and_then(|existing| existing.chain.clone())
-        .unwrap_or_else(|| v1::FallbackChain {
+        .and_then(|existing| existing.chain.clone());
+    let chain = match staged_entries {
+        Some(entries) => {
+            let chain_id = existing_chain
+                .as_ref()
+                .map(|chain| ref_id(&chain.r#ref))
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| format!("chain-{id}"));
+            let prev_rev = existing_chain
+                .as_ref()
+                .map(|c| revision(&c.r#ref))
+                .unwrap_or(0);
+            replace_fallback_entries(tx, &chain_id, entries, prev_rev)
+        }
+        None => existing_chain.unwrap_or_else(|| v1::FallbackChain {
             r#ref: Some(tx.make_ref("fallback_chains", &format!("chain-{id}"), 1)),
             entry_count: 0,
-        });
+        }),
+    };
     policy.r#ref = Some(tx.make_ref("policies", &id, current + 1));
     policy.chain = Some(chain);
     policy.failback = Some(
@@ -1033,7 +1252,6 @@ pub(crate) fn set_fallback_policy(tx: &mut Tx, request: &v1::SetFallbackPolicyRe
     Ok(Accepted::completed(current + 1, result))
 }
 
-/// Replaces a policy's ordered chain after validating ordinals, duplicates and execution modes.
 pub(crate) fn set_fallback_chain(
     tx: &mut Tx,
     policy_id: &str,
@@ -1043,64 +1261,19 @@ pub(crate) fn set_fallback_chain(
         .get::<v1::FallbackPolicy>(policy_id)
         .cloned()
         .ok_or_else(not_found)?;
+    validate_fallback_entries(&entries, tx.env)?;
     let chain_id = policy
         .chain
         .as_ref()
         .map(|chain| ref_id(&chain.r#ref))
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| format!("chain-{policy_id}"));
-    let mut seen_ordinals = std::collections::BTreeSet::new();
-    let mut seen_routes = std::collections::BTreeSet::new();
-    for entry in &entries {
-        let route = entry.route.as_ref().ok_or_else(invalid)?;
-        validate_route(route, tx.env)?;
-        if entry.ordinal == 0 || !seen_ordinals.insert(entry.ordinal) {
-            return Err(invalid());
-        }
-        let route_key = format!(
-            "{}|{}|{}|{}",
-            route.environment_id, route.harness_key, route.model_key, route.pool_key
-        );
-        if !seen_routes.insert(route_key) {
-            return Err(invalid());
-        }
-        if entry
-            .trigger_override
-            .as_ref()
-            .and_then(|t| t.on_provider_outage_after_secs)
-            == Some(0)
-        {
-            return Err(invalid());
-        }
-    }
-    let prefix = format!("{chain_id}/");
-    let stale: Vec<String> = tx
-        .rows::<v1::FallbackEntry>()
-        .keys()
-        .filter(|key| key.starts_with(&prefix))
-        .cloned()
-        .collect();
-    for key in stale {
-        tx.remove::<v1::FallbackEntry>(&key);
-    }
-    let count = entries.len() as u64;
-    for mut entry in entries {
-        entry.r#ref = Some(tx.make_ref(
-            "fallback_entries",
-            &format!("{chain_id}/{:06}", entry.ordinal),
-            1,
-        ));
-        tx.put(entry);
-    }
     let previous = policy
         .chain
         .as_ref()
         .map(|c| revision(&c.r#ref))
         .unwrap_or(0);
-    let chain = v1::FallbackChain {
-        r#ref: Some(tx.make_ref("fallback_chains", &chain_id, previous + 1)),
-        entry_count: count,
-    };
+    let chain = replace_fallback_entries(tx, &chain_id, entries, previous);
     policy.chain = Some(chain.clone());
     bump(&mut policy.r#ref);
     tx.put(policy);
@@ -1144,15 +1317,18 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
             account.pending_status = None;
         }
         (_, Status::AccountStatusDisabled) => {
-            if !pins.is_empty() {
-                return Err(issue(IssueCode::GateBlocked).with_count(pins.len() as u64));
+            let reservations = in_flight_reservations(tx, &entity)?;
+            if !pins.is_empty() || reservations > 0 {
+                return Err(
+                    issue(IssueCode::GateBlocked).with_count(pins.len() as u64 + reservations)
+                );
             }
             account.status = Some(Status::AccountStatusDisabled as i32);
             account.pending_status = None;
         }
         (_, Status::AccountStatusDisconnected) => match drain {
             AccountDrainPolicy::AccountDrainKeepPins => {
-                if pins.is_empty() {
+                if pins.is_empty() && in_flight_reservations(tx, &entity)? == 0 {
                     account.status = Some(Status::AccountStatusDisconnected as i32);
                     account.pending_status = None;
                 } else {
@@ -1161,6 +1337,24 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
                 }
             }
             AccountDrainPolicy::AccountDrainForceMigratePins => {
+                let mut uncertain = 0u64;
+                let mut first_uncertain = None;
+                for agent_id in &pins {
+                    if !turn_reconciled(tx, agent_id)? {
+                        uncertain += 1;
+                        if first_uncertain.is_none() {
+                            first_uncertain =
+                                tx.get::<v1::Agent>(agent_id).and_then(|a| a.r#ref.clone());
+                        }
+                    }
+                }
+                if uncertain > 0 {
+                    let mut rejection = issue(IssueCode::OwnershipUncertain).with_count(uncertain);
+                    if let Some(winner) = first_uncertain {
+                        rejection = rejection.with_winner(winner);
+                    }
+                    return Err(rejection);
+                }
                 account.status = Some(Status::AccountStatusDraining as i32);
                 account.pending_status = Some(Status::AccountStatusDisconnected as i32);
                 let rev = bump(&mut account.r#ref);
@@ -1179,7 +1373,7 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
                         refresh_mission(tx, &mission_id);
                     }
                 }
-                complete_pending_disconnect(tx, &entity);
+                complete_pending_disconnect(tx, &entity)?;
                 let final_rev = tx
                     .get::<v1::Account>(&entity)
                     .map(|a| revision(&a.r#ref))

@@ -14,9 +14,27 @@ use crate::session::{DesktopSession, PanelTab, PopoutSurface, WindowKey};
 use crate::theme;
 use crate::views::{coordinator, grid, placed, plan, prs, tree};
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopoutCamera {
+    pub zoom: f32,
+    pub pan: (f32, f32),
+}
+
+impl Default for PopoutCamera {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: (0.0, 0.0),
+        }
+    }
+}
+
 pub struct PopoutView {
     session: Entity<DesktopSession>,
     key: WindowKey,
+    camera: PopoutCamera,
+    selected_agent_id: Option<String>,
+    scroll: (f32, f32),
     focus: FocusHandle,
     _observe: Subscription,
 }
@@ -31,9 +49,14 @@ impl PopoutView {
         let observe = cx.observe(&session, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let selected_agent_id =
+            matches!(key.surface, PopoutSurface::Agent).then(|| key.target_id.clone());
         Self {
             session,
             key,
+            camera: PopoutCamera::default(),
+            selected_agent_id,
+            scroll: (0.0, 0.0),
             focus,
             _observe: observe,
         }
@@ -41,6 +64,18 @@ impl PopoutView {
 
     pub fn key(&self) -> &WindowKey {
         &self.key
+    }
+
+    pub fn camera(&self) -> PopoutCamera {
+        self.camera
+    }
+
+    pub fn selected_agent_id(&self) -> Option<&str> {
+        self.selected_agent_id.as_deref()
+    }
+
+    pub fn scroll(&self) -> (f32, f32) {
+        self.scroll
     }
 }
 
@@ -58,9 +93,20 @@ impl Render for PopoutView {
 
         let key = self.key.clone();
         let key_for_keys = key.clone();
+        let camera = self.camera;
+        let selected_agent_id = self.selected_agent_id.clone();
+        let scroll = self.scroll;
         let body = self.session.update(cx, |session, cx| {
             let chrome = render_popout_chrome(session, &key, &layout, cx);
-            let surface = render_surface(session, &key, &layout, cx);
+            let surface = render_surface_bound(
+                session,
+                &key,
+                &layout,
+                camera,
+                selected_agent_id.as_deref(),
+                scroll,
+                cx,
+            );
             div()
                 .relative()
                 .size_full()
@@ -184,7 +230,7 @@ fn popout_breadcrumb(session: &DesktopSession, key: &WindowKey) -> String {
     format!("{project_name} · {mission_title} · {target} · {machine}")
 }
 
-/// Renders the pop-out's surface into `layout.panel`.
+/// Renders the pop-out's surface into `layout.panel`, strictly bound to `key` and local state.
 pub fn render_surface(
     session: &DesktopSession,
     key: &WindowKey,
@@ -204,4 +250,46 @@ pub fn render_surface(
             cx,
         ),
     }
+}
+
+fn render_surface_bound(
+    session: &mut DesktopSession,
+    key: &WindowKey,
+    layout: &LayoutRects,
+    camera: PopoutCamera,
+    selected_agent_id: Option<&str>,
+    _scroll: (f32, f32),
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    // Temporarily project the pop-out's immutable WindowKey and local state without mutating main-window state.
+    let saved_mission = std::mem::replace(&mut session.active_mission_id, key.mission_id.clone());
+    let saved_agent = std::mem::replace(
+        &mut session.selected_agent_id,
+        match key.surface {
+            PopoutSurface::Agent => Some(key.target_id.clone()),
+            _ => selected_agent_id.map(str::to_owned),
+        },
+    );
+    let saved_pr = if key.surface == PopoutSurface::Prs {
+        Some(std::mem::replace(
+            &mut session.selected_pr_id,
+            key.target_id.clone(),
+        ))
+    } else {
+        None
+    };
+    let saved_zoom = std::mem::replace(&mut session.tree_zoom, camera.zoom);
+    let saved_pan = std::mem::replace(&mut session.tree_pan, camera.pan);
+
+    let element = render_surface(session, key, layout, cx);
+
+    session.active_mission_id = saved_mission;
+    session.selected_agent_id = saved_agent;
+    if let Some(pr) = saved_pr {
+        session.selected_pr_id = pr;
+    }
+    session.tree_zoom = saved_zoom;
+    session.tree_pan = saved_pan;
+
+    element
 }

@@ -31,32 +31,29 @@ impl AkortService {
         Self { daemon }
     }
 
+    fn authenticate<T>(&self, request: &Request<T>) -> Result<Actor, Status> {
+        let header = |name: &str| {
+            request
+                .metadata()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+        };
+        let is_loopback = request
+            .remote_addr()
+            .is_none_or(|addr| addr.ip().is_loopback());
+        self.daemon
+            .authenticate(header(ACTOR_HEADER), header(DEVICE_HEADER), is_loopback)
+    }
+
     async fn submit<C: Command>(
         &self,
         request: Request<C>,
     ) -> Result<Response<v1::Receipt>, Status> {
-        let actor = actor(&request);
+        let actor = self.authenticate(&request)?;
         Ok(Response::new(
             self.daemon.submit(&actor, request.into_inner()).await?,
         ))
     }
-}
-
-/// Loopback actor identity from metadata; defaults to the local owner device.
-pub fn actor<T>(request: &Request<T>) -> Actor {
-    let header = |name: &str, default: &str| {
-        request
-            .metadata()
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-            .unwrap_or(default)
-            .to_owned()
-    };
-    Actor::new(
-        header(ACTOR_HEADER, "owner"),
-        header(DEVICE_HEADER, "local"),
-    )
 }
 
 fn all<T: Entity>(state: &DaemonState) -> Vec<(String, &T)> {
@@ -109,6 +106,7 @@ macro_rules! service {
             )*
             $(
                 async fn $list(&self, request: Request<v1::$lreq>) -> Result<Response<v1::$lresp>, Status> {
+                    let _actor = self.authenticate(&request)?;
                     let $lr = request.into_inner();
                     let cut = self.daemon.cut();
                     let (rows, page) = self.daemon.read(|$ls| {
@@ -121,6 +119,7 @@ macro_rules! service {
             )*
             $(
                 async fn $olist(&self, request: Request<v1::$oreq>) -> Result<Response<v1::$oresp>, Status> {
+                    let _actor = self.authenticate(&request)?;
                     let $or = request.into_inner();
                     let cut = self.daemon.cut();
                     let $oenv = cut.env.clone();
@@ -232,7 +231,7 @@ service! {
     }
     custom {
         async fn get_receipt(&self, request: Request<v1::ReceiptQuery>) -> Result<Response<v1::ReceiptLookup>, Status> {
-            let actor = actor(&request);
+            let actor = self.authenticate(&request)?;
             Ok(Response::new(self.daemon.get_receipt(&actor, request.into_inner()).await?))
         }
     }
@@ -305,6 +304,7 @@ service! {
     }
     custom {
         async fn list_recovery_leads(&self, request: Request<v1::ListRecoveryLeadsRequest>) -> Result<Response<v1::ListRecoveryLeadsResponse>, Status> {
+            let _actor = self.authenticate(&request)?;
             let request = request.into_inner();
             let cut = self.daemon.cut();
             let prefix = format!("{}/", request.recovery_id);
@@ -321,11 +321,12 @@ service! {
         }
 
         async fn resume_all(&self, request: Request<v1::ResumeAllRequest>) -> Result<Response<v1::ResumeAllResponse>, Status> {
-            let actor = actor(&request);
+            let actor = self.authenticate(&request)?;
             Ok(Response::new(self.daemon.resume_all(&actor, request.into_inner()).await?))
         }
 
         async fn list_recovery_outcomes(&self, request: Request<v1::ListRecoveryOutcomesRequest>) -> Result<Response<v1::ResumeAllResponse>, Status> {
+            let _actor = self.authenticate(&request)?;
             Ok(Response::new(self.daemon.list_recovery_outcomes(request.into_inner()).await?))
         }
     }
@@ -380,6 +381,7 @@ service! {
     }
     custom {
         async fn list_milestone_range(&self, request: Request<v1::ListMilestoneRangeRequest>) -> Result<Response<v1::ListMilestoneRangeResponse>, Status> {
+            let _actor = self.authenticate(&request)?;
             let request = request.into_inner();
             let cut = self.daemon.cut();
             let milestone = request.milestone_id.clone();
@@ -398,6 +400,7 @@ service! {
         }
 
         async fn get_lane_gate(&self, request: Request<v1::Target>) -> Result<Response<v1::LaneGate>, Status> {
+            let _actor = self.authenticate(&request)?;
             let target = request.into_inner();
             if target.environment_id != self.daemon.environment_id() {
                 return Err(Status::not_found("environment is not served by this host"));
@@ -555,6 +558,7 @@ impl SearchService for AkortService {
         &self,
         request: Request<v1::SearchRequest>,
     ) -> Result<Response<v1::SearchResponse>, Status> {
+        let _actor = self.authenticate(&request)?;
         let request = request.into_inner();
         let kinds = request
             .kinds
@@ -592,8 +596,10 @@ impl EventStreamService for AkortService {
         &self,
         request: Request<tonic::Streaming<v1::ClientFrame>>,
     ) -> Result<Response<Self::SyncEventsStream>, Status> {
+        let actor = self.authenticate(&request)?;
         let mut response = Response::new(stream::sync_events(
             self.daemon.clone(),
+            actor,
             request.into_inner(),
         ));
         let metadata = response.metadata_mut();
@@ -615,6 +621,9 @@ impl AkortDaemon {
         actor: &Actor,
         request: v1::ResumeAllRequest,
     ) -> Result<v1::ResumeAllResponse, Status> {
+        if self.is_device_revoked(&actor.device) {
+            return Err(Status::permission_denied("device revoked"));
+        }
         let principal = actor.principal.clone();
         let req = request.clone();
         let outcomes = self

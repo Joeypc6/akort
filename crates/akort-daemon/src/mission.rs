@@ -219,13 +219,26 @@ fn thread_agent(tx: &Tx, target: &v1::Target) -> Result<v1::Agent, crate::error:
         .ok_or_else(not_found)
 }
 
+const MAX_INLINE_EXCERPT: usize = 64 * 1024;
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     let message = request.message_ref.clone().ok_or_else(invalid)?;
     let agent = thread_agent(tx, target(&request.meta)?)?;
     let agent_id = ref_id(&agent.r#ref);
     let busy = matches!(
         agent_state(&agent),
-        Some(AgentState::Running | AgentState::Waiting | AgentState::NeedsYou)
+        Some(AgentState::Running | AgentState::Waiting | AgentState::NeedsYou | AgentState::Queued)
     );
     let backlog = tx
         .rows::<v1::QueueItem>()
@@ -234,12 +247,24 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     if busy || backlog {
         return Err(issue(IssueCode::GateBlocked));
     }
+    let body_bytes = crate::staging::read_sealed(tx, &message, v1::StagePurpose::MessageBody)?;
+    let full_text = String::from_utf8(body_bytes).map_err(|_| invalid())?;
+    let (text, continuation_ref) = if full_text.len() > MAX_INLINE_EXCERPT {
+        (
+            truncate_utf8(&full_text, MAX_INLINE_EXCERPT).to_owned(),
+            Some(message),
+        )
+    } else {
+        (full_text, None)
+    };
     let id = tx.next_id("transcript");
     let ordinal = tx
         .rows::<v1::TranscriptItem>()
         .values()
         .filter(|item| item.thread_id == agent.thread_id)
-        .count() as u64
+        .map(|item| item.ordinal)
+        .max()
+        .unwrap_or(0)
         + 1;
     let turn_id = format!("turn-{agent_id}-{ordinal}");
     let item = v1::TranscriptItem {
@@ -250,8 +275,8 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
         occurred_at: Some(ts(tx.now)),
         body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
             author_id: tx.actor.to_owned(),
-            text: message.id.clone(),
-            continuation_ref: Some(message),
+            text,
+            continuation_ref,
         })),
         ..Default::default()
     };

@@ -45,10 +45,21 @@ impl AkortDaemon {
             .await
     }
 
-    /// One congestion-free admission window elapsed for the account (AIMD additive increase).
     pub async fn advance_congestion_window(&self, account_key: &str) -> Result<u32, Status> {
         let account = account_key.to_owned();
         self.host_call(move |tx| scheduler::advance_congestion_window(tx, &account))
+            .await
+    }
+
+    pub async fn reserve_account_slot(&self, account_key: &str) -> Result<u32, Status> {
+        let account = account_key.to_owned();
+        self.host_call(move |tx| scheduler::reserve_account_slot(tx, &account))
+            .await
+    }
+
+    pub async fn release_account_reservation(&self, account_key: &str) -> Result<u32, Status> {
+        let account = account_key.to_owned();
+        self.host_call(move |tx| scheduler::release_account_reservation(tx, &account))
             .await
     }
 

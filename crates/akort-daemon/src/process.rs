@@ -88,6 +88,9 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
     if request.resource_key.is_empty() || request.holder_id.is_empty() || request.slots == 0 {
         return Err(invalid());
     }
+    if crate::plan_engine::is_node_archived(tx.sql, &request.holder_id)? {
+        return Err(issue(IssueCode::GateBlocked));
+    }
     let meta = resource(tx, &request.resource_key)?;
     if request.slots > meta.capacity {
         return Err(invalid());

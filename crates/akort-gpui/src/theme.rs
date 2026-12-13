@@ -208,12 +208,12 @@ impl AgentState {
     /// Static text glyph used until vector icons land in `assets/icons/`.
     pub const fn symbol(self) -> &'static str {
         match self {
-            Self::Running => "◌",
-            Self::Waiting => "⑂",
-            Self::NeedsYou => "◈",
-            Self::Queued => "⏸",
+            Self::Running => "◉",
+            Self::Waiting => "⇄",
+            Self::NeedsYou => "◆",
+            Self::Queued => "‖",
             Self::Done => "✓",
-            Self::Failed => "✕",
+            Self::Failed => "×",
             Self::Stopped => "■",
         }
     }
@@ -268,12 +268,16 @@ pub fn role_symbol(role_key: &str) -> &'static str {
     match role_key {
         "coordinator" | "root" => "◆",
         "lead" => "▲",
-        "build" | "builder" | "implementer" => "▣",
+        "build" | "builder" | "implementer" => "■",
         "review" | "reviewer" => "◎",
         "verify" | "tester" | "test" => "✓",
-        "watcher" => "◉",
-        "probe" => "⌁",
+        "watcher" => "●",
+        "probe" => "▸",
         "research" => "◇",
+        "architect" => "◈",
+        "release" => "↑",
+        "docs" => "≡",
+        "security" => "❖",
         _ => "●",
     }
 }

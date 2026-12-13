@@ -202,14 +202,30 @@ fn compose_with_state(
     coordinator_ui: Option<&Entity<CoordinatorUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let chrome_rect = match layout.rail {
+        Some(rail) => Rect::new(
+            rail.right(),
+            layout.chrome.y,
+            (layout.chrome.w - rail.right()).max(0.0),
+            layout.chrome.h,
+        ),
+        None => layout.chrome,
+    };
     let mut root = div()
         .relative()
         .size_full()
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
-        .child(placed(layout.chrome).child(render_chrome(session, layout, shell_ui, cx)));
+        .child(placed(chrome_rect).child(render_chrome(
+            session,
+            layout,
+            chrome_rect,
+            shell_ui,
+            cx,
+        )));
     if let Some(rail) = layout.rail {
-        root = root.child(placed(rail).child(render_rail(session, layout, cx)));
+        let full_rail = Rect::new(rail.x, 0.0, rail.w, layout.window.h);
+        root = root.child(placed(full_rail).child(render_rail(session, layout, cx)));
     }
     match session.active_management {
         Some(view) => {
@@ -315,22 +331,11 @@ fn popout_key_for_active(session: &DesktopSession) -> WindowKey {
 fn render_chrome(
     session: &DesktopSession,
     layout: &LayoutRects,
+    chrome_rect: Rect,
     shell_ui: Option<&Entity<ShellUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let mission = session
-        .active_mission()
-        .map_or("Live courier tracking", |m| m.title.as_str())
-        .to_owned();
-    let paused = session.is_paused();
-    let guided = session.density == DensityMode::Guided;
-    let requests = session.snapshot.open_requests().len();
-    let stage_label = if guided {
-        "Build · 1/4"
-    } else {
-        "Build · 4/6"
-    };
 
     let mut left = div()
         .flex()
@@ -359,6 +364,46 @@ fn render_chrome(
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_sidebar(cx))),
         );
     }
+
+    if let Some(mgmt) = session.active_management {
+        let title = management_header_title(mgmt);
+        left = left.child(
+            components::text(theme::size::CHROME + bump, theme::INK, title)
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+        let back_btn = components::secondary_button("chrome-back-mission", "← Back to mission")
+            .h(px(26.0))
+            .px(px(10.0))
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                s.open_management(None, cx);
+            }));
+        return div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .size_full()
+            .pr(px(12.0))
+            .bg(theme::NAV)
+            .border_b_1()
+            .border_color(theme::HAIRLINE)
+            .child(left)
+            .child(back_btn)
+            .into_any_element();
+    }
+
+    let mission = session
+        .active_mission()
+        .map_or("Live courier tracking", |m| m.title.as_str())
+        .to_owned();
+    let paused = session.is_paused();
+    let guided = session.density == DensityMode::Guided;
+    let requests = session.snapshot.open_requests().len();
+    let stage_label = if guided {
+        "Build · 1/4"
+    } else {
+        "Build · 4/6"
+    };
 
     let pause_ui = shell_ui.cloned();
     let split_pause = div()
@@ -610,17 +655,17 @@ fn render_chrome(
 
     let tabs_rect = if layout.mode == LayoutMode::Portrait {
         Rect::new(
-            (layout.chrome.w * 0.44).round(),
+            (chrome_rect.w * 0.44).round(),
             0.0,
-            (layout.chrome.w * 0.44).round(),
-            layout.chrome.h,
+            (chrome_rect.w * 0.44).round(),
+            chrome_rect.h,
         )
     } else {
         Rect::new(
-            layout.panel.x + 8.0,
+            (layout.panel.x - chrome_rect.x + 8.0).max(0.0),
             0.0,
             (layout.panel.w - 170.0).max(160.0),
-            layout.chrome.h,
+            chrome_rect.h,
         )
     };
 
@@ -634,6 +679,15 @@ fn render_chrome(
         .child(placed(tabs_rect).child(tabs))
         .child(right)
         .into_any_element()
+}
+
+fn management_header_title(view: ManagementView) -> &'static str {
+    match view {
+        ManagementView::Routing(_) => "Routing & Accounts",
+        ManagementView::Environments(_) => "Environments",
+        ManagementView::Onboarding(_) => "Onboarding",
+        ManagementView::NewMission => "New mission",
+    }
 }
 
 fn render_shell_dropdowns(
@@ -909,8 +963,12 @@ fn render_rail(
         .flex_row()
         .items_center()
         .justify_between()
+        .flex_none()
+        .h(px(crate::layout::CHROME_H))
         .px(px(12.0))
-        .pb(px(10.0))
+        .mb(px(10.0))
+        .border_b_1()
+        .border_color(theme::HAIRLINE)
         .child(
             div()
                 .flex()
@@ -1047,51 +1105,66 @@ fn render_rail(
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::TERTIARY,
-                            group.host,
+                            group.host.clone(),
                         )),
                 ),
         );
 
         for (id, title) in group.missions {
             let active = id == session.active_mission_id && active_mgmt.is_none();
+            let summary = mission_status_summary(session, &id, &group.host);
             let mut row = div()
                 .id(SharedString::from(format!("rail-mission-{id}")))
                 .relative()
                 .flex()
-                .flex_row()
-                .items_center()
-                .h(px(30.0))
+                .flex_col()
+                .justify_center()
+                .min_w_0()
+                .gap(px(2.0))
+                .py(px(6.0))
                 .mx(px(8.0))
                 .px(px(10.0))
                 .rounded(px(8.0))
-                .cursor_pointer()
-                .text_size(theme::type_px(theme::size::CHROME, bump))
-                .text_color(if active { theme::INK } else { theme::MUTED });
+                .cursor_pointer();
             if active {
                 row = row.bg(theme::RAISED).child(
                     div()
                         .absolute()
                         .left(px(0.0))
-                        .top(px(6.0))
+                        .top(px(7.0))
+                        .bottom(px(7.0))
                         .w(px(3.0))
-                        .h(px(18.0))
                         .rounded(px(2.0))
                         .bg(theme::ACCENT),
                 );
             } else {
-                row = row.hover(|s| s.bg(theme::PANEL).text_color(theme::BODY));
+                row = row.hover(|s| s.bg(theme::PANEL));
             }
-            section = section.child(row.child(div().truncate().child(title)).on_click(
-                cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.active_mission_id = id.clone();
-                    s.active_management = None;
-                    s.composer_draft = s
-                        .coordinator_thread_id()
-                        .and_then(|t| s.snapshot.drafts.get(&t).cloned())
-                        .unwrap_or_default();
-                    cx.notify();
-                }),
-            ));
+            section = section.child(
+                row.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(theme::type_px(theme::size::CHROME, bump))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active { theme::INK } else { theme::BODY })
+                        .child(title),
+                )
+                .child(
+                    components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, summary)
+                        .w_full()
+                        .min_w_0()
+                        .truncate(),
+                )
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.select_mission(id.clone(), cx);
+                })),
+            );
         }
         projects_list = projects_list.child(section);
     }
@@ -1156,7 +1229,7 @@ fn render_rail(
         .bg(theme::BG)
         .border_r_1()
         .border_color(theme::HAIRLINE)
-        .py(px(10.0))
+        .pb(px(10.0))
         .child(brand_row)
         .child(new_mission_btn)
         .child(search_row)
@@ -1164,6 +1237,37 @@ fn render_rail(
         .child(projects_list)
         .child(bottom_nav)
         .into_any_element()
+}
+
+fn mission_status_summary(session: &DesktopSession, mission_id: &str, host: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(counts) = session
+        .snapshot
+        .missions
+        .get(mission_id)
+        .and_then(|m| m.counts.as_ref())
+    {
+        if counts.running > 0 {
+            parts.push(format!("{} Running", counts.running));
+        }
+        if counts.waiting > 0 {
+            parts.push(format!("{} Waiting", counts.waiting));
+        }
+        if parts.len() < 2 && counts.needs_you > 0 {
+            parts.push(format!("{} Needs you", counts.needs_you));
+        }
+        if parts.is_empty() && counts.done > 0 {
+            parts.push(format!("{} Done", counts.done));
+        }
+    }
+    if host != "Local" {
+        parts.push("SSH".to_owned());
+    }
+    if parts.is_empty() {
+        "Idle".to_owned()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn render_folded_rail(
@@ -1299,9 +1403,7 @@ fn render_folded_rail(
             tile = tile.hover(|s| s.bg(theme::PANEL).text_color(theme::BODY));
         }
         rail = rail.child(tile.on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            s.active_mission_id = target_mission.clone();
-            s.active_management = None;
-            cx.notify();
+            s.select_mission(target_mission.clone(), cx);
         })));
     }
 
@@ -1522,11 +1624,7 @@ fn render_status(
         left = left.child(components::mono(size, theme::DANGER, error.clone()).truncate());
     }
 
-    let backend_text = if session.is_shadow() {
-        "Shadow".to_owned()
-    } else {
-        "gRPC".to_owned()
-    };
+    let backend_text = session.backend_label.clone();
     let right = div()
         .flex()
         .items_center()

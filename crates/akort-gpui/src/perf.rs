@@ -25,33 +25,33 @@ pub struct TreeMetrics {
 }
 
 impl TreeMetrics {
-    /// Board 101 Guided: 256×120 cards, 320 column pitch, 152 sibling pitch.
+    /// Board 101 Guided: 256×120 cards, 320 column pitch, 160 sibling pitch (40px vertical gap).
     pub const GUIDED: TreeMetrics = TreeMetrics {
         card_w: 256.0,
         card_h: 120.0,
         column_pitch: 320.0,
-        sibling_pitch: 152.0,
+        sibling_pitch: 160.0,
     };
-    /// Board 102 Dense: 156×100 cards, 178 column pitch.
+    /// Board 102 Dense: 156×100 cards, 178 column pitch, 138 sibling pitch (38px vertical gap for L4 tray clearance).
     pub const DENSE: TreeMetrics = TreeMetrics {
         card_w: 156.0,
         card_h: 100.0,
         column_pitch: 178.0,
-        sibling_pitch: 116.0,
+        sibling_pitch: 138.0,
     };
-    /// Board 122 at 4K: 272×120 cards, 352 column pitch.
+    /// Board 122 at 4K: 272×120 cards, 352 column pitch, 160 sibling pitch (40px vertical gap).
     pub const WIDE: TreeMetrics = TreeMetrics {
         card_w: 272.0,
         card_h: 120.0,
         column_pitch: 352.0,
-        sibling_pitch: 152.0,
+        sibling_pitch: 160.0,
     };
-    /// Board 201 portrait: 256×120 cards, 344 column pitch.
+    /// Board 201 portrait: 256×120 cards, 344 column pitch, 166 sibling pitch.
     pub const PORTRAIT: TreeMetrics = TreeMetrics {
         card_w: 256.0,
         card_h: 120.0,
         column_pitch: 344.0,
-        sibling_pitch: 152.0,
+        sibling_pitch: 166.0,
     };
 }
 
@@ -405,6 +405,8 @@ pub struct MinimapCache {
     pub cols: usize,
     pub rows: usize,
     pub buckets: Vec<Bucket>,
+    /// Bounded deduplicated `(parent_bucket, child_bucket)` links for the LR silhouette.
+    pub links: Vec<(u16, u16)>,
     pub world: Rect,
     topology_revision: Option<u64>,
     state_revision: Option<u64>,
@@ -469,6 +471,19 @@ impl MinimapCache {
                 row * cols + col
             })
             .collect();
+        self.links.clear();
+        for (idx, card) in layout.cards.iter().enumerate() {
+            if let Some(parent) = card.parent {
+                let pb = self.card_buckets[parent] as u16;
+                let cb = self.card_buckets[idx] as u16;
+                if pb != cb {
+                    self.links.push((pb, cb));
+                }
+            }
+        }
+        self.links.sort_unstable();
+        self.links.dedup();
+        self.links.truncate(MINIMAP_BUCKETS_MAX);
         self.fill_counts(layout);
     }
 

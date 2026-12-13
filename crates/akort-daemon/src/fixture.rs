@@ -665,7 +665,14 @@ fn seed_coordinator(tx: &mut Tx) {
         }
     }
     turn += 1;
-    for lead in members {
+    for lead in [
+        AGENT_EVENTS,
+        AGENT_MAP_VIEW,
+        AGENT_ROUTE_REPLAY,
+        "agent-geo-fence",
+        "agent-tile-cache",
+        "agent-ping-schema",
+    ] {
         let Some(record) = tx.get::<v1::Agent>(lead) else {
             continue;
         };

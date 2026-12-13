@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use akort_client::{
-    AkortStore, BackendMode, Collection, ConnectedClient, DeviceScope, InterestSpec,
-    ShadowControls, connect as connect_client, v1,
+    AkortStore, BackendMode, Collection, ConnectedClient, ConnectionState, DeviceScope,
+    InterestSpec, ShadowControls, connect as connect_client, v1,
 };
 use parking_lot::Mutex;
 use tokio::runtime::{Builder, Runtime};
@@ -123,7 +123,11 @@ impl MobileSession {
     }
 
     pub fn is_offline(&self) -> bool {
-        self.offline.load(Ordering::SeqCst)
+        is_effectively_offline(
+            self.offline.load(Ordering::SeqCst),
+            self.shadow.is_some(),
+            self.store.snapshot().connection,
+        )
     }
 
     pub fn open_mission_tree(&self, mission_id: String, root_agent_id: String) {
@@ -243,6 +247,7 @@ impl MobileSession {
             store.start();
         }
 
+        let is_shadow = connected.shadow.is_some();
         let mut store_rx = store.changes();
         let fwd_store = store.clone();
         let fwd_scope = scope.clone();
@@ -275,6 +280,7 @@ impl MobileSession {
                     &fwd_scope,
                     &fwd_storage,
                     fwd_offline.load(Ordering::SeqCst),
+                    is_shadow,
                     max_rows,
                     &fwd_local,
                 );
@@ -370,6 +376,7 @@ impl MobileSession {
         let scope = self.scope.clone();
         let storage = self.storage.clone();
         let offline = self.offline.clone();
+        let is_shadow = self.shadow.is_some();
         let local = self.local.clone();
         let max_rows = self.max_rows;
         let mut store_rx = self.store.changes();
@@ -383,6 +390,7 @@ impl MobileSession {
                         &scope,
                         &storage,
                         offline.load(Ordering::SeqCst),
+                        is_shadow,
                         max_rows,
                         &local,
                     );
@@ -428,7 +436,7 @@ impl MobileSession {
 
     pub(crate) fn ensure_online(&self, action: &str) -> Result<(), MobileError> {
         self.ensure_open()?;
-        if self.offline.load(Ordering::SeqCst) {
+        if self.is_offline() {
             return Err(crate::outbox::reject_offline_action(action));
         }
         Ok(())
@@ -440,21 +448,32 @@ impl MobileSession {
             &self.scope,
             &self.storage,
             self.offline.load(Ordering::SeqCst),
+            self.shadow.is_some(),
             self.max_rows,
             &self.local,
         )
     }
 }
 
+fn is_effectively_offline(
+    explicit_offline: bool,
+    is_shadow: bool,
+    connection: ConnectionState,
+) -> bool {
+    explicit_offline || (!is_shadow && !matches!(connection, ConnectionState::Live))
+}
+
 fn build_snapshot_from(
     store: &AkortStore,
     scope: &DeviceScope,
     storage: &MobileDeviceStorage,
-    is_offline: bool,
+    explicit_offline: bool,
+    is_shadow: bool,
     max_rows: usize,
     local: &Mutex<LocalProjection>,
 ) -> MobileSnapshot {
     let store_snap = store.snapshot();
+    let is_offline = is_effectively_offline(explicit_offline, is_shadow, store_snap.connection);
     let outbox = storage.list_offline_queue(scope).unwrap_or_default();
     let local_guard = local.lock();
     project_snapshot(

@@ -17,12 +17,14 @@ pub fn status_badge(state: AgentState) -> Div {
     sans(theme::size::TRAY_LABEL)
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(4.0))
         .h(px(20.0))
         .px(px(6.0))
         .rounded(px(5.0))
         .bg(theme::RAISED)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(color)
         .child(state.symbol())
         .child(state.label())
@@ -37,12 +39,14 @@ pub fn reconnecting_badge(attempt: Option<u32>) -> Div {
     sans(theme::size::TRAY_LABEL)
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(4.0))
         .h(px(20.0))
         .px(px(6.0))
         .rounded(px(5.0))
         .bg(RECONNECTING.fill)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(RECONNECTING.text)
         .child(RECONNECTING.symbol)
         .child(label)
@@ -94,11 +98,17 @@ pub fn danger_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -
 pub fn pill_chip(label: impl Into<SharedString>, active: bool) -> Div {
     let chip = sans(theme::size::CHROME_SMALL)
         .flex()
+        .flex_none()
         .items_center()
         .h(px(24.0))
         .px(px(10.0))
         .rounded_full()
         .border_1()
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
         .child(label.into());
     if active {
         chip.bg(theme::TINT)
@@ -115,6 +125,7 @@ pub fn pill_chip(label: impl Into<SharedString>, active: bool) -> Div {
 pub fn role_tile(role_key: &str) -> Div {
     sans(theme::size::CHROME)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .size(px(24.0))
@@ -122,7 +133,8 @@ pub fn role_tile(role_key: &str) -> Div {
         .bg(theme::TILE)
         .border_1()
         .border_color(theme::CARD_EDGE)
-        .text_color(theme::MUTED)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::BODY)
         .child(theme::role_symbol(role_key))
 }
 
@@ -198,6 +210,30 @@ pub fn l6_surface() -> Div {
 /// Muted single-line text in the sans face.
 pub fn text(size: f32, color: Token, content: impl Into<SharedString>) -> Div {
     sans(size).text_color(color).child(content.into())
+}
+
+/// Primary title text (`#F4F4F5` 500) for strong contrast against secondary metadata.
+pub fn title(size: f32, content: impl Into<SharedString>) -> Div {
+    sans(size)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::INK)
+        .child(content.into())
+}
+
+/// Emphasized section or view heading (`#F4F4F5` 600).
+pub fn heading(size: f32, content: impl Into<SharedString>) -> Div {
+    sans(size)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::INK)
+        .child(content.into())
+}
+
+/// Secondary metadata copy (`#A1A1AA` 400).
+pub fn metadata(size: f32, content: impl Into<SharedString>) -> Div {
+    sans(size)
+        .font_weight(FontWeight::NORMAL)
+        .text_color(theme::MUTED)
+        .child(content.into())
 }
 
 /// Mono counters, IDs, paths and SHAs.
