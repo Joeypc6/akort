@@ -28,7 +28,6 @@ enum MachinesSubTab {
 struct EnvUiState {
     sub_tab: MachinesSubTab,
     selected_env: String,
-    handoff_fence: u64,
     status_note: Option<String>,
     link_panel_open: bool,
 }
@@ -38,7 +37,6 @@ impl Default for EnvUiState {
         Self {
             sub_tab: MachinesSubTab::Machines,
             selected_env: ENV_STUDIO.to_owned(),
-            handoff_fence: 1,
             status_note: None,
             link_panel_open: false,
         }
@@ -240,12 +238,11 @@ pub fn render_environments(
     let bump = layout.type_bump;
     let show_master = layout.management_list.is_some();
 
-    let (sub_tab, selected_env, handoff_fence, status_note, link_panel_open) = {
+    let (sub_tab, selected_env, status_note, link_panel_open) = {
         let st = ui_state().lock();
         (
             st.sub_tab,
             st.selected_env.clone(),
-            st.handoff_fence,
             st.status_note.clone(),
             st.link_panel_open || env_tab == EnvTab::Connect,
         )
@@ -257,10 +254,10 @@ pub fn render_environments(
     } else {
         match sub_tab {
             MachinesSubTab::Machines => {
-                render_machine_detail(session, &selected_env, handoff_fence, status_note, bump, cx)
+                render_machine_detail(session, &selected_env, status_note, bump, cx)
             }
             MachinesSubTab::PairedDevices => render_paired_devices(bump),
-            MachinesSubTab::Handoffs => render_handoffs(handoff_fence, status_note, bump),
+            MachinesSubTab::Handoffs => render_handoffs(status_note, bump),
         }
     };
 
@@ -554,7 +551,6 @@ fn machine_row(
 fn render_machine_detail(
     session: &DesktopSession,
     selected_env: &str,
-    handoff_fence: u64,
     status_note: Option<String>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -861,17 +857,31 @@ fn render_machine_detail(
                 )))
         }));
 
-    let handoff_dest = dest_id.clone();
-    let handoff_name = machine_name.clone();
     let dispatch_name = machine_name.clone();
     let disc_name = machine_name.clone();
+
+    let disabled_handoff = div()
+        .id("env-handoff-disabled")
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(28.0))
+        .px(px(12.0))
+        .rounded(px(6.0))
+        .bg(theme::NAV)
+        .border_1()
+        .border_color(theme::HAIRLINE)
+        .font_family(theme::FONT_SANS)
+        .text_size(theme::type_px(theme::size::CHROME, bump))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::TERTIARY)
+        .child("Hand off thread");
 
     let actions =
         div()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
+            .flex_col()
+            .gap(px(8.0))
             .mx(px(20.0))
             .mt(px(14.0))
             .p(px(14.0))
@@ -885,77 +895,7 @@ fn render_machine_detail(
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        components::secondary_button("env-handoff", "Hand off thread")
-                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                            let mission_id = s.active_mission_id.clone();
-                            let Some(checkpoint_ref) = s
-                                .snapshot
-                                .pins
-                                .values()
-                                .find_map(|p| p.checkpoint_ref.clone())
-                            else {
-                                ui_state().lock().status_note = Some(
-                                    "Handoff requires prepared destination acknowledgment before source retirement"
-                                        .to_owned(),
-                                );
-                                cx.notify();
-                                return;
-                            };
-                            let next_fence = {
-                                let mut st = ui_state().lock();
-                                let next = st.handoff_fence + 1;
-                                st.status_note = Some(format!(
-                                    "Submitting fenced handoff to {handoff_name} (handoff_fence={next})…"
-                                ));
-                                next
-                            };
-                            let rpc = s.store.handoff_mission(
-                                &mission_id,
-                                &handoff_dest,
-                                Some(checkpoint_ref),
-                                next_fence,
-                            );
-                            let dest_name = handoff_name.clone();
-                            let handle = s.rt.spawn(rpc);
-                            cx.spawn(async move |this, cx| {
-                                let outcome = handle.await;
-                                this.update(cx, |session, cx| {
-                                    let mut st = ui_state().lock();
-                                    match outcome {
-                                        Ok(Ok(receipt)) if receipt.issue.is_none() => {
-                                            st.handoff_fence = next_fence;
-                                            st.status_note = Some(format!(
-                                                "Fenced handoff confirmed to {dest_name} (handoff_fence={next_fence})"
-                                            ));
-                                            session.last_error = None;
-                                        }
-                                        Ok(Ok(receipt)) => {
-                                            let code = receipt
-                                                .issue
-                                                .and_then(|i| i.code)
-                                                .and_then(|c| v1::IssueCode::try_from(c).ok());
-                                            st.status_note = Some(format!(
-                                                "Handoff blocked ({code:?}): prepared destination acknowledgment required before source retirement"
-                                            ));
-                                        }
-                                        Ok(Err(error)) => {
-                                            st.status_note = Some(format!("Handoff failed: {error}"));
-                                            session.last_error = Some(format!("handoff: {error}"));
-                                        }
-                                        Err(join) => {
-                                            st.status_note = Some(format!("Handoff failed: {join}"));
-                                        }
-                                    }
-                                    drop(st);
-                                    cx.notify();
-                                })
-                                .ok();
-                            })
-                            .detach();
-                            cx.notify();
-                        })),
-                    )
+                    .child(disabled_handoff)
                     .child(
                         components::secondary_button("env-dispatch", "Dispatch branch")
                             .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
@@ -975,10 +915,10 @@ fn render_machine_detail(
                         })),
                     ),
             )
-            .child(components::mono(
-                theme::size::MONO_COUNTER + bump,
+            .child(components::text(
+                theme::size::CHROME_SMALL + bump,
                 theme::TERTIARY,
-                format!("handoff_fence #{handoff_fence}"),
+                "Pause mission and confirm destination transfer to enable handoff.",
             ));
 
     let mut content = div()
@@ -1065,7 +1005,7 @@ fn render_paired_devices(bump: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn render_handoffs(fence: u64, note: Option<String>, bump: f32) -> AnyElement {
+fn render_handoffs(note: Option<String>, bump: f32) -> AnyElement {
     div()
         .flex()
         .flex_col()
@@ -1083,10 +1023,10 @@ fn render_handoffs(fence: u64, note: Option<String>, bump: f32) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::INK,
-                    format!("Current fence: handoff_fence={fence}"),
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::TERTIARY,
+                    "Pause mission and confirm destination transfer to enable handoff.",
                 ))
                 .child(components::text(
                     theme::size::CHROME_SMALL + bump,

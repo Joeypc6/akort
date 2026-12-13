@@ -994,3 +994,354 @@ async fn deleted_queue_and_transcript_rows_reach_only_their_threads_live_and_on_
     assert_eq!(replay_other_seen, live_other);
     shutdown(daemon);
 }
+
+#[tokio::test]
+async fn plaintext_listener_refuses_non_loopback_without_explicit_opt_in() {
+    let dir = TestDir::new("plaintext-remote");
+    let daemon = open_seeded(&dir, clock());
+    let exposed = tokio::net::TcpListener::bind("0.0.0.0:0")
+        .await
+        .expect("bind all interfaces");
+    let refused = akort_daemon::serve_with_shutdown(exposed, daemon.clone(), async {}).await;
+    assert!(
+        matches!(
+            refused,
+            Err(akort_daemon::DaemonError::InsecureListener(addr)) if !addr.ip().is_loopback()
+        ),
+        "non-loopback plaintext must be refused by default: {refused:?}"
+    );
+    shutdown(daemon);
+
+    let opted_dir = TestDir::new("plaintext-remote-opt-in");
+    let opted = akort_daemon::AkortDaemon::open(
+        akort_daemon::DaemonConfig::new(opted_dir.path())
+            .with_clock(clock())
+            .with_atlas_seed()
+            .with_insecure_plaintext_remote(true),
+    )
+    .expect("open opted-in daemon");
+    let exposed = tokio::net::TcpListener::bind("0.0.0.0:0")
+        .await
+        .expect("bind all interfaces");
+    akort_daemon::serve_with_shutdown(exposed, opted.clone(), async {})
+        .await
+        .expect("explicit opt-in serves");
+    shutdown(opted);
+}
+
+#[tokio::test]
+async fn pairing_persists_only_the_credential_verifier() {
+    const DEVICE: &str = "device-tablet";
+    const SECRET: &str = "tablet-secret-key-7f3a9c";
+    let dir = TestDir::new("pair-redact");
+    let daemon = open_seeded(&dir, clock());
+    let identity = |key: &str| v1::DeviceIdentity {
+        device_id: DEVICE.into(),
+        label: "Tablet".into(),
+        public_key: key.into(),
+        platform_key: "ipados".into(),
+    };
+    let begun = daemon
+        .submit(
+            &owner(),
+            v1::BeginPairingRequest {
+                meta: meta(local(), 0),
+                identity: Some(identity(SECRET)),
+            },
+        )
+        .await
+        .expect("begin pairing");
+    assert_accepted(&begun);
+    let pair = v1::PairDeviceRequest {
+        meta: meta(local(), 0),
+        code_ref: begun.result,
+        identity: Some(identity(SECRET)),
+    };
+    let paired = daemon
+        .submit(&owner(), pair.clone())
+        .await
+        .expect("pair device");
+    assert_accepted(&paired);
+    assert_eq!(
+        daemon.submit(&owner(), pair.clone()).await.expect("replay"),
+        paired,
+        "replay matches on the redacted ledger bytes"
+    );
+    let mut other_key = pair;
+    other_key.identity = Some(identity("another-secret"));
+    assert_rejected(
+        &daemon.submit(&owner(), other_key).await.expect("conflict"),
+        v1::IssueCode::IdempotencyConflict,
+    );
+
+    let holding = |needle: &str| {
+        let blob = format!("CAST('{needle}' AS BLOB)");
+        count(
+            &daemon,
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM receipts WHERE instr(request, {blob}) > 0 OR instr(receipt, {blob}) > 0)
+                      + (SELECT COUNT(*) FROM event_log WHERE instr(body, {blob}) > 0)
+                      + (SELECT COUNT(*) FROM entities WHERE instr(body, {blob}) > 0)
+                      + (SELECT COUNT(*) FROM state_snapshots WHERE instr(CAST(body AS BLOB), {blob}) > 0)"
+            ),
+        )
+    };
+    assert!(holding(DEVICE) >= 2, "the scan can see pairing rows");
+    assert_eq!(holding(SECRET), 0, "no raw credential bytes persist");
+    assert_eq!(
+        count(
+            &daemon,
+            &format!(
+                "SELECT COUNT(*) FROM receipts WHERE method = 'PairDeviceRequest' AND instr(request, CAST('{DEVICE}' AS BLOB)) > 0"
+            )
+        ),
+        1
+    );
+
+    let actor = daemon
+        .authenticate(None, Some(DEVICE), Some(SECRET), false)
+        .expect("paired credential authenticates");
+    assert_eq!(actor.device, DEVICE);
+    let stored = daemon
+        .read(|s| s.internal.device_credentials.get(DEVICE).cloned())
+        .expect("verifier");
+    assert_eq!(
+        stored,
+        akort_daemon::daemon::credential_digest(DEVICE, SECRET)
+    );
+    assert_eq!(
+        daemon
+            .authenticate(None, Some(DEVICE), Some(&stored), false)
+            .expect_err("the stored verifier is not itself a credential")
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    shutdown(daemon);
+}
+
+fn stage_message(target: v1::Target, text: &str) -> v1::StageBatchRequest {
+    v1::StageBatchRequest {
+        meta: meta(target, 0),
+        batch_id: rid(),
+        purpose: Some(v1::StagePurpose::MessageBody as i32),
+        ordinal: 0,
+        digest: akort_daemon::staging::digest(text.as_bytes()),
+        chunk: text.as_bytes().to_vec(),
+        final_chunk: true,
+    }
+}
+
+#[tokio::test]
+async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() {
+    let dir = TestDir::new("queue-staged-target");
+    let daemon = open_seeded(&dir, clock());
+    let client_thread = daemon
+        .read(|s| {
+            s.get::<v1::Agent>(ids::AGENT_CLIENT)
+                .map(|a| a.thread_id.clone())
+        })
+        .expect("client thread");
+    let thread_target = |agent: &str, thread: &str| v1::Target {
+        entity_id: Some(agent.into()),
+        thread_id: Some(thread.into()),
+        ..local()
+    };
+    let coordinator = thread_target(ids::AGENT_COORDINATOR, ids::THREAD_COORDINATOR);
+    let client = thread_target(ids::AGENT_CLIENT, &client_thread);
+    let stage = |target: v1::Target, text: &str| {
+        let daemon = daemon.clone();
+        let request = stage_message(target, text);
+        async move {
+            let sealed = daemon.submit(&owner(), request).await.expect("stage");
+            assert_accepted(&sealed);
+            sealed.result.expect("sealed ref")
+        }
+    };
+    let queue_to = |target: v1::Target, message: v1::Ref| v1::QueueRequest {
+        meta: meta(target, 0),
+        message_ref: Some(message),
+    };
+    let for_coordinator = stage(coordinator.clone(), "for the coordinator").await;
+    let for_client = stage(client.clone(), "for the client").await;
+
+    let cross_target = daemon
+        .submit(&owner(), queue_to(client.clone(), for_coordinator.clone()))
+        .await
+        .expect("cross-target queue");
+    assert_rejected(&cross_target, v1::IssueCode::PermissionDenied);
+    let inconsistent = daemon
+        .submit(
+            &owner(),
+            queue_to(
+                thread_target(ids::AGENT_COORDINATOR, &client_thread),
+                for_coordinator.clone(),
+            ),
+        )
+        .await
+        .expect("inconsistent queue target");
+    assert_rejected(&inconsistent, v1::IssueCode::InvalidArgument);
+    let queued = daemon
+        .submit(&owner(), queue_to(coordinator, for_coordinator))
+        .await
+        .expect("queue");
+    assert_accepted(&queued);
+    let item_id = queued.result.expect("queue ref").id;
+
+    let edit = |target: v1::Target, message: v1::Ref| {
+        let revision = daemon
+            .read(|s| {
+                s.get::<v1::QueueItem>(&item_id)
+                    .and_then(|i| i.r#ref.clone())
+            })
+            .expect("item")
+            .revision;
+        v1::EditQueueRequest {
+            meta: meta(target, revision),
+            item_id: item_id.clone(),
+            edit: Some(v1::edit_queue_request::Edit::ReplaceMessageRef(message)),
+            before_id: None,
+        }
+    };
+    let item_target = |thread: &str| v1::Target {
+        entity_id: Some(item_id.clone()),
+        thread_id: Some(thread.into()),
+        ..local()
+    };
+    let cross_edit = daemon
+        .submit(
+            &owner(),
+            edit(item_target(ids::THREAD_COORDINATOR), for_client),
+        )
+        .await
+        .expect("cross-target edit");
+    assert_rejected(&cross_edit, v1::IssueCode::PermissionDenied);
+    let environment_wide = stage(local(), "replacement").await;
+    let wrong_thread = daemon
+        .submit(
+            &owner(),
+            edit(item_target(&client_thread), environment_wide.clone()),
+        )
+        .await
+        .expect("edit naming another thread");
+    assert_rejected(&wrong_thread, v1::IssueCode::InvalidArgument);
+    let replaced = daemon
+        .submit(
+            &owner(),
+            edit(
+                item_target(ids::THREAD_COORDINATOR),
+                environment_wide.clone(),
+            ),
+        )
+        .await
+        .expect("edit");
+    assert_accepted(&replaced);
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::QueueItem>(&item_id)
+            .and_then(|i| i.message_ref.clone())),
+        Some(environment_wide)
+    );
+    shutdown(daemon);
+}
+
+fn open_mission_interest(
+    daemon: &std::sync::Arc<akort_daemon::AkortDaemon>,
+    after_cursor: Option<u64>,
+) -> (
+    tokio::sync::mpsc::Sender<Result<v1::ClientFrame, tonic::Status>>,
+    Frames,
+) {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<v1::ClientFrame, tonic::Status>>(4);
+    let frames = akort_daemon::stream::sync_events(
+        daemon.clone(),
+        owner(),
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    );
+    tx.try_send(Ok(v1::ClientFrame {
+        frame: Some(Out::Subscribe(v1::SubscribeRequest {
+            interest_id: "mission-agents".into(),
+            generation: 1,
+            target: Some(mission(ids::MISSION_LIVE)),
+            collection: "agents".into(),
+            filter: String::new(),
+            after_cursor,
+            stream_epoch: Some(daemon.stream_epoch().into()),
+        })),
+    }))
+    .expect("subscribe");
+    (tx, frames)
+}
+
+#[tokio::test]
+async fn spawned_queued_child_reaches_mission_interest_live_and_on_replay() {
+    let dir = TestDir::new("spawn-scope");
+    let daemon = open_seeded(&dir, clock());
+    daemon
+        .host(|tx| {
+            let pool = v1::Pool {
+                r#ref: Some(tx.make_ref("pools", "empty-pool", 1)),
+                pool_key: "empty-pool".into(),
+                harness_key: ids::HARNESS_CODEX.into(),
+                label: "Empty".into(),
+                account_count: 0,
+            };
+            tx.put(pool);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("seed an account-less pool");
+    let start = daemon.head();
+    let (_live_tx, mut live) = open_mission_interest(&daemon, None);
+    assert!(matches!(next_local(&mut live).await, In::Ready(_)));
+    assert!(matches!(next_local(&mut live).await, In::CaughtUp(_)));
+
+    let spawned = daemon
+        .submit(
+            &owner(),
+            v1::SpawnRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                parent_id: ids::AGENT_COORDINATOR.into(),
+                role_key: "researcher".into(),
+                stages_ref: Some(v1::Ref {
+                    kind: "stages".into(),
+                    id: "guided".into(),
+                    ..Default::default()
+                }),
+                route_ref: Some(v1::Ref {
+                    kind: "pools".into(),
+                    id: "empty-pool".into(),
+                    ..Default::default()
+                }),
+                wave_id: None,
+            },
+        )
+        .await
+        .expect("spawn");
+    assert_accepted(&spawned);
+    let child = spawned.result.expect("agent ref").id;
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::Agent>(&child).and_then(|a| a.state)),
+        Some(v1::AgentState::Queued as i32)
+    );
+    let head = daemon.head();
+
+    let reached = |seen: &[(String, String, bool)]| {
+        seen.iter()
+            .any(|(kind, id, _)| kind == "agents" && id == &child)
+    };
+    let live_seen = deltas_until(&mut live, head).await;
+    assert!(
+        reached(&live_seen),
+        "live interest missed {child}: {live_seen:?}"
+    );
+    let (_replay_tx, mut replay) = open_mission_interest(&daemon, Some(start));
+    assert!(matches!(next_local(&mut replay).await, In::Ready(_)));
+    let replay_seen = deltas_until(&mut replay, head).await;
+    assert!(
+        reached(&replay_seen),
+        "replay missed {child}: {replay_seen:?}"
+    );
+    assert_eq!(replay_seen, live_seen, "replay filters by the stored scope");
+    shutdown(daemon);
+}

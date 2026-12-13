@@ -11,6 +11,7 @@ use crate::state::StagedBinding;
 use crate::storage::{Accepted, Decision, Tx};
 
 pub const MAX_CHUNK: usize = 1024 * 1024;
+pub const STAGED_BATCH_KIND: &str = "staged_batch";
 
 /// Content digest shared with `akort_client::staging::digest`: `fnv1a64:<16 hex>` over the body.
 pub fn digest(bytes: &[u8]) -> String {
@@ -134,7 +135,7 @@ pub(crate) fn stage_batch(tx: &mut Tx, request: &v1::StageBatchRequest) -> Decis
             params![request.batch_id],
         )
         .map_err(storage)?;
-    let sealed = tx.make_ref("staged_batch", &request.batch_id, 1);
+    let sealed = tx.make_ref(STAGED_BATCH_KIND, &request.batch_id, 1);
     Ok(Accepted::completed(1, Some(sealed)))
 }
 
@@ -145,7 +146,7 @@ pub(crate) fn read_sealed(
     expected_purpose: StagePurpose,
     consumer: &v1::Target,
 ) -> Result<Vec<u8>, Rejection> {
-    if reference.kind != "staged_batch" || reference.id.is_empty() {
+    if reference.kind != STAGED_BATCH_KIND || reference.id.is_empty() {
         return Err(invalid());
     }
     if !reference.environment_id.is_empty() && reference.environment_id != tx.env {

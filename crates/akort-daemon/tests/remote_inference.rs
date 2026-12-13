@@ -169,8 +169,7 @@ async fn remote_inference_fallback_keeps_execution_and_ledger_on_origin() {
     assert!(studio.read(|s| s.tables.handoffs.is_empty()));
 
     // Failback with a lost release acknowledgment releases the one lease idempotently.
-    local
-        .turn_boundary(&agent_id)
+    end_turn(&local, &agent_id)
         .await
         .expect("turn boundary before failback");
     peer.drop_next_acks(1);
@@ -591,4 +590,140 @@ async fn superseded_reservation_keeps_blocking_its_original_account_until_releas
         1
     );
     assert!(local.read(|s| s.internal.inference_reservations.is_empty()));
+}
+
+fn mission_revision(daemon: &AkortDaemon) -> u64 {
+    daemon.read(|s| {
+        s.get::<v1::Mission>(ids::MISSION_LIVE)
+            .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+            .expect("mission")
+    })
+}
+
+async fn set_paused(daemon: &AkortDaemon, paused: bool) -> Option<v1::Ref> {
+    let meta = meta(mission(ids::MISSION_LIVE), mission_revision(daemon));
+    let receipt = if paused {
+        daemon.submit(&owner(), v1::PauseTreeRequest { meta }).await
+    } else {
+        daemon
+            .submit(&owner(), v1::ResumeTreeRequest { meta })
+            .await
+    }
+    .expect("pause or resume");
+    assert_accepted(&receipt);
+    daemon.read(|s| akort_daemon::remote::mission_checkpoint(s, ids::MISSION_LIVE))
+}
+
+#[tokio::test]
+async fn transfer_acknowledgment_binds_one_preparation_and_checkpoint() {
+    let dir = TestDir::new("handoff-reprepare");
+    let studio_dir = TestDir::new("handoff-reprepare-studio");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+    let studio = linked_studio(&studio_dir, clock).await;
+    let peer = LoopbackPeer::new(studio.clone());
+    let prepare = |checkpoint: v1::Ref| v1::PrepareTransferRequest {
+        meta: meta(
+            v1::Target {
+                entity_id: Some(ids::ENV_STUDIO.into()),
+                ..mission(ids::MISSION_LIVE)
+            },
+            1,
+        ),
+        transfer_ref: Some(checkpoint),
+    };
+    let handoff = |checkpoint: v1::Ref| v1::HandoffMissionRequest {
+        meta: meta(mission(ids::MISSION_LIVE), 0),
+        destination_id: ids::ENV_STUDIO.into(),
+        checkpoint_ref: Some(checkpoint),
+        handoff_fence: 2,
+    };
+
+    let first_checkpoint = set_paused(&daemon, true).await.expect("checkpoint 1");
+    let first = daemon
+        .submit(&owner(), prepare(first_checkpoint.clone()))
+        .await
+        .expect("prepare 1");
+    assert_accepted(&first);
+    let handoff_id = first.result.expect("handoff ref").id;
+    let first_preparation = daemon
+        .confirm_transfer(&handoff_id, &peer)
+        .await
+        .expect("confirm 1");
+
+    assert!(set_paused(&daemon, false).await.is_none());
+    let second_checkpoint = set_paused(&daemon, true).await.expect("checkpoint 2");
+    assert_ne!(second_checkpoint.id, first_checkpoint.id);
+    let second = daemon
+        .submit(&owner(), prepare(second_checkpoint.clone()))
+        .await
+        .expect("prepare 2");
+    assert_accepted(&second);
+    let second_ref = second.result.expect("handoff ref");
+    assert_eq!(second_ref.id, handoff_id);
+    assert!(second_ref.revision > first_preparation.r#ref.as_ref().expect("ref").revision);
+
+    // The first preparation's acknowledgment cannot retire the source for the second one.
+    let unconfirmed = daemon
+        .submit(&owner(), handoff(second_checkpoint.clone()))
+        .await
+        .expect("handoff without confirming prepare 2");
+    assert_rejected(&unconfirmed, v1::IssueCode::GateBlocked);
+    assert_eq!(
+        unconfirmed
+            .issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| b.kind.as_str()),
+        Some(akort_daemon::remote::TRANSFER_ACK_KIND)
+    );
+    assert_eq!(owner_epoch(&daemon), Some((1, ids::ENV_LOCAL.to_owned())));
+    let superseded = daemon
+        .submit(&owner(), handoff(first_checkpoint))
+        .await
+        .expect("handoff on the superseded checkpoint");
+    assert_rejected(&superseded, v1::IssueCode::InvalidArgument);
+    assert_eq!(owner_epoch(&daemon), Some((1, ids::ENV_LOCAL.to_owned())));
+
+    // Confirming the second preparation records a fresh destination receipt bound to its checkpoint.
+    daemon
+        .confirm_transfer(&handoff_id, &peer)
+        .await
+        .expect("confirm 2");
+    let receipt_id = format!("{}:transfer:{handoff_id}", ids::ENV_LOCAL);
+    let bound = studio
+        .read(|s| s.get::<v1::HostReceipt>(&receipt_id).cloned())
+        .and_then(|r| r.receipt)
+        .expect("destination receipt");
+    assert_eq!(bound.revision, second_ref.revision);
+    assert_eq!(
+        bound.result.as_ref().map(|r| r.id.as_str()),
+        Some(second_checkpoint.id.as_str())
+    );
+
+    // The destination refuses a replayed earlier preparation or a different checkpoint for this one.
+    let replayed = studio
+        .accept_inbound_transfer(first_preparation)
+        .await
+        .expect_err("earlier preparation replayed at destination");
+    assert!(replayed.message().contains("ISSUE_CODE_REVISION_CONFLICT"));
+    let mut forged = daemon
+        .read(|s| s.get::<v1::Handoff>(&handoff_id).cloned())
+        .expect("handoff");
+    forged.checkpoint_ref = Some(v1::Ref {
+        id: "ckpt-forged".into(),
+        ..second_checkpoint.clone()
+    });
+    let forged = studio
+        .accept_inbound_transfer(forged)
+        .await
+        .expect_err("same preparation with a different checkpoint");
+    assert!(forged.message().contains("ISSUE_CODE_REVISION_CONFLICT"));
+
+    let handed = daemon
+        .submit(&owner(), handoff(second_checkpoint))
+        .await
+        .expect("handoff after confirming prepare 2");
+    assert_accepted(&handed);
+    assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
 }

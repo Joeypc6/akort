@@ -8,8 +8,8 @@ use akort_client::shadow::atlas::{
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::components;
@@ -17,6 +17,85 @@ use crate::layout::{self, LayoutRects};
 use crate::session::{DesktopSession, PopoutSurface, PrSubTab, WindowKey};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
+use crate::views::popout::PopoutLocalState;
+
+/// Window-local PR view state for detached PR pop-outs.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PrViewState {
+    pub selected_pr_id: String,
+    pub pr_sub_tab: PrSubTab,
+    pub pr_diff_open: bool,
+}
+
+/// Which window's state PR handlers read and mutate; a pop-out never touches the main window's fields.
+#[derive(Clone)]
+pub enum PrInteractionTarget {
+    MainWindow,
+    Popout(Entity<PopoutLocalState>),
+}
+
+impl PrInteractionTarget {
+    pub fn view(&self, session: &DesktopSession, cx: &App) -> PrViewState {
+        match self {
+            Self::MainWindow => PrViewState {
+                selected_pr_id: session.selected_pr_id.clone(),
+                pr_sub_tab: session.pr_sub_tab,
+                pr_diff_open: session.pr_diff_open,
+            },
+            Self::Popout(local) => {
+                let st = local.read(cx);
+                PrViewState {
+                    selected_pr_id: st.selected_pr_id.clone(),
+                    pr_sub_tab: st.pr_sub_tab,
+                    pr_diff_open: st.pr_diff_open,
+                }
+            }
+        }
+    }
+
+    pub fn mission_id(&self, session: &DesktopSession, cx: &App) -> String {
+        match self {
+            Self::MainWindow => session.active_mission_id.clone(),
+            Self::Popout(local) => local.read(cx).mission_id.clone(),
+        }
+    }
+
+    pub fn update(
+        &self,
+        session: &mut DesktopSession,
+        cx: &mut Context<DesktopSession>,
+        mutate: impl FnOnce(&mut PrViewState),
+    ) {
+        match self {
+            Self::MainWindow => {
+                let mut view = PrViewState {
+                    selected_pr_id: session.selected_pr_id.clone(),
+                    pr_sub_tab: session.pr_sub_tab,
+                    pr_diff_open: session.pr_diff_open,
+                };
+                mutate(&mut view);
+                session.selected_pr_id = view.selected_pr_id;
+                session.pr_sub_tab = view.pr_sub_tab;
+                session.pr_diff_open = view.pr_diff_open;
+                cx.notify();
+            }
+            Self::Popout(local) => {
+                local.update(cx, |state, cx| {
+                    let mut view = PrViewState {
+                        selected_pr_id: state.selected_pr_id.clone(),
+                        pr_sub_tab: state.pr_sub_tab,
+                        pr_diff_open: state.pr_diff_open,
+                    };
+                    mutate(&mut view);
+                    state.selected_pr_id = view.selected_pr_id;
+                    state.pr_sub_tab = view.pr_sub_tab;
+                    state.pr_diff_open = view.pr_diff_open;
+                    cx.notify();
+                });
+            }
+        }
+    }
+}
 
 struct DiffLine {
     line_no: &'static str,
@@ -112,15 +191,26 @@ pub fn render_prs(
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let bump = layout.type_bump;
-    let selected = selected_pr(session);
-    let drawer_open = session.pr_diff_open || session.pr_sub_tab == PrSubTab::Changes;
+    render_prs_for_target(session, layout, &PrInteractionTarget::MainWindow, cx)
+}
 
-    let body = match session.pr_sub_tab {
-        PrSubTab::Overview => render_ai_review_guide(session, selected, bump, cx),
+/// Renders PRs against `target` so a detached pop-out keeps its own PR selection and sub-tab state.
+pub fn render_prs_for_target(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    target: &PrInteractionTarget,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let bump = layout.type_bump;
+    let view = target.view(session, cx);
+    let selected = selected_pr(session, &view.selected_pr_id);
+    let drawer_open = view.pr_diff_open || view.pr_sub_tab == PrSubTab::Changes;
+
+    let body = match view.pr_sub_tab {
+        PrSubTab::Overview => render_ai_review_guide(session, selected, target, bump, cx),
         PrSubTab::Checks => render_checks(session, selected, bump, cx),
         PrSubTab::Threads => render_threads(selected, bump),
-        PrSubTab::Changes => render_changes_list(session, bump, cx),
+        PrSubTab::Changes => render_changes_list(session, target, bump, cx),
         PrSubTab::Guide => render_pr_follow_ups(session, bump, cx),
     };
 
@@ -131,11 +221,11 @@ pub fn render_prs(
         .flex_1()
         .min_h(px(0.0))
         .overflow_hidden()
-        .child(render_pr_header(session, selected, bump, cx))
+        .child(render_pr_header(session, selected, &view, target, bump, cx))
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body));
 
     if drawer_open {
-        content = content.child(render_change_drawer(session, selected, bump, cx));
+        content = content.child(render_change_drawer(session, selected, target, bump, cx));
     }
 
     div()
@@ -144,11 +234,12 @@ pub fn render_prs(
         .size_full()
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
-        .child(render_toolbar(session, bump, cx))
+        .child(render_toolbar(session, &view, target, bump, cx))
         .child(content)
         .child(render_action_strip(
             session,
             selected,
+            &view.selected_pr_id,
             drawer_open,
             bump,
             cx,
@@ -158,6 +249,8 @@ pub fn render_prs(
 
 fn render_toolbar(
     session: &DesktopSession,
+    view: &PrViewState,
+    target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -184,20 +277,23 @@ fn render_toolbar(
     ];
     let mut selectors = div().flex().flex_row().items_center().gap(px(4.0));
     for (idx, (id, label)) in selector_items.into_iter().enumerate() {
-        let active = session.selected_pr_id == id;
+        let active = view.selected_pr_id == id;
         let pr_id = id.to_owned();
+        let select_target = target.clone();
         selectors = selectors.child(
             components::pill_chip(label, active)
                 .id(("pr-selector", idx))
                 .cursor_pointer()
                 .on_click(cx.listener(move |session, _, _, cx| {
-                    session.selected_pr_id = pr_id.clone();
-                    cx.notify();
+                    let next_id = pr_id.clone();
+                    select_target.update(session, cx, |v| {
+                        v.selected_pr_id = next_id;
+                    });
                 })),
         );
     }
 
-    let watch_pr_id = session.selected_pr_id.clone();
+    let watch_pr_id = view.selected_pr_id.clone();
     let watch_pill = div()
         .id("pr-watch-toggle")
         .flex()
@@ -228,14 +324,15 @@ fn render_toolbar(
             cx.notify();
         }));
 
+    let popout_target = target.clone();
     let popout_btn = components::secondary_button("pr-popout", "Pop out")
         .h(px(24.0))
         .px(px(9.0))
-        .on_click(cx.listener(|session, _, window, cx| {
+        .on_click(cx.listener(move |session, _, window, cx| {
             let key = WindowKey {
-                mission_id: session.active_mission_id.clone(),
+                mission_id: popout_target.mission_id(session, cx),
                 surface: PopoutSurface::Prs,
-                target_id: session.selected_pr_id.clone(),
+                target_id: popout_target.view(session, cx).selected_pr_id,
             };
             session.open_or_focus_popout(key, window, cx);
         }));
@@ -284,12 +381,14 @@ fn render_toolbar(
 fn render_pr_header(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    view: &PrViewState,
+    target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let pr_id = pr
         .and_then(|p| p.r#ref.as_ref())
-        .map_or(session.selected_pr_id.as_str(), |r| r.id.as_str());
+        .map_or(view.selected_pr_id.as_str(), |r| r.id.as_str());
     let title = pr_title(pr_id, pr);
     let branch_line = pr.map_or_else(
         || "feat/live-map → main".to_owned(),
@@ -308,15 +407,17 @@ fn render_pr_header(
 
     let mut tab_row = div().flex().flex_row().items_center().gap(px(6.0));
     for (tab, label) in sub_tabs {
-        let active = session.pr_sub_tab == tab;
+        let active = view.pr_sub_tab == tab;
+        let tab_target = target.clone();
         tab_row = tab_row.child(
             components::pill_chip(label, active)
                 .id(("pr-subtab", tab as usize))
                 .cursor_pointer()
                 .on_click(cx.listener(move |session, _, _, cx| {
-                    session.pr_sub_tab = tab;
-                    session.pr_diff_open = tab == PrSubTab::Changes;
-                    cx.notify();
+                    tab_target.update(session, cx, |v| {
+                        v.pr_sub_tab = tab;
+                        v.pr_diff_open = tab == PrSubTab::Changes;
+                    });
                 })),
         );
     }
@@ -383,6 +484,7 @@ fn render_pr_header(
 fn render_ai_review_guide(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -558,9 +660,13 @@ fn render_ai_review_guide(
                     components::secondary_button("pr-overview-view-checks", "View checks (8)")
                         .h(px(24.0))
                         .px(px(8.0))
-                        .on_click(cx.listener(|session, _, _, cx| {
-                            session.pr_sub_tab = PrSubTab::Checks;
-                            cx.notify();
+                        .on_click(cx.listener({
+                            let checks_target = target.clone();
+                            move |session, _, _, cx| {
+                                checks_target.update(session, cx, |v| {
+                                    v.pr_sub_tab = PrSubTab::Checks;
+                                });
+                            }
                         })),
                 ),
         );
@@ -593,9 +699,13 @@ fn render_ai_review_guide(
                 .border_color(theme::CARD_EDGE)
                 .hover(|s| s.border_color(theme::HOVER_EDGE))
                 .cursor_pointer()
-                .on_click(cx.listener(|session, _, _, cx| {
-                    session.pr_sub_tab = PrSubTab::Threads;
-                    cx.notify();
+                .on_click(cx.listener({
+                    let threads_target = target.clone();
+                    move |session, _, _, cx| {
+                        threads_target.update(session, cx, |v| {
+                            v.pr_sub_tab = PrSubTab::Threads;
+                        });
+                    }
                 }))
                 .child(
                     div()
@@ -824,6 +934,7 @@ fn render_threads(_pr: Option<&v1::PullRequest>, bump: f32) -> AnyElement {
 
 fn render_changes_list(
     _session: &DesktopSession,
+    target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -851,9 +962,13 @@ fn render_changes_list(
                 .border_color(theme::CARD_EDGE)
                 .hover(|s| s.border_color(theme::HOVER_EDGE))
                 .cursor_pointer()
-                .on_click(cx.listener(|session, _, _, cx| {
-                    session.pr_diff_open = true;
-                    cx.notify();
+                .on_click(cx.listener({
+                    let diff_target = target.clone();
+                    move |session, _, _, cx| {
+                        diff_target.update(session, cx, |v| {
+                            v.pr_diff_open = true;
+                        });
+                    }
                 }))
                 .child(components::mono(
                     theme::size::MONO_LOG + bump,
@@ -1017,6 +1132,7 @@ fn render_pr_follow_ups(
 fn render_change_drawer(
     _session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -1131,12 +1247,16 @@ fn render_change_drawer(
                     components::secondary_button("pr-drawer-close", "Close")
                         .h(px(24.0))
                         .px(px(8.0))
-                        .on_click(cx.listener(|session, _, _, cx| {
-                            session.pr_diff_open = false;
-                            if session.pr_sub_tab == PrSubTab::Changes {
-                                session.pr_sub_tab = PrSubTab::Overview;
+                        .on_click(cx.listener({
+                            let close_target = target.clone();
+                            move |session, _, _, cx| {
+                                close_target.update(session, cx, |v| {
+                                    v.pr_diff_open = false;
+                                    if v.pr_sub_tab == PrSubTab::Changes {
+                                        v.pr_sub_tab = PrSubTab::Overview;
+                                    }
+                                });
                             }
-                            cx.notify();
                         })),
                 ),
         )
@@ -1176,6 +1296,7 @@ fn render_change_drawer(
 fn render_action_strip(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    selected_pr_id: &str,
     drawer_open: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
@@ -1186,7 +1307,7 @@ fn render_action_strip(
     let head = pr.map_or(HEAD_248, |p| p.head_sha.as_str()).to_owned();
     let pr_id = pr
         .and_then(|p| p.r#ref.as_ref())
-        .map_or(session.selected_pr_id.clone(), |r| r.id.clone());
+        .map_or_else(|| selected_pr_id.to_owned(), |r| r.id.clone());
 
     let approve_head = head.clone();
     let approve_btn = components::secondary_button("pr-approve", "Approve").on_click(cx.listener(
@@ -1293,11 +1414,14 @@ fn disabled_button(id: &'static str, label: &'static str, bump: f32) -> AnyEleme
         .into_any_element()
 }
 
-fn selected_pr(session: &DesktopSession) -> Option<&v1::PullRequest> {
+fn selected_pr<'a>(
+    session: &'a DesktopSession,
+    selected_pr_id: &str,
+) -> Option<&'a v1::PullRequest> {
     session
         .snapshot
         .prs
-        .get(&session.selected_pr_id)
+        .get(selected_pr_id)
         .or_else(|| session.snapshot.prs.get(PR_248))
         .or_else(|| session.snapshot.prs.values().next())
 }

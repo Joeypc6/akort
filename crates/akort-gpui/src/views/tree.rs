@@ -2138,7 +2138,13 @@ fn render_card(
             } else if reconnecting.is_some() {
                 body = body.child(components::reconnecting_badge(attempt));
             } else if folded_count > 0 {
-                body = body.child(render_folded_chip(&ctx.target, agent_id, folded_count, cx));
+                body = body.child(render_folded_chip(
+                    &ctx.target,
+                    agent_id,
+                    folded_count,
+                    false,
+                    cx,
+                ));
             }
             card.child(top_bar).child(body).into_any_element()
         }
@@ -2201,7 +2207,15 @@ fn render_card(
                                     .font_weight(FontWeight::MEDIUM),
                             ),
                     );
-                if folded_count == 0 {
+                if folded_count > 0 {
+                    status_row = status_row.child(render_folded_chip(
+                        &ctx.target,
+                        agent_id,
+                        folded_count,
+                        true,
+                        cx,
+                    ));
+                } else {
                     status_row = status_row.child(
                         components::mono(10.0 + bump, theme::TERTIARY, display.metric)
                             .min_w_0()
@@ -2211,8 +2225,6 @@ fn render_card(
 
                 let detail_row = if reconnecting.is_some() {
                     components::reconnecting_badge(attempt).into_any_element()
-                } else if folded_count > 0 {
-                    render_folded_chip(&ctx.target, agent_id, folded_count, cx).into_any_element()
                 } else {
                     components::text(11.0 + bump, theme::MUTED, display.summary)
                         .truncate()
@@ -2350,7 +2362,8 @@ fn render_card(
                 .min_w_0()
                 .overflow_hidden()
                 .child(if folded_count > 0 {
-                    render_folded_chip(&ctx.target, agent_id, folded_count, cx).into_any_element()
+                    render_folded_chip(&ctx.target, agent_id, folded_count, false, cx)
+                        .into_any_element()
                 } else {
                     div()
                         .flex()
@@ -2406,15 +2419,21 @@ fn render_folded_chip(
     target: &TreeInteractionTarget,
     agent_id: &str,
     folded_count: usize,
+    compact: bool,
     cx: &mut Context<DesktopSession>,
 ) -> gpui::Stateful<gpui::Div> {
+    let label = if compact {
+        format!("+{folded_count}")
+    } else {
+        format!("+{folded_count} folded")
+    };
     div()
         .id(SharedString::from(format!("tree-fold-{agent_id}")))
         .flex()
         .flex_none()
         .items_center()
-        .h(px(18.0))
-        .px(px(6.0))
+        .h(px(if compact { 16.0 } else { 18.0 }))
+        .px(px(if compact { 4.5 } else { 6.0 }))
         .rounded(px(4.0))
         .bg(theme::RAISED)
         .border_1()
@@ -2423,9 +2442,13 @@ fn render_folded_chip(
         .whitespace_nowrap()
         .hover(|s| s.border_color(theme::HOVER_EDGE))
         .child(components::mono(
-            theme::size::MONO_COUNTER,
+            if compact {
+                9.5
+            } else {
+                theme::size::MONO_COUNTER
+            },
             theme::BODY,
-            format!("+{folded_count} folded"),
+            label,
         ))
         .on_mouse_down(
             MouseButton::Left,
@@ -2924,7 +2947,7 @@ fn render_outline(
             left = left.child(components::reconnecting_badge(attempt));
         }
         if folded > 0 {
-            left = left.child(render_folded_chip(&ctx.target, &card.id, folded, cx));
+            left = left.child(render_folded_chip(&ctx.target, &card.id, folded, false, cx));
         }
 
         let right = div()

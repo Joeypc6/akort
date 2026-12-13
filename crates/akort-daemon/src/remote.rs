@@ -16,7 +16,7 @@ use crate::daemon::AkortDaemon;
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::{bump, pause_phase, required, revision, target};
 use crate::scheduler;
-use crate::state::{InferenceReservation, MissionMeta, PairingCode, agent_state};
+use crate::state::{InferenceReservation, MissionMeta, PairingCode, TransferAck, agent_state};
 use crate::storage::{Accepted, Decision, Tx};
 
 pub const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
@@ -180,7 +180,7 @@ pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decis
     if identity.public_key.is_empty() {
         return Err(invalid());
     }
-    let credential = crate::daemon::credential_digest(&identity.public_key);
+    let credential = crate::daemon::credential_digest(&identity.device_id, &identity.public_key);
     tx.internal()
         .device_credentials
         .insert(identity.device_id.clone(), credential);
@@ -341,7 +341,7 @@ pub(crate) fn prepare_transfer(tx: &mut Tx, request: &v1::PrepareTransferRequest
     };
     let result = handoff.r#ref.clone();
     tx.put(handoff);
-    tx.internal().transfer_acks.remove(&id);
+    tx.internal().transfer_acknowledgments.remove(&id);
     tx.enqueue(
         format!("prepare-transfer:{mission_id}:{next_fence}"),
         "prepare_transfer",
@@ -405,20 +405,27 @@ pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) 
         .ok_or_else(|| issue(IssueCode::GateBlocked))?;
     let prepared_matches = handoff.state == Some(v1::HandoffState::Preparing as i32)
         && handoff.destination_environment_id == request.destination_id
-        && handoff
-            .checkpoint_ref
-            .as_ref()
-            .is_some_and(|cp| cp.id == checkpoint.id && cp.kind == checkpoint.kind);
+        && handoff.checkpoint_ref.as_ref().is_some_and(|cp| {
+            cp.id == checkpoint.id
+                && cp.kind == checkpoint.kind
+                && cp.revision == checkpoint.revision
+        });
     if !prepared_matches {
         return Err(issue(IssueCode::GateBlocked));
     }
-    if tx.internal_ref().transfer_acks.get(&id) != Some(&request.destination_id) {
+    let expected = TransferAck {
+        destination_environment_id: request.destination_id.clone(),
+        preparation_revision: revision(&handoff.r#ref),
+        checkpoint_id: checkpoint.id.clone(),
+        handoff_fence: request.handoff_fence,
+    };
+    if tx.internal_ref().transfer_acknowledgments.get(&id) != Some(&expected) {
         return Err(crate::error::gate_blocked(
             tx.make_ref(TRANSFER_ACK_KIND, &id, revision(&handoff.r#ref)),
             1,
         ));
     }
-    tx.internal().transfer_acks.remove(&id);
+    tx.internal().transfer_acknowledgments.remove(&id);
     handoff.state = Some(v1::HandoffState::Fenced as i32);
     handoff.checkpoint_ref = Some(checkpoint);
     handoff.started_at = Some(ts(tx.now));
@@ -748,7 +755,7 @@ pub enum ToolOutcome {
 
 use crate::error::issue_status as map_issue;
 
-/// Destination side: records a peer receipt for a transfer from a linked origin addressed to this host.
+/// Destination side: one receipt per transfer, bound to its latest preparation (revision, checkpoint, fence).
 fn accept_transfer(tx: &mut Tx, handoff: &v1::Handoff) -> Result<(), crate::error::Rejection> {
     let handoff_id = crate::state::ref_id(&handoff.r#ref);
     if handoff_id.is_empty() || handoff.destination_environment_id != tx.env {
@@ -760,19 +767,47 @@ fn accept_transfer(tx: &mut Tx, handoff: &v1::Handoff) -> Result<(), crate::erro
     {
         return Err(issue(IssueCode::PermissionDenied));
     }
+    let preparation = revision(&handoff.r#ref);
+    let checkpoint = handoff
+        .checkpoint_ref
+        .clone()
+        .filter(|cp| !cp.id.is_empty())
+        .ok_or_else(invalid)?;
+    if preparation == 0 || handoff.handoff_fence == 0 {
+        return Err(invalid());
+    }
+    let binding = v1::Target {
+        environment_id: handoff.source_environment_id.clone(),
+        mission_id: Some(handoff.mission_id.clone()),
+        entity_id: Some(handoff_id.clone()),
+        owner_epoch: handoff.handoff_fence,
+        ..Default::default()
+    };
     let id = format!("{}:transfer:{handoff_id}", handoff.source_environment_id);
-    if tx.get::<v1::HostReceipt>(&id).is_some() {
-        return Ok(());
+    let mut receipt_ref = tx.make_ref("host_receipts", &id, 1);
+    if let Some(existing) = tx.get::<v1::HostReceipt>(&id) {
+        let prior = existing.receipt.clone().unwrap_or_default();
+        if prior.revision == preparation
+            && prior.result.as_ref() == Some(&checkpoint)
+            && prior.target.as_ref() == Some(&binding)
+        {
+            return Ok(());
+        }
+        if prior.revision >= preparation {
+            return Err(revision_conflict(prior.revision));
+        }
+        receipt_ref.revision = revision(&existing.r#ref) + 1;
     }
     let receipt = v1::HostReceipt {
-        r#ref: Some(tx.make_ref("host_receipts", &id, 1)),
+        r#ref: Some(receipt_ref),
         origin_environment_id: handoff.source_environment_id.clone(),
         message_id: format!("transfer:{handoff_id}"),
         receipt: Some(v1::Receipt {
             client_request_id: format!("transfer:{handoff_id}"),
+            target: Some(binding),
             phase: Some(v1::ReceiptPhase::Completed as i32),
-            revision: handoff.handoff_fence,
-            result: handoff.checkpoint_ref.clone(),
+            revision: preparation,
+            result: Some(checkpoint),
             ..Default::default()
         }),
     };
@@ -817,8 +852,15 @@ impl AkortDaemon {
                             if current != sent {
                                 return Err(revision_conflict(revision(&current.r#ref)));
                             }
-                            let destination = current.destination_environment_id.clone();
-                            tx.internal().transfer_acks.insert(id, destination);
+                            let ack = TransferAck {
+                                destination_environment_id: current
+                                    .destination_environment_id
+                                    .clone(),
+                                preparation_revision: revision(&current.r#ref),
+                                checkpoint_id: crate::state::ref_id(&current.checkpoint_ref),
+                                handoff_fence: current.handoff_fence,
+                            };
+                            tx.internal().transfer_acknowledgments.insert(id, ack);
                             Ok(current)
                         })
                         .await?

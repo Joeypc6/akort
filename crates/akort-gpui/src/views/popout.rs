@@ -11,18 +11,22 @@ use gpui::{
 use crate::brand;
 use crate::components;
 use crate::layout::{CHROME_H, LayoutRects, PANEL_TOOLBAR_H, Rect, popout_layout};
-use crate::session::{DesktopSession, PanelTab, PopoutSurface, WindowKey};
+use crate::session::{DesktopSession, PanelTab, PopoutSurface, PrSubTab, WindowKey};
 use crate::theme;
 use crate::v1;
+use crate::views::prs::PrInteractionTarget;
 use crate::views::tree::{TreeCache, TreeInteractionTarget, TreeViewState};
 use crate::views::{coordinator, grid, placed, plan, prs, tree};
 
-/// Window-local tree state; only this pop-out's handlers mutate it.
+/// Window-local view state; only this pop-out's handlers mutate it.
 #[derive(Debug, Default)]
 pub struct PopoutLocalState {
     pub mission_id: String,
     pub tree: TreeViewState,
     pub cache: TreeCache,
+    pub selected_pr_id: String,
+    pub pr_sub_tab: PrSubTab,
+    pub pr_diff_open: bool,
 }
 
 pub struct PopoutView {
@@ -43,6 +47,15 @@ impl PopoutView {
         cx: &mut Context<Self>,
     ) -> Self {
         let observe = cx.observe(&session, |_, _, cx| cx.notify());
+        let (selected_pr_id, pr_sub_tab, pr_diff_open) = {
+            let s = session.read(cx);
+            let pr_id = if matches!(key.surface, PopoutSurface::Prs) && !key.target_id.is_empty() {
+                key.target_id.clone()
+            } else {
+                s.selected_pr_id.clone()
+            };
+            (pr_id, s.pr_sub_tab, s.pr_diff_open)
+        };
         let local = cx.new(|_| PopoutLocalState {
             mission_id: key.mission_id.clone(),
             tree: TreeViewState {
@@ -51,6 +64,9 @@ impl PopoutView {
                 ..TreeViewState::default()
             },
             cache: TreeCache::default(),
+            selected_pr_id,
+            pr_sub_tab,
+            pr_diff_open,
         });
         let observe_local = cx.observe(&local, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
@@ -117,8 +133,9 @@ impl Render for PopoutView {
         let key = self.key.clone();
         let key_for_keys = key.clone();
         let local = self.local.clone();
+        let local_for_keys = local.clone();
         let body = self.session.update(cx, |session, cx| {
-            let chrome = render_popout_chrome(session, &key, &layout, cx);
+            let chrome = render_popout_chrome(session, &key, &local, &layout, cx);
             let surface = render_surface(session, &key, &layout, &local, cx);
             div()
                 .relative()
@@ -130,7 +147,7 @@ impl Render for PopoutView {
                     if ks.key == "escape" {
                         s.dismiss_top_layer(cx);
                     } else if ks.modifiers.secondary(cx) && ks.key == "w" {
-                        return_to_main(s, &key_for_keys, window, cx);
+                        return_to_main(s, &key_for_keys, &local_for_keys, window, cx);
                     }
                 }))
                 .child(placed(layout.chrome).child(chrome))
@@ -147,17 +164,20 @@ impl Render for PopoutView {
 fn return_to_main(
     session: &mut DesktopSession,
     key: &WindowKey,
+    local: &Entity<PopoutLocalState>,
     window: &mut Window,
     cx: &mut Context<DesktopSession>,
 ) {
-    session.active_mission_id = key.mission_id.clone();
-    session.active_management = None;
+    session.select_mission(key.mission_id.clone(), cx);
     match key.surface {
         PopoutSurface::Tree => session.set_tab(PanelTab::Tree, cx),
         PopoutSurface::Grid => session.set_tab(PanelTab::Grid, cx),
         PopoutSurface::Plan => session.set_tab(PanelTab::Plan, cx),
         PopoutSurface::Prs => {
-            session.selected_pr_id = key.target_id.clone();
+            let pr = local.read(cx);
+            session.selected_pr_id = pr.selected_pr_id.clone();
+            session.pr_sub_tab = pr.pr_sub_tab;
+            session.pr_diff_open = pr.pr_diff_open;
             session.set_tab(PanelTab::Prs, cx);
         }
         PopoutSurface::Agent => {
@@ -172,12 +192,14 @@ fn return_to_main(
 fn render_popout_chrome(
     session: &DesktopSession,
     key: &WindowKey,
+    local: &Entity<PopoutLocalState>,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
     let breadcrumb = popout_breadcrumb(session, key);
     let return_key = key.clone();
+    let return_local = local.clone();
 
     div()
         .flex()
@@ -208,7 +230,7 @@ fn render_popout_chrome(
                 .h(px(26.0))
                 .px(px(10.0))
                 .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
-                    return_to_main(s, &return_key, window, cx);
+                    return_to_main(s, &return_key, &return_local, window, cx);
                 })),
         )
         .into_any_element()
@@ -265,30 +287,13 @@ fn render_surface(
             layout.type_bump,
             cx,
         ),
-        PopoutSurface::Grid | PopoutSurface::Plan | PopoutSurface::Prs => {
-            render_mission_projected(session, key, layout, cx)
-        }
-    }
-}
-
-/// Grid, Plan and PRs read the session's mission and PR selection, so this render projects the key's values and restores them.
-fn render_mission_projected(
-    session: &mut DesktopSession,
-    key: &WindowKey,
-    layout: &LayoutRects,
-    cx: &mut Context<DesktopSession>,
-) -> AnyElement {
-    let saved_mission = std::mem::replace(&mut session.active_mission_id, key.mission_id.clone());
-    let saved_pr = (key.surface == PopoutSurface::Prs)
-        .then(|| std::mem::replace(&mut session.selected_pr_id, key.target_id.clone()));
-    let element = match key.surface {
         PopoutSurface::Grid => grid::render_grid(session, layout, cx),
         PopoutSurface::Plan => plan::render_plan(session, layout, cx),
-        _ => prs::render_prs(session, layout, cx),
-    };
-    session.active_mission_id = saved_mission;
-    if let Some(pr) = saved_pr {
-        session.selected_pr_id = pr;
+        PopoutSurface::Prs => prs::render_prs_for_target(
+            session,
+            layout,
+            &PrInteractionTarget::Popout(local.clone()),
+            cx,
+        ),
     }
-    element
 }

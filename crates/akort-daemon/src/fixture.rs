@@ -146,7 +146,6 @@ fn agent(tx: &mut Tx, seed: &AgentSeed<'_>) {
         wave_id: None,
         execution_environment_id: seed.env.to_owned(),
     };
-    tx.put(record);
     tx.internal().agents.insert(
         seed.id.to_owned(),
         AgentMeta {
@@ -156,6 +155,7 @@ fn agent(tx: &mut Tx, seed: &AgentSeed<'_>) {
             ..Default::default()
         },
     );
+    tx.put(record);
 }
 
 fn route(
@@ -302,7 +302,7 @@ fn seed_environments(tx: &mut Tx) {
             last_seen: Some(ts(epoch_time())),
             revoked: false,
         });
-        let credential = crate::daemon::credential_digest(&format!("atlas-credential-{id}"));
+        let credential = crate::daemon::credential_digest(id, &format!("atlas-credential-{id}"));
         tx.internal()
             .device_credentials
             .insert(id.to_owned(), credential);

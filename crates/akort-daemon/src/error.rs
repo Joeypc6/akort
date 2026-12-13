@@ -21,6 +21,10 @@ pub enum DaemonError {
     },
     #[error("state directory belongs to environment {found}, not {expected}")]
     IdentityMismatch { expected: String, found: String },
+    #[error(
+        "refusing plaintext listener on non-loopback {0}; use loopback or set allow_insecure_plaintext_remote"
+    )]
+    InsecureListener(std::net::SocketAddr),
     #[error("writer thread stopped")]
     WriterStopped,
     #[error("{0}")]

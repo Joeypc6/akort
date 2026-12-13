@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use akort_daemon::{AkortDaemon, DaemonConfig};
 
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
-[--environment-id <id>] [--environment-name <name>]";
+[--environment-id <id>] [--environment-name <name>] [--allow-insecure-plaintext-remote]";
 
 struct Args {
     listen: SocketAddr,
@@ -15,6 +15,7 @@ struct Args {
     seed_atlas: bool,
     environment_id: Option<String>,
     environment_name: Option<String>,
+    allow_insecure_plaintext_remote: bool,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
@@ -23,6 +24,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut seed_atlas = false;
     let mut environment_id = None;
     let mut environment_name = None;
+    let mut allow_insecure_plaintext_remote = false;
     while let Some(arg) = argv.next() {
         let mut value = |name: &str| argv.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
@@ -33,6 +35,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--state-dir" => state_dir = Some(PathBuf::from(value("--state-dir")?)),
             "--seed-atlas" => seed_atlas = true,
+            "--allow-insecure-plaintext-remote" => allow_insecure_plaintext_remote = true,
             "--environment-id" => environment_id = Some(value("--environment-id")?),
             "--environment-name" => environment_name = Some(value("--environment-name")?),
             "-h" | "--help" => return Err(USAGE.to_owned()),
@@ -45,6 +48,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         seed_atlas,
         environment_id,
         environment_name,
+        allow_insecure_plaintext_remote,
     })
 }
 
@@ -64,7 +68,8 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut config = DaemonConfig::new(&args.state_dir);
+    let mut config = DaemonConfig::new(&args.state_dir)
+        .with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
     if let Some(id) = args.environment_id {
         config.environment_id = Some(id);
     }
@@ -88,10 +93,18 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let bound = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_default();
+    let bound = match listener.local_addr() {
+        Ok(addr) => addr,
+        Err(error) => {
+            eprintln!("akortd: cannot read listener address: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(error) = daemon.check_plaintext_listener(bound) {
+        eprintln!("akortd: {error}");
+        daemon.shutdown();
+        return ExitCode::FAILURE;
+    }
     println!(
         "akortd ready environment={} epoch={} listen={bound}",
         daemon.environment_id(),

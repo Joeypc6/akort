@@ -39,10 +39,25 @@ impl AkortDaemon {
             .await
     }
 
-    pub async fn turn_boundary(&self, agent_id: &str) -> Result<Option<v1::Pin>, Status> {
-        let agent = agent_id.to_owned();
-        self.host_call(move |tx| scheduler::turn_boundary(tx, &agent))
+    /// Settles turn `turn_id` observed on pin `pin_generation`; stale turns or pins are rejected.
+    pub async fn turn_boundary(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+        pin_generation: u64,
+    ) -> Result<Option<v1::Pin>, Status> {
+        let (agent, turn) = (agent_id.to_owned(), turn_id.to_owned());
+        self.host_call(move |tx| scheduler::turn_boundary(tx, &agent, &turn, pin_generation))
             .await
+    }
+
+    /// The agent's active turn and current pin generation, as a turn-boundary observer must name them.
+    pub fn active_turn(&self, agent_id: &str) -> Option<(String, u64)> {
+        self.read(|state| {
+            let turn = state.internal.agents.get(agent_id)?.turn_id.clone();
+            let generation = state.get::<v1::Pin>(agent_id)?.generation;
+            Some((turn, generation))
+        })
     }
 
     pub async fn advance_congestion_window(&self, account_key: &str) -> Result<u32, Status> {

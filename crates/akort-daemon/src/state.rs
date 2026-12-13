@@ -213,9 +213,18 @@ pub struct InternalState {
     /// Unresolved remote inference reservations keyed by their reservation intent key.
     #[serde(default)]
     pub inference_reservations: BTreeMap<String, InferenceReservation>,
-    /// Handoff ID to the destination environment that acknowledged the prepared transfer.
+    /// Handoff ID to the destination acknowledgment of one exact preparation.
     #[serde(default)]
-    pub transfer_acks: BTreeMap<String, String>,
+    pub transfer_acknowledgments: BTreeMap<String, TransferAck>,
+}
+
+/// A destination's acceptance of one preparation of a handoff; a re-prepare needs a fresh one.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferAck {
+    pub destination_environment_id: String,
+    pub preparation_revision: u64,
+    pub checkpoint_id: String,
+    pub handoff_fence: u64,
 }
 
 /// Who may consume a staged batch, fixed when its first chunk is admitted.

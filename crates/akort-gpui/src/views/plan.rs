@@ -252,15 +252,11 @@ fn render_canvas(
         .clamp(184.0, 232.0);
     let positions = dag_positions(&nodes, canvas_w, canvas_h, card_w);
 
-    type EdgeSegment = ((f32, f32), (f32, f32), Token);
-    let mut edge_segments: Vec<EdgeSegment> = Vec::new();
+    type EdgeCurve = ([(f32, f32); 4], Token);
+    let mut edge_curves: Vec<EdgeCurve> = Vec::new();
     for (from_id, to_id, status) in DAG_EDGES {
-        if let (Some(&(fx, fy)), Some(&(tx, ty))) = (positions.get(from_id), positions.get(to_id)) {
-            edge_segments.push((
-                (fx + card_w, fy + CARD_H / 2.0),
-                (tx, ty + CARD_H / 2.0),
-                status.color(),
-            ));
+        if let Some(curve) = dag_edge_curve(from_id, to_id, &positions, card_w) {
+            edge_curves.push((curve, status.color()));
         }
     }
 
@@ -269,8 +265,7 @@ fn render_canvas(
         move |bounds, (), window, _| {
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
-            for (a, b, color) in &edge_segments {
-                let [p0, p1, p2, p3] = edge_curve(*a, *b);
+            for ([p0, p1, p2, p3], color) in &edge_curves {
                 let mut builder = PathBuilder::stroke(px(1.5));
                 builder.move_to(point(px(ox + p0.0), px(oy + p0.1)));
                 builder.cubic_bezier_to(
@@ -1502,45 +1497,61 @@ fn dag_positions<'a>(
     canvas_h: f32,
     card_w: f32,
 ) -> HashMap<&'a str, (f32, f32)> {
-    let mut cols: [Vec<&str>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for node in nodes {
-        let col = match node.id.as_str() {
-            NODE_POSITION_EVENT | NODE_REFRESH_INTERVAL => 0,
-            NODE_MAP_VIEW | NODE_LOCATION_STREAM => 1,
-            NODE_MOBILE_BUNDLE | NODE_FALLBACK_MARKER => 2,
-            _ => 3,
-        };
-        cols[col].push(node.id.as_str());
-    }
-    cols[0].sort_by_key(|id| usize::from(*id != NODE_POSITION_EVENT));
-    cols[1].sort_by_key(|id| usize::from(*id != NODE_MAP_VIEW));
-    cols[2].sort_by_key(|id| usize::from(*id != NODE_MOBILE_BUNDLE));
-    cols[3].sort_by_key(|id| usize::from(*id != NODE_ROUTE_REPLAY));
-
     let col_pitch = ((canvas_w - 2.0 * CANVAS_PAD_X - card_w) / 3.0)
         .floor()
         .max(card_w + 16.0);
-    let usable_h = (canvas_h - 56.0).max(2.0 * CARD_H + 64.0);
-    let free_two = (usable_h - 2.0 * CARD_H).max(48.0);
-    let row0_y = (free_two * 0.28).round();
-    let row1_y = (row0_y + CARD_H + free_two * 0.44).round();
-    let center_y = ((usable_h - CARD_H) * 0.48).round();
+    let usable_h = (canvas_h - 32.0).max(3.0 * CARD_H + 56.0);
+    let row_gap = ((usable_h - 3.0 * CARD_H) / 2.0).clamp(28.0, 56.0);
+    let total_h = 3.0 * CARD_H + 2.0 * row_gap;
+    let top_y = ((canvas_h - total_h) * 0.44).max(16.0).round();
+    let row_y = |row: usize| (top_y + row as f32 * (CARD_H + row_gap)).round();
 
     let mut map = HashMap::new();
-    for (col_idx, col_nodes) in cols.iter().enumerate() {
-        let x = CANVAS_PAD_X + col_idx as f32 * col_pitch;
-        for (row_idx, &id) in col_nodes.iter().enumerate() {
-            let y = if col_nodes.len() == 1 {
-                center_y
-            } else if row_idx == 0 {
-                row0_y
-            } else {
-                row1_y + (row_idx - 1) as f32 * (CARD_H + 18.0)
-            };
-            map.insert(id, (x, y));
-        }
+    let mut extra_row = 1usize;
+    for node in nodes {
+        let (col, row) = match node.id.as_str() {
+            NODE_POSITION_EVENT => (0, 0),
+            NODE_REFRESH_INTERVAL => (0, 1),
+            NODE_MAP_VIEW => (1, 0),
+            NODE_LOCATION_STREAM => (1, 1),
+            NODE_FALLBACK_MARKER => (2, 1),
+            NODE_MOBILE_BUNDLE => (2, 2),
+            NODE_ROUTE_REPLAY => (3, 0),
+            _ => {
+                let r = extra_row;
+                extra_row += 1;
+                (3, r)
+            }
+        };
+        let x = CANVAS_PAD_X + col as f32 * col_pitch;
+        map.insert(node.id.as_str(), (x, row_y(row)));
     }
     map
+}
+
+fn dag_edge_curve(
+    from_id: &str,
+    to_id: &str,
+    positions: &HashMap<&str, (f32, f32)>,
+    card_w: f32,
+) -> Option<[(f32, f32); 4]> {
+    let &(fx, fy) = positions.get(from_id)?;
+    let &(tx, ty) = positions.get(to_id)?;
+    let x0 = fx + card_w;
+    let x3 = tx;
+
+    if from_id == NODE_REFRESH_INTERVAL && to_id == NODE_FALLBACK_MARKER {
+        let y_end = fy + CARD_H * 0.78;
+        let blocker_bottom = positions
+            .iter()
+            .filter(|&(&id, &(bx, _))| id != from_id && id != to_id && bx + card_w > x0 && bx < x3)
+            .map(|(_, &(_, by))| by + CARD_H)
+            .fold(fy + CARD_H, f32::max);
+        let y_ctrl = y_end + ((blocker_bottom + 18.0 - y_end) / 0.42).max(76.0);
+        return Some([(x0, y_end), (x0, y_ctrl), (x3, y_ctrl), (x3, y_end)]);
+    }
+
+    Some(edge_curve((x0, fy + CARD_H / 2.0), (x3, ty + CARD_H / 2.0)))
 }
 
 struct DagCardMeta {
@@ -1790,5 +1801,75 @@ fn disposition_label(disposition: v1::TriageDisposition) -> &'static str {
         v1::TriageDisposition::BoundLane => "Bound lane",
         v1::TriageDisposition::Deferred => "Deferred",
         v1::TriageDisposition::HotfixSpawned => "Hotfix spawned",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_cubic(curve: [(f32, f32); 4], t: f32) -> (f32, f32) {
+        let u = 1.0 - t;
+        let x = u * u * u * curve[0].0
+            + 3.0 * u * u * t * curve[1].0
+            + 3.0 * u * t * t * curve[2].0
+            + t * t * t * curve[3].0;
+        let y = u * u * u * curve[0].1
+            + 3.0 * u * u * t * curve[1].1
+            + 3.0 * u * t * t * curve[2].1
+            + t * t * t * curve[3].1;
+        (x, y)
+    }
+
+    #[test]
+    fn dag_edges_never_pass_behind_intervening_cards() {
+        let node_ids = [
+            NODE_POSITION_EVENT,
+            NODE_REFRESH_INTERVAL,
+            NODE_MAP_VIEW,
+            NODE_LOCATION_STREAM,
+            NODE_FALLBACK_MARKER,
+            NODE_MOBILE_BUNDLE,
+            NODE_ROUTE_REPLAY,
+        ];
+        let owned: Vec<v1::PlanNode> = node_ids
+            .iter()
+            .map(|id| v1::PlanNode {
+                id: (*id).to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let refs: Vec<&v1::PlanNode> = owned.iter().collect();
+
+        for (canvas_w, canvas_h) in [(820.0, 460.0), (1120.0, 620.0), (1560.0, 820.0)] {
+            let card_w = ((canvas_w - 2.0 * CANVAS_PAD_X - 3.0 * CANVAS_COL_GAP) / 4.0)
+                .floor()
+                .clamp(184.0, 232.0);
+            let positions = dag_positions(&refs, canvas_w, canvas_h, card_w);
+
+            for (from_id, to_id, _) in DAG_EDGES {
+                let curve = dag_edge_curve(from_id, to_id, &positions, card_w)
+                    .expect("edge curve should exist for every DAG edge");
+                for step in 1..50 {
+                    let t = step as f32 / 50.0;
+                    let (px_x, px_y) = eval_cubic(curve, t);
+                    for (&card_id, &(cx, cy)) in &positions {
+                        if card_id == from_id || card_id == to_id {
+                            continue;
+                        }
+                        let hits = px_x >= cx - 2.0
+                            && px_x <= cx + card_w + 2.0
+                            && px_y >= cy - 2.0
+                            && px_y <= cy + CARD_H + 2.0;
+                        assert!(
+                            !hits,
+                            "edge {from_id} -> {to_id} at t={t:.2} ({px_x:.1},{px_y:.1}) intersects {card_id} ({cx:.1}..{:.1}, {cy:.1}..{:.1}) on {canvas_w}x{canvas_h}",
+                            cx + card_w,
+                            cy + CARD_H
+                        );
+                    }
+                }
+            }
+        }
     }
 }

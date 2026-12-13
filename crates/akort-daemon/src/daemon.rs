@@ -21,6 +21,8 @@ pub struct DaemonConfig {
     pub seed_atlas: bool,
     pub clock: Arc<dyn Clock>,
     pub trusted_local_device: Option<String>,
+    /// Explicit opt-in to serve plaintext gRPC on a non-loopback address (credentials cross the wire unencrypted).
+    pub allow_insecure_plaintext_remote: bool,
 }
 
 impl DaemonConfig {
@@ -32,11 +34,17 @@ impl DaemonConfig {
             seed_atlas: false,
             clock: Arc::new(SystemClock),
             trusted_local_device: Some("desktop-local".to_owned()),
+            allow_insecure_plaintext_remote: false,
         }
     }
 
     pub fn with_trusted_local_device(mut self, device: Option<String>) -> Self {
         self.trusted_local_device = device;
+        self
+    }
+
+    pub fn with_insecure_plaintext_remote(mut self, allow: bool) -> Self {
+        self.allow_insecure_plaintext_remote = allow;
         self
     }
 
@@ -92,6 +100,20 @@ pub trait Command: Message + Clone + Send + Sync + 'static {
     const METHOD: &'static str;
     fn identity(&self, env: &str) -> Result<CommandIdentity, Status>;
     fn decide(tx: &mut Tx, request: &Self) -> Decision;
+    /// Canonical bytes persisted in the receipt ledger and compared on idempotent replay.
+    fn ledger_bytes(&self) -> Vec<u8> {
+        self.encode_to_vec()
+    }
+}
+
+/// Swaps a device's secret key for its verifier fingerprint so the ledger never holds the secret.
+fn redact_identity(identity: &mut Option<v1::DeviceIdentity>) {
+    if let Some(identity) = identity.as_mut().filter(|i| !i.public_key.is_empty()) {
+        identity.public_key = format!(
+            "sha256:{}",
+            credential_digest(&identity.device_id, &identity.public_key)
+        );
+    }
 }
 
 fn meta_identity(meta: Option<&v1::CommandMeta>, env: &str) -> Result<CommandIdentity, Status> {
@@ -120,7 +142,7 @@ fn not_served<R>(_tx: &mut Tx, _request: &R) -> Decision {
 }
 
 macro_rules! commands {
-    ($($ty:ident => $decide:path;)*) => {
+    ($($ty:ident => $decide:path $(, redact $secret:ident)?;)*) => {
         $(
             impl Command for v1::$ty {
                 const METHOD: &'static str = stringify!($ty);
@@ -130,6 +152,11 @@ macro_rules! commands {
                 fn decide(tx: &mut Tx, request: &Self) -> Decision {
                     $decide(tx, request)
                 }
+                $(fn ledger_bytes(&self) -> Vec<u8> {
+                    let mut redacted = self.clone();
+                    redact_identity(&mut redacted.$secret);
+                    redacted.encode_to_vec()
+                })?
             }
         )*
     };
@@ -199,8 +226,8 @@ commands! {
     UpdateRoleRequest => not_served;
     SetMcpServerRequest => not_served;
 
-    BeginPairingRequest => remote::begin_pairing;
-    PairDeviceRequest => remote::pair_device;
+    BeginPairingRequest => remote::begin_pairing, redact identity;
+    PairDeviceRequest => remote::pair_device, redact identity;
     RevokeDeviceRequest => remote::revoke_device;
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
@@ -241,20 +268,27 @@ pub struct AkortDaemon {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
     trusted_local_device: Option<String>,
+    allow_insecure_plaintext_remote: bool,
 }
 
-/// SHA-256 hex digest under which a device credential is stored; the secret itself never persists.
-pub fn credential_digest(credential: &str) -> String {
+/// Verifier stored for a paired device: hex `SHA-256("akort-auth-v1:" || device_id || ":" || credential)`.
+pub fn credential_digest(device_id: &str, credential: &str) -> String {
     use sha2::Digest;
-    sha2::Sha256::digest(credential.as_bytes())
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"akort-auth-v1:");
+    hasher.update(device_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(credential.as_bytes());
+    hasher
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
 
-fn credential_matches(stored_digest: &str, presented: &str) -> bool {
+fn credential_matches(stored_digest: &str, device_id: &str, presented: &str) -> bool {
     use subtle::ConstantTimeEq;
-    let presented = credential_digest(presented);
+    let presented = credential_digest(device_id, presented);
     stored_digest.len() == presented.len()
         && bool::from(stored_digest.as_bytes().ct_eq(presented.as_bytes()))
 }
@@ -292,11 +326,20 @@ impl AkortDaemon {
             store,
             clock: config.clock,
             trusted_local_device: config.trusted_local_device,
+            allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
         }))
     }
 
     pub fn trusted_local_device(&self) -> Option<&str> {
         self.trusted_local_device.as_deref()
+    }
+
+    /// Plaintext listeners stay on loopback unless the operator explicitly opted in.
+    pub fn check_plaintext_listener(&self, addr: std::net::SocketAddr) -> Result<(), DaemonError> {
+        if addr.ip().to_canonical().is_loopback() || self.allow_insecure_plaintext_remote {
+            return Ok(());
+        }
+        Err(DaemonError::InsecureListener(addr))
     }
 
     pub fn is_device_revoked(&self, device_id: &str) -> bool {
@@ -346,7 +389,7 @@ impl AkortDaemon {
         };
         let presented = credential_header
             .ok_or_else(|| Status::unauthenticated("device credential required"))?;
-        if !credential_matches(&stored, presented) {
+        if !credential_matches(&stored, device_id, presented) {
             return Err(Status::unauthenticated("device credential rejected"));
         }
         if device.revoked {
@@ -422,7 +465,7 @@ impl AkortDaemon {
             device: actor.device.clone(),
             request_id: identity.request_id,
             target: Some(identity.target),
-            request: request.encode_to_vec(),
+            request: request.ledger_bytes(),
         };
         let receipt = self
             .store

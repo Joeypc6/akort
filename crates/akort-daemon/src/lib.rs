@@ -63,12 +63,13 @@ pub async fn serve(
     serve_with_shutdown(listener, daemon, std::future::pending()).await
 }
 
-/// Serves until `shutdown` resolves, then drains in-flight calls; the writer keeps committed state.
+/// Serves until `shutdown` resolves, then drains in-flight calls; refuses unapproved non-loopback plaintext.
 pub async fn serve_with_shutdown(
     listener: tokio::net::TcpListener,
     daemon: Arc<AkortDaemon>,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), DaemonError> {
+    daemon.check_plaintext_listener(listener.local_addr()?)?;
     let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
     router(daemon)
         .serve_with_incoming_shutdown(incoming, shutdown)

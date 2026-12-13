@@ -422,8 +422,7 @@ async fn tier1_tier2_and_three_failback_modes() {
         "codex",
         "no mid-turn migration"
     );
-    let moved = daemon
-        .turn_boundary(&c)
+    let moved = end_turn(&daemon, &c)
         .await
         .expect("boundary")
         .expect("moved");
@@ -432,7 +431,7 @@ async fn tier1_tier2_and_three_failback_modes() {
         ("claude".into(), ids::ACCOUNT_CLAUDE_MAX.into(), 3)
     );
     assert!(
-        daemon.turn_boundary(&c).await.expect("boundary").is_none(),
+        end_turn(&daemon, &c).await.expect("boundary").is_none(),
         "moves once"
     );
 
@@ -571,7 +570,7 @@ async fn account_drain_and_disconnect_lifecycle() {
             .collect()
     });
     for agent in &north_agents {
-        daemon.turn_boundary(agent).await.expect("turn boundary");
+        end_turn(&daemon, agent).await.expect("turn boundary");
     }
 
     let force_key = rid();
@@ -686,8 +685,7 @@ async fn manual_failback_and_force_drain_require_reconciled_turn_boundary() {
     assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_NORTH);
 
     assert_eq!(
-        daemon
-            .turn_boundary(&agent)
+        end_turn(&daemon, &agent)
             .await
             .expect_err("no boundary while the overlay is open")
             .message(),
@@ -712,7 +710,7 @@ async fn manual_failback_and_force_drain_require_reconciled_turn_boundary() {
     assert_rejected(&mid_turn, v1::IssueCode::OwnershipUncertain);
     assert_eq!(pin(&daemon, &agent).generation, fallback_pin.generation);
 
-    daemon.turn_boundary(&agent).await.expect("turn boundary");
+    end_turn(&daemon, &agent).await.expect("turn boundary");
     let manual = daemon
         .submit(
             &owner(),
@@ -792,4 +790,92 @@ async fn keep_pins_disconnect_waits_for_both_pins_and_in_flight_reservations() {
         ),
         "disconnects once both pins and in-flight reservations reach 0"
     );
+}
+
+#[tokio::test]
+async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_current_turn() {
+    use akort_daemon::server::AkortService;
+    use akort_daemon::v1::tree_service_server::TreeService;
+    let dir = TestDir::new("stale-boundary");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+    install_probe_policy(&daemon).await;
+    set_failback(&daemon, v1::FailbackPolicy::FailbackManual).await;
+
+    let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    let (first_turn, first_generation) = daemon.active_turn(&agent).expect("turn 1");
+    cool(&daemon, &clock, &agent).await;
+    cool(&daemon, &clock, &agent).await;
+    let fallback_pin = pin(&daemon, &agent);
+    assert_ne!(fallback_pin.generation, first_generation);
+    clock.advance(Duration::seconds(120));
+    daemon
+        .report_green(ids::ACCOUNT_CLAUDE_MAX)
+        .await
+        .expect("primary green");
+
+    let settled = || daemon.read(|s| s.internal.agents.get(&agent).map(|m| m.turn_settled));
+    let failback = || {
+        let request = v1::FailbackRequest {
+            meta: meta(entity(&agent), 0),
+            pin_generation: fallback_pin.generation,
+        };
+        let daemon = daemon.clone();
+        async move { daemon.submit(&owner(), request).await.expect("failback") }
+    };
+    let force_drain = || {
+        let request = v1::SetAccountStatusRequest {
+            harness_id: ids::HARNESS_CODEX.into(),
+            account_id: ids::ACCOUNT_NORTH.into(),
+            status: Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+            drain_policy: Some(v1::AccountDrainPolicy::AccountDrainForceMigratePins as i32),
+            idempotency_key: rid(),
+        };
+        let daemon = daemon.clone();
+        async move { daemon.submit(&owner(), request).await.expect("force") }
+    };
+
+    // A boundary observed on the pre-rollover pin is stale even for the same turn.
+    let stale_pin = daemon
+        .turn_boundary(&agent, &first_turn, first_generation)
+        .await
+        .expect_err("stale pin generation");
+    assert_eq!(stale_pin.message(), "ISSUE_CODE_STALE_TURN");
+    assert_eq!(settled(), Some(false));
+
+    // Turn N starts (recovery continuation); the delayed end of turn N-1 cannot settle it.
+    daemon
+        .recovery_pause("rec-stale-boundary", vec![agent.clone()])
+        .await
+        .expect("recovery pause");
+    AkortService::new(daemon.clone())
+        .resume_all(tonic::Request::new(v1::ResumeAllRequest {
+            recovery_id: "rec-stale-boundary".into(),
+            lead_ids: vec![agent.clone()],
+            idempotency_key: rid(),
+        }))
+        .await
+        .expect("resume all");
+    let (second_turn, generation) = daemon.active_turn(&agent).expect("turn 2");
+    assert_ne!(second_turn, first_turn, "a continuation starts a new turn");
+    assert_eq!(generation, fallback_pin.generation);
+
+    let delayed = daemon
+        .turn_boundary(&agent, &first_turn, fallback_pin.generation)
+        .await
+        .expect_err("delayed boundary of turn N-1");
+    assert_eq!(delayed.message(), "ISSUE_CODE_STALE_TURN");
+    assert_eq!(settled(), Some(false));
+    assert_rejected(&failback().await, v1::IssueCode::OwnershipUncertain);
+    assert_rejected(&force_drain().await, v1::IssueCode::OwnershipUncertain);
+    assert_eq!(pin(&daemon, &agent), fallback_pin);
+
+    // The boundary of turn N on the current pin settles it and authorizes manual failback.
+    daemon
+        .turn_boundary(&agent, &second_turn, fallback_pin.generation)
+        .await
+        .expect("current boundary");
+    assert_eq!(settled(), Some(true));
+    assert_accepted(&failback().await);
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
 }

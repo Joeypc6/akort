@@ -437,6 +437,15 @@ fn turn_reconciled(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Reject
     Ok(!pending_slot)
 }
 
+/// Starts a fresh turn so boundaries observed for an earlier turn can no longer settle it.
+pub(crate) fn begin_turn(tx: &mut Tx, agent_id: &str) {
+    let turn_id = tx.next_id(&format!("turn-{agent_id}"));
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.turn_id = turn_id;
+        meta.turn_settled = false;
+    }
+}
+
 /// A manual migration point: the turn ended affirmatively and nothing it started is still open.
 fn turn_safe(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
     let settled = tx
@@ -562,10 +571,6 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         execution_environment_id: exec_env,
     };
     let result = agent.r#ref.clone();
-    tx.put(agent);
-    parent.child_count += 1;
-    bump(&mut parent.r#ref);
-    tx.put(parent);
     tx.internal().agent_ordinal += 1;
     let ordinal = tx.internal_ref().agent_ordinal;
     tx.internal().agents.insert(
@@ -580,6 +585,10 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             ..Default::default()
         },
     );
+    tx.put(agent);
+    parent.child_count += 1;
+    bump(&mut parent.r#ref);
+    tx.put(parent);
     if let Some((_, route, account)) = chosen {
         install_pin(
             tx,
@@ -970,9 +979,12 @@ fn move_to_primary(
 }
 
 /// Records that the agent's current turn ended, then applies a pending next-turn failback.
+/// Records the end of `turn_id` observed on pin `pin_generation`; a delayed observation of any other turn or pin is stale.
 pub(crate) fn turn_boundary(
     tx: &mut Tx,
     agent_id: &str,
+    turn_id: &str,
+    pin_generation: u64,
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
     let meta = tx
         .internal_ref()
@@ -980,6 +992,10 @@ pub(crate) fn turn_boundary(
         .get(agent_id)
         .cloned()
         .ok_or_else(not_found)?;
+    let generation = tx.get::<v1::Pin>(agent_id).map(|pin| pin.generation);
+    if turn_id.is_empty() || meta.turn_id != turn_id || generation != Some(pin_generation) {
+        return Err(issue(IssueCode::StaleTurn));
+    }
     if !turn_reconciled(tx, agent_id)? {
         return Err(issue(IssueCode::OwnershipUncertain));
     }
@@ -1533,9 +1549,9 @@ fn decide_lead(tx: &mut Tx, recovery_id: &str, lead_id: &str) -> v1::RecoveryLea
             ),
             None => {
                 set_agent_state(tx, lead_id, AgentState::Running);
+                begin_turn(tx, lead_id);
                 if let Some(meta) = tx.internal().agents.get_mut(lead_id) {
                     meta.recovery_paused = false;
-                    meta.turn_settled = false;
                 }
                 tx.enqueue(
                     format!("resume:{recovery_id}:{lead_id}"),

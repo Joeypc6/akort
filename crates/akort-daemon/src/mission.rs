@@ -161,7 +161,6 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
         execution_environment_id: tx.env.to_owned(),
         ..Default::default()
     };
-    tx.put(root);
     let env = tx.env.to_owned();
     tx.internal().agents.insert(
         root_id.clone(),
@@ -171,6 +170,7 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
             ..Default::default()
         },
     );
+    tx.put(root);
     tx.internal().missions.insert(
         mission_id.clone(),
         MissionMeta {
@@ -208,16 +208,47 @@ pub(crate) fn archive_mission(tx: &mut Tx, request: &v1::ArchiveMissionRequest) 
     Ok(Accepted::completed(rev, result))
 }
 
+fn non_empty(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|v| !v.is_empty())
+}
+
+/// The one agent a thread-addressed command targets; an agent and thread that disagree are rejected.
 fn thread_agent(tx: &Tx, target: &v1::Target) -> Result<v1::Agent, crate::error::Rejection> {
-    if let Some(agent_id) = target.entity_id.as_ref().filter(|id| !id.is_empty()) {
-        return tx.get::<v1::Agent>(agent_id).cloned().ok_or_else(not_found);
+    let thread_id = non_empty(&target.thread_id);
+    let agent = match non_empty(&target.entity_id) {
+        Some(agent_id) => tx
+            .get::<v1::Agent>(agent_id)
+            .cloned()
+            .ok_or_else(not_found)?,
+        None => tx
+            .rows::<v1::Agent>()
+            .values()
+            .find(|agent| Some(agent.thread_id.as_str()) == thread_id)
+            .cloned()
+            .ok_or_else(|| {
+                if thread_id.is_some() {
+                    not_found()
+                } else {
+                    invalid()
+                }
+            })?,
+    };
+    if thread_id.is_some_and(|thread| thread != agent.thread_id) {
+        return Err(invalid());
     }
-    let thread_id = required(target.thread_id.as_ref())?;
-    tx.rows::<v1::Agent>()
-        .values()
-        .find(|agent| agent.thread_id == thread_id)
-        .cloned()
-        .ok_or_else(not_found)
+    Ok(agent)
+}
+
+/// A staged message reference must be a sealed `MessageBody` batch this principal staged for `consumer`.
+fn verify_staged_message(
+    tx: &Tx,
+    message: &v1::Ref,
+    consumer: &v1::Target,
+) -> Result<(), crate::error::Rejection> {
+    if message.kind == crate::staging::STAGED_BATCH_KIND {
+        crate::staging::read_sealed(tx, message, v1::StagePurpose::MessageBody, consumer)?;
+    }
+    Ok(())
 }
 
 const MAX_INLINE_EXCERPT: usize = 64 * 1024;
@@ -298,7 +329,9 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
 
 pub(crate) fn queue(tx: &mut Tx, request: &v1::QueueRequest) -> Decision {
     let message = request.message_ref.clone().ok_or_else(invalid)?;
-    let agent = thread_agent(tx, target(&request.meta)?)?;
+    let consumer = target(&request.meta)?;
+    let agent = thread_agent(tx, consumer)?;
+    verify_staged_message(tx, &message, consumer)?;
     let id = tx.next_id("queue");
     let order_key = format!("{:012}", tx.internal_ref().sequence);
     let item = v1::QueueItem {
@@ -322,11 +355,18 @@ pub(crate) fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decisio
         .cloned()
         .ok_or_else(not_found)?;
     expect_revision(&request.meta, revision(&item.r#ref))?;
+    let consumer = target(&request.meta)?;
+    let entity_ok = non_empty(&consumer.entity_id).is_none_or(|id| id == request.item_id);
+    let thread_ok = non_empty(&consumer.thread_id).is_none_or(|thread| thread == item.thread_id);
+    if !entity_ok || !thread_ok {
+        return Err(invalid());
+    }
     if item.claim_id.is_some() {
         return Err(issue(IssueCode::StaleTurn));
     }
     match request.edit.as_ref().ok_or_else(invalid)? {
         Edit::ReplaceMessageRef(message) => {
+            verify_staged_message(tx, message, consumer)?;
             item.message_ref = Some(message.clone());
         }
         Edit::SetHeld(held) => item.held = *held,
@@ -586,10 +626,10 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
         return Err(issue(IssueCode::GateBlocked));
     }
     let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
+    scheduler::begin_turn(tx, &agent_id);
     if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
         meta.explicit_stop = false;
         meta.recovery_paused = false;
-        meta.turn_settled = false;
     }
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(rev, agent.r#ref))
