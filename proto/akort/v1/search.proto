@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+service SearchService {
+  rpc Search(SearchRequest) returns (SearchResponse);
+}
+
+enum SearchKind {
+  SEARCH_KIND_MISSION = 0;
+  SEARCH_KIND_AGENT = 1;
+  SEARCH_KIND_REQUEST = 2;
+  SEARCH_KIND_PR = 3;
+  SEARCH_KIND_SETTING = 4;
+  SEARCH_KIND_STAGE = 5;
+  SEARCH_KIND_COMMAND = 6;
+  SEARCH_KIND_HARNESS = 7;
+  SEARCH_KIND_MODEL = 8;
+  SEARCH_KIND_POOL = 9;
+  SEARCH_KIND_ACCOUNT = 10;
+}
+
+message SearchHit {
+  Ref ref = 1;
+  optional SearchKind kind = 2;
+  string label = 3;
+  string breadcrumb = 4;
+  string host_id = 5;
+  optional string role_key = 6;
+  optional AgentState state = 7;
+  optional string shortcut_key = 8;
+  google.protobuf.Timestamp stale_since = 9;
+}
+
+// Client-side ⌘K scope prefixes (>, @, #, /, ~) resolve to kinds; empty kinds searches every kind.
+message SearchRequest {
+  Window window = 1;
+  string query = 2;
+  repeated SearchKind kinds = 3;
+  Target context = 4;
+}
+
+message SearchResponse {
+  repeated SearchHit rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}

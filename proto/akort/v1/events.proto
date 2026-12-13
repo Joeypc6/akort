@@ -1,0 +1,118 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "akort/v1/environment.proto";
+import "akort/v1/mission.proto";
+import "akort/v1/plan.proto";
+import "akort/v1/routing.proto";
+import "akort/v1/tree.proto";
+import "google/protobuf/timestamp.proto";
+
+service EventStreamService {
+  rpc SyncEvents(stream ClientFrame) returns (stream ServerFrame);
+}
+
+message ClientFrame {
+  oneof frame {
+    SubscribeRequest subscribe = 1;
+    AckFrame ack = 2;
+    Close close = 3;
+  }
+}
+
+message Close {
+  string interest_id = 1;
+  uint64 generation = 2;
+}
+
+message SubscribeRequest {
+  string interest_id = 1;
+  uint64 generation = 2;
+  Target target = 3;
+  string collection = 4;
+  string filter = 5;
+  optional uint64 after_cursor = 6;
+  optional string stream_epoch = 7;
+}
+
+message ServerFrame {
+  oneof frame {
+    SubscribeReady ready = 1;
+    DeltaFrame delta = 2;
+    GapFrame gap = 3;
+    CaughtUpFrame caught_up = 4;
+    MetricBatch metrics = 5;
+  }
+}
+
+message SubscribeReady {
+  string interest_id = 1;
+  uint64 generation = 2;
+  uint64 snapshot_cursor = 3;
+}
+
+message DeltaFrame {
+  uint64 cursor = 1;
+  string interest_id = 2;
+  uint64 generation = 3;
+  Event event = 4;
+}
+
+// Missing coverage is the half-open interval (from_cursor, to_cursor].
+message GapFrame {
+  string interest_id = 1;
+  uint64 generation = 2;
+  uint64 from_cursor = 3;
+  uint64 to_cursor = 4;
+  string reason = 5;
+}
+
+message CaughtUpFrame {
+  string interest_id = 1;
+  uint64 generation = 2;
+  uint64 cursor = 3;
+}
+
+message AckFrame {
+  uint64 cursor = 1;
+  string interest_id = 2;
+  uint64 generation = 3;
+}
+
+message Metric {
+  string key = 1;
+  double value = 2;
+  string unit = 3;
+}
+
+// Metrics never certify progress for any interest.
+message MetricBatch {
+  google.protobuf.Timestamp sampled_at = 1;
+  repeated Metric metrics = 2;
+}
+
+message Event {
+  string event_id = 1;
+  optional string client_request_id = 2;
+  oneof change {
+    Agent agent = 3;
+    Mission mission = 4;
+    Wave wave = 5;
+    QueueItem queue_item = 6;
+    TranscriptItem transcript_item = 7;
+    OwnerRequest owner_request = 8;
+    PlanNode plan_node = 9;
+    Finding finding = 10;
+    Pin pin = 11;
+    Account account = 12;
+    RouteEvent route_event = 13;
+    Environment environment = 14;
+    Receipt receipt = 15;
+    RecoveryBatch recovery_batch = 16;
+    RecoveryLeadEntry recovery_lead = 17;
+    Ref deleted = 18;
+    Ref invalidated = 19;
+  }
+}

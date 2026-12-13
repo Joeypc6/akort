@@ -1,0 +1,225 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+service PrService {
+  rpc ListPrs(ListPrsRequest) returns (ListPrsResponse);
+  rpc ListPrChecks(ListPrChecksRequest) returns (ListPrChecksResponse);
+  rpc ListReviewGuide(ListReviewGuideRequest) returns (ListReviewGuideResponse);
+  rpc ListThreads(ListThreadsRequest) returns (ListThreadsResponse);
+  rpc ListChanges(ListChangesRequest) returns (ListChangesResponse);
+  rpc ListHunks(ListHunksRequest) returns (ListHunksResponse);
+
+  rpc LinkPr(LinkPrRequest) returns (Receipt);
+  rpc UnlinkPr(UnlinkPrRequest) returns (Receipt);
+  rpc WatchPr(WatchPrRequest) returns (Receipt);
+  rpc GenerateGuide(GenerateGuideRequest) returns (Receipt);
+  rpc Reply(ReplyRequest) returns (Receipt);
+  rpc ResolveThread(ResolveThreadRequest) returns (Receipt);
+  rpc ApprovePr(ApprovePrRequest) returns (Receipt);
+  rpc WithdrawMerge(WithdrawMergeRequest) returns (Receipt);
+}
+
+enum MergeQueueState {
+  MERGE_QUEUE_STATE_NOT_QUEUED = 0;
+  MERGE_QUEUE_STATE_QUEUED = 1;
+  MERGE_QUEUE_STATE_MERGING = 2;
+  MERGE_QUEUE_STATE_MERGED = 3;
+  MERGE_QUEUE_STATE_WITHDRAWN = 4;
+  MERGE_QUEUE_STATE_FAILED = 5;
+}
+
+enum CheckStatus {
+  CHECK_STATUS_PENDING = 0;
+  CHECK_STATUS_RUNNING = 1;
+  CHECK_STATUS_SUCCESS = 2;
+  CHECK_STATUS_FAILURE = 3;
+  CHECK_STATUS_SKIPPED = 4;
+  CHECK_STATUS_CANCELLED = 5;
+}
+
+enum FileChangeKind {
+  FILE_CHANGE_KIND_ADDED = 0;
+  FILE_CHANGE_KIND_MODIFIED = 1;
+  FILE_CHANGE_KIND_DELETED = 2;
+  FILE_CHANGE_KIND_RENAMED = 3;
+}
+
+message CodeQuote {
+  string repo_id = 1;
+  string sha = 2;
+  string path = 3;
+  uint32 start_line = 4;
+  uint32 end_line = 5;
+  Ref excerpt_ref = 6;
+}
+
+message PullRequest {
+  Ref ref = 1;
+  string forge_key = 2;
+  string repo_id = 3;
+  uint64 number = 4;
+  string lane_id = 5;
+  string base = 6;
+  string branch = 7;
+  string head_sha = 8;
+  Ref checks_ref = 9;
+  uint64 unresolved_count = 10;
+  optional MergeQueueState queue_state = 11;
+  Ref gate_ref = 12;
+}
+
+message PrCheck {
+  Ref ref = 1;
+  string pr_id = 2;
+  string name = 3;
+  optional CheckStatus status = 4;
+  string head_sha = 5;
+  Ref log_ref = 6;
+  google.protobuf.Timestamp completed_at = 7;
+}
+
+message GuideEntry {
+  Ref ref = 1;
+  string pr_id = 2;
+  uint64 ordinal = 3;
+  string title = 4;
+  string summary = 5;
+  CodeQuote quote = 6;
+}
+
+message ReviewThread {
+  Ref ref = 1;
+  string pr_id = 2;
+  CodeQuote quote = 3;
+  bool resolved = 4;
+  uint64 comment_count = 5;
+  Ref comments_ref = 6;
+}
+
+message ChangedFile {
+  Ref ref = 1;
+  string pr_id = 2;
+  string path = 3;
+  optional string old_path = 4;
+  optional FileChangeKind change = 5;
+  uint64 additions = 6;
+  uint64 deletions = 7;
+  uint64 hunk_count = 8;
+}
+
+message Hunk {
+  Ref ref = 1;
+  string file_id = 2;
+  uint64 ordinal = 3;
+  uint32 old_start = 4;
+  uint32 old_lines = 5;
+  uint32 new_start = 6;
+  uint32 new_lines = 7;
+  Ref body_ref = 8;
+}
+
+message ListPrsRequest {
+  Window window = 1;
+}
+message ListPrsResponse {
+  repeated PullRequest rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListPrChecksRequest {
+  Window window = 1;
+  string pr_id = 2;
+}
+message ListPrChecksResponse {
+  repeated PrCheck rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListReviewGuideRequest {
+  Window window = 1;
+  string pr_id = 2;
+}
+message ListReviewGuideResponse {
+  repeated GuideEntry rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListThreadsRequest {
+  Window window = 1;
+  string pr_id = 2;
+}
+message ListThreadsResponse {
+  repeated ReviewThread rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListChangesRequest {
+  Window window = 1;
+  string pr_id = 2;
+}
+message ListChangesResponse {
+  repeated ChangedFile rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListHunksRequest {
+  Window window = 1;
+  string file_id = 2;
+}
+message ListHunksResponse {
+  repeated Hunk rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message LinkPrRequest {
+  CommandMeta meta = 1;
+  string repo_id = 2;
+  uint64 number = 3;
+}
+
+message UnlinkPrRequest {
+  CommandMeta meta = 1;
+}
+
+message WatchPrRequest {
+  CommandMeta meta = 1;
+  bool enabled = 2;
+}
+
+message GenerateGuideRequest {
+  CommandMeta meta = 1;
+  string head_sha = 2;
+}
+
+message ReplyRequest {
+  CommandMeta meta = 1;
+  string thread_id = 2;
+  string head_sha = 3;
+  Ref message_ref = 4;
+}
+
+message ResolveThreadRequest {
+  CommandMeta meta = 1;
+  string thread_id = 2;
+  bool resolved = 3;
+}
+
+message ApprovePrRequest {
+  CommandMeta meta = 1;
+  string head_sha = 2;
+}
+
+message WithdrawMergeRequest {
+  CommandMeta meta = 1;
+  string head_sha = 2;
+}

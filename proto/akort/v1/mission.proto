@@ -1,0 +1,647 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+service MissionService {
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+  rpc ListImports(ListImportsRequest) returns (ListImportsResponse);
+  rpc ListImportItems(ListImportItemsRequest) returns (ListImportItemsResponse);
+  rpc ListMissions(ListMissionsRequest) returns (ListMissionsResponse);
+  rpc ListWaves(ListWavesRequest) returns (ListWavesResponse);
+  rpc ListTranscript(ListTranscriptRequest) returns (ListTranscriptResponse);
+  rpc ListMarkers(ListMarkersRequest) returns (ListMarkersResponse);
+  rpc ListQueue(ListQueueRequest) returns (ListQueueResponse);
+  rpc ListStages(ListStagesRequest) returns (ListStagesResponse);
+  rpc ListChecks(ListChecksRequest) returns (ListChecksResponse);
+  rpc ListTodos(ListTodosRequest) returns (ListTodosResponse);
+  rpc ListRequests(ListRequestsRequest) returns (ListRequestsResponse);
+  rpc ListBlockers(ListBlockersRequest) returns (ListBlockersResponse);
+  rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
+  rpc ListChunks(ListChunksRequest) returns (ListChunksResponse);
+
+  rpc StageBatch(StageBatchRequest) returns (Receipt);
+  rpc GetReceipt(ReceiptQuery) returns (ReceiptLookup);
+
+  rpc CreateProject(CreateProjectRequest) returns (Receipt);
+  rpc PreviewImport(PreviewImportRequest) returns (Receipt);
+  rpc StageImport(StageImportRequest) returns (Receipt);
+  rpc CommitImport(CommitImportRequest) returns (Receipt);
+  rpc CancelImport(CancelImportRequest) returns (Receipt);
+  rpc RemoveImport(RemoveImportRequest) returns (Receipt);
+  rpc CreateMission(CreateMissionRequest) returns (Receipt);
+  rpc ArchiveMission(ArchiveMissionRequest) returns (Receipt);
+  rpc Send(SendRequest) returns (Receipt);
+  rpc Queue(QueueRequest) returns (Receipt);
+  rpc EditQueue(EditQueueRequest) returns (Receipt);
+  rpc Steer(SteerRequest) returns (Receipt);
+  rpc AnswerRequest(AnswerRequestRequest) returns (Receipt);
+  rpc UpdateStage(UpdateStageRequest) returns (Receipt);
+  rpc UpdateTodo(UpdateTodoRequest) returns (Receipt);
+  rpc AskParent(AskParentRequest) returns (Receipt);
+  rpc Escalate(EscalateRequest) returns (Receipt);
+  rpc SetPermissions(SetPermissionsRequest) returns (Receipt);
+}
+
+enum StagePurpose {
+  STAGE_PURPOSE_MESSAGE_BODY = 0;
+  STAGE_PURPOSE_PLAN_COMPACT_SELECTION = 1;
+  STAGE_PURPOSE_REVIEW_VERDICT = 2;
+  STAGE_PURPOSE_FILE_GRANT_PATHS = 3;
+  STAGE_PURPOSE_FALLBACK_CHAIN = 4;
+  STAGE_PURPOSE_RUN_SELECTION = 5;
+  STAGE_PURPOSE_NODE_PATCH = 6;
+  STAGE_PURPOSE_CONFIG = 7;
+}
+
+enum ImportStatus {
+  IMPORT_STATUS_PREVIEWED = 0;
+  IMPORT_STATUS_STAGED = 1;
+  IMPORT_STATUS_COMMITTED = 2;
+  IMPORT_STATUS_CANCELLED = 3;
+  IMPORT_STATUS_REMOVED = 4;
+}
+
+enum DuplicatePolicy {
+  DUPLICATE_POLICY_SKIP = 0;
+  DUPLICATE_POLICY_REPLACE = 1;
+  DUPLICATE_POLICY_KEEP_BOTH = 2;
+}
+
+enum ImportItemDisposition {
+  IMPORT_ITEM_DISPOSITION_NEW = 0;
+  IMPORT_ITEM_DISPOSITION_DUPLICATE = 1;
+  IMPORT_ITEM_DISPOSITION_SKIPPED = 2;
+  IMPORT_ITEM_DISPOSITION_IMPORTED = 3;
+}
+
+enum RuntimeMode {
+  RUNTIME_MODE_APPROVAL_REQUIRED = 0;
+  RUNTIME_MODE_FULL_ACCESS = 1;
+}
+
+enum InteractionMode {
+  INTERACTION_MODE_DEFAULT = 0;
+  INTERACTION_MODE_PLAN = 1;
+}
+
+enum WorktreePolicy {
+  WORKTREE_POLICY_SHARED_CHECKOUT = 0;
+  WORKTREE_POLICY_ISOLATED_PER_LANE = 1;
+}
+
+enum PausePhase {
+  PAUSE_PHASE_LIVE = 0;
+  PAUSE_PHASE_PAUSE_PENDING = 1;
+  PAUSE_PHASE_PAUSED = 2;
+  PAUSE_PHASE_RESUMING = 3;
+}
+
+enum WaveRule {
+  WAVE_RULE_ALL = 0;
+  WAVE_RULE_ANY = 1;
+  WAVE_RULE_QUORUM = 2;
+}
+
+enum ToolOutcome {
+  TOOL_OUTCOME_PENDING = 0;
+  TOOL_OUTCOME_SUCCEEDED = 1;
+  TOOL_OUTCOME_FAILED = 2;
+  TOOL_OUTCOME_AMBIGUOUS = 3;
+}
+
+enum TodoState {
+  TODO_STATE_PENDING = 0;
+  TODO_STATE_IN_PROGRESS = 1;
+  TODO_STATE_DONE = 2;
+  TODO_STATE_BLOCKED = 3;
+  TODO_STATE_CANCELLED = 4;
+}
+
+enum TodoAction {
+  TODO_ACTION_START = 0;
+  TODO_ACTION_COMPLETE = 1;
+  TODO_ACTION_BLOCK = 2;
+  TODO_ACTION_UNBLOCK = 3;
+  TODO_ACTION_CANCEL = 4;
+  TODO_ACTION_REOPEN = 5;
+}
+
+enum RequestOrigin {
+  REQUEST_ORIGIN_OWNER_ESCALATION = 0;
+  REQUEST_ORIGIN_DIRECT_OWNER = 1;
+  REQUEST_ORIGIN_FAILED_CI = 2;
+}
+
+enum ApprovalKind {
+  APPROVAL_KIND_COMMAND = 0;
+  APPROVAL_KIND_TOOL = 1;
+}
+
+enum ApprovalDecision {
+  APPROVAL_DECISION_ALLOW_ONCE = 0;
+  APPROVAL_DECISION_ALLOW_SCOPE = 1;
+  APPROVAL_DECISION_DENY = 2;
+}
+
+enum SteerMethod {
+  STEER_METHOD_SEND_NOW = 0;
+  STEER_METHOD_SAFE_RESTART = 1;
+}
+
+enum PermissionScope {
+  PERMISSION_SCOPE_AGENT = 0;
+  PERMISSION_SCOPE_SUBTREE = 1;
+  PERMISSION_SCOPE_MISSION = 2;
+}
+
+message Project {
+  Ref ref = 1;
+  string name = 2;
+  Ref workspace_ref = 3;
+  google.protobuf.Timestamp created_at = 4;
+}
+
+message ImportManifest {
+  Ref ref = 1;
+  Ref source_ref = 2;
+  optional ImportStatus status = 3;
+  uint64 item_count = 4;
+  uint64 duplicate_count = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message ImportItem {
+  Ref ref = 1;
+  string manifest_id = 2;
+  string source_path = 3;
+  optional ImportItemDisposition disposition = 4;
+  Ref copy_ref = 5;
+}
+
+message AgentCounts {
+  uint64 running = 1;
+  uint64 waiting = 2;
+  uint64 needs_you = 3;
+  uint64 queued = 4;
+  uint64 done = 5;
+  uint64 failed = 6;
+  uint64 stopped = 7;
+}
+
+message Mission {
+  Ref ref = 1;
+  string project_id = 2;
+  string root_id = 3;
+  string title = 4;
+  Ref stage_ref = 5;
+  optional PausePhase pause_phase = 6;
+  AgentCounts counts = 7;
+  uint64 request_count = 8;
+  google.protobuf.Timestamp stale_since = 9;
+  bool archived = 10;
+}
+
+message Wave {
+  Ref ref = 1;
+  string parent_id = 2;
+  uint64 generation = 3;
+  optional WaveRule rule = 4;
+  Ref members_ref = 5;
+  uint64 finished_count = 6;
+  uint64 required_count = 7;
+  Receipt wake_receipt = 8;
+}
+
+message TextSegment {
+  string author_id = 1;
+  string text = 2;
+  Ref continuation_ref = 3;
+}
+
+message ToolSummary {
+  string tool_key = 1;
+  string summary = 2;
+  optional ToolOutcome outcome = 3;
+  Ref detail_ref = 4;
+}
+
+message SpawnNotice {
+  string child_agent_id = 1;
+  string role_key = 2;
+  string title = 3;
+}
+
+message ApprovalNotice {
+  string request_id = 1;
+  string summary = 2;
+}
+
+message MarkerNotice {
+  string marker_id = 1;
+  string label = 2;
+}
+
+message TranscriptItem {
+  Ref ref = 1;
+  string thread_id = 2;
+  string turn_id = 3;
+  string wave_id = 4;
+  uint64 ordinal = 5;
+  google.protobuf.Timestamp occurred_at = 6;
+  oneof body {
+    TextSegment text = 7;
+    ToolSummary tool = 8;
+    SpawnNotice spawn = 9;
+    ApprovalNotice approval = 10;
+    MarkerNotice marker = 11;
+    Ref evidence = 12;
+  }
+}
+
+message Marker {
+  Ref ref = 1;
+  string thread_id = 2;
+  string turn_id = 3;
+  uint64 ordinal = 4;
+  string label = 5;
+  google.protobuf.Timestamp occurred_at = 6;
+}
+
+message QueueItem {
+  Ref ref = 1;
+  string thread_id = 2;
+  string order_key = 3;
+  Ref message_ref = 4;
+  string origin_device = 5;
+  bool held = 6;
+  optional string claim_id = 7;
+}
+
+message StageCheck {
+  Ref ref = 1;
+  string stage_id = 2;
+  uint64 ordinal = 3;
+  string name = 4;
+  bool satisfied = 5;
+  Ref evidence_ref = 6;
+}
+
+message Todo {
+  Ref ref = 1;
+  string agent_id = 2;
+  uint64 ordinal = 3;
+  string title = 4;
+  optional TodoState state = 5;
+  optional string reason = 6;
+  optional string unblock_when = 7;
+}
+
+message DecisionOption {
+  string option_key = 1;
+  string label = 2;
+  bool recommended = 3;
+}
+
+message DecisionBody {
+  string question = 1;
+  repeated DecisionOption options = 2;
+}
+
+message EscalationBody {
+  string from_agent_id = 1;
+  string question = 2;
+  Ref context_ref = 3;
+}
+
+message GrantBody {
+  string repo_id = 1;
+  uint64 path_count = 2;
+  Ref paths_ref = 3;
+  string reason = 4;
+}
+
+message ApprovalBody {
+  optional ApprovalKind kind = 1;
+  string summary = 2;
+  Ref detail_ref = 3;
+}
+
+message FailedCiBody {
+  string pr_id = 1;
+  string check_name = 2;
+  string head_sha = 3;
+  Ref log_ref = 4;
+}
+
+message RequestAnswer {
+  oneof answer {
+    string option_key = 1;
+    Ref custom_ref = 2;
+    ApprovalDecision approval = 3;
+  }
+}
+
+message RequestResolution {
+  string actor_id = 1;
+  string device_id = 2;
+  google.protobuf.Timestamp resolved_at = 3;
+  RequestAnswer answer = 4;
+}
+
+message OwnerRequest {
+  Ref ref = 1;
+  string source_id = 2;
+  optional RequestOrigin origin = 3;
+  Ref route_ref = 4;
+  bool blocking = 5;
+  google.protobuf.Timestamp created_at = 6;
+  oneof body {
+    DecisionBody decision = 7;
+    EscalationBody escalation = 8;
+    GrantBody grant = 9;
+    ApprovalBody approval = 10;
+    FailedCiBody failed_ci = 11;
+  }
+  RequestResolution resolution = 12;
+}
+
+message Blocker {
+  Ref ref = 1;
+  Ref blocked = 2;
+  Ref blocking = 3;
+  string reason_code = 4;
+}
+
+message Chunk {
+  Ref ref = 1;
+  uint64 ordinal = 2;
+  bytes data = 3;
+  string digest = 4;
+}
+
+message ListProjectsRequest {
+  Window window = 1;
+}
+message ListProjectsResponse {
+  repeated Project rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListImportsRequest {
+  Window window = 1;
+}
+message ListImportsResponse {
+  repeated ImportManifest rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListImportItemsRequest {
+  Window window = 1;
+  Ref manifest_ref = 2;
+}
+message ListImportItemsResponse {
+  repeated ImportItem rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListMissionsRequest {
+  Window window = 1;
+}
+message ListMissionsResponse {
+  repeated Mission rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListWavesRequest {
+  Window window = 1;
+}
+message ListWavesResponse {
+  repeated Wave rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListTranscriptRequest {
+  Window window = 1;
+}
+message ListTranscriptResponse {
+  repeated TranscriptItem rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListMarkersRequest {
+  Window window = 1;
+}
+message ListMarkersResponse {
+  repeated Marker rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListQueueRequest {
+  Window window = 1;
+}
+message ListQueueResponse {
+  repeated QueueItem rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListStagesRequest {
+  Window window = 1;
+}
+message ListStagesResponse {
+  repeated Stage rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListChecksRequest {
+  Window window = 1;
+  string stage_id = 2;
+}
+message ListChecksResponse {
+  repeated StageCheck rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListTodosRequest {
+  Window window = 1;
+}
+message ListTodosResponse {
+  repeated Todo rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListRequestsRequest {
+  Window window = 1;
+}
+message ListRequestsResponse {
+  repeated OwnerRequest rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListBlockersRequest {
+  Window window = 1;
+  Ref blockers = 2;
+}
+message ListBlockersResponse {
+  repeated Blocker rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListArtifactsRequest {
+  Window window = 1;
+}
+message ListArtifactsResponse {
+  repeated Artifact rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListChunksRequest {
+  Window window = 1;
+  Ref source = 2;
+}
+message ListChunksResponse {
+  repeated Chunk rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message StageBatchRequest {
+  CommandMeta meta = 1;
+  string batch_id = 2;
+  optional StagePurpose purpose = 3;
+  uint64 ordinal = 4;
+  string digest = 5;
+  bytes chunk = 6;
+  bool final_chunk = 7;
+}
+
+message CreateProjectRequest {
+  CommandMeta meta = 1;
+  Ref workspace_ref = 2;
+}
+
+message PreviewImportRequest {
+  CommandMeta meta = 1;
+  Ref source_ref = 2;
+}
+
+message StageImportRequest {
+  CommandMeta meta = 1;
+  Ref manifest_ref = 2;
+  optional DuplicatePolicy duplicate_policy = 3;
+}
+
+message CommitImportRequest {
+  CommandMeta meta = 1;
+  Ref manifest_ref = 2;
+}
+
+message CancelImportRequest {
+  CommandMeta meta = 1;
+  Ref manifest_ref = 2;
+}
+
+message RemoveImportRequest {
+  CommandMeta meta = 1;
+  Ref copy_ref = 2;
+}
+
+message CreateMissionRequest {
+  CommandMeta meta = 1;
+  string goal = 2;
+  Ref stages_ref = 3;
+  optional RuntimeMode runtime_mode = 4;
+  optional InteractionMode interaction_mode = 5;
+  optional WorktreePolicy worktree_policy = 6;
+}
+
+message ArchiveMissionRequest {
+  CommandMeta meta = 1;
+  bool archived = 2;
+}
+
+message SendRequest {
+  CommandMeta meta = 1;
+  Ref message_ref = 2;
+}
+
+message QueueRequest {
+  CommandMeta meta = 1;
+  Ref message_ref = 2;
+}
+
+message QueueRemove {}
+
+message QueueMove {}
+
+message EditQueueRequest {
+  CommandMeta meta = 1;
+  string item_id = 2;
+  oneof edit {
+    Ref replace_message_ref = 3;
+    bool set_held = 4;
+    QueueRemove remove = 5;
+    QueueMove move = 6;
+  }
+  optional string before_id = 7;
+}
+
+message SteerRequest {
+  CommandMeta meta = 1;
+  string turn_id = 2;
+  optional SteerMethod method = 3;
+  Ref message_ref = 4;
+  optional string promote_item_id = 5;
+}
+
+message AnswerRequestRequest {
+  CommandMeta meta = 1;
+  string request_id = 2;
+  RequestAnswer answer = 3;
+}
+
+message UpdateStageRequest {
+  CommandMeta meta = 1;
+  string check_id = 2;
+  Ref evidence_ref = 3;
+}
+
+message UpdateTodoRequest {
+  CommandMeta meta = 1;
+  string todo_id = 2;
+  optional TodoAction action = 3;
+  optional string reason = 4;
+  optional string unblock_when = 5;
+}
+
+message AskParentRequest {
+  CommandMeta meta = 1;
+  Ref context_ref = 2;
+}
+
+message EscalateRequest {
+  CommandMeta meta = 1;
+  string request_id = 2;
+}
+
+message SetPermissionsRequest {
+  CommandMeta meta = 1;
+  optional PermissionScope scope = 2;
+  optional RuntimeMode mode = 3;
+}

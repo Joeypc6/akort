@@ -1,0 +1,33 @@
+use std::path::PathBuf;
+
+const PROTOS: [&str; 9] = [
+    "common",
+    "mission",
+    "tree",
+    "plan",
+    "pr",
+    "routing",
+    "environment",
+    "search",
+    "events",
+];
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let include_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proto");
+    let inputs: Vec<PathBuf> = PROTOS
+        .iter()
+        .map(|name| include_root.join(format!("akort/v1/{name}.proto")))
+        .collect();
+    for input in &inputs {
+        println!("cargo:rerun-if-changed={}", input.display());
+    }
+    println!("cargo:rerun-if-env-changed=PROTOC");
+
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
+    tonic_prost_build::configure()
+        .build_client(true)
+        .build_server(true)
+        .file_descriptor_set_path(out_dir.join("akort_v1_descriptor.bin"))
+        .compile_protos(&inputs, &[include_root])?;
+    Ok(())
+}

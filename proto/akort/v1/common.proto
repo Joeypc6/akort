@@ -1,0 +1,169 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Closed enums start at a real value; every enum field uses optional presence and is validated before conversion.
+
+message Target {
+  string environment_id = 1;
+  optional string project_id = 2;
+  optional string mission_id = 3;
+  optional string node_id = 4;
+  optional string thread_id = 5;
+  optional string turn_id = 6;
+  optional string entity_id = 7;
+  uint64 owner_epoch = 8;
+}
+
+message PageRequest {
+  uint32 page_size = 1;
+  string page_token = 2;
+}
+
+message PageInfo {
+  string next_page_token = 1;
+  bool has_more = 2;
+  optional uint64 total_count_hint = 3;
+}
+
+message Cursor {
+  string environment_id = 1;
+  string stream_epoch = 2;
+  uint64 cursor = 3;
+}
+
+enum Direction {
+  DIRECTION_FORWARD = 0;
+  DIRECTION_BACKWARD = 1;
+  DIRECTION_AROUND = 2;
+}
+
+message Window {
+  Target target = 1;
+  PageRequest page = 2;
+  Cursor at = 3;
+  optional string anchor_id = 4;
+  optional Direction direction = 5;
+  string filter = 6;
+}
+
+message CommandMeta {
+  string client_request_id = 1;
+  Target target = 2;
+  uint64 expected_revision = 3;
+  string device_id = 4;
+}
+
+enum ReceiptPhase {
+  RECEIPT_PHASE_ACCEPTED = 0;
+  RECEIPT_PHASE_COMPLETED = 1;
+  RECEIPT_PHASE_REJECTED = 2;
+  RECEIPT_PHASE_FAILED = 3;
+}
+
+message Receipt {
+  string client_request_id = 1;
+  Target target = 2;
+  optional ReceiptPhase phase = 3;
+  uint64 revision = 4;
+  Cursor committed_at = 5;
+  Ref result = 6;
+  Issue issue = 7;
+}
+
+enum IssueCode {
+  ISSUE_CODE_INVALID_ARGUMENT = 0;
+  ISSUE_CODE_REVISION_CONFLICT = 1;
+  ISSUE_CODE_IDEMPOTENCY_CONFLICT = 2;
+  ISSUE_CODE_GATE_BLOCKED = 3;
+  ISSUE_CODE_PERMISSION_DENIED = 4;
+  ISSUE_CODE_STALE_TURN = 5;
+  ISSUE_CODE_UNSUPPORTED = 6;
+  ISSUE_CODE_SNAPSHOT_EXPIRED = 7;
+  ISSUE_CODE_NOT_FOUND = 8;
+  ISSUE_CODE_OWNERSHIP_UNCERTAIN = 9;
+  ISSUE_CODE_PROVIDER_FAILURE = 10;
+}
+
+message Issue {
+  optional IssueCode code = 1;
+  optional uint64 current_revision = 2;
+  Ref winner = 3;
+  Ref blockers = 4;
+  optional uint64 blocker_count = 5;
+  ProviderError provider = 6;
+}
+
+message Ref {
+  string kind = 1;
+  string id = 2;
+  uint64 revision = 3;
+  string environment_id = 4;
+}
+
+message Artifact {
+  Ref ref = 1;
+  string source_revision = 2;
+  string digest = 3;
+  string media_type = 4;
+  uint64 size_bytes = 5;
+  string author_id = 6;
+}
+
+message Stage {
+  Ref ref = 1;
+  Ref parent_stage = 2;
+  Ref owner = 3;
+  uint64 ordinal = 4;
+  string name = 5;
+  Ref checks = 6;
+  uint64 satisfied = 7;
+  uint64 required = 8;
+}
+
+message ReceiptQuery {
+  string environment_id = 1;
+  string device_id = 2;
+  string client_request_id = 3;
+}
+
+message ReceiptAbsent {
+  string client_request_id = 1;
+}
+
+message ReceiptLookup {
+  oneof lookup {
+    Receipt receipt = 1;
+    ReceiptAbsent absent = 2;
+  }
+}
+
+enum AgentState {
+  AGENT_STATE_RUNNING = 0;
+  AGENT_STATE_WAITING = 1;
+  AGENT_STATE_NEEDS_YOU = 2;
+  AGENT_STATE_QUEUED = 3;
+  AGENT_STATE_DONE = 4;
+  AGENT_STATE_FAILED = 5;
+  AGENT_STATE_STOPPED = 6;
+}
+
+enum ErrorClass {
+  ERROR_CLASS_TRANSIENT_NETWORK = 0;
+  ERROR_CLASS_PROVIDER_OUTAGE = 1;
+  ERROR_CLASS_MICRO_RATE_LIMIT = 2;
+  ERROR_CLASS_MACRO_QUOTA_EXHAUSTED = 3;
+  ERROR_CLASS_SESSION_LOST = 4;
+  ERROR_CLASS_FATAL_CONFIG = 5;
+}
+
+message ProviderError {
+  optional ErrorClass class = 1;
+  optional uint64 retry_after_ms = 2;
+  google.protobuf.Timestamp resets_at = 3;
+  Ref route_ref = 4;
+  Ref diagnostic_ref = 5;
+  string reason_code = 6;
+}

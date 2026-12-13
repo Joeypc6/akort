@@ -1,0 +1,414 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+service PlanService {
+  rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+  rpc ListEdges(ListEdgesRequest) returns (ListEdgesResponse);
+  rpc ListDelta(ListDeltaRequest) returns (ListDeltaResponse);
+  rpc ListFindings(ListFindingsRequest) returns (ListFindingsResponse);
+  rpc ListMilestones(ListMilestonesRequest) returns (ListMilestonesResponse);
+  rpc ListMilestoneRange(ListMilestoneRangeRequest) returns (ListMilestoneRangeResponse);
+  rpc ListFileLocks(ListFileLocksRequest) returns (ListFileLocksResponse);
+  rpc ListContracts(ListContractsRequest) returns (ListContractsResponse);
+  rpc ListLandingStages(ListLandingStagesRequest) returns (ListLandingStagesResponse);
+  rpc GetLaneGate(Target) returns (LaneGate);
+
+  rpc EditNode(EditNodeRequest) returns (Receipt);
+  rpc ReviewDelta(ReviewDeltaRequest) returns (Receipt);
+  rpc RunReady(RunReadyRequest) returns (Receipt);
+  rpc GrantFiles(GrantFilesRequest) returns (Receipt);
+  rpc ReleaseFiles(ReleaseFilesRequest) returns (Receipt);
+  rpc PublishContract(PublishContractRequest) returns (Receipt);
+  rpc PlanVerifyLane(PlanVerifyLaneRequest) returns (Receipt);
+  rpc ReviewSubmit(ReviewSubmitRequest) returns (Receipt);
+  rpc TriageFinding(TriageFindingRequest) returns (Receipt);
+  rpc UpdateFinding(UpdateFindingRequest) returns (Receipt);
+  rpc MarkDone(MarkDoneRequest) returns (Receipt);
+  rpc LandLane(LandLaneRequest) returns (Receipt);
+  rpc RetryLanding(RetryLandingRequest) returns (Receipt);
+  rpc CompactPlan(CompactPlanRequest) returns (Receipt);
+}
+
+enum PlanNodeKind {
+  PLAN_NODE_KIND_SEAM = 0;
+  PLAN_NODE_KIND_LANE = 1;
+  PLAN_NODE_KIND_BUILD = 2;
+  PLAN_NODE_KIND_REVIEW = 3;
+  PLAN_NODE_KIND_DECISION = 4;
+  PLAN_NODE_KIND_HOTFIX = 5;
+}
+
+enum Verdict {
+  VERDICT_APPROVE = 0;
+  VERDICT_REQUEST_CHANGES = 1;
+  VERDICT_REJECT = 2;
+}
+
+enum FollowUpKind {
+  FOLLOW_UP_KIND_CORRECTNESS_EDGE = 0;
+  FOLLOW_UP_KIND_TEST_GAP = 1;
+  FOLLOW_UP_KIND_INVARIANT = 2;
+  FOLLOW_UP_KIND_CLEANUP = 3;
+}
+
+enum Severity {
+  SEVERITY_P0 = 0;
+  SEVERITY_P1 = 1;
+  SEVERITY_P2 = 2;
+}
+
+enum FindingState {
+  FINDING_STATE_OPEN = 0;
+  FINDING_STATE_ASSIGNED = 1;
+  FINDING_STATE_RESOLVED = 2;
+  FINDING_STATE_DEFERRED = 3;
+}
+
+// An absent Finding.disposition is untriaged and blocks MarkDone and LandLane.
+enum TriageDisposition {
+  TRIAGE_DISPOSITION_FIX_NOW = 0;
+  TRIAGE_DISPOSITION_BOUND_LANE = 1;
+  TRIAGE_DISPOSITION_DEFERRED = 2;
+  TRIAGE_DISPOSITION_HOTFIX_SPAWNED = 3;
+}
+
+enum DeltaDecision {
+  DELTA_DECISION_APPROVE = 0;
+  DELTA_DECISION_REJECT = 1;
+}
+
+enum StructuralChangeKind {
+  STRUCTURAL_CHANGE_KIND_NODE_ADDED = 0;
+  STRUCTURAL_CHANGE_KIND_NODE_REMOVED = 1;
+  STRUCTURAL_CHANGE_KIND_EDGE_ADDED = 2;
+  STRUCTURAL_CHANGE_KIND_EDGE_REMOVED = 3;
+  STRUCTURAL_CHANGE_KIND_KIND_CHANGED = 4;
+  STRUCTURAL_CHANGE_KIND_SCOPE_CHANGED = 5;
+}
+
+enum LandingStageKind {
+  LANDING_STAGE_KIND_VERIFY = 0;
+  LANDING_STAGE_KIND_MERGE = 1;
+  LANDING_STAGE_KIND_QUEUE = 2;
+  LANDING_STAGE_KIND_CLEANUP = 3;
+}
+
+enum LandingStageState {
+  LANDING_STAGE_STATE_PENDING = 0;
+  LANDING_STAGE_STATE_RUNNING = 1;
+  LANDING_STAGE_STATE_SUCCEEDED = 2;
+  LANDING_STAGE_STATE_FAILED = 3;
+  LANDING_STAGE_STATE_AMBIGUOUS = 4;
+}
+
+message PlanNode {
+  string id = 1;
+  uint64 revision = 2;
+  optional PlanNodeKind kind = 3;
+  uint64 structural_revision = 4;
+  uint64 review_generation = 5;
+  string owner = 6;
+  Ref owned_files_ref = 7;
+  Ref worktree_ref = 8;
+  optional string exclusive_resource = 9;
+  optional string reviewed_sha = 10;
+  optional Verdict verdict = 11;
+  uint64 review_count = 12;
+  optional string review_slot_id = 13;
+  Ref gate_ref = 14;
+}
+
+message Edge {
+  Ref ref = 1;
+  string prerequisite_id = 2;
+  string dependent_id = 3;
+  string required_output = 4;
+}
+
+message StructuralChange {
+  Ref ref = 1;
+  uint64 structural_revision = 2;
+  optional StructuralChangeKind kind = 3;
+  Ref subject = 4;
+  Ref before_ref = 5;
+  Ref after_ref = 6;
+}
+
+message Finding {
+  Ref ref = 1;
+  string lane_id = 2;
+  string review_id = 3;
+  string reviewed_sha = 4;
+  optional FollowUpKind kind = 5;
+  string summary = 6;
+  Ref evidence_ref = 7;
+  optional Severity severity = 8;
+  optional FindingState state = 9;
+  optional TriageDisposition disposition = 10;
+  optional string actor_id = 11;
+  optional string reason = 12;
+  optional string revisit_when = 13;
+  Ref prerequisite = 14;
+}
+
+message MilestoneSummary {
+  Ref ref = 1;
+  string title = 2;
+  string boundary_node_id = 3;
+  uint64 archived_count = 4;
+  uint64 live_blocker_count = 5;
+  Ref evidence_ref = 6;
+  google.protobuf.Timestamp compacted_at = 7;
+}
+
+message ArchivedNode {
+  Ref ref = 1;
+  string milestone_id = 2;
+  string node_id = 3;
+  uint64 range_ordinal = 4;
+  uint64 final_revision = 5;
+  optional PlanNodeKind kind = 6;
+  string reviewed_sha = 7;
+  Ref evidence_ref = 8;
+}
+
+message FileLock {
+  Ref ref = 1;
+  string repo_id = 2;
+  string canonical_path = 3;
+  string holder_lane_id = 4;
+  uint64 ownership_version = 5;
+  Ref grant_ref = 6;
+  google.protobuf.Timestamp acquired_at = 7;
+}
+
+message Contract {
+  Ref ref = 1;
+  string name = 2;
+  Ref signature_ref = 3;
+  string publisher_node_id = 4;
+}
+
+message LandingStage {
+  Ref ref = 1;
+  string lane_id = 2;
+  string repo_id = 3;
+  optional LandingStageKind kind = 4;
+  optional LandingStageState state = 5;
+  string head_sha = 6;
+  Ref receipt_ref = 7;
+}
+
+message LaneGate {
+  Target target = 1;
+  bool eligible = 2;
+  uint64 target_revision = 3;
+  string head_sha = 4;
+  Ref blockers_ref = 5;
+  uint64 blocker_count = 6;
+}
+
+message NodeRevisionPrecondition {
+  string node_id = 1;
+  uint64 expected_revision = 2;
+}
+
+message FindingInput {
+  optional Severity severity = 1;
+  string summary = 2;
+  string affected_node_id = 3;
+  Ref evidence_ref = 4;
+}
+
+message FollowUp {
+  optional FollowUpKind kind = 1;
+  string summary = 2;
+  string affected_node_id = 3;
+  Ref evidence_ref = 4;
+}
+
+message ReviewVerdict {
+  optional Verdict verdict = 1;
+  repeated FindingInput blocking_findings = 2;
+  repeated FollowUp follow_ups = 3;
+  Ref batch_ref = 4;
+}
+
+message ListNodesRequest {
+  Window window = 1;
+}
+message ListNodesResponse {
+  repeated PlanNode rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListEdgesRequest {
+  Window window = 1;
+}
+message ListEdgesResponse {
+  repeated Edge rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListDeltaRequest {
+  Window window = 1;
+  uint64 from_structural_revision = 2;
+  uint64 to_structural_revision = 3;
+}
+message ListDeltaResponse {
+  repeated StructuralChange rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListFindingsRequest {
+  Window window = 1;
+}
+message ListFindingsResponse {
+  repeated Finding rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListMilestonesRequest {
+  Window window = 1;
+}
+message ListMilestonesResponse {
+  repeated MilestoneSummary rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListMilestoneRangeRequest {
+  Window window = 1;
+  string milestone_id = 2;
+  uint64 from_ordinal = 3;
+  uint64 to_ordinal = 4;
+}
+message ListMilestoneRangeResponse {
+  repeated ArchivedNode rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListFileLocksRequest {
+  Window window = 1;
+  string repo_id = 2;
+}
+message ListFileLocksResponse {
+  repeated FileLock rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListContractsRequest {
+  Window window = 1;
+}
+message ListContractsResponse {
+  repeated Contract rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListLandingStagesRequest {
+  Window window = 1;
+  string lane_id = 2;
+}
+message ListLandingStagesResponse {
+  repeated LandingStage rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message EditNodeRequest {
+  CommandMeta meta = 1;
+  Ref patch_ref = 2;
+}
+
+message ReviewDeltaRequest {
+  CommandMeta meta = 1;
+  uint64 structural_revision = 2;
+  uint64 review_generation = 3;
+  optional DeltaDecision decision = 4;
+}
+
+message RunReadyRequest {
+  CommandMeta meta = 1;
+  Ref selection_ref = 2;
+}
+
+message GrantFilesRequest {
+  CommandMeta meta = 1;
+  string repo_id = 2;
+  uint64 ownership_version = 3;
+  repeated string paths = 4;
+  Ref batch_ref = 5;
+}
+
+message ReleaseFilesRequest {
+  CommandMeta meta = 1;
+  Ref grant_ref = 2;
+}
+
+message PublishContractRequest {
+  CommandMeta meta = 1;
+  Ref signature_ref = 2;
+}
+
+message PlanVerifyLaneRequest {
+  CommandMeta meta = 1;
+  Ref baseline_ref = 2;
+  string head_sha = 3;
+}
+
+message ReviewSubmitRequest {
+  CommandMeta meta = 1;
+  string reviewed_sha = 2;
+  string review_slot_id = 3;
+  uint64 review_generation = 4;
+  ReviewVerdict verdict = 5;
+}
+
+message TriageFindingRequest {
+  CommandMeta meta = 1;
+  optional TriageDisposition disposition = 2;
+  optional string reason = 3;
+  optional string revisit_when = 4;
+  optional string assignee = 5;
+  Ref prerequisite = 6;
+}
+
+message UpdateFindingRequest {
+  CommandMeta meta = 1;
+  optional FindingState state = 2;
+  Ref evidence_ref = 3;
+}
+
+message MarkDoneRequest {
+  CommandMeta meta = 1;
+}
+
+message LandLaneRequest {
+  CommandMeta meta = 1;
+  string head_sha = 2;
+  Ref attestation_ref = 3;
+}
+
+message RetryLandingRequest {
+  CommandMeta meta = 1;
+  Ref stage_receipt = 2;
+}
+
+// Exactly one nonempty manifest: inline selection or a sealed StageBatch selection_ref.
+message CompactPlanRequest {
+  CommandMeta meta = 1;
+  string milestone_id = 2;
+  repeated NodeRevisionPrecondition selection = 3;
+  Ref selection_ref = 4;
+}

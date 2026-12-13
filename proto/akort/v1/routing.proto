@@ -1,0 +1,431 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+// Harness, model, pool and account identities are open string keys; there is no provider enum.
+service RoutingService {
+  rpc ListHarnesses(ListHarnessesRequest) returns (ListHarnessesResponse);
+  rpc ListModels(ListModelsRequest) returns (ListModelsResponse);
+  rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse);
+  rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse);
+  rpc ListPins(ListPinsRequest) returns (ListPinsResponse);
+  rpc ListQuotas(ListQuotasRequest) returns (ListQuotasResponse);
+  rpc ListUsage(ListUsageRequest) returns (ListUsageResponse);
+  rpc ListCapabilities(ListCapabilitiesRequest) returns (ListCapabilitiesResponse);
+  rpc ListPolicies(ListPoliciesRequest) returns (ListPoliciesResponse);
+  rpc ListFallbackEntries(ListFallbackEntriesRequest) returns (ListFallbackEntriesResponse);
+  rpc ListRouteHistory(ListRouteHistoryRequest) returns (ListRouteHistoryResponse);
+  rpc ListRoles(ListRolesRequest) returns (ListRolesResponse);
+  rpc ListMcpServers(ListMcpServersRequest) returns (ListMcpServersResponse);
+
+  rpc RegisterHarness(RegisterHarnessRequest) returns (Receipt);
+  rpc DiscoverModels(DiscoverModelsRequest) returns (Receipt);
+  rpc ConnectAccount(ConnectAccountRequest) returns (Receipt);
+  rpc SetFallbackPolicy(SetFallbackPolicyRequest) returns (Receipt);
+  rpc Failback(FailbackRequest) returns (Receipt);
+  rpc UpdateRole(UpdateRoleRequest) returns (Receipt);
+  rpc SetMcpServer(SetMcpServerRequest) returns (Receipt);
+  rpc SetAccountStatus(SetAccountStatusRequest) returns (Receipt);
+}
+
+enum RouteExecutionMode {
+  ROUTE_EXECUTION_MODE_LOCAL_EXECUTION = 0;
+  ROUTE_EXECUTION_MODE_REMOTE_INFERENCE_LOCAL_EXECUTION = 1;
+}
+
+enum FailbackPolicy {
+  FAILBACK_NEW_AGENTS_IMMEDIATELY = 0;
+  FAILBACK_NEXT_TURN = 1;
+  FAILBACK_MANUAL = 2;
+}
+
+enum AccountLifecycleStatus {
+  ACCOUNT_STATUS_ACTIVE = 0;
+  ACCOUNT_STATUS_DRAINING = 1;
+  ACCOUNT_STATUS_COOLDOWN = 2;
+  ACCOUNT_STATUS_DISABLED = 3;
+  ACCOUNT_STATUS_DISCONNECTED = 4;
+}
+
+enum AccountDrainPolicy {
+  ACCOUNT_DRAIN_KEEP_PINS = 0;
+  ACCOUNT_DRAIN_FORCE_MIGRATE_PINS = 1;
+}
+
+enum AccountHealth {
+  ACCOUNT_HEALTH_HEALTHY = 0;
+  ACCOUNT_HEALTH_DEGRADED = 1;
+  ACCOUNT_HEALTH_UNHEALTHY = 2;
+  ACCOUNT_HEALTH_UNKNOWN = 3;
+}
+
+enum HarnessConnection {
+  HARNESS_CONNECTION_CONNECTED = 0;
+  HARNESS_CONNECTION_AVAILABLE = 1;
+  HARNESS_CONNECTION_DISABLED = 2;
+}
+
+enum CapabilitySupport {
+  CAPABILITY_SUPPORT_SUPPORTED = 0;
+  CAPABILITY_SUPPORT_PARTIAL = 1;
+  CAPABILITY_SUPPORT_UNAVAILABLE = 2;
+  CAPABILITY_SUPPORT_UNKNOWN = 3;
+}
+
+enum RouteEventKind {
+  ROUTE_EVENT_KIND_PINNED = 0;
+  ROUTE_EVENT_KIND_ROLLOVER = 1;
+  ROUTE_EVENT_KIND_FAILBACK = 2;
+  ROUTE_EVENT_KIND_STOPPED = 3;
+  ROUTE_EVENT_KIND_RELEASED = 4;
+}
+
+enum McpServerState {
+  MCP_SERVER_STATE_ENABLED = 0;
+  MCP_SERVER_STATE_DISABLED = 1;
+  MCP_SERVER_STATE_ERROR = 2;
+}
+
+enum McpServerAction {
+  MCP_SERVER_ACTION_ADD = 0;
+  MCP_SERVER_ACTION_UPDATE = 1;
+  MCP_SERVER_ACTION_ENABLE = 2;
+  MCP_SERVER_ACTION_DISABLE = 3;
+  MCP_SERVER_ACTION_REMOVE = 4;
+}
+
+message Harness {
+  Ref ref = 1;
+  string harness_key = 2;
+  string label = 3;
+  string adapter_key = 4;
+  optional HarnessConnection connection = 5;
+  bool handshake_verified = 6;
+  bool permission_reviewed = 7;
+  uint64 model_count = 8;
+  uint64 account_count = 9;
+}
+
+message Model {
+  Ref ref = 1;
+  string harness_key = 2;
+  string model_key = 3;
+  string label = 4;
+  string host_environment_id = 5;
+  google.protobuf.Timestamp discovered_at = 6;
+}
+
+message Pool {
+  Ref ref = 1;
+  string pool_key = 2;
+  string harness_key = 3;
+  string label = 4;
+  uint64 account_count = 5;
+}
+
+message Account {
+  Ref ref = 1;
+  string harness_key = 2;
+  string label = 3;
+  optional AccountHealth health = 4;
+  google.protobuf.Timestamp resets_at = 5;
+  optional uint64 slots_used = 6;
+  optional uint64 slots_total = 7;
+  optional double cache_rate = 8;
+  google.protobuf.Timestamp measured_at = 9;
+  Ref quotas_ref = 10;
+  optional AccountLifecycleStatus status = 11;
+  optional AccountLifecycleStatus pending_status = 12;
+}
+
+// environment_id names the inference host; Target.environment_id names the execution host.
+message RouteTarget {
+  string environment_id = 1;
+  string harness_key = 2;
+  string model_key = 3;
+  string pool_key = 4;
+  optional string effort_key = 5;
+  optional RouteExecutionMode execution_mode = 6;
+}
+
+message Pin {
+  Ref ref = 1;
+  string agent_id = 2;
+  RouteTarget route = 3;
+  string account_key = 4;
+  uint64 generation = 5;
+  Ref checkpoint_ref = 6;
+  optional string inference_slot_lease_id = 7;
+}
+
+message QuotaWindow {
+  Ref ref = 1;
+  string account_key = 2;
+  string window_key = 3;
+  double used_fraction = 4;
+  google.protobuf.Timestamp resets_at = 5;
+  google.protobuf.Timestamp measured_at = 6;
+}
+
+message UsageSample {
+  Ref ref = 1;
+  string event_id = 2;
+  string account_key = 3;
+  string agent_id = 4;
+  string model_key = 5;
+  uint64 input_tokens = 6;
+  uint64 output_tokens = 7;
+  uint64 cached_tokens = 8;
+  optional uint64 cost_micros = 9;
+  google.protobuf.Timestamp occurred_at = 10;
+}
+
+message Capability {
+  string key = 1;
+  optional CapabilitySupport support = 2;
+  string reason = 3;
+  google.protobuf.Timestamp effective_at = 4;
+  uint64 revision = 5;
+}
+
+message FallbackTrigger {
+  bool on_macro_quota = 1;
+  optional uint64 on_provider_outage_after_secs = 2;
+  bool on_model_error = 3;
+  bool on_offline_use_local = 4;
+}
+
+message FallbackChain {
+  Ref ref = 1;
+  uint64 entry_count = 2;
+}
+
+message FallbackEntry {
+  Ref ref = 1;
+  uint64 ordinal = 2;
+  RouteTarget route = 3;
+  FallbackTrigger trigger_override = 4;
+}
+
+message FallbackPolicy {
+  Ref ref = 1;
+  oneof scope {
+    string role_key = 2;
+    string mission_id = 3;
+    string pool_key = 4;
+  }
+  RouteTarget primary = 5;
+  FallbackChain chain = 6;
+  FallbackTrigger trigger = 7;
+  optional FailbackPolicy failback = 8;
+}
+
+message RouteEvent {
+  Ref ref = 1;
+  string agent_id = 2;
+  uint64 pin_generation = 3;
+  optional RouteEventKind kind = 4;
+  RouteTarget from_route = 5;
+  RouteTarget to_route = 6;
+  string from_account_key = 7;
+  string to_account_key = 8;
+  optional ErrorClass cause = 9;
+  string reason_code = 10;
+  google.protobuf.Timestamp occurred_at = 11;
+}
+
+message Role {
+  Ref ref = 1;
+  string role_key = 2;
+  string label = 3;
+  Ref config_ref = 4;
+}
+
+message McpServer {
+  Ref ref = 1;
+  string server_key = 2;
+  string label = 3;
+  string transport_key = 4;
+  optional McpServerState state = 5;
+  uint64 tool_count = 6;
+  Ref config_ref = 7;
+}
+
+message ListHarnessesRequest {
+  Window window = 1;
+}
+message ListHarnessesResponse {
+  repeated Harness rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListModelsRequest {
+  Window window = 1;
+  optional string harness_key = 2;
+}
+message ListModelsResponse {
+  repeated Model rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListPoolsRequest {
+  Window window = 1;
+  optional string harness_key = 2;
+}
+message ListPoolsResponse {
+  repeated Pool rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListAccountsRequest {
+  Window window = 1;
+  optional string harness_key = 2;
+  optional string pool_key = 3;
+}
+message ListAccountsResponse {
+  repeated Account rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListPinsRequest {
+  Window window = 1;
+  optional string account_key = 2;
+  optional string agent_id = 3;
+}
+message ListPinsResponse {
+  repeated Pin rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListQuotasRequest {
+  Window window = 1;
+  string account_key = 2;
+}
+message ListQuotasResponse {
+  repeated QuotaWindow rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListUsageRequest {
+  Window window = 1;
+  optional string account_key = 2;
+}
+message ListUsageResponse {
+  repeated UsageSample rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListCapabilitiesRequest {
+  Window window = 1;
+  string harness_key = 2;
+  optional string model_key = 3;
+  optional string account_key = 4;
+  optional string host_environment_id = 5;
+}
+message ListCapabilitiesResponse {
+  repeated Capability rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListPoliciesRequest {
+  Window window = 1;
+}
+message ListPoliciesResponse {
+  repeated FallbackPolicy rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListFallbackEntriesRequest {
+  Window window = 1;
+  string chain_id = 2;
+}
+message ListFallbackEntriesResponse {
+  repeated FallbackEntry rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListRouteHistoryRequest {
+  Window window = 1;
+  optional string agent_id = 2;
+}
+message ListRouteHistoryResponse {
+  repeated RouteEvent rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListRolesRequest {
+  Window window = 1;
+}
+message ListRolesResponse {
+  repeated Role rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message ListMcpServersRequest {
+  Window window = 1;
+}
+message ListMcpServersResponse {
+  repeated McpServer rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message RegisterHarnessRequest {
+  CommandMeta meta = 1;
+  Ref config_ref = 2;
+}
+
+message DiscoverModelsRequest {
+  CommandMeta meta = 1;
+}
+
+message ConnectAccountRequest {
+  CommandMeta meta = 1;
+  Ref host_profile_ref = 2;
+}
+
+message SetFallbackPolicyRequest {
+  CommandMeta meta = 1;
+  FallbackPolicy policy = 2;
+  Ref entries_ref = 3;
+}
+
+message FailbackRequest {
+  CommandMeta meta = 1;
+  uint64 pin_generation = 2;
+}
+
+message UpdateRoleRequest {
+  CommandMeta meta = 1;
+  Ref config_ref = 2;
+}
+
+message SetMcpServerRequest {
+  CommandMeta meta = 1;
+  Ref config_ref = 2;
+  optional McpServerAction action = 3;
+}
+
+// Explicit recovery envelope: the authenticated context supplies environment, actor and device.
+message SetAccountStatusRequest {
+  string harness_id = 1;
+  string account_id = 2;
+  optional AccountLifecycleStatus status = 3;
+  optional AccountDrainPolicy drain_policy = 4;
+  string idempotency_key = 5;
+}

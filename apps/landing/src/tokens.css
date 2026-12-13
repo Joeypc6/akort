@@ -1,0 +1,67 @@
+:root {
+  --bg: #000000;
+  --nav: #0A0A0B;
+  --panel: #121214;
+  --composer: #121214;
+  --raised: #18181B;
+  --tray: #1C1D21;
+  --menu: #1F2024;
+  --palette: #232428;
+
+  --hairline: #19191A;
+  --line: #262629;
+  --card-edge: #2A2A2C;
+  --hover-edge: #3D3D3F;
+  --input-edge: #666770;
+
+  --edge-idle: #747682;
+  --path: #7A7B8A;
+  --lip: #36373B;
+  --highlight: #303136;
+  --canvas-dot: #0D0D0F;
+
+  --ink: #F4F4F5;
+  --body: #D4D4DC;
+  --muted: #A1A1AA;
+  --tertiary: #8E8E98;
+  --disabled: #71717A;
+
+  --primary: #3064E8;
+  --primary-hover: #2957CC;
+  --on-primary: #FFFFFF;
+  --accent: #AD8DFD;
+  --focus: #A689F1;
+  --tint: #222F4A;
+  --danger: #F89CA8;
+
+  --brand: #E5A93B;
+  --reconnect: #F0A85B;
+  --warn: #271F13;
+
+  --state-running: #72E0B0;
+  --state-waiting: #93BBFF;
+  --state-needs-you: #FFCA6A;
+  --state-queued: #C3ACFF;
+  --state-done: #A9BBCF;
+  --state-failed: #FF9292;
+  --state-stopped: #BCC3CC;
+
+  --scrim: rgba(0, 0, 0, 0.64);
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --radius-control: 8px;
+  --radius-panel: 10px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+  --space-16: 64px;
+  --space-20: 80px;
+  --space-24: 96px;
+}
