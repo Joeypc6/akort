@@ -470,6 +470,11 @@ async fn fenced_handoff_requires_prepare_transfer_and_rejects_stale_epoch_tool_c
         .await
         .expect("handoff");
     assert_accepted(&handed);
+    assert_eq!(handed.revision, 2);
+    assert_eq!(
+        handed.result.as_ref().map(|r| (r.id.as_str(), r.revision)),
+        Some((handoff_id.as_str(), 2))
+    );
     assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
     assert_eq!(
         daemon.read(|s| s.get::<v1::Handoff>(&handoff_id).and_then(|h| h.state)),
@@ -645,7 +650,10 @@ async fn transfer_acknowledgment_binds_one_preparation_and_checkpoint() {
         .await
         .expect("prepare 1");
     assert_accepted(&first);
-    let handoff_id = first.result.expect("handoff ref").id;
+    let first_ref = first.result.expect("handoff ref");
+    assert_eq!(first.revision, 1);
+    assert_eq!(first_ref.revision, 1);
+    let handoff_id = first_ref.id;
     let first_preparation = daemon
         .confirm_transfer(&handoff_id, &peer)
         .await
@@ -661,6 +669,8 @@ async fn transfer_acknowledgment_binds_one_preparation_and_checkpoint() {
     assert_accepted(&second);
     let second_ref = second.result.expect("handoff ref");
     assert_eq!(second_ref.id, handoff_id);
+    assert_eq!(second.revision, 2);
+    assert_eq!(second_ref.revision, 2);
     assert!(second_ref.revision > first_preparation.r#ref.as_ref().expect("ref").revision);
 
     // The first preparation's acknowledgment cannot retire the source for the second one.
@@ -725,6 +735,11 @@ async fn transfer_acknowledgment_binds_one_preparation_and_checkpoint() {
         .await
         .expect("handoff after confirming prepare 2");
     assert_accepted(&handed);
+    assert_eq!(handed.revision, 3);
+    assert_eq!(
+        handed.result.as_ref().map(|r| (r.id.as_str(), r.revision)),
+        Some((handoff_id.as_str(), 3))
+    );
     assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
 }
 
@@ -893,5 +908,10 @@ async fn confirm_transfer_rejects_mismatched_destination_transfer_receipt() {
         .await
         .expect("handoff succeeds after valid receipt");
     assert_accepted(&handed);
+    assert_eq!(handed.revision, 2);
+    assert_eq!(
+        handed.result.as_ref().map(|r| (r.id.as_str(), r.revision)),
+        Some((handoff_id.as_str(), 2))
+    );
     assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
 }

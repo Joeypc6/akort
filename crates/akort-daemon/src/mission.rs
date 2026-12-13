@@ -212,8 +212,11 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| !v.is_empty())
 }
 
-/// The one agent a thread-addressed command targets; an agent and thread that disagree are rejected.
-fn thread_agent(tx: &Tx, target: &v1::Target) -> Result<v1::Agent, crate::error::Rejection> {
+/// The one agent a thread-addressed command targets and its canonical stored target; contradictions are rejected.
+fn thread_agent(
+    tx: &Tx,
+    target: &v1::Target,
+) -> Result<(v1::Agent, v1::Target), crate::error::Rejection> {
     let thread_id = non_empty(&target.thread_id);
     let agent = match non_empty(&target.entity_id) {
         Some(agent_id) => tx
@@ -233,10 +236,22 @@ fn thread_agent(tx: &Tx, target: &v1::Target) -> Result<v1::Agent, crate::error:
                 }
             })?,
     };
-    if thread_id.is_some_and(|thread| thread != agent.thread_id) {
+    let agent_id = ref_id(&agent.r#ref);
+    let mission_id = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty());
+    if thread_id.is_some_and(|thread| thread != agent.thread_id)
+        || non_empty(&target.mission_id)
+            .is_some_and(|mission| mission_id.as_deref() != Some(mission))
+    {
         return Err(invalid());
     }
-    Ok(agent)
+    let stored_target = v1::Target {
+        environment_id: tx.env.to_owned(),
+        mission_id,
+        thread_id: Some(agent.thread_id.clone()),
+        entity_id: Some(agent_id),
+        ..Default::default()
+    };
+    Ok((agent, stored_target))
 }
 
 /// A staged message reference must be a sealed `MessageBody` batch this principal staged for `consumer`.
@@ -266,7 +281,7 @@ fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
 
 pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     let message = request.message_ref.clone().ok_or_else(invalid)?;
-    let agent = thread_agent(tx, target(&request.meta)?)?;
+    let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
     let agent_id = ref_id(&agent.r#ref);
     let busy = matches!(
         agent_state(&agent),
@@ -279,9 +294,8 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     if busy || backlog {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let consumer = target(&request.meta)?.clone();
     let body_bytes =
-        crate::staging::read_sealed(tx, &message, v1::StagePurpose::MessageBody, &consumer)?;
+        crate::staging::read_sealed(tx, &message, v1::StagePurpose::MessageBody, &stored_target)?;
     let full_text = String::from_utf8(body_bytes).map_err(|_| invalid())?;
     let (text, continuation_ref) = if full_text.len() > MAX_INLINE_EXCERPT {
         (
@@ -330,9 +344,8 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
 
 pub(crate) fn queue(tx: &mut Tx, request: &v1::QueueRequest) -> Decision {
     let message = request.message_ref.clone().ok_or_else(invalid)?;
-    let consumer = target(&request.meta)?;
-    let agent = thread_agent(tx, consumer)?;
-    verify_staged_message(tx, &message, consumer)?;
+    let (agent, stored_target) = thread_agent(tx, target(&request.meta)?)?;
+    verify_staged_message(tx, &message, &stored_target)?;
     let id = tx.next_id("queue");
     let order_key = format!("{:012}", tx.internal_ref().sequence);
     let item = v1::QueueItem {
@@ -360,7 +373,8 @@ pub(crate) fn edit_queue(tx: &mut Tx, request: &v1::EditQueueRequest) -> Decisio
         .rows::<v1::Agent>()
         .iter()
         .find(|(_, agent)| agent.thread_id == item.thread_id)
-        .and_then(|(agent_id, _)| mission_of_agent(tx.state(), agent_id));
+        .and_then(|(agent_id, _)| mission_of_agent(tx.state(), agent_id))
+        .filter(|m| !m.is_empty());
     let stored_target = v1::Target {
         environment_id: tx.env.to_owned(),
         mission_id,

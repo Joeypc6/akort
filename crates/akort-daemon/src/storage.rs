@@ -32,6 +32,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         3,
         include_str!("../migrations/0003_outbox_targets_event_scope.sql"),
     ),
+    (
+        4,
+        include_str!("../migrations/0004_receipt_format_and_scrub.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -371,8 +375,8 @@ impl Writer {
         )
         .and_then(|batch| {
             sql.execute(
-                "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     envelope.actor,
                     self.env,
@@ -383,6 +387,7 @@ impl Writer {
                     envelope.request,
                     receipt.encode_to_vec(),
                     batch.head as i64,
+                    RECEIPT_FORMAT_VERSION,
                 ],
             )?;
             Ok(batch)
@@ -466,10 +471,12 @@ impl Writer {
         }
     }
 
+    pub(crate) fn credential_scrub_pending(&self) -> Result<bool, DaemonError> {
+        Ok(read_meta(&self.conn, CREDENTIAL_SCRUB_PENDING_KEY)?.as_deref() == Some("1"))
+    }
+
     pub(crate) fn compact_after_scrub(&mut self) -> Result<(), DaemonError> {
-        self.conn
-            .execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
+        compact_after_scrub_conn(&self.conn)
     }
 
     fn publish(&mut self, batch: CommitBatch) {
@@ -631,6 +638,42 @@ fn replay_receipt(
 }
 
 pub const CREDENTIAL_VERIFIER_VERSION: u32 = 1;
+pub const RECEIPT_FORMAT_VERSION: i64 = 1;
+pub const CREDENTIAL_SCRUB_PENDING_KEY: &str = "credential_scrub_pending";
+
+pub(crate) fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>, DaemonError> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(DaemonError::from)
+}
+
+pub(crate) fn set_meta(conn: &Connection, key: &str, value: &str) -> Result<(), DaemonError> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn compact_after_scrub_conn(conn: &Connection) -> Result<(), DaemonError> {
+    conn.execute_batch("VACUUM;")?;
+    let (busy, log, checkpointed): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+    if busy != 0 || log < 0 || checkpointed < 0 || log != checkpointed {
+        return Err(DaemonError::Invalid(format!(
+            "wal_checkpoint(TRUNCATE) incomplete (busy={busy}, log={log}, checkpointed={checkpointed})"
+        )));
+    }
+    set_meta(conn, CREDENTIAL_SCRUB_PENDING_KEY, "0")?;
+    Ok(())
+}
 
 fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
@@ -666,13 +709,14 @@ pub(crate) fn scrub_legacy_pairing_credentials(
         method: String,
         request_bytes: Vec<u8>,
         receipt_bytes: Vec<u8>,
+        format_version: i64,
     }
 
     let rows: Vec<PairingReceiptRow> = {
         let mut stmt = tx
             .sql
             .prepare(
-                "SELECT actor, environment_id, client_request_id, method, request, receipt
+                "SELECT actor, environment_id, client_request_id, method, request, receipt, format_version
                  FROM receipts
                  WHERE method IN ('PairDeviceRequest', 'BeginPairingRequest')
                  ORDER BY committed_cursor ASC",
@@ -687,6 +731,7 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                     method: row.get(3)?,
                     request_bytes: row.get(4)?,
                     receipt_bytes: row.get(5)?,
+                    format_version: row.get(6)?,
                 })
             })
             .map_err(|_| issue(v1::IssueCode::Unsupported))?;
@@ -706,27 +751,38 @@ pub(crate) fn scrub_legacy_pairing_credentials(
         method,
         request_bytes,
         receipt_bytes,
+        format_version,
     } in rows
     {
         let accepted = v1::Receipt::decode(receipt_bytes.as_slice())
             .map(|r| r.phase != Some(v1::ReceiptPhase::Rejected as i32))
             .unwrap_or(false);
+        if format_version >= RECEIPT_FORMAT_VERSION {
+            if method == "PairDeviceRequest"
+                && accepted
+                && let Ok(req) = v1::PairDeviceRequest::decode(request_bytes.as_slice())
+                && let Some(identity) = req.identity.as_ref()
+                && let Some(hex) = redacted_verifier_hex(&identity.public_key)
+            {
+                confirmed_canonical.insert(identity.device_id.clone(), hex.to_owned());
+            }
+            continue;
+        }
         match method.as_str() {
             "PairDeviceRequest" => {
                 let mut req = v1::PairDeviceRequest::decode(request_bytes.as_slice())
                     .map_err(|_| crate::error::invalid())?;
-                let Some(identity) = req.identity.as_mut() else {
+                let Some(identity) = req.identity.as_mut().filter(|i| !i.public_key.is_empty())
+                else {
+                    tx.sql
+                        .execute(
+                            "UPDATE receipts SET format_version = ?1
+                             WHERE actor = ?2 AND environment_id = ?3 AND client_request_id = ?4",
+                            params![RECEIPT_FORMAT_VERSION, actor, env, request_id],
+                        )
+                        .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                     continue;
                 };
-                if identity.public_key.is_empty() {
-                    continue;
-                }
-                if let Some(hex) = redacted_verifier_hex(&identity.public_key) {
-                    if accepted {
-                        confirmed_canonical.insert(identity.device_id.clone(), hex.to_owned());
-                    }
-                    continue;
-                }
                 let raw_key = identity.public_key.clone();
                 let device_id = identity.device_id.clone();
                 let canonical = crate::daemon::credential_digest(&device_id, &raw_key);
@@ -735,9 +791,16 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                 let digest = digest_hex(&[method.as_bytes(), &redacted_bytes]);
                 tx.sql
                     .execute(
-                        "UPDATE receipts SET request = ?1, digest = ?2
-                         WHERE actor = ?3 AND environment_id = ?4 AND client_request_id = ?5",
-                        params![redacted_bytes, digest, actor, env, request_id],
+                        "UPDATE receipts SET request = ?1, digest = ?2, format_version = ?3
+                         WHERE actor = ?4 AND environment_id = ?5 AND client_request_id = ?6",
+                        params![
+                            redacted_bytes,
+                            digest,
+                            RECEIPT_FORMAT_VERSION,
+                            actor,
+                            env,
+                            request_id
+                        ],
                     )
                     .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                 scrubbed = true;
@@ -748,14 +811,17 @@ pub(crate) fn scrub_legacy_pairing_credentials(
             "BeginPairingRequest" => {
                 let mut req = v1::BeginPairingRequest::decode(request_bytes.as_slice())
                     .map_err(|_| crate::error::invalid())?;
-                let Some(identity) = req.identity.as_mut() else {
+                let Some(identity) = req.identity.as_mut().filter(|i| !i.public_key.is_empty())
+                else {
+                    tx.sql
+                        .execute(
+                            "UPDATE receipts SET format_version = ?1
+                             WHERE actor = ?2 AND environment_id = ?3 AND client_request_id = ?4",
+                            params![RECEIPT_FORMAT_VERSION, actor, env, request_id],
+                        )
+                        .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                     continue;
                 };
-                if identity.public_key.is_empty()
-                    || redacted_verifier_hex(&identity.public_key).is_some()
-                {
-                    continue;
-                }
                 let canonical =
                     crate::daemon::credential_digest(&identity.device_id, &identity.public_key);
                 identity.public_key = format!("sha256:{canonical}");
@@ -763,9 +829,16 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                 let digest = digest_hex(&[method.as_bytes(), &redacted_bytes]);
                 tx.sql
                     .execute(
-                        "UPDATE receipts SET request = ?1, digest = ?2
-                         WHERE actor = ?3 AND environment_id = ?4 AND client_request_id = ?5",
-                        params![redacted_bytes, digest, actor, env, request_id],
+                        "UPDATE receipts SET request = ?1, digest = ?2, format_version = ?3
+                         WHERE actor = ?4 AND environment_id = ?5 AND client_request_id = ?6",
+                        params![
+                            redacted_bytes,
+                            digest,
+                            RECEIPT_FORMAT_VERSION,
+                            actor,
+                            env,
+                            request_id
+                        ],
                     )
                     .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                 scrubbed = true;
@@ -860,6 +933,11 @@ pub(crate) fn scrub_legacy_pairing_credentials(
             internal.devices_requiring_repair.insert(device_id);
         }
         internal.credential_verifier_version = CREDENTIAL_VERIFIER_VERSION;
+    }
+
+    if scrubbed {
+        set_meta(tx.sql, CREDENTIAL_SCRUB_PENDING_KEY, "1")
+            .map_err(|_| issue(v1::IssueCode::Unsupported))?;
     }
 
     Ok(scrubbed)
@@ -1196,4 +1274,54 @@ pub fn read_events(
         events.push((cursor as u64, v1::Event::decode(body.as_slice())?, scope));
     }
     Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_wal_checkpoint_keeps_credential_scrub_pending() {
+        let dir = std::env::temp_dir().join(format!("akort-scrub-busy-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join(DATABASE_FILE);
+
+        let mut writer = Connection::open(&path).expect("open writer");
+        configure(&writer).expect("configure");
+        writer
+            .busy_timeout(std::time::Duration::from_millis(50))
+            .expect("short busy timeout");
+        migrate(&mut writer).expect("migrate");
+        set_meta(&writer, CREDENTIAL_SCRUB_PENDING_KEY, "1").expect("mark scrub pending");
+
+        let reader = Connection::open(&path).expect("open reader");
+        reader
+            .execute_batch("BEGIN; SELECT value FROM meta;")
+            .expect("hold wal read snapshot");
+
+        let err = compact_after_scrub_conn(&writer)
+            .expect_err("blocked wal_checkpoint(TRUNCATE) must fail");
+        assert!(
+            err.to_string().contains("busy=1"),
+            "expected busy=1 from wal_checkpoint(TRUNCATE), got: {err}"
+        );
+        assert_eq!(
+            read_meta(&writer, CREDENTIAL_SCRUB_PENDING_KEY).expect("read meta"),
+            Some("1".to_owned()),
+            "blocked checkpoint must keep credential_scrub_pending='1'"
+        );
+
+        reader.execute_batch("COMMIT;").expect("release snapshot");
+        drop(reader);
+
+        compact_after_scrub_conn(&writer).expect("retry succeeds once reader closes");
+        assert_eq!(
+            read_meta(&writer, CREDENTIAL_SCRUB_PENDING_KEY).expect("read meta"),
+            Some("0".to_owned()),
+            "verified checkpoint clears credential_scrub_pending='0'"
+        );
+
+        drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

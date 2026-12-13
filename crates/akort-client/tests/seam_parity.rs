@@ -207,6 +207,64 @@ impl Backend {
         }
     }
 
+    fn mission_checkpoint(&self, mission_id: &str) -> Option<v1::Ref> {
+        match &self.driver {
+            Driver::Shadow(controls) => controls.mission_checkpoint(mission_id),
+            Driver::Live(live) => live
+                .daemon
+                .read(|s| akort_daemon::remote::mission_checkpoint(s, mission_id)),
+        }
+    }
+
+    async fn confirm_transfer_to_studio(&self, handoff_id: &str) {
+        match &self.driver {
+            Driver::Shadow(controls) => {
+                controls
+                    .confirm_transfer(handoff_id)
+                    .expect("confirm transfer");
+            }
+            Driver::Live(live) => {
+                let studio_dir = live.dir.join("studio");
+                let studio = AkortDaemon::open(
+                    DaemonConfig::new(&studio_dir)
+                        .with_clock(Arc::new(ManualClock::new(epoch_time())))
+                        .with_environment(ENV_STUDIO, "Studio"),
+                )
+                .expect("open studio peer");
+                let linked = studio
+                    .submit(
+                        &akort_daemon::Actor::owner(),
+                        v1::LinkEnvironmentRequest {
+                            meta: Some(v1::CommandMeta {
+                                client_request_id: akort_proto::new_request_id(),
+                                target: Some(v1::Target {
+                                    environment_id: ENV_STUDIO.into(),
+                                    ..Default::default()
+                                }),
+                                expected_revision: 0,
+                                device_id: "desktop-local".into(),
+                            }),
+                            route_ref: Some(v1::Ref {
+                                kind: "tailscale".into(),
+                                id: "local.tailnet.ts.net".into(),
+                                revision: 0,
+                                environment_id: ENV_LOCAL.into(),
+                            }),
+                        },
+                    )
+                    .await
+                    .expect("link origin on studio");
+                assert_ne!(phase(&linked), v1::ReceiptPhase::Rejected);
+                let peer = akort_daemon::remote::LoopbackPeer::new(studio.clone());
+                live.daemon
+                    .confirm_transfer(handoff_id, &peer)
+                    .await
+                    .expect("confirm transfer");
+                studio.shutdown();
+            }
+        }
+    }
+
     fn close(self) {
         self.store.close();
     }
@@ -1360,9 +1418,15 @@ async fn store_compact_plan_stages_selections_over_the_inline_limit() {
 #[derive(Debug, PartialEq)]
 struct ScopeRejections {
     send_mismatched_target: Option<v1::IssueCode>,
+    send_mismatched_mission: Option<v1::IssueCode>,
+    send_cross_mission_batch: Option<v1::IssueCode>,
+    send_spoofed_target: Option<v1::IssueCode>,
     send_cross_target: Option<v1::IssueCode>,
     send_wrong_purpose: Option<v1::IssueCode>,
     queue_mismatched_target: Option<v1::IssueCode>,
+    queue_mismatched_mission: Option<v1::IssueCode>,
+    queue_cross_mission_batch: Option<v1::IssueCode>,
+    queue_spoofed_target: Option<v1::IssueCode>,
     queue_cross_target: Option<v1::IssueCode>,
     queue_wrong_purpose: Option<v1::IssueCode>,
     edit_mismatched_entity: Option<v1::IssueCode>,
@@ -1398,9 +1462,29 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         thread_id: Some(thread.into()),
         ..base_target()
     };
+    let canonical_thread_target = |mission_id: &str, agent: &str, thread: &str| v1::Target {
+        mission_id: Some(mission_id.into()),
+        ..thread_target(agent, thread)
+    };
     let coordinator = thread_target(AGENT_COORDINATOR, THREAD_COORDINATOR);
+    let canonical_coordinator =
+        canonical_thread_target(MISSION_LIVE, AGENT_COORDINATOR, THREAD_COORDINATOR);
     let client = thread_target(AGENT_CLIENT, &client_thread);
+    let canonical_client = canonical_thread_target(MISSION_LIVE, AGENT_CLIENT, &client_thread);
     let idle = thread_target(AGENT_ROUTE_REPLAY, &idle_thread);
+    let canonical_idle = canonical_thread_target(MISSION_LIVE, AGENT_ROUTE_REPLAY, &idle_thread);
+    let wrong_mission_idle =
+        canonical_thread_target(MISSION_SEARCH, AGENT_ROUTE_REPLAY, &idle_thread);
+    let wrong_mission_coord =
+        canonical_thread_target(MISSION_SEARCH, AGENT_COORDINATOR, THREAD_COORDINATOR);
+    let spoofed_idle = v1::Target {
+        node_id: Some("node-spoof".into()),
+        ..idle.clone()
+    };
+    let spoofed_coord = v1::Target {
+        node_id: Some("node-spoof".into()),
+        ..coordinator.clone()
+    };
 
     let stage = |purpose: v1::StagePurpose, target: v1::Target, text: &str| {
         let store = b.store.clone();
@@ -1415,19 +1499,52 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
 
     let for_coordinator = stage(
         v1::StagePurpose::MessageBody,
-        coordinator.clone(),
+        canonical_coordinator.clone(),
         "for coordinator",
     )
     .await;
-    let for_client = stage(v1::StagePurpose::MessageBody, client.clone(), "for client").await;
+    let for_client = stage(
+        v1::StagePurpose::MessageBody,
+        canonical_client,
+        "for client",
+    )
+    .await;
+    let for_wrong_mission_idle = stage(
+        v1::StagePurpose::MessageBody,
+        wrong_mission_idle.clone(),
+        "for search mission idle",
+    )
+    .await;
+    let for_wrong_mission_coord = stage(
+        v1::StagePurpose::MessageBody,
+        wrong_mission_coord.clone(),
+        "for search mission coord",
+    )
+    .await;
+    let for_spoofed_idle = stage(
+        v1::StagePurpose::MessageBody,
+        spoofed_idle.clone(),
+        "spoofed idle",
+    )
+    .await;
+    let for_spoofed_coord = stage(
+        v1::StagePurpose::MessageBody,
+        spoofed_coord.clone(),
+        "spoofed coord",
+    )
+    .await;
     let wrong_purpose_coord = stage(
         v1::StagePurpose::Config,
-        coordinator.clone(),
+        canonical_coordinator,
         "wrong purpose",
     )
     .await;
-    let wrong_purpose_idle =
-        stage(v1::StagePurpose::Config, idle.clone(), "wrong purpose idle").await;
+    let wrong_purpose_idle = stage(
+        v1::StagePurpose::Config,
+        canonical_idle,
+        "wrong purpose idle",
+    )
+    .await;
 
     let send_mismatched = b
         .client
@@ -1437,6 +1554,30 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         })
         .await
         .expect("send mismatched");
+    let send_mismatched_mission = b
+        .client
+        .send(v1::SendRequest {
+            meta: common::meta(wrong_mission_idle, 0),
+            message_ref: Some(for_wrong_mission_idle.clone()),
+        })
+        .await
+        .expect("send mismatched mission");
+    let send_cross_mission_batch = b
+        .client
+        .send(v1::SendRequest {
+            meta: common::meta(idle.clone(), 0),
+            message_ref: Some(for_wrong_mission_idle),
+        })
+        .await
+        .expect("send cross mission batch");
+    let send_spoofed = b
+        .client
+        .send(v1::SendRequest {
+            meta: common::meta(spoofed_idle, 0),
+            message_ref: Some(for_spoofed_idle),
+        })
+        .await
+        .expect("send spoofed target");
     let send_cross = b
         .client
         .send(v1::SendRequest {
@@ -1462,6 +1603,30 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
         })
         .await
         .expect("queue mismatched");
+    let queue_mismatched_mission = b
+        .client
+        .queue(v1::QueueRequest {
+            meta: common::meta(wrong_mission_coord, 0),
+            message_ref: Some(for_wrong_mission_coord.clone()),
+        })
+        .await
+        .expect("queue mismatched mission");
+    let queue_cross_mission_batch = b
+        .client
+        .queue(v1::QueueRequest {
+            meta: common::meta(coordinator.clone(), 0),
+            message_ref: Some(for_wrong_mission_coord),
+        })
+        .await
+        .expect("queue cross mission batch");
+    let queue_spoofed = b
+        .client
+        .queue(v1::QueueRequest {
+            meta: common::meta(spoofed_coord, 0),
+            message_ref: Some(for_spoofed_coord),
+        })
+        .await
+        .expect("queue spoofed target");
     let queue_cross = b
         .client
         .queue(v1::QueueRequest {
@@ -1605,9 +1770,15 @@ async fn queue_and_edit_queue_scope_rejections(b: Backend) -> ScopeRejections {
 
     let out = ScopeRejections {
         send_mismatched_target: issue_code(&send_mismatched),
+        send_mismatched_mission: issue_code(&send_mismatched_mission),
+        send_cross_mission_batch: issue_code(&send_cross_mission_batch),
+        send_spoofed_target: issue_code(&send_spoofed),
         send_cross_target: issue_code(&send_cross),
         send_wrong_purpose: issue_code(&send_wrong),
         queue_mismatched_target: issue_code(&queue_mismatched),
+        queue_mismatched_mission: issue_code(&queue_mismatched_mission),
+        queue_cross_mission_batch: issue_code(&queue_cross_mission_batch),
+        queue_spoofed_target: issue_code(&queue_spoofed),
         queue_cross_target: issue_code(&queue_cross),
         queue_wrong_purpose: issue_code(&queue_wrong),
         edit_mismatched_entity: issue_code(&edit_mismatched_entity),
@@ -1631,6 +1802,18 @@ async fn queue_and_edit_queue_scope_rejections_match() {
         Some(v1::IssueCode::InvalidArgument)
     );
     assert_eq!(
+        seen.send_mismatched_mission,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.send_cross_mission_batch,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
+        seen.send_spoofed_target,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
         seen.send_cross_target,
         Some(v1::IssueCode::PermissionDenied)
     );
@@ -1641,6 +1824,18 @@ async fn queue_and_edit_queue_scope_rejections_match() {
     assert_eq!(
         seen.queue_mismatched_target,
         Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.queue_mismatched_mission,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.queue_cross_mission_batch,
+        Some(v1::IssueCode::PermissionDenied)
+    );
+    assert_eq!(
+        seen.queue_spoofed_target,
+        Some(v1::IssueCode::PermissionDenied)
     );
     assert_eq!(
         seen.queue_cross_target,
@@ -1676,4 +1871,157 @@ async fn queue_and_edit_queue_scope_rejections_match() {
     );
     assert!(seen.edit_canonical_accepted);
     assert!(seen.edit_env_wide_accepted);
+}
+
+#[derive(Debug, PartialEq)]
+struct HandoffReceipts {
+    first_prepare: (v1::ReceiptPhase, u64, Option<v1::Ref>),
+    second_prepare: (v1::ReceiptPhase, u64, Option<v1::Ref>),
+    unacked_after_reprepare: (v1::ReceiptPhase, Option<v1::IssueCode>, Option<v1::Ref>),
+    committed_handoff: (v1::ReceiptPhase, u64, Option<v1::Ref>),
+}
+
+async fn handoff_prepare_and_commit_receipt_revisions(b: Backend) -> HandoffReceipts {
+    let mission_target = || v1::Target {
+        environment_id: ENV_LOCAL.into(),
+        mission_id: Some(MISSION_LIVE.into()),
+        ..Default::default()
+    };
+    let prepare_target = || v1::Target {
+        entity_id: Some(ENV_STUDIO.into()),
+        ..mission_target()
+    };
+    let mut rev = b
+        .store
+        .snapshot()
+        .missions
+        .get(MISSION_LIVE)
+        .and_then(|m| m.r#ref.as_ref())
+        .map_or(0, |r| r.revision);
+
+    let pause1 = b
+        .client
+        .pause_tree(v1::PauseTreeRequest {
+            meta: common::meta(mission_target(), rev),
+        })
+        .await
+        .expect("pause 1");
+    assert_eq!(phase(&pause1), v1::ReceiptPhase::Completed);
+    rev = pause1.result.as_ref().expect("pause 1 ref").revision;
+    let ckpt1 = b.mission_checkpoint(MISSION_LIVE).expect("checkpoint 1");
+
+    let prep1 = b
+        .client
+        .prepare_transfer(v1::PrepareTransferRequest {
+            meta: common::meta(prepare_target(), 1),
+            transfer_ref: Some(ckpt1),
+        })
+        .await
+        .expect("prepare 1");
+    let handoff_id = prep1.result.as_ref().expect("prep 1 ref").id.clone();
+    b.confirm_transfer_to_studio(&handoff_id).await;
+
+    let resumed = b
+        .client
+        .resume_tree(v1::ResumeTreeRequest {
+            meta: common::meta(mission_target(), rev),
+        })
+        .await
+        .expect("resume");
+    assert_eq!(phase(&resumed), v1::ReceiptPhase::Completed);
+    rev = resumed.result.as_ref().expect("resume ref").revision;
+    assert!(b.mission_checkpoint(MISSION_LIVE).is_none());
+
+    let pause2 = b
+        .client
+        .pause_tree(v1::PauseTreeRequest {
+            meta: common::meta(mission_target(), rev),
+        })
+        .await
+        .expect("pause 2");
+    assert_eq!(phase(&pause2), v1::ReceiptPhase::Completed);
+    let ckpt2 = b.mission_checkpoint(MISSION_LIVE).expect("checkpoint 2");
+
+    let prep2 = b
+        .client
+        .prepare_transfer(v1::PrepareTransferRequest {
+            meta: common::meta(prepare_target(), 1),
+            transfer_ref: Some(ckpt2.clone()),
+        })
+        .await
+        .expect("prepare 2");
+    let unacked = b
+        .client
+        .handoff_mission(v1::HandoffMissionRequest {
+            meta: common::meta(mission_target(), 0),
+            destination_id: ENV_STUDIO.into(),
+            checkpoint_ref: Some(ckpt2.clone()),
+            handoff_fence: 2,
+        })
+        .await
+        .expect("unacked handoff");
+    b.confirm_transfer_to_studio(&handoff_id).await;
+
+    let handed = b
+        .client
+        .handoff_mission(v1::HandoffMissionRequest {
+            meta: common::meta(mission_target(), 0),
+            destination_id: ENV_STUDIO.into(),
+            checkpoint_ref: Some(ckpt2),
+            handoff_fence: 2,
+        })
+        .await
+        .expect("committed handoff");
+
+    let out = HandoffReceipts {
+        first_prepare: (phase(&prep1), prep1.revision, prep1.result),
+        second_prepare: (phase(&prep2), prep2.revision, prep2.result),
+        unacked_after_reprepare: (
+            phase(&unacked),
+            issue_code(&unacked),
+            unacked.issue.and_then(|i| i.blockers),
+        ),
+        committed_handoff: (phase(&handed), handed.revision, handed.result),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn handoff_prepare_and_commit_receipt_revisions_match() {
+    let seen = parity(handoff_prepare_and_commit_receipt_revisions).await;
+    let handoff_id = format!("handoff-{MISSION_LIVE}-2");
+    let handoff_ref = |revision: u64| {
+        Some(v1::Ref {
+            kind: "handoffs".into(),
+            id: handoff_id.clone(),
+            revision,
+            environment_id: ENV_LOCAL.into(),
+        })
+    };
+    assert_eq!(
+        seen.first_prepare,
+        (v1::ReceiptPhase::Accepted, 1, handoff_ref(1))
+    );
+    assert_eq!(
+        seen.second_prepare,
+        (v1::ReceiptPhase::Accepted, 2, handoff_ref(2))
+    );
+    assert_eq!(
+        seen.unacked_after_reprepare,
+        (
+            v1::ReceiptPhase::Rejected,
+            Some(v1::IssueCode::GateBlocked),
+            Some(v1::Ref {
+                kind: "transfer_acknowledgment".into(),
+                id: handoff_id.clone(),
+                revision: 2,
+                environment_id: ENV_LOCAL.into(),
+            })
+        )
+    );
+    assert_eq!(
+        seen.committed_handoff,
+        (v1::ReceiptPhase::Accepted, 3, handoff_ref(3))
+    );
 }

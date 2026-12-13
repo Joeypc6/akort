@@ -306,16 +306,16 @@ impl AkortDaemon {
                 clock: config.clock.clone(),
             },
             move |writer| {
-                let scrubbed = writer
+                writer
                     .internal(|tx| {
                         remote::register_self(tx, &name)?;
-                        let scrubbed = storage::scrub_legacy_pairing_credentials(tx)?;
+                        storage::scrub_legacy_pairing_credentials(tx)?;
                         plan_engine::backfill_outbox_targets(tx)?;
                         remote::backfill_reservations(tx)?;
-                        Ok(scrubbed)
+                        Ok(())
                     })?
                     .map_err(|issue| DaemonError::Invalid(format!("boot rejected: {issue:?}")))?;
-                if scrubbed {
+                if writer.credential_scrub_pending()? {
                     writer.compact_after_scrub()?;
                 }
                 if seed {

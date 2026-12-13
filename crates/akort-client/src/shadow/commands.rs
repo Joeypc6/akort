@@ -113,10 +113,25 @@ impl World {
                 None => return Err(issue(v1::IssueCode::InvalidArgument)),
             },
         };
-        if thread_id.is_some_and(|t| t != self.agents[&agent_id].agent.thread_id) {
+        let rec = &self.agents[&agent_id];
+        let mission_id = (!rec.mission_id.is_empty()).then_some(rec.mission_id.as_str());
+        if thread_id.is_some_and(|t| t != rec.agent.thread_id)
+            || non_empty(&ctx.target.mission_id).is_some_and(|mission| mission_id != Some(mission))
+        {
             return Err(issue(v1::IssueCode::InvalidArgument));
         }
         Ok(agent_id)
+    }
+
+    fn agent_stored_target(&self, agent_id: &str) -> v1::Target {
+        let rec = &self.agents[agent_id];
+        v1::Target {
+            environment_id: self.env_id.clone(),
+            mission_id: (!rec.mission_id.is_empty()).then(|| rec.mission_id.clone()),
+            thread_id: Some(rec.agent.thread_id.clone()),
+            entity_id: Some(agent_id.to_owned()),
+            ..Default::default()
+        }
     }
 
     /// Resolves a message or staged batch, enforcing sealed status, purpose and target scope.
@@ -541,14 +556,18 @@ impl Shared {
     pub(crate) fn send(&self, req: v1::SendRequest) -> R<v1::Receipt> {
         self.command("send", &req, req.meta.as_ref(), |w, ctx| {
             let agent_id = w.ctx_agent(ctx)?;
+            let stored_target = w.agent_stored_target(&agent_id);
             let rec = &w.agents[&agent_id];
             let thread = rec.agent.thread_id.clone();
             let idle = is_terminal(state_of(&rec.agent));
             if !idle || !w.thread_queue(&thread).is_empty() {
                 return Err(blocked(w, "busy", &agent_id, 1));
             }
-            let body =
-                w.body_of_scoped(&req.message_ref, v1::StagePurpose::MessageBody, &ctx.target)?;
+            let body = w.body_of_scoped(
+                &req.message_ref,
+                v1::StagePurpose::MessageBody,
+                &stored_target,
+            )?;
             let turn = w.next_id("turn");
             let r = w.append_transcript(
                 &thread,
@@ -567,9 +586,13 @@ impl Shared {
     pub(crate) fn queue(&self, req: v1::QueueRequest) -> R<v1::Receipt> {
         self.command("queue", &req, req.meta.as_ref(), |w, ctx| {
             let agent_id = w.ctx_agent(ctx)?;
+            let stored_target = w.agent_stored_target(&agent_id);
             check_revision(ctx.expected_revision, 0)?;
-            let body =
-                w.body_of_scoped(&req.message_ref, v1::StagePurpose::MessageBody, &ctx.target)?;
+            let body = w.body_of_scoped(
+                &req.message_ref,
+                v1::StagePurpose::MessageBody,
+                &stored_target,
+            )?;
             let thread = w.agents[&agent_id].agent.thread_id.clone();
             let id = w.next_id("queue");
             let body_id = format!("body-{id}");

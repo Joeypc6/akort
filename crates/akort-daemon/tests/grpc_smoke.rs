@@ -1092,7 +1092,7 @@ async fn pairing_persists_only_the_credential_verifier() {
         count(
             &daemon,
             &format!(
-                "SELECT COUNT(*) FROM receipts WHERE method = 'PairDeviceRequest' AND instr(request, CAST('{DEVICE}' AS BLOB)) > 0"
+                "SELECT COUNT(*) FROM receipts WHERE method = 'PairDeviceRequest' AND format_version = 1 AND instr(request, CAST('{DEVICE}' AS BLOB)) > 0"
             )
         ),
         1
@@ -1449,8 +1449,24 @@ async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() 
         thread_id: Some(thread.into()),
         ..local()
     };
+    let canonical_thread_target = |mission_id: &str, agent: &str, thread: &str| v1::Target {
+        mission_id: Some(mission_id.into()),
+        ..thread_target(agent, thread)
+    };
     let coordinator = thread_target(ids::AGENT_COORDINATOR, ids::THREAD_COORDINATOR);
+    let canonical_coordinator = canonical_thread_target(
+        ids::MISSION_LIVE,
+        ids::AGENT_COORDINATOR,
+        ids::THREAD_COORDINATOR,
+    );
     let client = thread_target(ids::AGENT_CLIENT, &client_thread);
+    let canonical_client =
+        canonical_thread_target(ids::MISSION_LIVE, ids::AGENT_CLIENT, &client_thread);
+    let wrong_mission_coord = canonical_thread_target(
+        ids::MISSION_SEARCH,
+        ids::AGENT_COORDINATOR,
+        ids::THREAD_COORDINATOR,
+    );
     let stage = |target: v1::Target, text: &str| {
         let daemon = daemon.clone();
         let request = stage_message(target, text);
@@ -1464,14 +1480,28 @@ async fn queue_and_edit_queue_enforce_staged_targets_and_one_canonical_thread() 
         meta: meta(target, 0),
         message_ref: Some(message),
     };
-    let for_coordinator = stage(coordinator.clone(), "for the coordinator").await;
-    let for_client = stage(client.clone(), "for the client").await;
+    let for_coordinator = stage(canonical_coordinator, "for the coordinator").await;
+    let for_client = stage(canonical_client, "for the client").await;
+    let for_wrong_mission = stage(wrong_mission_coord.clone(), "for search mission").await;
 
     let cross_target = daemon
         .submit(&owner(), queue_to(client.clone(), for_coordinator.clone()))
         .await
         .expect("cross-target queue");
     assert_rejected(&cross_target, v1::IssueCode::PermissionDenied);
+    let cross_mission = daemon
+        .submit(
+            &owner(),
+            queue_to(coordinator.clone(), for_wrong_mission.clone()),
+        )
+        .await
+        .expect("cross-mission queue batch");
+    assert_rejected(&cross_mission, v1::IssueCode::PermissionDenied);
+    let contradictory_mission = daemon
+        .submit(&owner(), queue_to(wrong_mission_coord, for_wrong_mission))
+        .await
+        .expect("contradictory mission queue");
+    assert_rejected(&contradictory_mission, v1::IssueCode::InvalidArgument);
     let inconsistent = daemon
         .submit(
             &owner(),
@@ -1681,4 +1711,352 @@ async fn spawned_queued_child_reaches_mission_interest_live_and_on_replay() {
     );
     assert_eq!(replay_seen, live_seen, "replay filters by the stored scope");
     shutdown(daemon);
+}
+
+#[tokio::test]
+async fn legacy_sha256_shaped_secret_is_unconditionally_scrubbed_by_format_version() {
+    use prost::Message;
+    use sha2::Digest;
+
+    const DEVICE: &str = "device-sha256-secret";
+    const SECRET: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let legacy_sha256 = |raw: &str| -> String {
+        sha2::Sha256::digest(raw.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    };
+
+    let dir = TestDir::new("legacy-sha256-shaped-scrub");
+    let daemon = open_seeded(&dir, clock());
+    let db_path = daemon.database_path().to_path_buf();
+    let head = daemon.head();
+    let identity = |key: &str| v1::DeviceIdentity {
+        device_id: DEVICE.into(),
+        label: "Sha256 Shaped".into(),
+        public_key: key.into(),
+        platform_key: "ipados".into(),
+    };
+    let begin_req = v1::BeginPairingRequest {
+        meta: meta(local(), 0),
+        identity: Some(identity(SECRET)),
+    };
+    let begin_rid = begin_req
+        .meta
+        .as_ref()
+        .expect("meta")
+        .client_request_id
+        .clone();
+    let begin_receipt = v1::Receipt {
+        client_request_id: begin_rid.clone(),
+        target: Some(local()),
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        revision: 1,
+        result: Some(v1::Ref {
+            kind: "pairing_codes".into(),
+            id: "pair-sha256-01".into(),
+            revision: 1,
+            environment_id: ids::ENV_LOCAL.into(),
+        }),
+        ..Default::default()
+    };
+    let pair_req = v1::PairDeviceRequest {
+        meta: meta(local(), 0),
+        code_ref: begin_receipt.result.clone(),
+        identity: Some(identity(SECRET)),
+    };
+    let pair_rid = pair_req
+        .meta
+        .as_ref()
+        .expect("meta")
+        .client_request_id
+        .clone();
+    let pair_receipt = v1::Receipt {
+        client_request_id: pair_rid.clone(),
+        target: Some(local()),
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        revision: 1,
+        result: Some(v1::Ref {
+            kind: "devices".into(),
+            id: DEVICE.into(),
+            revision: 1,
+            environment_id: ids::ENV_LOCAL.into(),
+        }),
+        ..Default::default()
+    };
+    shutdown(daemon);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        let begin_raw = begin_req.encode_to_vec();
+        let pair_raw = pair_req.encode_to_vec();
+        conn.execute(
+            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+            rusqlite::params![
+                owner().principal,
+                ids::ENV_LOCAL,
+                begin_rid,
+                owner().device,
+                "BeginPairingRequest",
+                akort_daemon::clock::digest_hex(&[b"BeginPairingRequest", &begin_raw]),
+                begin_raw,
+                begin_receipt.encode_to_vec(),
+                (head + 1) as i64,
+            ],
+        )
+        .expect("seed format_version=0 begin");
+        conn.execute(
+            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+            rusqlite::params![
+                owner().principal,
+                ids::ENV_LOCAL,
+                pair_rid,
+                owner().device,
+                "PairDeviceRequest",
+                akort_daemon::clock::digest_hex(&[b"PairDeviceRequest", &pair_raw]),
+                pair_raw,
+                pair_receipt.encode_to_vec(),
+                (head + 2) as i64,
+            ],
+        )
+        .expect("seed format_version=0 pair");
+        let device = v1::Device {
+            r#ref: Some(v1::Ref {
+                kind: "devices".into(),
+                id: DEVICE.into(),
+                revision: 1,
+                environment_id: ids::ENV_LOCAL.into(),
+            }),
+            label: DEVICE.into(),
+            principal_id: owner().principal,
+            platform_key: "ipados".into(),
+            revoked: false,
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('devices', ?1, ?2, ?3)",
+            rusqlite::params![DEVICE, device.encode_to_vec(), (head + 2) as i64],
+        )
+        .expect("seed device entity");
+        let raw_snapshot: String = conn
+            .query_row(
+                "SELECT body FROM state_snapshots WHERE key = 'internal'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read snapshot");
+        let mut snapshot: serde_json::Value =
+            serde_json::from_str(&raw_snapshot).expect("parse snapshot");
+        let obj = snapshot.as_object_mut().expect("snapshot object");
+        obj.remove("credential_verifier_version");
+        obj.get_mut("device_credentials")
+            .and_then(|v| v.as_object_mut())
+            .expect("device_credentials")
+            .insert(
+                DEVICE.into(),
+                serde_json::Value::String(legacy_sha256(SECRET)),
+            );
+        conn.execute(
+            "UPDATE state_snapshots SET body = ?1 WHERE key = 'internal'",
+            rusqlite::params![serde_json::to_string(&snapshot).expect("serialize")],
+        )
+        .expect("write snapshot");
+    }
+
+    let daemon = open_seeded(&dir, clock());
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM receipts WHERE method IN ('BeginPairingRequest', 'PairDeviceRequest') AND format_version = 0"
+        ),
+        0,
+        "all legacy pairing receipts upgraded to format_version = 1"
+    );
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM receipts WHERE method IN ('BeginPairingRequest', 'PairDeviceRequest') AND format_version = 1"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM meta WHERE key = 'credential_scrub_pending' AND value = '0'"
+        ),
+        1
+    );
+    let blob = format!("CAST('{SECRET}' AS BLOB)");
+    assert_eq!(
+        count(
+            &daemon,
+            &format!(
+                "SELECT (SELECT COUNT(*) FROM receipts WHERE instr(request, {blob}) > 0 OR instr(receipt, {blob}) > 0)
+                      + (SELECT COUNT(*) FROM event_log WHERE instr(body, {blob}) > 0)
+                      + (SELECT COUNT(*) FROM entities WHERE instr(body, {blob}) > 0)
+                      + (SELECT COUNT(*) FROM state_snapshots WHERE instr(CAST(body AS BLOB), {blob}) > 0)"
+            )
+        ),
+        0,
+        "zero raw sha256-shaped secret bytes in SQL"
+    );
+    let contains_secret = |path: &std::path::Path| -> bool {
+        std::fs::read(path)
+            .map(|bytes| bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()))
+            .unwrap_or(false)
+    };
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", daemon.database_path().display()));
+    assert!(
+        !contains_secret(daemon.database_path()),
+        "zero raw secret bytes in SQLite file"
+    );
+    assert!(
+        !contains_secret(&wal_path),
+        "zero raw secret bytes in WAL file"
+    );
+
+    assert_eq!(
+        daemon
+            .submit(&owner(), pair_req.clone())
+            .await
+            .expect("replay pair"),
+        pair_receipt
+    );
+    assert_eq!(
+        daemon
+            .submit(&owner(), begin_req)
+            .await
+            .expect("replay begin"),
+        begin_receipt
+    );
+    assert_eq!(
+        daemon
+            .authenticate(None, Some(DEVICE), Some(SECRET), false)
+            .expect("sha256-shaped secret authenticates")
+            .device,
+        DEVICE
+    );
+    let stored = daemon
+        .read(|s| s.internal.device_credentials.get(DEVICE).cloned())
+        .expect("canonical verifier");
+    assert_eq!(
+        stored,
+        akort_daemon::daemon::credential_digest(DEVICE, SECRET)
+    );
+    shutdown(daemon);
+
+    let reopened = open_seeded(&dir, clock());
+    assert_eq!(
+        reopened
+            .authenticate(None, Some(DEVICE), Some(SECRET), false)
+            .expect("second reopen does not double-hash format_version=1 receipt")
+            .device,
+        DEVICE
+    );
+    assert_eq!(
+        reopened
+            .submit(&owner(), pair_req)
+            .await
+            .expect("replay after second reopen"),
+        pair_receipt
+    );
+    shutdown(reopened);
+}
+
+#[tokio::test]
+async fn pending_credential_scrub_flag_retries_compaction_when_receipts_are_already_v1() {
+    const SENTINEL: &str = "uncompacted-scrub-sentinel-8a4f2c91d0e7";
+
+    let dir = TestDir::new("pending-scrub-retry");
+    let daemon = open_seeded(&dir, clock());
+    let db_path = daemon.database_path().to_path_buf();
+    let begun = daemon
+        .submit(
+            &owner(),
+            v1::BeginPairingRequest {
+                meta: meta(local(), 0),
+                identity: Some(v1::DeviceIdentity {
+                    device_id: "device-v1".into(),
+                    label: "V1".into(),
+                    public_key: "v1-secret".into(),
+                    platform_key: "ipados".into(),
+                }),
+            },
+        )
+        .await
+        .expect("begin");
+    assert_accepted(&begun);
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM receipts WHERE format_version < 1"
+        ),
+        0
+    );
+    shutdown(daemon);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+        conn.pragma_update(None, "secure_delete", "OFF")
+            .expect("disable secure_delete to leave deleted sentinel bytes in freelist");
+        let payload = format!("{SENTINEL}{}", "x".repeat(4096));
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('stale_sentinel', ?1)",
+            rusqlite::params![payload],
+        )
+        .expect("insert sentinel");
+        conn.execute("DELETE FROM meta WHERE key = 'stale_sentinel'", [])
+            .expect("delete sentinel");
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('credential_scrub_pending', '1')
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .expect("mark credential_scrub_pending=1");
+    }
+
+    let raw_before = std::fs::read(&db_path).expect("read sqlite before reopen");
+    assert!(
+        raw_before
+            .windows(SENTINEL.len())
+            .any(|w| w == SENTINEL.as_bytes()),
+        "deleted sentinel bytes must be present on disk before compaction"
+    );
+
+    let reopened = open_seeded(&dir, clock());
+    assert_eq!(
+        count(
+            &reopened,
+            "SELECT COUNT(*) FROM receipts WHERE format_version < 1"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &reopened,
+            "SELECT COUNT(*) FROM meta WHERE key = 'credential_scrub_pending' AND value = '0'"
+        ),
+        1,
+        "pending flag must be cleared to '0' after verified compaction"
+    );
+    let raw_after = std::fs::read(reopened.database_path()).expect("read sqlite after reopen");
+    assert!(
+        !raw_after
+            .windows(SENTINEL.len())
+            .any(|w| w == SENTINEL.as_bytes()),
+        "VACUUM must remove stale bytes even when all receipts were already format_version=1"
+    );
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", reopened.database_path().display()));
+    if let Ok(wal_bytes) = std::fs::read(&wal_path) {
+        assert!(
+            !wal_bytes
+                .windows(SENTINEL.len())
+                .any(|w| w == SENTINEL.as_bytes()),
+            "verified wal_checkpoint(TRUNCATE) must leave zero sentinel bytes in WAL"
+        );
+    }
+    shutdown(reopened);
 }

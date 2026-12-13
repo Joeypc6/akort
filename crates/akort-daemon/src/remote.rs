@@ -353,7 +353,7 @@ pub(crate) fn prepare_transfer(tx: &mut Tx, request: &v1::PrepareTransferRequest
         ("missions", &mission_id),
         Vec::new(),
     );
-    Ok(Accepted::intent(next_fence, result))
+    Ok(Accepted::intent(rev, result))
 }
 
 pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) -> Decision {
@@ -434,7 +434,7 @@ pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) 
     handoff.state = Some(v1::HandoffState::Fenced as i32);
     handoff.checkpoint_ref = Some(checkpoint);
     handoff.started_at = Some(ts(tx.now));
-    bump(&mut handoff.r#ref);
+    let rev = bump(&mut handoff.r#ref);
     let result = handoff.r#ref.clone();
     tx.put(handoff);
     let destination_id = request.destination_id.clone();
@@ -451,7 +451,7 @@ pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) 
         ("missions", &mission_id),
         Vec::new(),
     );
-    Ok(Accepted::intent(fence, result))
+    Ok(Accepted::intent(rev, result))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

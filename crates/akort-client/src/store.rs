@@ -207,6 +207,24 @@ impl StoreSnapshot {
         self.agents.values().find(|a| a.thread_id == thread_id)
     }
 
+    pub fn agent_mission(&self, agent_id: &str) -> Option<String> {
+        let mut cursor = agent_id;
+        for _ in 0..=self.agents.len() {
+            let agent = self.agents.get(cursor)?;
+            match agent.parent_id.as_deref().filter(|p| !p.is_empty()) {
+                Some(parent) => cursor = parent,
+                None => {
+                    return self
+                        .missions
+                        .iter()
+                        .find(|(_, m)| m.root_id == cursor)
+                        .map(|(id, _)| id.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// Confirmed queue items with tentative edits applied, followed by tentative appends in submit order.
     pub fn queue_view(&self, thread_id: &str) -> Vec<QueueEntry> {
         let mut confirmed: Vec<&v1::QueueItem> = self
@@ -838,10 +856,16 @@ impl AkortStore {
 
     fn thread_target(&self, thread_id: &str) -> v1::Target {
         let snapshot = self.snapshot();
-        let agent = snapshot.agent_by_thread(thread_id);
+        let entity_id = snapshot
+            .agent_by_thread(thread_id)
+            .map(|a| rid(&a.r#ref).to_owned());
+        let mission_id = entity_id
+            .as_deref()
+            .and_then(|id| snapshot.agent_mission(id));
         v1::Target {
+            mission_id,
             thread_id: Some(thread_id.to_owned()),
-            entity_id: agent.map(|a| rid(&a.r#ref).to_owned()),
+            entity_id,
             ..self.target()
         }
     }
@@ -851,10 +875,15 @@ impl AkortStore {
         let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
         Box::pin(async move {
             let target = store.thread_target(&thread_id);
+            let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
+                target.clone()
+            } else {
+                store.target()
+            };
             let message_ref = store
                 .stage_for(
                     v1::StagePurpose::MessageBody,
-                    target.clone(),
+                    stage_target,
                     text.clone().into_bytes(),
                 )
                 .await?;
@@ -876,10 +905,15 @@ impl AkortStore {
         let (thread_id, text) = (thread_id.to_owned(), text.to_owned());
         Box::pin(async move {
             let target = store.thread_target(&thread_id);
+            let stage_target = if target.mission_id.is_some() && target.entity_id.is_some() {
+                target.clone()
+            } else {
+                store.target()
+            };
             let message_ref = store
                 .stage_for(
                     v1::StagePurpose::MessageBody,
-                    target.clone(),
+                    stage_target,
                     text.into_bytes(),
                 )
                 .await?;
