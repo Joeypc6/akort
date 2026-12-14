@@ -1,0 +1,27 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: akort-dev-tls
+  namespace: akort
+spec:
+  secretName: akort-dev-tls
+  dnsNames:
+    - akort.dev
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: letsencrypt-prod
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: www-akort-dev-tls
+  namespace: akort
+spec:
+  secretName: www-akort-dev-tls
+  dnsNames:
+    - www.akort.dev
+  issuerRef:
+    group: cert-manager.io
+    kind: ClusterIssuer
+    name: letsencrypt-prod

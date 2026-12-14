@@ -6,10 +6,13 @@ import {
   DELEGATION_LIMITS,
   DELEGATION_RATES,
   formatPercent,
+  formatSignedUsd,
   formatTokens,
   formatUsd,
+  type BaselineCeiling,
   type DelegationComparison,
   type DelegationInput,
+  type RoutingMode,
 } from "./delegationMath";
 
 export interface DeltaReadout {
@@ -19,29 +22,10 @@ export interface DeltaReadout {
 }
 
 export function getHeadlineDeltaReadouts(result: DelegationComparison): {
-  tokens: DeltaReadout;
   cost: DeltaReadout;
+  compactionsAvoided: number;
 } {
   const copy = COPY.routing.calculator;
-
-  const tokens: DeltaReadout =
-    result.inputTokensDelta > 0
-      ? {
-          direction: "lower",
-          percentText: formatPercent(result.inputTokensDeltaPct),
-          label: copy.tokensLowerLabel,
-        }
-      : result.teamUsesMoreTokens
-        ? {
-            direction: "higher",
-            percentText: formatPercent(Math.abs(result.inputTokensDeltaPct)),
-            label: copy.tokensHigherLabel,
-          }
-        : {
-            direction: "same",
-            percentText: "0%",
-            label: copy.tokensSameLabel,
-          };
 
   const cost: DeltaReadout =
     result.costDeltaUsd > 0
@@ -62,64 +46,58 @@ export function getHeadlineDeltaReadouts(result: DelegationComparison): {
             label: copy.costSameLabel,
           };
 
-  return { tokens, cost };
+  return { cost, compactionsAvoided: result.compactionsAvoided };
 }
 
-export function DelegationCalculator() {
-  const [input, setInput] = useState<DelegationInput>(DELEGATION_DEFAULTS);
-  const turnsId = useId();
+const CEILING_ORDER: readonly BaselineCeiling[] = ["compact200k", "extended367k", "window1m"];
+const ROUTING_ORDER: readonly RoutingMode[] = ["sameModel", "roleRouted"];
+
+export interface DelegationCalculatorProps {
+  initialInput?: DelegationInput;
+}
+
+export function DelegationCalculator({
+  initialInput = DELEGATION_DEFAULTS,
+}: DelegationCalculatorProps) {
+  const [input, setInput] = useState<DelegationInput>(initialInput);
   const agentsId = useId();
+  const callsId = useId();
   const growthId = useId();
+  const ceilingGroupId = useId();
+  const routingGroupId = useId();
 
   const copy = COPY.routing.calculator;
   const result = computeDelegationComparison(input);
   const headlines = getHeadlineDeltaReadouts(result);
   const isDefault =
-    input.totalTurns === DELEGATION_DEFAULTS.totalTurns &&
     input.scopedAgents === DELEGATION_DEFAULTS.scopedAgents &&
-    input.tokensPerTurnK === DELEGATION_DEFAULTS.tokensPerTurnK;
+    input.callsPerAgent === DELEGATION_DEFAULTS.callsPerAgent &&
+    input.growthPerAgentK === DELEGATION_DEFAULTS.growthPerAgentK &&
+    input.baselineCeiling === DELEGATION_DEFAULTS.baselineCeiling &&
+    input.routingMode === DELEGATION_DEFAULTS.routingMode;
 
-  const teamBarWidthPct =
-    result.single.totalInputTokens > 0
-      ? Math.min(100, Math.max(4, (result.team.totalInputTokens / result.single.totalInputTokens) * 100))
-      : 100;
+  const maxCost = Math.max(result.single.estimatedCostUsd, result.team.estimatedCostUsd, 0.01);
+  const singleBarWidthPct = Math.min(
+    100,
+    Math.max(4, (result.single.estimatedCostUsd / maxCost) * 100),
+  );
+  const teamBarWidthPct = Math.min(
+    100,
+    Math.max(4, (result.team.estimatedCostUsd / maxCost) * 100),
+  );
 
-  const turnsPerAgentLabel = Number.isInteger(result.team.turnsPerThread)
-    ? `${result.team.turnsPerThread}`
-    : result.team.turnsPerThread.toFixed(1);
+  const ceilingOption = copy.ceilingOptions[result.input.baselineCeiling];
+  const routingOption = copy.routingOptions[result.input.routingMode];
+  const teamPeakK = Math.round(result.team.peakContextK);
+  const teamAvgK = Math.round(result.team.avgContextK);
 
-  const anyCliff =
-    result.single.exceedsLongContextCliff || result.team.exceedsLongContextCliff;
-  const cliffBody =
-    result.single.exceedsLongContextCliff && result.team.exceedsLongContextCliff
-      ? copy.cliffBodyBoth
-      : result.single.exceedsLongContextCliff
-        ? copy.cliffBodyActive
-        : copy.cliffBodyIdle;
+  const calloutText =
+    result.input.baselineCeiling === "compact200k" && result.input.routingMode === "sameModel"
+      ? copy.honestCalloutCompactSame(result.compactionsAvoided)
+      : copy.honestCalloutGeneral(result.compactionsAvoided);
 
-  const cliffBadge =
-    result.single.exceedsLongContextCliff && result.team.exceedsLongContextCliff
-      ? `1-thread ${result.single.surchargeTurns}t · team ${result.team.surchargeTurns}t >200k`
-      : result.single.exceedsLongContextCliff
-        ? `${result.single.peakContextK}k peak · ${result.single.surchargeTurns} turns >200k`
-        : `≤${DELEGATION_RATES.longContextCliffK}k peak`;
-
-  const anyBusts = result.single.compactionBusts > 0 || result.team.compactionBusts > 0;
-  const bustBody =
-    result.single.compactionBusts > 0 && result.team.compactionBusts > 0
-      ? copy.bustBodyBoth
-      : result.single.compactionBusts > 0
-        ? copy.bustBodyActive
-        : copy.bustBodyIdle;
-
-  const bustBadge =
-    result.single.compactionBusts > 0 && result.team.compactionBusts > 0
-      ? `${result.single.compactionBusts}× 1-thread · ${result.team.compactionBusts}× team`
-      : result.single.compactionBusts > 0
-        ? `${result.single.compactionBusts}× 1-thread · 0 team`
-        : "0 resets · warm cache";
-
-  const baseRateLabel = `$${DELEGATION_RATES.baseUncachedPerMTokUsd.toFixed(2)} / $${DELEGATION_RATES.baseCachedPerMTokUsd.toFixed(2)} per MTok`;
+  const frontierLabel = `$${DELEGATION_RATES.frontierModel.inputPerMTokUsd}/$${DELEGATION_RATES.frontierModel.outputPerMTokUsd}`;
+  const workerLabel = `$${DELEGATION_RATES.routedWorkerModel.inputPerMTokUsd}/$${DELEGATION_RATES.routedWorkerModel.outputPerMTokUsd}`;
 
   return (
     <div className="module-shell calc-shell" aria-labelledby="delegation-calc-heading">
@@ -127,8 +105,8 @@ export function DelegationCalculator() {
         <div className="module-bar-left">
           <span className="example-tag mono">{copy.badge}</span>
           <span className="mission-meta mono">
-            {result.input.totalTurns} turns · {result.input.scopedAgents} agents · +
-            {result.input.tokensPerTurnK}k/turn
+            {result.input.scopedAgents} agents · {result.input.callsPerAgent} calls/agent (
+            {result.single.totalCalls} total) · {ceilingOption.label} · {routingOption.label}
           </span>
         </div>
         <div className="module-bar-actions">
@@ -146,9 +124,7 @@ export function DelegationCalculator() {
       <div className="calc-body">
         <div className="calc-head">
           <div>
-            <span className="mono detail-label">
-              Turn-by-turn prefix accumulation · Per-thread compaction & cache economics
-            </span>
+            <span className="mono detail-label">{copy.eyebrow}</span>
             <h3 id="delegation-calc-heading" className="pools-title">
               {copy.title}
             </h3>
@@ -156,63 +132,28 @@ export function DelegationCalculator() {
           </div>
           <div className="calc-headline-savings" aria-live="polite">
             <div
-              className={`calc-saving-pill${
-                headlines.tokens.direction === "higher"
-                  ? " calc-saving-pill-higher"
-                  : headlines.tokens.direction === "same"
-                    ? " calc-saving-pill-neutral"
-                    : ""
-              } mono`}
-            >
-              <span className="calc-saving-num">{headlines.tokens.percentText}</span>
-              <span className="calc-saving-label">{headlines.tokens.label}</span>
-            </div>
-            <div
               className={`calc-saving-pill ${
                 headlines.cost.direction === "lower"
                   ? "calc-saving-pill-cost"
                   : headlines.cost.direction === "higher"
-                    ? "calc-saving-pill-higher"
+                    ? "calc-saving-pill-negative"
                     : "calc-saving-pill-neutral"
               } mono`}
             >
               <span className="calc-saving-num">{headlines.cost.percentText}</span>
               <span className="calc-saving-label">{headlines.cost.label}</span>
             </div>
+            <div className="calc-saving-pill mono">
+              <span className="calc-saving-num">{result.compactionsAvoided}</span>
+              <span className="calc-saving-label">
+                {copy.compactionsAvoidedLabel(result.compactionsAvoided)}
+              </span>
+            </div>
           </div>
         </div>
 
         <div className="calc-grid">
           <div className="calc-controls">
-            <div className="calc-slider-card">
-              <div className="calc-slider-head">
-                <label htmlFor={turnsId} className="calc-slider-label">
-                  {copy.turnsLabel}
-                </label>
-                <span className="calc-slider-readout mono">{result.input.totalTurns} turns</span>
-              </div>
-              <input
-                id={turnsId}
-                type="range"
-                className="calc-range"
-                min={DELEGATION_LIMITS.turns.min}
-                max={DELEGATION_LIMITS.turns.max}
-                step={DELEGATION_LIMITS.turns.step}
-                value={input.totalTurns}
-                aria-valuetext={`${result.input.totalTurns} total turns`}
-                onChange={(event) =>
-                  setInput((prev) => ({ ...prev, totalTurns: Number(event.target.value) }))
-                }
-              />
-              <div className="calc-slider-bounds mono">
-                <span>{DELEGATION_LIMITS.turns.min}</span>
-                <span>
-                  1-Thread: {result.input.totalTurns} · Team: {turnsPerAgentLabel}/agent
-                </span>
-                <span>{DELEGATION_LIMITS.turns.max}</span>
-              </div>
-            </div>
-
             <div className="calc-slider-card">
               <div className="calc-slider-head">
                 <label htmlFor={agentsId} className="calc-slider-label">
@@ -226,9 +167,9 @@ export function DelegationCalculator() {
                 id={agentsId}
                 type="range"
                 className="calc-range"
-                min={DELEGATION_LIMITS.agents.min}
-                max={DELEGATION_LIMITS.agents.max}
-                step={DELEGATION_LIMITS.agents.step}
+                min={DELEGATION_LIMITS.scopedAgents.min}
+                max={DELEGATION_LIMITS.scopedAgents.max}
+                step={DELEGATION_LIMITS.scopedAgents.step}
                 value={input.scopedAgents}
                 aria-valuetext={`${result.input.scopedAgents} scoped agents`}
                 onChange={(event) =>
@@ -236,11 +177,40 @@ export function DelegationCalculator() {
                 }
               />
               <div className="calc-slider-bounds mono">
-                <span>{DELEGATION_LIMITS.agents.min}</span>
-                <span>
-                  {result.input.scopedAgents} independent threads ({turnsPerAgentLabel} turns each)
+                <span>{DELEGATION_LIMITS.scopedAgents.min}</span>
+                <span>{result.single.totalCalls} total API calls</span>
+                <span>{DELEGATION_LIMITS.scopedAgents.max}</span>
+              </div>
+            </div>
+
+            <div className="calc-slider-card">
+              <div className="calc-slider-head">
+                <label htmlFor={callsId} className="calc-slider-label">
+                  {copy.callsPerAgentLabel}
+                </label>
+                <span className="calc-slider-readout mono">
+                  {result.input.callsPerAgent} calls
                 </span>
-                <span>{DELEGATION_LIMITS.agents.max}</span>
+              </div>
+              <input
+                id={callsId}
+                type="range"
+                className="calc-range"
+                min={DELEGATION_LIMITS.callsPerAgent.min}
+                max={DELEGATION_LIMITS.callsPerAgent.max}
+                step={DELEGATION_LIMITS.callsPerAgent.step}
+                value={input.callsPerAgent}
+                aria-valuetext={`${result.input.callsPerAgent} API calls per agent`}
+                onChange={(event) =>
+                  setInput((prev) => ({ ...prev, callsPerAgent: Number(event.target.value) }))
+                }
+              />
+              <div className="calc-slider-bounds mono">
+                <span>{DELEGATION_LIMITS.callsPerAgent.min}</span>
+                <span>
+                  1-Thread: {result.single.totalCalls} · Team: {result.input.callsPerAgent}/agent
+                </span>
+                <span>{DELEGATION_LIMITS.callsPerAgent.max}</span>
               </div>
             </div>
 
@@ -249,30 +219,95 @@ export function DelegationCalculator() {
                 <label htmlFor={growthId} className="calc-slider-label">
                   {copy.growthLabel}
                 </label>
-                <span className="calc-slider-readout mono">
-                  +{result.input.tokensPerTurnK}k / turn
-                </span>
+                <span className="calc-slider-readout mono">+{result.input.growthPerAgentK}k</span>
               </div>
               <input
                 id={growthId}
                 type="range"
                 className="calc-range"
-                min={DELEGATION_LIMITS.tokensPerTurnK.min}
-                max={DELEGATION_LIMITS.tokensPerTurnK.max}
-                step={DELEGATION_LIMITS.tokensPerTurnK.step}
-                value={input.tokensPerTurnK}
-                aria-valuetext={`Plus ${result.input.tokensPerTurnK}k tokens added per turn`}
+                min={DELEGATION_LIMITS.growthPerAgentK.min}
+                max={DELEGATION_LIMITS.growthPerAgentK.max}
+                step={DELEGATION_LIMITS.growthPerAgentK.step}
+                value={input.growthPerAgentK}
+                aria-valuetext={`Plus ${result.input.growthPerAgentK}k incremental context per agent`}
                 onChange={(event) =>
-                  setInput((prev) => ({
-                    ...prev,
-                    tokensPerTurnK: Number(event.target.value),
-                  }))
+                  setInput((prev) => ({ ...prev, growthPerAgentK: Number(event.target.value) }))
                 }
               />
               <div className="calc-slider-bounds mono">
-                <span>+{DELEGATION_LIMITS.tokensPerTurnK.min}k</span>
-                <span>{copy.growthFormula}</span>
-                <span>+{DELEGATION_LIMITS.tokensPerTurnK.max}k</span>
+                <span>+{DELEGATION_LIMITS.growthPerAgentK.min}k</span>
+                <span>
+                  {DELEGATION_RATES.basePrefixK}k base → peak {teamPeakK}k (avg {teamAvgK}k)
+                </span>
+                <span>+{DELEGATION_LIMITS.growthPerAgentK.max}k</span>
+              </div>
+            </div>
+
+            <div className="calc-slider-card">
+              <div className="calc-slider-head">
+                <span id={ceilingGroupId} className="calc-slider-label">
+                  {copy.ceilingLabel}
+                </span>
+                <span className="calc-slider-readout mono">{result.ceilingK}k cap</span>
+              </div>
+              <div
+                className="calc-toggle-group"
+                role="group"
+                aria-labelledby={ceilingGroupId}
+              >
+                {CEILING_ORDER.map((key) => {
+                  const opt = copy.ceilingOptions[key];
+                  const active = result.input.baselineCeiling === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`calc-toggle-btn mono${active ? " is-active" : ""}`}
+                      aria-pressed={active}
+                      onClick={() => setInput((prev) => ({ ...prev, baselineCeiling: key }))}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="calc-slider-bounds mono">
+                <span>{ceilingOption.note}</span>
+                <span>Resets to {DELEGATION_RATES.postCompactK}k</span>
+              </div>
+            </div>
+
+            <div className="calc-slider-card">
+              <div className="calc-slider-head">
+                <span id={routingGroupId} className="calc-slider-label">
+                  {copy.routingLabel}
+                </span>
+                <span className="calc-slider-readout mono">{routingOption.label}</span>
+              </div>
+              <div
+                className="calc-toggle-group calc-toggle-group-two"
+                role="group"
+                aria-labelledby={routingGroupId}
+              >
+                {ROUTING_ORDER.map((key) => {
+                  const opt = copy.routingOptions[key];
+                  const active = result.input.routingMode === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`calc-toggle-btn mono${active ? " is-active" : ""}`}
+                      aria-pressed={active}
+                      onClick={() => setInput((prev) => ({ ...prev, routingMode: key }))}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="calc-slider-bounds mono">
+                <span>{routingOption.note}</span>
+                <span>+{Math.round(DELEGATION_RATES.coordOverheadPct * 100)}% coord</span>
               </div>
             </div>
           </div>
@@ -284,8 +319,8 @@ export function DelegationCalculator() {
                   <div>
                     <h4 className="calc-mode-title">{copy.singleTitle}</h4>
                     <span className="calc-mode-formula mono">
-                      {copy.singleFormula} · peak {result.single.peakContextK}k (avg{" "}
-                      {Math.round(result.single.avgContextK)}k)
+                      {result.single.totalCalls} steps · peak {Math.round(result.single.peakContextK)}k
+                      (avg {Math.round(result.single.avgContextK)}k)
                     </span>
                   </div>
                   <span
@@ -293,14 +328,21 @@ export function DelegationCalculator() {
                       result.single.exceedsLongContextCliff ? "calc-badge-warn" : "calc-badge-ok"
                     }`}
                   >
-                    {result.single.exceedsLongContextCliff
-                      ? `${result.single.surchargeTurns} turns >200k · ${result.single.surchargeMultiplier}×`
-                      : "≤200k peak · 1× base"}
+                    {result.single.surchargeSteps > 0 && result.single.summarySurchargeSteps > 0
+                      ? `${result.single.surchargeSteps} work + ${result.single.summarySurchargeSteps} summary >200k · 2×`
+                      : result.single.surchargeSteps > 0
+                        ? `${result.single.surchargeSteps} work steps >200k · 2×`
+                        : result.single.summarySurchargeSteps > 0
+                          ? `Work ≤200k · ${result.single.summarySurchargeSteps} summary >200k (2×)`
+                          : "≤200k peak · 1× base"}
                   </span>
                 </div>
 
                 <div className="calc-bar-track" aria-hidden="true">
-                  <div className="calc-bar-fill calc-bar-single" style={{ width: "100%" }} />
+                  <div
+                    className="calc-bar-fill calc-bar-single"
+                    style={{ width: `${singleBarWidthPct}%` }}
+                  />
                 </div>
 
                 <dl className="calc-metrics">
@@ -315,29 +357,25 @@ export function DelegationCalculator() {
                     </dd>
                   </div>
                   <div className="calc-metric">
-                    <dt>{copy.cacheHitLabel}</dt>
-                    <dd className="mono">
-                      {formatPercent(result.single.effectiveCacheHitRate * 100)}
-                    </dd>
+                    <dt>{copy.compactionsLabel}</dt>
+                    <dd className="mono">{result.single.compactions}</dd>
                   </div>
                 </dl>
 
                 <div className="calc-mode-badges mono">
                   <span
                     className={`calc-badge ${
-                      result.single.compactionBusts > 0 ? "calc-badge-warn" : "calc-badge-ok"
+                      result.single.compactions > 0 ? "calc-badge-warn" : "calc-badge-ok"
                     }`}
                   >
-                    {result.single.compactionBusts > 0
-                      ? `${result.single.compactionBusts} compaction cache ${
-                          result.single.compactionBusts === 1 ? "bust" : "busts"
-                        } (+${formatUsd(result.single.compactionBustPenaltyUsd)})`
-                      : "0 compaction busts · warm cache"}
+                    {result.single.compactions > 0
+                      ? `${result.single.compactions}× compact (${formatUsd(result.single.compactionSummaryCostUsd)} summary)`
+                      : "0 compactions · warm cache"}
                   </span>
                   <span className="calc-rate-chip">
                     {result.single.exceedsLongContextCliff
-                      ? `${baseRateLabel} · 2× >200k`
-                      : baseRateLabel}
+                      ? `${frontierLabel} · 2× >200k`
+                      : `${frontierLabel} base`}
                   </span>
                 </div>
               </article>
@@ -347,8 +385,8 @@ export function DelegationCalculator() {
                   <div>
                     <h4 className="calc-mode-title">{copy.teamTitle}</h4>
                     <span className="calc-mode-formula mono">
-                      {copy.teamFormula} · peak {result.team.peakContextK}k (avg{" "}
-                      {Math.round(result.team.avgContextK)}k)
+                      {result.input.scopedAgents}×{result.input.callsPerAgent} + 12% coord · peak{" "}
+                      {teamPeakK}k (avg {teamAvgK}k)
                     </span>
                   </div>
                   <span
@@ -357,14 +395,16 @@ export function DelegationCalculator() {
                     }`}
                   >
                     {result.team.exceedsLongContextCliff
-                      ? `${result.team.surchargeTurns} turns >200k · ${result.team.surchargeMultiplier}×`
+                      ? `${result.team.surchargeSteps} steps >200k · 2×`
                       : "≤200k peak · 1× base"}
                   </span>
                 </div>
 
                 <div className="calc-bar-track" aria-hidden="true">
                   <div
-                    className="calc-bar-fill calc-bar-team"
+                    className={`calc-bar-fill ${
+                      result.teamCostsMore ? "calc-bar-team-higher" : "calc-bar-team"
+                    }`}
                     style={{ width: `${teamBarWidthPct}%` }}
                   />
                 </div>
@@ -381,7 +421,7 @@ export function DelegationCalculator() {
                         headlines.cost.direction === "lower"
                           ? "calc-cost-team"
                           : headlines.cost.direction === "higher"
-                            ? "calc-cost-team-higher"
+                            ? "calc-cost-team-negative"
                             : "calc-cost-team-neutral"
                       }`}
                     >
@@ -389,57 +429,111 @@ export function DelegationCalculator() {
                     </dd>
                   </div>
                   <div className="calc-metric">
-                    <dt>{copy.cacheHitLabel}</dt>
-                    <dd className="mono">
-                      {formatPercent(result.team.effectiveCacheHitRate * 100)}
-                    </dd>
+                    <dt>{copy.compactionsLabel}</dt>
+                    <dd className="mono">{result.team.compactions}</dd>
                   </div>
                 </dl>
 
                 <div className="calc-mode-badges mono">
-                  <span
-                    className={`calc-badge ${
-                      result.team.compactionBusts > 0 ? "calc-badge-warn" : "calc-badge-ok"
-                    }`}
-                  >
-                    {result.team.compactionBusts > 0
-                      ? `${result.team.compactionBusts} compaction cache ${
-                          result.team.compactionBusts === 1 ? "bust" : "busts"
-                        } (+${formatUsd(result.team.compactionBustPenaltyUsd)})`
-                      : "0 compaction busts · warm sticky cache"}
+                  <span className="calc-badge calc-badge-ok">
+                    0 compactions · {formatPercent(result.team.effectiveCacheHitRate * 100)} cached
                   </span>
                   <span className="calc-rate-chip">
-                    {result.team.exceedsLongContextCliff
-                      ? `${baseRateLabel} · 2× >200k`
-                      : baseRateLabel}
+                    {result.input.routingMode === "roleRouted"
+                      ? `Coord ${frontierLabel} · Workers ${workerLabel}`
+                      : `All ${frontierLabel}`}
                   </span>
                 </div>
               </article>
             </div>
 
-            <div className="calc-mechanisms">
-              <div className={`calc-mech-card${anyCliff ? " is-triggered" : ""}`}>
-                <div className="calc-mech-head">
-                  <h4 className="subpanel-title">{copy.cliffHeading}</h4>
-                  <span
-                    className={`calc-badge mono ${anyCliff ? "calc-badge-warn" : "calc-badge-ok"}`}
-                  >
-                    {cliffBadge}
-                  </span>
-                </div>
-                <p className="calc-mech-body">{cliffBody}</p>
+            {result.teamCostsMore ? (
+              <div className="calc-honest-callout" role="status">
+                <p className="calc-honest-callout-body">{calloutText}</p>
               </div>
+            ) : null}
 
-              <div className={`calc-mech-card${anyBusts ? " is-triggered" : ""}`}>
-                <div className="calc-mech-head">
-                  <h4 className="subpanel-title">{copy.bustHeading}</h4>
+            <div className="calc-decomp-panel" aria-label={copy.decompositionHeading}>
+              <div className="calc-decomp-head">
+                <h4 className="subpanel-title">{copy.decompositionHeading}</h4>
+                <span className="calc-decomp-formula mono">
+                  Routing + Context − Coord = Net
+                  {result.decomposition.hasCentRoundingDiff
+                    ? ` · ${copy.decompCentRoundingNote}`
+                    : ""}
+                </span>
+              </div>
+              <div className="calc-decomp-grid">
+                <div className="calc-decomp-item">
+                  <span className="calc-decomp-label">{copy.decompRoutingTitle}</span>
                   <span
-                    className={`calc-badge mono ${anyBusts ? "calc-badge-warn" : "calc-badge-ok"}`}
+                    className={`calc-decomp-val mono ${
+                      result.decomposition.routingSavingsUsd > 0
+                        ? "calc-val-pos"
+                        : "calc-val-neutral"
+                    }`}
                   >
-                    {bustBadge}
+                    {formatSignedUsd(result.decomposition.routingSavingsUsd)}
+                  </span>
+                  <span className="calc-decomp-sub">
+                    {result.input.routingMode === "roleRouted"
+                      ? copy.decompRoutingSubRouted
+                      : copy.decompRoutingSubSame}
                   </span>
                 </div>
-                <p className="calc-mech-body">{bustBody}</p>
+
+                <div className="calc-decomp-item">
+                  <span className="calc-decomp-label">{copy.decompContextTitle}</span>
+                  <span
+                    className={`calc-decomp-val mono ${
+                      result.decomposition.contextWindowDeltaUsd > 0
+                        ? "calc-val-pos"
+                        : result.decomposition.contextWindowDeltaUsd < 0
+                          ? "calc-val-neg"
+                          : "calc-val-neutral"
+                    }`}
+                  >
+                    {formatSignedUsd(result.decomposition.contextWindowDeltaUsd)}
+                  </span>
+                  <span className="calc-decomp-sub">{copy.decompContextSub}</span>
+                </div>
+
+                <div className="calc-decomp-item">
+                  <span className="calc-decomp-label">{copy.decompCoordTitle}</span>
+                  <span className="calc-decomp-val mono calc-val-neg">
+                    {formatSignedUsd(-result.decomposition.coordOverheadUsd)}
+                  </span>
+                  <span className="calc-decomp-sub">{copy.decompCoordSub}</span>
+                </div>
+
+                <div
+                  className={`calc-decomp-item calc-decomp-net${
+                    result.teamCostsMore ? " is-negative" : ""
+                  }`}
+                >
+                  <span className="calc-decomp-label">
+                    {result.decomposition.netSavingsUsd > 0
+                      ? copy.decompNetTitle
+                      : copy.decompNetTitleNeutral}
+                  </span>
+                  <span
+                    className={`calc-decomp-val mono ${
+                      result.decomposition.netSavingsUsd > 0
+                        ? "calc-val-pos"
+                        : result.decomposition.netSavingsUsd < 0
+                          ? "calc-val-neg"
+                          : "calc-val-neutral"
+                    }`}
+                  >
+                    {formatSignedUsd(result.decomposition.netSavingsUsd)} (
+                    {formatPercent(result.decomposition.netSavingsPct)})
+                  </span>
+                  <span className="calc-decomp-sub">
+                    {result.teamCostsMore
+                      ? copy.decompNetSubNegative(result.compactionsAvoided)
+                      : copy.decompNetSubPositive(result.compactionsAvoided)}
+                  </span>
+                </div>
               </div>
             </div>
           </div>

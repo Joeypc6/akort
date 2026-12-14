@@ -1,252 +1,487 @@
+export type BaselineCeiling = "compact200k" | "extended367k" | "window1m";
+export type RoutingMode = "sameModel" | "roleRouted";
+
 export interface DelegationInput {
-  totalTurns: number;
   scopedAgents: number;
-  tokensPerTurnK: number;
+  callsPerAgent: number;
+  growthPerAgentK: number;
+  baselineCeiling: BaselineCeiling;
+  routingMode: RoutingMode;
+}
+
+export interface ModelRate {
+  inputPerMTokUsd: number;
+  outputPerMTokUsd: number;
 }
 
 export interface ModeEstimate {
+  totalCalls: number;
+  callsPerThread: number;
   avgContextK: number;
   peakContextK: number;
-  turnsPerThread: number;
   totalInputTokens: number;
-  cachedTokens: number;
-  uncachedTokens: number;
+  workerInputTokens: number;
+  coordinatorInputTokens: number;
+  cachedReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
   effectiveCacheHitRate: number;
-  surchargeTurns: number;
+  surchargeSteps: number;
+  summarySurchargeSteps: number;
   exceedsLongContextCliff: boolean;
-  surchargeMultiplier: number;
-  compactionBusts: number;
-  compactionBustPenaltyUsd: number;
+  compactions: number;
+  compactionSummaryCostUsd: number;
   estimatedCostUsd: number;
+}
+
+export interface CostDecomposition {
+  routingSavingsUsd: number;
+  contextWindowDeltaUsd: number;
+  coordOverheadUsd: number;
+  netSavingsUsd: number;
+  netSavingsPct: number;
+  hasCentRoundingDiff: boolean;
 }
 
 export interface DelegationComparison {
   input: DelegationInput;
+  ceilingK: number;
   single: ModeEstimate;
   team: ModeEstimate;
-  fewerInputTokens: number;
-  fewerInputTokensPct: number;
+  decomposition: CostDecomposition;
+  compactionsAvoided: number;
   inputTokensDelta: number;
   inputTokensDeltaPct: number;
   teamUsesMoreTokens: boolean;
-  costSavingsUsd: number;
-  costSavingsPct: number;
   costDeltaUsd: number;
   costDeltaPct: number;
   teamCostsMore: boolean;
 }
 
 export const DELEGATION_DEFAULTS: DelegationInput = {
-  totalTurns: 60,
-  scopedAgents: 4,
-  tokensPerTurnK: 10,
+  scopedAgents: 8,
+  callsPerAgent: 25,
+  growthPerAgentK: 75,
+  baselineCeiling: "extended367k",
+  routingMode: "roleRouted",
 };
 
 export const DELEGATION_LIMITS = {
-  turns: { min: 20, max: 120, step: 1 },
-  agents: { min: 2, max: 6, step: 1 },
-  tokensPerTurnK: { min: 4, max: 24, step: 1 },
+  scopedAgents: { min: 2, max: 24, step: 1 },
+  callsPerAgent: { min: 10, max: 60, step: 1 },
+  growthPerAgentK: { min: 30, max: 150, step: 5 },
 } as const;
 
+export const BASELINE_CEILINGS_K: Record<BaselineCeiling, number> = {
+  compact200k: 195,
+  extended367k: 367,
+  window1m: 960,
+};
+
 export const DELEGATION_RATES = {
-  basePrefixK: 20,
-  longContextCliffK: 200,
-  compactionCeilingK: 300,
-  compactedPrefixK: 80,
-  surchargeMultiplier: 2,
-  baseUncachedPerMTokUsd: 3,
-  baseCachedPerMTokUsd: 0.3,
-  warmCacheHitRate: 0.9,
+  basePrefixK: 45,
+  coordOverheadPct: 0.12,
+  postCompactK: 65,
+  cacheBustWriteK: 44,
+  summaryOutputK: 2,
+  cacheWriteMultiplier: 1.25,
+  cacheReadMultiplier: 0.1,
+  longCtxThresholdK: 200,
+  longCtxInputMultiplier: 2,
+  longCtxOutputMultiplier: 1.5,
+  frontierModel: {
+    inputPerMTokUsd: 3,
+    outputPerMTokUsd: 15,
+  } satisfies ModelRate,
+  routedWorkerModel: {
+    inputPerMTokUsd: 1,
+    outputPerMTokUsd: 5,
+  } satisfies ModelRate,
 } as const;
+
+const MICROS_PER_USD = 1_000_000;
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-interface ThreadAccumulator {
-  peakContextK: number;
-  totalInputTokens: number;
-  cachedTokens: number;
-  uncachedTokens: number;
-  surchargeTurns: number;
-  compactionBusts: number;
-  compactionBustPenaltyUsd: number;
-  estimatedCostUsd: number;
+function normalizeCeiling(value: BaselineCeiling): BaselineCeiling {
+  if (value === "compact200k" || value === "extended367k" || value === "window1m") {
+    return value;
+  }
+  return DELEGATION_DEFAULTS.baselineCeiling;
 }
 
-function simulateThread(turns: number, tokensPerTurnK: number): ThreadAccumulator {
-  let prefixK: number = DELEGATION_RATES.basePrefixK;
-  let peakContextK = 0;
-  let totalInputTokens = 0;
-  let cachedTokens = 0;
-  let uncachedTokens = 0;
-  let surchargeTurns = 0;
-  let compactionBusts = 0;
-  let compactionBustPenaltyUsd = 0;
-  let estimatedCostUsd = 0;
+function normalizeRoutingMode(value: RoutingMode): RoutingMode {
+  if (value === "sameModel" || value === "roleRouted") {
+    return value;
+  }
+  return DELEGATION_DEFAULTS.routingMode;
+}
 
-  for (let turn = 1; turn <= turns; turn += 1) {
-    let isBustTurn = false;
-    if (turn > 1) {
-      const nextPrefixK = prefixK + tokensPerTurnK;
-      if (nextPrefixK > DELEGATION_RATES.compactionCeilingK) {
-        prefixK = DELEGATION_RATES.compactedPrefixK;
-        compactionBusts += 1;
-        isBustTurn = true;
+function stepInputCostUsdFromTicks(
+  cacheReadTicks: number,
+  cacheWriteTicks: number,
+  isSurcharge: boolean,
+  scale: number,
+  model: ModelRate,
+): number {
+  const tierMultiplier = isSurcharge ? DELEGATION_RATES.longCtxInputMultiplier : 1;
+  const effectiveInputMTok =
+    (cacheReadTicks * DELEGATION_RATES.cacheReadMultiplier +
+      cacheWriteTicks * DELEGATION_RATES.cacheWriteMultiplier) /
+    (1_000 * scale);
+  return effectiveInputMTok * model.inputPerMTokUsd * tierMultiplier;
+}
+
+interface SingleThreadResult {
+  estimate: ModeEstimate;
+  costMicros: number;
+}
+
+function simulateSingleThread(
+  totalCalls: number,
+  callsPerAgent: number,
+  growthPerAgentK: number,
+  ceilingK: number,
+  model: ModelRate,
+): SingleThreadResult {
+  // All prefix math runs in integer ticks (1 tick = 1k / callsPerAgent) to prevent float threshold drift.
+  const scale = callsPerAgent;
+  const baseTicks = DELEGATION_RATES.basePrefixK * scale;
+  const stepDeltaTicks = growthPerAgentK;
+  const ceilingTicks = ceilingK * scale;
+  const thresholdTicks = DELEGATION_RATES.longCtxThresholdK * scale;
+  const postCompactTicks = DELEGATION_RATES.postCompactK * scale;
+  const cacheBustWriteTicks = DELEGATION_RATES.cacheBustWriteK * scale;
+
+  let contextTicks = baseTicks;
+  let peakContextTicks = 0;
+  let workInputTicks = 0;
+  let totalInputTicks = 0;
+  let cachedReadTicks = 0;
+  let cacheWriteTicks = 0;
+  let outputTokens = 0;
+  let surchargeSteps = 0;
+  let summarySurchargeSteps = 0;
+  let compactions = 0;
+  let compactionSummaryCostUsd = 0;
+  let rawCostUsd = 0;
+
+  for (let step = 1; step <= totalCalls; step += 1) {
+    let stepCacheReadTicks: number;
+    let stepCacheWriteTicks: number;
+
+    if (step === 1) {
+      contextTicks = baseTicks;
+      stepCacheReadTicks = 0;
+      stepCacheWriteTicks = baseTicks;
+    } else {
+      const crossingContextTicks = contextTicks + stepDeltaTicks;
+      if (crossingContextTicks > ceilingTicks) {
+        compactions += 1;
+        const summarySurcharge = crossingContextTicks > thresholdTicks;
+        if (summarySurcharge) {
+          summarySurchargeSteps += 1;
+        }
+        const summaryInMult = summarySurcharge ? DELEGATION_RATES.longCtxInputMultiplier : 1;
+        const summaryOutMult = summarySurcharge ? DELEGATION_RATES.longCtxOutputMultiplier : 1;
+        const summaryCost =
+          ((crossingContextTicks * DELEGATION_RATES.cacheReadMultiplier) / (1_000 * scale)) *
+            model.inputPerMTokUsd *
+            summaryInMult +
+          (DELEGATION_RATES.summaryOutputK / 1_000) * model.outputPerMTokUsd * summaryOutMult;
+
+        compactionSummaryCostUsd += summaryCost;
+        rawCostUsd += summaryCost;
+        totalInputTicks += crossingContextTicks;
+        cachedReadTicks += crossingContextTicks;
+        outputTokens += DELEGATION_RATES.summaryOutputK * 1_000;
+
+        // Reset to post-compaction prefix and charge the 44k cache-bust write on the following work call.
+        contextTicks = postCompactTicks;
+        stepCacheWriteTicks = cacheBustWriteTicks;
+        stepCacheReadTicks = postCompactTicks - cacheBustWriteTicks;
       } else {
-        prefixK = nextPrefixK;
+        stepCacheReadTicks = contextTicks;
+        stepCacheWriteTicks = stepDeltaTicks;
+        contextTicks = crossingContextTicks;
       }
     }
 
-    peakContextK = Math.max(peakContextK, prefixK);
-    const turnTokens = prefixK * 1_000;
-    const isSurcharge = prefixK > DELEGATION_RATES.longContextCliffK;
+    if (contextTicks > peakContextTicks) {
+      peakContextTicks = contextTicks;
+    }
+    const isSurcharge = contextTicks > thresholdTicks;
     if (isSurcharge) {
-      surchargeTurns += 1;
+      surchargeSteps += 1;
     }
 
-    const multiplier = isSurcharge ? DELEGATION_RATES.surchargeMultiplier : 1;
-    const cachedRate = DELEGATION_RATES.baseCachedPerMTokUsd * multiplier;
-    const uncachedRate = DELEGATION_RATES.baseUncachedPerMTokUsd * multiplier;
-
-    // Turn 1 starts cold and compaction rewrites the prefix, invalidating the prompt cache.
-    const isWarmTurn = turn > 1 && !isBustTurn;
-    const turnCached = isWarmTurn ? turnTokens * DELEGATION_RATES.warmCacheHitRate : 0;
-    const turnUncached = turnTokens - turnCached;
-
-    totalInputTokens += turnTokens;
-    cachedTokens += turnCached;
-    uncachedTokens += turnUncached;
-    estimatedCostUsd +=
-      (turnCached / 1_000_000) * cachedRate + (turnUncached / 1_000_000) * uncachedRate;
-
-    if (isBustTurn) {
-      compactionBustPenaltyUsd +=
-        (turnTokens / 1_000_000) *
-        (uncachedRate - cachedRate) *
-        DELEGATION_RATES.warmCacheHitRate;
-    }
+    workInputTicks += contextTicks;
+    totalInputTicks += contextTicks;
+    cachedReadTicks += stepCacheReadTicks;
+    cacheWriteTicks += stepCacheWriteTicks;
+    rawCostUsd += stepInputCostUsdFromTicks(
+      stepCacheReadTicks,
+      stepCacheWriteTicks,
+      isSurcharge,
+      scale,
+      model,
+    );
   }
 
+  const totalInputTokens = (totalInputTicks * 1_000) / scale;
+  const cachedReadTokens = (cachedReadTicks * 1_000) / scale;
+  const cacheWriteTokens = (cacheWriteTicks * 1_000) / scale;
+  const costMicros = Math.round(rawCostUsd * MICROS_PER_USD);
+
   return {
-    peakContextK,
-    totalInputTokens,
-    cachedTokens,
-    uncachedTokens,
-    surchargeTurns,
-    compactionBusts,
-    compactionBustPenaltyUsd,
-    estimatedCostUsd,
+    costMicros,
+    estimate: {
+      totalCalls,
+      callsPerThread: totalCalls,
+      avgContextK: totalCalls > 0 ? workInputTicks / totalCalls / scale : 0,
+      peakContextK: peakContextTicks / scale,
+      totalInputTokens,
+      workerInputTokens: totalInputTokens,
+      coordinatorInputTokens: 0,
+      cachedReadTokens,
+      cacheWriteTokens,
+      outputTokens,
+      effectiveCacheHitRate: totalInputTicks > 0 ? cachedReadTicks / totalInputTicks : 0,
+      surchargeSteps,
+      summarySurchargeSteps,
+      exceedsLongContextCliff: surchargeSteps > 0 || summarySurchargeSteps > 0,
+      compactions,
+      compactionSummaryCostUsd,
+      estimatedCostUsd: costMicros / MICROS_PER_USD,
+    },
   };
 }
 
-function estimateMode(
-  totalTurns: number,
-  threadCount: number,
-  tokensPerTurnK: number,
-): ModeEstimate {
-  const baseTurns = Math.floor(totalTurns / threadCount);
-  const remainder = totalTurns % threadCount;
+interface WorkerSimulation {
+  workerInputTokens: number;
+  cachedReadTokens: number;
+  cacheWriteTokens: number;
+  peakContextK: number;
+  surchargeSteps: number;
+  costMicros: number;
+}
 
-  let peakContextK = 0;
-  let totalInputTokens = 0;
-  let cachedTokens = 0;
-  let uncachedTokens = 0;
-  let surchargeTurns = 0;
-  let compactionBusts = 0;
-  let compactionBustPenaltyUsd = 0;
-  let estimatedCostUsd = 0;
+function simulateScopedWorkers(
+  scopedAgents: number,
+  callsPerAgent: number,
+  growthPerAgentK: number,
+  model: ModelRate,
+): WorkerSimulation {
+  const scale = callsPerAgent;
+  const baseTicks = DELEGATION_RATES.basePrefixK * scale;
+  const stepDeltaTicks = growthPerAgentK;
+  const thresholdTicks = DELEGATION_RATES.longCtxThresholdK * scale;
 
-  for (let i = 0; i < threadCount; i += 1) {
-    const turnsForThread = baseTurns + (i < remainder ? 1 : 0);
-    const thread = simulateThread(turnsForThread, tokensPerTurnK);
-    peakContextK = Math.max(peakContextK, thread.peakContextK);
-    totalInputTokens += thread.totalInputTokens;
-    cachedTokens += thread.cachedTokens;
-    uncachedTokens += thread.uncachedTokens;
-    surchargeTurns += thread.surchargeTurns;
-    compactionBusts += thread.compactionBusts;
-    compactionBustPenaltyUsd += thread.compactionBustPenaltyUsd;
-    estimatedCostUsd += thread.estimatedCostUsd;
+  let singleWorkerInputTicks = 0;
+  let singleWorkerCachedReadTicks = 0;
+  let singleWorkerCacheWriteTicks = 0;
+  let singleWorkerPeakTicks = 0;
+  let singleWorkerSurchargeSteps = 0;
+  let singleWorkerRawCostUsd = 0;
+
+  for (let step = 1; step <= callsPerAgent; step += 1) {
+    const contextTicks = baseTicks + (step - 1) * stepDeltaTicks;
+    const stepCacheReadTicks = step === 1 ? 0 : contextTicks - stepDeltaTicks;
+    const stepCacheWriteTicks = step === 1 ? baseTicks : stepDeltaTicks;
+    const isSurcharge = contextTicks > thresholdTicks;
+
+    if (contextTicks > singleWorkerPeakTicks) {
+      singleWorkerPeakTicks = contextTicks;
+    }
+    if (isSurcharge) {
+      singleWorkerSurchargeSteps += 1;
+    }
+
+    singleWorkerInputTicks += contextTicks;
+    singleWorkerCachedReadTicks += stepCacheReadTicks;
+    singleWorkerCacheWriteTicks += stepCacheWriteTicks;
+    singleWorkerRawCostUsd += stepInputCostUsdFromTicks(
+      stepCacheReadTicks,
+      stepCacheWriteTicks,
+      isSurcharge,
+      scale,
+      model,
+    );
   }
 
-  const avgContextK = totalTurns > 0 ? totalInputTokens / totalTurns / 1_000 : 0;
-  const effectiveCacheHitRate = totalInputTokens > 0 ? cachedTokens / totalInputTokens : 0;
-  const exceedsLongContextCliff = surchargeTurns > 0;
-
   return {
-    avgContextK,
-    peakContextK,
-    turnsPerThread: totalTurns / threadCount,
-    totalInputTokens,
-    cachedTokens,
-    uncachedTokens,
-    effectiveCacheHitRate,
-    surchargeTurns,
-    exceedsLongContextCliff,
-    surchargeMultiplier: exceedsLongContextCliff ? DELEGATION_RATES.surchargeMultiplier : 1,
-    compactionBusts,
-    compactionBustPenaltyUsd,
-    estimatedCostUsd,
+    workerInputTokens: ((singleWorkerInputTicks * 1_000) / scale) * scopedAgents,
+    cachedReadTokens: ((singleWorkerCachedReadTicks * 1_000) / scale) * scopedAgents,
+    cacheWriteTokens: ((singleWorkerCacheWriteTicks * 1_000) / scale) * scopedAgents,
+    peakContextK: singleWorkerPeakTicks / scale,
+    surchargeSteps: singleWorkerSurchargeSteps * scopedAgents,
+    costMicros: Math.round(singleWorkerRawCostUsd * scopedAgents * MICROS_PER_USD),
   };
 }
 
 export function computeDelegationComparison(raw: DelegationInput): DelegationComparison {
   const input: DelegationInput = {
-    totalTurns: Math.round(
-      clamp(raw.totalTurns, DELEGATION_LIMITS.turns.min, DELEGATION_LIMITS.turns.max),
-    ),
     scopedAgents: Math.round(
-      clamp(raw.scopedAgents, DELEGATION_LIMITS.agents.min, DELEGATION_LIMITS.agents.max),
+      clamp(raw.scopedAgents, DELEGATION_LIMITS.scopedAgents.min, DELEGATION_LIMITS.scopedAgents.max),
     ),
-    tokensPerTurnK: Math.round(
+    callsPerAgent: Math.round(
       clamp(
-        raw.tokensPerTurnK,
-        DELEGATION_LIMITS.tokensPerTurnK.min,
-        DELEGATION_LIMITS.tokensPerTurnK.max,
+        raw.callsPerAgent,
+        DELEGATION_LIMITS.callsPerAgent.min,
+        DELEGATION_LIMITS.callsPerAgent.max,
       ),
     ),
+    growthPerAgentK: Math.round(
+      clamp(
+        raw.growthPerAgentK,
+        DELEGATION_LIMITS.growthPerAgentK.min,
+        DELEGATION_LIMITS.growthPerAgentK.max,
+      ),
+    ),
+    baselineCeiling: normalizeCeiling(raw.baselineCeiling),
+    routingMode: normalizeRoutingMode(raw.routingMode),
   };
 
-  const single = estimateMode(input.totalTurns, 1, input.tokensPerTurnK);
-  const team = estimateMode(input.totalTurns, input.scopedAgents, input.tokensPerTurnK);
+  const totalCalls = input.scopedAgents * input.callsPerAgent;
+  const ceilingK = BASELINE_CEILINGS_K[input.baselineCeiling];
+
+  const rootModel = DELEGATION_RATES.frontierModel;
+  const workerModel =
+    input.routingMode === "roleRouted" ? DELEGATION_RATES.routedWorkerModel : rootModel;
+
+  const { estimate: single, costMicros: singleCostMicros } = simulateSingleThread(
+    totalCalls,
+    input.callsPerAgent,
+    input.growthPerAgentK,
+    ceilingK,
+    rootModel,
+  );
+  const workersAtRoot = simulateScopedWorkers(
+    input.scopedAgents,
+    input.callsPerAgent,
+    input.growthPerAgentK,
+    rootModel,
+  );
+  const workersActual =
+    input.routingMode === "roleRouted"
+      ? simulateScopedWorkers(
+          input.scopedAgents,
+          input.callsPerAgent,
+          input.growthPerAgentK,
+          workerModel,
+        )
+      : workersAtRoot;
+
+  // Coordinator always runs on the frontier/root model and is explicitly included in team spend.
+  const coordOverheadMicros = Math.round(workersAtRoot.costMicros * DELEGATION_RATES.coordOverheadPct);
+  const teamAtRootCostMicros = workersAtRoot.costMicros + coordOverheadMicros;
+  const teamActualCostMicros = workersActual.costMicros + coordOverheadMicros;
+
+  const coordinatorInputTokens = workersActual.workerInputTokens * DELEGATION_RATES.coordOverheadPct;
+  const teamTotalInputTokens = workersActual.workerInputTokens + coordinatorInputTokens;
+  const teamCachedReadTokens =
+    workersActual.cachedReadTokens * (1 + DELEGATION_RATES.coordOverheadPct);
+  const teamCacheWriteTokens =
+    workersActual.cacheWriteTokens * (1 + DELEGATION_RATES.coordOverheadPct);
+
+  const team: ModeEstimate = {
+    totalCalls,
+    callsPerThread: input.callsPerAgent,
+    avgContextK: totalCalls > 0 ? workersActual.workerInputTokens / totalCalls / 1_000 : 0,
+    peakContextK: workersActual.peakContextK,
+    totalInputTokens: teamTotalInputTokens,
+    workerInputTokens: workersActual.workerInputTokens,
+    coordinatorInputTokens,
+    cachedReadTokens: teamCachedReadTokens,
+    cacheWriteTokens: teamCacheWriteTokens,
+    outputTokens: 0,
+    effectiveCacheHitRate: teamTotalInputTokens > 0 ? teamCachedReadTokens / teamTotalInputTokens : 0,
+    surchargeSteps: workersActual.surchargeSteps,
+    summarySurchargeSteps: 0,
+    exceedsLongContextCliff: workersActual.surchargeSteps > 0,
+    compactions: 0,
+    compactionSummaryCostUsd: 0,
+    estimatedCostUsd: teamActualCostMicros / MICROS_PER_USD,
+  };
+
+  // Canonical decomposition: derive netSavingsUsd directly from the component USD values so strict === holds.
+  const routingSavingsUsd = (teamAtRootCostMicros - teamActualCostMicros) / MICROS_PER_USD;
+  const contextWindowDeltaUsd = (singleCostMicros - workersAtRoot.costMicros) / MICROS_PER_USD;
+  const coordOverheadUsd = coordOverheadMicros / MICROS_PER_USD;
+  const netSavingsUsd = contextWindowDeltaUsd + routingSavingsUsd - coordOverheadUsd;
+  const netSavingsPct =
+    single.estimatedCostUsd > 0 ? (netSavingsUsd / single.estimatedCostUsd) * 100 : 0;
+
+  const roundedPartsCents =
+    usdToDisplayedCents(contextWindowDeltaUsd) +
+    usdToDisplayedCents(routingSavingsUsd) +
+    usdToDisplayedCents(-coordOverheadUsd);
+  const roundedNetCents = usdToDisplayedCents(netSavingsUsd);
+  const hasCentRoundingDiff = roundedPartsCents !== roundedNetCents;
 
   const inputTokensDelta = single.totalInputTokens - team.totalInputTokens;
   const inputTokensDeltaPct =
     single.totalInputTokens > 0 ? (inputTokensDelta / single.totalInputTokens) * 100 : 0;
-  const teamUsesMoreTokens = team.totalInputTokens > single.totalInputTokens;
-  const costDeltaUsd = single.estimatedCostUsd - team.estimatedCostUsd;
-  const costDeltaPct =
-    single.estimatedCostUsd > 0 ? (costDeltaUsd / single.estimatedCostUsd) * 100 : 0;
-  const teamCostsMore = team.estimatedCostUsd > single.estimatedCostUsd;
 
   return {
     input,
+    ceilingK,
     single,
     team,
-    fewerInputTokens: inputTokensDelta,
-    fewerInputTokensPct: inputTokensDeltaPct,
+    decomposition: {
+      routingSavingsUsd,
+      contextWindowDeltaUsd,
+      coordOverheadUsd,
+      netSavingsUsd,
+      netSavingsPct,
+      hasCentRoundingDiff,
+    },
+    compactionsAvoided: Math.max(0, single.compactions - team.compactions),
     inputTokensDelta,
     inputTokensDeltaPct,
-    teamUsesMoreTokens,
-    costSavingsUsd: costDeltaUsd,
-    costSavingsPct: costDeltaPct,
-    costDeltaUsd,
-    costDeltaPct,
-    teamCostsMore,
+    teamUsesMoreTokens: team.totalInputTokens > single.totalInputTokens,
+    costDeltaUsd: netSavingsUsd,
+    costDeltaPct: netSavingsPct,
+    teamCostsMore: teamActualCostMicros > singleCostMicros,
   };
 }
 
 export function formatTokens(tokens: number): string {
-  if (tokens >= 1_000_000) {
+  if (Math.abs(tokens) >= 1_000_000) {
     return `${(tokens / 1_000_000).toFixed(1)}M`;
   }
   return `${Math.round(tokens / 1_000)}k`;
 }
 
+export function usdToDisplayedCents(usd: number): number {
+  const absCents = Math.round(Number(Math.abs(usd).toFixed(2)) * 100);
+  if (absCents === 0) {
+    return 0;
+  }
+  return usd < 0 ? -absCents : absCents;
+}
+
+function formatAbsCents(absCents: number): string {
+  const dollars = Math.floor(absCents / 100);
+  const cents = absCents % 100;
+  return `${dollars}.${cents.toString().padStart(2, "0")}`;
+}
+
 export function formatUsd(usd: number): string {
-  const fixed = Math.abs(usd).toFixed(2);
-  return usd < 0 && fixed !== "0.00" ? `-$${fixed}` : `$${fixed}`;
+  const cents = usdToDisplayedCents(usd);
+  const fixed = formatAbsCents(Math.abs(cents));
+  return cents < 0 ? `-$${fixed}` : `$${fixed}`;
+}
+
+export function formatSignedUsd(usd: number): string {
+  const cents = usdToDisplayedCents(usd);
+  if (cents === 0) {
+    return "$0.00";
+  }
+  const fixed = formatAbsCents(Math.abs(cents));
+  return cents < 0 ? `-$${fixed}` : `+$${fixed}`;
 }
 
 export function formatPercent(pct: number): string {

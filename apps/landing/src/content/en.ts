@@ -79,44 +79,66 @@ export const COPY = {
     offlineToggle: "Offline local scene",
     exitOffline: "Return to outage scene",
     calculator: {
-      badge: "Interactive calculator · Token & cost model",
+      badge: "Interactive calculator · Empirical two-lever model",
       reset: "Reset defaults",
       title: "1-Thread vs. Delegated Team",
       summary:
-        "Every turn re-sends the growing prompt prefix. Splitting a long run across scoped agents keeps each thread shorter, reduces quadratic prefix growth, preserves sticky-account caches, and avoids >200k surcharge turns.",
-      turnsLabel: "Total Turns",
+        "Every tool-call round-trip re-sends the prompt prefix. Scoped agents keep each window small and let you route mechanical lanes to fast models—while paying real coordinator and cold-start cache-write overhead that we subtract below.",
+      eyebrow: "Step-by-step prefix simulation · Two-lever empirical ROI model",
       agentsLabel: "Scoped Agents",
-      growthLabel: "Context Added per Turn",
-      growthFormula: "Starts at 20k/thread · compacts to 80k above 300k",
+      callsPerAgentLabel: "API Calls per Agent",
+      growthLabel: "Incremental Context per Agent",
+      ceilingLabel: "1-Thread Compaction Ceiling",
+      ceilingOptions: {
+        compact200k: { label: "200k compact", note: "Conservative 195k cap" },
+        extended367k: { label: "367k extended", note: "Empirical P25 cap" },
+        window1m: { label: "960k 1M", note: "1M-window cap" },
+      },
+      routingLabel: "Model Routing",
+      routingOptions: {
+        sameModel: { label: "Same model", note: "Frontier ($3/$15) for all" },
+        roleRouted: { label: "Role-routed", note: "Frontier coord + Mid/Fast workers" },
+      },
       singleTitle: "1-Thread",
-      singleFormula: "Σ prefix(t)",
       teamTitle: "Delegated Team",
-      teamFormula: "Σ_agents Σ prefix(t)",
       totalInputLabel: "Total input tokens",
-      estimatedCostLabel: "Estimated input cost",
-      cacheHitLabel: "Effective cache hit",
-      tokensLowerLabel: "fewer input tokens",
-      tokensHigherLabel: "more input tokens",
-      tokensSameLabel: "same input tokens",
-      costLowerLabel: (savedUsd: string) => `lower input cost (${savedUsd} saved)`,
-      costHigherLabel: (extraUsd: string) => `higher input cost (+${extraUsd})`,
-      costSameLabel: "same input cost ($0.00 difference)",
-      cliffHeading: "Long-context surcharge cliff (>200k)",
-      cliffBodyActive:
-        "1-Thread sends turns above 200k and pays the 2× long-context rate on those turns, while every scoped agent peaks at or under 200k on 1× base rates.",
-      cliffBodyBoth:
-        "Both modes send turns above 200k and pay the 2× long-context rate on those turns. Add more scoped agents or lower per-turn context growth to keep team threads at or under 200k.",
-      cliffBodyIdle:
-        "Both modes peak at or under 200k context, so neither triggers the 2× long-context surcharge cliff.",
-      bustHeading: "Compaction cache busts (>300k)",
-      bustBodyActive:
-        "1-Thread crosses the 300k compaction ceiling, rewriting its prefix to 80k and invalidating prompt caches. Each scoped agent stays under 300k with zero compaction busts and warm sticky-account caches.",
-      bustBodyBoth:
-        "Both 1-Thread and Delegated Team cross the 300k compaction ceiling and incur compaction cache busts, though scoped agents reset less often. Add more agents or lower per-turn growth to eliminate team busts.",
-      bustBodyIdle:
-        "Neither mode reaches the 300k compaction ceiling; after each thread’s cold first turn, both retain warm prompt caches.",
+      estimatedCostLabel: "Estimated cost",
+      compactionsLabel: "Compactions forced",
+      cacheHitLabel: "Cache read share",
+      costLowerLabel: (savedUsd: string) => `lower total cost (${savedUsd} saved)`,
+      costHigherLabel: (extraUsd: string) => `higher total cost (+${extraUsd})`,
+      costSameLabel: "same total cost ($0.00 difference)",
+      compactionsAvoidedLabel: (count: number) =>
+        count === 1 ? "forced compaction avoided" : "forced compactions avoided",
+      decompositionHeading: "Additive cost decomposition",
+      decompRoutingTitle: "Role model-routing savings",
+      decompRoutingSubRouted: "Tier-rate routing delta ($3 → $1/MTok workers)",
+      decompRoutingSubSame: "Disabled in same-model mode ($0.00)",
+      decompContextTitle: "Context-window delta",
+      decompContextSub: "Net of cold-start cache writes (45k base/agent)",
+      decompCoordTitle: "Coordinator overhead",
+      decompCoordSub: "−12% frontier coordination (always subtracted)",
+      decompNetTitle: "Net estimated savings",
+      decompNetTitleNeutral: "Net estimated delta",
+      decompCentRoundingNote: "Parts rounded to nearest cent (±$0.01)",
+      decompNetSubPositive: (compactions: number) =>
+        compactions > 0
+          ? `Context + routing − coord · ${compactions} ${compactions === 1 ? "compaction" : "compactions"} avoided`
+          : "Context + routing − coordinator overhead",
+      decompNetSubNegative: (compactions: number) =>
+        compactions > 0
+          ? `Team costs more in raw $ · ${compactions} ${compactions === 1 ? "compaction" : "compactions"} avoided`
+          : "Team costs more in raw dollars on this workload",
+      honestCalloutCompactSame: (compactionsAvoided: number) =>
+        compactionsAvoided > 0
+          ? `At a strict 200k compaction cap on the same model, cold-start cache writes + coordinator overhead (12%) outweigh raw input savings—the win here is avoiding ${compactionsAvoided} lossy ${compactionsAvoided === 1 ? "compaction" : "compactions"} and running in parallel. Enable Role-routed workers or Extended/1M single-thread window to see where dollar savings compound.`
+          : "At a strict 200k compaction cap on the same model, cold-start cache writes + coordinator overhead (12%) outweigh raw input savings—the win here is parallel execution. Enable Role-routed workers or Extended/1M single-thread window to see where dollar savings compound.",
+      honestCalloutGeneral: (compactionsAvoided: number) =>
+        compactionsAvoided > 0
+          ? `On this same-model workload, cold-start cache writes + coordinator overhead (12%) outweigh prefix savings—the win here is avoiding ${compactionsAvoided} lossy ${compactionsAvoided === 1 ? "compaction" : "compactions"} and running in parallel. Enable Role-routed workers to see where dollar savings compound.`
+          : "On this small same-model burst, cold-start cache writes + coordinator overhead (12%) outweigh prefix savings—the win here is parallel execution. Enable Role-routed workers or larger runs to see where dollar savings compound.",
       disclosure:
-        "Model: turn-by-turn prefix growth (20k base + Δ/turn per thread; compacts to 80k above 300k, busting prompt cache). Rates: $3.00/MTok uncached, $0.30/MTok cached read, 90% warm cache hit after turn 1, 2× surcharge on turns >200k.",
+        "Step-by-step prefix simulation modeling prompt prefix, cache-write, and compaction-summary costs (ordinary per-turn assistant output tokens are equal across both modes and omitted). Constants: 45k shared base prefix, 12% coordinator overhead, 1.25× cache writes, 0.10× cache reads, 2× input / 1.5× output >200k cliff, 44k post-compaction cache bust; 0% assumed compaction-amnesia rework. Calibrated from 404k real production tool-call steps.",
     },
   },
   architecture: {

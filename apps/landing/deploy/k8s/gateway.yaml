@@ -1,0 +1,34 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: akort-gw
+  namespace: akort
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: https-akort-dev
+      protocol: HTTPS
+      port: 443
+      hostname: akort.dev
+      allowedRoutes:
+        namespaces:
+          from: Same
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: akort-dev-tls
+    - name: https-www-akort-dev
+      protocol: HTTPS
+      port: 443
+      hostname: www.akort.dev
+      allowedRoutes:
+        namespaces:
+          from: Same
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: www-akort-dev-tls
