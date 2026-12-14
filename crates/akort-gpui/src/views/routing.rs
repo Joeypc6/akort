@@ -1,27 +1,29 @@
-//! Routing & Accounts: pools, 8-column capability matrix, registry, roles/fallback, usage and MCP.
+//! Routing & Accounts: pools, 9-column capability matrix, registry, roles/fallback, usage and MCP.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use akort_client::ScenarioInput;
 use akort_client::shadow::atlas::{
     ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL, ENV_STUDIO, HARNESS_ANTIGRAVITY,
     HARNESS_CLAUDE, HARNESS_CODEX, HARNESS_LOCAL_V1, MODEL_CLAUDE_OPUS, MODEL_GPT5, MODEL_NEON,
-    MODEL_QWEN, POLICY_CODEX_POOL, POOL_ANTIGRAVITY, POOL_CLAUDE, POOL_CODEX_ATLAS,
-    POOL_STUDIO_GPU,
+    MODEL_QWEN, POOL_ANTIGRAVITY, POOL_CLAUDE, POOL_CODEX_ATLAS, POOL_STUDIO_GPU,
 };
+use akort_client::{DelegationEfficiency, ScenarioInput, StoreSnapshot};
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
-    relative,
+    AnyElement, ClickEvent, Context, Div, EntityId, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, relative,
 };
 use parking_lot::Mutex;
 
 use crate::components;
 use crate::layout::{LayoutRects, MANAGEMENT_LIST_W};
 use crate::session::{DesktopSession, ManagementView, PanelTab, RoutingTab};
+use crate::text_input::{self, TextInputConfig, TextInputEvent};
 use crate::theme::{self, Token};
 use crate::v1;
+
+// Matches `akort_proto::MIN_OUTAGE_FAILOVER_SECS` (akort-gpui does not depend on akort-proto directly).
+const MIN_OUTAGE_FAILOVER_SECS: u64 = 45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatrixFilter {
@@ -77,7 +79,7 @@ impl McpPermission {
 enum PoolsSubTab {
     Overview,
     PinnedSubagents,
-    RolloverLog,
+    HandoffLog,
 }
 
 #[derive(Debug, Clone)]
@@ -86,39 +88,80 @@ struct ChainDraft {
     model_key: String,
     pool_key: String,
     environment_id: String,
+    effort_key: Option<String>,
     display_label: String,
     pool_badge: String,
     health_meter: String,
     execution_mode: v1::RouteExecutionMode,
+    trigger_override: Option<v1::FallbackTrigger>,
 }
 
-struct RoutingUiState {
-    selected_harness: String,
-    show_all_available: bool,
-    rollover_mode: &'static str,
-    pools_sub_tab: PoolsSubTab,
-    pools_show_all_pins: bool,
-    expanded_account_actions: Option<String>,
-    force_migrate_target: Option<(String, String, String, usize)>,
-    matrix_filter: MatrixFilter,
-    matrix_show_all: bool,
-    matrix_search: String,
-    matrix_search_focus: Option<FocusHandle>,
-    selected_cell: (String, usize),
-    registry_filter: RegistryFilter,
-    acp_test_status: Option<String>,
-    selected_role: String,
-    guidelines_scope: GuidelinesScope,
+#[derive(Debug, Clone)]
+struct PolicyDraft {
+    loaded_revision: u64,
+    entries_loaded_revision: Option<u64>,
+    dirty: bool,
+    chain_dirty: bool,
+    primary_in_chain: bool,
     chain: Vec<ChainDraft>,
     on_macro_quota: bool,
     outage_after_secs: Option<u64>,
     on_model_error: bool,
     on_offline_use_local: bool,
     failback_policy: v1::FailbackPolicy,
+}
+
+impl Default for PolicyDraft {
+    fn default() -> Self {
+        Self {
+            loaded_revision: 0,
+            entries_loaded_revision: None,
+            dirty: false,
+            chain_dirty: false,
+            primary_in_chain: true,
+            chain: default_chain(),
+            on_macro_quota: true,
+            outage_after_secs: Some(60),
+            on_model_error: true,
+            on_offline_use_local: true,
+            failback_policy: v1::FailbackPolicy::FailbackNewAgentsImmediately,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedFallbackEntries {
+    revision: u64,
+    rows: Vec<v1::FallbackEntry>,
+    completed_final_page: bool,
+}
+
+struct RoutingUiState {
+    selected_harness: String,
+    selected_account: Option<String>,
+    show_all_available: bool,
+    handoff_mode: &'static str,
+    pools_sub_tab: PoolsSubTab,
+    pools_show_all_pins: bool,
+    expanded_account_actions: Option<String>,
+    force_migrate_target: Option<(String, String, String, usize)>,
+    matrix_filter: MatrixFilter,
+    matrix_show_all: bool,
+    matrix_search_subscribed: Option<EntityId>,
+    capabilities_cache: HashMap<String, Vec<v1::Capability>>,
+    capabilities_fetched_rev: Option<u64>,
+    selected_cell: (String, usize),
+    registry_filter: RegistryFilter,
+    acp_test_status: Option<String>,
+    selected_role: String,
+    guidelines_scope: GuidelinesScope,
+    role_drafts: HashMap<String, PolicyDraft>,
+    fallback_entries_cache: HashMap<String, CachedFallbackEntries>,
+    fallback_entries_fetching: HashSet<(String, u64)>,
     pool_sticky_cache: bool,
-    pool_keep_micro_429: bool,
+    pool_keep_brief_rate_limit: bool,
     pool_exhaust_tier1: bool,
-    shadow_sim_open: bool,
+    dev_sim_open: bool,
     usage_scope: UsageScope,
     mcp_permissions: [McpPermission; 4],
     pi_enabled: bool,
@@ -128,31 +171,30 @@ impl Default for RoutingUiState {
     fn default() -> Self {
         Self {
             selected_harness: HARNESS_CODEX.to_owned(),
+            selected_account: None,
             show_all_available: false,
-            rollover_mode: "Rollover by headroom",
+            handoff_mode: "Handoff by headroom",
             pools_sub_tab: PoolsSubTab::PinnedSubagents,
             pools_show_all_pins: false,
             expanded_account_actions: None,
             force_migrate_target: None,
             matrix_filter: MatrixFilter::All,
             matrix_show_all: false,
-            matrix_search: String::new(),
-            matrix_search_focus: None,
-            selected_cell: ("Codex".to_owned(), 4),
+            matrix_search_subscribed: None,
+            capabilities_cache: HashMap::new(),
+            capabilities_fetched_rev: None,
+            selected_cell: (HARNESS_CLAUDE.to_owned(), 8),
             registry_filter: RegistryFilter::All,
             acp_test_status: None,
             selected_role: "Implementer".to_owned(),
             guidelines_scope: GuidelinesScope::Repository,
-            chain: default_chain(),
-            on_macro_quota: true,
-            outage_after_secs: Some(30),
-            on_model_error: true,
-            on_offline_use_local: true,
-            failback_policy: v1::FailbackPolicy::FailbackNewAgentsImmediately,
+            role_drafts: HashMap::new(),
+            fallback_entries_cache: HashMap::new(),
+            fallback_entries_fetching: HashSet::new(),
             pool_sticky_cache: true,
-            pool_keep_micro_429: true,
+            pool_keep_brief_rate_limit: true,
             pool_exhaust_tier1: true,
-            shadow_sim_open: false,
+            dev_sim_open: false,
             usage_scope: UsageScope::Tree,
             mcp_permissions: [
                 McpPermission::Allow,
@@ -172,40 +214,48 @@ fn default_chain() -> Vec<ChainDraft> {
             model_key: MODEL_CLAUDE_OPUS.to_owned(),
             pool_key: POOL_CLAUDE.to_owned(),
             environment_id: ENV_LOCAL.to_owned(),
+            effort_key: None,
             display_label: "Claude · Opus".to_owned(),
             pool_badge: "Team".to_owned(),
             health_meter: "38%".to_owned(),
             execution_mode: v1::RouteExecutionMode::LocalExecution,
+            trigger_override: None,
         },
         ChainDraft {
             harness_key: HARNESS_CODEX.to_owned(),
             model_key: MODEL_GPT5.to_owned(),
             pool_key: POOL_CODEX_ATLAS.to_owned(),
             environment_id: ENV_LOCAL.to_owned(),
+            effort_key: None,
             display_label: "Codex · GPT-5".to_owned(),
             pool_badge: "North".to_owned(),
             health_meter: "62%".to_owned(),
             execution_mode: v1::RouteExecutionMode::LocalExecution,
+            trigger_override: None,
         },
         ChainDraft {
             harness_key: HARNESS_ANTIGRAVITY.to_owned(),
             model_key: MODEL_NEON.to_owned(),
             pool_key: POOL_ANTIGRAVITY.to_owned(),
             environment_id: ENV_LOCAL.to_owned(),
+            effort_key: None,
             display_label: "Antigravity · Neon".to_owned(),
             pool_badge: "Main".to_owned(),
             health_meter: "14%".to_owned(),
             execution_mode: v1::RouteExecutionMode::LocalExecution,
+            trigger_override: None,
         },
         ChainDraft {
             harness_key: HARNESS_LOCAL_V1.to_owned(),
             model_key: MODEL_QWEN.to_owned(),
             pool_key: POOL_STUDIO_GPU.to_owned(),
             environment_id: ENV_STUDIO.to_owned(),
+            effort_key: None,
             display_label: "Local /v1 · Qwen4-35B-A3B".to_owned(),
             pool_badge: "Studio GPU".to_owned(),
             health_meter: "3/4 slots".to_owned(),
             execution_mode: v1::RouteExecutionMode::RemoteInferenceLocalExecution,
+            trigger_override: None,
         },
     ]
 }
@@ -215,30 +265,42 @@ fn ui_state() -> &'static Mutex<RoutingUiState> {
     STATE.get_or_init(|| Mutex::new(RoutingUiState::default()))
 }
 
-const MATRIX_COLS: [&str; 8] = [
-    "Tools",
-    "MCP",
-    "Images",
-    "Plan",
-    "Resume",
-    "Subagents",
-    "Effort",
-    "Cost",
+const MATRIX_COLS: [(&str, &str); 9] = [
+    ("tools", "Tools"),
+    ("mcp", "MCP"),
+    ("images", "Images"),
+    ("plan", "Plan"),
+    ("resume", "Resume"),
+    ("subagents", "Subagents"),
+    ("effort", "Effort"),
+    ("cost", "Cost"),
+    ("low_memory", "Low memory"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CapLevel {
     Full,
     Partial,
     None,
+    Unverified,
 }
 
 impl CapLevel {
+    fn from_proto(support: Option<i32>) -> Self {
+        match support.and_then(|v| v1::CapabilitySupport::try_from(v).ok()) {
+            Some(v1::CapabilitySupport::Supported) => Self::Full,
+            Some(v1::CapabilitySupport::Partial) => Self::Partial,
+            Some(v1::CapabilitySupport::Unavailable) => Self::None,
+            Some(v1::CapabilitySupport::Unknown) | None => Self::Unverified,
+        }
+    }
+
     const fn icon_name(self) -> &'static str {
         match self {
             Self::Full => "circle-check",
             Self::Partial => "circle-dot",
             Self::None => "minus",
+            Self::Unverified => "info",
         }
     }
 
@@ -247,6 +309,7 @@ impl CapLevel {
             Self::Full => "Full",
             Self::Partial => "Partial",
             Self::None => "None",
+            Self::Unverified => "Unverified",
         }
     }
 
@@ -255,126 +318,209 @@ impl CapLevel {
             Self::Full => Token(0x72E0B0),
             Self::Partial => Token(0xFFCA6A),
             Self::None => theme::DISABLED,
+            Self::Unverified => theme::TERTIARY,
+        }
+    }
+
+    const fn cell_color(self, selected: bool) -> Token {
+        match (self, selected) {
+            (Self::Full, _) => Token(0x72E0B0),
+            (Self::Partial, _) => Token(0xFFCA6A),
+            (Self::None | Self::Unverified, true) => theme::INK,
+            (Self::None, false) => theme::DISABLED,
+            (Self::Unverified, false) => theme::TERTIARY,
         }
     }
 }
 
-struct MatrixRow {
-    name: &'static str,
-    group: MatrixFilter,
-    caps: [CapLevel; 8],
+fn cap_level_from_row(cap: &v1::Capability, connected: bool) -> CapLevel {
+    if !connected
+        || matches!(
+            cap.reason.as_str(),
+            "harness_not_connected" | "acp_handshake_pending" | "local_discovery_pending"
+        )
+    {
+        return CapLevel::Unverified;
+    }
+    CapLevel::from_proto(cap.support)
 }
 
-const MATRIX_ROWS: [MatrixRow; 17] = {
-    use CapLevel::{Full as F, None as N, Partial as P};
-    [
-        MatrixRow {
-            name: "Claude",
-            group: MatrixFilter::Connected,
-            caps: [F, F, F, F, F, F, F, F],
-        },
-        MatrixRow {
-            name: "Codex",
-            group: MatrixFilter::Connected,
-            caps: [F, F, F, F, P, F, F, F],
-        },
-        MatrixRow {
-            name: "OpenCode",
-            group: MatrixFilter::Connected,
-            caps: [F, F, F, F, F, F, F, F],
-        },
-        MatrixRow {
-            name: "Antigravity",
-            group: MatrixFilter::Connected,
-            caps: [F, F, F, F, F, F, F, F],
-        },
-        MatrixRow {
-            name: "Lab runner",
-            group: MatrixFilter::CustomAcp,
-            caps: [F, F, N, P, P, N, N, N],
-        },
-        MatrixRow {
-            name: "Docs bot",
-            group: MatrixFilter::CustomAcp,
-            caps: [F, F, N, P, P, N, N, N],
-        },
-        MatrixRow {
-            name: "Local Endpoint (/v1)",
-            group: MatrixFilter::Connected,
-            caps: [F, F, P, P, P, F, N, P],
-        },
-        MatrixRow {
-            name: "Cursor",
-            group: MatrixFilter::Available,
-            caps: [F, F, F, F, F, F, F, F],
-        },
-        MatrixRow {
-            name: "Grok",
-            group: MatrixFilter::Available,
-            caps: [F, F, P, P, N, F, P, F],
-        },
-        MatrixRow {
-            name: "Kiro",
-            group: MatrixFilter::Available,
-            caps: [F, F, F, F, P, F, P, F],
-        },
-        MatrixRow {
-            name: "Muse Code",
-            group: MatrixFilter::Available,
-            caps: [F, P, N, P, P, N, N, P],
-        },
-        MatrixRow {
-            name: "Pi",
-            group: MatrixFilter::Disabled,
-            caps: [N, N, N, N, N, N, N, N],
-        },
-        MatrixRow {
-            name: "Sample adapter 01",
-            group: MatrixFilter::Available,
-            caps: [N, N, N, N, N, N, N, N],
-        },
-        MatrixRow {
-            name: "Sample adapter 02",
-            group: MatrixFilter::Available,
-            caps: [N, N, N, N, N, N, N, N],
-        },
-        MatrixRow {
-            name: "Sample adapter 03",
-            group: MatrixFilter::Available,
-            caps: [N, N, N, N, N, N, N, N],
-        },
-        MatrixRow {
-            name: "Sample adapter 04",
-            group: MatrixFilter::Available,
-            caps: [N, N, N, N, N, N, N, N],
-        },
-        MatrixRow {
-            name: "Sample adapter 05",
-            group: MatrixFilter::Available,
-            caps: [N, N, N, N, N, N, N, N],
-        },
-    ]
-};
-
-fn cell_note(harness: &str, col: usize, level: CapLevel) -> &'static str {
-    if harness == "Codex" && col == 4 {
-        return "Sessions resume within 30 days of the last turn.";
+fn cap_level_glyph(level: CapLevel, size_px: f32, color: Token) -> AnyElement {
+    if level == CapLevel::Unverified {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(size_px))
+            .font_family(theme::FONT_MONO)
+            .text_size(px((size_px - 1.0).max(10.0)))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(color)
+            .child("?")
+            .into_any_element()
+    } else {
+        components::icon(level.icon_name(), size_px, color).into_any_element()
     }
-    if harness == "Local Endpoint (/v1)" {
-        return match col {
-            2 => "Vision depends on the served /v1/models checkpoint.",
-            3 => "Plan mode uses structured tool calls over OpenAI /v1.",
-            4 => "Resume replays compacted transcript over local prefix cache.",
-            6 => "Reasoning effort is not exposed by this vLLM endpoint.",
-            7 => "Local GPU compute reports slot hours instead of cloud tokens.",
-            _ => "Discovered via host /v1/models and capability handshake.",
+}
+
+#[derive(Clone)]
+struct MatrixCellData {
+    level: CapLevel,
+    reason: String,
+}
+
+#[derive(Clone)]
+struct MatrixRowData {
+    harness_key: String,
+    label: String,
+    group: MatrixFilter,
+    caps: [MatrixCellData; 9],
+}
+
+fn fallback_low_memory_reason(adapter_key: &str, connected: bool) -> &'static str {
+    if !connected {
+        return "Harness not connected.";
+    }
+    match adapter_key {
+        "claude" => {
+            "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process."
+        }
+        "codex" => "Single shared codex app-server multiplexes concurrent threads in one process.",
+        "opencode" => "Single shared opencode serve daemon serves unlimited concurrent sessions.",
+        "antigravity" => "Single shared ACP server per account multiplexes concurrent sessions.",
+        "local-v1" => {
+            "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess)."
+        }
+        "acp" => "Depends on whether the custom ACP binary multiplexes sessions.",
+        _ => "Memory sharing depends on the adapter implementation.",
+    }
+}
+
+fn fallback_capability_levels(adapter_key: &str, connected: bool) -> [CapLevel; 9] {
+    use CapLevel::{Full as F, None as N, Partial as P, Unverified as U};
+    if !connected {
+        return [U; 9];
+    }
+    match adapter_key {
+        "claude" => [F, F, F, F, F, F, F, F, N],
+        "codex" => [F, F, F, F, F, F, F, F, F],
+        "opencode" => [F, F, P, F, F, P, P, P, F],
+        "antigravity" => [F, F, F, F, P, F, F, P, F],
+        "local-v1" => [F, F, P, P, P, F, N, P, F],
+        "acp" => [F, P, U, P, P, U, U, U, P],
+        _ => [U; 9],
+    }
+}
+
+fn fallback_cell_reason(
+    adapter_key: &str,
+    col_key: &str,
+    level: CapLevel,
+    connected: bool,
+) -> String {
+    if level == CapLevel::Unverified || !connected {
+        return "Unverified — connect harness to probe capabilities.".to_owned();
+    }
+    if col_key == "low_memory" {
+        return fallback_low_memory_reason(adapter_key, connected).to_owned();
+    }
+    if adapter_key == "local-v1" {
+        return match col_key {
+            "images" => "Vision depends on the served /v1/models checkpoint.".to_owned(),
+            "plan" => "Plan mode uses structured tool calls over OpenAI /v1.".to_owned(),
+            "resume" => "Resume replays compacted transcript over local prefix cache.".to_owned(),
+            "effort" => "Reasoning effort is not exposed by this endpoint.".to_owned(),
+            "cost" => "Local GPU compute reports slot hours instead of cloud tokens.".to_owned(),
+            _ => "Discovered via host /v1/models and capability handshake.".to_owned(),
         };
     }
     match level {
-        CapLevel::Full => "Verified by live handshake on This Mac.",
-        CapLevel::Partial => "Supported with provider-specific limits.",
-        CapLevel::None => "Unavailable on this harness.",
+        CapLevel::Full => "Verified by capability handshake.".to_owned(),
+        CapLevel::Partial => "Supported with provider-specific limits.".to_owned(),
+        CapLevel::None => "Unavailable on this harness.".to_owned(),
+        CapLevel::Unverified => "Unverified — connect harness to probe capabilities.".to_owned(),
     }
+}
+
+fn build_matrix_rows(
+    snapshot: &StoreSnapshot,
+    cache: &HashMap<String, Vec<v1::Capability>>,
+) -> Vec<MatrixRowData> {
+    let mut harnesses: Vec<&v1::Harness> = snapshot.harnesses.values().collect();
+    harnesses.sort_by(|a, b| {
+        let rank = |h: &v1::Harness| match h
+            .connection
+            .and_then(|c| v1::HarnessConnection::try_from(c).ok())
+        {
+            Some(v1::HarnessConnection::Connected) if h.adapter_key != "acp" => 0,
+            Some(v1::HarnessConnection::Connected) => 1,
+            Some(v1::HarnessConnection::Available) => 2,
+            _ => 3,
+        };
+        let order = |k: &str| match k {
+            "claude" => 0,
+            "codex" => 1,
+            "opencode" => 2,
+            "antigravity" => 3,
+            "local-v1" => 4,
+            _ => 10,
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| order(&a.harness_key).cmp(&order(&b.harness_key)))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+
+    harnesses
+        .into_iter()
+        .map(|h| {
+            let conn = h
+                .connection
+                .and_then(|c| v1::HarnessConnection::try_from(c).ok())
+                .unwrap_or(v1::HarnessConnection::Available);
+            let connected = conn == v1::HarnessConnection::Connected;
+            let group = match conn {
+                v1::HarnessConnection::Connected if h.adapter_key == "acp" => {
+                    MatrixFilter::CustomAcp
+                }
+                v1::HarnessConnection::Connected => MatrixFilter::Connected,
+                v1::HarnessConnection::Disabled => MatrixFilter::Disabled,
+                _ => MatrixFilter::Available,
+            };
+            let fallback_levels = fallback_capability_levels(&h.adapter_key, connected);
+            let cached = cache.get(&h.harness_key);
+            let caps: [MatrixCellData; 9] = std::array::from_fn(|idx| {
+                let (col_key, _) = MATRIX_COLS[idx];
+                if let Some(cap) = cached.and_then(|list| list.iter().find(|c| c.key == col_key)) {
+                    let level = cap_level_from_row(cap, connected);
+                    let reason = if cap.reason.is_empty()
+                        || matches!(
+                            cap.reason.as_str(),
+                            "harness_not_connected"
+                                | "acp_handshake_pending"
+                                | "local_discovery_pending"
+                        ) {
+                        fallback_cell_reason(&h.adapter_key, col_key, level, connected)
+                    } else {
+                        cap.reason.clone()
+                    };
+                    MatrixCellData { level, reason }
+                } else {
+                    let level = fallback_levels[idx];
+                    MatrixCellData {
+                        level,
+                        reason: fallback_cell_reason(&h.adapter_key, col_key, level, connected),
+                    }
+                }
+            });
+            MatrixRowData {
+                harness_key: h.harness_key.clone(),
+                label: h.label.clone(),
+                group,
+                caps,
+            }
+        })
+        .collect()
 }
 
 /// Fills the management area: `layout.management_list` + `layout.management_detail` (a sheet in portrait).
@@ -394,10 +540,10 @@ pub fn render_routing(
     let header = render_header(tab, bump, cx);
     let detail = match tab {
         RoutingTab::Pools => render_pools(session, bump, cx),
-        RoutingTab::Matrix => render_matrix(bump, cx),
+        RoutingTab::Matrix => render_matrix(session, bump, cx),
         RoutingTab::Registry => render_registry(bump, cx),
         RoutingTab::Roles => render_roles(session, bump, cx),
-        RoutingTab::Usage => render_usage(bump, cx),
+        RoutingTab::Usage => render_usage(session, bump, cx),
         RoutingTab::Mcp => render_mcp(bump, cx),
     };
 
@@ -426,7 +572,11 @@ pub fn render_routing(
         .into_any_element()
 }
 
-fn icon_button(id: impl Into<gpui::ElementId>, icon_name: &'static str) -> gpui::Stateful<Div> {
+fn icon_button(
+    id: impl Into<gpui::ElementId>,
+    icon_name: &'static str,
+    tooltip: &'static str,
+) -> gpui::Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -441,7 +591,30 @@ fn icon_button(id: impl Into<gpui::ElementId>, icon_name: &'static str) -> gpui:
         .border_color(theme::CARD_EDGE)
         .cursor_pointer()
         .hover(|s| s.border_color(theme::HOVER_EDGE))
+        .tooltip(components::text_tooltip(tooltip))
         .child(components::icon(icon_name, 12.0, theme::BODY))
+}
+
+fn disabled_icon_button(
+    id: impl Into<gpui::ElementId>,
+    icon_name: &'static str,
+    tooltip: &'static str,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .h(px(24.0))
+        .px(px(7.0))
+        .rounded(px(7.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .cursor_not_allowed()
+        .tooltip(components::text_tooltip(tooltip))
+        .child(components::icon(icon_name, 12.0, theme::DISABLED))
 }
 
 fn render_header(tab: RoutingTab, bump: f32, cx: &mut Context<DesktopSession>) -> Div {
@@ -826,6 +999,82 @@ fn lifecycle_badge(
         )
 }
 
+fn format_reset_delta(resets_secs: Option<i64>, measured_secs: Option<i64>) -> String {
+    let Some(reset) = resets_secs else {
+        return "—".to_owned();
+    };
+    if let Some(now) = measured_secs {
+        let diff_secs = reset.saturating_sub(now);
+        if diff_secs <= 0 {
+            return "Soon".to_owned();
+        }
+        let mins = (diff_secs + 59) / 60;
+        let hours = mins / 60;
+        let rem_mins = mins % 60;
+        if hours > 0 {
+            return format!("{hours}h {rem_mins:02}m");
+        }
+        return format!("{rem_mins}m");
+    }
+    let mins = ((reset.rem_euclid(86_400)) / 60) as u32;
+    format!("{:02}:{:02} UTC", mins / 60, mins % 60)
+}
+
+fn account_quota_display(
+    snapshot: &StoreSnapshot,
+    account: &v1::Account,
+    account_id: &str,
+) -> (Option<f32>, String, String) {
+    let quota = snapshot
+        .quotas
+        .values()
+        .filter(|q| q.account_key == account_id)
+        .min_by_key(|q| if q.window_key == "five_hour" { 0 } else { 1 });
+
+    let (quota_pct, resets_str) = if let Some(q) = quota {
+        let pct = (q.used_fraction as f32).clamp(0.0, 1.0);
+        let resets = format_reset_delta(
+            q.resets_at
+                .as_ref()
+                .or(account.resets_at.as_ref())
+                .map(|t| t.seconds),
+            q.measured_at
+                .as_ref()
+                .or(account.measured_at.as_ref())
+                .map(|t| t.seconds),
+        );
+        (Some(pct), resets)
+    } else if let (Some(used), Some(total)) = (account.slots_used, account.slots_total)
+        && total > 0
+    {
+        let pct = (used as f32 / total as f32).clamp(0.0, 1.0);
+        (Some(pct), format!("{used}/{total} slots"))
+    } else {
+        (
+            None,
+            format_reset_delta(
+                account.resets_at.as_ref().map(|t| t.seconds),
+                account.measured_at.as_ref().map(|t| t.seconds),
+            ),
+        )
+    };
+
+    let cache_str = account
+        .cache_rate
+        .map(|rate| format!("{}%", (rate * 100.0).round() as u32))
+        .unwrap_or_else(|| "—".to_owned());
+
+    (quota_pct, resets_str, cache_str)
+}
+
+fn account_pool_key(snapshot: &StoreSnapshot, harness_key: &str) -> Option<String> {
+    snapshot
+        .pools
+        .values()
+        .find(|p| p.harness_key == harness_key)
+        .map(|p| p.pool_key.clone())
+}
+
 fn render_pools(
     session: &DesktopSession,
     bump: f32,
@@ -833,7 +1082,7 @@ fn render_pools(
 ) -> AnyElement {
     let (
         selected_harness,
-        rollover_mode,
+        handoff_mode,
         pools_sub_tab,
         pools_show_all_pins,
         expanded_actions,
@@ -842,7 +1091,7 @@ fn render_pools(
         let st = ui_state().lock();
         (
             st.selected_harness.clone(),
-            st.rollover_mode,
+            st.handoff_mode,
             st.pools_sub_tab,
             st.pools_show_all_pins,
             st.expanded_account_actions.clone(),
@@ -851,13 +1100,15 @@ fn render_pools(
     };
     let modal_open = force_target.is_some();
 
+    let mut effective_harness = selected_harness.clone();
     let mut accounts: Vec<&v1::Account> = session
         .snapshot
         .accounts
         .values()
-        .filter(|a| a.harness_key == selected_harness)
+        .filter(|a| a.harness_key == effective_harness)
         .collect();
     if accounts.is_empty() {
+        effective_harness = HARNESS_CODEX.to_owned();
         accounts = session
             .snapshot
             .accounts
@@ -877,6 +1128,13 @@ fn render_pools(
             .then_with(|| a.label.cmp(&b.label))
     });
 
+    let harness_label = session
+        .snapshot
+        .harnesses
+        .get(&effective_harness)
+        .map_or(effective_harness.as_str(), |h| h.label.as_str());
+    let account_count = accounts.len();
+
     let account_meta: HashMap<String, (String, String)> = accounts
         .iter()
         .map(|a| {
@@ -885,13 +1143,7 @@ fn render_pools(
                 .as_ref()
                 .map_or_else(|| a.label.clone(), |r| r.id.clone());
             let cache_pct = a.cache_rate.map_or_else(
-                || match id.as_str() {
-                    "codex-north" => "91% cache".to_owned(),
-                    "codex-team" => "84% cache".to_owned(),
-                    "codex-studio" => "79% cache".to_owned(),
-                    "local-v1-studio" => "89% cache".to_owned(),
-                    _ => "86% cache".to_owned(),
-                },
+                || "—".to_owned(),
                 |rate| format!("{}% cache", (rate * 100.0).round() as u32),
             );
             (id, (a.label.clone(), cache_pct))
@@ -939,11 +1191,18 @@ fn render_pools(
                 .gap(px(4.0))
                 .child(components::heading(
                     theme::size::HEADING + bump,
-                    "Codex · Account pool",
+                    format!("{harness_label} · Account pool"),
                 ))
                 .child(components::metadata(
                     theme::size::CHROME_SMALL + bump,
-                    "Official harness · 3 accounts · Native steer · Cache stats",
+                    format!(
+                        "{account_count} {} · Native steer · Cache stats",
+                        if account_count == 1 {
+                            "account"
+                        } else {
+                            "accounts"
+                        }
+                    ),
                 )),
         )
         .child(add_btn);
@@ -961,19 +1220,19 @@ fn render_pools(
         .child(components::text(
             theme::size::CHROME_SMALL + bump,
             theme::BODY,
-            "Sticky: one account per subagent. It moves only when that account runs out of quota.",
+            "Sticky: one account per subagent. It hands off only when that account runs out of quota.",
         ))
         .child(
-            components::secondary_button("rollover-mode", rollover_mode)
+            components::secondary_button("handoff-mode", handoff_mode)
                 .gap(px(5.0))
                 .h(px(24.0))
                 .child(components::icon("chevron-down", 12.0, theme::MUTED))
                 .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                     let mut st = ui_state().lock();
-                    st.rollover_mode = if st.rollover_mode == "Rollover by headroom" {
-                        "Rollover by reset time"
+                    st.handoff_mode = if st.handoff_mode == "Handoff by headroom" {
+                        "Handoff by reset time"
                     } else {
-                        "Rollover by headroom"
+                        "Handoff by headroom"
                     };
                     cx.notify();
                 })),
@@ -993,7 +1252,7 @@ fn render_pools(
         .child(components::section_label("RESETS").w(px(90.0)))
         .child(components::section_label("CACHE READS").w(px(96.0)))
         .child(components::section_label("STATUS").w(px(136.0)))
-        .child(components::section_label("ACTION").w(px(84.0)));
+        .child(components::section_label("ACTION").w(px(116.0)));
 
     let mut rows = div().flex().flex_col();
     for account in accounts {
@@ -1002,6 +1261,7 @@ fn render_pools(
             .as_ref()
             .map_or_else(|| account.label.clone(), |r| r.id.clone());
         let harness_id = account.harness_key.clone();
+        let pool_key = account_pool_key(&session.snapshot, &harness_id);
         let label = account.label.clone();
         let pins = session.snapshot.pins_on(&account_id);
         let status = account
@@ -1011,21 +1271,10 @@ fn render_pools(
         let pending = account
             .pending_status
             .and_then(|s| v1::AccountLifecycleStatus::try_from(s).ok());
+        let is_disconnected = status == v1::AccountLifecycleStatus::AccountStatusDisconnected;
 
-        let (quota_pct, resets_str, cache_str) = match account_id.as_str() {
-            "codex-north" => (0.38_f32, "2h 14m", "91%"),
-            "codex-team" => (0.62_f32, "2h 43m", "84%"),
-            "codex-studio" => (1.00_f32, "18m", "79%"),
-            "local-v1-studio" => (0.75_f32, "3/4 slots", "89%"),
-            _ => (0.41_f32, "4h 12m", "86%"),
-        };
-        let bar_fill = if quota_pct >= 0.95 {
-            theme::DANGER
-        } else if quota_pct >= 0.6 {
-            Token(0xFFCA6A)
-        } else {
-            Token(0x72E0B0)
-        };
+        let (quota_pct, resets_str, cache_str) =
+            account_quota_display(&session.snapshot, account, &account_id);
 
         let is_draining = status == v1::AccountLifecycleStatus::AccountStatusDraining;
         let drain_label = if is_draining { "Resume" } else { "Drain" };
@@ -1041,9 +1290,95 @@ fn render_pools(
         let a_drain = account_id.clone();
         let h_disc = harness_id.clone();
         let a_disc = account_id.clone();
+        let h_reconn_row = harness_id.clone();
+        let a_reconn_row = account_id.clone();
+        let p_reconn_row = pool_key.clone();
+        let h_reconn_menu = harness_id.clone();
+        let a_reconn_menu = account_id.clone();
+        let p_reconn_menu = pool_key.clone();
         let h_force = harness_id.clone();
         let a_force = account_id.clone();
         let l_force = label.clone();
+
+        let quota_cell = if let Some(pct) = quota_pct {
+            let bar_fill = if pct >= 0.95 {
+                theme::DANGER
+            } else if pct >= 0.6 {
+                Token(0xFFCA6A)
+            } else {
+                Token(0x72E0B0)
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(px(18.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::BODY,
+                    format!("{}%", (pct * 100.0).round() as u32),
+                ))
+                .child(components::progress_bar(pct, bar_fill))
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(px(18.0))
+                .flex()
+                .items_center()
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::MUTED,
+                    "—",
+                ))
+        };
+
+        let action_cell = if is_disconnected {
+            div()
+                .w(px(116.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(6.0))
+                .child(
+                    components::secondary_button(
+                        SharedString::from(format!("reconnect-{account_id}")),
+                        "Reconnect",
+                    )
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        ui_state().lock().expanded_account_actions = None;
+                        s.reconnect_account(&h_reconn_row, &a_reconn_row, p_reconn_row.clone(), cx);
+                    })),
+                )
+        } else {
+            div().w(px(116.0)).flex().justify_end().child({
+                let btn_id = SharedString::from(format!("acct-menu-{account_id}"));
+                let btn = if menu_open {
+                    components::secondary_button(btn_id, "Close")
+                        .gap(px(4.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .child(components::icon("x", 12.0, theme::BODY))
+                } else {
+                    icon_button(btn_id, "ellipsis", "Account lifecycle actions").px(px(10.0))
+                };
+                btn.on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                    let mut st = ui_state().lock();
+                    st.selected_account = Some(toggle_id.clone());
+                    if st.expanded_account_actions.as_deref() == Some(toggle_id.as_str()) {
+                        st.expanded_account_actions = None;
+                    } else {
+                        st.expanded_account_actions = Some(toggle_id.clone());
+                    }
+                    cx.notify();
+                }))
+            })
+        };
 
         let row = div()
             .flex()
@@ -1063,25 +1398,11 @@ fn render_pools(
                 theme::BODY,
                 format!("{pins} pins"),
             )))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .pr(px(18.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        theme::BODY,
-                        format!("{}%", (quota_pct * 100.0).round() as u32),
-                    ))
-                    .child(components::progress_bar(quota_pct, bar_fill)),
-            )
+            .child(quota_cell)
             .child(div().w(px(90.0)).child(components::mono(
                 theme::size::MONO_COUNTER + bump,
                 theme::MUTED,
-                resets_str,
+                resets_str.clone(),
             )))
             .child(div().w(px(96.0)).child(components::mono(
                 theme::size::MONO_COUNTER + bump,
@@ -1093,32 +1414,12 @@ fn render_pools(
                     .w(px(136.0))
                     .flex()
                     .items_center()
-                    .child(lifecycle_badge(status, pending, resets_str, bump)),
+                    .child(lifecycle_badge(status, pending, &resets_str, bump)),
             )
-            .child(div().w(px(84.0)).flex().justify_end().child({
-                let btn_id = SharedString::from(format!("acct-menu-{account_id}"));
-                let btn = if menu_open {
-                    components::secondary_button(btn_id, "Close")
-                        .gap(px(4.0))
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .child(components::icon("x", 12.0, theme::BODY))
-                } else {
-                    icon_button(btn_id, "ellipsis").px(px(10.0))
-                };
-                btn.on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                    let mut st = ui_state().lock();
-                    if st.expanded_account_actions.as_deref() == Some(toggle_id.as_str()) {
-                        st.expanded_account_actions = None;
-                    } else {
-                        st.expanded_account_actions = Some(toggle_id.clone());
-                    }
-                    cx.notify();
-                }))
-            }));
+            .child(action_cell);
         rows = rows.child(row);
 
-        if menu_open {
+        if menu_open && !is_disconnected {
             rows = rows.child(
                 div()
                     .flex()
@@ -1203,6 +1504,42 @@ fn render_pools(
                             ),
                     ),
             );
+        } else if menu_open && is_disconnected {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(20.0))
+                    .py(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_b_1()
+                    .border_color(theme::HAIRLINE)
+                    .child(components::metadata(
+                        theme::size::CHROME_SMALL + bump,
+                        format!("{label} is disconnected"),
+                    ))
+                    .child(
+                        components::secondary_button(
+                            SharedString::from(format!("reconnect-menu-{account_id}")),
+                            "Reconnect",
+                        )
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(
+                            move |s, _: &ClickEvent, _, cx| {
+                                ui_state().lock().expanded_account_actions = None;
+                                s.reconnect_account(
+                                    &h_reconn_menu,
+                                    &a_reconn_menu,
+                                    p_reconn_menu.clone(),
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
+            );
         }
     }
 
@@ -1245,7 +1582,7 @@ fn render_pools(
                         ))
                         .child(components::metadata(
                             theme::size::CHROME_SMALL + bump,
-                            "Force migrating moves pinned subagents to another account and may forfeit warm prompt cache.",
+                            "Draining with force migrate moves pinned subagents to another account and may forfeit warm prompt cache.",
                         )),
                 )
                 .child(
@@ -1268,7 +1605,7 @@ fn render_pools(
                                     s.set_account_status(
                                         &h_id,
                                         &a_id,
-                                        v1::AccountLifecycleStatus::AccountStatusDisconnected,
+                                        v1::AccountLifecycleStatus::AccountStatusDraining,
                                         v1::AccountDrainPolicy::AccountDrainForceMigratePins,
                                         cx,
                                     );
@@ -1293,7 +1630,7 @@ fn render_pools(
                     PoolsSubTab::PinnedSubagents,
                     format!("Pinned subagents ({pinned_display})"),
                 ),
-                (PoolsSubTab::RolloverLog, "Rollover log".to_owned()),
+                (PoolsSubTab::HandoffLog, "Context handoff log".to_owned()),
             ]
             .into_iter()
             .map(|(target, label)| {
@@ -1344,6 +1681,11 @@ fn render_pools(
         )
         .children(live_pins.iter().take(visible_pin_count).map(|pin| {
             let target_id = pin.agent_id.clone();
+            let fb_id = pin.agent_id.clone();
+            let can_switch_back = session
+                .snapshot
+                .agent_route_state(&pin.agent_id)
+                .can_failback;
             let name = session
                 .snapshot
                 .agents
@@ -1352,7 +1694,37 @@ fn render_pools(
             let (acct, cache) = account_meta
                 .get(&pin.account_key)
                 .cloned()
-                .unwrap_or_else(|| (pin.account_key.clone(), "86% cache".to_owned()));
+                .unwrap_or_else(|| (pin.account_key.clone(), "—".to_owned()));
+            let pin_label = if can_switch_back {
+                format!("{acct} · handed off")
+            } else {
+                acct
+            };
+            let mut right_side =
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        Token(0x72E0B0),
+                        cache,
+                    ));
+            if can_switch_back {
+                right_side = right_side.child(
+                    components::secondary_button(
+                        SharedString::from(format!("pin-switch-back-{}", pin.agent_id)),
+                        "Switch back",
+                    )
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        s.failback_agent(&fb_id, cx);
+                    })),
+                );
+            }
             div()
                 .id(SharedString::from(format!("pinned-row-{}", pin.agent_id)))
                 .flex()
@@ -1376,14 +1748,10 @@ fn render_pools(
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::MUTED,
-                            format!("{acct} · gen {}", pin.generation),
+                            pin_label,
                         )),
                 )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    Token(0x72E0B0),
-                    cache,
-                ))
+                .child(right_side)
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     if !s.open_agent_inline_by_id(&target_id, cx) {
                         s.selected_agent_id = Some(target_id.clone());
@@ -1442,8 +1810,8 @@ fn render_pools(
         );
     }
 
-    let rollover_card = div()
-        .id("pools-rollover-map-view")
+    let handoff_card = div()
+        .id("pools-handoff-map-view")
         .flex()
         .flex_row()
         .items_center()
@@ -1467,13 +1835,13 @@ fn render_pools(
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     Token(0xFFCA6A),
-                    "10:42 ROLLOVER",
+                    "10:42 CONTEXT HANDOFF",
                 ))
                 .child(
                     components::text(
                         theme::size::CHROME_SMALL + bump,
                         theme::BODY,
-                        "Studio hit its 5h limit. Map view rolled over to North automatically.",
+                        "Studio hit its 5h limit. Map view handed off to North automatically.",
                     )
                     .truncate(),
                 ),
@@ -1504,13 +1872,13 @@ fn render_pools(
             .flex()
             .flex_col()
             .child(pinned_table)
-            .child(rollover_card),
+            .child(handoff_card),
         PoolsSubTab::PinnedSubagents => div()
             .flex()
             .flex_col()
             .child(pinned_table)
-            .child(rollover_card),
-        PoolsSubTab::RolloverLog => div().flex().flex_col().child(rollover_card).child(
+            .child(handoff_card),
+        PoolsSubTab::HandoffLog => div().flex().flex_col().child(handoff_card).child(
             div()
                 .mx(px(20.0))
                 .mt(px(8.0))
@@ -1538,41 +1906,129 @@ fn render_pools(
     content.child(sub_tabs).child(sub_body).into_any_element()
 }
 
-fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
-    let (filter, show_all, search_query, search_focus, selected_cell) = {
+fn ensure_capabilities_fetched(session: &DesktopSession, cx: &mut Context<DesktopSession>) {
+    let rev = session.snapshot.revision;
+    let harness_keys: Vec<String> = session.snapshot.harnesses.keys().cloned().collect();
+    if harness_keys.is_empty() {
+        return;
+    }
+    {
         let mut st = ui_state().lock();
-        let focus = st
-            .matrix_search_focus
-            .get_or_insert_with(|| cx.focus_handle())
-            .clone();
+        if st.capabilities_fetched_rev == Some(rev) {
+            return;
+        }
+        st.capabilities_fetched_rev = Some(rev);
+    }
+    let client = session.store.client();
+    let handle = session.rt.spawn(async move {
+        let mut fetched = HashMap::with_capacity(harness_keys.len());
+        for key in harness_keys {
+            if let Ok(resp) = client
+                .list_capabilities(v1::ListCapabilitiesRequest {
+                    harness_key: key.clone(),
+                    ..Default::default()
+                })
+                .await
+            {
+                fetched.insert(key, resp.rows);
+            }
+        }
+        fetched
+    });
+    cx.spawn(async move |this, cx| {
+        if let Ok(fetched) = handle.await
+            && !fetched.is_empty()
+        {
+            ui_state().lock().capabilities_cache = fetched;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
+fn render_matrix(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    ensure_capabilities_fetched(session, cx);
+
+    let mut search_cfg = TextInputConfig::single_line("Search harnesses or capabilities…");
+    search_cfg.font_size = theme::size::CHROME_SMALL + bump;
+    search_cfg.line_height = theme::size::CHROME_SMALL + bump + 6.0;
+    search_cfg.submit_on_enter = false;
+    let search_input = text_input::input_for("routing-matrix-search", search_cfg, cx);
+    let search_input_id = search_input.entity_id();
+
+    let (filter, show_all, selected_cell, capabilities_cache, need_subscribe) = {
+        let mut st = ui_state().lock();
+        let need_sub = st.matrix_search_subscribed != Some(search_input_id);
+        if need_sub {
+            st.matrix_search_subscribed = Some(search_input_id);
+        }
         (
             st.matrix_filter,
             st.matrix_show_all,
-            st.matrix_search.clone(),
-            focus,
             st.selected_cell.clone(),
+            st.capabilities_cache.clone(),
+            need_sub,
         )
     };
+    if need_subscribe {
+        cx.subscribe(
+            &search_input,
+            |_session, _input, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Change(_)) {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
 
-    let filters: [(MatrixFilter, &'static str); 5] = [
-        (MatrixFilter::All, "All 17"),
-        (MatrixFilter::Connected, "Connected 7"),
-        (MatrixFilter::CustomAcp, "Custom ACP 2"),
-        (MatrixFilter::Available, "Available 9"),
-        (MatrixFilter::Disabled, "Disabled 1"),
+    let search_query = search_input.read(cx).text().to_owned();
+    let all_rows = build_matrix_rows(&session.snapshot, &capabilities_cache);
+
+    let connected_count = all_rows
+        .iter()
+        .filter(|r| matches!(r.group, MatrixFilter::Connected | MatrixFilter::CustomAcp))
+        .count();
+    let acp_count = all_rows
+        .iter()
+        .filter(|r| r.group == MatrixFilter::CustomAcp)
+        .count();
+    let avail_count = all_rows
+        .iter()
+        .filter(|r| r.group == MatrixFilter::Available)
+        .count();
+    let disabled_count = all_rows
+        .iter()
+        .filter(|r| r.group == MatrixFilter::Disabled)
+        .count();
+
+    let filters: [(MatrixFilter, String); 5] = [
+        (MatrixFilter::All, format!("All {}", all_rows.len())),
+        (
+            MatrixFilter::Connected,
+            format!("Connected {connected_count}"),
+        ),
+        (MatrixFilter::CustomAcp, format!("Custom ACP {acp_count}")),
+        (MatrixFilter::Available, format!("Available {avail_count}")),
+        (MatrixFilter::Disabled, format!("Disabled {disabled_count}")),
     ];
 
-    let search_focus_click = search_focus.clone();
+    let search_clear_input = search_input.clone();
+    let empty_clear_input = search_input.clone();
     let mut search_bar = div()
         .id("matrix-harness-search")
-        .track_focus(&search_focus)
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .w(px(220.0))
+        .gap(px(4.0))
+        .w(px(240.0))
         .h(px(28.0))
-        .px(px(10.0))
+        .px(px(8.0))
         .rounded(px(6.0))
         .bg(theme::PANEL)
         .border_1()
@@ -1581,63 +2037,23 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         } else {
             theme::PRIMARY
         })
-        .cursor_text()
-        .on_click(cx.listener(move |_s, _: &ClickEvent, window, cx| {
-            window.focus(&search_focus_click, cx);
-            cx.notify();
-        }))
-        .on_key_down(cx.listener(|_s, event: &KeyDownEvent, _, cx| {
-            let mut st = ui_state().lock();
-            match event.keystroke.key.as_str() {
-                "backspace" => {
-                    st.matrix_search.pop();
-                }
-                "escape" => {
-                    st.matrix_search.clear();
-                }
-                _ => {
-                    if !event.keystroke.modifiers.platform
-                        && !event.keystroke.modifiers.control
-                        && let Some(ch) = event.keystroke.key_char.as_deref()
-                        && !ch.is_empty()
-                        && !ch.chars().any(char::is_control)
-                    {
-                        st.matrix_search.push_str(ch);
-                    }
-                }
-            }
-            cx.notify();
-        }))
-        .child(
-            components::text(
-                theme::size::CHROME_SMALL + bump,
-                if search_query.is_empty() {
-                    theme::MUTED
-                } else {
-                    theme::INK
-                },
-                if search_query.is_empty() {
-                    "Search 17 harnesses…".to_owned()
-                } else {
-                    search_query.clone()
-                },
-            )
-            .truncate(),
-        );
+        .child(div().flex_1().min_w_0().child(search_input.clone()));
 
     if !search_query.is_empty() {
         search_bar = search_bar.child(
             div()
                 .id("matrix-harness-search-clear")
                 .flex()
+                .flex_none()
                 .items_center()
                 .px(px(4.0))
                 .cursor_pointer()
                 .text_color(theme::MUTED)
                 .hover(|s| s.text_color(theme::INK))
+                .tooltip(components::text_tooltip("Clear search"))
                 .child(components::icon("x", 12.0, theme::MUTED))
-                .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
-                    ui_state().lock().matrix_search.clear();
+                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                    search_clear_input.update(cx, |ti, cx| ti.clear(cx));
                     cx.notify();
                 })),
         );
@@ -1690,8 +2106,8 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.0))
-                                .child(components::icon(
-                                    CapLevel::Full.icon_name(),
+                                .child(cap_level_glyph(
+                                    CapLevel::Full,
                                     12.0,
                                     CapLevel::Full.color(),
                                 ))
@@ -1707,8 +2123,8 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.0))
-                                .child(components::icon(
-                                    CapLevel::Partial.icon_name(),
+                                .child(cap_level_glyph(
+                                    CapLevel::Partial,
                                     12.0,
                                     CapLevel::Partial.color(),
                                 ))
@@ -1724,8 +2140,8 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(4.0))
-                                .child(components::icon(
-                                    CapLevel::None.icon_name(),
+                                .child(cap_level_glyph(
+                                    CapLevel::None,
                                     12.0,
                                     CapLevel::None.color(),
                                 ))
@@ -1733,6 +2149,23 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                                     theme::size::MONO_COUNTER + bump,
                                     theme::MUTED,
                                     "None",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(cap_level_glyph(
+                                    CapLevel::Unverified,
+                                    12.0,
+                                    CapLevel::Unverified.color(),
+                                ))
+                                .child(components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::MUTED,
+                                    "Unverified",
                                 )),
                         ),
                 ),
@@ -1748,19 +2181,26 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .bg(theme::NAV)
         .border_b_1()
         .border_color(theme::HAIRLINE)
-        .child(components::section_label("HARNESS").w(px(220.0)));
-    for col in MATRIX_COLS {
+        .child(
+            components::section_label("HARNESS")
+                .w(px(196.0))
+                .flex_none()
+                .whitespace_nowrap(),
+        );
+    for (_, col_label) in MATRIX_COLS {
         sticky_header = sticky_header.child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .justify_center()
-                .child(components::section_label(col)),
+                .px(px(2.0))
+                .child(components::section_label(col_label).whitespace_nowrap()),
         );
     }
 
     let needle = search_query.trim().to_ascii_lowercase();
-    let filtered: Vec<&MatrixRow> = MATRIX_ROWS
+    let filtered: Vec<&MatrixRowData> = all_rows
         .iter()
         .filter(|row| {
             let group_ok = match filter {
@@ -1770,7 +2210,19 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 }
                 other => row.group == other,
             };
-            group_ok && (needle.is_empty() || row.name.to_ascii_lowercase().contains(&needle))
+            if !group_ok {
+                return false;
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            row.label.to_ascii_lowercase().contains(&needle)
+                || row.harness_key.to_ascii_lowercase().contains(&needle)
+                || MATRIX_COLS.iter().enumerate().any(|(idx, (k, lbl))| {
+                    k.contains(&needle)
+                        || lbl.to_ascii_lowercase().contains(&needle)
+                        || row.caps[idx].reason.to_ascii_lowercase().contains(&needle)
+                })
         })
         .collect();
     let limit = if show_all || !needle.is_empty() {
@@ -1791,19 +2243,20 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .py(px(16.0))
                 .child(components::metadata(
                     theme::size::CHROME_SMALL + bump,
-                    format!("No harnesses match \"{search_query}\"."),
+                    format!("No harnesses or capabilities match \"{search_query}\"."),
                 ))
                 .child(
                     components::secondary_button("matrix-clear-empty-search", "Clear search")
                         .h(px(24.0))
-                        .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
-                            ui_state().lock().matrix_search.clear();
+                        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
+                            empty_clear_input.update(cx, |ti, cx| ti.clear(cx));
                             cx.notify();
                         })),
                 ),
         );
     }
     for row in filtered.iter().take(limit) {
+        let is_local = row.harness_key == HARNESS_LOCAL_V1;
         let mut r = div()
             .flex()
             .flex_row()
@@ -1813,30 +2266,39 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
             .border_b_1()
             .border_color(theme::HAIRLINE)
             .child(
-                div().w(px(220.0)).child(
+                div().w(px(196.0)).flex_none().pr(px(8.0)).child(
                     components::text(
                         theme::size::CHROME_SMALL + bump,
-                        if row.name == "Local Endpoint (/v1)" {
-                            theme::INK
-                        } else {
-                            theme::BODY
-                        },
-                        row.name,
+                        if is_local { theme::INK } else { theme::BODY },
+                        row.label.clone(),
                     )
-                    .font_weight(if row.name == "Local Endpoint (/v1)" {
+                    .font_weight(if is_local {
                         FontWeight::MEDIUM
                     } else {
                         FontWeight::NORMAL
-                    }),
+                    })
+                    .truncate(),
                 ),
             );
-        for (col_idx, level) in row.caps.into_iter().enumerate() {
-            let is_sel = selected_cell.0 == row.name && selected_cell.1 == col_idx;
-            let row_name = row.name.to_owned();
+        for (col_idx, cell) in row.caps.iter().enumerate() {
+            let is_sel = selected_cell.0 == row.harness_key && selected_cell.1 == col_idx;
+            let row_key = row.harness_key.clone();
+            let col_label = MATRIX_COLS[col_idx].1;
+            let tip = format!(
+                "{} · {} ({}) — {}",
+                row.label,
+                col_label,
+                cell.level.label(),
+                cell.reason
+            );
             r = r.child(
                 div()
-                    .id(SharedString::from(format!("cell-{}-{col_idx}", row.name)))
+                    .id(SharedString::from(format!(
+                        "cell-{}-{col_idx}",
+                        row.harness_key
+                    )))
                     .flex_1()
+                    .min_w_0()
                     .h(px(28.0))
                     .flex()
                     .items_center()
@@ -1846,9 +2308,14 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                     .bg(if is_sel { theme::TINT } else { theme::BG })
                     .border_1()
                     .border_color(if is_sel { theme::PRIMARY } else { theme::BG })
-                    .child(components::icon(level.icon_name(), 13.0, level.color()))
+                    .tooltip(components::text_tooltip(tip))
+                    .child(cap_level_glyph(
+                        cell.level,
+                        13.0,
+                        cell.level.cell_color(is_sel),
+                    ))
                     .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                        ui_state().lock().selected_cell = (row_name.clone(), col_idx);
+                        ui_state().lock().selected_cell = (row_key.clone(), col_idx);
                         cx.notify();
                     })),
             );
@@ -1862,9 +2329,9 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 components::secondary_button(
                     "matrix-show-all-17",
                     if show_all {
-                        "Show 12 harnesses"
+                        "Show 12 harnesses".to_owned()
                     } else {
-                        "Show all 17 harnesses"
+                        format!("Show all {} harnesses", filtered.len())
                     },
                 )
                 .h(px(26.0))
@@ -1877,15 +2344,26 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         );
     }
 
-    let sel_level = MATRIX_ROWS
+    let sel_row = all_rows
         .iter()
-        .find(|r| r.name == selected_cell.0)
-        .and_then(|r| r.caps.get(selected_cell.1).copied())
-        .unwrap_or(CapLevel::Partial);
-    let col_name = MATRIX_COLS
-        .get(selected_cell.1)
-        .copied()
-        .unwrap_or("Resume");
+        .find(|r| r.harness_key == selected_cell.0)
+        .or_else(|| all_rows.first());
+    let sel_col_idx = selected_cell.1.min(MATRIX_COLS.len() - 1);
+    let col_name = MATRIX_COLS[sel_col_idx].1;
+    let (sel_label, sel_level, sel_reason) = sel_row.map_or_else(
+        || {
+            (
+                selected_cell.0.clone(),
+                CapLevel::None,
+                "Select a capability cell to inspect its details.".to_owned(),
+            )
+        },
+        |r| {
+            let cell = &r.caps[sel_col_idx];
+            (r.label.clone(), cell.level, cell.reason.clone())
+        },
+    );
+
     let inspector = div()
         .flex()
         .flex_row()
@@ -1906,33 +2384,40 @@ fn render_matrix(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .flex_row()
                 .items_center()
                 .gap(px(8.0))
-                .child(components::icon(
-                    sel_level.icon_name(),
-                    13.0,
-                    sel_level.color(),
-                ))
-                .child(components::title(
-                    theme::size::CHROME_SMALL + bump,
-                    format!("{} · {col_name} · {}", selected_cell.0, sel_level.label()),
-                ))
+                .min_w_0()
+                .child(cap_level_glyph(sel_level, 13.0, sel_level.color()))
+                .child(
+                    components::title(
+                        theme::size::CHROME_SMALL + bump,
+                        format!("{sel_label} · {col_name} · {}", sel_level.label()),
+                    )
+                    .flex_none(),
+                )
                 .child(components::metadata(
                     theme::size::CHROME_SMALL + bump,
-                    cell_note(&selected_cell.0, selected_cell.1, sel_level),
+                    sel_reason,
                 )),
         );
 
     div()
-        .id("matrix-scroll")
         .flex()
         .flex_col()
         .flex_1()
         .min_h_0()
-        .overflow_y_scroll()
-        .pb(px(16.0))
         .child(top_bar)
         .child(sticky_header)
-        .child(table_rows)
-        .child(inspector)
+        .child(
+            div()
+                .id("matrix-scroll")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .pb(px(16.0))
+                .child(table_rows)
+                .child(inspector),
+        )
         .into_any_element()
 }
 
@@ -2175,6 +2660,519 @@ fn field_box(label: &'static str, value: &'static str, bump: f32) -> Div {
         )
 }
 
+fn find_policy_for_role<'a>(
+    snapshot: &'a StoreSnapshot,
+    role_key: &str,
+) -> Option<&'a v1::FallbackPolicy> {
+    snapshot.policies.values().find(|p| {
+        matches!(
+            p.scope.as_ref(),
+            Some(v1::fallback_policy::Scope::RoleKey(rk)) if rk == role_key
+        )
+    })
+}
+
+fn route_to_chain_draft(
+    route: &v1::RouteTarget,
+    snapshot: &StoreSnapshot,
+    trigger_override: Option<v1::FallbackTrigger>,
+) -> ChainDraft {
+    let harness_label = snapshot
+        .harnesses
+        .get(&route.harness_key)
+        .map_or(route.harness_key.as_str(), |h| h.label.as_str());
+    let model_id = format!("{}/{}", route.harness_key, route.model_key);
+    let model_label = snapshot
+        .models
+        .get(&model_id)
+        .map_or(route.model_key.as_str(), |m| m.label.as_str());
+    let pool_badge = snapshot
+        .pools
+        .get(&route.pool_key)
+        .map_or(route.pool_key.as_str(), |p| p.label.as_str())
+        .to_owned();
+    let health_meter = snapshot
+        .accounts
+        .values()
+        .find(|a| a.harness_key == route.harness_key)
+        .and_then(|a| {
+            let aid = a.r#ref.as_ref().map(|r| r.id.as_str()).unwrap_or("");
+            account_quota_display(snapshot, a, aid)
+                .0
+                .map(|pct| format!("{}%", (pct * 100.0).round() as u32))
+        })
+        .unwrap_or_else(|| "—".to_owned());
+    let execution_mode = route
+        .execution_mode
+        .and_then(|m| v1::RouteExecutionMode::try_from(m).ok())
+        .unwrap_or(v1::RouteExecutionMode::LocalExecution);
+    ChainDraft {
+        harness_key: route.harness_key.clone(),
+        model_key: route.model_key.clone(),
+        pool_key: route.pool_key.clone(),
+        environment_id: if route.environment_id.is_empty() {
+            ENV_LOCAL.to_owned()
+        } else {
+            route.environment_id.clone()
+        },
+        effort_key: route.effort_key.clone(),
+        display_label: format!("{harness_label} · {model_label}"),
+        pool_badge,
+        health_meter,
+        execution_mode,
+        trigger_override,
+    }
+}
+
+fn chain_draft_to_route(item: &ChainDraft) -> v1::RouteTarget {
+    v1::RouteTarget {
+        environment_id: item.environment_id.clone(),
+        harness_key: item.harness_key.clone(),
+        model_key: item.model_key.clone(),
+        pool_key: item.pool_key.clone(),
+        effort_key: item.effort_key.clone(),
+        execution_mode: Some(item.execution_mode as i32),
+    }
+}
+
+fn same_route_target(item: &ChainDraft, route: &v1::RouteTarget) -> bool {
+    let route_env = if route.environment_id.is_empty() {
+        ENV_LOCAL
+    } else {
+        route.environment_id.as_str()
+    };
+    item.environment_id == route_env
+        && item.harness_key == route.harness_key
+        && item.model_key == route.model_key
+        && item.pool_key == route.pool_key
+        && item.effort_key == route.effort_key
+}
+
+fn fallback_entries_to_chain_drafts(
+    entries: &[v1::FallbackEntry],
+    snapshot: &StoreSnapshot,
+) -> Vec<ChainDraft> {
+    let mut ordered: Vec<&v1::FallbackEntry> = entries.iter().collect();
+    ordered.sort_by_key(|e| e.ordinal);
+    ordered
+        .into_iter()
+        .filter_map(|e| {
+            e.route
+                .as_ref()
+                .map(|r| route_to_chain_draft(r, snapshot, e.trigger_override))
+        })
+        .collect()
+}
+
+fn policy_expected_entry_count(policy: &v1::FallbackPolicy) -> u64 {
+    policy.chain.as_ref().map_or(0, |c| c.entry_count)
+}
+
+fn fallback_entries_complete(
+    completed_final_page: bool,
+    entries: &[v1::FallbackEntry],
+    expected_entry_count: u64,
+) -> bool {
+    completed_final_page && (entries.len() as u64) >= expected_entry_count
+}
+
+fn chain_disabled_tooltip(is_fetching: bool) -> &'static str {
+    if is_fetching {
+        "Loading chain…"
+    } else {
+        "Full chain not loaded"
+    }
+}
+
+async fn collect_fallback_entry_pages<F, Fut>(
+    mut fetch_page: F,
+) -> Result<(Vec<v1::FallbackEntry>, bool), akort_client::ClientError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<v1::ListFallbackEntriesResponse, akort_client::ClientError>,
+        >,
+{
+    let mut rows = Vec::new();
+    let mut page_token = String::new();
+    let mut completed_final_page = false;
+    for _ in 0..20 {
+        let resp = fetch_page(page_token.clone()).await?;
+        rows.extend(resp.rows);
+        match resp.page {
+            Some(p) if !p.has_more => {
+                completed_final_page = true;
+                break;
+            }
+            Some(p) if !p.next_page_token.is_empty() => {
+                page_token = p.next_page_token;
+            }
+            Some(_) | None => break,
+        }
+    }
+    rows.sort_by_key(|e| e.ordinal);
+    Ok((rows, completed_final_page))
+}
+
+fn apply_cached_fallback_entries(
+    snapshot: &StoreSnapshot,
+    policy: &v1::FallbackPolicy,
+    cached: &CachedFallbackEntries,
+    draft: &mut PolicyDraft,
+) {
+    let policy_rev = policy.r#ref.as_ref().map_or(0, |r| r.revision);
+    let expected_count = policy_expected_entry_count(policy);
+    let complete = cached.revision == policy_rev
+        && fallback_entries_complete(cached.completed_final_page, &cached.rows, expected_count);
+    draft.entries_loaded_revision = complete.then_some(cached.revision);
+    let stored_chain = fallback_entries_to_chain_drafts(&cached.rows, snapshot);
+    if !stored_chain.is_empty() {
+        draft.primary_in_chain = policy
+            .primary
+            .as_ref()
+            .is_none_or(|p| stored_chain.iter().any(|item| same_route_target(item, p)));
+        draft.chain = stored_chain;
+    } else if let Some(primary) = policy.primary.as_ref() {
+        draft.chain = vec![route_to_chain_draft(primary, snapshot, None)];
+        draft.primary_in_chain = true;
+    }
+}
+
+fn ensure_fallback_entries_fetched(
+    session: &DesktopSession,
+    policy: &v1::FallbackPolicy,
+    cx: &mut Context<DesktopSession>,
+) {
+    let Some(policy_ref) = policy.r#ref.as_ref().filter(|r| !r.id.is_empty()) else {
+        return;
+    };
+    let policy_id = policy_ref.id.clone();
+    let policy_rev = policy_ref.revision;
+    let chain_id = policy
+        .chain
+        .as_ref()
+        .and_then(|c| c.r#ref.as_ref())
+        .map(|r| r.id.as_str())
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("chain-{policy_id}"));
+    let fetch_key = (policy_id.clone(), policy_rev);
+    {
+        let mut st = ui_state().lock();
+        if st
+            .fallback_entries_cache
+            .get(&policy_id)
+            .is_some_and(|c| c.revision == policy_rev)
+            || !st.fallback_entries_fetching.insert(fetch_key.clone())
+        {
+            return;
+        }
+    }
+    let client = session.store.client();
+    let handle = session.rt.spawn(async move {
+        collect_fallback_entry_pages(|page_token| {
+            let client = client.clone();
+            let chain_id = chain_id.clone();
+            async move {
+                client
+                    .list_fallback_entries(v1::ListFallbackEntriesRequest {
+                        window: Some(v1::Window {
+                            page: Some(v1::PageRequest {
+                                page_size: 100,
+                                page_token,
+                            }),
+                            ..Default::default()
+                        }),
+                        chain_id,
+                    })
+                    .await
+            }
+        })
+        .await
+    });
+    cx.spawn(async move |this, cx| {
+        let result = handle.await;
+        let mut updated = false;
+        {
+            let mut st = ui_state().lock();
+            st.fallback_entries_fetching.remove(&fetch_key);
+            if let Ok(Ok((rows, completed_final_page))) = result {
+                st.fallback_entries_cache.insert(
+                    policy_id.clone(),
+                    CachedFallbackEntries {
+                        revision: policy_rev,
+                        rows,
+                        completed_final_page,
+                    },
+                );
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
+fn hydrate_policy_draft_with_entries(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    cached_entries: Option<&CachedFallbackEntries>,
+) -> PolicyDraft {
+    let mut draft = PolicyDraft::default();
+    let role_policy = find_policy_for_role(snapshot, role_key);
+    let policy = role_policy.or_else(|| {
+        snapshot.policies.values().find(|p| {
+            matches!(
+                p.scope.as_ref(),
+                Some(v1::fallback_policy::Scope::PoolKey(_))
+            )
+        })
+    });
+    if let Some(pol) = policy {
+        draft.loaded_revision = pol.r#ref.as_ref().map_or(0, |r| r.revision);
+        if let Some(trig) = pol.trigger.as_ref() {
+            draft.on_macro_quota = trig.on_macro_quota;
+            draft.outage_after_secs = trig
+                .on_provider_outage_after_secs
+                .map(|s| s.max(MIN_OUTAGE_FAILOVER_SECS));
+            draft.on_model_error = trig.on_model_error;
+            draft.on_offline_use_local = trig.on_offline_use_local;
+        }
+        if let Some(fb) = pol
+            .failback
+            .and_then(|v| v1::FailbackPolicy::try_from(v).ok())
+        {
+            draft.failback_policy = fb;
+        }
+        if let Some(cached) = cached_entries {
+            apply_cached_fallback_entries(snapshot, pol, cached, &mut draft);
+            return draft;
+        }
+        if let Some(primary) = pol.primary.as_ref() {
+            let primary_draft = route_to_chain_draft(primary, snapshot, None);
+            if role_policy.is_some() {
+                draft.chain = vec![primary_draft];
+                draft.primary_in_chain = true;
+            } else {
+                let mut chain = vec![primary_draft.clone()];
+                for item in default_chain() {
+                    if item.harness_key != primary_draft.harness_key
+                        || item.model_key != primary_draft.model_key
+                        || item.pool_key != primary_draft.pool_key
+                    {
+                        chain.push(item);
+                    }
+                }
+                draft.chain = chain;
+                draft.primary_in_chain = true;
+            }
+        }
+    }
+    draft
+}
+
+fn role_policy_revision(snapshot: &StoreSnapshot, role_key: &str) -> Option<u64> {
+    find_policy_for_role(snapshot, role_key).map(|pol| pol.r#ref.as_ref().map_or(0, |r| r.revision))
+}
+
+fn chain_edits_ready(snapshot: &StoreSnapshot, role_key: &str, draft: &PolicyDraft) -> bool {
+    match role_policy_revision(snapshot, role_key) {
+        Some(rev) => draft.entries_loaded_revision == Some(rev),
+        None => true,
+    }
+}
+
+fn try_add_fallback_entry(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    draft: &mut PolicyDraft,
+) -> bool {
+    if !chain_edits_ready(snapshot, role_key, draft) || draft.chain.len() >= 6 {
+        return false;
+    }
+    let candidate = ChainDraft {
+        harness_key: HARNESS_CLAUDE.to_owned(),
+        model_key: "claude-sonnet".to_owned(),
+        pool_key: POOL_CLAUDE.to_owned(),
+        environment_id: ENV_LOCAL.to_owned(),
+        effort_key: None,
+        display_label: "Claude · Sonnet".to_owned(),
+        pool_badge: "Max".to_owned(),
+        health_meter: "—".to_owned(),
+        execution_mode: v1::RouteExecutionMode::LocalExecution,
+        trigger_override: None,
+    };
+    let dup = draft.chain.iter().any(|c| {
+        c.harness_key == candidate.harness_key
+            && c.model_key == candidate.model_key
+            && c.pool_key == candidate.pool_key
+    });
+    if dup {
+        return false;
+    }
+    draft.chain.push(candidate);
+    draft.dirty = true;
+    draft.chain_dirty = true;
+    true
+}
+
+fn try_move_fallback_up(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    draft: &mut PolicyDraft,
+    idx: usize,
+) -> bool {
+    if !chain_edits_ready(snapshot, role_key, draft) || idx == 0 || idx >= draft.chain.len() {
+        return false;
+    }
+    draft.chain.swap(idx, idx - 1);
+    draft.dirty = true;
+    draft.chain_dirty = true;
+    true
+}
+
+fn try_move_fallback_down(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    draft: &mut PolicyDraft,
+    idx: usize,
+) -> bool {
+    if !chain_edits_ready(snapshot, role_key, draft) || idx + 1 >= draft.chain.len() {
+        return false;
+    }
+    draft.chain.swap(idx, idx + 1);
+    draft.dirty = true;
+    draft.chain_dirty = true;
+    true
+}
+
+fn try_remove_fallback_entry(
+    snapshot: &StoreSnapshot,
+    role_key: &str,
+    draft: &mut PolicyDraft,
+    idx: usize,
+) -> bool {
+    if !chain_edits_ready(snapshot, role_key, draft)
+        || draft.chain.len() <= 1
+        || idx >= draft.chain.len()
+    {
+        return false;
+    }
+    draft.chain.remove(idx);
+    draft.dirty = true;
+    draft.chain_dirty = true;
+    true
+}
+
+fn build_fallback_policy_save(
+    snapshot: &StoreSnapshot,
+    selected_role: &str,
+    draft: &PolicyDraft,
+) -> (v1::FallbackPolicy, Vec<v1::FallbackEntry>) {
+    let role_key = selected_role.to_ascii_lowercase();
+    let existing = find_policy_for_role(snapshot, &role_key);
+    let existing_rev = existing
+        .and_then(|p| p.r#ref.as_ref())
+        .map_or(0, |r| r.revision);
+    let policy_id = existing
+        .and_then(|p| p.r#ref.as_ref())
+        .map_or_else(|| format!("policy-role-{role_key}"), |r| r.id.clone());
+    let env_id = existing
+        .and_then(|p| p.r#ref.as_ref())
+        .map(|r| r.environment_id.clone())
+        .filter(|e| !e.is_empty())
+        .or_else(|| (!snapshot.environment_id.is_empty()).then(|| snapshot.environment_id.clone()))
+        .unwrap_or_else(|| ENV_LOCAL.to_owned());
+
+    let replace_chain = draft.chain_dirty && chain_edits_ready(snapshot, &role_key, draft);
+    let primary_route = if !replace_chain {
+        existing
+            .and_then(|p| p.primary.clone())
+            .or_else(|| draft.chain.first().map(chain_draft_to_route))
+            .unwrap_or_else(|| chain_draft_to_route(&default_chain()[0]))
+    } else if draft.primary_in_chain || existing.and_then(|p| p.primary.as_ref()).is_none() {
+        draft
+            .chain
+            .first()
+            .map(chain_draft_to_route)
+            .or_else(|| existing.and_then(|p| p.primary.clone()))
+            .unwrap_or_else(|| chain_draft_to_route(&default_chain()[0]))
+    } else {
+        existing
+            .and_then(|p| p.primary.clone())
+            .unwrap_or_else(|| chain_draft_to_route(&default_chain()[0]))
+    };
+
+    let outage_secs = draft
+        .outage_after_secs
+        .map(|s| s.max(MIN_OUTAGE_FAILOVER_SECS));
+
+    let policy = v1::FallbackPolicy {
+        r#ref: Some(v1::Ref {
+            kind: "policy".to_owned(),
+            id: policy_id,
+            revision: existing_rev,
+            environment_id: env_id,
+        }),
+        scope: Some(v1::fallback_policy::Scope::RoleKey(role_key)),
+        primary: Some(primary_route),
+        chain: None,
+        trigger: Some(v1::FallbackTrigger {
+            on_macro_quota: draft.on_macro_quota,
+            on_provider_outage_after_secs: outage_secs,
+            on_model_error: draft.on_model_error,
+            on_offline_use_local: draft.on_offline_use_local,
+        }),
+        failback: Some(draft.failback_policy as i32),
+    };
+
+    if !replace_chain {
+        return (policy, Vec::new());
+    }
+
+    let mut seen_routes = HashSet::new();
+    let mut entries = Vec::new();
+    for item in &draft.chain {
+        let key = format!(
+            "{}|{}|{}|{}|{}",
+            item.environment_id,
+            item.harness_key,
+            item.model_key,
+            item.pool_key,
+            item.effort_key.as_deref().unwrap_or("")
+        );
+        if !seen_routes.insert(key) {
+            continue;
+        }
+        let ordinal = (entries.len() + 1) as u64;
+        let trigger_override = item.trigger_override.map(|mut trig| {
+            trig.on_provider_outage_after_secs = trig
+                .on_provider_outage_after_secs
+                .map(|s| s.max(MIN_OUTAGE_FAILOVER_SECS));
+            trig
+        });
+        entries.push(v1::FallbackEntry {
+            r#ref: None,
+            ordinal,
+            route: Some(chain_draft_to_route(item)),
+            trigger_override,
+        });
+    }
+
+    (policy, entries)
+}
+
+fn next_outage_secs(current: Option<u64>) -> Option<u64> {
+    match current {
+        None => Some(MIN_OUTAGE_FAILOVER_SECS),
+        Some(s) if s < 60 => Some(60),
+        Some(s) if s < 120 => Some(120),
+        Some(_) => None,
+    }
+}
+
 fn render_roles(
     session: &DesktopSession,
     bump: f32,
@@ -2195,43 +3193,87 @@ fn render_roles(
         "Security",
     ];
 
+    let selected_role_initial = ui_state().lock().selected_role.clone();
+    let selected_role_key_initial = selected_role_initial.to_ascii_lowercase();
+    if let Some(pol) = find_policy_for_role(&session.snapshot, &selected_role_key_initial) {
+        ensure_fallback_entries_fetched(session, pol, cx);
+    }
+
     let (
         selected_role,
         scope,
-        chain,
-        on_macro_quota,
-        outage_after_secs,
-        on_model_error,
-        on_offline_use_local,
-        failback_policy,
+        draft,
+        chain_fetching,
         pool_sticky,
-        pool_micro,
+        pool_brief_limit,
         pool_tier1,
-        shadow_sim_open,
+        dev_sim_open,
     ) = {
-        let st = ui_state().lock();
+        let mut st = ui_state().lock();
+        let role = st.selected_role.clone();
+        let role_key = role.to_ascii_lowercase();
+        let role_pol = find_policy_for_role(&session.snapshot, &role_key);
+        let snap_rev = role_pol
+            .and_then(|p| p.r#ref.as_ref())
+            .map_or(0, |r| r.revision);
+        let policy_id = role_pol
+            .and_then(|p| p.r#ref.as_ref())
+            .map(|r| r.id.clone());
+        let fetching = policy_id.as_ref().is_some_and(|id| {
+            st.fallback_entries_fetching
+                .contains(&(id.clone(), snap_rev))
+        });
+        let cached_for_policy = policy_id
+            .as_deref()
+            .and_then(|id| st.fallback_entries_cache.get(id))
+            .filter(|c| c.revision == snap_rev)
+            .cloned();
+        let needs_hydrate = match st.role_drafts.get(&role_key) {
+            None => true,
+            Some(d) => !d.dirty && d.loaded_revision != snap_rev,
+        };
+        if needs_hydrate {
+            st.role_drafts.insert(
+                role_key.clone(),
+                hydrate_policy_draft_with_entries(
+                    &session.snapshot,
+                    &role_key,
+                    cached_for_policy.as_ref(),
+                ),
+            );
+        } else if let (Some(pol), Some(cached)) = (role_pol, cached_for_policy.as_ref())
+            && let Some(d) = st.role_drafts.get_mut(&role_key)
+            && !d.chain_dirty
+            && d.entries_loaded_revision != Some(cached.revision)
+        {
+            apply_cached_fallback_entries(&session.snapshot, pol, cached, d);
+        }
+        let current_draft = st.role_drafts.get(&role_key).cloned().unwrap_or_default();
         (
-            st.selected_role.clone(),
+            role,
             st.guidelines_scope,
-            st.chain.clone(),
-            st.on_macro_quota,
-            st.outage_after_secs,
-            st.on_model_error,
-            st.on_offline_use_local,
-            st.failback_policy,
+            current_draft,
+            fetching,
             st.pool_sticky_cache,
-            st.pool_keep_micro_429,
+            st.pool_keep_brief_rate_limit,
             st.pool_exhaust_tier1,
-            st.shadow_sim_open,
+            st.dev_sim_open,
         )
     };
 
-    let policy_rev = session
-        .snapshot
-        .policies
-        .get(POLICY_CODEX_POOL)
+    let selected_role_key = selected_role.to_ascii_lowercase();
+    let chain_ready = chain_edits_ready(&session.snapshot, &selected_role_key, &draft);
+    let disabled_chain_tip = chain_disabled_tooltip(chain_fetching);
+    let policy_rev = find_policy_for_role(&session.snapshot, &selected_role_key)
         .and_then(|p| p.r#ref.as_ref())
-        .map_or(8, |r| r.revision.max(8));
+        .map_or(draft.loaded_revision.max(1), |r| r.revision.max(1));
+
+    let chain = draft.chain.clone();
+    let on_macro_quota = draft.on_macro_quota;
+    let outage_after_secs = draft.outage_after_secs;
+    let on_model_error = draft.on_model_error;
+    let on_offline_use_local = draft.on_offline_use_local;
+    let failback_policy = draft.failback_policy;
 
     let role_list = div()
         .flex()
@@ -2290,6 +3332,9 @@ fn render_roles(
                 }))
         }));
 
+    let add_role_key = selected_role_key.clone();
+    let save_role_name = selected_role.clone();
+    let save_role_key = selected_role_key.clone();
     let header = div()
         .flex()
         .flex_row()
@@ -2306,7 +3351,7 @@ fn render_roles(
                 .items_center()
                 .gap(px(10.0))
                 .min_w_0()
-                .child(components::role_tile(&selected_role.to_ascii_lowercase()))
+                .child(components::role_tile(&selected_role_key))
                 .child(
                     div()
                         .flex()
@@ -2327,7 +3372,7 @@ fn render_roles(
                         )
                         .child(components::metadata(
                             theme::size::CHROME_SMALL + bump,
-                            format!("Mission → Role → Pool · Atlas · Revision {policy_rev}"),
+                            format!("Thread → Role → Pool · Atlas · Revision {policy_rev}"),
                         )),
                 ),
         )
@@ -2337,104 +3382,60 @@ fn render_roles(
                 .flex_row()
                 .flex_none()
                 .gap(px(8.0))
-                .child(
-                    components::secondary_button("chain-add", "Add fallback").on_click(
-                        cx.listener(|_s, _: &ClickEvent, _, cx| {
+                .child(if chain_ready {
+                    components::secondary_button("chain-add", "Add fallback")
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
-                            if st.chain.len() < 6 {
-                                st.chain.push(ChainDraft {
-                                    harness_key: HARNESS_CLAUDE.to_owned(),
-                                    model_key: "claude-sonnet".to_owned(),
-                                    pool_key: POOL_CLAUDE.to_owned(),
-                                    environment_id: ENV_LOCAL.to_owned(),
-                                    display_label: "Claude · Sonnet".to_owned(),
-                                    pool_badge: "Max".to_owned(),
-                                    health_meter: "28%".to_owned(),
-                                    execution_mode: v1::RouteExecutionMode::LocalExecution,
-                                });
+                            let d = st.role_drafts.entry(add_role_key.clone()).or_default();
+                            if try_add_fallback_entry(&s.snapshot, &add_role_key, d) {
+                                cx.notify();
                             }
-                            cx.notify();
-                        }),
-                    ),
-                )
+                        }))
+                        .into_any_element()
+                } else {
+                    components::disabled_cta(
+                        "chain-add-loading",
+                        "Add fallback",
+                        disabled_chain_tip,
+                    )
+                    .into_any_element()
+                })
                 .child(
                     components::primary_button("chain-save", "Save").on_click(cx.listener(
-                        |s, _: &ClickEvent, _, cx| {
-                            let st = ui_state().lock();
-                            let existing_rev = s
-                                .snapshot
-                                .policies
-                                .get(POLICY_CODEX_POOL)
-                                .and_then(|p| p.r#ref.as_ref())
-                                .map_or(0, |r| r.revision);
-                            let first = st
-                                .chain
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| default_chain()[0].clone());
-                            let policy = v1::FallbackPolicy {
-                                r#ref: Some(v1::Ref {
-                                    kind: "policy".to_owned(),
-                                    id: POLICY_CODEX_POOL.to_owned(),
-                                    revision: existing_rev,
-                                    environment_id: ENV_LOCAL.to_owned(),
-                                }),
-                                scope: Some(v1::fallback_policy::Scope::PoolKey(
-                                    POOL_CODEX_ATLAS.to_owned(),
-                                )),
-                                primary: Some(v1::RouteTarget {
-                                    environment_id: first.environment_id,
-                                    harness_key: first.harness_key,
-                                    model_key: first.model_key,
-                                    pool_key: first.pool_key,
-                                    effort_key: None,
-                                    execution_mode: Some(first.execution_mode as i32),
-                                }),
-                                chain: None,
-                                trigger: Some(v1::FallbackTrigger {
-                                    on_macro_quota: st.on_macro_quota,
-                                    on_provider_outage_after_secs: st.outage_after_secs,
-                                    on_model_error: st.on_model_error,
-                                    on_offline_use_local: st.on_offline_use_local,
-                                }),
-                                failback: Some(st.failback_policy as i32),
+                        move |s, _: &ClickEvent, _, cx| {
+                            let current_draft = {
+                                let mut st = ui_state().lock();
+                                let d = st.role_drafts.entry(save_role_key.clone()).or_default();
+                                let snap = d.clone();
+                                d.dirty = false;
+                                d.chain_dirty = false;
+                                snap
                             };
-                            let entries: Vec<v1::FallbackEntry> = st
-                                .chain
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, item)| v1::FallbackEntry {
-                                    r#ref: None,
-                                    ordinal: idx as u64,
-                                    route: Some(v1::RouteTarget {
-                                        environment_id: item.environment_id.clone(),
-                                        harness_key: item.harness_key.clone(),
-                                        model_key: item.model_key.clone(),
-                                        pool_key: item.pool_key.clone(),
-                                        effort_key: None,
-                                        execution_mode: Some(item.execution_mode as i32),
-                                    }),
-                                    trigger_override: None,
-                                })
-                                .collect();
-                            drop(st);
+                            let (policy, entries) = build_fallback_policy_save(
+                                &s.snapshot,
+                                &save_role_name,
+                                &current_draft,
+                            );
                             s.set_fallback_policy(policy, entries, cx);
                         },
                     )),
                 ),
         );
 
-    let chain_len = chain.len();
+    let chain_role_key = selected_role_key.clone();
     let chain_list = div()
         .flex()
         .flex_col()
         .gap(px(6.0))
         .child(components::section_label("TIER 2 · ORDERED FALLBACK CHAIN"))
         .children(chain.into_iter().enumerate().map(|(idx, entry)| {
+            let rk_up = chain_role_key.clone();
+            let rk_down = chain_role_key.clone();
+            let rk_rm = chain_role_key.clone();
             let mode_tag = match entry.execution_mode {
                 v1::RouteExecutionMode::LocalExecution => "Local execution",
                 v1::RouteExecutionMode::RemoteInferenceLocalExecution => {
-                    "Remote inference · Origin WAL"
+                    "Remote inference · Local execution"
                 }
             };
             let meter_color = if entry.health_meter.contains("62%") {
@@ -2511,43 +3512,79 @@ fn render_roles(
                         .items_center()
                         .flex_none()
                         .gap(px(4.0))
-                        .child(
-                            icon_button(SharedString::from(format!("chain-up-{idx}")), "arrow-up")
-                                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                                    if idx > 0 {
-                                        ui_state().lock().chain.swap(idx, idx - 1);
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
+                        .child(if chain_ready {
+                            icon_button(
+                                SharedString::from(format!("chain-up-{idx}")),
+                                "arrow-up",
+                                "Move fallback up",
+                            )
+                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                let mut st = ui_state().lock();
+                                let d = st.role_drafts.entry(rk_up.clone()).or_default();
+                                if try_move_fallback_up(&s.snapshot, &rk_up, d, idx) {
+                                    cx.notify();
+                                }
+                            }))
+                            .into_any_element()
+                        } else {
+                            disabled_icon_button(
+                                SharedString::from(format!("chain-up-loading-{idx}")),
+                                "arrow-up",
+                                disabled_chain_tip,
+                            )
+                            .into_any_element()
+                        })
+                        .child(if chain_ready {
                             icon_button(
                                 SharedString::from(format!("chain-down-{idx}")),
                                 "arrow-down",
+                                "Move fallback down",
                             )
-                            .on_click(cx.listener(
-                                move |_s, _: &ClickEvent, _, cx| {
-                                    let mut st = ui_state().lock();
-                                    if idx + 1 < chain_len && idx + 1 < st.chain.len() {
-                                        st.chain.swap(idx, idx + 1);
-                                        cx.notify();
-                                    }
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_button(SharedString::from(format!("chain-remove-{idx}")), "x")
-                                .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                                    let mut st = ui_state().lock();
-                                    if st.chain.len() > 1 && idx < st.chain.len() {
-                                        st.chain.remove(idx);
-                                        cx.notify();
-                                    }
-                                })),
-                        ),
+                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                let mut st = ui_state().lock();
+                                let d = st.role_drafts.entry(rk_down.clone()).or_default();
+                                if try_move_fallback_down(&s.snapshot, &rk_down, d, idx) {
+                                    cx.notify();
+                                }
+                            }))
+                            .into_any_element()
+                        } else {
+                            disabled_icon_button(
+                                SharedString::from(format!("chain-down-loading-{idx}")),
+                                "arrow-down",
+                                disabled_chain_tip,
+                            )
+                            .into_any_element()
+                        })
+                        .child(if chain_ready {
+                            icon_button(
+                                SharedString::from(format!("chain-remove-{idx}")),
+                                "x",
+                                "Remove fallback",
+                            )
+                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                                let mut st = ui_state().lock();
+                                let d = st.role_drafts.entry(rk_rm.clone()).or_default();
+                                if try_remove_fallback_entry(&s.snapshot, &rk_rm, d, idx) {
+                                    cx.notify();
+                                }
+                            }))
+                            .into_any_element()
+                        } else {
+                            disabled_icon_button(
+                                SharedString::from(format!("chain-remove-loading-{idx}")),
+                                "x",
+                                disabled_chain_tip,
+                            )
+                            .into_any_element()
+                        }),
                 )
         }));
 
+    let rk_macro = selected_role_key.clone();
+    let rk_outage = selected_role_key.clone();
+    let rk_model = selected_role_key.clone();
+    let rk_offline = selected_role_key.clone();
     let triggers = div()
         .flex()
         .flex_col()
@@ -2567,9 +3604,11 @@ fn render_roles(
                             "Macro quota exhausted",
                             on_macro_quota,
                         ))
-                        .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
-                            st.on_macro_quota = !st.on_macro_quota;
+                            let d = st.role_drafts.entry(rk_macro.clone()).or_default();
+                            d.on_macro_quota = !d.on_macro_quota;
+                            d.dirty = true;
                             cx.notify();
                         })),
                 )
@@ -2584,13 +3623,11 @@ fn render_roles(
                             },
                             outage_after_secs.is_some(),
                         ))
-                        .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
-                            st.outage_after_secs = match st.outage_after_secs {
-                                Some(30) => Some(60),
-                                Some(_) => None,
-                                None => Some(30),
-                            };
+                            let d = st.role_drafts.entry(rk_outage.clone()).or_default();
+                            d.outage_after_secs = next_outage_secs(d.outage_after_secs);
+                            d.dirty = true;
                             cx.notify();
                         })),
                 )
@@ -2599,9 +3636,11 @@ fn render_roles(
                         .id("trig-model-err")
                         .cursor_pointer()
                         .child(components::pill_chip("Model error", on_model_error))
-                        .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
-                            st.on_model_error = !st.on_model_error;
+                            let d = st.role_drafts.entry(rk_model.clone()).or_default();
+                            d.on_model_error = !d.on_model_error;
+                            d.dirty = true;
                             cx.notify();
                         })),
                 )
@@ -2613,9 +3652,11 @@ fn render_roles(
                             "Offline → Local GPU",
                             on_offline_use_local,
                         ))
-                        .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
-                            st.on_offline_use_local = !st.on_offline_use_local;
+                            let d = st.role_drafts.entry(rk_offline.clone()).or_default();
+                            d.on_offline_use_local = !d.on_offline_use_local;
+                            d.dirty = true;
                             cx.notify();
                         })),
                 ),
@@ -2629,11 +3670,12 @@ fn render_roles(
         (v1::FailbackPolicy::FailbackNextTurn, "Next safe turn"),
         (v1::FailbackPolicy::FailbackManual, "Manual confirm"),
     ];
-    let failback_bar = div()
+    let rk_fb_base = selected_role_key.clone();
+    let switch_back_bar = div()
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(components::section_label("FAILBACK POLICY"))
+        .child(components::section_label("SWITCH BACK POLICY"))
         .child(
             div()
                 .flex()
@@ -2641,12 +3683,16 @@ fn render_roles(
                 .items_center()
                 .gap(px(6.0))
                 .children(failback_options.into_iter().map(|(fp, label)| {
+                    let rk_fb = rk_fb_base.clone();
                     div()
-                        .id(SharedString::from(format!("failback-{label}")))
+                        .id(SharedString::from(format!("switch-back-{label}")))
                         .cursor_pointer()
                         .child(components::pill_chip(label, failback_policy == fp))
                         .on_click(cx.listener(move |_s, _: &ClickEvent, _, cx| {
-                            ui_state().lock().failback_policy = fp;
+                            let mut st = ui_state().lock();
+                            let d = st.role_drafts.entry(rk_fb.clone()).or_default();
+                            d.failback_policy = fp;
+                            d.dirty = true;
                             cx.notify();
                         }))
                 })),
@@ -2661,7 +3707,7 @@ fn render_roles(
                     "Eligible work switches back at the next safe turn boundary."
                 }
                 v1::FailbackPolicy::FailbackManual => {
-                    "Fallback pins remain until an explicit failback confirmation."
+                    "Fallback pins remain until you confirm switching back."
                 }
             },
         ));
@@ -2693,12 +3739,15 @@ fn render_roles(
                 )
                 .child(
                     div()
-                        .id("pool-rule-micro")
+                        .id("pool-rule-brief-limit")
                         .cursor_pointer()
-                        .child(components::pill_chip("Retain pin on micro-429", pool_micro))
+                        .child(components::pill_chip(
+                            "Retain pin on brief rate limits",
+                            pool_brief_limit,
+                        ))
                         .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                             let mut st = ui_state().lock();
-                            st.pool_keep_micro_429 = !st.pool_keep_micro_429;
+                            st.pool_keep_brief_rate_limit = !st.pool_keep_brief_rate_limit;
                             cx.notify();
                         })),
                 )
@@ -2816,11 +3865,11 @@ fn render_roles(
         .child(header)
         .child(chain_list)
         .child(triggers)
-        .child(failback_bar)
+        .child(switch_back_bar)
         .child(pool_rules)
         .child(guidelines);
 
-    if session.is_shadow() {
+    if session.dev_mode && session.is_shadow() {
         let mut disclosure = div()
             .flex()
             .flex_col()
@@ -2830,7 +3879,7 @@ fn render_roles(
             .border_color(theme::HAIRLINE)
             .child(
                 div()
-                    .id("shadow-sim-disclosure")
+                    .id("dev-sim-disclosure")
                     .flex()
                     .flex_row()
                     .items_center()
@@ -2847,7 +3896,7 @@ fn render_roles(
                             .items_center()
                             .gap(px(5.0))
                             .child(components::icon(
-                                if shadow_sim_open {
+                                if dev_sim_open {
                                     "chevron-down"
                                 } else {
                                     "chevron-right"
@@ -2863,16 +3912,16 @@ fn render_roles(
                     .child(components::mono(
                         theme::size::MONO_COUNTER + bump,
                         theme::TERTIARY,
-                        "Shadow only",
+                        "--dev",
                     ))
                     .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
                         let mut st = ui_state().lock();
-                        st.shadow_sim_open = !st.shadow_sim_open;
+                        st.dev_sim_open = !st.dev_sim_open;
                         cx.notify();
                     })),
             );
 
-        if shadow_sim_open {
+        if dev_sim_open {
             disclosure = disclosure.child(
                 div()
                     .flex()
@@ -2908,7 +3957,7 @@ fn render_roles(
                                     })),
                             )
                             .child(
-                                components::secondary_button("sim-429", "Micro-429")
+                                components::secondary_button("sim-429", "Brief rate limit")
                                     .h(px(24.0))
                                     .px(px(8.0))
                                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
@@ -2963,8 +4012,455 @@ fn render_roles(
         .into_any_element()
 }
 
-fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
-    let scope = ui_state().lock().usage_scope;
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.2}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 100_000 {
+        format!("{}K", (tokens + 500) / 1_000)
+    } else if tokens >= 1_000 {
+        format!("{:.1}K", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_cost_micros(micros: u64) -> String {
+    format!("${:.2}", micros as f64 / 1_000_000.0)
+}
+
+fn format_optional_cost_micros(has_cost_data: bool, micros: u64) -> String {
+    if has_cost_data {
+        format_cost_micros(micros)
+    } else {
+        "—".to_owned()
+    }
+}
+
+fn format_tenths(tenths: u16) -> String {
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+fn partial_pricing_label(eff: &DelegationEfficiency) -> Option<String> {
+    (!eff.all_samples_priced && eff.total_sample_count > 0).then(|| {
+        format!(
+            "Partial pricing ({}/{} samples)",
+            eff.priced_sample_count, eff.total_sample_count
+        )
+    })
+}
+
+fn format_spend_metric(eff: &DelegationEfficiency, scope_sub: &str) -> (String, String) {
+    if let Some(partial) = partial_pricing_label(eff) {
+        return ("—".to_owned(), partial);
+    }
+    (
+        format_optional_cost_micros(eff.has_cost_data, eff.actual_cost_micros),
+        scope_sub.to_owned(),
+    )
+}
+
+fn format_savings_metric(eff: &DelegationEfficiency) -> (String, String) {
+    if let Some(partial) = partial_pricing_label(eff) {
+        return ("—".to_owned(), partial);
+    }
+    let cost_saved_micros = eff
+        .estimated_single_thread_cost_micros
+        .saturating_sub(eff.actual_cost_micros);
+    let value = if eff.has_cost_data && eff.all_samples_priced && cost_saved_micros > 0 {
+        format!("~{} saved", format_cost_micros(cost_saved_micros))
+    } else {
+        "—".to_owned()
+    };
+    let sub = if eff.input_token_savings_pct > 0 {
+        format!("~{}% fewer input (est.)", eff.input_token_savings_pct)
+    } else {
+        "Counterfactual baseline".to_owned()
+    };
+    (value, sub)
+}
+
+fn format_efficiency_recorded_cost(eff: &DelegationEfficiency) -> String {
+    if let Some(partial) = partial_pricing_label(eff) {
+        partial
+    } else {
+        format_optional_cost_micros(eff.has_cost_data, eff.actual_cost_micros)
+    }
+}
+
+fn format_efficiency_estimated_cost(eff: &DelegationEfficiency) -> String {
+    if eff.has_cost_data && eff.all_samples_priced {
+        format!(
+            "~{}",
+            format_cost_micros(eff.estimated_single_thread_cost_micros)
+        )
+    } else {
+        "—".to_owned()
+    }
+}
+
+fn format_spec_decisions_summary(resolved: usize, open: usize) -> String {
+    format!("{resolved} resolved · {open} open")
+}
+
+fn format_verified_lanes_and_locks(verified: usize, collisions: usize) -> String {
+    format!(
+        "{verified} passing lane {} · {collisions} file-lock {}",
+        if verified == 1 { "gate" } else { "gates" },
+        if collisions == 1 {
+            "collision"
+        } else {
+            "collisions"
+        },
+    )
+}
+
+fn format_first_pass_approval(
+    prefix: &str,
+    first_pass_count: usize,
+    reviewed_count: usize,
+    first_pass_pct: u8,
+    avg_rounds_tenths: u16,
+) -> String {
+    if reviewed_count == 0 {
+        return format!("{prefix}: No reviews yet");
+    }
+    format!(
+        "{prefix}: {first_pass_count}/{reviewed_count} ({first_pass_pct}%) · {} avg rounds",
+        format_tenths(avg_rounds_tenths),
+    )
+}
+
+const fn usage_scope_label(scope: UsageScope) -> &'static str {
+    match scope {
+        UsageScope::Thread => "Active thread",
+        UsageScope::Tree => "Active tree",
+        UsageScope::Account => "Selected account",
+        UsageScope::Provider => "Selected provider",
+    }
+}
+
+fn resolve_selected_account_key(
+    snapshot: &StoreSnapshot,
+    selected_harness: &str,
+    selected_account: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = selected_account
+        && let Some(acct) = snapshot.accounts.get(id)
+        && (selected_harness.is_empty() || acct.harness_key == selected_harness)
+    {
+        return Some(id.to_owned());
+    }
+    let mut matching: Vec<(&String, &v1::Account)> = snapshot
+        .accounts
+        .iter()
+        .filter(|(_, a)| selected_harness.is_empty() || a.harness_key == selected_harness)
+        .collect();
+    matching.sort_by(|(_, a), (_, b)| {
+        let rank = |label: &str| match label {
+            "North" => 0,
+            "Team" => 1,
+            "Studio" => 2,
+            _ => 3,
+        };
+        rank(&a.label)
+            .cmp(&rank(&b.label))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    matching.first().map(|(id, _)| (*id).clone())
+}
+
+fn scoped_delegation_efficiency(
+    snapshot: &StoreSnapshot,
+    scope: UsageScope,
+    active_mission_id: &str,
+    active_agent_id: Option<&str>,
+    selected_account_key: Option<&str>,
+    selected_harness: &str,
+) -> DelegationEfficiency {
+    match scope {
+        UsageScope::Thread => {
+            snapshot.delegation_efficiency_scoped(None, active_agent_id, None, None)
+        }
+        UsageScope::Tree => snapshot.delegation_efficiency_scoped(
+            (!active_mission_id.is_empty()).then_some(active_mission_id),
+            None,
+            None,
+            None,
+        ),
+        UsageScope::Account => match selected_account_key {
+            Some(account_key) => {
+                snapshot.delegation_efficiency_scoped(None, None, Some(account_key), None)
+            }
+            None => DelegationEfficiency::default(),
+        },
+        UsageScope::Provider => snapshot.delegation_efficiency_scoped(
+            None,
+            None,
+            None,
+            (!selected_harness.is_empty()).then_some(selected_harness),
+        ),
+    }
+}
+
+fn render_delegation_efficiency_card(eff: &DelegationEfficiency, bump: f32) -> gpui::Stateful<Div> {
+    let empty = eff.actual_total_tokens == 0
+        && eff.planned_lane_count == 0
+        && eff.adhoc_lane_count == 0
+        && eff.resolved_spec_decisions == 0
+        && eff.open_spec_decisions == 0;
+    let mut card = div()
+        .id("usage-delegation-efficiency-card")
+        .mx(px(20.0))
+        .mt(px(16.0))
+        .p(px(16.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(components::section_label(
+                    "DELEGATION & PLANNING EFFICIENCY",
+                ))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    if empty {
+                        "Awaiting telemetry".to_owned()
+                    } else {
+                        format!(
+                            "{} active {} · {} planned {}",
+                            eff.active_agent_count,
+                            if eff.active_agent_count == 1 {
+                                "agent"
+                            } else {
+                                "agents"
+                            },
+                            eff.planned_lane_count,
+                            if eff.planned_lane_count == 1 {
+                                "lane"
+                            } else {
+                                "lanes"
+                            }
+                        )
+                    },
+                )),
+        );
+
+    if empty {
+        return card.child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            "No token samples or planned lane telemetry recorded yet. Efficiency metrics populate automatically as agents complete turns and review gates.",
+        ));
+    }
+
+    let delegation_section = {
+        let mut sec = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .p(px(12.0))
+            .rounded(px(6.0))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::HAIRLINE)
+            .child(components::section_label(
+                "DELEGATION SAVINGS (COUNTERFACTUAL EST.)",
+            ));
+        if eff.actual_total_tokens > 0 {
+            let actual_cost = format_efficiency_recorded_cost(eff);
+            let actual_line = format!(
+                "Recorded: {} tok ({actual_cost})",
+                format_tokens(eff.actual_total_tokens),
+            );
+            let est_cost = format_efficiency_estimated_cost(eff);
+            let counterfactual_line = format!(
+                "Est. 1-thread: ~{} tok ({est_cost}) · ~{}% fewer input tokens",
+                format_tokens(eff.estimated_single_thread_tokens),
+                eff.input_token_savings_pct,
+            );
+            let footnote = if eff.usage_pages_complete {
+                "Counterfactual 1-thread token estimate derived from recorded per-agent turn deltas."
+            } else {
+                "Counterfactual 1-thread estimate from currently loaded usage pages (more pages pending)."
+            };
+            sec = sec
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(components::mono(
+                            theme::size::CHROME + bump,
+                            theme::INK,
+                            actual_line,
+                        ))
+                        .child(components::mono(
+                            theme::size::CHROME_SMALL + bump,
+                            theme::MUTED,
+                            "vs",
+                        ))
+                        .child(components::mono(
+                            theme::size::CHROME + bump,
+                            Token(0x72E0B0),
+                            counterfactual_line,
+                        )),
+                )
+                .child(components::metadata(
+                    theme::size::CHROME_SMALL + bump,
+                    footnote,
+                ));
+        } else {
+            sec = sec.child(components::metadata(
+                theme::size::CHROME_SMALL + bump,
+                "No token samples recorded yet.",
+            ));
+        }
+        sec
+    };
+
+    let planned_pass_text = format_first_pass_approval(
+        "Planned",
+        eff.planned_first_pass_count,
+        eff.planned_reviewed_count,
+        eff.planned_first_pass_pct,
+        eff.planned_avg_rounds_tenths,
+    );
+    let adhoc_pass_text = format_first_pass_approval(
+        "Ad-hoc",
+        eff.adhoc_first_pass_count,
+        eff.adhoc_reviewed_count,
+        eff.adhoc_first_pass_pct,
+        eff.adhoc_avg_rounds_tenths,
+    );
+
+    let spec_decisions_label =
+        format_spec_decisions_summary(eff.resolved_spec_decisions, eff.open_spec_decisions);
+    let verified_locks_label =
+        format_verified_lanes_and_locks(eff.delta_review_saves, eff.file_lock_collisions);
+
+    let spec_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            "Spec decisions",
+        ))
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            if eff.resolved_spec_decisions > 0 && eff.open_spec_decisions == 0 {
+                Token(0x72E0B0)
+            } else {
+                theme::BODY
+            },
+            spec_decisions_label,
+        ));
+
+    let planning_section = div()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .p(px(12.0))
+        .rounded(px(6.0))
+        .bg(theme::RAISED)
+        .border_1()
+        .border_color(theme::HAIRLINE)
+        .child(components::section_label(
+            "PLANNING EFFICIENCY (RECORDED WORKSPACE TELEMETRY)",
+        ))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::MUTED,
+                    "First-pass approval rate",
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            if eff.planned_reviewed_count > 0 {
+                                Token(0x72E0B0)
+                            } else {
+                                theme::MUTED
+                            },
+                            planned_pass_text,
+                        ))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::TERTIARY,
+                            "vs",
+                        ))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            if eff.adhoc_reviewed_count > 0 {
+                                theme::BODY
+                            } else {
+                                theme::MUTED
+                            },
+                            adhoc_pass_text,
+                        )),
+                ),
+        )
+        .child(spec_row)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::MUTED,
+                    "Verified lanes & file locks",
+                ))
+                .child(components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::BODY,
+                    verified_locks_label,
+                )),
+        );
+
+    card = card.child(delegation_section).child(planning_section);
+    card
+}
+
+fn render_usage(
+    session: &DesktopSession,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let (scope, selected_harness, selected_account) = {
+        let st = ui_state().lock();
+        (
+            st.usage_scope,
+            st.selected_harness.clone(),
+            st.selected_account.clone(),
+        )
+    };
     let scopes: [(UsageScope, &'static str); 4] = [
         (UsageScope::Thread, "Thread"),
         (UsageScope::Tree, "Tree"),
@@ -2972,11 +4468,57 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         (UsageScope::Provider, "Provider"),
     ];
 
+    let active_agent_id = session
+        .inline_agent
+        .as_ref()
+        .map(|t| t.agent_id.clone())
+        .or_else(|| session.selected_agent_id.clone())
+        .or_else(|| session.coordinator_agent_id());
+    let selected_account_key = resolve_selected_account_key(
+        &session.snapshot,
+        &selected_harness,
+        selected_account.as_deref(),
+    );
+    let eff = scoped_delegation_efficiency(
+        &session.snapshot,
+        scope,
+        &session.active_mission_id,
+        active_agent_id.as_deref(),
+        selected_account_key.as_deref(),
+        &selected_harness,
+    );
+    let total_tokens = eff.actual_total_tokens;
+    let cached_tokens = eff.actual_cached_tokens;
+    let input_tokens = eff.actual_input_tokens;
+    let output_tokens = total_tokens
+        .saturating_sub(cached_tokens)
+        .saturating_sub(input_tokens);
+
+    let (cached_frac, input_frac, output_frac) = if total_tokens > 0 {
+        let t = total_tokens as f32;
+        (
+            (cached_tokens as f32 / t).clamp(0.0, 1.0),
+            (input_tokens as f32 / t).clamp(0.0, 1.0),
+            (output_tokens as f32 / t).clamp(0.0, 1.0),
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let cached_pct = (cached_frac * 100.0).round() as u32;
+    let input_pct = (input_frac * 100.0).round() as u32;
+    let output_pct = (output_frac * 100.0).round() as u32;
+    let spend_scope_sub = if eff.usage_pages_complete || eff.actual_total_tokens == 0 {
+        usage_scope_label(scope).to_owned()
+    } else {
+        format!("{} · partial", usage_scope_label(scope))
+    };
+
     let header = div()
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
+        .flex_none()
         .px(px(20.0))
         .py(px(14.0))
         .border_b_1()
@@ -3002,11 +4544,81 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 })),
         );
 
-    let metrics: [(&str, &str, &str); 4] = [
-        ("TOKENS", "1.24M total", "+18%"),
-        ("PROMPT CACHE", "86% cached", "1.07M"),
-        ("SPEND", "$8.42", "5h window"),
-        ("SAVINGS", "$3.10 saved", "27%"),
+    if scope == UsageScope::Account && selected_account_key.is_none() {
+        let harness_label = session
+            .snapshot
+            .harnesses
+            .get(&selected_harness)
+            .map(|h| h.label.as_str())
+            .filter(|l| !l.is_empty())
+            .unwrap_or("this harness");
+        return div()
+            .id("usage-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .pb(px(16.0))
+            .child(header)
+            .child(
+                div()
+                    .id("usage-account-empty")
+                    .mx(px(20.0))
+                    .mt(px(16.0))
+                    .p(px(18.0))
+                    .rounded(px(8.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(components::title(
+                        theme::size::NODE_TITLE + bump,
+                        "No connected accounts for this harness",
+                    ))
+                    .child(components::metadata(
+                        theme::size::CHROME_SMALL + bump,
+                        format!(
+                            "Connect an account for {harness_label} or switch usage scope to inspect telemetry."
+                        ),
+                    )),
+            )
+            .into_any_element();
+    }
+
+    let (spend_val, spend_sub) = format_spend_metric(&eff, &spend_scope_sub);
+    let (savings_val, savings_sub) = format_savings_metric(&eff);
+    let metrics: [(&str, String, String); 4] = [
+        (
+            "TOKENS",
+            if total_tokens > 0 {
+                format!("{} total", format_tokens(total_tokens))
+            } else {
+                "0 total".to_owned()
+            },
+            format!(
+                "{} {}",
+                eff.active_agent_count,
+                if eff.active_agent_count == 1 {
+                    "agent"
+                } else {
+                    "agents"
+                }
+            ),
+        ),
+        (
+            "PROMPT CACHE",
+            if total_tokens > 0 {
+                format!("{cached_pct}% cached")
+            } else {
+                "—".to_owned()
+            },
+            format_tokens(cached_tokens),
+        ),
+        ("SPEND", spend_val, spend_sub),
+        ("DELEGATION SAVINGS (EST.)", savings_val, savings_sub),
     ];
 
     let cards = div()
@@ -3037,9 +4649,29 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 ))
         }));
 
+    let handoff_note = session
+        .snapshot
+        .route_events
+        .values()
+        .find(|e| e.kind == Some(v1::RouteEventKind::Rollover as i32))
+        .map(|e| {
+            let from = session
+                .snapshot
+                .accounts
+                .get(&e.from_account_key)
+                .map_or(e.from_account_key.as_str(), |a| a.label.as_str());
+            let to = session
+                .snapshot
+                .accounts
+                .get(&e.to_account_key)
+                .map_or(e.to_account_key.as_str(), |a| a.label.as_str());
+            format!("Context handoff · {from} → {to}")
+        })
+        .unwrap_or_else(|| "No context handoffs".to_owned());
+
     let bar = div()
         .mx(px(20.0))
-        .mt(px(18.0))
+        .mt(px(16.0))
         .p(px(14.0))
         .rounded(px(8.0))
         .bg(theme::PANEL)
@@ -3060,7 +4692,7 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     Token(0xFFCA6A),
-                    "10:42 rollover · Studio → North",
+                    handoff_note,
                 )),
         )
         .child(
@@ -3072,9 +4704,9 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                 .rounded(px(4.0))
                 .overflow_hidden()
                 .bg(theme::TRACK)
-                .child(div().h_full().w(relative(0.86)).bg(Token(0x72E0B0)))
-                .child(div().h_full().w(relative(0.09)).bg(theme::PRIMARY))
-                .child(div().h_full().w(relative(0.05)).bg(theme::ACCENT)),
+                .child(div().h_full().w(relative(cached_frac)).bg(Token(0x72E0B0)))
+                .child(div().h_full().w(relative(input_frac)).bg(theme::PRIMARY))
+                .child(div().h_full().w(relative(output_frac)).bg(theme::ACCENT)),
         )
         .child(
             div()
@@ -3091,7 +4723,7 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             Token(0x72E0B0),
-                            "Cached 86% (1.07M)",
+                            format!("Cached {cached_pct}% ({})", format_tokens(cached_tokens)),
                         )),
                 )
                 .child(
@@ -3104,7 +4736,7 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::PRIMARY,
-                            "Input 9% (112K)",
+                            format!("Input {input_pct}% ({})", format_tokens(input_tokens)),
                         )),
                 )
                 .child(
@@ -3117,18 +4749,25 @@ fn render_usage(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
                             theme::ACCENT,
-                            "Output 5% (62K)",
+                            format!("Output {output_pct}% ({})", format_tokens(output_tokens)),
                         )),
                 ),
         );
 
+    let efficiency_card = render_delegation_efficiency_card(&eff, bump);
+
     div()
+        .id("usage-scroll")
         .flex()
         .flex_col()
         .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .pb(px(16.0))
         .child(header)
         .child(cards)
         .child(bar)
+        .child(efficiency_card)
         .into_any_element()
 }
 
@@ -3256,4 +4895,884 @@ fn render_mcp(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
         .child(header)
         .child(rows)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn fallback_policy_save_preserves_custom_chains_and_only_stages_entries_when_chain_dirty() {
+        let custom_primary = v1::RouteTarget {
+            environment_id: ENV_LOCAL.to_owned(),
+            harness_key: "opencode".to_owned(),
+            model_key: "custom-model".to_owned(),
+            pool_key: "pool-custom".to_owned(),
+            effort_key: Some("high".to_owned()),
+            execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+        };
+        let mut policies = BTreeMap::new();
+        policies.insert(
+            "policy-role-reviewer".to_owned(),
+            v1::FallbackPolicy {
+                r#ref: Some(v1::Ref {
+                    kind: "policy".to_owned(),
+                    id: "policy-role-reviewer".to_owned(),
+                    revision: 4,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                scope: Some(v1::fallback_policy::Scope::RoleKey("reviewer".to_owned())),
+                primary: Some(custom_primary.clone()),
+                chain: Some(v1::FallbackChain {
+                    r#ref: Some(v1::Ref {
+                        kind: "fallback_chain".to_owned(),
+                        id: "chain-policy-role-reviewer".to_owned(),
+                        revision: 4,
+                        environment_id: ENV_LOCAL.to_owned(),
+                    }),
+                    entry_count: 2,
+                }),
+                trigger: Some(v1::FallbackTrigger {
+                    on_macro_quota: true,
+                    on_provider_outage_after_secs: Some(90),
+                    on_model_error: false,
+                    on_offline_use_local: true,
+                }),
+                failback: Some(v1::FailbackPolicy::FailbackNextTurn as i32),
+            },
+        );
+        let snap = StoreSnapshot {
+            environment_id: ENV_LOCAL.to_owned(),
+            policies: Arc::new(policies),
+            ..StoreSnapshot::default()
+        };
+
+        let stored_entries = vec![
+            v1::FallbackEntry {
+                r#ref: None,
+                ordinal: 2,
+                route: Some(v1::RouteTarget {
+                    environment_id: ENV_STUDIO.to_owned(),
+                    harness_key: HARNESS_LOCAL_V1.to_owned(),
+                    model_key: MODEL_QWEN.to_owned(),
+                    pool_key: POOL_STUDIO_GPU.to_owned(),
+                    effort_key: Some("medium".to_owned()),
+                    execution_mode: Some(
+                        v1::RouteExecutionMode::RemoteInferenceLocalExecution as i32,
+                    ),
+                }),
+                trigger_override: Some(v1::FallbackTrigger {
+                    on_macro_quota: false,
+                    on_provider_outage_after_secs: Some(120),
+                    on_model_error: true,
+                    on_offline_use_local: true,
+                }),
+            },
+            v1::FallbackEntry {
+                r#ref: None,
+                ordinal: 1,
+                route: Some(custom_primary.clone()),
+                trigger_override: None,
+            },
+        ];
+
+        // Unhydrated draft blocks chain edits until ListFallbackEntries finishes at policy revision.
+        let mut unhydrated = hydrate_policy_draft_with_entries(&snap, "reviewer", None);
+        assert_eq!(unhydrated.entries_loaded_revision, None);
+        assert!(!chain_edits_ready(&snap, "reviewer", &unhydrated));
+        assert!(!try_add_fallback_entry(&snap, "reviewer", &mut unhydrated));
+        assert!(!try_move_fallback_up(&snap, "reviewer", &mut unhydrated, 0));
+        assert!(!try_move_fallback_down(
+            &snap,
+            "reviewer",
+            &mut unhydrated,
+            0
+        ));
+        assert!(!try_remove_fallback_entry(
+            &snap,
+            "reviewer",
+            &mut unhydrated,
+            0
+        ));
+        assert!(!unhydrated.chain_dirty);
+
+        // Trigger-only save while unhydrated still works and omits replacement entries.
+        unhydrated.on_model_error = true;
+        unhydrated.dirty = true;
+        let (trig_policy, trig_entries) =
+            build_fallback_policy_save(&snap, "Reviewer", &unhydrated);
+        assert!(trig_policy.trigger.as_ref().unwrap().on_model_error);
+        assert!(trig_entries.is_empty());
+
+        let cached_complete = CachedFallbackEntries {
+            revision: 4,
+            rows: stored_entries.clone(),
+            completed_final_page: true,
+        };
+        let mut draft =
+            hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&cached_complete));
+        assert!(chain_edits_ready(&snap, "reviewer", &draft));
+        assert_eq!(draft.loaded_revision, 4);
+        assert_eq!(draft.entries_loaded_revision, Some(4));
+        assert_eq!(draft.outage_after_secs, Some(90));
+        assert_eq!(draft.failback_policy, v1::FailbackPolicy::FailbackNextTurn);
+        assert_eq!(draft.chain.len(), 2);
+        assert_eq!(draft.chain[0].harness_key, "opencode");
+        assert_eq!(draft.chain[1].harness_key, HARNESS_LOCAL_V1);
+        assert_eq!(
+            draft.chain[1]
+                .trigger_override
+                .as_ref()
+                .and_then(|t| t.on_provider_outage_after_secs),
+            Some(120)
+        );
+
+        // Trigger-only save (!chain_dirty) clamps outage to >=45s and omits replacement entries.
+        draft.outage_after_secs = Some(30);
+        draft.dirty = true;
+        let (policy, entries) = build_fallback_policy_save(&snap, "Reviewer", &draft);
+        assert_eq!(policy.r#ref.as_ref().unwrap().id, "policy-role-reviewer");
+        assert_eq!(policy.r#ref.as_ref().unwrap().revision, 4);
+        assert_eq!(policy.primary, Some(custom_primary.clone()));
+        assert_eq!(
+            policy.scope,
+            Some(v1::fallback_policy::Scope::RoleKey("reviewer".to_owned()))
+        );
+        assert_eq!(
+            policy
+                .trigger
+                .as_ref()
+                .unwrap()
+                .on_provider_outage_after_secs,
+            Some(MIN_OUTAGE_FAILOVER_SECS)
+        );
+        assert!(
+            entries.is_empty(),
+            "trigger-only save must omit replacement entries so custom chains are preserved"
+        );
+
+        // Chain edit (chain_dirty = true) preserves custom routes, order, effort_key and trigger_override.
+        draft.chain.swap(0, 1);
+        draft.chain_dirty = true;
+        let (reordered_policy, reordered_entries) =
+            build_fallback_policy_save(&snap, "Reviewer", &draft);
+        assert_eq!(reordered_entries.len(), 2);
+        assert_eq!(reordered_entries[0].ordinal, 1);
+        assert_eq!(reordered_entries[1].ordinal, 2);
+        assert_eq!(
+            reordered_entries[0].route.as_ref().unwrap().harness_key,
+            HARNESS_LOCAL_V1
+        );
+        assert_eq!(
+            reordered_entries[0]
+                .route
+                .as_ref()
+                .unwrap()
+                .effort_key
+                .as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            reordered_entries[0]
+                .trigger_override
+                .as_ref()
+                .and_then(|t| t.on_provider_outage_after_secs),
+            Some(120)
+        );
+        assert_eq!(
+            reordered_policy.primary.as_ref().unwrap().harness_key,
+            HARNESS_LOCAL_V1
+        );
+
+        // Unseeded role gets its own role-scoped id.
+        let (new_policy, new_entries) =
+            build_fallback_policy_save(&snap, "Architect", &PolicyDraft::default());
+        assert_eq!(
+            new_policy.r#ref.as_ref().unwrap().id,
+            "policy-role-architect"
+        );
+        assert_eq!(new_policy.r#ref.as_ref().unwrap().revision, 0);
+        assert_eq!(
+            new_policy.scope,
+            Some(v1::fallback_policy::Scope::RoleKey("architect".to_owned()))
+        );
+        assert!(new_entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn fallback_chain_edits_require_final_page_and_entry_count_match() {
+        let mut policies = BTreeMap::new();
+        let primary = v1::RouteTarget {
+            environment_id: ENV_LOCAL.to_owned(),
+            harness_key: HARNESS_CLAUDE.to_owned(),
+            model_key: MODEL_CLAUDE_OPUS.to_owned(),
+            pool_key: POOL_CLAUDE.to_owned(),
+            effort_key: None,
+            execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+        };
+        policies.insert(
+            "policy-role-reviewer".to_owned(),
+            v1::FallbackPolicy {
+                r#ref: Some(v1::Ref {
+                    kind: "policy".to_owned(),
+                    id: "policy-role-reviewer".to_owned(),
+                    revision: 7,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                scope: Some(v1::fallback_policy::Scope::RoleKey("reviewer".to_owned())),
+                primary: Some(primary.clone()),
+                chain: Some(v1::FallbackChain {
+                    r#ref: Some(v1::Ref {
+                        kind: "fallback_chain".to_owned(),
+                        id: "chain-policy-role-reviewer".to_owned(),
+                        revision: 7,
+                        environment_id: ENV_LOCAL.to_owned(),
+                    }),
+                    entry_count: 3,
+                }),
+                trigger: Some(v1::FallbackTrigger {
+                    on_macro_quota: true,
+                    on_provider_outage_after_secs: Some(60),
+                    on_model_error: false,
+                    on_offline_use_local: true,
+                }),
+                failback: Some(v1::FailbackPolicy::FailbackNextTurn as i32),
+            },
+        );
+        let snap = StoreSnapshot {
+            environment_id: ENV_LOCAL.to_owned(),
+            policies: Arc::new(policies),
+            ..StoreSnapshot::default()
+        };
+
+        let make_entry = |ordinal: u64, model_key: &str| v1::FallbackEntry {
+            r#ref: None,
+            ordinal,
+            route: Some(v1::RouteTarget {
+                environment_id: ENV_LOCAL.to_owned(),
+                harness_key: HARNESS_CLAUDE.to_owned(),
+                model_key: model_key.to_owned(),
+                pool_key: POOL_CLAUDE.to_owned(),
+                effort_key: None,
+                execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+            }),
+            trigger_override: None,
+        };
+
+        // Hitting the 20-page cap while has_more stays true leaves completed_final_page == false.
+        let mut cap_page = 0u64;
+        let (capped_rows, capped_complete) = collect_fallback_entry_pages(|_| {
+            cap_page += 1;
+            let row = make_entry(cap_page, &format!("model-{cap_page}"));
+            let next_token = format!("page-{cap_page}");
+            async move {
+                Ok(v1::ListFallbackEntriesResponse {
+                    rows: vec![row],
+                    page: Some(v1::PageInfo {
+                        has_more: true,
+                        next_page_token: next_token,
+                        total_count_hint: None,
+                    }),
+                    at: None,
+                })
+            }
+        })
+        .await
+        .expect("capped pagination returns Ok");
+        assert_eq!(capped_rows.len(), 20);
+        assert!(!capped_complete);
+
+        let capped_cache = CachedFallbackEntries {
+            revision: 7,
+            rows: capped_rows,
+            completed_final_page: capped_complete,
+        };
+        let mut capped_draft =
+            hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&capped_cache));
+        assert_eq!(capped_draft.entries_loaded_revision, None);
+        assert!(!chain_edits_ready(&snap, "reviewer", &capped_draft));
+        assert!(!try_add_fallback_entry(
+            &snap,
+            "reviewer",
+            &mut capped_draft
+        ));
+        assert!(!try_move_fallback_up(
+            &snap,
+            "reviewer",
+            &mut capped_draft,
+            1
+        ));
+        assert!(!try_move_fallback_down(
+            &snap,
+            "reviewer",
+            &mut capped_draft,
+            0
+        ));
+        assert!(!try_remove_fallback_entry(
+            &snap,
+            "reviewer",
+            &mut capped_draft,
+            0
+        ));
+        capped_draft.on_model_error = true;
+        capped_draft.dirty = true;
+        let (trig_pol, trig_entries) = build_fallback_policy_save(&snap, "Reviewer", &capped_draft);
+        assert!(trig_pol.trigger.as_ref().unwrap().on_model_error);
+        assert!(trig_entries.is_empty());
+
+        // has_more == true with empty next_page_token also stays incomplete.
+        let (broken_rows, broken_complete) = collect_fallback_entry_pages(|_| async {
+            Ok(v1::ListFallbackEntriesResponse {
+                rows: vec![
+                    make_entry(1, "m1"),
+                    make_entry(2, "m2"),
+                    make_entry(3, "m3"),
+                ],
+                page: Some(v1::PageInfo {
+                    has_more: true,
+                    next_page_token: String::new(),
+                    total_count_hint: None,
+                }),
+                at: None,
+            })
+        })
+        .await
+        .expect("empty token pagination returns Ok");
+        assert!(!broken_complete);
+        let broken_cache = CachedFallbackEntries {
+            revision: 7,
+            rows: broken_rows,
+            completed_final_page: broken_complete,
+        };
+        let broken_draft =
+            hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&broken_cache));
+        assert_eq!(broken_draft.entries_loaded_revision, None);
+        assert!(!chain_edits_ready(&snap, "reviewer", &broken_draft));
+
+        // Final page reached (!has_more), but fewer entries than policy.entry_count stays blocked.
+        let (short_rows, short_complete) = collect_fallback_entry_pages(|_| async {
+            Ok(v1::ListFallbackEntriesResponse {
+                rows: vec![make_entry(1, "m1"), make_entry(2, "m2")],
+                page: Some(v1::PageInfo {
+                    has_more: false,
+                    next_page_token: String::new(),
+                    total_count_hint: None,
+                }),
+                at: None,
+            })
+        })
+        .await
+        .expect("short final page returns Ok");
+        assert!(short_complete);
+        assert_eq!(short_rows.len(), 2);
+        let short_cache = CachedFallbackEntries {
+            revision: 7,
+            rows: short_rows,
+            completed_final_page: short_complete,
+        };
+        let mut short_draft =
+            hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&short_cache));
+        assert_eq!(short_draft.entries_loaded_revision, None);
+        assert!(!chain_edits_ready(&snap, "reviewer", &short_draft));
+        assert!(!try_add_fallback_entry(&snap, "reviewer", &mut short_draft));
+        let (_, short_save_entries) = build_fallback_policy_save(&snap, "Reviewer", &short_draft);
+        assert!(short_save_entries.is_empty());
+
+        // Reaching !has_more with entries.len() >= policy.entry_count unlocks chain edits.
+        let mut ok_page = 0u64;
+        let (full_rows, full_complete) = collect_fallback_entry_pages(|_| {
+            ok_page += 1;
+            let page_num = ok_page;
+            async move {
+                if page_num == 1 {
+                    Ok(v1::ListFallbackEntriesResponse {
+                        rows: vec![make_entry(1, "m1"), make_entry(2, "m2")],
+                        page: Some(v1::PageInfo {
+                            has_more: true,
+                            next_page_token: "p2".to_owned(),
+                            total_count_hint: None,
+                        }),
+                        at: None,
+                    })
+                } else {
+                    Ok(v1::ListFallbackEntriesResponse {
+                        rows: vec![make_entry(3, "m3")],
+                        page: Some(v1::PageInfo {
+                            has_more: false,
+                            next_page_token: String::new(),
+                            total_count_hint: None,
+                        }),
+                        at: None,
+                    })
+                }
+            }
+        })
+        .await
+        .expect("multi-page fetch succeeds");
+        assert!(full_complete);
+        assert_eq!(full_rows.len(), 3);
+        let full_cache = CachedFallbackEntries {
+            revision: 7,
+            rows: full_rows,
+            completed_final_page: full_complete,
+        };
+        let full_draft = hydrate_policy_draft_with_entries(&snap, "reviewer", Some(&full_cache));
+        assert_eq!(full_draft.entries_loaded_revision, Some(7));
+        assert!(chain_edits_ready(&snap, "reviewer", &full_draft));
+        assert_eq!(chain_disabled_tooltip(false), "Full chain not loaded");
+        assert_eq!(chain_disabled_tooltip(true), "Loading chain…");
+    }
+
+    #[test]
+    fn outage_cycle_never_drops_below_minimum_delay() {
+        let mut cur = None;
+        for _ in 0..8 {
+            cur = next_outage_secs(cur);
+            if let Some(secs) = cur {
+                assert!(secs >= MIN_OUTAGE_FAILOVER_SECS);
+            }
+        }
+        assert!(PolicyDraft::default().outage_after_secs.unwrap() >= MIN_OUTAGE_FAILOVER_SECS);
+    }
+
+    #[test]
+    fn account_quota_uses_real_snapshot_data_without_fabrication() {
+        let mut quotas = BTreeMap::new();
+        quotas.insert(
+            "quota-codex-north-5h".to_owned(),
+            v1::QuotaWindow {
+                r#ref: None,
+                account_key: "codex-north".to_owned(),
+                window_key: "five_hour".to_owned(),
+                used_fraction: 0.73,
+                resets_at: None,
+                measured_at: None,
+            },
+        );
+        let snap = StoreSnapshot {
+            quotas: Arc::new(quotas),
+            ..StoreSnapshot::default()
+        };
+        let acct = v1::Account {
+            r#ref: Some(v1::Ref {
+                kind: "account".to_owned(),
+                id: "codex-north".to_owned(),
+                revision: 1,
+                environment_id: ENV_LOCAL.to_owned(),
+            }),
+            harness_key: HARNESS_CODEX.to_owned(),
+            label: "North".to_owned(),
+            cache_rate: Some(0.91),
+            ..Default::default()
+        };
+        let (pct, resets, cache) = account_quota_display(&snap, &acct, "codex-north");
+        assert!((pct.unwrap() - 0.73).abs() < 1e-5);
+        assert_eq!(resets, "—");
+        assert_eq!(cache, "91%");
+        assert_eq!(format_reset_delta(Some(7200), Some(0)), "2h 00m");
+        assert_eq!(format_reset_delta(Some(1080), Some(0)), "18m");
+
+        // Account with no quota window and no slots reports None (no fabricated %) and "—".
+        let empty_acct = v1::Account {
+            harness_key: HARNESS_CLAUDE.to_owned(),
+            label: "Empty".to_owned(),
+            ..Default::default()
+        };
+        let (pct_none, resets_none, cache_none) =
+            account_quota_display(&snap, &empty_acct, "claude-empty");
+        assert_eq!(pct_none, None);
+        assert_eq!(resets_none, "—");
+        assert_eq!(cache_none, "—");
+    }
+
+    #[test]
+    fn capability_matrix_has_nine_columns_including_low_memory_reasons() {
+        assert_eq!(MATRIX_COLS.len(), 9);
+        assert_eq!(MATRIX_COLS[8], ("low_memory", "Low memory"));
+
+        let mut harnesses = BTreeMap::new();
+        for (key, label, adapter) in [
+            ("claude", "Claude", "claude"),
+            ("codex", "Codex", "codex"),
+            ("opencode", "OpenCode", "opencode"),
+            ("antigravity", "Antigravity", "antigravity"),
+            ("local-v1", "Local /v1", "local-v1"),
+            ("lab-runner", "Lab runner", "acp"),
+        ] {
+            harnesses.insert(
+                key.to_owned(),
+                v1::Harness {
+                    harness_key: key.to_owned(),
+                    label: label.to_owned(),
+                    adapter_key: adapter.to_owned(),
+                    connection: Some(v1::HarnessConnection::Connected as i32),
+                    ..Default::default()
+                },
+            );
+        }
+        let snap = StoreSnapshot {
+            harnesses: Arc::new(harnesses),
+            ..StoreSnapshot::default()
+        };
+        let rows = build_matrix_rows(&snap, &HashMap::new());
+        let find = |k: &str| rows.iter().find(|r| r.harness_key == k).unwrap();
+
+        assert_eq!(find("claude").caps[8].level, CapLevel::None);
+        assert!(find("claude").caps[8].reason.contains("Bun/Node"));
+        assert_eq!(find("codex").caps[8].level, CapLevel::Full);
+        assert!(find("codex").caps[8].reason.contains("app-server"));
+        assert_eq!(find("opencode").caps[8].level, CapLevel::Full);
+        assert_eq!(find("antigravity").caps[8].level, CapLevel::Full);
+        assert_eq!(find("local-v1").caps[8].level, CapLevel::Full);
+        assert!(find("local-v1").caps[8].reason.contains("Rust HTTP"));
+        assert_eq!(find("lab-runner").caps[8].level, CapLevel::Partial);
+        assert!(find("lab-runner").caps[8].reason.contains("multiplex"));
+
+        assert_eq!(
+            CapLevel::from_proto(Some(v1::CapabilitySupport::Unknown as i32)),
+            CapLevel::Unverified
+        );
+        assert_eq!(
+            CapLevel::from_proto(Some(v1::CapabilitySupport::Unavailable as i32)),
+            CapLevel::None
+        );
+        assert_eq!(CapLevel::None.cell_color(true), theme::INK);
+        assert_eq!(CapLevel::Unverified.cell_color(true), theme::INK);
+
+        let mut disconnected_harnesses = BTreeMap::new();
+        disconnected_harnesses.insert(
+            "cursor".to_owned(),
+            v1::Harness {
+                harness_key: "cursor".to_owned(),
+                label: "Cursor".to_owned(),
+                adapter_key: "cursor".to_owned(),
+                connection: Some(v1::HarnessConnection::Available as i32),
+                ..Default::default()
+            },
+        );
+        let disconnected_snap = StoreSnapshot {
+            harnesses: Arc::new(disconnected_harnesses),
+            ..StoreSnapshot::default()
+        };
+        let disc_rows = build_matrix_rows(&disconnected_snap, &HashMap::new());
+        assert_eq!(disc_rows[0].caps[0].level, CapLevel::Unverified);
+        assert_eq!(disc_rows[0].caps[0].level.label(), "Unverified");
+
+        let mut cached = HashMap::new();
+        cached.insert(
+            "cursor".to_owned(),
+            vec![v1::Capability {
+                key: "streaming".to_owned(),
+                support: Some(v1::CapabilitySupport::Unavailable as i32),
+                reason: "harness_not_connected".to_owned(),
+                ..Default::default()
+            }],
+        );
+        let disc_cached_rows = build_matrix_rows(&disconnected_snap, &cached);
+        assert_eq!(disc_cached_rows[0].caps[0].level, CapLevel::Unverified);
+
+        let mut acp_cached = HashMap::new();
+        acp_cached.insert(
+            "lab-runner".to_owned(),
+            vec![v1::Capability {
+                key: "images".to_owned(),
+                support: Some(v1::CapabilitySupport::Unknown as i32),
+                reason: String::new(),
+                ..Default::default()
+            }],
+        );
+        acp_cached.insert(
+            "claude".to_owned(),
+            vec![v1::Capability {
+                key: "low_memory".to_owned(),
+                support: Some(v1::CapabilitySupport::Unavailable as i32),
+                reason: "Spawns one Bun/Node CLI process per active agent.".to_owned(),
+                ..Default::default()
+            }],
+        );
+        let conn_cached_rows = build_matrix_rows(&snap, &acp_cached);
+        let find_cached = |k: &str| {
+            conn_cached_rows
+                .iter()
+                .find(|r| r.harness_key == k)
+                .unwrap()
+        };
+        assert_eq!(
+            find_cached("lab-runner").caps[2].level,
+            CapLevel::Unverified
+        );
+        assert_eq!(find_cached("claude").caps[8].level, CapLevel::None);
+    }
+
+    #[test]
+    fn scoped_delegation_efficiency_routes_all_four_usage_scopes() {
+        let mut missions = BTreeMap::new();
+        missions.insert(
+            "m1".to_owned(),
+            v1::Mission {
+                r#ref: Some(v1::Ref {
+                    kind: "mission".to_owned(),
+                    id: "m1".to_owned(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                root_id: "a-coord".to_owned(),
+                ..Default::default()
+            },
+        );
+        missions.insert(
+            "m2".to_owned(),
+            v1::Mission {
+                r#ref: Some(v1::Ref {
+                    kind: "mission".to_owned(),
+                    id: "m2".to_owned(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                root_id: "a-other".to_owned(),
+                ..Default::default()
+            },
+        );
+        let mut agents = BTreeMap::new();
+        for (id, parent) in [("a-coord", ""), ("a-impl", "a-coord"), ("a-other", "")] {
+            agents.insert(
+                id.to_owned(),
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agent".to_owned(),
+                        id: id.to_owned(),
+                        revision: 1,
+                        environment_id: ENV_LOCAL.to_owned(),
+                    }),
+                    parent_id: (!parent.is_empty()).then(|| parent.to_owned()),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            "acct-claude".to_owned(),
+            v1::Account {
+                r#ref: Some(v1::Ref {
+                    kind: "account".to_owned(),
+                    id: "acct-claude".to_owned(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                harness_key: HARNESS_CLAUDE.to_owned(),
+                label: "Team".to_owned(),
+                ..Default::default()
+            },
+        );
+        accounts.insert(
+            "acct-codex".to_owned(),
+            v1::Account {
+                r#ref: Some(v1::Ref {
+                    kind: "account".to_owned(),
+                    id: "acct-codex".to_owned(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                harness_key: HARNESS_CODEX.to_owned(),
+                label: "North".to_owned(),
+                ..Default::default()
+            },
+        );
+        let mut usage_samples = BTreeMap::new();
+        usage_samples.insert(
+            "u1".to_owned(),
+            v1::UsageSample {
+                event_id: "u1".to_owned(),
+                agent_id: "a-coord".to_owned(),
+                account_key: "acct-claude".to_owned(),
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cost_micros: Some(500_000),
+                ..Default::default()
+            },
+        );
+        usage_samples.insert(
+            "u2".to_owned(),
+            v1::UsageSample {
+                event_id: "u2".to_owned(),
+                agent_id: "a-impl".to_owned(),
+                account_key: "acct-codex".to_owned(),
+                input_tokens: 2_000,
+                output_tokens: 300,
+                cost_micros: None,
+                ..Default::default()
+            },
+        );
+        usage_samples.insert(
+            "u3".to_owned(),
+            v1::UsageSample {
+                event_id: "u3".to_owned(),
+                agent_id: "a-other".to_owned(),
+                account_key: "acct-claude".to_owned(),
+                input_tokens: 4_000,
+                output_tokens: 500,
+                cost_micros: Some(900_000),
+                ..Default::default()
+            },
+        );
+        let snap = StoreSnapshot {
+            missions: Arc::new(missions),
+            agents: Arc::new(agents),
+            accounts: Arc::new(accounts),
+            usage_samples: Arc::new(usage_samples),
+            usage_pages_complete: true,
+            ..StoreSnapshot::default()
+        };
+
+        let thread_eff = scoped_delegation_efficiency(
+            &snap,
+            UsageScope::Thread,
+            "m1",
+            Some("a-impl"),
+            Some("acct-claude"),
+            HARNESS_CLAUDE,
+        );
+        assert_eq!(thread_eff.actual_total_tokens, 2_300);
+        assert!(!thread_eff.has_cost_data);
+        assert_eq!(
+            format_optional_cost_micros(thread_eff.has_cost_data, thread_eff.actual_cost_micros),
+            "—"
+        );
+        assert_eq!(thread_eff.adhoc_reviewed_count, 0);
+        assert_eq!(
+            format_first_pass_approval(
+                "Ad-hoc",
+                thread_eff.adhoc_first_pass_count,
+                thread_eff.adhoc_reviewed_count,
+                thread_eff.adhoc_first_pass_pct,
+                thread_eff.adhoc_avg_rounds_tenths,
+            ),
+            "Ad-hoc: No reviews yet"
+        );
+
+        let tree_eff = scoped_delegation_efficiency(
+            &snap,
+            UsageScope::Tree,
+            "m1",
+            Some("a-impl"),
+            Some("acct-claude"),
+            HARNESS_CLAUDE,
+        );
+        assert_eq!(tree_eff.actual_total_tokens, 3_500);
+        assert!(tree_eff.has_cost_data);
+        assert!(!tree_eff.all_samples_priced);
+        assert_eq!(tree_eff.priced_sample_count, 1);
+        assert_eq!(tree_eff.total_sample_count, 2);
+        assert_eq!(
+            format_spend_metric(&tree_eff, "Active tree"),
+            ("—".to_owned(), "Partial pricing (1/2 samples)".to_owned())
+        );
+        assert_eq!(
+            format_savings_metric(&tree_eff),
+            ("—".to_owned(), "Partial pricing (1/2 samples)".to_owned())
+        );
+        assert_eq!(
+            format_efficiency_recorded_cost(&tree_eff),
+            "Partial pricing (1/2 samples)"
+        );
+        assert_eq!(format_efficiency_estimated_cost(&tree_eff), "—");
+
+        let account_eff = scoped_delegation_efficiency(
+            &snap,
+            UsageScope::Account,
+            "m1",
+            Some("a-impl"),
+            Some("acct-claude"),
+            HARNESS_CODEX,
+        );
+        assert_eq!(account_eff.actual_total_tokens, 5_700);
+        assert_eq!(account_eff.actual_cost_micros, 1_400_000);
+        assert!(account_eff.all_samples_priced);
+        assert_eq!(
+            format_spend_metric(&account_eff, "Selected account"),
+            ("$1.40".to_owned(), "Selected account".to_owned())
+        );
+
+        // Harness with no connected accounts must never substitute another provider's account.
+        assert_eq!(
+            resolve_selected_account_key(&snap, "lab-runner", None),
+            None
+        );
+        assert_eq!(
+            resolve_selected_account_key(&snap, "lab-runner", Some("acct-claude")),
+            None
+        );
+        let empty_acct_eff = scoped_delegation_efficiency(
+            &snap,
+            UsageScope::Account,
+            "m1",
+            Some("a-impl"),
+            None,
+            "lab-runner",
+        );
+        assert_eq!(empty_acct_eff, DelegationEfficiency::default());
+
+        let provider_eff = scoped_delegation_efficiency(
+            &snap,
+            UsageScope::Provider,
+            "m1",
+            Some("a-impl"),
+            Some("acct-claude"),
+            HARNESS_CODEX,
+        );
+        assert_eq!(provider_eff.actual_total_tokens, 2_300);
+        assert!(!provider_eff.has_cost_data);
+    }
+
+    #[test]
+    fn usage_formatting_helpers_are_clean() {
+        assert_eq!(format_tokens(0), "0");
+        assert_eq!(format_tokens(850), "850");
+        assert_eq!(format_tokens(62_400), "62.4K");
+        assert_eq!(format_tokens(112_000), "112K");
+        assert_eq!(format_tokens(1_240_000), "1.24M");
+        assert_eq!(format_cost_micros(8_420_000), "$8.42");
+        assert_eq!(format_cost_micros(24_900_000), "$24.90");
+        assert_eq!(format_optional_cost_micros(false, 0), "—");
+        assert_eq!(format_optional_cost_micros(true, 8_420_000), "$8.42");
+        assert_eq!(format_tenths(12), "1.2");
+        // Exact numerator is used directly instead of reconstructing from rounded %.
+        assert_eq!(
+            format_first_pass_approval("Planned", 1, 3, 33, 17),
+            "Planned: 1/3 (33%) · 1.7 avg rounds"
+        );
+        assert_eq!(
+            format_first_pass_approval("Planned", 1, 300, 0, 20),
+            "Planned: 1/300 (0%) · 2.0 avg rounds"
+        );
+        assert_eq!(
+            format_first_pass_approval("Planned", 2, 7, 29, 13),
+            "Planned: 2/7 (29%) · 1.3 avg rounds"
+        );
+        assert_eq!(
+            format_first_pass_approval("Planned", 0, 0, 0, 0),
+            "Planned: No reviews yet"
+        );
+        assert_eq!(
+            format_first_pass_approval("Ad-hoc", 0, 0, 0, 0),
+            "Ad-hoc: No reviews yet"
+        );
+        assert_eq!(format_spec_decisions_summary(0, 1), "0 resolved · 1 open");
+        assert_eq!(format_spec_decisions_summary(2, 0), "2 resolved · 0 open");
+        assert_eq!(
+            format_verified_lanes_and_locks(2, 0),
+            "2 passing lane gates · 0 file-lock collisions"
+        );
+        assert_eq!(
+            format_verified_lanes_and_locks(1, 1),
+            "1 passing lane gate · 1 file-lock collision"
+        );
+        assert_eq!(usage_scope_label(UsageScope::Thread), "Active thread");
+        assert_eq!(usage_scope_label(UsageScope::Tree), "Active tree");
+        assert_eq!(usage_scope_label(UsageScope::Account), "Selected account");
+        assert_eq!(usage_scope_label(UsageScope::Provider), "Selected provider");
+    }
 }

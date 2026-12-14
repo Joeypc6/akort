@@ -132,6 +132,7 @@ define_commands! {
         Failback(FailbackRequest) => failback,
         UpdateRole(UpdateRoleRequest) => update_role,
         SetMcpServer(SetMcpServerRequest) => set_mcp_server,
+        SetAgentRoute(SetAgentRouteRequest) => set_agent_route,
         BeginPairing(BeginPairingRequest) => begin_pairing,
         PairDevice(PairDeviceRequest) => pair_device,
         RevokeDevice(RevokeDeviceRequest) => revoke_device,

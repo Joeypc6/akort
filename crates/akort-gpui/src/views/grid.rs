@@ -1,30 +1,36 @@
-//! Grid: two to four pinned agents with focus ring, per-pane composer and pop-out.
+//! Grid: two to four pinned agents per thread with focus ring, per-pane TextInput, maximize/restore and pop-out.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use akort_client::shadow::atlas::{AGENT_EVENTS, AGENT_MAP_VIEW, AGENT_REPLAY_TESTS};
 use gpui::{
-    AnyElement, ClickEvent, Context, FontWeight, Global, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    AnyElement, ClickEvent, Context, Entity, EntityId, FontWeight, Global, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    div, px,
 };
 
 use crate::components;
 use crate::layout::{LayoutRects, PANEL_TOOLBAR_H};
-use crate::session::{DesktopSession, MAX_GRID_PINS, PopoutSurface, WindowKey};
+use crate::session::{DesktopSession, MAX_GRID_PINS, PopoutSurface, ToastKind, WindowKey};
+use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
+use crate::views::shortcuts;
 
 #[derive(Default)]
 struct GridUiState {
-    maximized_agent_id: Option<String>,
+    maximized_agents: HashMap<(bool, String), String>,
+    detached_focused_agent: HashMap<String, String>,
     expanded_thoughts: HashSet<String>,
-    pane_drafts: std::collections::HashMap<String, String>,
+    subscriptions: HashMap<String, (EntityId, Subscription)>,
+    last_synced_drafts: HashMap<String, String>,
 }
 
 impl Global for GridUiState {}
 
 struct PaneModel {
     id: String,
+    thread_id: String,
     title: String,
     role_key: String,
     harness_account: String,
@@ -35,7 +41,25 @@ struct PaneModel {
     snippet: String,
     thoughts: String,
     command_chip: String,
-    thread_id: String,
+}
+
+fn pane_input_key(detached: bool, mission_id: &str, agent_id: &str) -> String {
+    if detached {
+        format!("grid-draft:detached:{mission_id}:{agent_id}")
+    } else {
+        format!("grid-draft:main:{agent_id}")
+    }
+}
+
+fn can_submit_pane_draft(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+fn steer_mode_label(agent_id: &str) -> &'static str {
+    match agent_id {
+        AGENT_REPLAY_TESTS | "agent-privacy-review" => "Restart & steer",
+        _ => "Live steer",
+    }
 }
 
 fn resolve_harness_account(session: &DesktopSession, agent_id: &str) -> String {
@@ -118,7 +142,7 @@ fn default_snippet(agent_id: &str, title: &str) -> (&'static str, &'static str, 
             if title == "Privacy review" {
                 "Auditing courier telemetry payloads to ensure PII stays stripped before offline log capture."
             } else {
-                "Active turn in progress against the current mission stage."
+                "Active turn in progress against the current thread stage."
             },
             "Reviewing latest diff hunks and verifying scope invariants.",
             "1 command · 01:52",
@@ -126,9 +150,23 @@ fn default_snippet(agent_id: &str, title: &str) -> (&'static str, &'static str, 
     }
 }
 
-fn build_pane_models(session: &DesktopSession) -> Vec<PaneModel> {
-    let mut ids = session.pinned_grid_ids.clone();
-    ids.truncate(MAX_GRID_PINS);
+fn filter_pinned_ids_for_thread(
+    pinned_ids: &[String],
+    mission_id: &str,
+    mission_of: impl Fn(&str) -> String,
+) -> Vec<String> {
+    pinned_ids
+        .iter()
+        .filter(|id| mission_of(id) == mission_id)
+        .take(MAX_GRID_PINS)
+        .cloned()
+        .collect()
+}
+
+fn build_pane_models(session: &DesktopSession, mission_id: &str) -> Vec<PaneModel> {
+    let ids = filter_pinned_ids_for_thread(&session.pinned_grid_ids, mission_id, |id| {
+        session.mission_id_for_agent(id)
+    });
     ids.into_iter()
         .map(|id| {
             let agent = session.agent(&id);
@@ -153,10 +191,7 @@ fn build_pane_models(session: &DesktopSession) -> Vec<PaneModel> {
                     _ => None,
                 });
             let (fallback_snippet, thoughts, command_chip) = default_snippet(&id, &title);
-            let steer_label = match id.as_str() {
-                AGENT_REPLAY_TESTS | "agent-privacy-review" => "Safe restart",
-                _ => "Native steer",
-            };
+            let steer_label = steer_mode_label(&id);
             PaneModel {
                 harness_account: resolve_harness_account(session, &id),
                 stage: stage_label(agent.and_then(|a| a.stage_ref.as_ref())),
@@ -164,18 +199,18 @@ fn build_pane_models(session: &DesktopSession) -> Vec<PaneModel> {
                 thoughts: thoughts.to_owned(),
                 command_chip: command_chip.to_owned(),
                 id,
+                thread_id,
                 title,
                 role_key,
                 steer_label,
                 state,
                 reconnecting_attempt,
-                thread_id,
             }
         })
         .collect()
 }
 
-fn next_unpinned_agent(session: &DesktopSession) -> Option<String> {
+fn next_unpinned_agent(session: &DesktopSession, mission_id: &str) -> Option<String> {
     let preferred = [
         AGENT_MAP_VIEW,
         AGENT_EVENTS,
@@ -187,6 +222,7 @@ fn next_unpinned_agent(session: &DesktopSession) -> Option<String> {
     ];
     for id in preferred {
         if session.snapshot.agents.contains_key(id)
+            && session.mission_id_for_agent(id) == mission_id
             && !session.pinned_grid_ids.iter().any(|p| p == id)
         {
             return Some(id.to_owned());
@@ -196,8 +232,228 @@ fn next_unpinned_agent(session: &DesktopSession) -> Option<String> {
         .snapshot
         .agents
         .keys()
-        .find(|id| !session.pinned_grid_ids.contains(*id))
+        .find(|id| {
+            session.mission_id_for_agent(id) == mission_id && !session.pinned_grid_ids.contains(*id)
+        })
         .cloned()
+}
+
+fn thread_agent_ids(session: &DesktopSession, mission_id: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let preferred = [
+        AGENT_MAP_VIEW,
+        AGENT_EVENTS,
+        AGENT_REPLAY_TESTS,
+        "agent-location-stream",
+    ];
+    for id in preferred {
+        if session.snapshot.agents.contains_key(id)
+            && session.mission_id_for_agent(id) == mission_id
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    for id in session.snapshot.agents.keys() {
+        if ids.len() >= MAX_GRID_PINS {
+            break;
+        }
+        if session.mission_id_for_agent(id) == mission_id && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids.truncate(MAX_GRID_PINS);
+    ids
+}
+
+fn focus_grid_pane(
+    session: &mut DesktopSession,
+    detached: bool,
+    mission_id: &str,
+    agent_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if detached {
+        cx.default_global::<GridUiState>()
+            .detached_focused_agent
+            .insert(mission_id.to_owned(), agent_id.to_owned());
+        cx.notify();
+    } else {
+        session.select_agent(Some(agent_id.to_owned()), cx);
+    }
+}
+
+fn pin_to_grid_preserving_main_surface(
+    session: &mut DesktopSession,
+    detached: bool,
+    agent_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if detached {
+        let prev_selected = session.selected_agent_id.clone();
+        let prev_tab = session.active_tab;
+        let prev_prev_tab = session.previous_tab;
+        let prev_inline = session.inline_agent.clone();
+        let _ = session.pin_to_grid(agent_id, cx);
+        session.selected_agent_id = prev_selected;
+        session.active_tab = prev_tab;
+        session.previous_tab = prev_prev_tab;
+        session.inline_agent = prev_inline;
+        cx.notify();
+    } else {
+        let _ = session.pin_to_grid(agent_id, cx);
+    }
+}
+
+fn send_pane_draft(
+    session: &mut DesktopSession,
+    detached: bool,
+    mission_id: &str,
+    agent_id: &str,
+    input: &Entity<TextInput>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let text = input.read(cx).text().to_owned();
+    if !can_submit_pane_draft(&text) {
+        return;
+    }
+    if let Some(target) = session.resolve_agent_target(agent_id) {
+        if detached {
+            cx.default_global::<GridUiState>()
+                .detached_focused_agent
+                .insert(mission_id.to_owned(), agent_id.to_owned());
+        } else {
+            session.selected_agent_id = Some(agent_id.to_owned());
+        }
+        let key = pane_input_key(detached, mission_id, agent_id);
+        cx.default_global::<GridUiState>()
+            .last_synced_drafts
+            .insert(key, text.clone());
+        session.set_thread_draft(&target.thread_id, text.clone(), cx);
+        session.send_or_queue_for_target(&target, text, cx);
+    } else {
+        session.push_toast(
+            ToastKind::Error,
+            "Unable to send message",
+            Some(SharedString::from(format!(
+                "Agent {agent_id} is unavailable"
+            ))),
+            None,
+            None,
+            None,
+            cx,
+        );
+    }
+}
+
+fn steer_pane_draft(
+    session: &mut DesktopSession,
+    detached: bool,
+    mission_id: &str,
+    agent_id: &str,
+    input: &Entity<TextInput>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let text = input.read(cx).text().to_owned();
+    if !can_submit_pane_draft(&text) {
+        return;
+    }
+    if let Some(target) = session.resolve_agent_target(agent_id) {
+        if detached {
+            cx.default_global::<GridUiState>()
+                .detached_focused_agent
+                .insert(mission_id.to_owned(), agent_id.to_owned());
+        } else {
+            session.selected_agent_id = Some(agent_id.to_owned());
+        }
+        let key = pane_input_key(detached, mission_id, agent_id);
+        cx.default_global::<GridUiState>()
+            .last_synced_drafts
+            .insert(key, text.clone());
+        session.set_thread_draft(&target.thread_id, text.clone(), cx);
+        session.steer_thread(&target, text, cx);
+    } else {
+        session.push_toast(
+            ToastKind::Error,
+            "Unable to steer agent",
+            Some(SharedString::from(format!(
+                "Agent {agent_id} is unavailable"
+            ))),
+            None,
+            None,
+            None,
+            cx,
+        );
+    }
+}
+
+fn ensure_pane_input(
+    session: &DesktopSession,
+    detached: bool,
+    mission_id: &str,
+    agent_id: &str,
+    thread_id: &str,
+    cx: &mut Context<DesktopSession>,
+) -> Entity<TextInput> {
+    let key = pane_input_key(detached, mission_id, agent_id);
+    let input = text_input::input_for(&key, TextInputConfig::composer("Message agent…"), cx);
+
+    let ext_draft = session.thread_draft(thread_id);
+    let needs_sync = cx
+        .try_global::<GridUiState>()
+        .and_then(|s| s.last_synced_drafts.get(&key))
+        .is_none_or(|prev| prev != &ext_draft);
+    if needs_sync {
+        input.update(cx, |ti, cx| ti.sync_external(&ext_draft, cx));
+        cx.default_global::<GridUiState>()
+            .last_synced_drafts
+            .insert(key.clone(), ext_draft);
+    }
+
+    let entity_id = input.entity_id();
+    let needs_sub = cx
+        .try_global::<GridUiState>()
+        .and_then(|s| s.subscriptions.get(&key))
+        .is_none_or(|(id, _)| *id != entity_id);
+    if needs_sub {
+        let agent_for_sub = agent_id.to_owned();
+        let mission_for_sub = mission_id.to_owned();
+        let thread_for_sub = thread_id.to_owned();
+        let key_for_sub = key.clone();
+        let input_for_sub = input.clone();
+        let sub = cx.subscribe(&input, move |session, _entity, event, cx| match event {
+            TextInputEvent::Change(text) => {
+                cx.default_global::<GridUiState>()
+                    .last_synced_drafts
+                    .insert(key_for_sub.clone(), text.clone());
+                let resolved_thread = session
+                    .resolve_agent_target(&agent_for_sub)
+                    .map(|t| t.thread_id)
+                    .unwrap_or_else(|| thread_for_sub.clone());
+                session.set_thread_draft(&resolved_thread, text.clone(), cx);
+            }
+            TextInputEvent::Submit => send_pane_draft(
+                session,
+                detached,
+                &mission_for_sub,
+                &agent_for_sub,
+                &input_for_sub,
+                cx,
+            ),
+            TextInputEvent::SecondarySubmit => steer_pane_draft(
+                session,
+                detached,
+                &mission_for_sub,
+                &agent_for_sub,
+                &input_for_sub,
+                cx,
+            ),
+            _ => {}
+        });
+        cx.default_global::<GridUiState>()
+            .subscriptions
+            .insert(key, (entity_id, sub));
+    }
+    input
 }
 
 pub fn grid_pane_popout_key(mission_id: &str, agent_id: &str) -> WindowKey {
@@ -214,29 +470,43 @@ pub fn render_grid(
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    render_grid_for_mission(session, &session.active_mission_id, layout, cx)
+    render_grid_inner(session, &session.active_mission_id, layout, false, cx)
 }
 
-/// Renders the Grid bound to `mission_id` so detached Grid pop-outs stay pinned to their mission.
+/// Renders the Grid bound to `mission_id` so detached Grid pop-outs stay pinned to their thread.
 pub fn render_grid_for_mission(
     session: &DesktopSession,
-    _mission_id: &str,
+    mission_id: &str,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    render_grid_inner(session, mission_id, layout, true, cx)
+}
+
+fn render_grid_inner(
+    session: &DesktopSession,
+    mission_id: &str,
+    layout: &LayoutRects,
+    detached: bool,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
     let bump = layout.type_bump;
-    let panes = build_pane_models(session);
+    let panes = build_pane_models(session, mission_id);
     let pin_count = panes.len();
+    let surface_key = (detached, mission_id.to_owned());
     let maximized_id = cx
         .try_global::<GridUiState>()
-        .and_then(|s| s.maximized_agent_id.clone())
+        .and_then(|s| s.maximized_agents.get(&surface_key).cloned())
         .filter(|id| panes.iter().any(|p| &p.id == id));
 
-    let focused_id = session
-        .selected_agent_id
-        .as_ref()
-        .filter(|id| panes.iter().any(|p| &p.id == *id))
-        .cloned()
+    let active_focus_candidate = if detached {
+        cx.try_global::<GridUiState>()
+            .and_then(|s| s.detached_focused_agent.get(mission_id).cloned())
+    } else {
+        session.selected_agent_id.clone()
+    };
+    let focused_id = active_focus_candidate
+        .filter(|id| panes.iter().any(|p| &p.id == id))
         .or_else(|| {
             panes
                 .iter()
@@ -245,7 +515,7 @@ pub fn render_grid_for_mission(
         })
         .or_else(|| panes.first().map(|p| p.id.clone()));
 
-    let can_pin = session.can_pin_to_grid() && next_unpinned_agent(session).is_some();
+    let can_pin = pin_count < MAX_GRID_PINS && next_unpinned_agent(session, mission_id).is_some();
 
     let mut toolbar = div()
         .flex()
@@ -279,28 +549,72 @@ pub fn render_grid_for_mission(
 
     let mut right_actions = div().flex().flex_row().items_center().gap(px(6.0));
     if maximized_id.is_some() {
+        let restore_key = surface_key.clone();
         right_actions = right_actions.child(
             components::secondary_button("grid-restore-all", "Restore 2×2")
                 .h(px(26.0))
-                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                    cx.default_global::<GridUiState>().maximized_agent_id = None;
+                .tooltip(components::text_tooltip("Restore 2×2 grid"))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.default_global::<GridUiState>()
+                        .maximized_agents
+                        .remove(&restore_key);
                     cx.notify();
                 })),
         );
     }
-    let pin_btn = components::secondary_button("grid-pin-agent", "Pin agent").h(px(26.0));
+    let pin_mission_id = mission_id.to_owned();
     right_actions = right_actions.child(if can_pin {
-        pin_btn.on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            if let Some(next) = next_unpinned_agent(s) {
-                let _ = s.pin_to_grid(&next, cx);
-            }
-        }))
+        components::secondary_button("grid-pin-agent", "Pin agent")
+            .h(px(26.0))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                if let Some(next) = next_unpinned_agent(s, &pin_mission_id) {
+                    pin_to_grid_preserving_main_surface(s, detached, &next, cx);
+                    if detached {
+                        focus_grid_pane(s, true, &pin_mission_id, &next, cx);
+                    }
+                }
+            }))
+            .into_any_element()
     } else {
-        pin_btn.text_color(theme::DISABLED).cursor_default()
+        components::disabled_cta(
+            "grid-pin-agent",
+            "Pin agent",
+            if pin_count >= MAX_GRID_PINS {
+                "Grid is full (4 panes maximum)"
+            } else {
+                "No additional agents available in this thread"
+            },
+        )
+        .h(px(26.0))
+        .into_any_element()
     });
     toolbar = toolbar.child(right_actions);
 
+    let mission_for_empty = mission_id.to_owned();
     let body = if panes.is_empty() {
+        let available = thread_agent_ids(session, mission_id);
+        let empty_cta = if available.is_empty() {
+            components::disabled_cta(
+                "grid-restore-defaults",
+                "Pin thread agents",
+                "No agents in this thread yet",
+            )
+            .into_any_element()
+        } else {
+            components::primary_button("grid-restore-defaults", "Pin thread agents")
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    let ids = thread_agent_ids(s, &mission_for_empty);
+                    for id in &ids {
+                        if !s.is_pinned_to_grid(id) {
+                            pin_to_grid_preserving_main_surface(s, detached, id, cx);
+                        }
+                    }
+                    if let Some(first) = ids.first() {
+                        focus_grid_pane(s, detached, &mission_for_empty, first, cx);
+                    }
+                }))
+                .into_any_element()
+        };
         div()
             .flex_1()
             .flex()
@@ -320,23 +634,9 @@ pub fn render_grid_for_mission(
             .child(components::text(
                 theme::size::CHROME + bump,
                 theme::MUTED,
-                "Pin two to four active agents to monitor and steer them side by side.",
+                "Pin two to four active agents in this thread to monitor and steer them side by side.",
             ))
-            .child(
-                components::primary_button("grid-restore-defaults", "Pin 4 Atlas agents").on_click(
-                    cx.listener(|s, _: &ClickEvent, _, cx| {
-                        for id in [
-                            AGENT_MAP_VIEW,
-                            AGENT_EVENTS,
-                            AGENT_REPLAY_TESTS,
-                            "agent-location-stream",
-                        ] {
-                            let _ = s.pin_to_grid(id, cx);
-                        }
-                        s.select_agent(Some(AGENT_MAP_VIEW.to_owned()), cx);
-                    }),
-                ),
-            )
+            .child(empty_cta)
     } else if let Some(max_id) = maximized_id {
         let pane = panes.into_iter().find(|p| p.id == max_id);
         div()
@@ -346,7 +646,9 @@ pub fn render_grid_for_mission(
             .p(px(12.0))
             .overflow_hidden()
             .when_some(pane, |el, p| {
-                el.child(render_pane(session, &p, true, true, bump, cx))
+                el.child(render_pane(
+                    session, mission_id, detached, &p, true, true, bump, cx,
+                ))
             })
     } else {
         let mut iter = panes.into_iter();
@@ -368,7 +670,9 @@ pub fn render_grid_for_mission(
                 .gap(px(10.0))
                 .children(top_row.into_iter().map(|pane| {
                     let focused = focused_id.as_deref() == Some(pane.id.as_str());
-                    render_pane(session, &pane, focused, false, bump, cx)
+                    render_pane(
+                        session, mission_id, detached, &pane, focused, false, bump, cx,
+                    )
                 })),
         );
         if !bottom_row.is_empty() {
@@ -381,7 +685,9 @@ pub fn render_grid_for_mission(
                     .gap(px(10.0))
                     .children(bottom_row.into_iter().map(|pane| {
                         let focused = focused_id.as_deref() == Some(pane.id.as_str());
-                        render_pane(session, &pane, focused, false, bump, cx)
+                        render_pane(
+                            session, mission_id, detached, &pane, focused, false, bump, cx,
+                        )
                     })),
             );
         }
@@ -399,8 +705,11 @@ pub fn render_grid_for_mission(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pane(
     session: &DesktopSession,
+    mission_id: &str,
+    detached: bool,
     pane: &PaneModel,
     focused: bool,
     maximized: bool,
@@ -408,24 +717,14 @@ fn render_pane(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let agent_id = pane.id.clone();
-    let thread_id = pane.thread_id.clone();
+    let surface_key = (detached, mission_id.to_owned());
 
-    let (thoughts_open, pane_draft) = cx
+    let thoughts_open = cx
         .try_global::<GridUiState>()
-        .map(|s| {
-            (
-                s.expanded_thoughts.contains(&pane.id),
-                s.pane_drafts.get(&pane.id).cloned().unwrap_or_default(),
-            )
-        })
-        .unwrap_or_default();
-    let draft_text = session
-        .snapshot
-        .drafts
-        .get(&pane.thread_id)
-        .cloned()
-        .filter(|d| !d.is_empty())
-        .unwrap_or(pane_draft);
+        .is_some_and(|s| s.expanded_thoughts.contains(&pane.id));
+    let pane_input =
+        ensure_pane_input(session, detached, mission_id, &pane.id, &pane.thread_id, cx);
+    let draft_empty = !can_submit_pane_draft(pane_input.read(cx).text());
 
     let role_tile = div()
         .flex()
@@ -493,7 +792,33 @@ fn render_pane(
             .text_color(theme::BODY)
             .child(pane.stage.clone());
 
+        let popout_mission = mission_id.to_owned();
+        let popout_agent = agent_id.clone();
+        let popout_btn = div()
+            .id(SharedString::from(format!("grid-popout-{agent_id}")))
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(24.0))
+            .rounded(px(5.0))
+            .bg(theme::PANEL)
+            .border_1()
+            .border_color(theme::CARD_EDGE)
+            .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
+            .cursor_pointer()
+            .tooltip(components::text_tooltip("Pop out pane"))
+            .child(components::icon("external-link", 12.0, theme::MUTED))
+            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                s.open_or_focus_popout(
+                    grid_pane_popout_key(&popout_mission, &popout_agent),
+                    window,
+                    cx,
+                );
+            }));
+
         let unpin_id = agent_id.clone();
+        let unpin_surface = surface_key.clone();
         let unpin_btn = components::secondary_button(
             SharedString::from(format!("grid-unpin-{agent_id}")),
             "Unpin",
@@ -504,10 +829,12 @@ fn render_pane(
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
             let ui = cx.default_global::<GridUiState>();
-            if ui.maximized_agent_id.as_deref() == Some(unpin_id.as_str()) {
-                ui.maximized_agent_id = None;
+            if ui.maximized_agents.get(&unpin_surface).map(String::as_str)
+                == Some(unpin_id.as_str())
+            {
+                ui.maximized_agents.remove(&unpin_surface);
             }
-            let _ = s.pin_to_grid(&unpin_id, cx);
+            pin_to_grid_preserving_main_surface(s, detached, &unpin_id, cx);
         }));
 
         let mut actions = div()
@@ -516,8 +843,10 @@ fn render_pane(
             .items_center()
             .gap(px(4.0))
             .flex_none();
+
         if maximized {
             let max_id = agent_id.clone();
+            let max_surface = surface_key.clone();
             actions = actions.child(
                 components::secondary_button(
                     SharedString::from(format!("grid-max-{agent_id}")),
@@ -526,17 +855,46 @@ fn render_pane(
                 .h(px(24.0))
                 .px(px(8.0))
                 .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                .tooltip(components::text_tooltip("Restore 2×2 grid"))
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     let ui = cx.default_global::<GridUiState>();
-                    if ui.maximized_agent_id.as_deref() == Some(max_id.as_str()) {
-                        ui.maximized_agent_id = None;
+                    if ui.maximized_agents.get(&max_surface).map(String::as_str)
+                        == Some(max_id.as_str())
+                    {
+                        ui.maximized_agents.remove(&max_surface);
                     }
                     cx.notify();
                 })),
             );
+        } else {
+            let max_id = agent_id.clone();
+            let max_surface = surface_key.clone();
+            actions = actions.child(
+                div()
+                    .id(SharedString::from(format!("grid-max-{agent_id}")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .rounded(px(5.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
+                    .cursor_pointer()
+                    .tooltip(components::text_tooltip("Maximize pane"))
+                    .child(components::icon("maximize-2", 12.0, theme::MUTED))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        cx.default_global::<GridUiState>()
+                            .maximized_agents
+                            .insert(max_surface.clone(), max_id.clone());
+                        cx.notify();
+                    })),
+            );
         }
-        actions = actions.child(unpin_btn);
+        actions = actions.child(popout_btn).child(unpin_btn);
 
         let header_top = div()
             .flex()
@@ -591,6 +949,7 @@ fn render_pane(
                 .text_color(theme::TERTIARY)
                 .hover(|s| s.bg(theme::RAISED).text_color(theme::INK))
                 .cursor_pointer()
+                .tooltip(components::text_tooltip("Agent actions"))
                 .child(components::icon("ellipsis", 14.0, theme::TERTIARY))
                 .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
                     cx.stop_propagation();
@@ -723,20 +1082,74 @@ fn render_pane(
     let composer = if focused {
         let stop_id = agent_id.clone();
         let steer_id = agent_id.clone();
-        let queue_agent = agent_id.clone();
-        let queue_thread = thread_id.clone();
-        let draft_for_queue = if draft_text.is_empty() {
-            format!("Follow up with {}", pane.title)
+        let steer_mission = mission_id.to_owned();
+        let steer_input = pane_input.clone();
+        let send_agent = agent_id.clone();
+        let send_mission = mission_id.to_owned();
+        let send_input = pane_input.clone();
+
+        let send_btn = if draft_empty {
+            components::disabled_cta(
+                SharedString::from(format!("grid-queue-{agent_id}")),
+                "Queue",
+                "Type a message to send or queue",
+            )
+            .h(px(26.0))
+            .px(px(12.0))
+            .into_any_element()
         } else {
-            draft_text.clone()
+            components::primary_button(
+                SharedString::from(format!("grid-queue-{agent_id}")),
+                "Queue",
+            )
+            .h(px(26.0))
+            .px(px(12.0))
+            .tooltip(components::tooltip_with_shortcut(
+                "Send or queue to this agent",
+                "↵",
+            ))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                send_pane_draft(s, detached, &send_mission, &send_agent, &send_input, cx);
+            }))
+            .into_any_element()
         };
+
+        let steer_btn = if draft_empty {
+            components::disabled_cta(
+                SharedString::from(format!("grid-steer-{agent_id}")),
+                "Steer",
+                "Type a message to steer this agent",
+            )
+            .h(px(26.0))
+            .px(px(10.0))
+            .into_any_element()
+        } else {
+            components::secondary_button(
+                SharedString::from(format!("grid-steer-{agent_id}")),
+                "Steer",
+            )
+            .h(px(26.0))
+            .px(px(10.0))
+            .tooltip(components::tooltip_with_shortcut(
+                "Steer this agent now",
+                shortcuts::chord("↵"),
+            ))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                steer_pane_draft(s, detached, &steer_mission, &steer_id, &steer_input, cx);
+            }))
+            .into_any_element()
+        };
+
         div()
             .id(SharedString::from(format!("grid-composer-{agent_id}")))
             .flex_none()
-            .h(px(80.0))
+            .min_h(px(80.0))
             .flex()
             .flex_col()
             .justify_between()
+            .gap(px(6.0))
             .p(px(8.0))
             .border_t_1()
             .border_color(theme::LINE)
@@ -748,25 +1161,14 @@ fn render_pane(
                 div()
                     .flex()
                     .items_center()
-                    .h(px(30.0))
+                    .min_h(px(30.0))
                     .px(px(8.0))
+                    .py(px(4.0))
                     .rounded(px(6.0))
                     .bg(theme::BG)
                     .border_1()
                     .border_color(theme::INPUT_EDGE)
-                    .child(components::text(
-                        theme::size::CHROME + bump,
-                        if draft_text.is_empty() {
-                            theme::TERTIARY
-                        } else {
-                            theme::INK
-                        },
-                        if draft_text.is_empty() {
-                            format!("Queue or steer {}…", pane.title)
-                        } else {
-                            draft_text
-                        },
-                    )),
+                    .child(div().flex_1().min_w_0().child(pane_input.clone())),
             )
             .child(
                 div()
@@ -782,19 +1184,6 @@ fn render_pane(
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                components::secondary_button(
-                                    SharedString::from(format!("grid-attach-{agent_id}")),
-                                    "+",
-                                )
-                                .h(px(26.0))
-                                .px(px(8.0))
-                                .on_click(cx.listener(
-                                    |_, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                    },
-                                )),
-                            )
-                            .child(
                                 components::danger_button(
                                     SharedString::from(format!("grid-stop-{agent_id}")),
                                     "Stop",
@@ -808,46 +1197,18 @@ fn render_pane(
                                     },
                                 )),
                             )
-                            .child(
-                                components::secondary_button(
-                                    SharedString::from(format!("grid-steer-{agent_id}")),
-                                    "Steer",
-                                )
-                                .h(px(26.0))
-                                .px(px(10.0))
-                                .on_click(cx.listener(
-                                    move |s, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        s.selected_agent_id = Some(steer_id.clone());
-                                        s.steer_now(cx);
-                                    },
-                                )),
-                            ),
+                            .child(steer_btn),
                     )
-                    .child(
-                        components::primary_button(
-                            SharedString::from(format!("grid-queue-{agent_id}")),
-                            "Queue",
-                        )
-                        .h(px(26.0))
-                        .px(px(12.0))
-                        .on_click(cx.listener(
-                            move |s, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                s.selected_agent_id = Some(queue_agent.clone());
-                                let rpc = s.store.enter_message(&queue_thread, &draft_for_queue);
-                                let handle = s.rt.spawn(rpc);
-                                cx.spawn(async move |this, cx| {
-                                    let _ = handle.await;
-                                    let _ = this.update(cx, |_, cx| cx.notify());
-                                })
-                                .detach();
-                            },
-                        )),
-                    ),
+                    .child(send_btn),
             )
     } else {
         let queue_focus_id = agent_id.clone();
+        let queue_focus_mission = mission_id.to_owned();
+        let focus_input = pane_input.clone();
+        let compact_draft = pane_input.read(cx).text().to_owned();
+        let compact_focus_id = agent_id.clone();
+        let compact_focus_mission = mission_id.to_owned();
+        let compact_focus_input = pane_input.clone();
         div()
             .id(SharedString::from(format!("grid-composer-{agent_id}")))
             .flex_none()
@@ -860,8 +1221,10 @@ fn render_pane(
             .border_t_1()
             .border_color(theme::HAIRLINE)
             .bg(theme::PANEL)
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                focus_grid_pane(s, detached, &compact_focus_mission, &compact_focus_id, cx);
+                compact_focus_input.update(cx, |i, cx| i.focus(window, cx));
             }))
             .child(
                 div()
@@ -877,8 +1240,16 @@ fn render_pane(
                     .child(
                         components::text(
                             theme::size::CHROME_SMALL + bump,
-                            theme::TERTIARY,
-                            format!("Message {}…", pane.title),
+                            if compact_draft.is_empty() {
+                                theme::TERTIARY
+                            } else {
+                                theme::INK
+                            },
+                            if compact_draft.is_empty() {
+                                "Message agent…".to_owned()
+                            } else {
+                                compact_draft
+                            },
                         )
                         .truncate(),
                     ),
@@ -886,18 +1257,20 @@ fn render_pane(
             .child(
                 components::secondary_button(
                     SharedString::from(format!("grid-queue-compact-{agent_id}")),
-                    "Queue",
+                    "Focus",
                 )
                 .h(px(26.0))
                 .px(px(10.0))
-                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                .on_click(cx.listener(move |s, _: &ClickEvent, window, cx| {
                     cx.stop_propagation();
-                    s.select_agent(Some(queue_focus_id.clone()), cx);
+                    focus_grid_pane(s, detached, &queue_focus_mission, &queue_focus_id, cx);
+                    focus_input.update(cx, |i, cx| i.focus(window, cx));
                 })),
             )
     };
 
     let focus_id = agent_id.clone();
+    let card_mission = mission_id.to_owned();
     let card = div()
         .id(SharedString::from(format!("grid-pane-{agent_id}")))
         .flex_1()
@@ -910,7 +1283,9 @@ fn render_pane(
         .overflow_hidden()
         .cursor_pointer()
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-            if !s.open_agent_inline_by_id(&focus_id, cx) {
+            if detached {
+                focus_grid_pane(s, true, &card_mission, &focus_id, cx);
+            } else if !s.open_agent_inline_by_id(&focus_id, cx) {
                 s.select_agent(Some(focus_id.clone()), cx);
             }
         }))
@@ -936,3 +1311,196 @@ trait FluentWhenSome: Sized {
 }
 
 impl<E> FluentWhenSome for E {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AssetSource;
+
+    #[test]
+    fn grid_icons_exist_in_assets() {
+        let assets = crate::AkortAssets;
+        for name in ["maximize-2", "external-link", "ellipsis", "ban"] {
+            let path = components::icon_path(name);
+            assert!(
+                assets.load(&path).unwrap().is_some(),
+                "missing grid icon: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_ids_filtered_strictly_by_thread() {
+        let pinned = vec![
+            "agent-a1".to_owned(),
+            "agent-b1".to_owned(),
+            "agent-a2".to_owned(),
+            "agent-b2".to_owned(),
+        ];
+        let thread_a = filter_pinned_ids_for_thread(&pinned, "thread-a", |id| {
+            if id.starts_with("agent-a") {
+                "thread-a".to_owned()
+            } else {
+                "thread-b".to_owned()
+            }
+        });
+        assert_eq!(thread_a, vec!["agent-a1", "agent-a2"]);
+    }
+
+    #[test]
+    fn steer_mode_labels_use_human_copy() {
+        assert_eq!(steer_mode_label(AGENT_MAP_VIEW), "Live steer");
+        assert_eq!(steer_mode_label(AGENT_REPLAY_TESTS), "Restart & steer");
+        assert_eq!(steer_mode_label("agent-privacy-review"), "Restart & steer");
+    }
+
+    #[test]
+    fn blank_guard_rejects_empty_and_whitespace_drafts() {
+        assert!(!can_submit_pane_draft(""));
+        assert!(!can_submit_pane_draft("   \n\t  "));
+        assert!(can_submit_pane_draft("check replay"));
+    }
+
+    #[gpui::test]
+    fn grid_receipt_draft_clearing_blank_guard_and_detached_isolation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::Arc;
+
+        use akort_client::shadow::atlas::{AGENT_CLIENT, ENV_LOCAL, MISSION_LIVE, THREAD_MAP_VIEW};
+        use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
+        use gpui::AppContext as _;
+
+        use crate::session::bootstrap_store;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let scope = DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-grid-test".to_owned(),
+            };
+            let store = AkortStore::new(connected.client.clone(), scope);
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+        let session = cx.new(|cx| {
+            DesktopSession::new(
+                rt.clone(),
+                store,
+                shadow,
+                "shadow",
+                mission_id.clone(),
+                false,
+                cx,
+            )
+        });
+
+        session.update(cx, |s, cx| {
+            s.selected_agent_id = Some(AGENT_CLIENT.to_owned());
+            let detached_input =
+                ensure_pane_input(s, true, MISSION_LIVE, AGENT_MAP_VIEW, THREAD_MAP_VIEW, cx);
+
+            // Blank drafts must be ignored by both Send and Steer.
+            detached_input.update(cx, |ti, cx| ti.sync_external("   \n ", cx));
+            send_pane_draft(s, true, MISSION_LIVE, AGENT_MAP_VIEW, &detached_input, cx);
+            steer_pane_draft(s, true, MISSION_LIVE, AGENT_MAP_VIEW, &detached_input, cx);
+            assert_eq!(s.selected_agent_id.as_deref(), Some(AGENT_CLIENT));
+
+            // Detached send must NOT immediately clear TextInput and must NOT mutate main selected_agent_id.
+            detached_input.update(cx, |ti, cx| ti.sync_external("Keep fallback marker", cx));
+            send_pane_draft(s, true, MISSION_LIVE, AGENT_MAP_VIEW, &detached_input, cx);
+            assert_eq!(
+                detached_input.read(cx).text(),
+                "Keep fallback marker",
+                "draft must stay intact until receipt confirms"
+            );
+            assert_eq!(
+                s.selected_agent_id.as_deref(),
+                Some(AGENT_CLIENT),
+                "detached Grid send must not mutate main-window selected_agent_id"
+            );
+        });
+
+        for _ in 0..10 {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+            });
+            cx.run_until_parked();
+            let cleared = session.read_with(cx, |s, _| s.thread_draft(THREAD_MAP_VIEW).is_empty());
+            if cleared {
+                break;
+            }
+        }
+
+        session.update(cx, |s, cx| {
+            assert_eq!(
+                s.thread_draft(THREAD_MAP_VIEW),
+                "",
+                "accepted receipt clears store draft via clear_thread_draft_if_unchanged"
+            );
+            let detached_input =
+                ensure_pane_input(s, true, MISSION_LIVE, AGENT_MAP_VIEW, THREAD_MAP_VIEW, cx);
+            assert_eq!(
+                detached_input.read(cx).text(),
+                "",
+                "re-sync after accepted receipt clears TextInput"
+            );
+            assert_eq!(s.selected_agent_id.as_deref(), Some(AGENT_CLIENT));
+
+            // Rejected steer (no active turn) must preserve the draft in TextInput and store.
+            let idle_agent = s
+                .snapshot
+                .agents
+                .values()
+                .find(|a| !a.thread_id.is_empty() && s.current_turn(&a.thread_id).is_none())
+                .map(|a| (a.r#ref.as_ref().unwrap().id.clone(), a.thread_id.clone()));
+            let (steer_agent, steer_thread) = idle_agent
+                .unwrap_or_else(|| (AGENT_MAP_VIEW.to_owned(), THREAD_MAP_VIEW.to_owned()));
+            let steer_input =
+                ensure_pane_input(s, true, MISSION_LIVE, &steer_agent, &steer_thread, cx);
+            steer_input.update(cx, |ti, cx| ti.sync_external("Steer without turn", cx));
+            steer_pane_draft(s, true, MISSION_LIVE, &steer_agent, &steer_input, cx);
+            assert_eq!(steer_input.read(cx).text(), "Steer without turn");
+            assert_eq!(s.thread_draft(&steer_thread), "Steer without turn");
+            assert_eq!(s.selected_agent_id.as_deref(), Some(AGENT_CLIENT));
+        });
+
+        for _ in 0..4 {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+            });
+            cx.run_until_parked();
+        }
+
+        session.update(cx, |s, cx| {
+            let idle_agent = s
+                .snapshot
+                .agents
+                .values()
+                .find(|a| !a.thread_id.is_empty() && s.current_turn(&a.thread_id).is_none())
+                .map(|a| (a.r#ref.as_ref().unwrap().id.clone(), a.thread_id.clone()));
+            if let Some((steer_agent, steer_thread)) = idle_agent {
+                let steer_input =
+                    ensure_pane_input(s, true, MISSION_LIVE, &steer_agent, &steer_thread, cx);
+                assert_eq!(
+                    s.thread_draft(&steer_thread),
+                    "Steer without turn",
+                    "rejected steer must preserve store draft"
+                );
+                assert_eq!(
+                    steer_input.read(cx).text(),
+                    "Steer without turn",
+                    "rejected steer must preserve TextInput draft"
+                );
+            }
+            assert_eq!(s.selected_agent_id.as_deref(), Some(AGENT_CLIENT));
+        });
+    }
+}

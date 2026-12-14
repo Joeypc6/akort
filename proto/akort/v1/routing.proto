@@ -3,6 +3,7 @@ syntax = "proto3";
 package akort.v1;
 
 import "akort/v1/common.proto";
+import "akort/v1/tree.proto";
 import "google/protobuf/timestamp.proto";
 
 // Harness, model, pool and account identities are open string keys; there is no provider enum.
@@ -29,6 +30,7 @@ service RoutingService {
   rpc UpdateRole(UpdateRoleRequest) returns (Receipt);
   rpc SetMcpServer(SetMcpServerRequest) returns (Receipt);
   rpc SetAccountStatus(SetAccountStatusRequest) returns (Receipt);
+  rpc SetAgentRoute(SetAgentRouteRequest) returns (Receipt);
 }
 
 enum RouteExecutionMode {
@@ -81,6 +83,7 @@ enum RouteEventKind {
   ROUTE_EVENT_KIND_FAILBACK = 2;
   ROUTE_EVENT_KIND_STOPPED = 3;
   ROUTE_EVENT_KIND_RELEASED = 4;
+  ROUTE_EVENT_KIND_MANUAL_SWITCH = 5;
 }
 
 enum McpServerState {
@@ -428,4 +431,19 @@ message SetAccountStatusRequest {
   optional AccountLifecycleStatus status = 3;
   optional AccountDrainPolicy drain_policy = 4;
   string idempotency_key = 5;
+}
+
+enum RouteApplyTiming {
+  ROUTE_APPLY_TIMING_NEXT_TURN = 0;
+  ROUTE_APPLY_TIMING_IMMEDIATE = 1;
+}
+
+message SetAgentRouteRequest {
+  CommandMeta meta = 1;
+  string agent_id = 2;
+  RouteTarget target_route = 3;
+  optional ContextPolicy context_policy = 4;
+  optional RouteApplyTiming apply_timing = 5;
+  uint64 expected_generation = 6;
+  optional string target_account_key = 7;
 }

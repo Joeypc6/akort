@@ -14,9 +14,7 @@ use akort_client::{
     StoreSnapshot, connect, v1,
 };
 use akort_gpui::layout::{Rect, compute_layout};
-use akort_gpui::session::{
-    AgentAction, DensityMode, DesktopSession, PanelTab, VIEW_STEMS, bootstrap_store,
-};
+use akort_gpui::session::{AgentAction, DesktopSession, PanelTab, VIEW_STEMS, bootstrap_store};
 use akort_gpui::views::overlays::{
     MENU_H, MENU_W, PALETTE_MAX_H, PALETTE_W, ROUTE_PICKER_H, ROUTE_PICKER_W, menu_rect,
     palette_rect, route_picker_rect,
@@ -266,7 +264,17 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
-    let banned = ["Shift+Enter", "Snooze", "Settled", "Schedules", "Unsettle"];
+    let banned = [
+        "Shift+Enter",
+        "Snooze",
+        "Settled",
+        "Schedules",
+        "Unsettle",
+        "Barrier armed",
+        "Hand-up",
+        "Launch 4 + ACP",
+        "Origin WAL",
+    ];
     let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_dir, &mut files);
@@ -304,16 +312,18 @@ fn zero_cut_hygiene_check_forbids_banned_ui_copy() {
 
 #[test]
 fn view_stems_and_overlay_geometry_contracts() {
-    assert_eq!(VIEW_STEMS.len(), 28);
+    assert_eq!(VIEW_STEMS.len(), 35);
     let unique: BTreeSet<&str> = VIEW_STEMS.iter().copied().collect();
-    assert_eq!(unique.len(), 28, "all 28 board stems must be unique");
+    assert_eq!(unique.len(), 35, "all 35 board stems must be unique");
     for stem in VIEW_STEMS {
         assert!(!stem.ends_with("-dark"), "stem `{stem}` must omit -dark");
-        let (prefix, suffix) = stem
-            .split_once('-')
-            .expect("each stem has numeric prefix and slug");
-        assert_eq!(prefix.len(), 3, "stem `{stem}` prefix is 3 digits");
-        assert!(prefix.chars().all(|c| c.is_ascii_digit()));
+        let (prefix, suffix) = stem.split_once('-').expect("each stem has prefix and slug");
+        let is_board_num = prefix.len() == 3 && prefix.chars().all(|c| c.is_ascii_digit());
+        let is_wave2 = prefix == "w2";
+        assert!(
+            is_board_num || is_wave2,
+            "stem `{stem}` prefix must be 3 digits or `w2`"
+        );
         assert!(!suffix.is_empty());
     }
     for required in [
@@ -321,21 +331,21 @@ fn view_stems_and_overlay_geometry_contracts() {
         "129-command-palette",
         "130-agent-menu",
         "131-inline-agent-chat",
+        "w2-tree",
+        "w2-new-thread-popover",
+        "w2-context-handoff",
+        "w2-account-popover",
+        "w2-environments-3mode",
+        "w2-portrait",
+        "w2-4k",
     ] {
         assert!(
             unique.contains(required),
-            "missing overlay board stem `{required}`"
+            "missing required board stem `{required}`"
         );
     }
 
-    let layout = compute_layout(
-        1440.0,
-        900.0,
-        DensityMode::Dense,
-        false,
-        PanelTab::Tree,
-        false,
-    );
+    let layout = compute_layout(1440.0, 900.0, false, false);
     assert_eq!(
         palette_rect(&layout),
         Rect::new(400.0, 162.0, PALETTE_W, PALETTE_MAX_H),
@@ -358,10 +368,12 @@ fn view_stems_and_overlay_geometry_contracts() {
 }
 
 #[test]
-fn agent_menu_has_nine_actions_with_destructive_ones_isolated_last() {
-    assert_eq!(AgentAction::ALL.len(), 9);
+fn agent_menu_has_ten_actions_with_switch_model_and_destructive_ones_isolated_last() {
+    assert_eq!(AgentAction::ALL.len(), 10);
     let unique: std::collections::HashSet<AgentAction> = AgentAction::ALL.into_iter().collect();
-    assert_eq!(unique.len(), 9, "menu actions must be unique");
+    assert_eq!(unique.len(), 10, "menu actions must be unique");
+    assert_eq!(AgentAction::ALL[4], AgentAction::SwitchModel);
+    assert!(!AgentAction::SwitchModel.is_destructive());
     let destructive: Vec<AgentAction> = AgentAction::ALL
         .into_iter()
         .filter(|a| a.is_destructive())
@@ -371,11 +383,11 @@ fn agent_menu_has_nine_actions_with_destructive_ones_isolated_last() {
         vec![AgentAction::RestartFresh, AgentAction::StopAgentOrSubtree]
     );
     assert_eq!(
-        &AgentAction::ALL[7..],
+        &AgentAction::ALL[8..],
         &[AgentAction::RestartFresh, AgentAction::StopAgentOrSubtree],
         "destructive actions sit at the bottom"
     );
-    assert!(AgentAction::ALL[..7].iter().all(|a| !a.is_destructive()));
+    assert!(AgentAction::ALL[..8].iter().all(|a| !a.is_destructive()));
 }
 
 #[test]
@@ -409,15 +421,7 @@ fn agent_click_opens_inline_chat_and_only_pop_out_detaches(cx: &mut TestAppConte
         (store, connected.shadow, mission_id)
     });
     let session = cx.new(|cx| {
-        DesktopSession::new(
-            rt.clone(),
-            store,
-            controls,
-            "shadow",
-            mission_id,
-            DensityMode::Dense,
-            cx,
-        )
+        DesktopSession::new(rt.clone(), store, controls, "shadow", mission_id, false, cx)
     });
     let (_root, vcx) = cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
 

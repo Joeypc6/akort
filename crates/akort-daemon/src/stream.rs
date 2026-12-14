@@ -47,7 +47,10 @@ fn collection_matches(collection: &str, kind: &str) -> bool {
                 | "roles"
                 | "quotas"
                 | "usage"
+                | "mcp_servers"
         ),
+        "environments" => matches!(kind, "environments" | "routes" | "devices" | "handoffs"),
+        "prs" => matches!(kind, "prs" | "pr_checks" | "review_threads"),
         "recovery" => matches!(kind, "recovery_batches" | "recovery_leads"),
         _ => false,
     }
@@ -175,6 +178,26 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
             scope.mission_id = agent_mission(state, &route.agent_id);
             scope.entities.push(route.agent_id.clone());
         }
+        Change::Edge(edge) => {
+            scope.mission_id = node_mission(state, &edge.dependent_id)
+                .or_else(|| node_mission(state, &edge.prerequisite_id));
+            scope.node_id = Some(edge.dependent_id.clone());
+            scope.entities.push(edge.dependent_id.clone());
+            scope.entities.push(edge.prerequisite_id.clone());
+        }
+        Change::QuotaWindow(quota) => {
+            scope.entities.push(quota.account_key.clone());
+        }
+        Change::ConnectionRoute(route) => {
+            scope.entities.push(route.environment_id.clone());
+        }
+        Change::PullRequest(pr) => {
+            if !pr.lane_id.is_empty() {
+                scope.mission_id = node_mission(state, &pr.lane_id);
+                scope.node_id = Some(pr.lane_id.clone());
+                scope.entities.push(pr.lane_id.clone());
+            }
+        }
         Change::Account(_) | Change::Environment(_) | Change::RecoveryBatch(_) => {}
         Change::Receipt(receipt) => return receipt_scope(receipt),
         Change::RecoveryLead(lead) => {
@@ -198,6 +221,11 @@ pub(crate) fn event_scope(state: &DaemonState, change: &Change) -> EventScope {
                 if let Some(todo) = state.get::<v1::Todo>(&r.id) {
                     scope.mission_id = agent_mission(state, &todo.agent_id);
                     scope.entities.push(todo.agent_id.clone());
+                }
+            }
+            "review_threads" => {
+                if let Some(thread) = state.get::<v1::ReviewThread>(&r.id) {
+                    scope.entities.push(thread.pr_id.clone());
                 }
             }
             _ => {}

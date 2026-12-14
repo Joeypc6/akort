@@ -1,19 +1,28 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gpui::{App, Entity, EntityId, Global, Window, WindowId};
+use gpui::{
+    App, Entity, EntityId, FocusHandle, Global, MouseButton, Subscription, Window, WindowId,
+};
 
-use crate::perf::Camera;
+use crate::perf::{Camera, CameraTween};
 use crate::session::{DesktopSession, PanelTab, WindowSlot};
 use crate::views::tree::TreeInteractionTarget;
 
 pub const TRAY_HEIGHT_PX: f32 = 30.0;
+pub const ENTER_DELAY_MS: u64 = 120;
 pub const CLOSE_GRACE_MS: u64 = 180;
 pub const OPEN_ANIM_MS: u64 = 140;
 
 pub fn ease_out_cubic(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnterDelayToken {
+    pub agent_id: String,
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +38,9 @@ pub struct HoverTrayState {
     pub pointer_in_tray: bool,
     pub generation: u64,
     pub pending_close_gen: Option<u64>,
+    pub pending_enter_agent: Option<String>,
+    pub pending_enter_gen: Option<u64>,
+    pub enter_generation: u64,
     pub anim_start: Option<Instant>,
     pub anim_from: f32,
     pub anim_target: f32,
@@ -44,6 +56,9 @@ impl Default for HoverTrayState {
             pointer_in_tray: false,
             generation: 0,
             pending_close_gen: None,
+            pending_enter_agent: None,
+            pending_enter_gen: None,
+            enter_generation: 0,
             anim_start: None,
             anim_from: 0.0,
             anim_target: 0.0,
@@ -75,10 +90,79 @@ impl HoverTrayState {
         self.pointer_in_card = false;
         self.pointer_in_tray = false;
         self.pending_close_gen = None;
+        self.pending_enter_agent = None;
+        self.pending_enter_gen = None;
         self.anim_start = None;
         self.anim_from = 1.0;
         self.anim_target = 1.0;
         self.progress = 1.0;
+    }
+
+    pub fn request_enter_card(&mut self, agent_id: &str, now: Instant) -> Option<EnterDelayToken> {
+        self.interacted = true;
+        if self.active_agent.as_deref() == Some(agent_id) {
+            self.cancel_pending_enter();
+            self.enter_card(agent_id, now);
+            return None;
+        }
+        if self.pending_enter_agent.as_deref() == Some(agent_id) && self.pending_enter_gen.is_some()
+        {
+            return None;
+        }
+        self.enter_generation = self.enter_generation.wrapping_add(1);
+        self.pending_enter_agent = Some(agent_id.to_owned());
+        self.pending_enter_gen = Some(self.enter_generation);
+        Some(EnterDelayToken {
+            agent_id: agent_id.to_owned(),
+            generation: self.enter_generation,
+        })
+    }
+
+    pub fn fire_enter_delay(
+        &mut self,
+        expected_agent: &str,
+        expected_gen: u64,
+        context_menu_open: bool,
+        now: Instant,
+    ) -> bool {
+        if self.pending_enter_agent.as_deref() != Some(expected_agent)
+            || self.pending_enter_gen != Some(expected_gen)
+            || self.enter_generation != expected_gen
+        {
+            return false;
+        }
+        self.pending_enter_agent = None;
+        self.pending_enter_gen = None;
+        if context_menu_open {
+            return false;
+        }
+        self.enter_card(expected_agent, now);
+        true
+    }
+
+    pub fn cancel_pending_enter(&mut self) -> bool {
+        if self.pending_enter_agent.is_none() && self.pending_enter_gen.is_none() {
+            return false;
+        }
+        self.enter_generation = self.enter_generation.wrapping_add(1);
+        self.pending_enter_agent = None;
+        self.pending_enter_gen = None;
+        true
+    }
+
+    pub fn cancel_for_context_menu(&mut self) {
+        self.clear_for_interaction();
+    }
+
+    pub fn snap_animation_if_reduced(&mut self, reduce_motion: bool) {
+        if reduce_motion && self.anim_start.is_some() {
+            self.progress = self.anim_target;
+            self.anim_from = self.anim_target;
+            self.anim_start = None;
+            if self.progress == 0.0 && self.anim_target == 0.0 {
+                self.active_agent = None;
+            }
+        }
     }
 
     pub fn enter_card(&mut self, agent_id: &str, now: Instant) {
@@ -91,6 +175,7 @@ impl HoverTrayState {
 
     fn enter_surface(&mut self, agent_id: &str, is_card: bool, now: Instant) {
         self.interacted = true;
+        self.cancel_pending_enter();
         if self.active_agent.as_deref() != Some(agent_id) {
             self.generation = self.generation.wrapping_add(1);
             self.active_agent = Some(agent_id.to_owned());
@@ -141,6 +226,9 @@ impl HoverTrayState {
         _now: Instant,
     ) -> Option<GraceTimerToken> {
         self.interacted = true;
+        if is_card && self.pending_enter_agent.as_deref() == Some(agent_id) {
+            self.cancel_pending_enter();
+        }
         if self.active_agent.as_deref() != Some(agent_id) {
             return None;
         }
@@ -221,6 +309,7 @@ impl HoverTrayState {
 
     pub fn clear_for_interaction(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.cancel_pending_enter();
         self.active_agent = None;
         self.pointer_in_card = false;
         self.pointer_in_tray = false;
@@ -234,6 +323,7 @@ impl HoverTrayState {
 
     pub fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.cancel_pending_enter();
         self.active_agent = None;
         self.pointer_in_card = false;
         self.pointer_in_tray = false;
@@ -332,6 +422,7 @@ pub enum DragState {
     #[default]
     None,
     Canvas {
+        button: MouseButton,
         start_mouse: (f32, f32),
         start_camera: Camera,
     },
@@ -353,7 +444,7 @@ impl TreeSurfaceId {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct WindowTreeSlot {
     pub hover: HoverTrayState,
     pub drag: DragState,
@@ -362,6 +453,11 @@ pub struct WindowTreeSlot {
     pub last_mission_switch_seq: u64,
     pub seeded_menu_agent: Option<String>,
     pub menu_was_open_for_active: bool,
+    pub focus_handle: Option<FocusHandle>,
+    pub space_held: bool,
+    pub camera_tween: Option<CameraTween>,
+    pub pending_camera_commit: Option<(Camera, bool)>,
+    pub window_observers: Vec<Subscription>,
 }
 
 impl WindowTreeSlot {
@@ -371,6 +467,9 @@ impl WindowTreeSlot {
         self.frame_scheduled_gen = None;
         self.seeded_menu_agent = None;
         self.menu_was_open_for_active = false;
+        self.space_held = false;
+        self.camera_tween = None;
+        self.pending_camera_commit = None;
     }
 
     pub fn reset_hover_only(&mut self) {
@@ -378,6 +477,14 @@ impl WindowTreeSlot {
         self.drag = DragState::None;
         self.frame_scheduled_gen = None;
         self.menu_was_open_for_active = false;
+        self.space_held = false;
+    }
+
+    pub fn clear_for_blur(&mut self) -> bool {
+        let changed = self.space_held || !matches!(self.drag, DragState::None);
+        self.space_held = false;
+        self.drag = DragState::None;
+        changed
     }
 }
 
@@ -406,7 +513,10 @@ impl TreeWindowRegistry {
             && let Some(prev_slot) = self.windows.remove(&prev_id)
         {
             let keep_existing = self.windows.get(&actual_id).is_some_and(|existing| {
-                existing.hover.interacted || existing.hover.active_agent.is_some()
+                existing.hover.interacted
+                    || existing.hover.active_agent.is_some()
+                    || existing.focus_handle.is_some()
+                    || existing.camera_tween.is_some()
             });
             if !keep_existing {
                 self.windows.insert(actual_id, prev_slot);
@@ -531,11 +641,18 @@ pub fn schedule_frame_if_animating(
     window_id: WindowId,
     cx: &mut App,
 ) {
+    let reduce_motion = cx.reduce_motion();
     let expected_gen = {
         let registry = cx.default_global::<TreeWindowRegistry>();
         let slot = registry.slot_mut(window_id);
         if !slot.hover.is_animating() {
             slot.frame_scheduled_gen = None;
+            return;
+        }
+        if reduce_motion {
+            slot.hover.snap_animation_if_reduced(true);
+            slot.frame_scheduled_gen = None;
+            window.refresh();
             return;
         }
         let generation = slot.hover.generation;
@@ -551,7 +668,8 @@ pub fn schedule_frame_if_animating(
             TreeInteractionTarget::MainWindow => is_main_tree_visible(session.read(cx)),
             TreeInteractionTarget::Popout(local) => !local.read(cx).tree.outline_mode,
         };
-        let (stepped, active, still_animating) = {
+        let reduce_motion = cx.reduce_motion();
+        let (stepped, still_animating) = {
             let registry = cx.default_global::<TreeWindowRegistry>();
             let slot = registry.slot_mut(window_id);
             if slot.frame_scheduled_gen == Some(expected_gen) {
@@ -559,31 +677,20 @@ pub fn schedule_frame_if_animating(
             }
             if !is_visible {
                 slot.reset_hover_only();
-                (false, None, false)
+                (false, false)
             } else if slot.hover.generation != expected_gen || !slot.hover.is_animating() {
-                (false, None, false)
+                (false, false)
+            } else if reduce_motion {
+                slot.hover.snap_animation_if_reduced(true);
+                (true, false)
             } else {
                 let stepped = slot.hover.advance_animation(Instant::now());
-                (
-                    stepped,
-                    slot.hover.active_agent.clone(),
-                    slot.hover.is_animating(),
-                )
+                (stepped, slot.hover.is_animating())
             }
         };
+        // Refresh only this window so hover glide never invalidates DesktopSession or sibling windows.
         if stepped {
-            session.update(cx, |s, cx| match &target {
-                TreeInteractionTarget::MainWindow => {
-                    s.hovered_agent_id = active;
-                    cx.notify();
-                }
-                TreeInteractionTarget::Popout(local) => {
-                    local.update(cx, |l, cx| {
-                        l.tree.hovered_agent_id = active;
-                        cx.notify();
-                    });
-                }
-            });
+            window.refresh();
         }
         if still_animating {
             schedule_frame_if_animating(session, target, window, window_id, cx);
@@ -812,5 +919,58 @@ mod tests {
             reg.slot_mut(win_a).hover.active_agent(),
             Some("agent-map-view")
         );
+    }
+
+    #[test]
+    fn enter_delay_prevents_rapid_sweep_flash_and_cancels_on_context_menu() {
+        let t0 = Instant::now();
+        let mut state = HoverTrayState::default();
+
+        // Rapid sweep across card A (< 120ms) never opens tray.
+        let tok_a = state
+            .request_enter_card("agent-a", t0)
+            .expect("initial hover schedules 120ms enter delay");
+        assert_eq!(state.active_agent(), None);
+        assert_eq!(state.progress, 0.0);
+        assert!(state.leave_card("agent-a", false, t0 + ms(40)).is_none());
+        assert!(!state.fire_enter_delay(
+            &tok_a.agent_id,
+            tok_a.generation,
+            false,
+            t0 + ms(ENTER_DELAY_MS)
+        ));
+        assert_eq!(state.active_agent(), None);
+
+        // Resting on card B for 120ms opens tray and starts 140ms glide.
+        let tok_b = state
+            .request_enter_card("agent-b", t0 + ms(50))
+            .expect("enter delay for B");
+        assert!(state.fire_enter_delay(
+            &tok_b.agent_id,
+            tok_b.generation,
+            false,
+            t0 + ms(50 + ENTER_DELAY_MS),
+        ));
+        assert_eq!(state.active_agent(), Some("agent-b"));
+        assert!(state.is_animating());
+
+        // Re-entering already-active card B bypasses the 120ms delay.
+        assert!(state.request_enter_card("agent-b", t0 + ms(200)).is_none());
+        assert_eq!(state.active_agent(), Some("agent-b"));
+
+        // Opening a context menu cancels active hover and any pending enter in 0ms.
+        let tok_c = state
+            .request_enter_card("agent-c", t0 + ms(220))
+            .expect("pending enter for C");
+        state.cancel_for_context_menu();
+        assert_eq!(state.active_agent(), None);
+        assert_eq!(state.progress, 0.0);
+        assert!(state.pending_enter_agent.is_none());
+        assert!(!state.fire_enter_delay(
+            &tok_c.agent_id,
+            tok_c.generation,
+            true,
+            t0 + ms(220 + ENTER_DELAY_MS),
+        ));
     }
 }

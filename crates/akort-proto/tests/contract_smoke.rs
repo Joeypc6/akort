@@ -668,3 +668,267 @@ fn checked_id_and_time_conversions() {
     assert!(akort_proto::timestamp_to_utc("at", &invalid).is_err());
     assert!(akort_proto::require_timestamp("at", None).is_err());
 }
+
+#[test]
+fn wave2_contract_extensions() {
+    assert_enum(
+        "RouteEventKind",
+        &[
+            "ROUTE_EVENT_KIND_PINNED",
+            "ROUTE_EVENT_KIND_ROLLOVER",
+            "ROUTE_EVENT_KIND_FAILBACK",
+            "ROUTE_EVENT_KIND_STOPPED",
+            "ROUTE_EVENT_KIND_RELEASED",
+            "ROUTE_EVENT_KIND_MANUAL_SWITCH",
+        ],
+    );
+    assert_enum(
+        "RouteApplyTiming",
+        &[
+            "ROUTE_APPLY_TIMING_NEXT_TURN",
+            "ROUTE_APPLY_TIMING_IMMEDIATE",
+        ],
+    );
+    let set_route = message("SetAgentRouteRequest");
+    assert_field(
+        &set_route,
+        "meta",
+        1,
+        Type::Message,
+        Some(".akort.v1.CommandMeta"),
+    );
+    assert_field(&set_route, "agent_id", 2, Type::String, None);
+    assert_field(
+        &set_route,
+        "target_route",
+        3,
+        Type::Message,
+        Some(".akort.v1.RouteTarget"),
+    );
+    assert_field(
+        &set_route,
+        "context_policy",
+        4,
+        Type::Enum,
+        Some(".akort.v1.ContextPolicy"),
+    );
+    assert!(field(&set_route, "context_policy").proto3_optional());
+    assert_field(
+        &set_route,
+        "apply_timing",
+        5,
+        Type::Enum,
+        Some(".akort.v1.RouteApplyTiming"),
+    );
+    assert!(field(&set_route, "apply_timing").proto3_optional());
+    assert_field(&set_route, "expected_generation", 6, Type::Uint64, None);
+    assert_field(&set_route, "target_account_key", 7, Type::String, None);
+    assert!(field(&set_route, "target_account_key").proto3_optional());
+
+    assert_enum(
+        "TranscriptSpeakerRole",
+        &[
+            "TRANSCRIPT_SPEAKER_OWNER",
+            "TRANSCRIPT_SPEAKER_COORDINATOR",
+            "TRANSCRIPT_SPEAKER_AGENT",
+            "TRANSCRIPT_SPEAKER_SYSTEM",
+        ],
+    );
+    assert_enum(
+        "HandoffReason",
+        &[
+            "HANDOFF_REASON_MANUAL",
+            "HANDOFF_REASON_QUOTA",
+            "HANDOFF_REASON_OUTAGE",
+            "HANDOFF_REASON_FAILBACK",
+        ],
+    );
+    assert_enum(
+        "CacheImpact",
+        &[
+            "CACHE_IMPACT_WARM",
+            "CACHE_IMPACT_PARTIAL",
+            "CACHE_IMPACT_COLD",
+        ],
+    );
+
+    let stats = message("HandoffSummaryStats");
+    assert_field(&stats, "turns_compacted", 1, Type::Uint64, None);
+    assert_field(&stats, "tokens_before", 2, Type::Uint64, None);
+    assert_field(&stats, "tokens_after", 3, Type::Uint64, None);
+    assert_field(&stats, "files_touched", 4, Type::Uint64, None);
+
+    let handoff = message("HandoffNotice");
+    assert_field(
+        &handoff,
+        "from_route",
+        1,
+        Type::Message,
+        Some(".akort.v1.RouteTarget"),
+    );
+    assert_field(
+        &handoff,
+        "to_route",
+        2,
+        Type::Message,
+        Some(".akort.v1.RouteTarget"),
+    );
+    assert_field(
+        &handoff,
+        "reason",
+        3,
+        Type::Enum,
+        Some(".akort.v1.HandoffReason"),
+    );
+    assert!(field(&handoff, "reason").proto3_optional());
+    assert_field(
+        &handoff,
+        "summary_stats",
+        4,
+        Type::Message,
+        Some(".akort.v1.HandoffSummaryStats"),
+    );
+    assert_field(
+        &handoff,
+        "cache_impact",
+        5,
+        Type::Enum,
+        Some(".akort.v1.CacheImpact"),
+    );
+    assert!(field(&handoff, "cache_impact").proto3_optional());
+    assert_field(&handoff, "from_account_key", 6, Type::String, None);
+    assert_field(&handoff, "to_account_key", 7, Type::String, None);
+    assert_field(
+        &handoff,
+        "context_policy",
+        8,
+        Type::Enum,
+        Some(".akort.v1.ContextPolicy"),
+    );
+    assert!(field(&handoff, "context_policy").proto3_optional());
+    assert_field(&handoff, "pin_generation", 9, Type::Uint64, None);
+
+    let text_seg = message("TextSegment");
+    assert_field(
+        &text_seg,
+        "author_role",
+        4,
+        Type::Enum,
+        Some(".akort.v1.TranscriptSpeakerRole"),
+    );
+    assert!(field(&text_seg, "author_role").proto3_optional());
+    assert_field(&text_seg, "author_label", 5, Type::String, None);
+    assert!(field(&text_seg, "author_label").proto3_optional());
+
+    let transcript = message("TranscriptItem");
+    assert_field(
+        &transcript,
+        "handoff",
+        13,
+        Type::Message,
+        Some(".akort.v1.HandoffNotice"),
+    );
+
+    let queue_item = message("QueueItem");
+    assert_field(&queue_item, "text_preview", 8, Type::String, None);
+
+    let approval = message("ApprovalBody");
+    assert_field(&approval, "command_preview", 4, Type::String, None);
+    assert!(field(&approval, "command_preview").proto3_optional());
+    assert_field(&approval, "payload_preview", 5, Type::String, None);
+    assert!(field(&approval, "payload_preview").proto3_optional());
+
+    let failed_ci = message("FailedCiBody");
+    assert_field(&failed_ci, "location", 5, Type::String, None);
+    assert!(field(&failed_ci, "location").proto3_optional());
+    assert_field(&failed_ci, "excerpt", 6, Type::String, None);
+    assert!(field(&failed_ci, "excerpt").proto3_optional());
+
+    let owner_req = message("OwnerRequest");
+    assert_field(&owner_req, "source_mission_id", 13, Type::String, None);
+    assert!(field(&owner_req, "source_mission_id").proto3_optional());
+    assert_field(&owner_req, "source_mission_title", 14, Type::String, None);
+    assert!(field(&owner_req, "source_mission_title").proto3_optional());
+    assert_field(&owner_req, "source_agent_title", 15, Type::String, None);
+    assert!(field(&owner_req, "source_agent_title").proto3_optional());
+    assert_field(&owner_req, "source_agent_role", 16, Type::String, None);
+    assert!(field(&owner_req, "source_agent_role").proto3_optional());
+
+    let create_mission = message("CreateMissionRequest");
+    assert_field(&create_mission, "title", 7, Type::String, None);
+    assert!(field(&create_mission, "title").proto3_optional());
+    assert_field(
+        &create_mission,
+        "initial_route",
+        8,
+        Type::Message,
+        Some(".akort.v1.RouteTarget"),
+    );
+
+    let plan_node = message("PlanNode");
+    assert_field(&plan_node, "title", 15, Type::String, None);
+    assert!(field(&plan_node, "title").proto3_optional());
+
+    let pr = message("PullRequest");
+    assert_field(&pr, "watched", 13, Type::Bool, None);
+    assert_field(&pr, "approved_head_sha", 14, Type::String, None);
+    assert!(field(&pr, "approved_head_sha").proto3_optional());
+
+    let event = message("Event");
+    assert_field(&event, "edge", 20, Type::Message, Some(".akort.v1.Edge"));
+    assert_field(
+        &event,
+        "quota_window",
+        21,
+        Type::Message,
+        Some(".akort.v1.QuotaWindow"),
+    );
+    assert_field(
+        &event,
+        "connection_route",
+        22,
+        Type::Message,
+        Some(".akort.v1.ConnectionRoute"),
+    );
+    assert_field(
+        &event,
+        "pull_request",
+        23,
+        Type::Message,
+        Some(".akort.v1.PullRequest"),
+    );
+}
+
+#[test]
+fn validate_outage_failover_secs_enforces_floor() {
+    assert_eq!(akort_proto::MIN_OUTAGE_FAILOVER_SECS, 45);
+    assert_eq!(akort_proto::MAX_OUTAGE_FAILOVER_SECS, 86_400);
+    assert_eq!(akort_proto::validate_outage_failover_secs(None), Ok(()));
+    assert!(akort_proto::validate_outage_failover_secs(Some(0)).is_err());
+    assert!(akort_proto::validate_outage_failover_secs(Some(44)).is_err());
+    assert_eq!(akort_proto::validate_outage_failover_secs(Some(45)), Ok(()));
+    assert_eq!(
+        akort_proto::validate_outage_failover_secs(Some(300)),
+        Ok(())
+    );
+    assert_eq!(
+        akort_proto::validate_outage_failover_secs(Some(akort_proto::MAX_OUTAGE_FAILOVER_SECS)),
+        Ok(())
+    );
+    assert_eq!(
+        akort_proto::validate_outage_failover_secs(Some(akort_proto::MAX_OUTAGE_FAILOVER_SECS + 1)),
+        Err(ConversionError::AboveMaximum {
+            field: "on_provider_outage_after_secs",
+            value: akort_proto::MAX_OUTAGE_FAILOVER_SECS + 1,
+            max: akort_proto::MAX_OUTAGE_FAILOVER_SECS,
+        })
+    );
+    assert_eq!(
+        akort_proto::validate_outage_failover_secs(Some(u64::MAX)),
+        Err(ConversionError::AboveMaximum {
+            field: "on_provider_outage_after_secs",
+            value: u64::MAX,
+            max: akort_proto::MAX_OUTAGE_FAILOVER_SECS,
+        })
+    );
+}

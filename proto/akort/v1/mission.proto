@@ -3,6 +3,8 @@ syntax = "proto3";
 package akort.v1;
 
 import "akort/v1/common.proto";
+import "akort/v1/routing.proto";
+import "akort/v1/tree.proto";
 import "google/protobuf/timestamp.proto";
 
 service MissionService {
@@ -215,10 +217,51 @@ message Wave {
   Receipt wake_receipt = 8;
 }
 
+enum TranscriptSpeakerRole {
+  TRANSCRIPT_SPEAKER_OWNER = 0;
+  TRANSCRIPT_SPEAKER_COORDINATOR = 1;
+  TRANSCRIPT_SPEAKER_AGENT = 2;
+  TRANSCRIPT_SPEAKER_SYSTEM = 3;
+}
+
+enum HandoffReason {
+  HANDOFF_REASON_MANUAL = 0;
+  HANDOFF_REASON_QUOTA = 1;
+  HANDOFF_REASON_OUTAGE = 2;
+  HANDOFF_REASON_FAILBACK = 3;
+}
+
+enum CacheImpact {
+  CACHE_IMPACT_WARM = 0;
+  CACHE_IMPACT_PARTIAL = 1;
+  CACHE_IMPACT_COLD = 2;
+}
+
+message HandoffSummaryStats {
+  uint64 turns_compacted = 1;
+  uint64 tokens_before = 2;
+  uint64 tokens_after = 3;
+  uint64 files_touched = 4;
+}
+
+message HandoffNotice {
+  RouteTarget from_route = 1;
+  RouteTarget to_route = 2;
+  optional HandoffReason reason = 3;
+  HandoffSummaryStats summary_stats = 4;
+  optional CacheImpact cache_impact = 5;
+  string from_account_key = 6;
+  string to_account_key = 7;
+  optional ContextPolicy context_policy = 8;
+  uint64 pin_generation = 9;
+}
+
 message TextSegment {
   string author_id = 1;
   string text = 2;
   Ref continuation_ref = 3;
+  optional TranscriptSpeakerRole author_role = 4;
+  optional string author_label = 5;
 }
 
 message ToolSummary {
@@ -258,6 +301,7 @@ message TranscriptItem {
     ApprovalNotice approval = 10;
     MarkerNotice marker = 11;
     Ref evidence = 12;
+    HandoffNotice handoff = 13;
   }
 }
 
@@ -278,6 +322,7 @@ message QueueItem {
   string origin_device = 5;
   bool held = 6;
   optional string claim_id = 7;
+  string text_preview = 8;
 }
 
 message StageCheck {
@@ -327,6 +372,8 @@ message ApprovalBody {
   optional ApprovalKind kind = 1;
   string summary = 2;
   Ref detail_ref = 3;
+  optional string command_preview = 4;
+  optional string payload_preview = 5;
 }
 
 message FailedCiBody {
@@ -334,6 +381,8 @@ message FailedCiBody {
   string check_name = 2;
   string head_sha = 3;
   Ref log_ref = 4;
+  optional string location = 5;
+  optional string excerpt = 6;
 }
 
 message RequestAnswer {
@@ -366,6 +415,10 @@ message OwnerRequest {
     FailedCiBody failed_ci = 11;
   }
   RequestResolution resolution = 12;
+  optional string source_mission_id = 13;
+  optional string source_mission_title = 14;
+  optional string source_agent_title = 15;
+  optional string source_agent_role = 16;
 }
 
 message Blocker {
@@ -569,6 +622,8 @@ message CreateMissionRequest {
   optional RuntimeMode runtime_mode = 4;
   optional InteractionMode interaction_mode = 5;
   optional WorktreePolicy worktree_policy = 6;
+  optional string title = 7;
+  RouteTarget initial_route = 8;
 }
 
 message ArchiveMissionRequest {

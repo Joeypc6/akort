@@ -518,7 +518,7 @@ async fn cursor_pagination_covers_every_collection() {
             &r.r#ref
         ))
         .len(),
-        1
+        6
     );
     assert_eq!(
         walk!(
@@ -531,7 +531,7 @@ async fn cursor_pagination_covers_every_collection() {
             |r| r.key.clone()
         )
         .len(),
-        8
+        9
     );
     assert_eq!(
         walk!(c, list_policies, v1::ListPoliciesRequest::default(), |r| {
@@ -836,12 +836,17 @@ async fn atlas_fixture_matches_the_reviewed_scene() {
         .await
         .unwrap()
         .rows;
-    let u = &usage[0];
-    let total_tokens = u.input_tokens + u.cached_tokens + u.output_tokens;
+    assert_eq!(usage.len(), 6);
+    assert!(usage.iter().any(|u| rid(&u.r#ref) == "usage-coordinator"));
+    let total_input: u64 = usage.iter().map(|u| u.input_tokens).sum();
+    let total_cached: u64 = usage.iter().map(|u| u.cached_tokens).sum();
+    let total_output: u64 = usage.iter().map(|u| u.output_tokens).sum();
+    let total_cost: u64 = usage.iter().filter_map(|u| u.cost_micros).sum();
+    let total_tokens = total_input + total_cached + total_output;
     assert_eq!(total_tokens, 1_240_000);
     assert_eq!(
-        (u.cached_tokens * 100 / total_tokens, u.cost_micros),
-        (86, Some(8_420_000))
+        (total_cached * 100 / total_tokens, total_cost),
+        (86, 8_420_000)
     );
 
     let requests = c
@@ -909,7 +914,8 @@ async fn atlas_fixture_matches_the_reviewed_scene() {
             S::Partial,
             S::Supported,
             S::Unavailable,
-            S::Partial
+            S::Partial,
+            S::Supported
         ]
     );
     let gpu = account(&c, ACCOUNT_STUDIO_GPU).await;
@@ -2387,7 +2393,7 @@ async fn handoff_requires_the_next_fence() {
     );
     let paused = c
         .pause_tree(v1::PauseTreeRequest {
-            meta: meta(mission_target(), 0),
+            meta: meta(mission_target(), 1),
         })
         .await
         .unwrap();
@@ -2432,16 +2438,29 @@ async fn handoff_requires_the_next_fence() {
         v1::ReceiptPhase::Accepted
     );
 
+    let mission_rev = c
+        .list_missions(v1::ListMissionsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|m| rid(&m.r#ref) == MISSION_LIVE)
+        .unwrap()
+        .r#ref
+        .unwrap()
+        .revision;
     let resumed = c
         .resume_tree(v1::ResumeTreeRequest {
-            meta: meta(mission_target(), 0),
+            meta: meta(mission_target(), mission_rev),
         })
         .await
         .unwrap();
     assert_eq!(phase(&resumed), v1::ReceiptPhase::Completed);
     let paused_return = c
         .pause_tree(v1::PauseTreeRequest {
-            meta: meta(mission_target(), 0),
+            meta: meta(mission_target(), resumed.revision),
         })
         .await
         .unwrap();
@@ -2585,7 +2604,7 @@ async fn idempotency_is_checked_before_revision() {
                 mission_id: Some(MISSION_LIVE.into()),
                 ..target()
             },
-            0,
+            1,
         ),
     };
     let first = c.pause_tree(request.clone()).await.unwrap();
@@ -2629,7 +2648,7 @@ async fn pause_tree_waits_for_every_participating_machine() {
                     mission_id: Some(MISSION_LIVE.into()),
                     ..target()
                 },
-                0,
+                1,
             ),
         })
         .await
@@ -2659,4 +2678,607 @@ async fn pause_tree_waits_for_every_participating_machine() {
     )
     .await;
     assert_eq!(phase_of().await, Some(v1::PausePhase::Paused as i32));
+}
+
+#[tokio::test]
+async fn low_memory_capability_and_fixture_enrichments_are_populated() {
+    let (c, controls) = shadow();
+    use v1::CapabilitySupport as S;
+    let low_mem = |harness: &'static str| {
+        let c = c.clone();
+        async move {
+            let caps = c
+                .list_capabilities(v1::ListCapabilitiesRequest {
+                    window: window(16, ""),
+                    harness_key: harness.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .rows;
+            assert_eq!(caps.len(), 9);
+            let cap = caps
+                .into_iter()
+                .find(|cap| cap.key == "low_memory")
+                .expect("low_memory column");
+            (S::try_from(cap.support.unwrap()).unwrap(), cap.reason)
+        }
+    };
+    let (claude_s, claude_r) = low_mem(HARNESS_CLAUDE).await;
+    assert_eq!(claude_s, S::Unavailable);
+    assert!(claude_r.contains("Bun/Node CLI process"));
+    let (codex_s, codex_r) = low_mem(HARNESS_CODEX).await;
+    assert_eq!(codex_s, S::Supported);
+    assert!(codex_r.contains("codex app-server"));
+    let (oc_s, oc_r) = low_mem(HARNESS_OPENCODE).await;
+    assert_eq!(oc_s, S::Supported);
+    assert!(oc_r.contains("opencode serve"));
+    let (ag_s, ag_r) = low_mem(HARNESS_ANTIGRAVITY).await;
+    assert_eq!(ag_s, S::Supported);
+    assert!(ag_r.contains("ACP server"));
+    let (local_s, local_r) = low_mem(HARNESS_LOCAL_V1).await;
+    assert_eq!(local_s, S::Supported);
+    assert!(local_r.contains("Direct Rust HTTP streaming"));
+    let (acp_s, acp_r) = low_mem("lab-runner").await;
+    assert_eq!(acp_s, S::Partial);
+    assert!(acp_r.contains("custom ACP binary"));
+
+    let mut map_w = window(50, "").unwrap();
+    map_w.target.as_mut().unwrap().thread_id = Some(THREAD_MAP_VIEW.into());
+    let map_items = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(map_w),
+        })
+        .await
+        .unwrap()
+        .rows;
+    let handoff = map_items
+        .iter()
+        .find_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Handoff(h)) => Some(h),
+            _ => None,
+        })
+        .expect("seeded handoff on thread-map-view");
+    assert_eq!(handoff.from_account_key, ACCOUNT_CODEX_STUDIO);
+    assert_eq!(handoff.to_account_key, ACCOUNT_NORTH);
+    assert_eq!(handoff.reason, Some(v1::HandoffReason::Quota as i32));
+    assert_eq!(handoff.cache_impact, Some(v1::CacheImpact::Partial as i32));
+
+    let text_item = map_items
+        .iter()
+        .find_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Text(t)) => Some(t),
+            _ => None,
+        })
+        .expect("seeded text item");
+    assert_eq!(
+        text_item.author_role,
+        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator as i32)
+    );
+    assert_eq!(text_item.author_label.as_deref(), Some("Coordinator"));
+
+    let queue = c
+        .list_queue(v1::ListQueueRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert!(queue.iter().all(|q| !q.text_preview.is_empty()));
+
+    let nodes = c
+        .list_nodes(v1::ListNodesRequest {
+            window: window(20, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert!(
+        nodes
+            .iter()
+            .all(|n| n.title.as_deref().is_some_and(|t| !t.is_empty()))
+    );
+
+    inject(&controls, ScenarioInput::BeaconCiFailed).await;
+    let requests = c
+        .list_requests(v1::ListRequestsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows;
+    for req in &requests {
+        assert!(req.source_mission_id.is_some());
+        assert!(req.source_mission_title.is_some());
+        assert!(req.source_agent_title.is_some());
+        assert!(req.source_agent_role.is_some());
+    }
+    let approval = requests
+        .iter()
+        .find(|r| rid(&r.r#ref) == REQUEST_SNAPSHOTS)
+        .unwrap();
+    let Some(v1::owner_request::Body::Approval(app_body)) = &approval.body else {
+        panic!("approval body");
+    };
+    assert!(app_body.command_preview.is_some());
+    assert!(app_body.payload_preview.is_some());
+    let ci = requests
+        .iter()
+        .find(|r| rid(&r.r#ref) == REQUEST_BEACON_CI)
+        .unwrap();
+    let Some(v1::owner_request::Body::FailedCi(ci_body)) = &ci.body else {
+        panic!("failed ci body");
+    };
+    assert_eq!(ci_body.location.as_deref(), Some("src/export.rs:216"));
+    assert!(ci_body.excerpt.as_deref().is_some_and(|e| !e.is_empty()));
+}
+
+#[tokio::test]
+async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
+    let (c, controls) = shadow();
+    let claude = v1::RouteTarget {
+        environment_id: ENV_LOCAL.into(),
+        harness_key: HARNESS_CLAUDE.into(),
+        model_key: MODEL_CLAUDE_OPUS.into(),
+        pool_key: POOL_CLAUDE.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+    let stale = c
+        .set_agent_route(v1::SetAgentRouteRequest {
+            meta: meta(target(), 0),
+            agent_id: AGENT_MAP_VIEW.into(),
+            target_route: Some(claude.clone()),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+            expected_generation: 1,
+            target_account_key: Some(ACCOUNT_CLAUDE_MAX.into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(issue_code(&stale), Some(v1::IssueCode::RevisionConflict));
+    assert_eq!(stale.revision, 2);
+
+    // NextTurn on Running agent defers until TurnBoundary.
+    let deferred = c
+        .set_agent_route(v1::SetAgentRouteRequest {
+            meta: meta(target(), 0),
+            agent_id: AGENT_MAP_VIEW.into(),
+            target_route: Some(claude.clone()),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+            expected_generation: 2,
+            target_account_key: Some(ACCOUNT_CLAUDE_MAX.into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&deferred), v1::ReceiptPhase::Accepted);
+    assert_eq!(deferred.revision, 2);
+    assert_eq!(pin(&c, AGENT_MAP_VIEW).await.unwrap().generation, 2);
+
+    inject(
+        &controls,
+        ScenarioInput::TurnBoundary {
+            agent_id: AGENT_MAP_VIEW.into(),
+        },
+    )
+    .await;
+    let moved = pin(&c, AGENT_MAP_VIEW).await.unwrap();
+    assert_eq!(moved.generation, 3);
+    assert_eq!(moved.account_key, ACCOUNT_CLAUDE_MAX);
+
+    // Immediate switch on same model + account + Keep => Warm cache impact.
+    let warm = c
+        .set_agent_route(v1::SetAgentRouteRequest {
+            meta: meta(target(), 0),
+            agent_id: AGENT_MAP_VIEW.into(),
+            target_route: Some(claude.clone()),
+            context_policy: Some(v1::ContextPolicy::Keep as i32),
+            apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+            expected_generation: 3,
+            target_account_key: Some(ACCOUNT_CLAUDE_MAX.into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&warm), v1::ReceiptPhase::Completed);
+    assert_eq!(warm.revision, 4);
+
+    let mut map_w = window(50, "").unwrap();
+    map_w.target.as_mut().unwrap().thread_id = Some(THREAD_MAP_VIEW.into());
+    let handoffs: Vec<v1::HandoffNotice> = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(map_w),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|item| match item.body {
+            Some(v1::transcript_item::Body::Handoff(h)) => Some(h),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        handoffs.iter().any(|h| {
+            h.reason == Some(v1::HandoffReason::Manual as i32)
+                && h.cache_impact == Some(v1::CacheImpact::Cold as i32)
+                && h.pin_generation == 3
+        }),
+        "cross-harness switch emits Cold Manual handoff"
+    );
+    assert!(
+        handoffs.iter().any(|h| {
+            h.reason == Some(v1::HandoffReason::Manual as i32)
+                && h.cache_impact == Some(v1::CacheImpact::Warm as i32)
+                && h.pin_generation == 4
+        }),
+        "same model+account Keep emits Warm Manual handoff"
+    );
+
+    // Outage + Failback handoffs via policy >= 45s.
+    let too_short = c
+        .set_fallback_policy(v1::SetFallbackPolicyRequest {
+            meta: meta(target(), 1),
+            policy: Some(v1::FallbackPolicy {
+                r#ref: Some(v1::Ref {
+                    kind: "policy".into(),
+                    id: POLICY_CODEX_POOL.into(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.into(),
+                }),
+                scope: Some(v1::fallback_policy::Scope::PoolKey(POOL_CODEX_ATLAS.into())),
+                primary: Some(v1::RouteTarget {
+                    environment_id: ENV_LOCAL.into(),
+                    harness_key: HARNESS_CODEX.into(),
+                    model_key: MODEL_GPT5.into(),
+                    pool_key: POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                trigger: Some(v1::FallbackTrigger {
+                    on_macro_quota: true,
+                    on_provider_outage_after_secs: Some(30),
+                    on_model_error: false,
+                    on_offline_use_local: false,
+                }),
+                failback: Some(v1::FailbackPolicy::FailbackNextTurn as i32),
+                ..Default::default()
+            }),
+            entries_ref: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(issue_code(&too_short), Some(v1::IssueCode::InvalidArgument));
+
+    let valid_policy = c
+        .set_fallback_policy(v1::SetFallbackPolicyRequest {
+            meta: meta(target(), 1),
+            policy: Some(v1::FallbackPolicy {
+                r#ref: Some(v1::Ref {
+                    kind: "policy".into(),
+                    id: POLICY_CODEX_POOL.into(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.into(),
+                }),
+                scope: Some(v1::fallback_policy::Scope::PoolKey(POOL_CODEX_ATLAS.into())),
+                primary: Some(v1::RouteTarget {
+                    environment_id: ENV_LOCAL.into(),
+                    harness_key: HARNESS_CODEX.into(),
+                    model_key: MODEL_GPT5.into(),
+                    pool_key: POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                trigger: Some(v1::FallbackTrigger {
+                    on_macro_quota: true,
+                    on_provider_outage_after_secs: Some(45),
+                    on_model_error: false,
+                    on_offline_use_local: false,
+                }),
+                failback: Some(v1::FailbackPolicy::FailbackNextTurn as i32),
+                ..Default::default()
+            }),
+            entries_ref: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&valid_policy), v1::ReceiptPhase::Completed);
+
+    inject(
+        &controls,
+        ScenarioInput::ProviderOutage {
+            account_key: ACCOUNT_NORTH.into(),
+        },
+    )
+    .await;
+    inject(&controls, ScenarioInput::AdvanceClock { seconds: 44 }).await;
+    assert_eq!(
+        pin(&c, AGENT_EVENTS).await.unwrap().account_key,
+        ACCOUNT_NORTH
+    );
+    inject(&controls, ScenarioInput::AdvanceClock { seconds: 1 }).await;
+    assert_eq!(
+        pin(&c, AGENT_EVENTS).await.unwrap().account_key,
+        ACCOUNT_CODEX_TEAM
+    );
+
+    inject(
+        &controls,
+        ScenarioInput::ProviderRecovered {
+            account_key: ACCOUNT_NORTH.into(),
+        },
+    )
+    .await;
+    inject(
+        &controls,
+        ScenarioInput::TurnBoundary {
+            agent_id: AGENT_EVENTS.into(),
+        },
+    )
+    .await;
+    assert_eq!(
+        pin(&c, AGENT_EVENTS).await.unwrap().account_key,
+        ACCOUNT_NORTH
+    );
+
+    let mut ev_w = window(50, "").unwrap();
+    ev_w.target.as_mut().unwrap().thread_id = Some("thread-events".into());
+    let ev_handoffs: Vec<v1::HandoffReason> = c
+        .list_transcript(v1::ListTranscriptRequest { window: Some(ev_w) })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .filter_map(|item| match item.body {
+            Some(v1::transcript_item::Body::Handoff(h)) => {
+                h.reason.and_then(|r| v1::HandoffReason::try_from(r).ok())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(ev_handoffs.contains(&v1::HandoffReason::Outage));
+    assert!(ev_handoffs.contains(&v1::HandoffReason::Failback));
+}
+
+#[tokio::test]
+async fn live_ui_commands_execute_without_stubs() {
+    let (c, _controls) = shadow();
+
+    // CreateMission
+    let created = c
+        .create_mission(v1::CreateMissionRequest {
+            meta: meta(
+                v1::Target {
+                    project_id: Some(PROJECT_ATLAS.into()),
+                    ..target()
+                },
+                0,
+            ),
+            goal: "Ship live telemetry alerts".into(),
+            stages_ref: None,
+            runtime_mode: Some(v1::RuntimeMode::ApprovalRequired as i32),
+            interaction_mode: Some(v1::InteractionMode::Default as i32),
+            worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+            title: Some("Telemetry alerts".into()),
+            initial_route: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&created), v1::ReceiptPhase::Completed);
+    assert_eq!(created.revision, 1);
+    let new_mission_id = rid(&created.result);
+    let new_mission = c
+        .list_missions(v1::ListMissionsRequest {
+            window: window(20, ""),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|m| rid(&m.r#ref) == new_mission_id)
+        .expect("created mission present");
+    assert_eq!(new_mission.title, "Telemetry alerts");
+    assert_eq!(new_mission.counts.unwrap().running, 1);
+
+    // StopAgent + ResumeAgent + RestartAgent
+    let stop_turn = c
+        .list_subtree(v1::ListSubtreeRequest {
+            window: window(5, ""),
+            root_id: new_mission.root_id.clone(),
+            min_depth: 0,
+            max_depth: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(stop_turn.rows.len(), 1);
+    let root_target = v1::Target {
+        mission_id: Some(new_mission_id.clone()),
+        entity_id: Some(new_mission.root_id.clone()),
+        ..target()
+    };
+    let stopped = c
+        .stop_agent(v1::StopAgentRequest {
+            meta: meta(root_target.clone(), 0),
+            turn_id: format!("turn-{}-01", new_mission.root_id),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&stopped), v1::ReceiptPhase::Completed);
+
+    let resumed_agent = c
+        .resume_agent(v1::ResumeAgentRequest {
+            meta: meta(root_target.clone(), 0),
+            checkpoint_ref: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&resumed_agent), v1::ReceiptPhase::Accepted);
+    let root_after_resume = c
+        .list_subtree(v1::ListSubtreeRequest {
+            window: window(5, ""),
+            root_id: new_mission.root_id.clone(),
+            min_depth: 0,
+            max_depth: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(state(&root_after_resume.rows[0]), v1::AgentState::Running);
+
+    let restarted = c
+        .restart_agent(v1::RestartAgentRequest {
+            meta: meta(root_target.clone(), 0),
+            context_policy: Some(v1::ContextPolicy::Fresh as i32),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&restarted), v1::ReceiptPhase::Accepted);
+    let mut root_w = window(20, "").unwrap();
+    root_w.target.as_mut().unwrap().thread_id = Some(format!("thread-{}", new_mission.root_id));
+    let root_items = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(root_w),
+        })
+        .await
+        .unwrap()
+        .rows;
+    assert!(root_items.iter().any(|item| matches!(
+        &item.body,
+        Some(v1::transcript_item::Body::Marker(m)) if m.label == "restarted:fresh"
+    )));
+
+    // SetWatcher syncs watcher + linked agent
+    let disabled = c
+        .set_watcher(v1::SetWatcherRequest {
+            meta: meta(
+                v1::Target {
+                    entity_id: Some(AGENT_PR_WATCH.into()),
+                    ..target()
+                },
+                0,
+            ),
+            rule_ref: None,
+            action: Some(v1::WatcherAction::Disable as i32),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&disabled), v1::ReceiptPhase::Completed);
+    assert_eq!(
+        state(&agent(&c, AGENT_PR_WATCH).await),
+        v1::AgentState::Stopped
+    );
+
+    // WatchPr + ApprovePr
+    let watched = c
+        .watch_pr(v1::WatchPrRequest {
+            meta: meta(
+                v1::Target {
+                    entity_id: Some(PR_248.into()),
+                    ..target()
+                },
+                0,
+            ),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&watched), v1::ReceiptPhase::Completed);
+    let pr = c
+        .list_prs(v1::ListPrsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|p| rid(&p.r#ref) == PR_248)
+        .unwrap();
+    assert!(pr.watched);
+
+    let bad_approve = c
+        .approve_pr(v1::ApprovePrRequest {
+            meta: meta(
+                v1::Target {
+                    entity_id: Some(PR_248.into()),
+                    ..target()
+                },
+                0,
+            ),
+            head_sha: "wrong-sha".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        issue_code(&bad_approve),
+        Some(v1::IssueCode::RevisionConflict)
+    );
+    let approved = c
+        .approve_pr(v1::ApprovePrRequest {
+            meta: meta(
+                v1::Target {
+                    entity_id: Some(PR_248.into()),
+                    ..target()
+                },
+                0,
+            ),
+            head_sha: HEAD_248.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&approved), v1::ReceiptPhase::Completed);
+    let pr = c
+        .list_prs(v1::ListPrsRequest {
+            window: window(10, ""),
+        })
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|p| rid(&p.r#ref) == PR_248)
+        .unwrap();
+    assert_eq!(pr.approved_head_sha.as_deref(), Some(HEAD_248));
+
+    // RunReady launches ready nodes
+    let run_ready = c
+        .run_ready(v1::RunReadyRequest {
+            meta: meta(
+                v1::Target {
+                    mission_id: Some(MISSION_LIVE.into()),
+                    ..target()
+                },
+                0,
+            ),
+            selection_ref: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&run_ready), v1::ReceiptPhase::Accepted);
+    assert!(run_ready.revision >= 1);
+
+    // ConnectAccount registers a new account in pool
+    let connected = c
+        .connect_account(v1::ConnectAccountRequest {
+            meta: meta(
+                v1::Target {
+                    entity_id: Some(POOL_CODEX_ATLAS.into()),
+                    ..target()
+                },
+                0,
+            ),
+            host_profile_ref: Some(v1::Ref {
+                kind: HARNESS_CODEX.into(),
+                id: "codex-east".into(),
+                revision: 0,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(phase(&connected), v1::ReceiptPhase::Completed);
+    let east = account(&c, "codex-east").await;
+    assert_eq!(
+        east.status,
+        Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+    );
+    assert_eq!(east.health, Some(v1::AccountHealth::Unknown as i32));
+    assert!(east.measured_at.is_none());
 }

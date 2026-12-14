@@ -436,10 +436,12 @@ service! {
         list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse |s, r| [format!("pr_checks:{}", r.pr_id)] {
             by::<v1::PrCheck>(s, |check| r.pr_id.is_empty() || check.pr_id == r.pr_id)
         };
+        list_threads(ListThreadsRequest) -> ListThreadsResponse |s, r| [format!("threads:{}", r.pr_id)] {
+            by::<v1::ReviewThread>(s, |thread| r.pr_id.is_empty() || thread.pr_id == r.pr_id)
+        };
     }
     owned {
         list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse |_s, r, _env| [format!("guide:{}", r.pr_id)] empty::<v1::GuideEntry>();
-        list_threads(ListThreadsRequest) -> ListThreadsResponse |_s, r, _env| [format!("threads:{}", r.pr_id)] empty::<v1::ReviewThread>();
         list_changes(ListChangesRequest) -> ListChangesResponse |_s, r, _env| [format!("changes:{}", r.pr_id)] empty::<v1::ChangedFile>();
         list_hunks(ListHunksRequest) -> ListHunksResponse |_s, r, _env| [format!("hunks:{}", r.file_id)] empty::<v1::Hunk>();
     }
@@ -457,6 +459,7 @@ service! {
         update_role(UpdateRoleRequest);
         set_mcp_server(SetMcpServerRequest);
         set_account_status(SetAccountStatusRequest);
+        set_agent_route(SetAgentRouteRequest);
     }
     lists {
         list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse |s, _r| ["harnesses".into()] {
@@ -505,6 +508,7 @@ service! {
             by::<v1::RouteEvent>(s, |event| r.agent_id.as_ref().is_none_or(|agent| &event.agent_id == agent))
         };
         list_roles(ListRolesRequest) -> ListRolesResponse |s, _r| ["roles".into()] all::<v1::Role>(s);
+        list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse |s, _r| ["mcp_servers".into()] all::<v1::McpServer>(s);
     }
     owned {
         list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse |s, r, _env| [format!("capabilities:{}:{}", r.harness_key, opt(&r.model_key))] {
@@ -513,7 +517,6 @@ service! {
                 .map(|capability| (capability.key.clone(), capability))
                 .collect::<Vec<_>>()
         };
-        list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse |_s, _r, _env| ["mcp_servers".into()] empty::<v1::McpServer>();
     }
     custom {}
 }
@@ -685,4 +688,30 @@ impl AkortDaemon {
             remaining_unresolved: remaining,
         })
     }
+}
+
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    daemon: Arc<AkortDaemon>,
+) -> Result<(), crate::DaemonError> {
+    serve_with_shutdown(listener, daemon, std::future::pending()).await
+}
+
+pub async fn serve_with_shutdown(
+    listener: tokio::net::TcpListener,
+    daemon: Arc<AkortDaemon>,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<(), crate::DaemonError> {
+    daemon.check_plaintext_listener(listener.local_addr()?)?;
+    let scoped_worker = daemon.try_spawn_configured_outbox_worker();
+    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+    let served = crate::router(daemon)
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await;
+    if let Some((stop_tx, handle)) = scoped_worker {
+        stop_tx.send_replace(true);
+        let _ = handle.await;
+    }
+    served?;
+    Ok(())
 }

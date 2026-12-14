@@ -100,10 +100,42 @@ pub(crate) fn link_environment(tx: &mut Tx, request: &v1::LinkEnvironmentRequest
             ..Default::default()
         });
     environment.route_ref = Some(route_ref);
+    environment.stale_since = None;
+    environment.last_contact = Some(ts(tx.now));
     let rev = bump(&mut environment.r#ref);
     let result = environment.r#ref.clone();
     tx.put(environment);
+    crate::mission::reconcile_pause_pending(tx);
     Ok(Accepted::completed(rev, result))
+}
+
+pub(crate) fn mark_host_unreachable(
+    tx: &mut Tx,
+    environment_id: &str,
+) -> Result<v1::Environment, crate::error::Rejection> {
+    let mut env = tx
+        .get::<v1::Environment>(environment_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    env.stale_since = Some(ts(tx.now));
+    bump(&mut env.r#ref);
+    tx.put(env.clone());
+    Ok(env)
+}
+
+pub(crate) fn mark_host_reachable(
+    tx: &mut Tx,
+    environment_id: &str,
+) -> Result<Vec<v1::Mission>, crate::error::Rejection> {
+    let mut env = tx
+        .get::<v1::Environment>(environment_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    env.stale_since = None;
+    env.last_contact = Some(ts(tx.now));
+    bump(&mut env.r#ref);
+    tx.put(env);
+    Ok(crate::mission::reconcile_pause_pending(tx))
 }
 
 pub(crate) fn unlink_environment(tx: &mut Tx, request: &v1::UnlinkEnvironmentRequest) -> Decision {

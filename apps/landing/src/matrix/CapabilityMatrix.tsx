@@ -155,6 +155,7 @@ export function CapabilityMatrix({ state, dispatch }: CapabilityMatrixProps) {
                       type="button"
                       className={`matrix-card-cell mono${isSelected ? " is-selected" : ""}`}
                       aria-pressed={isSelected}
+                      title={cell.reason}
                       onClick={() =>
                         dispatch({ type: "select_matrix_cell", rowId: row.id, key })
                       }
@@ -212,6 +213,7 @@ export function CapabilityMatrix({ state, dispatch }: CapabilityMatrixProps) {
                           className={`cap-btn support-${cell.support}${isSelected ? " is-selected" : ""}`}
                           aria-pressed={isSelected}
                           aria-label={`${row.label}, ${col.label}: ${meta.label}`}
+                          title={cell.reason}
                           onClick={() =>
                             dispatch({ type: "select_matrix_cell", rowId: row.id, key })
                           }

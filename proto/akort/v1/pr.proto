@@ -70,6 +70,8 @@ message PullRequest {
   uint64 unresolved_count = 10;
   optional MergeQueueState queue_state = 11;
   Ref gate_ref = 12;
+  bool watched = 13;
+  optional string approved_head_sha = 14;
 }
 
 message PrCheck {

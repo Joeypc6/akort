@@ -12,8 +12,12 @@ use crate::clock::ts;
 use crate::error::{
     DaemonError, gate_blocked, invalid, issue, not_found, revision_conflict, unsupported,
 };
-use crate::mission::{bump, enum_field, expect_revision, meta, required, revision, target};
-use crate::state::{DaemonState, NodeMeta, ref_id};
+use crate::mission::{
+    bump, enum_field, expect_revision, meta, mission_of_agent, pause_phase, refresh_mission,
+    required, revision, set_agent_state, target,
+};
+use crate::staging::{STAGED_BATCH_KIND, read_sealed};
+use crate::state::{DaemonState, NodeMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
 pub const MAX_GRANT_PATHS: usize = 512;
@@ -713,7 +717,7 @@ fn triage_gate(tx: &Tx, lane_id: &str) -> Result<(), crate::error::Rejection> {
 
 pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision {
     let node_id = node_target(&request.meta)?;
-    let node = live_node(tx, &node_id)?;
+    let mut node = live_node(tx, &node_id)?;
     expect_revision(&request.meta, node.revision)?;
     triage_gate(tx, &node_id)?;
     let prerequisites = prerequisite_blockers(tx.state(), tx.env, &node_id);
@@ -723,10 +727,149 @@ pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision 
             prerequisites.len() as u64,
         ));
     }
-    tx.internal().nodes.entry(node_id.clone()).or_default().done = true;
+    let node_meta = tx.internal().nodes.entry(node_id.clone()).or_default();
+    node_meta.done = true;
+    node_meta.running = false;
+    if node.kind == Some(PlanNodeKind::Decision as i32) && node.verdict.is_none() {
+        node.verdict = Some(Verdict::Approve as i32);
+    }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
     let rev = put_node(tx, node);
     Ok(Accepted::completed(rev, result))
+}
+
+fn try_decode_preconditions(bytes: &[u8]) -> Option<Vec<v1::NodeRevisionPrecondition>> {
+    let mut slice = bytes;
+    let mut rows = Vec::new();
+    while !slice.is_empty() {
+        let row = v1::NodeRevisionPrecondition::decode_length_delimited(&mut slice).ok()?;
+        if row.node_id.is_empty() || row.node_id.contains('\n') || row.node_id.contains('\r') {
+            return None;
+        }
+        rows.push(row);
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
+fn decode_run_selection(
+    tx: &Tx,
+    selection_ref: &v1::Ref,
+    consumer: &v1::Target,
+) -> Result<BTreeSet<String>, crate::error::Rejection> {
+    if selection_ref.kind == STAGED_BATCH_KIND {
+        let bytes = read_sealed(tx, selection_ref, v1::StagePurpose::RunSelection, consumer)?;
+        if let Some(preconditions) = try_decode_preconditions(&bytes) {
+            let mut ids = BTreeSet::new();
+            for item in preconditions {
+                if item.expected_revision != 0
+                    && let Some(node) = tx.get::<v1::PlanNode>(&item.node_id)
+                    && node.revision != item.expected_revision
+                {
+                    return Err(revision_conflict(node.revision).with_winner(tx.make_ref(
+                        "plan_nodes",
+                        &node.id,
+                        node.revision,
+                    )));
+                }
+                ids.insert(item.node_id);
+            }
+            return Ok(ids);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        return Ok(text
+            .lines()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect());
+    }
+    if selection_ref.id.is_empty() {
+        return Err(invalid());
+    }
+    Ok(BTreeSet::from([selection_ref.id.clone()]))
+}
+
+pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
+    let consumer = target(&request.meta)?.clone();
+    let mission_id = required(consumer.mission_id.as_ref())?;
+    let mission = tx
+        .get::<v1::Mission>(&mission_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if mission.archived || pause_phase(&mission) != v1::PausePhase::Live {
+        return Err(gate_blocked(
+            tx.make_ref("mission_paused", &mission_id, revision(&mission.r#ref)),
+            1,
+        ));
+    }
+    let filter_ids = match &request.selection_ref {
+        Some(selection_ref) => Some(decode_run_selection(tx, selection_ref, &consumer)?),
+        None => None,
+    };
+    let ready: Vec<v1::PlanNode> = tx
+        .rows::<v1::PlanNode>()
+        .values()
+        .filter(|node| {
+            let Some(node_meta) = tx.internal_ref().nodes.get(&node.id) else {
+                return false;
+            };
+            if node_meta.mission_id != mission_id || node_meta.done || node_meta.running {
+                return false;
+            }
+            if let Some(filter) = &filter_ids
+                && !filter.contains(&node.id)
+            {
+                return false;
+            }
+            let owner_running = !node.owner.is_empty()
+                && tx
+                    .get::<v1::Agent>(&node.owner)
+                    .is_some_and(|a| agent_state(a) == Some(v1::AgentState::Running));
+            if owner_running {
+                return false;
+            }
+            tx.rows::<v1::Edge>()
+                .values()
+                .filter(|edge| edge.dependent_id == node.id)
+                .all(|edge| {
+                    tx.get::<v1::PlanNode>(&edge.prerequisite_id)
+                        .is_none_or(|_| {
+                            tx.internal_ref()
+                                .nodes
+                                .get(&edge.prerequisite_id)
+                                .is_some_and(|meta| meta.done)
+                        })
+                })
+        })
+        .cloned()
+        .collect();
+    let launched_count = ready.len() as u64;
+    let mut woke_agent = false;
+    for node in ready {
+        let node_id = node.id.clone();
+        let owner = node.owner.clone();
+        tx.internal().nodes.entry(node_id).or_default().running = true;
+        put_node(tx, node);
+        if !owner.is_empty()
+            && tx.get::<v1::Agent>(&owner).is_some_and(|a| {
+                matches!(
+                    agent_state(a),
+                    Some(v1::AgentState::Queued | v1::AgentState::Waiting)
+                )
+            })
+        {
+            set_agent_state(tx, &owner, v1::AgentState::Running);
+            woke_agent = true;
+        }
+    }
+    if woke_agent {
+        refresh_mission(tx, &mission_id);
+    }
+    let mission_ref = tx
+        .get::<v1::Mission>(&mission_id)
+        .and_then(|m| m.r#ref.clone())
+        .or(mission.r#ref);
+    Ok(Accepted::intent(launched_count, mission_ref))
 }
 
 pub(crate) fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision {
@@ -842,6 +985,115 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
     let rev = bump(&mut pr.r#ref);
     let result = pr.r#ref.clone();
     tx.put(pr);
+    Ok(Accepted::completed(rev, result))
+}
+
+pub(crate) fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
+    let pr_id = required(target(&request.meta)?.entity_id.as_ref())?;
+    let mut pr = tx
+        .get::<v1::PullRequest>(&pr_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    pr.watched = request.enabled;
+    let rev = bump(&mut pr.r#ref);
+    let result = pr.r#ref.clone();
+    tx.put(pr);
+    let any_watched = tx.rows::<v1::PullRequest>().values().any(|p| p.watched);
+    if let Some(mut watcher) = tx.get::<v1::Watcher>("watcher-prs").cloned()
+        && watcher.enabled != any_watched
+    {
+        watcher.enabled = any_watched;
+        let agent_id = watcher.root_id.clone();
+        bump(&mut watcher.r#ref);
+        tx.put(watcher);
+        let next_state = if any_watched {
+            v1::AgentState::Waiting
+        } else {
+            v1::AgentState::Stopped
+        };
+        set_agent_state(tx, &agent_id, next_state);
+        if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
+            refresh_mission(tx, &mission_id);
+        }
+    }
+    Ok(Accepted::completed(rev, result))
+}
+
+pub(crate) fn approve_pr(tx: &mut Tx, request: &v1::ApprovePrRequest) -> Decision {
+    let pr_id = required(target(&request.meta)?.entity_id.as_ref())?;
+    let mut pr = tx
+        .get::<v1::PullRequest>(&pr_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if request.head_sha.is_empty() {
+        return Err(invalid());
+    }
+    if request.head_sha != pr.head_sha {
+        return Err(revision_conflict(revision(&pr.r#ref))
+            .with_winner(pr.r#ref.clone().unwrap_or_default()));
+    }
+    pr.approved_head_sha = Some(request.head_sha.clone());
+    let rev = bump(&mut pr.r#ref);
+    let result = pr.r#ref.clone();
+    tx.put(pr);
+    Ok(Accepted::completed(rev, result))
+}
+
+pub(crate) fn reply(tx: &mut Tx, request: &v1::ReplyRequest) -> Decision {
+    let consumer = target(&request.meta)?.clone();
+    let msg_ref = request.message_ref.as_ref().ok_or_else(invalid)?;
+    if msg_ref.id.is_empty() {
+        return Err(invalid());
+    }
+    if msg_ref.kind == STAGED_BATCH_KIND {
+        read_sealed(tx, msg_ref, v1::StagePurpose::MessageBody, &consumer)?;
+    }
+    if request.thread_id.is_empty() {
+        return Err(invalid());
+    }
+    let mut thread = tx
+        .get::<v1::ReviewThread>(&request.thread_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let pr_head = tx
+        .get::<v1::PullRequest>(&thread.pr_id)
+        .map(|pr| pr.head_sha.clone())
+        .ok_or_else(not_found)?;
+    if request.head_sha != pr_head {
+        return Err(issue(IssueCode::StaleTurn));
+    }
+    thread.comment_count += 1;
+    let rev = bump(&mut thread.r#ref);
+    let result = thread.r#ref.clone();
+    tx.put(thread);
+    Ok(Accepted::completed(rev, result))
+}
+
+pub(crate) fn resolve_thread(tx: &mut Tx, request: &v1::ResolveThreadRequest) -> Decision {
+    if request.thread_id.is_empty() {
+        return Err(invalid());
+    }
+    let mut thread = tx
+        .get::<v1::ReviewThread>(&request.thread_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let was_resolved = thread.resolved;
+    let pr_id = thread.pr_id.clone();
+    thread.resolved = request.resolved;
+    let rev = bump(&mut thread.r#ref);
+    let result = thread.r#ref.clone();
+    tx.put(thread);
+    if was_resolved != request.resolved
+        && let Some(mut pr) = tx.get::<v1::PullRequest>(&pr_id).cloned()
+    {
+        pr.unresolved_count = if request.resolved {
+            pr.unresolved_count.saturating_sub(1)
+        } else {
+            pr.unresolved_count + 1
+        };
+        bump(&mut pr.r#ref);
+        tx.put(pr);
+    }
     Ok(Accepted::completed(rev, result))
 }
 

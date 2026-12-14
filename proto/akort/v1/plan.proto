@@ -120,6 +120,7 @@ message PlanNode {
   uint64 review_count = 12;
   optional string review_slot_id = 13;
   Ref gate_ref = 14;
+  optional string title = 15;
 }
 
 message Edge {

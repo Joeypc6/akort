@@ -25,8 +25,9 @@ pub use outbox::{
 pub use search::parse_query;
 pub use shadow::{ScenarioInput, ShadowBackend, ShadowControls};
 pub use store::{
-    AkortStore, ConnectionState, INLINE_COMPACT_SELECTION, PendingCommand, PendingPhase,
-    PendingPreview, QueueEdit, QueueEntry, RecoveryBanner, StoreSnapshot,
+    AgentRouteState, AkortStore, ConnectionState, DelegationEfficiency, INLINE_COMPACT_SELECTION,
+    NeedsYouSource, PendingCommand, PendingPhase, PendingPreview, QueueEdit, QueueEntry,
+    RecoveryBanner, StoreSnapshot,
 };
 pub use sync::{
     Collection, InterestPhase, InterestSpec, InterestStatus, InterestTable, SyncAction,

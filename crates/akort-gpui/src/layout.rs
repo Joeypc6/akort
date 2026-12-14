@@ -1,6 +1,4 @@
-//! Pure window geometry: resolves the locked logical rectangles from window size, density and fold state.
-
-use crate::session::{DensityMode, PanelTab};
+//! Pure window geometry: resolves the locked logical rectangles from window size and fold state.
 
 pub const CHROME_H: f32 = 40.0;
 pub const JUMP_STRIP_H: f32 = 32.0;
@@ -20,6 +18,7 @@ pub const FOLDED_RAIL_W: f32 = 60.0;
 pub const FOLDED_COORDINATOR_W: f32 = 512.0;
 pub const MANAGEMENT_RAIL_W: f32 = 236.0;
 pub const MANAGEMENT_LIST_W: f32 = 280.0;
+pub const PORTRAIT_NARROW_MAX: f32 = 900.0;
 pub const LAPTOP_MIN: f32 = 1280.0;
 pub const EXPANDED_MIN: f32 = 1680.0;
 pub const WIDE_MIN: f32 = 2400.0;
@@ -73,9 +72,9 @@ impl Rect {
 /// Which locked width band resolved the geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutMode {
-    /// Below 1280px or taller than wide: panel above Coordinator, no rail.
+    /// Below 900px or taller than wide: panel above Coordinator, no rail.
     Portrait,
-    /// 1280..1679.
+    /// 900..1679.
     Laptop,
     /// 1680..2399, rail and Coordinator interpolated.
     Expanded,
@@ -142,16 +141,8 @@ pub fn portrait_fraction_from_pointer_y(y: f32, height: f32, grab_offset: f32) -
     clamp_portrait_fraction(clamped_top / h)
 }
 
-/// Tabs whose content needs width fold the rail automatically inside the laptop band.
-pub fn tab_folds_rail(tab: PanelTab) -> bool {
-    matches!(
-        tab,
-        PanelTab::Grid | PanelTab::Plan | PanelTab::Prs | PanelTab::Details
-    )
-}
-
 pub fn mode_for(width: f32, height: f32) -> LayoutMode {
-    if width < LAPTOP_MIN || height > width {
+    if height > width || width < PORTRAIT_NARROW_MAX {
         LayoutMode::Portrait
     } else if width < EXPANDED_MIN {
         LayoutMode::Laptop
@@ -162,13 +153,9 @@ pub fn mode_for(width: f32, height: f32) -> LayoutMode {
     }
 }
 
-/// Expanded rail and Coordinator widths for a landscape band.
-fn expanded_columns(mode: LayoutMode, width: f32, density: DensityMode) -> (f32, f32) {
+fn expanded_columns(mode: LayoutMode, width: f32) -> (f32, f32) {
     match mode {
-        LayoutMode::Laptop => match density {
-            DensityMode::Guided => (224.0, 566.0),
-            DensityMode::Dense => (212.0, 516.0),
-        },
+        LayoutMode::Laptop => (212.0, 516.0),
         LayoutMode::Expanded => {
             let t = ((width - EXPANDED_MIN) / (WIDE_MIN - EXPANDED_MIN)).clamp(0.0, 1.0);
             ((240.0 + 30.0 * t).round(), (700.0 + 80.0 * t).round())
@@ -180,17 +167,13 @@ fn expanded_columns(mode: LayoutMode, width: f32, density: DensityMode) -> (f32,
 pub fn compute_layout(
     width: f32,
     height: f32,
-    density: DensityMode,
     sidebar_collapsed: bool,
-    active_tab: PanelTab,
     management_open: bool,
 ) -> LayoutRects {
     compute_layout_with_split(
         width,
         height,
-        density,
         sidebar_collapsed,
-        active_tab,
         management_open,
         PORTRAIT_TOP_FRACTION,
     )
@@ -199,9 +182,7 @@ pub fn compute_layout(
 pub fn compute_layout_with_split(
     width: f32,
     height: f32,
-    density: DensityMode,
     sidebar_collapsed: bool,
-    active_tab: PanelTab,
     management_open: bool,
     portrait_fraction: f32,
 ) -> LayoutRects {
@@ -222,9 +203,8 @@ pub fn compute_layout_with_split(
     let composer_inset = if wide { 48.0 } else { 18.0 };
     let reading_inset = if wide { 32.0 } else { 18.0 };
 
-    let (expanded_rail, expanded_coordinator) = expanded_columns(mode, width, density);
-    let folded = !management_open
-        && (sidebar_collapsed || (mode == LayoutMode::Laptop && tab_folds_rail(active_tab)));
+    let (expanded_rail, expanded_coordinator) = expanded_columns(mode, width);
+    let folded = !management_open && sidebar_collapsed;
     let (rail_w, coordinator_w) = if management_open {
         (MANAGEMENT_RAIL_W, 0.0)
     } else if folded && mode == LayoutMode::Laptop {
@@ -445,36 +425,15 @@ mod tests {
 
     #[test]
     fn body_height_is_window_minus_74() {
-        let l = compute_layout(
-            1440.0,
-            900.0,
-            DensityMode::Dense,
-            false,
-            PanelTab::Tree,
-            false,
-        );
+        let l = compute_layout(1440.0, 900.0, false, false);
         assert_eq!(l.coordinator.h, 826.0);
-        let l = compute_layout(
-            2560.0,
-            1440.0,
-            DensityMode::Dense,
-            false,
-            PanelTab::Tree,
-            false,
-        );
+        let l = compute_layout(2560.0, 1440.0, false, false);
         assert_eq!(l.panel.h, 1366.0);
     }
 
     #[test]
     fn portrait_default_45_55_at_1080x1920() {
-        let l = compute_layout(
-            1080.0,
-            1920.0,
-            DensityMode::Dense,
-            false,
-            PanelTab::Tree,
-            false,
-        );
+        let l = compute_layout(1080.0, 1920.0, false, false);
         assert_nonnegative_portrait(&l);
         assert_eq!(l.chrome, Rect::new(0.0, 0.0, 1080.0, 40.0));
         assert_eq!(l.panel, Rect::new(0.0, 40.0, 1080.0, 824.0));
@@ -488,63 +447,23 @@ mod tests {
 
     #[test]
     fn portrait_fraction_clamps_to_quarter_through_three_quarters() {
-        let low = compute_layout_with_split(
-            1080.0,
-            1920.0,
-            DensityMode::Dense,
-            false,
-            PanelTab::Tree,
-            false,
-            0.05,
-        );
+        let low = compute_layout_with_split(1080.0, 1920.0, false, false, 0.05);
         assert_eq!(low.splitter.unwrap().y, 480.0);
 
-        let high = compute_layout_with_split(
-            1080.0,
-            1920.0,
-            DensityMode::Dense,
-            false,
-            PanelTab::Tree,
-            false,
-            0.95,
-        );
+        let high = compute_layout_with_split(1080.0, 1920.0, false, false, 0.95);
         assert_eq!(high.splitter.unwrap().y, 1440.0);
 
-        let nan = compute_layout_with_split(
-            1080.0,
-            1920.0,
-            DensityMode::Dense,
-            false,
-            PanelTab::Tree,
-            false,
-            f32::NAN,
-        );
+        let nan = compute_layout_with_split(1080.0, 1920.0, false, false, f32::NAN);
         assert_eq!(nan.splitter.unwrap().y, 864.0);
     }
 
     #[test]
     fn portrait_rects_stay_nonnegative_at_minimum_320x321() {
         for fraction in [0.0, 0.25, 0.45, 0.56, 0.75, 1.0] {
-            let l = compute_layout_with_split(
-                320.0,
-                321.0,
-                DensityMode::Dense,
-                false,
-                PanelTab::Tree,
-                false,
-                fraction,
-            );
+            let l = compute_layout_with_split(320.0, 321.0, false, false, fraction);
             assert_nonnegative_portrait(&l);
         }
-        let tiny = compute_layout_with_split(
-            100.0,
-            50.0,
-            DensityMode::Dense,
-            false,
-            PanelTab::Tree,
-            true,
-            0.45,
-        );
+        let tiny = compute_layout_with_split(100.0, 50.0, false, true, 0.45);
         assert_nonnegative_portrait(&tiny);
     }
 
@@ -555,15 +474,7 @@ mod tests {
         for target_y in [480.0, 600.0, 864.0, 1200.0, 1440.0] {
             let fraction =
                 portrait_fraction_from_pointer_y(target_y + grab_offset, height, grab_offset);
-            let l = compute_layout_with_split(
-                1080.0,
-                height,
-                DensityMode::Dense,
-                false,
-                PanelTab::Tree,
-                false,
-                fraction,
-            );
+            let l = compute_layout_with_split(1080.0, height, false, false, fraction);
             assert_eq!(l.splitter.unwrap().y, target_y);
         }
         assert_eq!(
@@ -578,5 +489,19 @@ mod tests {
             portrait_fraction_from_pointer_y(f32::NAN, height, grab_offset),
             PORTRAIT_TOP_FRACTION
         );
+    }
+
+    #[test]
+    fn landscape_900_to_1279_stays_landscape_and_no_tab_auto_fold() {
+        assert_eq!(mode_for(899.0, 700.0), LayoutMode::Portrait);
+        assert_eq!(mode_for(900.0, 700.0), LayoutMode::Laptop);
+        assert_eq!(mode_for(1080.0, 900.0), LayoutMode::Laptop);
+        assert_eq!(mode_for(1279.0, 900.0), LayoutMode::Laptop);
+        assert_eq!(mode_for(1080.0, 1920.0), LayoutMode::Portrait);
+
+        let canonical = compute_layout(1440.0, 900.0, false, false);
+        assert!(!canonical.folded);
+        let collapsed = compute_layout(1440.0, 900.0, true, false);
+        assert!(collapsed.folded);
     }
 }

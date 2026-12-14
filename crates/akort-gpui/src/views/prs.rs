@@ -1,20 +1,19 @@
 //! PRs: linked pull requests, AI review guide, checks, follow-ups triage and Change Drawer.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 
-use akort_client::Command;
-use akort_client::shadow::atlas::{
-    AGENT_MAP_VIEW, CHECK_REPLAY_KEEPS_MARKER, HEAD_248, NODE_MAP_VIEW, PR_193, PR_248, PR_251,
-};
+use akort_client::shadow::atlas::{CHECK_REPLAY_KEEPS_MARKER, HEAD_248, PR_193, PR_248, PR_251};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, div, px,
 };
+use parking_lot::Mutex;
 
 use crate::components;
 use crate::layout::{self, LayoutRects};
-use crate::session::{DesktopSession, PrSubTab};
+use crate::session::{DesktopSession, PrSubTab, ToastKind};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
 use crate::views::popout::PopoutLocalState;
@@ -185,6 +184,44 @@ const MAP_DIFF_LINES: [DiffLine; 10] = [
     },
 ];
 
+fn fetched_lane_gates() -> &'static Mutex<HashMap<String, u64>> {
+    static STATE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_lane_gate_fetched(
+    session: &DesktopSession,
+    lane_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if lane_id.is_empty() || session.snapshot.lane_gates.contains_key(lane_id) {
+        return;
+    }
+    let rev = session.snapshot.revision;
+    {
+        let mut cache = fetched_lane_gates().lock();
+        if cache.get(lane_id).copied() == Some(rev) {
+            return;
+        }
+        cache.insert(lane_id.to_owned(), rev);
+    }
+    let rpc = session.store.lane_gate(lane_id);
+    let handle = session.rt.spawn(rpc);
+    let lane_key = lane_id.to_owned();
+    cx.spawn(async move |this, cx| match handle.await {
+        Ok(Ok(_)) => {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+        _ => {
+            let mut cache = fetched_lane_gates().lock();
+            if cache.get(&lane_key).copied() == Some(rev) {
+                cache.remove(&lane_key);
+            }
+        }
+    })
+    .detach();
+}
+
 /// Fills `layout.panel` (36px toolbar + PR header, sub-tab body, Change Drawer and action strip).
 pub fn render_prs(
     session: &DesktopSession,
@@ -204,14 +241,20 @@ pub fn render_prs_for_target(
     let bump = layout.type_bump;
     let view = target.view(session, cx);
     let selected = selected_pr(session, &view.selected_pr_id);
+    let lane_id = selected.and_then(|pr| resolve_pr_lane_id(&session.snapshot, pr));
+    if let Some(ref bound_lane) = lane_id {
+        ensure_lane_gate_fetched(session, bound_lane, cx);
+    }
     let drawer_open = view.pr_diff_open || view.pr_sub_tab == PrSubTab::Changes;
 
     let body = match view.pr_sub_tab {
-        PrSubTab::Overview => render_ai_review_guide(session, selected, target, bump, cx),
-        PrSubTab::Checks => render_checks(session, selected, bump, cx),
+        PrSubTab::Overview => {
+            render_ai_review_guide(session, selected, lane_id.as_deref(), target, bump, cx)
+        }
+        PrSubTab::Checks => render_checks(session, selected, lane_id.as_deref(), bump, cx),
         PrSubTab::Threads => render_threads(selected, bump),
         PrSubTab::Changes => render_changes_list(session, target, bump, cx),
-        PrSubTab::Guide => render_pr_follow_ups(session, bump, cx),
+        PrSubTab::Guide => render_pr_follow_ups(session, lane_id.as_deref(), bump, cx),
     };
 
     let mut content = div()
@@ -221,7 +264,15 @@ pub fn render_prs_for_target(
         .flex_1()
         .min_h(px(0.0))
         .overflow_hidden()
-        .child(render_pr_header(session, selected, &view, target, bump, cx))
+        .child(render_pr_header(
+            session,
+            selected,
+            lane_id.as_deref(),
+            &view,
+            target,
+            bump,
+            cx,
+        ))
         .child(div().flex_1().min_h(px(0.0)).overflow_hidden().child(body));
 
     if drawer_open {
@@ -234,11 +285,12 @@ pub fn render_prs_for_target(
         .size_full()
         .bg(theme::BG)
         .font_family(theme::FONT_SANS)
-        .child(render_toolbar(session, &view, target, bump, cx))
+        .child(render_toolbar(session, selected, &view, target, bump, cx))
         .child(content)
         .child(render_action_strip(
             session,
             selected,
+            lane_id.as_deref(),
             &view.selected_pr_id,
             drawer_open,
             bump,
@@ -249,6 +301,7 @@ pub fn render_prs_for_target(
 
 fn render_toolbar(
     session: &DesktopSession,
+    selected: Option<&v1::PullRequest>,
     view: &PrViewState,
     target: &PrInteractionTarget,
     bump: f32,
@@ -293,7 +346,12 @@ fn render_toolbar(
         );
     }
 
-    let watch_pr_id = view.selected_pr_id.clone();
+    let watch_pr_id = selected
+        .and_then(|p| p.r#ref.as_ref())
+        .map(|r| r.id.clone())
+        .unwrap_or_else(|| view.selected_pr_id.clone());
+    let watched = selected.is_some_and(|p| p.watched);
+
     let watch_pill = div()
         .id("pr-watch-toggle")
         .flex()
@@ -301,27 +359,46 @@ fn render_toolbar(
         .h(px(24.0))
         .px(px(9.0))
         .rounded_full()
-        .bg(theme::STATUS_POSITIVE)
+        .bg(if watched {
+            theme::STATUS_POSITIVE
+        } else {
+            theme::PANEL
+        })
         .border_1()
-        .border_color(AgentState::Running.color())
+        .border_color(if watched {
+            AgentState::Running.color()
+        } else {
+            theme::CARD_EDGE
+        })
+        .hover(|s| s.border_color(theme::HOVER_EDGE))
         .font_family(theme::FONT_SANS)
         .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
-        .text_color(AgentState::Running.color())
+        .text_color(if watched {
+            AgentState::Running.color()
+        } else {
+            theme::MUTED
+        })
         .cursor_pointer()
-        .child("Watch PR · On")
+        .tooltip(components::text_tooltip(if watched {
+            "Stop watching this PR"
+        } else {
+            "Watch this PR for CI and review updates"
+        }))
+        .child(if watched { "Unwatch PR" } else { "Watch PR" })
         .on_click(cx.listener(move |session, _, _, cx| {
-            let rpc = session.store.submit(Command::WatchPr(v1::WatchPrRequest {
-                meta: Some(v1::CommandMeta {
-                    target: Some(v1::Target {
-                        entity_id: Some(watch_pr_id.clone()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                enabled: true,
-            }));
-            session.rt.spawn(rpc);
-            cx.notify();
+            if watch_pr_id.is_empty() {
+                session.push_toast(
+                    ToastKind::Error,
+                    "No pull request selected",
+                    None,
+                    None,
+                    None,
+                    None,
+                    cx,
+                );
+            } else {
+                session.toggle_watch_pr(&watch_pr_id, cx);
+            }
         }));
 
     div()
@@ -364,9 +441,11 @@ fn render_toolbar(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pr_header(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    lane_id: Option<&str>,
     view: &PrViewState,
     target: &PrInteractionTarget,
     bump: f32,
@@ -381,7 +460,7 @@ fn render_pr_header(
         |p| format!("{} → {}", p.branch, p.base),
     );
     let head_sha = pr.map_or(HEAD_248, |p| p.head_sha.as_str());
-    let untriaged = pr_untriaged_count(session);
+    let untriaged = pr_untriaged_count(session, lane_id);
 
     let sub_tabs = [
         (PrSubTab::Overview, "AI review guide".to_owned()),
@@ -406,6 +485,40 @@ fn render_pr_header(
                     });
                 })),
         );
+    }
+
+    let lane_label = lane_id
+        .and_then(|id| session.snapshot.plan_nodes.get(id))
+        .and_then(|n| n.title.as_deref())
+        .filter(|t| !t.is_empty())
+        .or(lane_id);
+
+    let mut meta_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(12.0))
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::ACCENT,
+            branch_line,
+        ))
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::MUTED,
+            format!("head {head_sha}"),
+        ))
+        .child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::TERTIARY,
+            "4 files · +84 −12",
+        ));
+    if let Some(lane) = lane_label {
+        meta_row = meta_row.child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::TERTIARY,
+            format!("lane {lane}"),
+        ));
     }
 
     div()
@@ -441,28 +554,7 @@ fn render_pr_header(
                         .child("Route replay · 2/3 · Pass"),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::ACCENT,
-                    branch_line,
-                ))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    format!("head {head_sha}"),
-                ))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    "4 files · +84 −12",
-                )),
-        )
+        .child(meta_row)
         .child(tab_row)
         .into_any_element()
 }
@@ -470,13 +562,14 @@ fn render_pr_header(
 fn render_ai_review_guide(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    lane_id: Option<&str>,
     target: &PrInteractionTarget,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let head = pr.map_or(HEAD_248, |p| p.head_sha.as_str());
     let branch = pr.map_or("feat/live-map", |p| p.branch.as_str());
-    let untriaged = pr_untriaged_count(session);
+    let untriaged = pr_untriaged_count(session, lane_id);
 
     let narrative_card = div()
         .flex()
@@ -749,11 +842,17 @@ fn render_ai_review_guide(
 }
 
 fn render_checks(
-    _session: &DesktopSession,
+    session: &DesktopSession,
     _pr: Option<&v1::PullRequest>,
+    lane_id: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let owner_agent = resolve_pr_owner_agent(&session.snapshot, lane_id);
+    let owner_label = owner_agent
+        .as_deref()
+        .and_then(|id| session.agent(id))
+        .map(|a| a.title.clone());
     let checks = [
         ("build", true, "14s"),
         ("clippy", true, "19s"),
@@ -767,6 +866,8 @@ fn render_checks(
 
     let mut rows = div().flex().flex_col().gap(px(6.0));
     for (name, passed, detail) in checks {
+        let target_agent = owner_agent.clone();
+        let target_label = owner_label.clone();
         rows = rows.child(
             div()
                 .flex()
@@ -824,19 +925,35 @@ fn render_checks(
                             detail,
                         ))
                         .when(!passed, |row| {
-                            row.child(
-                                components::secondary_button(
-                                    "pr-check-send-map",
-                                    "Send to Map view",
+                            if let (Some(agent_id), Some(label)) = (target_agent, target_label) {
+                                row.child(
+                                    components::secondary_button(
+                                        "pr-check-send-map",
+                                        format!("Send to {label}"),
+                                    )
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .on_click(cx.listener(
+                                        move |session, _, _, cx| {
+                                            open_pr_owner_or_toast(
+                                                session,
+                                                Some(agent_id.as_str()),
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
-                                .h(px(24.0))
-                                .px(px(8.0))
-                                .on_click(cx.listener(
-                                    |session, _, _, cx| {
-                                        session.open_agent_inline_by_id(AGENT_MAP_VIEW, cx);
-                                    },
-                                )),
-                            )
+                            } else {
+                                row.child(
+                                    components::disabled_cta(
+                                        "pr-check-send-disabled",
+                                        "Send to owner",
+                                        "No live owner assigned to this lane",
+                                    )
+                                    .h(px(24.0))
+                                    .px(px(8.0)),
+                                )
+                            }
                         }),
                 ),
         );
@@ -991,6 +1108,7 @@ fn render_changes_list(
 
 fn render_pr_follow_ups(
     session: &DesktopSession,
+    lane_id: Option<&str>,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -998,9 +1116,11 @@ fn render_pr_follow_ups(
         .snapshot
         .findings
         .values()
-        .filter(|f| f.kind.is_some())
+        .filter(|f| {
+            f.kind.is_some() && lane_id.is_none_or(|id| f.lane_id.is_empty() || f.lane_id == id)
+        })
         .collect();
-    let untriaged = pr_untriaged_count(session);
+    let untriaged = pr_untriaged_count(session, lane_id);
 
     let mut list = div().flex().flex_col().gap(px(8.0));
     for finding in follow_ups {
@@ -1084,8 +1204,8 @@ fn render_pr_follow_ups(
                                 .py(px(2.0))
                                 .rounded(px(4.0))
                                 .bg(theme::RAISED)
-                                .font_family(theme::FONT_MONO)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .font_family(theme::FONT_SANS)
+                                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme::ACCENT)
                                 .child(follow_up_kind_label(finding.kind)),
@@ -1276,10 +1396,10 @@ fn render_change_drawer(
                         cx.listener({
                             let quote_target = target.clone();
                             move |session, _, _, cx| {
-                                let target_mission_id = quote_target.mission_id(session, cx);
+                                let target_thread_id = quote_target.mission_id(session, cx);
                                 let chip =
                                     format!("[quote src/delivery/map.rs:87-89 @ {quote_head}]");
-                                session.append_quote_for_mission(&target_mission_id, &chip, cx);
+                                session.append_quote_for_mission(&target_thread_id, &chip, cx);
                             }
                         }),
                     ),
@@ -1288,67 +1408,128 @@ fn render_change_drawer(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_action_strip(
     session: &DesktopSession,
     pr: Option<&v1::PullRequest>,
+    lane_id: Option<&str>,
     selected_pr_id: &str,
     drawer_open: bool,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let untriaged = pr_untriaged_count(session);
-    let checks_failing = pr_checks_failing(session);
-    let eligible = untriaged == 0 && !checks_failing;
-    let head = pr.map_or(HEAD_248, |p| p.head_sha.as_str()).to_owned();
+    let head = pr.map(|p| p.head_sha.clone()).unwrap_or_default();
     let pr_id = pr
         .and_then(|p| p.r#ref.as_ref())
         .map_or_else(|| selected_pr_id.to_owned(), |r| r.id.clone());
+    let approved = pr.is_some_and(is_pr_approved_at_head);
+    let readiness = land_lane_readiness(&session.snapshot, pr, lane_id);
+    let blocker = readiness.as_ref().err().cloned();
+    let eligible = readiness.is_ok() && lane_id.is_some();
 
-    let approve_head = head.clone();
-    let approve_btn = components::secondary_button("pr-approve", "Approve").on_click(cx.listener(
-        move |session, _, _, cx| {
-            let rpc = session
-                .store
-                .submit(Command::ApprovePr(v1::ApprovePrRequest {
-                    meta: Some(v1::CommandMeta {
-                        target: Some(v1::Target {
-                            entity_id: Some(pr_id.clone()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    }),
-                    head_sha: approve_head.clone(),
-                }));
-            session.rt.spawn(rpc);
-            cx.notify();
-        },
-    ));
-
-    let merge_queue_btn = disabled_button("pr-merge-queue-disabled", "Merge queue", bump);
-
-    let land_lane_btn = if eligible {
-        components::secondary_button("pr-land-lane", "Land Lane")
-            .on_click(cx.listener(move |session, _, _, cx| {
-                session.land_lane(NODE_MAP_VIEW, &head, cx);
-            }))
+    let approve_el = if approved {
+        div()
+            .id("pr-approved-badge")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .bg(theme::STATUS_POSITIVE)
+            .border_1()
+            .border_color(AgentState::Running.color())
+            .text_size(theme::type_px(theme::size::CHROME, bump))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(AgentState::Running.color())
+            .tooltip(components::text_tooltip(pr_approved_tooltip(&head)))
+            .child(components::icon("check", 12.0, AgentState::Running.color()))
+            .child(PR_APPROVED_BADGE_LABEL)
             .into_any_element()
     } else {
-        disabled_button("pr-land-lane-disabled", "Land Lane", bump)
+        let approve_pr_id = pr_id.clone();
+        let approve_head = head.clone();
+        components::secondary_button("pr-approve", "Approve PR")
+            .on_click(cx.listener(move |session, _, _, cx| {
+                if approve_pr_id.is_empty() || approve_head.is_empty() {
+                    session.push_toast(
+                        ToastKind::Error,
+                        "Cannot approve PR",
+                        Some(SharedString::from("Missing PR reference or head SHA")),
+                        None,
+                        None,
+                        None,
+                        cx,
+                    );
+                } else {
+                    session.approve_pr(&approve_pr_id, &approve_head, cx);
+                }
+            }))
+            .into_any_element()
     };
 
-    // Demote Send to Map view while the Change Drawer owns the single filled primary CTA.
-    let send_btn = if drawer_open {
-        components::secondary_button("pr-send-map-view", "Send to Map view")
-            .on_click(cx.listener(|session, _, _, cx| {
-                session.open_agent_inline_by_id(AGENT_MAP_VIEW, cx);
-            }))
-            .into_any_element()
+    let merge_blocker = blocker
+        .clone()
+        .unwrap_or_else(|| "Merge queue is managed by the repository forge".to_owned());
+    let merge_queue_btn =
+        components::disabled_cta("pr-merge-queue-disabled", "Merge queue", merge_blocker)
+            .into_any_element();
+
+    let land_primary = !drawer_open && eligible;
+    let land_lane_btn = if let (Ok(verified_head), Some(bound_lane)) = (&readiness, lane_id) {
+        let lane_for_click = bound_lane.to_owned();
+        let head_for_click = verified_head.clone();
+        let btn = if land_primary {
+            components::primary_button("pr-land-lane", "Land Lane")
+        } else {
+            components::secondary_button("pr-land-lane", "Land Lane")
+        };
+        btn.on_click(cx.listener(move |session, _, _, cx| {
+            session.land_lane(&lane_for_click, &head_for_click, cx);
+        }))
+        .into_any_element()
     } else {
-        components::primary_button("pr-send-map-view", "Send to Map view")
-            .on_click(cx.listener(|session, _, _, cx| {
-                session.open_agent_inline_by_id(AGENT_MAP_VIEW, cx);
-            }))
-            .into_any_element()
+        let reason = blocker
+            .clone()
+            .unwrap_or_else(|| "No lane bound to this PR".to_owned());
+        components::disabled_cta("pr-land-lane-disabled", "Land Lane", reason).into_any_element()
+    };
+
+    let owner_agent = resolve_pr_owner_agent(&session.snapshot, lane_id);
+    let owner_label = owner_agent
+        .as_deref()
+        .and_then(|id| session.agent(id))
+        .map(|a| a.title.clone());
+
+    let send_primary = !drawer_open && !land_primary;
+    let send_btn = if let (Some(owner_id), Some(label)) = (owner_agent, owner_label) {
+        let send_label = format!("Send to {label}");
+        if send_primary {
+            components::primary_button("pr-send-map-view", send_label)
+                .on_click(cx.listener(move |session, _, _, cx| {
+                    open_pr_owner_or_toast(session, Some(owner_id.as_str()), cx);
+                }))
+                .into_any_element()
+        } else {
+            components::secondary_button("pr-send-map-view", send_label)
+                .on_click(cx.listener(move |session, _, _, cx| {
+                    open_pr_owner_or_toast(session, Some(owner_id.as_str()), cx);
+                }))
+                .into_any_element()
+        }
+    } else {
+        components::disabled_cta(
+            "pr-send-owner-disabled",
+            "Send to owner",
+            "No live owner assigned to this lane",
+        )
+        .into_any_element()
+    };
+
+    let footer_hint = match &blocker {
+        Some(reason) => reason.clone(),
+        None => "All checks and follow-ups satisfied — ready to land lane.".to_owned(),
     };
 
     div()
@@ -1374,7 +1555,7 @@ fn render_action_strip(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(approve_btn)
+                        .child(approve_el)
                         .child(merge_queue_btn)
                         .child(land_lane_btn),
                 )
@@ -1383,30 +1564,76 @@ fn render_action_strip(
         .child(components::text(
             theme::size::TRAY_LABEL + bump,
             theme::TERTIARY,
-            "Merge queue and Land Lane require passing checks and triaged follow-ups.",
+            footer_hint,
         ))
         .into_any_element()
 }
 
-fn disabled_button(id: &'static str, label: &'static str, bump: f32) -> AnyElement {
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .h(px(28.0))
-        .px(px(12.0))
-        .rounded(px(7.0))
-        .bg(theme::NAV)
-        .border_1()
-        .border_color(theme::HAIRLINE)
-        .font_family(theme::FONT_SANS)
-        .text_size(theme::type_px(theme::size::CHROME, bump))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(theme::TERTIARY)
-        .child(label)
-        .into_any_element()
+fn open_pr_owner_or_toast(
+    session: &mut DesktopSession,
+    owner_agent_id: Option<&str>,
+    cx: &mut Context<DesktopSession>,
+) {
+    let opened = owner_agent_id.is_some_and(|id| session.open_agent_inline_by_id(id, cx));
+    if !opened {
+        session.push_toast(
+            ToastKind::Error,
+            "No owning agent available",
+            Some(SharedString::from(
+                "This PR is not currently bound to a live agent in the thread.",
+            )),
+            None,
+            None,
+            None,
+            cx,
+        );
+    }
+}
+
+fn resolve_pr_lane_id(
+    snapshot: &akort_client::StoreSnapshot,
+    pr: &v1::PullRequest,
+) -> Option<String> {
+    if !pr.lane_id.is_empty() {
+        return Some(pr.lane_id.clone());
+    }
+    if let Some(gate_ref) = pr.gate_ref.as_ref().filter(|r| !r.id.is_empty()) {
+        if snapshot.plan_nodes.contains_key(&gate_ref.id)
+            || snapshot.lane_gates.contains_key(&gate_ref.id)
+        {
+            return Some(gate_ref.id.clone());
+        }
+        if let Some((node_id, _)) = snapshot
+            .plan_nodes
+            .iter()
+            .find(|(_, node)| node.gate_ref.as_ref().is_some_and(|r| r.id == gate_ref.id))
+        {
+            return Some(node_id.clone());
+        }
+    }
+    None
+}
+
+fn resolve_pr_owner_agent(
+    snapshot: &akort_client::StoreSnapshot,
+    lane_id: Option<&str>,
+) -> Option<String> {
+    let id = lane_id.filter(|id| !id.is_empty())?;
+    let node = snapshot.plan_nodes.get(id)?;
+    if node.owner.is_empty() || !snapshot.agents.contains_key(&node.owner) {
+        return None;
+    }
+    Some(node.owner.clone())
+}
+
+const PR_APPROVED_BADGE_LABEL: &str = "Approved locally";
+
+fn pr_approved_tooltip(head: &str) -> String {
+    format!("Approved locally at head {head}")
+}
+
+fn is_pr_approved_at_head(pr: &v1::PullRequest) -> bool {
+    !pr.head_sha.is_empty() && pr.approved_head_sha.as_deref() == Some(pr.head_sha.as_str())
 }
 
 fn selected_pr<'a>(
@@ -1433,24 +1660,67 @@ fn pr_title(pr_id: &str, pr: Option<&v1::PullRequest>) -> String {
     }
 }
 
-fn pr_untriaged_count(session: &DesktopSession) -> usize {
-    session.snapshot.untriaged(NODE_MAP_VIEW).len()
+fn pr_untriaged_count(session: &DesktopSession, lane_id: Option<&str>) -> usize {
+    lane_id.map_or(0, |id| session.snapshot.untriaged(id).len())
 }
 
-fn pr_checks_failing(session: &DesktopSession) -> bool {
-    if let Some(gate) = session.snapshot.lane_gates.get(NODE_MAP_VIEW) {
-        return !gate.eligible && pr_untriaged_count(session) == 0;
+fn land_lane_readiness(
+    snapshot: &akort_client::StoreSnapshot,
+    pr: Option<&v1::PullRequest>,
+    lane_id: Option<&str>,
+) -> Result<String, String> {
+    let Some(bound_lane) = lane_id.filter(|id| !id.is_empty()) else {
+        return Err("Blocked: no lane bound to this PR".to_owned());
+    };
+    let untriaged = snapshot.untriaged(bound_lane).len();
+    if untriaged > 0 {
+        return Err(format!(
+            "Blocked: {untriaged} untriaged follow-up{} must be resolved",
+            if untriaged == 1 { "" } else { "s" }
+        ));
     }
-    session.snapshot.prs.contains_key(PR_248)
+    let Some(gate) = snapshot.lane_gates.get(bound_lane) else {
+        return Err("Blocked: lane gate status not verified yet".to_owned());
+    };
+    if !gate.eligible || gate.blocker_count > 0 {
+        if gate.blocker_count > 0 {
+            return Err(format!(
+                "Blocked: {} failing gate check{}",
+                gate.blocker_count,
+                if gate.blocker_count == 1 { "" } else { "s" }
+            ));
+        }
+        return Err("Blocked: lane gate checks have not passed yet".to_owned());
+    }
+    if let Some(p) = pr
+        && p.unresolved_count > 0
+    {
+        return Err(format!(
+            "Blocked: {} unresolved review thread{}",
+            p.unresolved_count,
+            if p.unresolved_count == 1 { "" } else { "s" }
+        ));
+    }
+    let pr_head = pr.map(|p| p.head_sha.as_str()).filter(|s| !s.is_empty());
+    let gate_head = (!gate.head_sha.is_empty()).then_some(gate.head_sha.as_str());
+    if let (Some(ph), Some(gh)) = (pr_head, gate_head)
+        && ph != gh
+    {
+        return Err("Blocked: lane gate is stale for current PR head".to_owned());
+    }
+    let Some(head) = pr_head.or(gate_head) else {
+        return Err("Blocked: missing PR head commit SHA".to_owned());
+    };
+    Ok(head.to_owned())
 }
 
 fn follow_up_kind_label(kind: Option<i32>) -> &'static str {
     match kind.and_then(|k| v1::FollowUpKind::try_from(k).ok()) {
-        Some(v1::FollowUpKind::CorrectnessEdge) => "correctness_edge",
-        Some(v1::FollowUpKind::TestGap) => "test_gap",
-        Some(v1::FollowUpKind::Invariant) => "invariant",
-        Some(v1::FollowUpKind::Cleanup) => "cleanup",
-        None => "follow_up",
+        Some(v1::FollowUpKind::CorrectnessEdge) => "Edge case",
+        Some(v1::FollowUpKind::TestGap) => "Missing test",
+        Some(v1::FollowUpKind::Invariant) => "Invariant",
+        Some(v1::FollowUpKind::Cleanup) => "Cleanup",
+        None => "Follow-up",
     }
 }
 
@@ -1460,5 +1730,220 @@ fn disposition_label(disposition: v1::TriageDisposition) -> &'static str {
         v1::TriageDisposition::BoundLane => "Bound lane",
         v1::TriageDisposition::Deferred => "Deferred",
         v1::TriageDisposition::HotfixSpawned => "Hotfix spawned",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::AssetSource;
+
+    #[test]
+    fn prs_icons_exist_in_assets() {
+        let assets = crate::AkortAssets;
+        for name in ["check", "x", "ban", AgentState::Failed.icon_name()] {
+            let path = components::icon_path(name);
+            assert!(
+                assets.load(&path).unwrap().is_some(),
+                "missing prs icon: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn follow_up_kind_labels_are_human_readable() {
+        assert_eq!(
+            follow_up_kind_label(Some(v1::FollowUpKind::CorrectnessEdge as i32)),
+            "Edge case"
+        );
+        assert_eq!(
+            follow_up_kind_label(Some(v1::FollowUpKind::TestGap as i32)),
+            "Missing test"
+        );
+        assert_eq!(
+            follow_up_kind_label(Some(v1::FollowUpKind::Invariant as i32)),
+            "Invariant"
+        );
+        assert_eq!(
+            follow_up_kind_label(Some(v1::FollowUpKind::Cleanup as i32)),
+            "Cleanup"
+        );
+        assert_eq!(follow_up_kind_label(None), "Follow-up");
+    }
+
+    #[test]
+    fn resolve_pr_lane_id_binds_to_actual_pr_lane() {
+        let snap = akort_client::StoreSnapshot::default();
+        let pr_bound = v1::PullRequest {
+            lane_id: "node-custom-lane".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_pr_lane_id(&snap, &pr_bound).as_deref(),
+            Some("node-custom-lane")
+        );
+
+        let pr_unbound = v1::PullRequest::default();
+        assert_eq!(resolve_pr_lane_id(&snap, &pr_unbound), None);
+    }
+
+    #[test]
+    fn approval_badge_requires_matching_head_sha() {
+        let approved = v1::PullRequest {
+            head_sha: "abc1234".to_owned(),
+            approved_head_sha: Some("abc1234".to_owned()),
+            ..Default::default()
+        };
+        assert!(is_pr_approved_at_head(&approved));
+
+        let stale = v1::PullRequest {
+            head_sha: "def5678".to_owned(),
+            approved_head_sha: Some("abc1234".to_owned()),
+            ..Default::default()
+        };
+        assert!(!is_pr_approved_at_head(&stale));
+        assert_eq!(PR_APPROVED_BADGE_LABEL, "Approved locally");
+        assert_eq!(
+            pr_approved_tooltip("abc1234"),
+            "Approved locally at head abc1234"
+        );
+    }
+
+    #[test]
+    fn land_lane_readiness_requires_affirmative_ready_lane_gate() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let pr = v1::PullRequest {
+            lane_id: "node-custom".to_owned(),
+            head_sha: "abc1234".to_owned(),
+            unresolved_count: 0,
+            ..Default::default()
+        };
+
+        let absent_gate = akort_client::StoreSnapshot::default();
+        let err = land_lane_readiness(&absent_gate, Some(&pr), Some("node-custom"))
+            .expect_err("absent lane gate must never be treated as ready");
+        assert!(err.contains("not verified"));
+
+        let mut blocked_gates = BTreeMap::new();
+        blocked_gates.insert(
+            "node-custom".to_owned(),
+            v1::LaneGate {
+                eligible: false,
+                blocker_count: 2,
+                head_sha: "abc1234".to_owned(),
+                ..Default::default()
+            },
+        );
+        let blocked_snap = akort_client::StoreSnapshot {
+            lane_gates: Arc::new(blocked_gates),
+            ..Default::default()
+        };
+        let err = land_lane_readiness(&blocked_snap, Some(&pr), Some("node-custom"))
+            .expect_err("ineligible gate must block");
+        assert!(err.contains("2 failing gate checks"));
+
+        let mut stale_gates = BTreeMap::new();
+        stale_gates.insert(
+            "node-custom".to_owned(),
+            v1::LaneGate {
+                eligible: true,
+                blocker_count: 0,
+                head_sha: "old9999".to_owned(),
+                ..Default::default()
+            },
+        );
+        let stale_snap = akort_client::StoreSnapshot {
+            lane_gates: Arc::new(stale_gates),
+            ..Default::default()
+        };
+        let err = land_lane_readiness(&stale_snap, Some(&pr), Some("node-custom"))
+            .expect_err("stale gate head must block");
+        assert!(err.contains("stale"));
+
+        let mut ready_gates = BTreeMap::new();
+        ready_gates.insert(
+            "node-custom".to_owned(),
+            v1::LaneGate {
+                eligible: true,
+                blocker_count: 0,
+                head_sha: "abc1234".to_owned(),
+                ..Default::default()
+            },
+        );
+        let ready_snap = akort_client::StoreSnapshot {
+            lane_gates: Arc::new(ready_gates),
+            ..Default::default()
+        };
+        assert_eq!(
+            land_lane_readiness(&ready_snap, Some(&pr), Some("node-custom")),
+            Ok("abc1234".to_owned())
+        );
+    }
+
+    #[test]
+    fn resolve_pr_owner_agent_never_falls_back_to_fixture_map_view() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use akort_client::shadow::atlas::AGENT_MAP_VIEW;
+
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            AGENT_MAP_VIEW.to_owned(),
+            v1::Agent {
+                title: "Map view".to_owned(),
+                ..Default::default()
+            },
+        );
+        agents.insert(
+            "agent-live".to_owned(),
+            v1::Agent {
+                title: "Courier worker".to_owned(),
+                ..Default::default()
+            },
+        );
+
+        let mut plan_nodes = BTreeMap::new();
+        plan_nodes.insert(
+            "node-unowned".to_owned(),
+            v1::PlanNode {
+                owner: String::new(),
+                ..Default::default()
+            },
+        );
+        plan_nodes.insert(
+            "node-stale-owner".to_owned(),
+            v1::PlanNode {
+                owner: "agent-missing".to_owned(),
+                ..Default::default()
+            },
+        );
+        plan_nodes.insert(
+            "node-live-owner".to_owned(),
+            v1::PlanNode {
+                owner: "agent-live".to_owned(),
+                ..Default::default()
+            },
+        );
+
+        let snap = akort_client::StoreSnapshot {
+            agents: Arc::new(agents),
+            plan_nodes: Arc::new(plan_nodes),
+            ..Default::default()
+        };
+
+        assert_eq!(resolve_pr_owner_agent(&snap, None), None);
+        assert_eq!(resolve_pr_owner_agent(&snap, Some("node-unknown")), None);
+        assert_eq!(resolve_pr_owner_agent(&snap, Some("node-unowned")), None);
+        assert_eq!(
+            resolve_pr_owner_agent(&snap, Some("node-stale-owner")),
+            None
+        );
+        assert_eq!(
+            resolve_pr_owner_agent(&snap, Some("node-live-owner")).as_deref(),
+            Some("agent-live")
+        );
     }
 }

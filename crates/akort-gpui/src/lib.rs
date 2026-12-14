@@ -8,10 +8,16 @@ pub mod components;
 pub mod layout;
 pub mod perf;
 pub mod session;
+pub mod text_input;
 pub mod theme;
 pub mod views;
 
 pub use assets::AkortAssets;
-pub use layout::{LayoutMode, LayoutRects, Rect, compute_layout};
-pub use session::{DensityMode, DesktopSession, PanelTab, VIEW_STEMS, WindowKey};
+pub use layout::{LayoutMode, LayoutRects, Rect, compute_layout, compute_layout_with_split};
+pub use session::{
+    AgentRouteView, CoordinationAccountState, DesktopSession, HandoffContextMode, HandoffTiming,
+    PanelTab, RemoteConnectMode, SettingsTab, StagedHandoff, ToastItem, ToastKind, ToastUndoAction,
+    VIEW_STEMS, WindowKey,
+};
+pub use text_input::{TextInput, TextInputConfig, TextInputEvent};
 pub use views::shell::RootView;

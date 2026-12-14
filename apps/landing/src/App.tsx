@@ -7,6 +7,7 @@ import { createInitialExampleState, reduceExampleState } from "./demo/scenario";
 import { Downloads } from "./Downloads";
 import { CapabilityMatrix } from "./matrix/CapabilityMatrix";
 import { RELEASE_CATALOG, stripShellPrompt } from "./releases";
+import { DelegationCalculator } from "./routing/DelegationCalculator";
 import { RoutingStory } from "./routing/RoutingStory";
 import { AgentTree } from "./tree/AgentTree";
 
@@ -210,7 +211,10 @@ export function App() {
               </h2>
               <p className="section-summary">{COPY.routing.summary}</p>
             </div>
-            <RoutingStory state={state} dispatch={dispatch} />
+            <div className="routing-stack">
+              <RoutingStory state={state} dispatch={dispatch} />
+              <DelegationCalculator />
+            </div>
           </div>
         </section>
 

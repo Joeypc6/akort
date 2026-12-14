@@ -750,6 +750,7 @@ async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
                     akort_daemon::state::NodeMeta {
                         mission_id: ids::MISSION_LIVE.into(),
                         done: true,
+                        running: false,
                         repo_id: "atlas-app".into(),
                         attestation: None,
                     },
@@ -822,5 +823,321 @@ async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
             "SELECT COUNT(*) FROM archived_plan_nodes WHERE milestone_id = 'milestone-bulk'"
         ),
         total as i64
+    );
+}
+
+#[tokio::test]
+async fn run_ready_enforces_pause_and_prerequisite_gates() {
+    let dir = TestDir::new("run-ready-gates");
+    let daemon = open_seeded(&dir, clock());
+
+    for (id, owner_id) in [
+        ("rr-a", ids::AGENT_CLIENT),
+        ("rr-b", ids::AGENT_REPLAY_TESTS),
+    ] {
+        daemon
+            .plan_add_node(
+                ids::MISSION_LIVE,
+                "atlas-app",
+                v1::PlanNode {
+                    id: id.into(),
+                    kind: Some(v1::PlanNodeKind::Lane as i32),
+                    owner: owner_id.into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("add node");
+    }
+    daemon
+        .plan_add_edge("rr-a", "rr-b")
+        .await
+        .expect("edge rr-a -> rr-b");
+
+    // Pause mission: RunReady must be rejected with GateBlocked.
+    let mission_rev = daemon
+        .read(|s| {
+            s.get::<v1::Mission>(ids::MISSION_LIVE)
+                .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+        })
+        .expect("mission rev");
+    let pause = daemon
+        .submit(
+            &owner(),
+            v1::PauseTreeRequest {
+                meta: meta(mission(ids::MISSION_LIVE), mission_rev),
+            },
+        )
+        .await
+        .expect("pause");
+    assert_accepted(&pause);
+    let paused_run = daemon
+        .submit(
+            &owner(),
+            v1::RunReadyRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                selection_ref: Some(v1::Ref {
+                    kind: "plan_nodes".into(),
+                    id: "rr-a".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("run while paused");
+    assert_rejected(&paused_run, IssueCode::GateBlocked);
+
+    let paused_rev = daemon
+        .read(|s| {
+            s.get::<v1::Mission>(ids::MISSION_LIVE)
+                .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+        })
+        .expect("paused rev");
+    let resume = daemon
+        .submit(
+            &owner(),
+            v1::ResumeTreeRequest {
+                meta: meta(mission(ids::MISSION_LIVE), paused_rev),
+            },
+        )
+        .await
+        .expect("resume");
+    assert_accepted(&resume);
+
+    // Stage selection of [rr-a, rr-b]: only rr-a is ready because rr-b waits on rr-a.
+    let mut selection_body = Vec::new();
+    for id in ["rr-a", "rr-b"] {
+        v1::NodeRevisionPrecondition {
+            node_id: id.into(),
+            expected_revision: node_revision(&daemon, id),
+        }
+        .encode_length_delimited(&mut selection_body)
+        .expect("encode");
+    }
+    let staged = daemon
+        .submit(
+            &owner(),
+            v1::StageBatchRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                batch_id: rid(),
+                purpose: Some(v1::StagePurpose::RunSelection as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(&selection_body),
+                chunk: selection_body,
+                final_chunk: true,
+            },
+        )
+        .await
+        .expect("stage run selection");
+    assert_accepted(&staged);
+
+    let launched = daemon
+        .submit(
+            &owner(),
+            v1::RunReadyRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                selection_ref: staged.result.clone(),
+            },
+        )
+        .await
+        .expect("run ready");
+    assert_eq!(phase(&launched), v1::ReceiptPhase::Accepted);
+    assert_eq!(launched.revision, 1);
+    assert_eq!(node_revision(&daemon, "rr-a"), 2);
+    assert_eq!(node_revision(&daemon, "rr-b"), 1);
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::Agent>(ids::AGENT_CLIENT).and_then(|a| a.state)),
+        Some(v1::AgentState::Running as i32)
+    );
+
+    // Repeating RunReady for rr-b before rr-a finishes launches 0 nodes.
+    let blocked_b = daemon
+        .submit(
+            &owner(),
+            v1::RunReadyRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                selection_ref: Some(v1::Ref {
+                    kind: "plan_nodes".into(),
+                    id: "rr-b".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("run rr-b early");
+    assert_eq!(blocked_b.revision, 0);
+
+    mark_done(&daemon, "rr-a").await;
+    let launched_b = daemon
+        .submit(
+            &owner(),
+            v1::RunReadyRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                selection_ref: Some(v1::Ref {
+                    kind: "plan_nodes".into(),
+                    id: "rr-b".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("run rr-b after prereq done");
+    assert_eq!(launched_b.revision, 1);
+    assert_eq!(node_revision(&daemon, "rr-b"), 2);
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::Agent>(ids::AGENT_REPLAY_TESTS)
+            .and_then(|a| a.state)),
+        Some(v1::AgentState::Running as i32)
+    );
+}
+
+#[tokio::test]
+async fn watch_pr_approve_pr_head_sha_fence_and_review_threads() {
+    let dir = TestDir::new("pr-commands");
+    let daemon = open_seeded(&dir, clock());
+
+    let watched = daemon
+        .submit(
+            &owner(),
+            v1::WatchPrRequest {
+                meta: meta(entity(ids::PR_248), 0),
+                enabled: true,
+            },
+        )
+        .await
+        .expect("watch pr");
+    assert_accepted(&watched);
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::PullRequest>(ids::PR_248).map(|p| p.watched)),
+        Some(true)
+    );
+
+    let unwatched = daemon
+        .submit(
+            &owner(),
+            v1::WatchPrRequest {
+                meta: meta(entity(ids::PR_248), 0),
+                enabled: false,
+            },
+        )
+        .await
+        .expect("unwatch pr");
+    assert_accepted(&unwatched);
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::Watcher>(ids::WATCHER_PRS).map(|w| w.enabled)),
+        Some(false)
+    );
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::Agent>(ids::AGENT_PR_WATCH)
+            .and_then(|a| a.state)),
+        Some(v1::AgentState::Stopped as i32)
+    );
+
+    let stale_approve = daemon
+        .submit(
+            &owner(),
+            v1::ApprovePrRequest {
+                meta: meta(entity(ids::PR_248), 0),
+                head_sha: "deadbeef".into(),
+            },
+        )
+        .await
+        .expect("stale approve");
+    assert_rejected(&stale_approve, IssueCode::RevisionConflict);
+    assert_eq!(
+        stale_approve
+            .issue
+            .as_ref()
+            .and_then(|i| i.winner.as_ref())
+            .map(|w| w.id.as_str()),
+        Some(ids::PR_248)
+    );
+
+    let approved = daemon
+        .submit(
+            &owner(),
+            v1::ApprovePrRequest {
+                meta: meta(entity(ids::PR_248), 0),
+                head_sha: ids::HEAD_248.into(),
+            },
+        )
+        .await
+        .expect("approve pr");
+    assert_accepted(&approved);
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::PullRequest>(ids::PR_248)
+            .and_then(|p| p.approved_head_sha.clone())),
+        Some(ids::HEAD_248.into())
+    );
+
+    // ReviewThread: stale head_sha rejected with StaleTurn, valid Reply increments comment_count, ResolveThread updates PR unresolved_count.
+    let stale_reply = daemon
+        .submit(
+            &owner(),
+            v1::ReplyRequest {
+                meta: meta(entity("thread-193-1"), 0),
+                thread_id: "thread-193-1".into(),
+                head_sha: "wrong-sha".into(),
+                message_ref: Some(v1::Ref {
+                    kind: "messages".into(),
+                    id: "Addressed in latest commit".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("stale reply");
+    assert_rejected(&stale_reply, IssueCode::StaleTurn);
+
+    let replied = daemon
+        .submit(
+            &owner(),
+            v1::ReplyRequest {
+                meta: meta(entity("thread-193-1"), 0),
+                thread_id: "thread-193-1".into(),
+                head_sha: "4e7a913".into(),
+                message_ref: Some(v1::Ref {
+                    kind: "messages".into(),
+                    id: "Addressed in latest commit".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("reply");
+    assert_accepted(&replied);
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::ReviewThread>("thread-193-1")
+            .map(|t| t.comment_count)),
+        Some(3)
+    );
+
+    let resolved = daemon
+        .submit(
+            &owner(),
+            v1::ResolveThreadRequest {
+                meta: meta(entity("thread-193-1"), 0),
+                thread_id: "thread-193-1".into(),
+                resolved: true,
+            },
+        )
+        .await
+        .expect("resolve thread");
+    assert_accepted(&resolved);
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::ReviewThread>("thread-193-1")
+            .map(|t| t.resolved)),
+        Some(true)
+    );
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::PullRequest>(ids::PR_193)
+            .map(|p| p.unresolved_count)),
+        Some(0)
     );
 }

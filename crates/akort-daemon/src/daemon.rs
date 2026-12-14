@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use akort_proto::v1;
 use prost::Message;
+use tokio::sync::{Notify, watch};
 use tonic::Status;
 
 use crate::clock::{Clock, SystemClock};
@@ -23,6 +25,8 @@ pub struct DaemonConfig {
     pub trusted_local_device: Option<String>,
     /// Explicit opt-in to serve plaintext gRPC on a non-loopback address (credentials cross the wire unencrypted).
     pub allow_insecure_plaintext_remote: bool,
+    /// Optional runtime runner wired to drain agent outbox intents (`Steer`, `RestartAgent`).
+    pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
 }
 
 impl DaemonConfig {
@@ -35,7 +39,13 @@ impl DaemonConfig {
             clock: Arc::new(SystemClock),
             trusted_local_device: Some("desktop-local".to_owned()),
             allow_insecure_plaintext_remote: false,
+            agent_runner: None,
         }
+    }
+
+    pub fn with_agent_runner(mut self, runner: Arc<dyn mission::AgentRunner>) -> Self {
+        self.agent_runner = Some(runner);
+        self
     }
 
     pub fn with_trusted_local_device(mut self, device: Option<String>) -> Self {
@@ -175,7 +185,7 @@ commands! {
     SendRequest => mission::send;
     QueueRequest => mission::queue;
     EditQueueRequest => mission::edit_queue;
-    SteerRequest => not_served;
+    SteerRequest => mission::steer;
     AnswerRequestRequest => mission::answer_request;
     UpdateStageRequest => not_served;
     UpdateTodoRequest => mission::update_todo;
@@ -188,15 +198,15 @@ commands! {
     StopSubtreeRequest => mission::stop_subtree;
     StopAllRequest => mission::stop_all;
     ResumeAgentRequest => mission::resume_agent;
-    RestartAgentRequest => not_served;
+    RestartAgentRequest => mission::restart_agent;
     PauseTreeRequest => mission::pause_tree;
     ResumeTreeRequest => mission::resume_tree;
-    SetWatcherRequest => not_served;
+    SetWatcherRequest => mission::set_watcher;
     KillProcessRequest => process::kill_process;
 
     EditNodeRequest => plan_engine::edit_node;
     ReviewDeltaRequest => not_served;
-    RunReadyRequest => not_served;
+    RunReadyRequest => plan_engine::run_ready;
     GrantFilesRequest => plan_engine::grant_files;
     ReleaseFilesRequest => plan_engine::release_files;
     PublishContractRequest => not_served;
@@ -211,11 +221,11 @@ commands! {
 
     LinkPrRequest => plan_engine::link_pr;
     UnlinkPrRequest => not_served;
-    WatchPrRequest => not_served;
+    WatchPrRequest => plan_engine::watch_pr;
     GenerateGuideRequest => not_served;
-    ReplyRequest => not_served;
-    ResolveThreadRequest => not_served;
-    ApprovePrRequest => not_served;
+    ReplyRequest => plan_engine::reply;
+    ResolveThreadRequest => plan_engine::resolve_thread;
+    ApprovePrRequest => plan_engine::approve_pr;
     WithdrawMergeRequest => not_served;
 
     RegisterHarnessRequest => harness::register_harness;
@@ -224,7 +234,8 @@ commands! {
     SetFallbackPolicyRequest => scheduler::set_fallback_policy;
     FailbackRequest => scheduler::failback;
     UpdateRoleRequest => not_served;
-    SetMcpServerRequest => not_served;
+    SetMcpServerRequest => harness::set_mcp_server;
+    SetAgentRouteRequest => scheduler::set_agent_route;
 
     BeginPairingRequest => remote::begin_pairing, redact identity;
     PairDeviceRequest => remote::pair_device, redact identity;
@@ -267,6 +278,10 @@ impl Command for v1::SetAccountStatusRequest {
 pub struct AkortDaemon {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) outbox_notify: Arc<Notify>,
+    pub(crate) shutdown_tx: watch::Sender<bool>,
+    pub(crate) active_outbox_workers: Arc<AtomicUsize>,
+    pub(crate) agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     trusted_local_device: Option<String>,
     allow_insecure_plaintext_remote: bool,
 }
@@ -299,11 +314,14 @@ impl AkortDaemon {
     pub fn open(config: DaemonConfig) -> Result<Arc<Self>, DaemonError> {
         let name = config.environment_name.clone();
         let seed = config.seed_atlas;
+        let outbox_notify = Arc::new(Notify::new());
+        let (shutdown_tx, _) = watch::channel(false);
         let store = Store::open(
             OpenOptions {
                 state_dir: &config.state_dir,
                 environment_id: config.environment_id.as_deref(),
                 clock: config.clock.clone(),
+                outbox_notify: outbox_notify.clone(),
             },
             move |writer| {
                 writer
@@ -330,6 +348,10 @@ impl AkortDaemon {
         Ok(Arc::new(Self {
             store,
             clock: config.clock,
+            outbox_notify,
+            shutdown_tx,
+            active_outbox_workers: Arc::new(AtomicUsize::new(0)),
+            agent_runner: config.agent_runner,
             trusted_local_device: config.trusted_local_device,
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
         }))
@@ -539,6 +561,8 @@ impl AkortDaemon {
 
     /// Stops the writer after draining queued commits; further submissions fail.
     pub fn shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
+        self.outbox_notify.notify_waiters();
         self.store.shutdown();
     }
 }

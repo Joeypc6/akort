@@ -70,6 +70,11 @@ pub enum ScenarioInput {
     HostReachable {
         environment_id: String,
     },
+    /// Inserts one plan node scoped to `mission_id` for multi-mission plan scenarios.
+    AddPlanNode {
+        mission_id: String,
+        node: Box<v1::PlanNode>,
+    },
     /// The next command commits but its reply is lost.
     LoseNextReply,
     /// Every client stream ends with a transport error.
@@ -278,10 +283,15 @@ impl World {
                         self.effective_trigger(&p, index)
                     })
                     .and_then(|t| t.on_provider_outage_after_secs);
-                if let Some(secs) = threshold
-                    && (now - since).num_seconds() >= secs as i64
-                {
-                    self.fall_back(&agent, MoveCause::SustainedOutage);
+                if let Some(secs) = threshold {
+                    let effective_secs = secs.clamp(
+                        akort_proto::MIN_OUTAGE_FAILOVER_SECS,
+                        akort_proto::MAX_OUTAGE_FAILOVER_SECS,
+                    );
+                    let threshold_secs = i64::try_from(effective_secs).unwrap_or(i64::MAX);
+                    if (now - since).num_seconds() >= threshold_secs {
+                        self.fall_back(&agent, MoveCause::SustainedOutage);
+                    }
                 }
             }
         }
@@ -479,10 +489,14 @@ impl Shared {
             ScenarioInput::TurnBoundary { agent_id } => {
                 w.require_agent(&agent_id)?;
                 let turn = w.next_id("turn");
-                w.update_agent(&agent_id, |rec| rec.current_turn = turn);
-                if w.fallback
-                    .get(&agent_id)
-                    .is_some_and(|s| s.failback_pending)
+                w.update_agent(&agent_id, |rec| {
+                    rec.current_turn = turn;
+                    rec.turn_settled = true;
+                });
+                if !w.apply_pending_route(&agent_id)
+                    && w.fallback
+                        .get(&agent_id)
+                        .is_some_and(|s| s.failback_pending)
                 {
                     w.fail_back(&agent_id);
                 }
@@ -508,6 +522,14 @@ impl Shared {
                     v1::CheckStatus::Failure,
                     "src/export.rs:216",
                 );
+                let source_agent = w.agents.get("agent-ue-root");
+                let source_mission_id = source_agent.map(|a| a.mission_id.clone());
+                let source_mission_title = source_mission_id
+                    .as_deref()
+                    .and_then(|mid| w.missions.get(mid))
+                    .map(|m| m.mission.title.clone());
+                let source_agent_title = source_agent.map(|a| a.agent.title.clone());
+                let source_agent_role = source_agent.map(|a| a.agent.role_key.clone());
                 let request = v1::OwnerRequest {
                     r#ref: Some(w.r("owner_request", REQUEST_BEACON_CI, 1)),
                     source_id: "agent-ue-root".to_owned(),
@@ -520,8 +542,17 @@ impl Shared {
                         check_name: BEACON_FAILING_CHECK.to_owned(),
                         head_sha: head,
                         log_ref: Some(w.r("log", "src/export.rs:216", 1)),
+                        location: Some("src/export.rs:216".to_owned()),
+                        excerpt: Some(
+                            "assertion `left == right` failed: local day boundary crossed UTC midnight\n  left: \"2026-12-04\"\n right: \"2026-12-05\""
+                                .to_owned(),
+                        ),
                     })),
                     resolution: None,
+                    source_mission_id,
+                    source_mission_title,
+                    source_agent_title,
+                    source_agent_role,
                 };
                 w.labels.insert(
                     REQUEST_BEACON_CI.to_owned(),
@@ -581,8 +612,33 @@ impl Shared {
                 let pending: Vec<String> = w
                     .missions
                     .iter()
-                    .filter(|(_, m)| {
-                        m.mission.pause_phase == Some(v1::PausePhase::PausePending as i32)
+                    .filter(|(id, m)| {
+                        if m.mission.pause_phase != Some(v1::PausePhase::PausePending as i32) {
+                            return false;
+                        }
+                        let mut any_unresolved = false;
+                        for agent in w.agents.values().filter(|a| {
+                            a.mission_id == **id
+                                && !matches!(
+                                    a.agent.state.and_then(|s| v1::AgentState::try_from(s).ok()),
+                                    Some(
+                                        v1::AgentState::Done
+                                            | v1::AgentState::Failed
+                                            | v1::AgentState::Stopped
+                                    )
+                                )
+                        }) {
+                            let host = &agent.agent.execution_environment_id;
+                            let host_stale = host != &w.env_id
+                                && w.environments
+                                    .get(host)
+                                    .is_some_and(|e| e.stale_since.is_some());
+                            if w.host_unreachable.contains(host) || host_stale {
+                                any_unresolved = true;
+                                break;
+                            }
+                        }
+                        !any_unresolved
                     })
                     .map(|(id, _)| id.clone())
                     .collect();
@@ -599,6 +655,36 @@ impl Shared {
                         w.emit(Change::Mission(mission));
                     }
                 }
+            }
+            ScenarioInput::AddPlanNode { mission_id, node } => {
+                let mut node = *node;
+                if !w.missions.contains_key(&mission_id) {
+                    return Err(ClientError::NotFound(format!("mission {mission_id}")));
+                }
+                if node.id.is_empty() {
+                    return Err(ClientError::InvalidArgument("node.id is required".into()));
+                }
+                if node.revision == 0 {
+                    node.revision = 1;
+                }
+                let ordinal = w.nodes.values().map(|rec| rec.ordinal).max().unwrap_or(0) + 1;
+                let title = node.title.clone().unwrap_or_else(|| node.id.clone());
+                let id = node.id.clone();
+                w.labels.insert(id.clone(), title.clone());
+                w.nodes.insert(
+                    id,
+                    super::world::NodeRec {
+                        node: node.clone(),
+                        mission_id,
+                        ordinal,
+                        title,
+                        done: false,
+                        launched: false,
+                        lease_holder: false,
+                        unsettled_effect: false,
+                    },
+                );
+                w.emit(Change::PlanNode(node));
             }
             ScenarioInput::LoseNextReply => w.lose_next_reply = true,
             ScenarioInput::DisconnectClients => w.disconnect_clients(),

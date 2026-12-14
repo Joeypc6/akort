@@ -1,26 +1,28 @@
-//! Coordinator 24/7 surface: 32px jump strip, bounded transcript, and L2 composer.
+//! Coordinator 24/7 surface: 32px jump strip, cached bounded transcript, and multi-line composer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use akort_client::shadow::atlas::{
-    ACCOUNT_CLAUDE_MAX, ACCOUNT_CLAUDE_TEAM, ACCOUNT_CODEX_STUDIO, ACCOUNT_CODEX_TEAM,
-    ACCOUNT_NORTH, AGENT_COORDINATOR, AGENT_EVENTS, AGENT_LOCATION_STREAM, AGENT_MAP_VIEW,
-    AGENT_ROUTE_REPLAY, WAVE_01, WAVE_02, WAVE_03,
+    AGENT_COORDINATOR, AGENT_EVENTS, AGENT_LOCATION_STREAM, AGENT_MAP_VIEW, AGENT_ROUTE_REPLAY,
+    WAVE_01, WAVE_02, WAVE_03,
 };
 use akort_client::{QueueEdit, StoreSnapshot};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ContentMask, Context, Entity, FocusHandle, FontWeight,
-    Global, InteractiveElement, IntoElement, KeyDownEvent, Keystroke, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, TextAlign, TextRun, canvas,
-    div, fill, point, px, size,
+    AnyElement, App, ClickEvent, Context, Entity, EntityId, FocusHandle, Focusable as _,
+    FontWeight, Global, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, div, px,
 };
 
 use crate::components;
 use crate::layout::{LayoutMode, LayoutRects, Rect};
-use crate::session::{DensityMode, DesktopSession, PanelTab};
+use crate::session::{
+    AgentTarget, DesktopSession, PanelTab, ToastUndoAction, resolve_agent_route_view,
+};
+use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme::{self, AgentState};
 use crate::v1;
-use crate::views::{local, placed, tree};
+use crate::views::{agent_chat, local, placed, shortcuts};
 
 const EXPANDED_WAVE_LIMIT: usize = 8;
 const NEEDS_YOU_STRIP_H: f32 = 32.0;
@@ -28,10 +30,9 @@ const MESSAGE_AVATAR_SIZE: f32 = 28.0;
 const MESSAGE_TEXT_SIZE: f32 = 14.0;
 const MESSAGE_LINE_HEIGHT: f32 = 21.7;
 const SPAWN_CARD_H: f32 = 56.0;
-const COMPOSER_CARET_PADDING: f32 = 12.0;
 
 #[cfg(test)]
-fn left_wave_gutter_width(_mode: LayoutMode, _density: DensityMode) -> f32 {
+fn left_wave_gutter_width(_mode: LayoutMode) -> f32 {
     0.0
 }
 
@@ -48,6 +49,7 @@ pub struct CoordinatorUiState {
     pub expanded_waves: HashSet<String>,
     pub queue_editor_open: bool,
     pub jump_filter: JumpFilter,
+    pub editing_queue_item: Option<String>,
 }
 
 impl CoordinatorUiState {
@@ -59,17 +61,12 @@ impl CoordinatorUiState {
 }
 
 #[derive(Default)]
-struct ComposerCursorEntry {
-    cursor: usize,
-    scroll_x: f32,
-    last_draft: String,
-}
-
-#[derive(Default)]
 struct CoordinatorComposerState {
     focus_handle: Option<FocusHandle>,
-    popout_focus_handles: HashMap<String, FocusHandle>,
-    cursors: HashMap<String, ComposerCursorEntry>,
+    subscriptions: HashMap<String, (EntityId, Subscription)>,
+    last_synced_drafts: HashMap<String, String>,
+    queue_edit_subs: HashMap<String, (EntityId, Subscription)>,
+    editing_queue_fallback: Option<String>,
 }
 
 impl Global for CoordinatorComposerState {}
@@ -82,124 +79,118 @@ pub fn coordinator_composer_focus_handle(cx: &mut App) -> FocusHandle {
     {
         return existing;
     }
-    let handle = cx.focus_handle();
+    let input = text_input::input_for(
+        "coordinator-composer:main:default",
+        TextInputConfig::composer("Message Coordinator…"),
+        cx,
+    );
+    let handle = input.focus_handle(cx);
     cx.default_global::<CoordinatorComposerState>().focus_handle = Some(handle.clone());
     handle
 }
 
-fn popout_composer_focus_handle(target_agent_id: &str, cx: &mut App) -> FocusHandle {
-    if let Some(existing) = cx
-        .try_global::<CoordinatorComposerState>()
-        .and_then(|s| s.popout_focus_handles.get(target_agent_id))
-        .cloned()
+#[derive(Clone, Default)]
+struct CachedThreadSummary {
+    wave3_item_keys: Arc<Vec<String>>,
+    spawn_agent_ids: Arc<Vec<String>>,
+    total_count: usize,
+}
+
+#[derive(Default)]
+struct CoordinatorTranscriptCache {
+    snapshot_revision: Option<u64>,
+    snapshot_transcript: Option<Arc<BTreeMap<String, v1::TranscriptItem>>>,
+    threads: HashMap<String, CachedThreadSummary>,
+    #[cfg(test)]
+    rebuild_count: usize,
+}
+
+impl Global for CoordinatorTranscriptCache {}
+
+fn cached_coordinator_summary(
+    snapshot: &StoreSnapshot,
+    thread_id: &str,
+    cx: &mut App,
+) -> CachedThreadSummary {
+    if let Some(cache) = cx.try_global::<CoordinatorTranscriptCache>()
+        && cache.snapshot_revision == Some(snapshot.revision)
+        && cache
+            .snapshot_transcript
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &snapshot.transcript))
+        && let Some(entry) = cache.threads.get(thread_id)
     {
-        return existing;
+        return entry.clone();
     }
-    let handle = cx.focus_handle();
-    cx.default_global::<CoordinatorComposerState>()
-        .popout_focus_handles
-        .insert(target_agent_id.to_owned(), handle.clone());
-    handle
-}
 
-fn clamp_cursor(text: &str, cursor: usize) -> usize {
-    let mut c = cursor.min(text.len());
-    while c > 0 && !text.is_char_boundary(c) {
-        c -= 1;
-    }
-    c
-}
+    let mut wave3_entries: Vec<(&String, &v1::TranscriptItem)> = snapshot
+        .transcript
+        .iter()
+        .filter(|(_, item)| {
+            item.thread_id == thread_id && item.wave_id != WAVE_01 && item.wave_id != WAVE_02
+        })
+        .collect();
+    wave3_entries.sort_by(|(_, a), (_, b)| {
+        let ts_of = |item: &v1::TranscriptItem| {
+            item.occurred_at
+                .as_ref()
+                .map_or((i64::MAX, 0i32), |t| (t.seconds, t.nanos))
+        };
+        let a_id = a.r#ref.as_ref().map_or("", |r| r.id.as_str());
+        let b_id = b.r#ref.as_ref().map_or("", |r| r.id.as_str());
+        ts_of(a)
+            .cmp(&ts_of(b))
+            .then_with(|| a.ordinal.cmp(&b.ordinal))
+            .then_with(|| a_id.cmp(b_id))
+    });
+    let total_count = snapshot
+        .transcript
+        .values()
+        .filter(|item| item.thread_id == thread_id)
+        .count();
+    let wave3_item_keys: Vec<String> = wave3_entries.into_iter().map(|(k, _)| k.clone()).collect();
+    let spawn_agent_ids = timeline_spawn_agent_ids(snapshot, thread_id);
 
-fn prev_char_boundary(text: &str, cursor: usize) -> usize {
-    let c = clamp_cursor(text, cursor);
-    if c == 0 {
-        return 0;
-    }
-    text[..c]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(idx, _)| idx)
-}
-
-fn next_char_boundary(text: &str, cursor: usize) -> usize {
-    let c = clamp_cursor(text, cursor);
-    if c >= text.len() {
-        return text.len();
-    }
-    text[c..]
-        .chars()
-        .next()
-        .map_or(text.len(), |ch| c + ch.len_utf8())
-}
-
-fn coordinator_composer_cursor(key: &str, draft: &str, cx: &mut App) -> usize {
-    let state = cx.default_global::<CoordinatorComposerState>();
-    let entry = state.cursors.entry(key.to_owned()).or_default();
-    if entry.last_draft != draft {
-        entry.cursor = draft.len();
-        if draft.is_empty() {
-            entry.scroll_x = 0.0;
-        }
-        entry.last_draft = draft.to_owned();
-    } else {
-        entry.cursor = clamp_cursor(draft, entry.cursor);
-    }
-    entry.cursor
-}
-
-fn coordinator_composer_scroll_x(key: &str, draft: &str, cx: &mut App) -> f32 {
-    if draft.is_empty() {
-        return 0.0;
-    }
-    cx.try_global::<CoordinatorComposerState>()
-        .and_then(|s| s.cursors.get(key))
-        .map_or(0.0, |entry| entry.scroll_x)
-}
-
-fn set_coordinator_composer_cursor(key: &str, draft: &str, cursor: usize, cx: &mut App) {
-    let state = cx.default_global::<CoordinatorComposerState>();
-    let entry = state.cursors.entry(key.to_owned()).or_default();
-    entry.cursor = clamp_cursor(draft, cursor);
-    if draft.is_empty() {
-        entry.scroll_x = 0.0;
-    }
-    entry.last_draft = draft.to_owned();
-}
-
-fn set_coordinator_composer_scroll_x(key: &str, scroll_x: f32, cx: &mut App) {
-    let state = cx.default_global::<CoordinatorComposerState>();
-    let entry = state.cursors.entry(key.to_owned()).or_default();
-    entry.scroll_x = scroll_x;
-}
-
-/// Maps CR/LF to ASCII spaces (1:1 byte-offset preserving) for GPUI's single-line `shape_line`.
-fn single_line_display_text(draft: &str) -> String {
-    draft
-        .chars()
-        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
-        .collect()
-}
-
-/// Computes the exact horizontal scroll offset in logical pixels using shaped text coordinates.
-fn compute_composer_scroll_x(
-    prev_scroll_x: f32,
-    caret_x: f32,
-    line_width: f32,
-    viewport_width: f32,
-) -> f32 {
-    let usable_width = (viewport_width - COMPOSER_CARET_PADDING).max(1.0);
-    let mut scroll_x = if prev_scroll_x.is_finite() {
-        prev_scroll_x.max(0.0)
-    } else {
-        0.0
+    let summary = CachedThreadSummary {
+        wave3_item_keys: Arc::new(wave3_item_keys),
+        spawn_agent_ids: Arc::new(spawn_agent_ids),
+        total_count,
     };
-    if caret_x - scroll_x > usable_width {
-        scroll_x = caret_x - usable_width;
-    } else if caret_x < scroll_x {
-        scroll_x = caret_x;
+
+    let cache = cx.default_global::<CoordinatorTranscriptCache>();
+    let same_snap = cache.snapshot_revision == Some(snapshot.revision)
+        && cache
+            .snapshot_transcript
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &snapshot.transcript));
+    if !same_snap {
+        cache.snapshot_revision = Some(snapshot.revision);
+        cache.snapshot_transcript = Some(Arc::clone(&snapshot.transcript));
+        cache.threads.clear();
     }
-    let max_scroll = (line_width - usable_width).max(0.0);
-    scroll_x.clamp(0.0, max_scroll)
+    cache.threads.insert(thread_id.to_owned(), summary.clone());
+    #[cfg(test)]
+    {
+        cache.rebuild_count += 1;
+    }
+    summary
+}
+
+fn resolve_composer_target(session: &DesktopSession, root_id: &str) -> AgentTarget {
+    let target_agent_id = session
+        .composer_target_agent_id()
+        .unwrap_or_else(|| root_id.to_owned());
+    session
+        .resolve_agent_target(&target_agent_id)
+        .unwrap_or_else(|| AgentTarget {
+            mission_id: session.active_mission_id.clone(),
+            thread_id: session
+                .agent(&target_agent_id)
+                .map(|a| a.thread_id.clone())
+                .or_else(|| session.coordinator_thread_id())
+                .unwrap_or_default(),
+            agent_id: target_agent_id,
+        })
 }
 
 /// Fills `layout.coordinator`; children use `jump_strip`, `reading_column` and `composer`.
@@ -211,7 +202,7 @@ pub fn render_coordinator(
     render_coordinator_with_state(session, layout, None, cx)
 }
 
-/// Renders Coordinator with optional interactive view-local state (expanded waves, queue editor, jump filter).
+/// Renders Coordinator with optional interactive view-local state (expanded batches, queue editor, jump filter).
 pub fn render_coordinator_with_state(
     session: &DesktopSession,
     layout: &LayoutRects,
@@ -224,14 +215,16 @@ pub fn render_coordinator_with_state(
     let expanded_waves = ui
         .map(|u| u.read(cx).expanded_waves.clone())
         .unwrap_or_default();
-    let queue_editor_open = ui.is_some_and(|u| u.read(cx).queue_editor_open);
+    let queue_editor_open =
+        session.queue_editor_open || ui.is_some_and(|u| u.read(cx).queue_editor_open);
 
     let root_id = session
         .coordinator_agent_id()
         .unwrap_or_else(|| AGENT_COORDINATOR.to_owned());
     let root_agent = session.agent(&root_id);
     let thread_id = session.coordinator_thread_id().unwrap_or_default();
-    let queue_entries = session.snapshot.queue_view(&thread_id);
+    let composer_target = resolve_composer_target(session, &root_id);
+    let queue_entries = session.snapshot.queue_view(&composer_target.thread_id);
 
     let jump = render_jump_strip(session, root_agent, jump_filter, ui, bump, cx);
     let reading = render_reading_area(
@@ -243,7 +236,7 @@ pub fn render_coordinator_with_state(
         ui,
         cx,
     );
-    let composer = render_composer(session, layout, &root_id, false, cx);
+    let composer = render_composer(session, layout, &root_id, &composer_target, false, cx);
 
     let jump_local = local(layout.jump_strip, frame);
     let body_rect = Rect::new(
@@ -272,6 +265,7 @@ pub fn render_coordinator_with_state(
     if !queue_entries.is_empty() {
         bottom_dock = bottom_dock.child(render_queue_section(
             session,
+            &composer_target,
             &queue_entries,
             queue_editor_open,
             ui,
@@ -279,10 +273,19 @@ pub fn render_coordinator_with_state(
             cx,
         ));
     }
+    if let Some(staged) = session.staged_handoffs.get(&composer_target.agent_id) {
+        bottom_dock = bottom_dock.child(agent_chat::render_staged_handoff_pill(
+            &composer_target.agent_id,
+            staged,
+            session.is_handoff_backend_queued(&composer_target.agent_id),
+            bump,
+            cx,
+        ));
+    }
     bottom_dock = bottom_dock.child(
         div()
             .w_full()
-            .h(px(layout.composer.h))
+            .min_h(px(layout.composer.h))
             .flex_none()
             .child(composer),
     );
@@ -391,7 +394,7 @@ pub fn render_agent_surface(
         .text_color(theme::BODY);
 
     if items.is_empty() {
-        let route_text = agent_route_summary(session, agent_id);
+        let route_view = resolve_agent_route_view(&session.snapshot, agent_id);
         transcript = transcript.child(
             div()
                 .w_full()
@@ -405,7 +408,7 @@ pub fn render_agent_surface(
                 .child(components::text(
                     theme::size::CONVERSATION + bump,
                     theme::BODY,
-                    format!("Active route: {route_text}"),
+                    format!("Active route: {}", route_view.display_full),
                 )),
         );
     } else {
@@ -438,6 +441,12 @@ pub fn render_agent_surface(
         composer_radius: 10.0,
     };
 
+    let target = AgentTarget {
+        mission_id: session.mission_id_for_agent(agent_id),
+        agent_id: agent_id.to_owned(),
+        thread_id,
+    };
+
     div()
         .flex()
         .flex_col()
@@ -449,13 +458,14 @@ pub fn render_agent_surface(
         .child(
             div()
                 .flex_none()
-                .h(px(88.0))
+                .min_h(px(88.0))
                 .px(px(16.0))
                 .pb(px(16.0))
                 .child(render_composer(
                     session,
                     &composer_layout,
                     agent_id,
+                    &target,
                     true,
                     cx,
                 )),
@@ -586,6 +596,14 @@ fn render_reading_area(
         .into_any_element()
 }
 
+pub(crate) fn batch_progress_label(done: u64, required: u64) -> String {
+    if required > 0 && done >= required {
+        format!("All {required} leads done")
+    } else {
+        format!("Waiting on {done}/{required} leads")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_thread_column(
     session: &DesktopSession,
@@ -597,9 +615,12 @@ fn render_thread_column(
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let is_guided = session.density == DensityMode::Guided && layout.mode != LayoutMode::Wide;
-    let is_dense = !is_guided;
     let is_portrait = layout.mode == LayoutMode::Portrait;
+    let summary = cached_coordinator_summary(&session.snapshot, thread_id, cx);
+    let root_id = session
+        .coordinator_agent_id()
+        .unwrap_or_else(|| AGENT_COORDINATOR.to_owned());
+
     let mut col = div()
         .flex()
         .flex_col()
@@ -614,171 +635,219 @@ fn render_thread_column(
         col = col.child(bar);
     }
 
-    if is_guided {
-        let root_id = session.coordinator_agent_id().unwrap_or_default();
-        let focus_ids: Vec<String> = tree::guided_focus_ids(&session.snapshot.agents, &root_id)
-            .into_iter()
-            .filter(|id| *id != root_id)
-            .collect();
-        let titles: Vec<&str> = focus_ids
-            .iter()
-            .filter_map(|id| session.agent(id).map(|a| a.title.as_str()))
-            .collect();
-        let opener = if titles.is_empty() {
-            "Planning the first wave. I'll check in once the contract is ready or if I need a decision.".to_owned()
-        } else {
-            format!(
-                "Starting with {}. I'll check in once the contract is ready or if I need a decision.",
-                titles.join(" and ")
+    if jump_filter != JumpFilter::Errors {
+        col = col
+            .child(render_folded_wave(
+                session,
+                thread_id,
+                WAVE_01,
+                "Batch 1 · Location events · 38 turns",
+                "3/3 done",
+                expanded_waves.contains(WAVE_01),
+                ui,
+                bump,
+                cx,
+            ))
+            .child(render_folded_wave(
+                session,
+                thread_id,
+                WAVE_02,
+                "Batch 2 · Map prototype · 62 turns",
+                "4/4 done",
+                expanded_waves.contains(WAVE_02),
+                ui,
+                bump,
+                cx,
+            ));
+    }
+
+    let (w3_done, w3_req) = session
+        .snapshot
+        .waves
+        .get(WAVE_03)
+        .map_or((4, 6), |w| (w.finished_count, w.required_count));
+    let batch_status = batch_progress_label(w3_done, w3_req);
+
+    col = col.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(8.0))
+            .pt(px(2.0))
+            .child(
+                components::mono(theme::size::MONO_COUNTER + bump, theme::ACCENT, "Batch 3")
+                    .flex_none(),
             )
-        };
+            .child(
+                components::text(theme::size::SECTION + bump, theme::ACCENT, "LIVE UPDATES")
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex_none(),
+            )
+            .child(div().flex_1().min_w(px(8.0)).h(px(1.0)).bg(theme::HAIRLINE))
+            .child(
+                components::mono(
+                    theme::size::MONO_COUNTER + bump,
+                    theme::TERTIARY,
+                    batch_status,
+                )
+                .min_w_0()
+                .truncate(),
+            ),
+    );
+
+    if jump_filter == JumpFilter::Errors {
+        if let Some(divider) = render_latest_handoff_divider(session, &root_id, thread_id, bump, cx)
+        {
+            col = col.child(divider);
+        } else {
+            col = col.child(components::metadata(
+                theme::size::CHROME + bump,
+                "No errors or handoffs recorded in this thread.",
+            ));
+        }
+    } else {
         col = col
             .child(render_message_block(
                 "You",
                 "10:23",
                 "Ship live courier tracking on iOS and Android without breaking offline replay. Keep the map responsive when pings spike.",
-                true,
+                SpeakerStyle::Owner,
                 None,
                 bump,
             ))
             .child(render_message_block(
                 "Coordinator",
                 "10:24",
-                &opener,
-                false,
+                "Splitting into Batch 3: Location stream, Map view, Client, Events, and Replay tests. I'll wait for all leads to report back and flag any API contract questions.",
+                SpeakerStyle::Coordinator,
                 None,
                 bump,
             ));
-        for agent_id in &focus_ids {
-            if let Some(card) = render_spawn_card(session, agent_id, bump, cx) {
-                col = col.child(card);
+
+        if jump_filter != JumpFilter::Decisions {
+            for agent_id in summary.spawn_agent_ids.iter() {
+                if let Some(card) = render_spawn_card(session, agent_id, bump, cx) {
+                    col = col.child(card);
+                }
             }
         }
 
-        for extra in extra_live_messages(session, thread_id) {
-            col = col.child(render_message_block("You", "now", &extra, true, None, bump));
-        }
-    } else {
-        if jump_filter != JumpFilter::Errors {
-            col = col
-                .child(render_folded_wave(
-                    session,
-                    thread_id,
-                    WAVE_01,
-                    "01 Location events · 38 turns",
-                    "3/3 done",
-                    expanded_waves.contains(WAVE_01),
-                    ui,
-                    bump,
-                    cx,
-                ))
-                .child(render_folded_wave(
-                    session,
-                    thread_id,
-                    WAVE_02,
-                    "02 Map prototype · 62 turns",
-                    "4/4 done",
-                    expanded_waves.contains(WAVE_02),
-                    ui,
-                    bump,
-                    cx,
-                ));
-        }
-
-        let (w3_done, w3_req) = session
-            .snapshot
-            .waves
-            .get(WAVE_03)
-            .map_or((4, 6), |w| (w.finished_count, w.required_count));
-        col = col.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .overflow_hidden()
-                .gap(px(8.0))
-                .pt(px(2.0))
-                .child(
-                    components::mono(theme::size::MONO_COUNTER + bump, theme::ACCENT, "03")
-                        .flex_none(),
-                )
-                .child(
-                    components::text(theme::size::SECTION + bump, theme::ACCENT, "LIVE UPDATES")
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .flex_none(),
-                )
-                .child(div().flex_1().min_w(px(8.0)).h(px(1.0)).bg(theme::HAIRLINE))
-                .child(
-                    components::mono(
-                        theme::size::MONO_COUNTER + bump,
-                        theme::TERTIARY,
-                        format!("{w3_done}/{w3_req} leads done · Barrier armed"),
-                    )
-                    .min_w_0()
-                    .truncate(),
-                ),
+        let timeline = ordered_coordinator_timeline(
+            &session.snapshot,
+            &root_id,
+            &summary.wave3_item_keys,
+            jump_filter != JumpFilter::Decisions,
         );
-
-        if jump_filter == JumpFilter::Errors {
-            col = col.child(render_rollover_line(session, bump));
-        } else {
-            col = col
-                .child(render_message_block(
-                    "You",
-                    "10:23",
-                    "Ship live courier tracking on iOS and Android without breaking offline replay. Keep the map responsive when pings spike.",
-                    true,
-                    None,
-                    bump,
-                ))
-                .child(render_message_block(
-                    "Coordinator",
-                    "10:24",
-                    "Splitting into Wave 03: Location stream, Map view, Client, Events, and Replay tests. I'll hold the barrier until all leads report back and flag any API contract questions.",
-                    false,
-                    None,
-                    bump,
-                ));
-
-            if jump_filter != JumpFilter::Decisions {
-                let spawn_ids = wave_spawn_agent_ids(session, thread_id, is_dense);
-                for agent_id in spawn_ids {
-                    if let Some(card) = render_spawn_card(session, &agent_id, bump, cx) {
-                        col = col.child(card);
+        for (idx, entry) in timeline.iter().enumerate() {
+            match entry {
+                CoordinatorTimelineEntry::Transcript { key, .. } => {
+                    let Some(item) = session.snapshot.transcript.get(key) else {
+                        continue;
+                    };
+                    let time = agent_chat::format_timestamp(
+                        item.occurred_at.as_ref().map(|t| (t.seconds, t.nanos)),
+                    );
+                    match item.body.as_ref() {
+                        Some(v1::transcript_item::Body::Text(seg)) => {
+                            if seg.text.starts_with("Wave 03 · Live updates") {
+                                let clean_body = format!(
+                                    "Batch 3 · {}. Map view handed off cleanly to North; Location stream is waiting on the refresh cadence.",
+                                    batch_progress_label(w3_done, w3_req)
+                                );
+                                col = col.child(render_message_block(
+                                    "Coordinator",
+                                    if time.is_empty() { "10:47" } else { &time },
+                                    &clean_body,
+                                    SpeakerStyle::Coordinator,
+                                    Some("Replay evidence · 8 cases"),
+                                    bump,
+                                ));
+                            } else {
+                                col = col.child(render_attributed_text_segment(
+                                    session, seg, &time, bump,
+                                ));
+                            }
+                        }
+                        Some(v1::transcript_item::Body::Handoff(notice)) => {
+                            let item_key = item
+                                .r#ref
+                                .as_ref()
+                                .map(|r| r.id.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(key.as_str());
+                            col = col.child(agent_chat::render_handoff_divider_concise(
+                                session, &root_id, item_key, notice, &time, bump, cx,
+                            ));
+                        }
+                        Some(v1::transcript_item::Body::Tool(tool)) => {
+                            col = col.child(agent_chat::render_tool_item(tool, &time, bump));
+                        }
+                        Some(v1::transcript_item::Body::Approval(notice)) => {
+                            col = col.child(agent_chat::render_approval_item(
+                                session, notice, &time, idx, bump, cx,
+                            ));
+                        }
+                        Some(v1::transcript_item::Body::Marker(notice)) => {
+                            col = col.child(agent_chat::render_marker_item(notice, bump));
+                        }
+                        Some(v1::transcript_item::Body::Evidence(ev)) => {
+                            col = col.child(agent_chat::render_evidence_item(ev, &time, bump));
+                        }
+                        Some(v1::transcript_item::Body::Spawn(_)) | None => {}
                     }
                 }
-                col = col.child(render_rollover_line(session, bump));
-            }
-
-            if is_dense {
-                col = col.child(render_message_block(
-                    "Coordinator",
-                    "10:47",
-                    "Wave 03 · 4/6 leads done · Barrier armed. Map view rolled over cleanly to North; Location stream is waiting on the refresh cadence.",
-                    false,
-                    Some("Replay evidence · 8 cases"),
-                    bump,
-                ));
-            }
-
-            for extra in extra_live_messages(session, thread_id) {
-                col = col.child(render_message_block("You", "now", &extra, true, None, bump));
+                CoordinatorTimelineEntry::FallbackHandoff {
+                    agent_id,
+                    key,
+                    notice,
+                    occurred_at,
+                    ..
+                } => {
+                    let time = agent_chat::format_timestamp(*occurred_at);
+                    col = col.child(agent_chat::render_handoff_divider_concise(
+                        session, agent_id, key, notice, &time, bump, cx,
+                    ));
+                }
             }
         }
     }
 
-    div()
+    let scroll_key = format!("coordinator:{thread_id}");
+    let (scroll_handle, show_jump_pill, unread_count) =
+        agent_chat::sync_transcript_scroll(&scroll_key, summary.total_count, cx);
+
+    let scroll_view = div()
         .id("coordinator-thread")
+        .size_full()
+        .min_w_0()
+        .overflow_hidden()
+        .overflow_y_scroll()
+        .track_scroll(&scroll_handle)
+        .child(col);
+
+    let mut wrapper = div()
+        .relative()
         .flex_1()
         .min_w_0()
         .w_full()
         .h_full()
         .overflow_hidden()
-        .overflow_y_scroll()
-        .child(col)
-        .into_any_element()
+        .child(scroll_view);
+
+    if show_jump_pill {
+        wrapper = wrapper.child(agent_chat::render_new_messages_pill(
+            &scroll_key,
+            unread_count,
+            bump,
+            cx,
+        ));
+    }
+
+    wrapper.into_any_element()
 }
 
 fn render_needs_you_strip(
@@ -959,7 +1028,7 @@ fn render_folded_wave(
         list = list.child(components::mono(
             theme::size::MONO_COUNTER + bump,
             theme::TERTIARY,
-            format!("{truncated} more earlier turns in {wave_id}"),
+            format!("{truncated} more earlier turns"),
         ));
     }
 
@@ -972,43 +1041,131 @@ fn render_folded_wave(
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+enum SpeakerStyle<'a> {
+    Owner,
+    Coordinator,
+    Agent(&'a str),
+    System,
+}
+
+fn render_attributed_text_segment(
+    session: &DesktopSession,
+    seg: &v1::TextSegment,
+    time: &str,
+    bump: f32,
+) -> AnyElement {
+    let identity = agent_chat::resolve_text_author(session, None, None, seg);
+    let (author, style) = match identity {
+        agent_chat::AuthorIdentity::Owner => ("You".to_owned(), SpeakerStyle::Owner),
+        agent_chat::AuthorIdentity::Coordinator(name) => {
+            (name.to_owned(), SpeakerStyle::Coordinator)
+        }
+        agent_chat::AuthorIdentity::Agent { role_key, title } => {
+            (title.to_owned(), SpeakerStyle::Agent(role_key))
+        }
+        agent_chat::AuthorIdentity::System(name) => (name.to_owned(), SpeakerStyle::System),
+    };
+    render_message_block(&author, time, &seg.text, style, None, bump)
+}
+
 fn render_message_block(
     author: &str,
     time: &str,
     body: &str,
-    is_user: bool,
+    style: SpeakerStyle<'_>,
     evidence_chip: Option<&str>,
     bump: f32,
 ) -> AnyElement {
-    let avatar = if is_user {
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(MESSAGE_AVATAR_SIZE))
-            .rounded_full()
-            .bg(theme::RAISED)
-            .border_1()
-            .border_color(theme::CARD_EDGE)
-            .font_family(theme::FONT_SANS)
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme::INK)
-            .child("JD")
-    } else {
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(MESSAGE_AVATAR_SIZE))
-            .rounded_full()
-            .bg(theme::STATUS_PURPLE)
-            .border_1()
-            .border_color(theme::ACCENT.alpha(0.35))
-            .child(components::icon("orbit", 15.0, theme::ACCENT))
+    let (avatar, author_color, body_color) = match style {
+        SpeakerStyle::Owner => (
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(MESSAGE_AVATAR_SIZE))
+                .rounded_full()
+                .bg(theme::RAISED)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .font_family(theme::FONT_SANS)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::INK)
+                .child("JD"),
+            theme::INK,
+            theme::INK,
+        ),
+        SpeakerStyle::Coordinator => (
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(MESSAGE_AVATAR_SIZE))
+                .rounded_full()
+                .bg(theme::STATUS_PURPLE)
+                .border_1()
+                .border_color(theme::ACCENT.alpha(0.35))
+                .child(components::icon("orbit", 15.0, theme::ACCENT)),
+            theme::ACCENT,
+            theme::BODY,
+        ),
+        SpeakerStyle::Agent(role_key) => (
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(MESSAGE_AVATAR_SIZE))
+                .rounded(px(7.0))
+                .bg(theme::TILE)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .child(components::icon(
+                    theme::role_icon_name(role_key),
+                    14.0,
+                    theme::BODY,
+                )),
+            theme::INK,
+            theme::BODY,
+        ),
+        SpeakerStyle::System => (
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(MESSAGE_AVATAR_SIZE))
+                .rounded(px(7.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::hairline_rgba())
+                .child(components::icon("info", 13.0, theme::MUTED)),
+            theme::MUTED,
+            theme::MUTED,
+        ),
     };
+
+    let mut header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.0))
+        .child(
+            components::text(theme::size::CHROME + bump, author_color, author.to_owned())
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+    if !time.is_empty() {
+        header = header.child(components::mono(
+            theme::size::MONO_COUNTER + bump,
+            theme::TERTIARY,
+            time.to_owned(),
+        ));
+    }
 
     let mut content = div()
         .flex_1()
@@ -1017,28 +1174,7 @@ fn render_message_block(
         .flex_col()
         .overflow_hidden()
         .gap(px(4.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .w_full()
-                .min_w_0()
-                .gap(px(8.0))
-                .child(
-                    components::text(
-                        theme::size::CHROME + bump,
-                        if is_user { theme::INK } else { theme::ACCENT },
-                        author.to_owned(),
-                    )
-                    .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    time.to_owned(),
-                )),
-        )
+        .child(header)
         .child(
             div()
                 .w_full()
@@ -1046,7 +1182,7 @@ fn render_message_block(
                 .overflow_hidden()
                 .text_size(px(MESSAGE_TEXT_SIZE + bump))
                 .line_height(px(MESSAGE_LINE_HEIGHT + bump))
-                .text_color(if is_user { theme::INK } else { theme::BODY })
+                .text_color(body_color)
                 .child(body.to_owned()),
         );
 
@@ -1084,15 +1220,7 @@ fn render_message_block(
         .into_any_element()
 }
 
-fn wave_spawn_agent_ids(session: &DesktopSession, thread_id: &str, is_dense: bool) -> Vec<String> {
-    timeline_spawn_agent_ids(&session.snapshot, thread_id, is_dense)
-}
-
-fn timeline_spawn_agent_ids(
-    snapshot: &StoreSnapshot,
-    thread_id: &str,
-    is_dense: bool,
-) -> Vec<String> {
+fn timeline_spawn_agent_ids(snapshot: &StoreSnapshot, thread_id: &str) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     let mut spawns: Vec<(u64, &str)> = snapshot
         .transcript
@@ -1128,21 +1256,14 @@ fn timeline_spawn_agent_ids(
     {
         ids.insert(0, AGENT_LOCATION_STREAM.to_owned());
     }
-    let cap = if is_dense { 4 } else { 3 };
-    ids.truncate(cap);
+    ids.truncate(4);
     ids
 }
 
-fn spawn_card_progress(state: AgentState, density: DensityMode) -> f32 {
+fn spawn_card_progress(state: AgentState) -> f32 {
     match state {
         AgentState::Done => 1.0,
-        AgentState::Running => {
-            if density == DensityMode::Guided {
-                0.35
-            } else {
-                0.68
-            }
-        }
+        AgentState::Running => 0.68,
         AgentState::NeedsYou => 0.72,
         AgentState::Waiting => 0.50,
         AgentState::Queued => 0.15,
@@ -1161,13 +1282,8 @@ fn render_spawn_card(
     let selected = session.selected_agent_id.as_deref() == Some(agent_id);
     let overlay = theme::reconnecting_overlay(state, agent.overlay.as_ref());
     let role_label = capitalize_role(&agent.role_key);
-    let stage_text = if session.density == DensityMode::Guided {
-        "Stage 1/4"
-    } else {
-        "Stage 4/6"
-    };
-    let route_label = agent_route_summary(session, agent_id);
-    let subtitle = format!("{role_label} · {stage_text} · {route_label}");
+    let route_view = resolve_agent_route_view(&session.snapshot, agent_id);
+    let subtitle = format!("{role_label} · {}", route_view.display_full);
     let target_id = agent_id.to_owned();
 
     let mut right = div()
@@ -1238,7 +1354,7 @@ fn render_spawn_card(
                 .child(right),
         )
         .child(components::progress_bar(
-            spawn_card_progress(state, session.density),
+            spawn_card_progress(state),
             state.color(),
         ))
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
@@ -1248,50 +1364,227 @@ fn render_spawn_card(
     Some(card.into_any_element())
 }
 
-fn render_rollover_line(session: &DesktopSession, bump: f32) -> AnyElement {
-    let text = session
-        .snapshot
-        .route_events
-        .values()
-        .find(|e| e.kind == Some(v1::RouteEventKind::Rollover as i32))
-        .map(|event| {
-            let agent = session
-                .agent(&event.agent_id)
-                .map_or("Map view", |a| a.title.as_str());
-            let from = account_short_name(&event.from_account_key);
-            let to = account_short_name(&event.to_account_key);
-            format!("10:42 {from} hit its 5h limit. {agent} rolled over to {to} automatically.")
-        })
-        .unwrap_or_else(|| {
-            "10:42 Studio hit its 5h limit. Map view rolled over to North automatically.".to_owned()
-        });
-
-    div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .gap(px(8.0))
-        .px(px(4.0))
-        .py(px(2.0))
-        .child(div().pt(px(2.0)).flex_none().child(components::icon(
-            "arrow-left-right",
-            13.0,
-            AgentState::Waiting.color(),
-        )))
-        .child(
-            components::text(theme::size::CHROME + bump, theme::MUTED, text)
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden(),
-        )
-        .into_any_element()
+#[derive(Clone, Debug, PartialEq)]
+enum CoordinatorTimelineEntry {
+    Transcript {
+        key: String,
+        ts: (i64, i32),
+        ordinal: u64,
+    },
+    FallbackHandoff {
+        agent_id: String,
+        key: String,
+        notice: Box<v1::HandoffNotice>,
+        occurred_at: Option<(i64, i32)>,
+        ts: (i64, i32),
+        pin_generation: u64,
+    },
 }
 
+impl CoordinatorTimelineEntry {
+    fn sort_key(&self) -> ((i64, i32), u8, u64, &str) {
+        match self {
+            Self::Transcript { key, ts, ordinal } => (*ts, 0, *ordinal, key.as_str()),
+            Self::FallbackHandoff {
+                key,
+                ts,
+                pin_generation,
+                ..
+            } => (*ts, 1, *pin_generation, key.as_str()),
+        }
+    }
+}
+
+fn latest_fallback_route_event_entry(
+    snapshot: &StoreSnapshot,
+    root_id: &str,
+) -> Option<CoordinatorTimelineEntry> {
+    let event = snapshot
+        .route_events
+        .values()
+        .filter(|e| e.from_route.is_some() || !e.from_account_key.is_empty())
+        .max_by_key(|e| {
+            (
+                e.occurred_at
+                    .as_ref()
+                    .map_or((0i64, 0i32), |t| (t.seconds, t.nanos)),
+                e.pin_generation,
+            )
+        })?;
+    let reason = match event
+        .kind
+        .and_then(|raw| v1::RouteEventKind::try_from(raw).ok())
+    {
+        Some(v1::RouteEventKind::Rollover) => v1::HandoffReason::Quota,
+        Some(v1::RouteEventKind::Failback) => v1::HandoffReason::Failback,
+        _ => v1::HandoffReason::Manual,
+    };
+    let same_route = event.from_route == event.to_route;
+    let cache_impact = if same_route {
+        v1::CacheImpact::Partial
+    } else {
+        v1::CacheImpact::Cold
+    };
+    let notice = v1::HandoffNotice {
+        from_route: event.from_route.clone(),
+        to_route: event.to_route.clone(),
+        reason: Some(reason as i32),
+        summary_stats: None,
+        cache_impact: Some(cache_impact as i32),
+        from_account_key: event.from_account_key.clone(),
+        to_account_key: event.to_account_key.clone(),
+        context_policy: Some(if same_route {
+            v1::ContextPolicy::Keep as i32
+        } else {
+            v1::ContextPolicy::Compact as i32
+        }),
+        pin_generation: event.pin_generation,
+    };
+    let occurred_at = event.occurred_at.as_ref().map(|t| (t.seconds, t.nanos));
+    let agent_id = if event.agent_id.is_empty() {
+        root_id.to_owned()
+    } else {
+        event.agent_id.clone()
+    };
+    let key = event
+        .r#ref
+        .as_ref()
+        .map(|r| r.id.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("coord-route-event")
+        .to_owned();
+    Some(CoordinatorTimelineEntry::FallbackHandoff {
+        agent_id,
+        key,
+        notice: Box::new(notice),
+        occurred_at,
+        ts: occurred_at.unwrap_or((i64::MAX, 0)),
+        pin_generation: event.pin_generation,
+    })
+}
+
+fn ordered_coordinator_timeline(
+    snapshot: &StoreSnapshot,
+    root_id: &str,
+    item_keys: &[String],
+    include_fallback_handoff: bool,
+) -> Vec<CoordinatorTimelineEntry> {
+    let mut entries = Vec::with_capacity(item_keys.len() + 1);
+    let mut has_transcript_handoff = false;
+    for key in item_keys {
+        let Some(item) = snapshot.transcript.get(key) else {
+            continue;
+        };
+        match item.body.as_ref() {
+            Some(v1::transcript_item::Body::Spawn(_)) | None => continue,
+            Some(v1::transcript_item::Body::Handoff(_)) => {
+                has_transcript_handoff = true;
+            }
+            _ => {}
+        }
+        let ts = item
+            .occurred_at
+            .as_ref()
+            .map_or((i64::MAX, 0), |t| (t.seconds, t.nanos));
+        entries.push(CoordinatorTimelineEntry::Transcript {
+            key: key.clone(),
+            ts,
+            ordinal: item.ordinal,
+        });
+    }
+    if include_fallback_handoff
+        && !has_transcript_handoff
+        && let Some(fallback) = latest_fallback_route_event_entry(snapshot, root_id)
+    {
+        entries.push(fallback);
+    }
+    entries.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    entries
+}
+
+fn render_latest_handoff_divider(
+    session: &DesktopSession,
+    root_id: &str,
+    thread_id: &str,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Option<AnyElement> {
+    if let Some((key, item, notice)) = session
+        .snapshot
+        .transcript
+        .iter()
+        .filter(|(_, item)| item.thread_id == thread_id)
+        .filter_map(|(k, item)| match &item.body {
+            Some(v1::transcript_item::Body::Handoff(notice)) => Some((k, item, notice)),
+            _ => None,
+        })
+        .max_by_key(|(_, item, _)| {
+            (
+                item.occurred_at
+                    .as_ref()
+                    .map_or((0i64, 0i32), |t| (t.seconds, t.nanos)),
+                item.ordinal,
+            )
+        })
+    {
+        let time =
+            agent_chat::format_timestamp(item.occurred_at.as_ref().map(|t| (t.seconds, t.nanos)));
+        let item_key = item
+            .r#ref
+            .as_ref()
+            .map(|r| r.id.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key.as_str());
+        return Some(agent_chat::render_handoff_divider_concise(
+            session, root_id, item_key, notice, &time, bump, cx,
+        ));
+    }
+
+    let CoordinatorTimelineEntry::FallbackHandoff {
+        agent_id,
+        key,
+        notice,
+        occurred_at,
+        ..
+    } = latest_fallback_route_event_entry(&session.snapshot, root_id)?
+    else {
+        return None;
+    };
+    let time = agent_chat::format_timestamp(occurred_at);
+    Some(agent_chat::render_handoff_divider_concise(
+        session, &agent_id, &key, &notice, &time, bump, cx,
+    ))
+}
+
+fn current_editing_queue_item(ui: Option<&Entity<CoordinatorUiState>>, cx: &App) -> Option<String> {
+    if let Some(ui_entity) = ui {
+        ui_entity.read(cx).editing_queue_item.clone()
+    } else {
+        cx.try_global::<CoordinatorComposerState>()
+            .and_then(|s| s.editing_queue_fallback.clone())
+    }
+}
+
+fn set_editing_queue_item(
+    ui: Option<&Entity<CoordinatorUiState>>,
+    item_id: Option<String>,
+    cx: &mut App,
+) {
+    if let Some(ui_entity) = ui {
+        ui_entity.update(cx, |s, cx| {
+            s.editing_queue_item = item_id;
+            cx.notify();
+        });
+    } else {
+        cx.default_global::<CoordinatorComposerState>()
+            .editing_queue_fallback = item_id;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_queue_section(
     session: &DesktopSession,
+    target: &AgentTarget,
     entries: &[akort_client::QueueEntry],
     editor_open: bool,
     ui: Option<&Entity<CoordinatorUiState>>,
@@ -1326,25 +1619,33 @@ fn render_queue_section(
             )
             .font_weight(FontWeight::MEDIUM),
         )
-        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            let next = !editor_open;
+            s.queue_editor_open = next;
             if let Some(ui_entity) = &ui_clone {
-                ui_entity.update(cx, |s, cx| {
-                    s.queue_editor_open = !s.queue_editor_open;
+                ui_entity.update(cx, |u, cx| {
+                    u.queue_editor_open = next;
+                    if !next {
+                        u.editing_queue_item = None;
+                    }
                     cx.notify();
                 });
             }
+            cx.notify();
         }));
 
     if !editor_open {
         return summary_row.into_any_element();
     }
 
+    let editing_id = current_editing_queue_item(ui, cx);
+
     let mut list = div()
         .id("coordinator-queue-list")
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .max_h(px(180.0))
+        .max_h(px(200.0))
         .overflow_y_scroll()
         .p(px(10.0))
         .rounded(px(8.0))
@@ -1357,13 +1658,250 @@ fn render_queue_section(
             .text
             .clone()
             .unwrap_or_else(|| queue_fallback_label(&entry.item_id, idx));
+        let is_editing = editing_id.as_deref() == Some(entry.item_id.as_str());
+
+        if is_editing {
+            let edit_key = format!("queue-edit:{}", entry.item_id);
+            let mut cfg = TextInputConfig::single_line("Edit queued prompt…");
+            cfg.font_size = theme::size::CHROME_SMALL + bump;
+            cfg.line_height = 18.0 + bump;
+            let input_entity = text_input::input_for(&edit_key, cfg, cx);
+            let entity_id = input_entity.entity_id();
+            let needs_sub = cx
+                .try_global::<CoordinatorComposerState>()
+                .and_then(|s| s.queue_edit_subs.get(&edit_key))
+                .is_none_or(|(id, _)| *id != entity_id);
+            if needs_sub {
+                input_entity.update(cx, |ti, cx| ti.sync_external(&label, cx));
+                let item_id_sub = entry.item_id.clone();
+                let ui_sub = ui.cloned();
+                let sub = cx.subscribe(&input_entity, move |s, entity, ev: &TextInputEvent, cx| {
+                    if *ev == TextInputEvent::Submit {
+                        let next_text = entity.read(cx).text().trim().to_owned();
+                        if !next_text.is_empty() {
+                            let rpc = s
+                                .store
+                                .edit_queue(&item_id_sub, QueueEdit::Replace(next_text));
+                            s.rt.spawn(rpc);
+                        }
+                        set_editing_queue_item(ui_sub.as_ref(), None, cx);
+                        cx.notify();
+                    }
+                });
+                cx.default_global::<CoordinatorComposerState>()
+                    .queue_edit_subs
+                    .insert(edit_key.clone(), (entity_id, sub));
+            }
+            let save_input = input_entity.clone();
+            let save_item_id = entry.item_id.clone();
+            let ui_save = ui.cloned();
+            let ui_cancel = ui.cloned();
+
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(theme::RAISED)
+                    .border_1()
+                    .border_color(theme::ACCENT.alpha(0.6))
+                    .child(div().flex_1().min_w_0().child(input_entity))
+                    .child(
+                        components::secondary_button(
+                            SharedString::from(format!("q-save-{idx}")),
+                            "Save",
+                        )
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(
+                            move |s, _: &ClickEvent, _, cx| {
+                                let next_text = save_input.read(cx).text().trim().to_owned();
+                                if !next_text.is_empty() {
+                                    let rpc = s
+                                        .store
+                                        .edit_queue(&save_item_id, QueueEdit::Replace(next_text));
+                                    s.rt.spawn(rpc);
+                                }
+                                set_editing_queue_item(ui_save.as_ref(), None, cx);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        components::secondary_button(
+                            SharedString::from(format!("q-cancel-{idx}")),
+                            "Cancel",
+                        )
+                        .h(px(22.0))
+                        .px(px(8.0))
+                        .on_click(cx.listener(
+                            move |_, _: &ClickEvent, _, cx| {
+                                set_editing_queue_item(ui_cancel.as_ref(), None, cx);
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            );
+            continue;
+        }
+
         let item_id_hold = entry.item_id.clone();
         let next_held = !entry.held;
         let item_id_rm = entry.item_id.clone();
+        let rm_thread_id = target.thread_id.clone();
+        let rm_text = label.clone();
         let store_hold = session.store.clone();
         let rt_hold = session.rt.clone();
         let store_rm = session.store.clone();
         let rt_rm = session.rt.clone();
+        let steer_target = target.clone();
+        let steer_item_id = entry.item_id.clone();
+        let edit_item_id = entry.item_id.clone();
+        let edit_seed_text = label.clone();
+        let ui_edit = ui.cloned();
+
+        let mut actions = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0));
+
+        if entries.len() > 1 {
+            if idx > 0 {
+                let up_id = entry.item_id.clone();
+                let before_id = entries[idx - 1].item_id.clone();
+                let store_up = session.store.clone();
+                let rt_up = session.rt.clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("q-up-{idx}")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.0))
+                        .rounded(px(5.0))
+                        .bg(theme::PANEL)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .hover(|s| s.border_color(theme::HOVER_EDGE))
+                        .cursor_pointer()
+                        .tooltip(components::text_tooltip("Move up"))
+                        .child(components::icon("arrow-up", 11.0, theme::BODY))
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
+                            let rpc = store_up
+                                .edit_queue(&up_id, QueueEdit::MoveBefore(Some(before_id.clone())));
+                            rt_up.spawn(rpc);
+                        })),
+                );
+            }
+            if idx + 1 < entries.len() {
+                let down_id = entry.item_id.clone();
+                let before_after_next = entries.get(idx + 2).map(|e| e.item_id.clone());
+                let store_down = session.store.clone();
+                let rt_down = session.rt.clone();
+                actions = actions.child(
+                    div()
+                        .id(SharedString::from(format!("q-down-{idx}")))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(22.0))
+                        .rounded(px(5.0))
+                        .bg(theme::PANEL)
+                        .border_1()
+                        .border_color(theme::CARD_EDGE)
+                        .hover(|s| s.border_color(theme::HOVER_EDGE))
+                        .cursor_pointer()
+                        .tooltip(components::text_tooltip("Move down"))
+                        .child(components::icon("arrow-down", 11.0, theme::BODY))
+                        .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
+                            let rpc = store_down.edit_queue(
+                                &down_id,
+                                QueueEdit::MoveBefore(before_after_next.clone()),
+                            );
+                            rt_down.spawn(rpc);
+                        })),
+                );
+            }
+        }
+
+        actions = actions
+            .child(
+                components::secondary_button(SharedString::from(format!("q-edit-{idx}")), "Edit")
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        let edit_key = format!("queue-edit:{edit_item_id}");
+                        let input = text_input::input_for(
+                            &edit_key,
+                            TextInputConfig::single_line("Edit queued prompt…"),
+                            cx,
+                        );
+                        input.update(cx, |ti, cx| ti.sync_external(&edit_seed_text, cx));
+                        set_editing_queue_item(ui_edit.as_ref(), Some(edit_item_id.clone()), cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                components::secondary_button(
+                    SharedString::from(format!("q-hold-{idx}")),
+                    if entry.held { "Release" } else { "Hold" },
+                )
+                .h(px(22.0))
+                .px(px(7.0))
+                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
+                    let rpc = store_hold.edit_queue(&item_id_hold, QueueEdit::SetHeld(next_held));
+                    rt_hold.spawn(rpc);
+                })),
+            )
+            .child(
+                components::secondary_button(
+                    SharedString::from(format!("q-steer-{idx}")),
+                    "Steer now",
+                )
+                .h(px(22.0))
+                .px(px(7.0))
+                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.steer_queue_item(&steer_target, &steer_item_id, cx);
+                })),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("q-rm-{idx}")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(22.0))
+                    .rounded(px(6.0))
+                    .bg(theme::PANEL)
+                    .border_1()
+                    .border_color(theme::CARD_EDGE)
+                    .text_color(theme::BODY)
+                    .hover(|s| s.text_color(theme::DANGER).border_color(theme::DANGER))
+                    .cursor_pointer()
+                    .child(components::icon("x", 12.0, theme::BODY))
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        let rpc = store_rm.edit_queue(&item_id_rm, QueueEdit::Remove);
+                        rt_rm.spawn(rpc);
+                        s.push_undo_toast(
+                            "Removed queued prompt",
+                            "Undo",
+                            ToastUndoAction::RestoreQueueItem {
+                                thread_id: rm_thread_id.clone(),
+                                text: rm_text.clone(),
+                            },
+                            cx,
+                        );
+                    })),
+            );
 
         list = list.child(
             div()
@@ -1379,6 +1917,7 @@ fn render_queue_section(
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
@@ -1403,60 +1942,11 @@ fn render_queue_section(
                                     label
                                 },
                             )
+                            .min_w_0()
                             .truncate(),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            components::secondary_button(
-                                SharedString::from(format!("q-hold-{idx}")),
-                                if entry.held { "Release" } else { "Hold" },
-                            )
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(
-                                move |_, _: &ClickEvent, _, _| {
-                                    let rpc = store_hold
-                                        .edit_queue(&item_id_hold, QueueEdit::SetHeld(next_held));
-                                    rt_hold.spawn(rpc);
-                                },
-                            )),
-                        )
-                        .child(
-                            components::secondary_button(
-                                SharedString::from(format!("q-steer-{idx}")),
-                                "Steer Now",
-                            )
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.steer_now(cx))),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("q-rm-{idx}")))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(24.0))
-                                .rounded(px(7.0))
-                                .bg(theme::PANEL)
-                                .border_1()
-                                .border_color(theme::CARD_EDGE)
-                                .text_color(theme::BODY)
-                                .hover(|s| s.text_color(theme::DANGER).border_color(theme::DANGER))
-                                .cursor_pointer()
-                                .child(components::icon("x", 12.0, theme::BODY))
-                                .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
-                                    let rpc = store_rm.edit_queue(&item_id_rm, QueueEdit::Remove);
-                                    rt_rm.spawn(rpc);
-                                })),
-                        ),
-                ),
+                .child(actions),
         );
     }
 
@@ -1467,149 +1957,6 @@ fn render_queue_section(
         .child(summary_row)
         .child(list)
         .into_any_element()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ComposerKeyOutcome {
-    Bubble,
-    MoveCursor(usize),
-    Update { draft: String, cursor: usize },
-    Submit,
-    Ignore,
-}
-
-fn is_global_shortcut_keystroke(keystroke: &Keystroke) -> bool {
-    if keystroke.key == "escape" {
-        return true;
-    }
-    if keystroke.modifiers.control || keystroke.modifiers.platform {
-        return matches!(
-            keystroke.key.as_str(),
-            "k" | "b" | "1" | "2" | "3" | "4" | "5" | "6"
-        );
-    }
-    false
-}
-
-fn is_paste_keystroke(keystroke: &Keystroke) -> bool {
-    (keystroke.modifiers.control || keystroke.modifiers.platform)
-        && !keystroke.modifiers.alt
-        && keystroke.key.eq_ignore_ascii_case("v")
-}
-
-fn apply_coordinator_composer_key(
-    draft: &str,
-    cursor: usize,
-    keystroke: &Keystroke,
-    clipboard_text: Option<&str>,
-) -> ComposerKeyOutcome {
-    if is_global_shortcut_keystroke(keystroke) {
-        return ComposerKeyOutcome::Bubble;
-    }
-    let cursor = clamp_cursor(draft, cursor);
-    if is_paste_keystroke(keystroke) {
-        let Some(raw) = clipboard_text else {
-            return ComposerKeyOutcome::MoveCursor(cursor);
-        };
-        let sanitized: String = raw
-            .replace("\r\n", " ")
-            .replace(['\r', '\n'], " ")
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
-        if sanitized.is_empty() {
-            return ComposerKeyOutcome::MoveCursor(cursor);
-        }
-        let mut next = String::with_capacity(draft.len() + sanitized.len());
-        next.push_str(&draft[..cursor]);
-        next.push_str(&sanitized);
-        next.push_str(&draft[cursor..]);
-        return ComposerKeyOutcome::Update {
-            draft: next,
-            cursor: cursor + sanitized.len(),
-        };
-    }
-    if keystroke.modifiers.control || keystroke.modifiers.platform {
-        return ComposerKeyOutcome::Bubble;
-    }
-    match keystroke.key.as_str() {
-        "left" => ComposerKeyOutcome::MoveCursor(prev_char_boundary(draft, cursor)),
-        "right" => ComposerKeyOutcome::MoveCursor(next_char_boundary(draft, cursor)),
-        "home" => ComposerKeyOutcome::MoveCursor(0),
-        "end" => ComposerKeyOutcome::MoveCursor(draft.len()),
-        "backspace" => {
-            if cursor == 0 {
-                return ComposerKeyOutcome::MoveCursor(0);
-            }
-            let prev = prev_char_boundary(draft, cursor);
-            let mut next = String::with_capacity(draft.len() - (cursor - prev));
-            next.push_str(&draft[..prev]);
-            next.push_str(&draft[cursor..]);
-            ComposerKeyOutcome::Update {
-                draft: next,
-                cursor: prev,
-            }
-        }
-        "delete" => {
-            if cursor >= draft.len() {
-                return ComposerKeyOutcome::MoveCursor(cursor);
-            }
-            let next_pos = next_char_boundary(draft, cursor);
-            let mut next = String::with_capacity(draft.len() - (next_pos - cursor));
-            next.push_str(&draft[..cursor]);
-            next.push_str(&draft[next_pos..]);
-            ComposerKeyOutcome::Update {
-                draft: next,
-                cursor,
-            }
-        }
-        "enter" if !keystroke.modifiers.shift => ComposerKeyOutcome::Submit,
-        "space" if keystroke.key_char.is_none() => {
-            let mut next = String::with_capacity(draft.len() + 1);
-            next.push_str(&draft[..cursor]);
-            next.push(' ');
-            next.push_str(&draft[cursor..]);
-            ComposerKeyOutcome::Update {
-                draft: next,
-                cursor: cursor + 1,
-            }
-        }
-        _ => {
-            if let Some(ch) = keystroke.key_char.as_deref()
-                && !ch.is_empty()
-                && !ch.chars().any(char::is_control)
-            {
-                let mut next = String::with_capacity(draft.len() + ch.len());
-                next.push_str(&draft[..cursor]);
-                next.push_str(ch);
-                next.push_str(&draft[cursor..]);
-                return ComposerKeyOutcome::Update {
-                    draft: next,
-                    cursor: cursor + ch.len(),
-                };
-            }
-            if keystroke.key_char.is_none()
-                && !keystroke.modifiers.alt
-                && keystroke.key.chars().count() == 1
-                && !keystroke.key.chars().any(char::is_control)
-            {
-                let inserted = if keystroke.modifiers.shift {
-                    keystroke.key.to_ascii_uppercase()
-                } else {
-                    keystroke.key.clone()
-                };
-                let mut next = String::with_capacity(draft.len() + inserted.len());
-                next.push_str(&draft[..cursor]);
-                next.push_str(&inserted);
-                next.push_str(&draft[cursor..]);
-                return ComposerKeyOutcome::Update {
-                    draft: next,
-                    cursor: cursor + inserted.len(),
-                };
-            }
-            ComposerKeyOutcome::Ignore
-        }
-    }
 }
 
 fn coordinator_queue_is_primary_for(
@@ -1640,45 +1987,218 @@ fn coordinator_queue_is_primary(session: &DesktopSession, standalone_popout: boo
     )
 }
 
+fn ensure_coordinator_input(
+    session: &DesktopSession,
+    target: &AgentTarget,
+    standalone_popout: bool,
+    placeholder: String,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> (String, Entity<TextInput>) {
+    let draft_key = if standalone_popout {
+        format!("coordinator-composer:popout:{}", target.agent_id)
+    } else if let Some(win_id) = session.main_window_id {
+        format!("coordinator-composer:main:{win_id:?}:{}", target.agent_id)
+    } else {
+        format!("coordinator-composer:main:{}", target.agent_id)
+    };
+    let mut config = TextInputConfig::composer(placeholder);
+    config.font_size = theme::size::CONVERSATION + bump;
+    config.line_height = 20.0 + bump;
+    let input = text_input::input_for(&draft_key, config, cx);
+
+    if !standalone_popout {
+        let handle = input.focus_handle(cx);
+        cx.default_global::<CoordinatorComposerState>().focus_handle = Some(handle);
+    }
+
+    let ext_draft = session.thread_draft(&target.thread_id);
+    let needs_sync = cx
+        .try_global::<CoordinatorComposerState>()
+        .and_then(|s| s.last_synced_drafts.get(&draft_key))
+        .is_none_or(|prev| prev != &ext_draft);
+    if needs_sync {
+        input.update(cx, |ti, cx| ti.sync_external(&ext_draft, cx));
+        cx.default_global::<CoordinatorComposerState>()
+            .last_synced_drafts
+            .insert(draft_key.clone(), ext_draft);
+    }
+
+    let entity_id = input.entity_id();
+    let needs_sub = cx
+        .try_global::<CoordinatorComposerState>()
+        .and_then(|s| s.subscriptions.get(&draft_key))
+        .is_none_or(|(id, _)| *id != entity_id);
+
+    if needs_sub {
+        let sub_target = target.clone();
+        let sub_key = draft_key.clone();
+        let sub = cx.subscribe(
+            &input,
+            move |s, entity, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(text) => {
+                    cx.default_global::<CoordinatorComposerState>()
+                        .last_synced_drafts
+                        .insert(sub_key.clone(), text.clone());
+                    s.set_thread_draft(&sub_target.thread_id, text.clone(), cx);
+                }
+                TextInputEvent::Submit => {
+                    let current = entity.read(cx).text().to_owned();
+                    if !current.trim().is_empty() {
+                        s.send_or_queue_for_target(&sub_target, current, cx);
+                    }
+                }
+                TextInputEvent::SecondarySubmit => {
+                    let current = entity.read(cx).text().to_owned();
+                    if !current.trim().is_empty() {
+                        s.steer_thread(&sub_target, current, cx);
+                    }
+                }
+                TextInputEvent::TertiarySubmit
+                | TextInputEvent::Up
+                | TextInputEvent::Down
+                | TextInputEvent::Tab(_) => {}
+            },
+        );
+        cx.default_global::<CoordinatorComposerState>()
+            .subscriptions
+            .insert(draft_key.clone(), (entity_id, sub));
+    }
+
+    (draft_key, input)
+}
+
 fn render_composer(
     session: &DesktopSession,
     layout: &LayoutRects,
-    target_agent_id: &str,
+    root_id: &str,
+    target: &AgentTarget,
     standalone_popout: bool,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let bump = layout.type_bump;
-    let draft = session.composer_draft.clone();
-    let route_pill_label = composer_route_pill_label(session, target_agent_id);
-    let queue_is_primary = coordinator_queue_is_primary(session, standalone_popout);
-    let stop_target = target_agent_id.to_owned();
-
-    let composer_key = if standalone_popout {
-        format!("popout:{target_agent_id}")
+    let targeting_specific_agent = !standalone_popout && target.agent_id != root_id;
+    let target_name = if targeting_specific_agent {
+        session
+            .agent(&target.agent_id)
+            .map(|a| a.title.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| target.agent_id.clone())
     } else {
-        "coordinator".to_owned()
+        "Coordinator".to_owned()
     };
-    let focus_handle = if standalone_popout {
-        popout_composer_focus_handle(target_agent_id, cx)
-    } else {
-        coordinator_composer_focus_handle(cx)
-    };
-    let cursor = coordinator_composer_cursor(&composer_key, &draft, cx);
-    let font_size = theme::type_px(theme::size::CONVERSATION, bump);
+    let placeholder = format!("Message {target_name}…");
 
-    let queue_cta = if queue_is_primary {
-        components::primary_button("composer-queue", "Queue")
-    } else {
-        components::secondary_button("composer-queue", "Queue")
-            .bg(theme::RAISED)
-            .border_color(theme::HAIRLINE)
-            .text_color(theme::INK)
-    }
-    .flex_none()
-    .w(px(77.0))
-    .h(px(28.0))
-    .px(px(10.0))
-    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.send_or_queue_draft(cx)));
+    let (draft_key, input_entity) =
+        ensure_coordinator_input(session, target, standalone_popout, placeholder, bump, cx);
+    let draft_is_blank = input_entity.read(cx).text().trim().is_empty();
+
+    let route_view = resolve_agent_route_view(&session.snapshot, &target.agent_id);
+    let route_agent_id = target.agent_id.clone();
+    let route_picker_active = session.route_picker_open
+        && session
+            .route_picker_target_agent
+            .as_deref()
+            .is_none_or(|id| id == target.agent_id);
+
+    let queue_is_primary =
+        coordinator_queue_is_primary(session, standalone_popout) && !draft_is_blank;
+    let stop_target = target.agent_id.clone();
+    let send_target = target.clone();
+    let send_input = input_entity.clone();
+    let steer_target = target.clone();
+    let steer_input = input_entity.clone();
+
+    let send_cta = {
+        let base = div()
+            .id("composer-queue")
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .h(px(28.0))
+            .px(px(12.0))
+            .rounded(px(7.0))
+            .font_family(theme::FONT_SANS)
+            .text_size(theme::type_px(theme::size::CHROME, bump))
+            .font_weight(FontWeight::MEDIUM)
+            .child("Send")
+            .tooltip(components::text_tooltip(if draft_is_blank {
+                "Type a message to send or queue"
+            } else {
+                "Send or queue message (Enter)"
+            }))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                let text = send_input.read(cx).text().to_owned();
+                if text.trim().is_empty() {
+                    return;
+                }
+                s.send_or_queue_for_target(&send_target, text, cx);
+            }));
+        if draft_is_blank {
+            base.bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .text_color(theme::DISABLED)
+                .cursor_not_allowed()
+        } else if queue_is_primary {
+            base.bg(theme::PRIMARY)
+                .text_color(theme::ON_PRIMARY)
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::PRIMARY.alpha(0.92)))
+        } else {
+            base.bg(theme::RAISED)
+                .border_1()
+                .border_color(theme::HAIRLINE)
+                .text_color(theme::INK)
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme::HOVER_EDGE))
+        }
+    };
+
+    let steer_shortcut = shortcuts::chord("↵");
+    let steer_cta = {
+        let base = div()
+            .id("composer-steer")
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(5.0))
+            .h(px(28.0))
+            .px(px(10.0))
+            .rounded(px(7.0))
+            .bg(theme::PANEL)
+            .border_1()
+            .border_color(theme::CARD_EDGE)
+            .font_family(theme::FONT_SANS)
+            .text_size(theme::type_px(theme::size::CHROME, bump))
+            .font_weight(FontWeight::MEDIUM)
+            .child("Steer")
+            .child(components::keycap(steer_shortcut.clone()))
+            .tooltip(components::tooltip_with_shortcut(
+                "Steer current turn now",
+                steer_shortcut,
+            ))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                let text = steer_input.read(cx).text().to_owned();
+                if text.trim().is_empty() {
+                    return;
+                }
+                s.steer_thread(&steer_target, text, cx);
+            }));
+        if draft_is_blank {
+            base.text_color(theme::DISABLED).cursor_not_allowed()
+        } else {
+            base.text_color(theme::BODY).cursor_pointer().hover(|s| {
+                s.bg(theme::RAISED)
+                    .border_color(theme::HOVER_EDGE)
+                    .text_color(theme::INK)
+            })
+        }
+    };
 
     let controls_left = div()
         .flex_1()
@@ -1703,7 +2223,7 @@ fn render_composer(
                 .rounded(px(7.0))
                 .bg(theme::RAISED)
                 .border_1()
-                .border_color(if session.route_picker_open {
+                .border_color(if route_picker_active {
                     theme::ACCENT
                 } else {
                     theme::LINE
@@ -1712,11 +2232,14 @@ fn render_composer(
                 .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
                 .text_color(theme::BODY)
                 .cursor_pointer()
-                .child(div().min_w_0().truncate().child(route_pill_label))
+                .tooltip(components::tooltip_with_shortcut(
+                    "Switch model / Context handoff",
+                    shortcuts::chord("M"),
+                ))
+                .child(div().min_w_0().truncate().child(route_view.display_pill))
                 .child(components::icon("chevron-down", 12.0, theme::TERTIARY))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.route_picker_open = !s.route_picker_open;
-                    cx.notify();
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.open_route_picker_for(Some(route_agent_id.clone()), cx);
                 })),
         )
         .child(
@@ -1736,9 +2259,9 @@ fn render_composer(
                 .text_color(theme::MUTED)
                 .cursor_pointer()
                 .child(if session.composer_steer_native {
-                    "Native"
+                    "Live steer"
                 } else {
-                    "Safe restart"
+                    "Restart & steer"
                 })
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.composer_steer_native = !s.composer_steer_native;
@@ -1761,187 +2284,105 @@ fn render_composer(
                     s.stop_agent(&stop_target, cx);
                 })),
         )
-        .child(
-            components::secondary_button("composer-steer", "Steer")
-                .flex_none()
-                .h(px(28.0))
-                .px(px(10.0))
-                .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.steer_now(cx))),
-        )
-        .child(queue_cta);
+        .child(steer_cta)
+        .child(send_cta);
 
-    let focus_input = focus_handle.clone();
-    let focus_caret = focus_handle.clone();
-    let key_composer_id = composer_key.clone();
-    let scroll_key = composer_key.clone();
-    let canvas_draft = draft.clone();
-
-    let mut input_row = div()
-        .id(SharedString::from(format!("composer-input-{composer_key}")))
-        .w_full()
-        .min_w_0()
-        .h(px(22.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .overflow_hidden()
-        .cursor_text()
-        .text_size(font_size)
-        .text_color(if draft.is_empty() {
-            theme::TERTIARY
-        } else {
-            theme::INK
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |_, _: &MouseDownEvent, window, cx| {
-                focus_input.focus(window, cx);
-                cx.notify();
-            }),
-        );
-
-    if draft.is_empty() {
-        let caret = canvas(
-            |_, _, _| {},
-            move |bounds, _, window, _| {
-                if focus_caret.is_focused(window) {
-                    window.paint_quad(fill(bounds, theme::FOCUS));
-                }
-            },
-        )
-        .w(px(1.5))
-        .h(px(16.0))
-        .flex_none();
-        input_row = input_row.child(caret).child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child("Message the Coordinator"),
-        );
+    let target_pill = if targeting_specific_agent {
+        div()
+            .id("composer-target-pill")
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(20.0))
+            .px(px(7.0))
+            .rounded(px(5.0))
+            .bg(theme::STATUS_PURPLE)
+            .border_1()
+            .border_color(theme::ACCENT.alpha(0.55))
+            .hover(|s| s.border_color(theme::ACCENT))
+            .cursor_pointer()
+            .tooltip(components::text_tooltip("Reset target to Coordinator"))
+            .child(
+                components::text(
+                    theme::size::TRAY_LABEL + bump,
+                    theme::INK,
+                    format!("To: {target_name}"),
+                )
+                .font_weight(FontWeight::MEDIUM)
+                .truncate(),
+            )
+            .child(components::icon("x", 11.0, theme::MUTED))
+            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                s.select_agent(None, cx);
+            }))
+            .into_any_element()
     } else {
-        let line_height = px(20.0 + bump);
-        let text_canvas = canvas(
-            move |bounds, window, cx| {
-                let display = single_line_display_text(&canvas_draft);
-                let run = TextRun {
-                    len: display.len(),
-                    font: window.text_style().font(),
-                    color: theme::INK.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window.text_system().shape_line(
-                    SharedString::from(display),
-                    font_size,
-                    &[run],
-                    None,
-                );
-                let caret_x = f32::from(shaped.x_for_index(cursor));
-                let line_width = f32::from(shaped.width);
-                let viewport_width = f32::from(bounds.size.width).max(1.0);
-                let prev_scroll = coordinator_composer_scroll_x(&scroll_key, &canvas_draft, cx);
-                let scroll_x =
-                    compute_composer_scroll_x(prev_scroll, caret_x, line_width, viewport_width);
-                set_coordinator_composer_scroll_x(&scroll_key, scroll_x, cx);
-                let focused = focus_caret.is_focused(window);
-                (shaped, caret_x, scroll_x, focused)
-            },
-            move |bounds, (shaped, caret_x, scroll_x, focused), window, cx| {
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    let text_y =
-                        bounds.origin.y + ((bounds.size.height - line_height) * 0.5).max(px(0.0));
-                    let _ = shaped.paint(
-                        point(bounds.origin.x - px(scroll_x), text_y),
-                        line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                    if focused {
-                        let caret_h = px(16.0);
-                        let caret_y =
-                            bounds.origin.y + ((bounds.size.height - caret_h) * 0.5).max(px(0.0));
-                        let max_x = (f32::from(bounds.size.width) - 1.5).max(0.0);
-                        let visible_x = (caret_x - scroll_x).clamp(0.0, max_x);
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(bounds.origin.x + px(visible_x), caret_y),
-                                size(px(1.5), caret_h),
-                            ),
-                            theme::FOCUS,
-                        ));
-                    }
-                });
-            },
-        )
-        .w_full()
-        .h_full();
-        input_row = input_row.child(text_canvas);
-    }
+        div()
+            .id("composer-target-pill")
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(20.0))
+            .px(px(7.0))
+            .rounded(px(5.0))
+            .bg(theme::RAISED)
+            .border_1()
+            .border_color(theme::hairline_rgba())
+            .child(
+                components::text(
+                    theme::size::TRAY_LABEL + bump,
+                    theme::MUTED,
+                    "To: Coordinator",
+                )
+                .font_weight(FontWeight::MEDIUM),
+            )
+            .into_any_element()
+    };
 
-    let focus_container = focus_handle.clone();
-    div()
-        .id(SharedString::from(format!("composer-box-{composer_key}")))
-        .track_focus(&focus_handle)
+    let mut container = div()
+        .id(SharedString::from(format!("composer-box-{draft_key}")))
         .flex()
         .flex_col()
         .justify_between()
-        .size_full()
-        .overflow_hidden()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.0))
         .px(px(12.0))
-        .py(px(10.0))
+        .py(px(8.0))
         .rounded(px(layout.composer_radius))
         .bg(theme::COMPOSER)
         .border_1()
-        .border_color(theme::CARD_EDGE)
-        .focus(|s| s.border_color(theme::FOCUS))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |_, _: &MouseDownEvent, window, cx| {
-                focus_container.focus(window, cx);
-                cx.notify();
-            }),
+        .border_color(if targeting_specific_agent {
+            theme::ACCENT.alpha(0.6)
+        } else {
+            gpui::Hsla::from(theme::CARD_EDGE)
+        });
+
+    if !standalone_popout {
+        container = container.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .min_w_0()
+                .child(target_pill),
+        );
+    }
+
+    container
+        .child(
+            div()
+                .id(SharedString::from(format!("composer-input-{draft_key}")))
+                .w_full()
+                .min_w_0()
+                .min_h(px(22.0))
+                .child(input_entity),
         )
-        .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
-            let clipboard_text = is_paste_keystroke(&event.keystroke)
-                .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
-                .flatten();
-            let cursor = coordinator_composer_cursor(&key_composer_id, &s.composer_draft, cx);
-            match apply_coordinator_composer_key(
-                &s.composer_draft,
-                cursor,
-                &event.keystroke,
-                clipboard_text.as_deref(),
-            ) {
-                ComposerKeyOutcome::Bubble | ComposerKeyOutcome::Ignore => {}
-                ComposerKeyOutcome::MoveCursor(next_cursor) => {
-                    set_coordinator_composer_cursor(
-                        &key_composer_id,
-                        &s.composer_draft,
-                        next_cursor,
-                        cx,
-                    );
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-                ComposerKeyOutcome::Update { draft, cursor } => {
-                    set_coordinator_composer_cursor(&key_composer_id, &draft, cursor, cx);
-                    s.set_composer_draft(draft, cx);
-                    cx.stop_propagation();
-                }
-                ComposerKeyOutcome::Submit => {
-                    if !s.composer_draft.trim().is_empty() {
-                        set_coordinator_composer_cursor(&key_composer_id, "", 0, cx);
-                        s.send_or_queue_draft(cx);
-                        cx.stop_propagation();
-                    }
-                }
-            }
-        }))
-        .child(input_row)
         .child(
             div()
                 .flex()
@@ -1955,92 +2396,6 @@ fn render_composer(
                 .child(controls_right),
         )
         .into_any_element()
-}
-
-fn extra_live_messages(session: &DesktopSession, thread_id: &str) -> Vec<String> {
-    session
-        .snapshot
-        .transcript
-        .values()
-        .filter(|item| item.thread_id == thread_id && item.wave_id == WAVE_03)
-        .filter_map(|item| match &item.body {
-            Some(v1::transcript_item::Body::Text(seg))
-                if !seg.text.starts_with("Wave 03 · Live updates") =>
-            {
-                Some(seg.text.clone())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn composer_route_pill_label(session: &DesktopSession, agent_id: &str) -> String {
-    if let Some(pin) = session
-        .snapshot
-        .pins
-        .values()
-        .find(|p| p.agent_id == agent_id)
-        && let Some(route) = &pin.route
-    {
-        return format!(
-            "{} · {}",
-            harness_display(&route.harness_key),
-            model_display(&route.model_key),
-        );
-    }
-    "Codex · GPT-5".to_owned()
-}
-
-fn agent_route_summary(session: &DesktopSession, agent_id: &str) -> String {
-    if let Some(pin) = session
-        .snapshot
-        .pins
-        .values()
-        .find(|p| p.agent_id == agent_id)
-        && let Some(route) = &pin.route
-    {
-        return format!(
-            "{} / {}",
-            harness_display(&route.harness_key),
-            account_short_name(&pin.account_key)
-        );
-    }
-    match agent_id {
-        AGENT_LOCATION_STREAM | AGENT_COORDINATOR => "Claude / Team".to_owned(),
-        AGENT_MAP_VIEW => "Codex / North".to_owned(),
-        _ => "Codex / North".to_owned(),
-    }
-}
-
-fn harness_display(key: &str) -> &'static str {
-    match key {
-        "claude" => "Claude",
-        "codex" => "Codex",
-        "antigravity" => "Antigravity",
-        "opencode" => "OpenCode",
-        "local-v1" => "Local /v1",
-        _ => "Codex",
-    }
-}
-
-fn model_display(key: &str) -> &'static str {
-    match key {
-        "claude-opus" => "Opus",
-        "gpt-5" => "GPT-5",
-        "neon" => "Neon",
-        "qwen4-35b-a3b" => "Qwen4-35B",
-        _ => "GPT-5",
-    }
-}
-
-fn account_short_name(key: &str) -> &'static str {
-    match key {
-        ACCOUNT_NORTH => "North",
-        ACCOUNT_CODEX_STUDIO => "Studio",
-        ACCOUNT_CODEX_TEAM | ACCOUNT_CLAUDE_TEAM => "Team",
-        ACCOUNT_CLAUDE_MAX => "Max",
-        _ => "North",
-    }
 }
 
 fn capitalize_role(role: &str) -> &'static str {
@@ -2058,7 +2413,7 @@ fn capitalize_role(role: &str) -> &'static str {
 fn queue_fallback_label(item_id: &str, idx: usize) -> String {
     match item_id {
         "queue-001" => "Add a fallback marker test".to_owned(),
-        "queue-002" => "Summarize Wave 03 when the barrier wakes".to_owned(),
+        "queue-002" => "Summarize Batch 3 when all leads finish".to_owned(),
         _ => format!("Queued message {}", idx + 1),
     }
 }
@@ -2066,7 +2421,7 @@ fn queue_fallback_label(item_id: &str, idx: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AssetSource, Modifiers};
+    use gpui::AssetSource;
 
     #[test]
     fn zero_left_wave_gutter_width_in_all_modes() {
@@ -2076,12 +2431,16 @@ mod tests {
             LayoutMode::Expanded,
             LayoutMode::Wide,
         ];
-        let densities = [DensityMode::Guided, DensityMode::Dense];
         for mode in modes {
-            for density in densities {
-                assert_eq!(left_wave_gutter_width(mode, density), 0.0);
-            }
+            assert_eq!(left_wave_gutter_width(mode), 0.0);
         }
+    }
+
+    #[test]
+    fn batch_progress_copy_uses_plain_language_without_barrier_jargon() {
+        assert_eq!(batch_progress_label(4, 6), "Waiting on 4/6 leads");
+        assert_eq!(batch_progress_label(6, 6), "All 6 leads done");
+        assert_eq!(batch_progress_label(0, 3), "Waiting on 0/3 leads");
     }
 
     #[test]
@@ -2125,7 +2484,7 @@ mod tests {
             );
         }
 
-        let ordered = timeline_spawn_agent_ids(&snapshot, "thread-coord", true);
+        let ordered = timeline_spawn_agent_ids(&snapshot, "thread-coord");
         assert_eq!(
             ordered,
             vec![
@@ -2139,38 +2498,6 @@ mod tests {
     #[test]
     fn needs_you_strip_height_is_32px() {
         assert_eq!(NEEDS_YOU_STRIP_H, 32.0);
-    }
-
-    #[test]
-    fn composer_global_shortcuts_bubble_to_shell() {
-        let cases = [
-            ("k", Modifiers::control(), true),
-            ("k", Modifiers::command(), true),
-            ("b", Modifiers::control(), true),
-            ("b", Modifiers::command(), true),
-            ("1", Modifiers::control(), true),
-            ("6", Modifiers::control(), true),
-            ("1", Modifiers::command(), true),
-            ("6", Modifiers::command(), true),
-            ("escape", Modifiers::none(), true),
-            ("v", Modifiers::control(), false),
-            ("v", Modifiers::command(), false),
-            ("a", Modifiers::none(), false),
-            ("enter", Modifiers::none(), false),
-            ("backspace", Modifiers::none(), false),
-        ];
-        for (key, modifiers, expected) in cases {
-            let ks = Keystroke {
-                modifiers,
-                key: key.to_owned(),
-                key_char: None,
-            };
-            assert_eq!(
-                is_global_shortcut_keystroke(&ks),
-                expected,
-                "unexpected shortcut classification for {key} ({modifiers:?})"
-            );
-        }
     }
 
     #[test]
@@ -2220,265 +2547,125 @@ mod tests {
     }
 
     #[gpui::test]
-    fn coordinator_composer_shaped_scroll_keeps_caret_onscreen_for_wide_and_long_drafts(
+    fn coordinator_transcript_cache_hits_on_same_revision_and_rebuilds_on_change(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (_, vcx) = cx.add_window_view(|_, _| gpui::Empty);
-        let viewport_width = 454.0_f32;
-        let max_caret_x = viewport_width - COMPOSER_CARET_PADDING;
-        let font_size = px(theme::size::CONVERSATION);
+        let mut map = BTreeMap::new();
+        map.insert(
+            "ti-1".to_owned(),
+            v1::TranscriptItem {
+                thread_id: "thread-coord".to_owned(),
+                wave_id: WAVE_03.to_owned(),
+                ordinal: 1,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    author_id: AGENT_COORDINATOR.to_owned(),
+                    text: "Batch 3 update".to_owned(),
+                    author_role: Some(
+                        v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator as i32,
+                    ),
+                    author_label: Some("Coordinator".to_owned()),
+                    continuation_ref: None,
+                })),
+                ..Default::default()
+            },
+        );
+        let mut snapshot = StoreSnapshot {
+            revision: 10,
+            transcript: Arc::new(map),
+            ..StoreSnapshot::default()
+        };
 
-        vcx.update(|window, _| {
-            let shape = |draft: &str| {
-                let run = TextRun {
-                    len: draft.len(),
-                    font: window.text_style().font(),
-                    color: theme::INK.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                window.text_system().shape_line(
-                    SharedString::from(draft.to_owned()),
-                    font_size,
-                    &[run],
-                    None,
-                )
-            };
+        cx.update(|cx| {
+            let first = cached_coordinator_summary(&snapshot, "thread-coord", cx);
+            assert_eq!(first.total_count, 1);
+            assert_eq!(first.wave3_item_keys.as_slice(), ["ti-1"]);
+            assert_eq!(cx.global::<CoordinatorTranscriptCache>().rebuild_count, 1);
 
-            // 36 consecutive wide 'W' glyphs (measures wider than heuristic estimates).
-            let wide_draft = "W".repeat(36);
-            let wide_line = shape(&wide_draft);
-            let wide_end_x = f32::from(wide_line.x_for_index(wide_draft.len()));
-            let wide_scroll = compute_composer_scroll_x(
-                0.0,
-                wide_end_x,
-                f32::from(wide_line.width),
-                viewport_width,
+            let second = cached_coordinator_summary(&snapshot, "thread-coord", cx);
+            assert!(Arc::ptr_eq(&first.wave3_item_keys, &second.wave3_item_keys));
+            assert_eq!(cx.global::<CoordinatorTranscriptCache>().rebuild_count, 1);
+
+            snapshot.revision = 11;
+            Arc::make_mut(&mut snapshot.transcript).insert(
+                "ti-2".to_owned(),
+                v1::TranscriptItem {
+                    thread_id: "thread-coord".to_owned(),
+                    wave_id: WAVE_03.to_owned(),
+                    ordinal: 2,
+                    ..Default::default()
+                },
             );
-            let wide_visible_x = wide_end_x - wide_scroll;
-            assert!(
-                wide_visible_x >= 0.0 && wide_visible_x <= max_caret_x,
-                "36x 'W' caret ({wide_visible_x}px) must stay within [0, {max_caret_x}]"
-            );
-
-            // Long 2000-character paste: single O(N) shape + O(1) scroll update.
-            let long_draft: String = (0..2000)
-                .map(|idx| char::from(b'a' + (idx % 26) as u8))
-                .collect();
-            let long_line = shape(&long_draft);
-            let long_width = f32::from(long_line.width);
-            assert!(long_width > viewport_width);
-
-            let end_x = f32::from(long_line.x_for_index(long_draft.len()));
-            let scroll_at_end = compute_composer_scroll_x(0.0, end_x, long_width, viewport_width);
-            assert!(scroll_at_end > 0.0);
-            assert!(end_x - scroll_at_end >= 0.0 && end_x - scroll_at_end <= max_caret_x);
-
-            // Moving left shifts scroll_x left so caret stays onscreen.
-            let mid_x = f32::from(long_line.x_for_index(40));
-            let scroll_at_mid =
-                compute_composer_scroll_x(scroll_at_end, mid_x, long_width, viewport_width);
-            assert!(scroll_at_mid <= mid_x);
-            assert!(mid_x - scroll_at_mid >= 0.0 && mid_x - scroll_at_mid <= max_caret_x);
-
-            // Home returns scroll_x to 0.
-            let home_x = f32::from(long_line.x_for_index(0));
-            let scroll_at_home =
-                compute_composer_scroll_x(scroll_at_mid, home_x, long_width, viewport_width);
-            assert_eq!(scroll_at_home, 0.0);
-            assert_eq!(home_x - scroll_at_home, 0.0);
-
-            // Multi-byte UTF-8 glyphs keep caret strictly onscreen.
-            let utf8_draft = "é—🚀".repeat(80);
-            let utf8_line = shape(&utf8_draft);
-            let utf8_end_x = f32::from(utf8_line.x_for_index(utf8_draft.len()));
-            let utf8_scroll = compute_composer_scroll_x(
-                0.0,
-                utf8_end_x,
-                f32::from(utf8_line.width),
-                viewport_width,
-            );
-            assert!(utf8_end_x - utf8_scroll >= 0.0 && utf8_end_x - utf8_scroll <= max_caret_x);
-
-            // Shared multiline drafts (e.g. pasted via inline Agent Chat) never panic `shape_line`
-            // and preserve exact 1:1 byte offsets without mutating the underlying draft.
-            let multiline = "first line\nsecond line\r\nthird line";
-            let display = single_line_display_text(multiline);
-            assert_eq!(display.len(), multiline.len());
-            assert!(!display.contains('\n') && !display.contains('\r'));
-            let multiline_line = shape(&display);
-            let second_line_idx = multiline.find("second").unwrap();
-            let second_x = f32::from(multiline_line.x_for_index(second_line_idx));
-            let end_multiline_x = f32::from(multiline_line.x_for_index(multiline.len()));
-            assert!(second_x > 0.0 && end_multiline_x >= second_x);
+            let third = cached_coordinator_summary(&snapshot, "thread-coord", cx);
+            assert_eq!(third.total_count, 2);
+            assert_eq!(cx.global::<CoordinatorTranscriptCache>().rebuild_count, 2);
         });
     }
 
-    #[test]
-    fn coordinator_composer_editing_cursor_paste_and_shortcut_bubbling() {
-        let key = |k: &str, ch: Option<&str>, modifiers: Modifiers| Keystroke {
-            modifiers,
-            key: k.to_owned(),
-            key_char: ch.map(str::to_owned),
-        };
+    #[gpui::test]
+    fn coordinator_speaker_attribution_respects_author_role_and_label(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use akort_client::shadow::atlas::ENV_LOCAL;
+        use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
+        use gpui::AppContext as _;
 
-        let mut draft = String::new();
-        let mut cursor = 0;
+        use crate::session::bootstrap_store;
 
-        for ch in ["h", "i", "!"] {
-            let out = apply_coordinator_composer_key(
-                &draft,
-                cursor,
-                &key(ch, Some(ch), Modifiers::none()),
-                None,
-            );
-            match out {
-                ComposerKeyOutcome::Update {
-                    draft: next,
-                    cursor: next_cursor,
-                } => {
-                    draft = next;
-                    cursor = next_cursor;
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let scope = DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-coord-speaker-test".to_owned(),
+            };
+            let store = AkortStore::new(connected.client.clone(), scope);
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+        let session =
+            cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
+
+        session.read_with(cx, |s, _| {
+            let coord_seg = v1::TextSegment {
+                author_id: "unknown-id".to_owned(),
+                text: "Assistant reply".to_owned(),
+                continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator as i32),
+                author_label: Some("Coordinator".to_owned()),
+            };
+            assert!(matches!(
+                agent_chat::resolve_text_author(s, None, None, &coord_seg),
+                agent_chat::AuthorIdentity::Coordinator("Coordinator")
+            ));
+
+            let agent_seg = v1::TextSegment {
+                author_id: AGENT_MAP_VIEW.to_owned(),
+                text: "Patch ready".to_owned(),
+                continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                author_label: Some("Map view".to_owned()),
+            };
+            assert!(matches!(
+                agent_chat::resolve_text_author(s, None, None, &agent_seg),
+                agent_chat::AuthorIdentity::Agent {
+                    title: "Map view",
+                    ..
                 }
-                other => panic!("expected Update for {ch}, got {other:?}"),
-            }
-        }
-        assert_eq!(draft, "hi!");
-        assert_eq!(cursor, 3);
+            ));
 
-        // Move left once (before '!') and insert " there" via paste
-        assert_eq!(
-            apply_coordinator_composer_key(
-                &draft,
-                cursor,
-                &key("left", None, Modifiers::none()),
-                None
-            ),
-            ComposerKeyOutcome::MoveCursor(2)
-        );
-        cursor = 2;
-
-        let pasted = apply_coordinator_composer_key(
-            &draft,
-            cursor,
-            &key("v", None, Modifiers::control()),
-            Some(" there\nnow"),
-        );
-        assert_eq!(
-            pasted,
-            ComposerKeyOutcome::Update {
-                draft: "hi there now!".to_owned(),
-                cursor: 12,
-            }
-        );
-        if let ComposerKeyOutcome::Update {
-            draft: next,
-            cursor: next_cursor,
-        } = pasted
-        {
-            draft = next;
-            cursor = next_cursor;
-        }
-
-        // Backspace at cursor deletes 'w' from "now"
-        let bs = apply_coordinator_composer_key(
-            &draft,
-            cursor,
-            &key("backspace", None, Modifiers::none()),
-            None,
-        );
-        assert_eq!(
-            bs,
-            ComposerKeyOutcome::Update {
-                draft: "hi there no!".to_owned(),
-                cursor: 11,
-            }
-        );
-        if let ComposerKeyOutcome::Update {
-            draft: next,
-            cursor: next_cursor,
-        } = bs
-        {
-            draft = next;
-            cursor = next_cursor;
-        }
-
-        // Delete at cursor deletes '!'
-        let del = apply_coordinator_composer_key(
-            &draft,
-            cursor,
-            &key("delete", None, Modifiers::none()),
-            None,
-        );
-        assert_eq!(
-            del,
-            ComposerKeyOutcome::Update {
-                draft: "hi there no".to_owned(),
-                cursor: 11,
-            }
-        );
-
-        // Home / End / Right
-        assert_eq!(
-            apply_coordinator_composer_key(
-                &draft,
-                cursor,
-                &key("home", None, Modifiers::none()),
-                None
-            ),
-            ComposerKeyOutcome::MoveCursor(0)
-        );
-        assert_eq!(
-            apply_coordinator_composer_key(&draft, 0, &key("right", None, Modifiers::none()), None),
-            ComposerKeyOutcome::MoveCursor(1)
-        );
-        assert_eq!(
-            apply_coordinator_composer_key(&draft, 1, &key("end", None, Modifiers::none()), None),
-            ComposerKeyOutcome::MoveCursor(draft.len())
-        );
-
-        // Enter submits, Shift+Enter does not
-        assert_eq!(
-            apply_coordinator_composer_key(
-                &draft,
-                cursor,
-                &key("enter", None, Modifiers::none()),
-                None
-            ),
-            ComposerKeyOutcome::Submit
-        );
-        assert_eq!(
-            apply_coordinator_composer_key(
-                &draft,
-                cursor,
-                &key("enter", None, Modifiers::shift()),
-                None
-            ),
-            ComposerKeyOutcome::Ignore
-        );
-
-        // Global shortcuts always bubble
-        for (shortcut_key, mods) in [
-            ("k", Modifiers::control()),
-            ("k", Modifiers::command()),
-            ("b", Modifiers::control()),
-            ("b", Modifiers::command()),
-            ("1", Modifiers::control()),
-            ("6", Modifiers::command()),
-            ("escape", Modifiers::none()),
-        ] {
-            assert_eq!(
-                apply_coordinator_composer_key(
-                    &draft,
-                    cursor,
-                    &key(shortcut_key, None, mods),
-                    None
-                ),
-                ComposerKeyOutcome::Bubble,
-                "expected {shortcut_key} ({mods:?}) to bubble"
-            );
-        }
+            let sys_seg = v1::TextSegment {
+                author_id: "system".to_owned(),
+                text: "Route switched".to_owned(),
+                continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32),
+                author_label: Some("System".to_owned()),
+            };
+            assert!(matches!(
+                agent_chat::resolve_text_author(s, None, None, &sys_seg),
+                agent_chat::AuthorIdentity::System("System")
+            ));
+        });
     }
 
     #[test]
@@ -2489,6 +2676,9 @@ mod tests {
             "chevron-right",
             "chevron-down",
             "arrow-left-right",
+            "arrow-up",
+            "arrow-down",
+            "info",
             "x",
             "diamond-plus",
         ] {
@@ -2498,5 +2688,121 @@ mod tests {
                 "missing coordinator icon: {path}"
             );
         }
+    }
+
+    #[test]
+    fn coordinator_timeline_orders_handoff_chronologically_after_earlier_update() {
+        let t_0953 = 1_796_464_380_i64;
+        let t_1042 = 1_796_467_320_i64;
+        let t_1050 = 1_796_467_800_i64;
+
+        let mut snapshot = StoreSnapshot::default();
+        let mut update_0953 = v1::TranscriptItem {
+            r#ref: Some(v1::Ref {
+                id: "ti-update-0953".to_owned(),
+                ..Default::default()
+            }),
+            thread_id: "thread-coord".to_owned(),
+            wave_id: WAVE_03.to_owned(),
+            ordinal: 107,
+            body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                author_id: AGENT_COORDINATOR.to_owned(),
+                text: "Wave 03 · Live updates".to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        update_0953.occurred_at.get_or_insert_default().seconds = t_0953;
+        Arc::make_mut(&mut snapshot.transcript).insert("ti-update-0953".to_owned(), update_0953);
+
+        let mut route_event = v1::RouteEvent {
+            r#ref: Some(v1::Ref {
+                id: "route-map-view-2".to_owned(),
+                ..Default::default()
+            }),
+            agent_id: AGENT_MAP_VIEW.to_owned(),
+            pin_generation: 2,
+            kind: Some(v1::RouteEventKind::Rollover as i32),
+            from_route: Some(v1::RouteTarget {
+                harness_key: "codex".to_owned(),
+                model_key: "gpt-5".to_owned(),
+                ..Default::default()
+            }),
+            to_route: Some(v1::RouteTarget {
+                harness_key: "codex".to_owned(),
+                model_key: "gpt-5".to_owned(),
+                ..Default::default()
+            }),
+            from_account_key: "codex-studio".to_owned(),
+            to_account_key: "codex-north".to_owned(),
+            ..Default::default()
+        };
+        route_event.occurred_at.get_or_insert_default().seconds = t_1042;
+        Arc::make_mut(&mut snapshot.route_events)
+            .insert("route-map-view-2".to_owned(), route_event);
+
+        let keys = vec!["ti-update-0953".to_owned()];
+        let ordered = ordered_coordinator_timeline(&snapshot, AGENT_COORDINATOR, &keys, true);
+        assert_eq!(ordered.len(), 2);
+        assert!(matches!(
+            &ordered[0],
+            CoordinatorTimelineEntry::Transcript { key, .. } if key == "ti-update-0953"
+        ));
+        assert!(matches!(
+            &ordered[1],
+            CoordinatorTimelineEntry::FallbackHandoff { key, .. } if key == "route-map-view-2"
+        ));
+
+        let mut handoff_1042 = v1::TranscriptItem {
+            r#ref: Some(v1::Ref {
+                id: "ti-handoff-1042".to_owned(),
+                ..Default::default()
+            }),
+            thread_id: "thread-coord".to_owned(),
+            wave_id: String::new(),
+            ordinal: 108,
+            body: Some(v1::transcript_item::Body::Handoff(
+                v1::HandoffNotice::default(),
+            )),
+            ..Default::default()
+        };
+        handoff_1042.occurred_at.get_or_insert_default().seconds = t_1042;
+        Arc::make_mut(&mut snapshot.transcript).insert("ti-handoff-1042".to_owned(), handoff_1042);
+
+        let mut update_1050 = v1::TranscriptItem {
+            r#ref: Some(v1::Ref {
+                id: "ti-update-1050".to_owned(),
+                ..Default::default()
+            }),
+            thread_id: "thread-coord".to_owned(),
+            wave_id: String::new(),
+            ordinal: 109,
+            body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                author_id: AGENT_COORDINATOR.to_owned(),
+                text: "Follow-up after handoff".to_owned(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        update_1050.occurred_at.get_or_insert_default().seconds = t_1050;
+        Arc::make_mut(&mut snapshot.transcript).insert("ti-update-1050".to_owned(), update_1050);
+        let all_keys = vec![
+            "ti-update-1050".to_owned(),
+            "ti-handoff-1042".to_owned(),
+            "ti-update-0953".to_owned(),
+        ];
+        let interleaved =
+            ordered_coordinator_timeline(&snapshot, AGENT_COORDINATOR, &all_keys, true);
+        let ordered_keys: Vec<&str> = interleaved
+            .iter()
+            .map(|e| match e {
+                CoordinatorTimelineEntry::Transcript { key, .. }
+                | CoordinatorTimelineEntry::FallbackHandoff { key, .. } => key.as_str(),
+            })
+            .collect();
+        assert_eq!(
+            ordered_keys,
+            vec!["ti-update-0953", "ti-handoff-1042", "ti-update-1050"]
+        );
     }
 }

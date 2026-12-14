@@ -558,7 +558,7 @@ async fn account_drain_and_disconnect_lifecycle() {
     assert_rejected(&in_flight, v1::IssueCode::OwnershipUncertain);
     assert_eq!(
         in_flight.issue.as_ref().and_then(|i| i.blocker_count),
-        Some(8),
+        Some(7),
         "running turns without a recorded boundary are not safe to migrate"
     );
     let north_agents: Vec<String> = daemon.read(|s| {
@@ -974,4 +974,813 @@ async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_cur
     assert_eq!(settled(), Some(true));
     assert_accepted(&failback().await);
     assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
+}
+
+#[tokio::test]
+async fn set_agent_route_generation_conflict_next_turn_and_immediate() {
+    let dir = TestDir::new("set-agent-route");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock);
+    install_probe_policy(&daemon).await;
+    let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    let initial = pin(&daemon, &agent);
+    assert_eq!(initial.generation, 1);
+
+    let codex = v1::RouteTarget {
+        environment_id: ids::ENV_LOCAL.into(),
+        harness_key: ids::HARNESS_CODEX.into(),
+        model_key: ids::MODEL_GPT5.into(),
+        pool_key: ids::POOL_CODEX_ATLAS.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+    let stale = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(codex.clone()),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: 99,
+                target_account_key: None,
+            },
+        )
+        .await
+        .expect("stale generation");
+    assert_rejected(&stale, v1::IssueCode::RevisionConflict);
+    let conflict_issue = stale.issue.as_ref().expect("issue");
+    assert_eq!(conflict_issue.current_revision, Some(1));
+    assert_eq!(conflict_issue.winner, initial.r#ref);
+
+    let wrong_pool = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(codex.clone()),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: 1,
+                target_account_key: Some(ids::ACCOUNT_CLAUDE_MAX.into()),
+            },
+        )
+        .await
+        .expect("wrong pool account");
+    assert_rejected(&wrong_pool, v1::IssueCode::InvalidArgument);
+
+    report(
+        &daemon,
+        &agent,
+        error(ErrorClass::TransientNetwork, None, None),
+    )
+    .await;
+    let blocked_immediate = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(codex.clone()),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: 1,
+                target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+            },
+        )
+        .await
+        .expect("immediate while overlay open");
+    assert_rejected(&blocked_immediate, v1::IssueCode::OwnershipUncertain);
+    daemon
+        .report_green(ids::ACCOUNT_CLAUDE_MAX)
+        .await
+        .expect("reconcile overlay");
+
+    let queued = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(codex.clone()),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: 1,
+                target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+            },
+        )
+        .await
+        .expect("next-turn queue");
+    assert_eq!(phase(&queued), v1::ReceiptPhase::Accepted);
+    assert_eq!(queued.revision, 1);
+    assert_eq!(pin(&daemon, &agent).generation, 1);
+
+    let agent_copy = agent.clone();
+    daemon
+        .host(move |tx| {
+            tx.internal()
+                .agents
+                .get_mut(&agent_copy)
+                .expect("agent meta")
+                .failback_pending = true;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("set failback_pending");
+
+    let switched = end_turn(&daemon, &agent)
+        .await
+        .expect("turn boundary")
+        .expect("applied pending route");
+    assert_eq!(switched.generation, 2);
+    assert_eq!(switched.account_key, ids::ACCOUNT_CODEX_TEAM);
+    assert_eq!(
+        switched.route.as_ref().map(|r| r.harness_key.as_str()),
+        Some(ids::HARNESS_CODEX)
+    );
+    let resolved_apply = match daemon
+        .get_receipt(
+            &owner(),
+            v1::ReceiptQuery {
+                environment_id: ids::ENV_LOCAL.into(),
+                device_id: "desktop-local".into(),
+                client_request_id: queued.client_request_id.clone(),
+            },
+        )
+        .await
+        .expect("get_receipt after apply")
+        .lookup
+    {
+        Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+        other => panic!("expected terminal receipt on apply, got {other:?}"),
+    };
+    assert_eq!(phase(&resolved_apply), v1::ReceiptPhase::Completed);
+    assert_eq!(resolved_apply.revision, 2);
+    assert_eq!(resolved_apply.result, switched.r#ref);
+    let flags = daemon.read(|s| {
+        let meta = s.internal.agents.get(&agent).expect("agent meta");
+        (meta.pending_route.is_some(), meta.failback_pending)
+    });
+    assert_eq!(flags, (false, false));
+
+    let immediate = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(codex.clone()),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: 2,
+                target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+            },
+        )
+        .await
+        .expect("immediate settled");
+    assert_eq!(phase(&immediate), v1::ReceiptPhase::Completed);
+    assert_eq!(pin(&daemon, &agent).generation, 3);
+
+    let next_when_settled = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(codex),
+                context_policy: Some(v1::ContextPolicy::Fresh as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: 3,
+                target_account_key: Some(ids::ACCOUNT_NORTH.into()),
+            },
+        )
+        .await
+        .expect("next-turn when settled");
+    assert_eq!(phase(&next_when_settled), v1::ReceiptPhase::Completed);
+    assert_eq!(pin(&daemon, &agent).generation, 4);
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_NORTH);
+
+    let thread_id = daemon.read(|s| s.get::<v1::Agent>(&agent).expect("agent").thread_id.clone());
+    let handoffs: Vec<v1::HandoffNotice> = daemon.read(|s| {
+        let mut items: Vec<_> = s
+            .tables
+            .transcript
+            .values()
+            .filter(|t| t.thread_id == thread_id)
+            .collect();
+        items.sort_by_key(|t| t.ordinal);
+        items
+            .into_iter()
+            .filter_map(|t| match &t.body {
+                Some(v1::transcript_item::Body::Handoff(h)) => Some(h.clone()),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(handoffs.len(), 3);
+    assert_eq!(handoffs[0].reason, Some(v1::HandoffReason::Manual as i32));
+    assert_eq!(handoffs[0].cache_impact, Some(v1::CacheImpact::Cold as i32));
+    assert_eq!(handoffs[1].cache_impact, Some(v1::CacheImpact::Warm as i32));
+    assert_eq!(handoffs[2].cache_impact, Some(v1::CacheImpact::Cold as i32));
+    assert!(
+        handoffs.iter().all(|h| h.summary_stats.is_none()),
+        "unobserved handoffs omit summary_stats instead of fabricating zeros"
+    );
+}
+
+#[tokio::test]
+async fn outage_failover_enforces_45s_minimum_and_emits_all_four_handoff_reasons() {
+    let dir = TestDir::new("outage-45s-handoffs");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock.clone());
+    install_probe_policy(&daemon).await;
+
+    let mut invalid_policy = daemon
+        .read(|s| s.get::<v1::FallbackPolicy>(POLICY_PROBE).cloned())
+        .expect("probe policy");
+    let policy_rev = invalid_policy
+        .r#ref
+        .as_ref()
+        .map(|r| r.revision)
+        .unwrap_or(0);
+    invalid_policy
+        .trigger
+        .as_mut()
+        .expect("trigger")
+        .on_provider_outage_after_secs = Some(44);
+    let rejected = daemon
+        .submit(
+            &owner(),
+            v1::SetFallbackPolicyRequest {
+                meta: meta(local(), policy_rev),
+                policy: Some(invalid_policy.clone()),
+                entries_ref: None,
+            },
+        )
+        .await
+        .expect("reject <45s outage");
+    assert_rejected(&rejected, v1::IssueCode::InvalidArgument);
+
+    invalid_policy
+        .trigger
+        .as_mut()
+        .expect("trigger")
+        .on_provider_outage_after_secs = Some(45);
+    let accepted_45 = daemon
+        .submit(
+            &owner(),
+            v1::SetFallbackPolicyRequest {
+                meta: meta(local(), policy_rev),
+                policy: Some(invalid_policy),
+                entries_ref: None,
+            },
+        )
+        .await
+        .expect("accept 45s outage");
+    assert_accepted(&accepted_45);
+
+    daemon
+        .host(|tx| {
+            let mut policy = tx
+                .get::<v1::FallbackPolicy>(POLICY_PROBE)
+                .cloned()
+                .expect("policy");
+            policy
+                .trigger
+                .as_mut()
+                .expect("trigger")
+                .on_provider_outage_after_secs = Some(10);
+            tx.put(policy);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("inject legacy <45s policy");
+
+    let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    let thread_id = daemon.read(|s| s.get::<v1::Agent>(&agent).expect("agent").thread_id.clone());
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
+
+    let first_outage = report(
+        &daemon,
+        &agent,
+        error(ErrorClass::ProviderOutage, None, None),
+    )
+    .await;
+    assert!(matches!(
+        first_outage,
+        ErrorOutcome::Applied {
+            reaction: Reaction::Reconnecting,
+            pin: None,
+        }
+    ));
+    clock.advance(Duration::seconds(30));
+    let still_waiting = report(
+        &daemon,
+        &agent,
+        error(ErrorClass::ProviderOutage, None, None),
+    )
+    .await;
+    assert!(
+        matches!(still_waiting, ErrorOutcome::Applied { pin: None, .. }),
+        "45s floor blocks outage rollover at 30s even if stored threshold is 10s"
+    );
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
+    clock.advance(Duration::seconds(15));
+    let rolled_outage = report(
+        &daemon,
+        &agent,
+        error(ErrorClass::ProviderOutage, None, None),
+    )
+    .await;
+    assert!(
+        matches!(rolled_outage, ErrorOutcome::Applied { pin: Some(_), .. }),
+        "outage rolls over once the 45s floor is reached"
+    );
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_TEAM);
+
+    let resets = clock.now_plus(120);
+    let rolled_quota_1 = report(
+        &daemon,
+        &agent,
+        error(ErrorClass::MacroQuotaExhausted, None, Some(resets)),
+    )
+    .await;
+    assert_eq!(reaction(&rolled_quota_1), Reaction::CooldownAndRollover);
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
+    let rolled_quota_2 = report(
+        &daemon,
+        &agent,
+        error(ErrorClass::MacroQuotaExhausted, None, Some(resets)),
+    )
+    .await;
+    assert_eq!(reaction(&rolled_quota_2), Reaction::CooldownAndRollover);
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_NORTH);
+
+    clock.advance(Duration::seconds(180));
+    daemon
+        .report_green(ids::ACCOUNT_CLAUDE_MAX)
+        .await
+        .expect("primary green");
+    end_turn(&daemon, &agent)
+        .await
+        .expect("settle before failback");
+    let fb = daemon
+        .submit(
+            &owner(),
+            v1::FailbackRequest {
+                meta: meta(entity(&agent), 0),
+                pin_generation: pin(&daemon, &agent).generation,
+            },
+        )
+        .await
+        .expect("failback");
+    assert_accepted(&fb);
+    assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_CLAUDE_MAX);
+
+    let manual = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(v1::RouteTarget {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    harness_key: ids::HARNESS_CODEX.into(),
+                    model_key: ids::MODEL_GPT5.into(),
+                    pool_key: ids::POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: pin(&daemon, &agent).generation,
+                target_account_key: Some(ids::ACCOUNT_NORTH.into()),
+            },
+        )
+        .await
+        .expect("manual route");
+    assert_accepted(&manual);
+
+    let reasons: Vec<i32> = daemon.read(|s| {
+        let mut items: Vec<_> = s
+            .tables
+            .transcript
+            .values()
+            .filter(|t| t.thread_id == thread_id)
+            .collect();
+        items.sort_by_key(|t| t.ordinal);
+        items
+            .into_iter()
+            .filter_map(|t| match &t.body {
+                Some(v1::transcript_item::Body::Handoff(h)) => h.reason,
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(
+        reasons,
+        vec![
+            v1::HandoffReason::Outage as i32,
+            v1::HandoffReason::Quota as i32,
+            v1::HandoffReason::Quota as i32,
+            v1::HandoffReason::Failback as i32,
+            v1::HandoffReason::Manual as i32,
+        ]
+    );
+
+    // Seeded Atlas agent-map-view supports live Failback directly once primary pool recovers.
+    let seeded_dir = TestDir::new("atlas-live-failback");
+    let seeded_clock = common::clock();
+    let seeded = open_seeded(&seeded_dir, seeded_clock.clone());
+    seeded_clock.advance(Duration::hours(4));
+    seeded
+        .report_green(ids::ACCOUNT_CODEX_STUDIO)
+        .await
+        .expect("studio green");
+    let map_pin = pin(&seeded, ids::AGENT_MAP_VIEW);
+    let live_fb = seeded
+        .submit(
+            &owner(),
+            v1::FailbackRequest {
+                meta: meta(entity(ids::AGENT_MAP_VIEW), 0),
+                pin_generation: map_pin.generation,
+            },
+        )
+        .await
+        .expect("seeded map-view failback");
+    assert_accepted(&live_fb);
+    assert_eq!(
+        pin(&seeded, ids::AGENT_MAP_VIEW).generation,
+        map_pin.generation + 1
+    );
+}
+
+#[tokio::test]
+async fn turn_boundary_settles_independently_and_draining_force_migrate_and_bounds() {
+    let dir = TestDir::new("turn-boundary-fence-drain-bounds");
+    let clock = common::clock();
+    let daemon = open_seeded(&dir, clock);
+    install_probe_policy(&daemon).await;
+    let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    assert_eq!(pin(&daemon, &agent).generation, 1);
+
+    let claude = v1::RouteTarget {
+        environment_id: ids::ENV_LOCAL.into(),
+        harness_key: ids::HARNESS_CLAUDE.into(),
+        model_key: ids::MODEL_CLAUDE_OPUS.into(),
+        pool_key: ids::POOL_CLAUDE.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+    let queued = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(claude),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: 1,
+                target_account_key: Some(ids::ACCOUNT_CLAUDE_TEAM.into()),
+            },
+        )
+        .await
+        .expect("queue next turn");
+    assert_eq!(phase(&queued), v1::ReceiptPhase::Accepted);
+
+    let drain_claude = daemon
+        .submit(
+            &owner(),
+            v1::SetAccountStatusRequest {
+                idempotency_key: rid(),
+                harness_id: ids::HARNESS_CLAUDE.into(),
+                account_id: ids::ACCOUNT_CLAUDE_TEAM.into(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainForceMigratePins as i32),
+            },
+        )
+        .await
+        .expect("draining force migrate");
+    assert_eq!(phase(&drain_claude), v1::ReceiptPhase::Completed);
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::Account>(ids::ACCOUNT_CLAUDE_TEAM)
+            .unwrap()
+            .status),
+        Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32)
+    );
+    assert_eq!(
+        pin(&daemon, ids::AGENT_COORDINATOR).account_key,
+        ids::ACCOUNT_CLAUDE_MAX
+    );
+
+    let switched = end_turn(&daemon, &agent)
+        .await
+        .expect("turn boundary must not fail when pending target became draining");
+    assert!(switched.is_none());
+    let (settled, pending_cleared) = daemon.read(|s| {
+        let meta = &s.internal.agents[&agent];
+        (meta.turn_settled, meta.pending_route.is_none())
+    });
+    assert!(settled, "turn_settled must commit independently");
+    assert!(
+        pending_cleared,
+        "unresolvable pending_route must be discarded"
+    );
+    let resolved_discard = match daemon
+        .get_receipt(
+            &owner(),
+            v1::ReceiptQuery {
+                environment_id: ids::ENV_LOCAL.into(),
+                device_id: "desktop-local".into(),
+                client_request_id: queued.client_request_id.clone(),
+            },
+        )
+        .await
+        .expect("get_receipt after lost-target discard")
+        .lookup
+    {
+        Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+        other => panic!("expected rejected receipt on lost-target discard, got {other:?}"),
+    };
+    assert_rejected(&resolved_discard, v1::IssueCode::GateBlocked);
+
+    // Stale generation discard (rollover before turn_boundary) settles original command_id with RevisionConflict.
+    let agent_stale = spawn(&daemon, ids::ROLE_PROBE, None).await;
+    let stale_queued = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent_stale), 0),
+                agent_id: agent_stale.clone(),
+                target_route: Some(v1::RouteTarget {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    harness_key: ids::HARNESS_CODEX.into(),
+                    model_key: ids::MODEL_GPT5.into(),
+                    pool_key: ids::POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: 1,
+                target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+            },
+        )
+        .await
+        .expect("queue stale next turn");
+    assert_eq!(phase(&stale_queued), v1::ReceiptPhase::Accepted);
+    let resets = common::clock().now_plus(120);
+    let rolled = report(
+        &daemon,
+        &agent_stale,
+        error(ErrorClass::MacroQuotaExhausted, None, Some(resets)),
+    )
+    .await;
+    assert_eq!(reaction(&rolled), Reaction::CooldownAndRollover);
+    assert!(
+        end_turn(&daemon, &agent_stale)
+            .await
+            .expect("end turn")
+            .is_none()
+    );
+    let resolved_stale = match daemon
+        .get_receipt(
+            &owner(),
+            v1::ReceiptQuery {
+                environment_id: ids::ENV_LOCAL.into(),
+                device_id: "desktop-local".into(),
+                client_request_id: stale_queued.client_request_id.clone(),
+            },
+        )
+        .await
+        .expect("get_receipt after stale discard")
+        .lookup
+    {
+        Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+        other => panic!("expected rejected receipt on stale discard, got {other:?}"),
+    };
+    assert_rejected(&resolved_stale, v1::IssueCode::RevisionConflict);
+
+    let mut invalid_policy = daemon
+        .read(|s| s.get::<v1::FallbackPolicy>(POLICY_PROBE).cloned())
+        .expect("probe policy");
+    let policy_rev = invalid_policy.r#ref.as_ref().map_or(0, |r| r.revision);
+    invalid_policy
+        .trigger
+        .as_mut()
+        .expect("trigger")
+        .on_provider_outage_after_secs = Some(akort_proto::MAX_OUTAGE_FAILOVER_SECS + 1);
+    let too_long = daemon
+        .submit(
+            &owner(),
+            v1::SetFallbackPolicyRequest {
+                meta: meta(entity(POLICY_PROBE), policy_rev),
+                policy: Some(invalid_policy),
+                entries_ref: None,
+            },
+        )
+        .await
+        .expect("outage above max");
+    assert_rejected(&too_long, v1::IssueCode::InvalidArgument);
+
+    // Explicit target_account_key enforces account_admits health and slot capacity.
+    daemon
+        .host(|tx| {
+            let mut acct = tx
+                .get::<v1::Account>(ids::ACCOUNT_NORTH)
+                .cloned()
+                .expect("north account");
+            acct.health = Some(v1::AccountHealth::Degraded as i32);
+            if let Some(r) = acct.r#ref.as_mut() {
+                r.revision += 1;
+            }
+            tx.put(acct);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("degrade north");
+    let degraded_route = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(v1::RouteTarget {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    harness_key: ids::HARNESS_CODEX.into(),
+                    model_key: ids::MODEL_GPT5.into(),
+                    pool_key: ids::POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: pin(&daemon, &agent).generation,
+                target_account_key: Some(ids::ACCOUNT_NORTH.into()),
+            },
+        )
+        .await
+        .expect("degraded explicit route");
+    assert_rejected(&degraded_route, v1::IssueCode::GateBlocked);
+}
+
+#[tokio::test]
+async fn connect_account_keeps_unverified_health_until_probed_and_admits_consistently() {
+    let dir = TestDir::new("connect-account-unverified-health");
+    let clock = clock();
+    let daemon = open_seeded(&dir, clock);
+    let now_ms = daemon.now().timestamp_millis();
+
+    let created = daemon
+        .submit(
+            &owner(),
+            v1::ConnectAccountRequest {
+                meta: meta(entity(ids::POOL_CODEX_ATLAS), 0),
+                host_profile_ref: Some(v1::Ref {
+                    kind: ids::HARNESS_CODEX.into(),
+                    id: "codex-unprobed".into(),
+                    revision: 0,
+                    environment_id: ids::ENV_LOCAL.into(),
+                }),
+            },
+        )
+        .await
+        .expect("connect new account");
+    assert_eq!(phase(&created), v1::ReceiptPhase::Completed);
+    let unprobed = daemon
+        .read(|s| s.get::<v1::Account>("codex-unprobed").cloned())
+        .expect("new account stored");
+    assert_eq!(
+        unprobed.status,
+        Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+    );
+    assert_eq!(unprobed.health, Some(v1::AccountHealth::Unknown as i32));
+    assert!(
+        unprobed.measured_at.is_none(),
+        "connect_account must not fabricate a probe timestamp"
+    );
+
+    assert!(daemon.read(|s| akort_daemon::scheduler::account_admits(s, "codex-unprobed", now_ms)));
+    let ranked =
+        daemon.read(|s| akort_daemon::scheduler::ranked_accounts(s, ids::POOL_CODEX_ATLAS, now_ms));
+    assert!(ranked.iter().any(|k| k == "codex-unprobed"));
+    assert_eq!(
+        ranked.last().map(String::as_str),
+        Some("codex-unprobed"),
+        "verified healthy accounts rank ahead of unprobed accounts in the same pool"
+    );
+
+    let drained = daemon
+        .submit(
+            &owner(),
+            v1::SetAccountStatusRequest {
+                idempotency_key: rid(),
+                harness_id: ids::HARNESS_CODEX.into(),
+                account_id: "codex-unprobed".into(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+            },
+        )
+        .await
+        .expect("drain unprobed account");
+    assert_eq!(phase(&drained), v1::ReceiptPhase::Completed);
+    assert!(!daemon.read(|s| akort_daemon::scheduler::account_admits(s, "codex-unprobed", now_ms)));
+    let reactivated = daemon
+        .submit(
+            &owner(),
+            v1::SetAccountStatusRequest {
+                idempotency_key: rid(),
+                harness_id: ids::HARNESS_CODEX.into(),
+                account_id: "codex-unprobed".into(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+            },
+        )
+        .await
+        .expect("reactivate unprobed account");
+    assert_eq!(phase(&reactivated), v1::ReceiptPhase::Completed);
+
+    // Explicit routing to an unprobed ACTIVE account succeeds.
+    let agent = spawn(&daemon, ids::ROLE_PROBE, Some(ids::POOL_CODEX_ATLAS)).await;
+    let routed = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(v1::RouteTarget {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    harness_key: ids::HARNESS_CODEX.into(),
+                    model_key: ids::MODEL_GPT5.into(),
+                    pool_key: ids::POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                expected_generation: pin(&daemon, &agent).generation,
+                target_account_key: Some("codex-unprobed".into()),
+            },
+        )
+        .await
+        .expect("route to unprobed account");
+    assert_eq!(phase(&routed), v1::ReceiptPhase::Completed);
+    assert_eq!(pin(&daemon, &agent).account_key, "codex-unprobed");
+
+    // Reconnecting a disconnected account clears stale probed health until probed again.
+    let disc = daemon
+        .submit(
+            &owner(),
+            v1::SetAccountStatusRequest {
+                idempotency_key: rid(),
+                harness_id: ids::HARNESS_CLAUDE.into(),
+                account_id: ids::ACCOUNT_CLAUDE_MAX.into(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+            },
+        )
+        .await
+        .expect("disconnect claude-max");
+    assert_eq!(phase(&disc), v1::ReceiptPhase::Completed);
+    let reconnected = daemon
+        .submit(
+            &owner(),
+            v1::ConnectAccountRequest {
+                meta: meta(entity(ids::POOL_CLAUDE), 0),
+                host_profile_ref: Some(v1::Ref {
+                    kind: ids::HARNESS_CLAUDE.into(),
+                    id: ids::ACCOUNT_CLAUDE_MAX.into(),
+                    revision: 0,
+                    environment_id: ids::ENV_LOCAL.into(),
+                }),
+            },
+        )
+        .await
+        .expect("reconnect claude-max");
+    assert_eq!(phase(&reconnected), v1::ReceiptPhase::Completed);
+    let claude_max = daemon
+        .read(|s| s.get::<v1::Account>(ids::ACCOUNT_CLAUDE_MAX).cloned())
+        .expect("claude-max");
+    assert_eq!(claude_max.health, Some(v1::AccountHealth::Unknown as i32));
+    assert!(claude_max.measured_at.is_none());
+
+    // A real provider probe (report_green) promotes Unknown -> Healthy and stamps measured_at.
+    daemon
+        .report_green("codex-unprobed")
+        .await
+        .expect("probe green");
+    let probed = daemon
+        .read(|s| s.get::<v1::Account>("codex-unprobed").cloned())
+        .expect("probed account");
+    assert_eq!(probed.health, Some(v1::AccountHealth::Healthy as i32));
+    assert!(probed.measured_at.is_some());
+
+    shutdown(daemon);
 }

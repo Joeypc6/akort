@@ -10,9 +10,10 @@ use std::sync::Arc;
 use akort_client::shadow::atlas::*;
 use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, Collection, Command, ConnectionState,
-    InterestPhase, InterestSpec, ScenarioInput, ShadowControls, StoreSnapshot, connect, v1,
+    DelegationEfficiency, InterestPhase, InterestSpec, QueueEdit, ScenarioInput, ShadowControls,
+    StoreSnapshot, connect, v1,
 };
-use akort_daemon::clock::ManualClock;
+use akort_daemon::clock::{Clock, ManualClock};
 use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
 use common::{issue_code, phase, scope, until, within};
 use tokio::sync::{mpsc, oneshot};
@@ -26,9 +27,51 @@ enum Kind {
     Grpc,
 }
 
+/// Test-only execution adapter simulating runtime acknowledgment for parity tests.
+#[derive(Default)]
+struct TestExecutionAdapter {
+    delivered: std::sync::Mutex<std::collections::BTreeMap<String, akort_daemon::DispatchAck>>,
+}
+
+impl akort_daemon::AgentRunner for TestExecutionAdapter {
+    fn dispatch(
+        &self,
+        intent: akort_daemon::mission::AgentDispatch,
+    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
+    {
+        Box::pin(async move {
+            let mut guard = self.delivered.lock().expect("lock");
+            if let Some(existing) = guard.get(&intent.intent_key) {
+                return Ok(existing.clone());
+            }
+            let ack = akort_daemon::DispatchAck::new(format!("test-exec:{}", intent.intent_key));
+            guard.insert(intent.intent_key, ack.clone());
+            Ok(ack)
+        })
+    }
+
+    fn reconcile(
+        &self,
+        intent_key: &str,
+    ) -> akort_daemon::Io<
+        '_,
+        Result<akort_daemon::ReconcileOutcome, akort_daemon::mission::DispatchError>,
+    > {
+        let key = intent_key.to_owned();
+        Box::pin(async move {
+            let guard = self.delivered.lock().expect("lock");
+            Ok(match guard.get(&key) {
+                Some(ack) => akort_daemon::ReconcileOutcome::Confirmed(ack.clone()),
+                None => akort_daemon::ReconcileOutcome::NotExecuted,
+            })
+        })
+    }
+}
+
 /// A live `akortd` on a loopback listener, seeded with the Atlas scene in its own state directory.
 struct Live {
     daemon: Arc<AkortDaemon>,
+    clock: Arc<ManualClock>,
     endpoint: String,
     stop: Option<oneshot::Sender<()>>,
     server: Option<JoinHandle<Result<(), DaemonError>>>,
@@ -42,9 +85,10 @@ impl Live {
         // The loopback client authenticates as the same device its store stamps on every command.
         let daemon = AkortDaemon::open(
             DaemonConfig::new(&dir)
-                .with_clock(clock)
+                .with_clock(clock.clone())
                 .with_atlas_seed()
-                .with_trusted_local_device(Some(common::DEVICE.to_owned())),
+                .with_trusted_local_device(Some(common::DEVICE.to_owned()))
+                .with_agent_runner(Arc::new(TestExecutionAdapter::default())),
         )
         .expect("open seeded daemon");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -61,6 +105,7 @@ impl Live {
         ));
         Self {
             daemon,
+            clock,
             endpoint,
             stop: Some(stop),
             server: Some(server),
@@ -265,9 +310,169 @@ impl Backend {
         }
     }
 
+    async fn turn_boundary(&self, agent_id: &str) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::TurnBoundary {
+                    agent_id: agent_id.into(),
+                })
+                .await
+                .expect("inject turn boundary"),
+            Driver::Live(live) => {
+                let (turn_id, pin_generation) = live
+                    .daemon
+                    .active_turn(agent_id)
+                    .expect("active turn for boundary");
+                let turn_generation = live
+                    .daemon
+                    .active_turn_generation(agent_id)
+                    .expect("turn generation");
+                live.daemon
+                    .turn_boundary(agent_id, &turn_id, turn_generation, pin_generation)
+                    .await
+                    .expect("daemon turn boundary");
+            }
+        }
+    }
+
+    async fn recover_studio_quota(&self) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::QuotaReset {
+                    account_key: ACCOUNT_CODEX_STUDIO.into(),
+                })
+                .await
+                .expect("reset studio quota"),
+            Driver::Live(live) => {
+                live.clock.advance(chrono::Duration::hours(4));
+                live.daemon
+                    .report_green(ACCOUNT_CODEX_STUDIO)
+                    .await
+                    .expect("studio green");
+            }
+        }
+    }
+
+    async fn macro_quota_exhausted(&self, agent_id: &str, account_key: &str) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::MacroQuotaExhausted {
+                    account_key: account_key.into(),
+                })
+                .await
+                .expect("inject macro quota"),
+            Driver::Live(live) => {
+                let (_, pin_gen) = live.daemon.active_turn(agent_id).expect("active turn");
+                let resets_at = prost_types::Timestamp {
+                    seconds: (live.clock.now() + chrono::Duration::hours(1)).timestamp(),
+                    nanos: 0,
+                };
+                live.daemon
+                    .report_provider_error(
+                        agent_id,
+                        pin_gen,
+                        v1::ProviderError {
+                            class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
+                            resets_at: Some(resets_at),
+                            reason_code: "five_hour_cap".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("daemon macro quota");
+            }
+        }
+    }
+
+    async fn micro_rate_limit(&self, agent_id: &str, account_key: &str, retry_after_ms: u64) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::MicroRateLimit {
+                    account_key: account_key.into(),
+                    retry_after_ms,
+                })
+                .await
+                .expect("inject micro rate limit"),
+            Driver::Live(live) => {
+                let (_, pin_gen) = live.daemon.active_turn(agent_id).expect("active turn");
+                live.daemon
+                    .report_provider_error(
+                        agent_id,
+                        pin_gen,
+                        v1::ProviderError {
+                            class: Some(v1::ErrorClass::MicroRateLimit as i32),
+                            retry_after_ms: Some(retry_after_ms),
+                            reason_code: "burst_429".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .expect("daemon micro rate limit");
+            }
+        }
+    }
+
+    async fn add_plan_node(&self, mission_id: &str, node: v1::PlanNode) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::AddPlanNode {
+                    mission_id: mission_id.into(),
+                    node: Box::new(node),
+                })
+                .await
+                .expect("shadow add plan node"),
+            Driver::Live(live) => {
+                live.daemon
+                    .plan_add_node(mission_id, "atlas-app", node)
+                    .await
+                    .expect("daemon add plan node");
+            }
+        }
+    }
+
+    async fn set_host_unreachable(&self, environment_id: &str) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::HostUnreachable {
+                    environment_id: environment_id.into(),
+                })
+                .await
+                .expect("shadow host unreachable"),
+            Driver::Live(live) => {
+                live.daemon
+                    .report_host_unreachable(environment_id)
+                    .await
+                    .expect("daemon host unreachable");
+            }
+        }
+    }
+
+    async fn set_host_reachable(&self, environment_id: &str) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::HostReachable {
+                    environment_id: environment_id.into(),
+                })
+                .await
+                .expect("shadow host reachable"),
+            Driver::Live(live) => {
+                live.daemon
+                    .report_host_reachable(environment_id)
+                    .await
+                    .expect("daemon host reachable");
+            }
+        }
+    }
+
     fn close(self) {
         self.store.close();
     }
+}
+
+macro_rules! each_backend {
+    ($scenario:expr) => {
+        parity($scenario).await
+    };
 }
 
 /// Runs `scenario` on both backends and requires identical observations.
@@ -1348,6 +1553,7 @@ async fn store_compact_plan_stages_selections_over_the_inline_limit() {
                     akort_daemon::state::NodeMeta {
                         mission_id: MISSION_LIVE.into(),
                         done: true,
+                        running: false,
                         repo_id: "atlas-app".into(),
                         attestation: None,
                     },
@@ -2076,9 +2282,9 @@ async fn map_view_transcript(b: Backend) -> Vec<TranscriptRow> {
 #[tokio::test]
 async fn map_view_transcript_matches_across_shadow_and_grpc() {
     let rows = parity(map_view_transcript).await;
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     let ordinals: Vec<u64> = rows.iter().map(|r| r.ordinal).collect();
-    assert_eq!(ordinals, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(ordinals, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     assert!(rows.iter().all(|r| r.thread_id == THREAD_MAP_VIEW));
     assert!(rows.iter().all(|r| r.wave_id == WAVE_03));
     assert_eq!(
@@ -2093,6 +2299,2950 @@ async fn map_view_transcript_matches_across_shadow_and_grpc() {
         .iter()
         .filter(|r| matches!(r.body, Some(v1::transcript_item::Body::Tool(_))))
         .count();
+    let handoff_count = rows
+        .iter()
+        .filter(|r| matches!(r.body, Some(v1::transcript_item::Body::Handoff(_))))
+        .count();
     assert_eq!(text_count, 4);
     assert_eq!(tool_count, 3);
+    assert_eq!(handoff_count, 1);
+}
+
+fn transcript_interest(id: &str, thread_id: &str) -> InterestSpec {
+    InterestSpec {
+        interest_id: id.into(),
+        collection: Collection::Transcript,
+        target: v1::Target {
+            thread_id: Some(thread_id.into()),
+            ..Default::default()
+        },
+        filter: String::new(),
+        page_size: 50,
+    }
+}
+
+fn local_route(harness: &str, model: &str, pool: &str) -> v1::RouteTarget {
+    v1::RouteTarget {
+        environment_id: ENV_LOCAL.into(),
+        harness_key: harness.into(),
+        model_key: model.into(),
+        pool_key: pool.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct SetAgentRouteObs {
+    stale: (v1::ReceiptPhase, Option<v1::IssueCode>, Option<u64>),
+    wrong_pool: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    immediate_phase: v1::ReceiptPhase,
+    immediate_gen: u64,
+    immediate_account: String,
+    immediate_event: (Option<i32>, u64, String),
+    immediate_handoff: (Option<i32>, Option<i32>, Option<i32>, String, String, u64),
+    warm_phase: v1::ReceiptPhase,
+    warm_cache_impact: Option<i32>,
+    deferred_phase: v1::ReceiptPhase,
+    deferred_pin_gen_before: u64,
+    after_boundary_gen: u64,
+    after_boundary_account: String,
+    after_boundary_event: (Option<i32>, u64, String),
+    after_boundary_handoff: (Option<i32>, Option<i32>, u64),
+}
+
+async fn set_agent_route_scenario(b: Backend) -> SetAgentRouteObs {
+    b.store
+        .open_interest(transcript_interest("tx-map-view", THREAD_MAP_VIEW));
+    b.store
+        .open_interest(transcript_interest("tx-events", "thread-events"));
+    until(&b.store, |s| live(s, "tx-map-view") && live(s, "tx-events")).await;
+
+    let claude = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE);
+    let codex = local_route(HARNESS_CODEX, MODEL_GPT5, POOL_CODEX_ATLAS);
+
+    let stale = b
+        .client
+        .set_agent_route(v1::SetAgentRouteRequest {
+            meta: common::meta(
+                v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    entity_id: Some(AGENT_MAP_VIEW.into()),
+                    ..Default::default()
+                },
+                0,
+            ),
+            agent_id: AGENT_MAP_VIEW.into(),
+            target_route: Some(claude.clone()),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+            expected_generation: 1,
+            target_account_key: Some(ACCOUNT_CLAUDE_MAX.into()),
+        })
+        .await
+        .expect("stale set_agent_route");
+    let wrong_pool = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            codex,
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+            Some(ACCOUNT_CLAUDE_MAX.into()),
+        )
+        .await
+        .expect("wrong pool set_agent_route");
+
+    let immediate = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            claude.clone(),
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+            Some(ACCOUNT_CLAUDE_MAX.into()),
+        )
+        .await
+        .expect("immediate set_agent_route");
+    let s = until(&b.store, |s| {
+        s.pins
+            .get(AGENT_MAP_VIEW)
+            .is_some_and(|p| p.generation == 3)
+            && s.latest_handoff(THREAD_MAP_VIEW)
+                .is_some_and(|h| h.pin_generation == 3)
+            && s.agent_route_state(AGENT_MAP_VIEW)
+                .latest_event
+                .is_some_and(|e| e.pin_generation == 3)
+    })
+    .await;
+    let rs = s.agent_route_state(AGENT_MAP_VIEW);
+    let pin = rs.pin.expect("map-view pin");
+    let ev = rs.latest_event.expect("map-view route event");
+    let ho = s.latest_handoff(THREAD_MAP_VIEW).expect("map-view handoff");
+    let immediate_gen = pin.generation;
+    let immediate_account = pin.account_key.clone();
+    let immediate_event = (ev.kind, ev.pin_generation, ev.reason_code.clone());
+    let immediate_handoff = (
+        ho.reason,
+        ho.cache_impact,
+        ho.context_policy,
+        ho.from_account_key.clone(),
+        ho.to_account_key.clone(),
+        ho.pin_generation,
+    );
+
+    let warm = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            claude.clone(),
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+            Some(ACCOUNT_CLAUDE_MAX.into()),
+        )
+        .await
+        .expect("warm immediate switch");
+    let s_warm = until(&b.store, |s| {
+        s.latest_handoff(THREAD_MAP_VIEW)
+            .is_some_and(|h| h.pin_generation == 4)
+    })
+    .await;
+    let warm_cache_impact = s_warm
+        .latest_handoff(THREAD_MAP_VIEW)
+        .expect("warm handoff")
+        .cache_impact;
+
+    // NextTurn on running unsettled AGENT_EVENTS defers until turn boundary.
+    let deferred = b
+        .store
+        .set_agent_route(
+            AGENT_EVENTS,
+            claude,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+            Some(ACCOUNT_CLAUDE_TEAM.into()),
+        )
+        .await
+        .expect("deferred set_agent_route");
+    let deferred_pin_gen_before = b.store.snapshot().pins[AGENT_EVENTS].generation;
+
+    b.turn_boundary(AGENT_EVENTS).await;
+    let s_ev = until(&b.store, |s| {
+        s.pins.get(AGENT_EVENTS).is_some_and(|p| p.generation == 2)
+            && s.latest_handoff("thread-events")
+                .is_some_and(|h| h.pin_generation == 2)
+            && s.agent_route_state(AGENT_EVENTS)
+                .latest_event
+                .is_some_and(|e| e.pin_generation == 2)
+    })
+    .await;
+    let rs_ev = s_ev.agent_route_state(AGENT_EVENTS);
+    let ev_pin = rs_ev.pin.expect("events pin");
+    let ev_evt = rs_ev.latest_event.expect("events route event");
+    let ev_ho = s_ev
+        .latest_handoff("thread-events")
+        .expect("events handoff");
+
+    let out = SetAgentRouteObs {
+        stale: (
+            phase(&stale),
+            issue_code(&stale),
+            stale.issue.and_then(|i| i.current_revision),
+        ),
+        wrong_pool: (phase(&wrong_pool), issue_code(&wrong_pool)),
+        immediate_phase: phase(&immediate),
+        immediate_gen,
+        immediate_account,
+        immediate_event,
+        immediate_handoff,
+        warm_phase: phase(&warm),
+        warm_cache_impact,
+        deferred_phase: phase(&deferred),
+        deferred_pin_gen_before,
+        after_boundary_gen: ev_pin.generation,
+        after_boundary_account: ev_pin.account_key.clone(),
+        after_boundary_event: (
+            ev_evt.kind,
+            ev_evt.pin_generation,
+            ev_evt.reason_code.clone(),
+        ),
+        after_boundary_handoff: (ev_ho.reason, ev_ho.cache_impact, ev_ho.pin_generation),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn set_agent_route_immediate_and_next_turn_parity() {
+    let seen = each_backend!(set_agent_route_scenario);
+    assert_eq!(
+        seen.stale,
+        (
+            v1::ReceiptPhase::Rejected,
+            Some(v1::IssueCode::RevisionConflict),
+            Some(2),
+        )
+    );
+    assert_eq!(
+        seen.wrong_pool,
+        (
+            v1::ReceiptPhase::Rejected,
+            Some(v1::IssueCode::InvalidArgument),
+        )
+    );
+    assert_eq!(seen.immediate_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.immediate_gen, 3);
+    assert_eq!(seen.immediate_account, ACCOUNT_CLAUDE_MAX);
+    assert_eq!(
+        seen.immediate_event,
+        (
+            Some(v1::RouteEventKind::ManualSwitch as i32),
+            3,
+            "manual_switch".into(),
+        )
+    );
+    assert_eq!(
+        seen.immediate_handoff,
+        (
+            Some(v1::HandoffReason::Manual as i32),
+            Some(v1::CacheImpact::Cold as i32),
+            Some(v1::ContextPolicy::Compact as i32),
+            ACCOUNT_NORTH.into(),
+            ACCOUNT_CLAUDE_MAX.into(),
+            3,
+        )
+    );
+    assert_eq!(seen.warm_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.warm_cache_impact, Some(v1::CacheImpact::Warm as i32));
+    assert_eq!(seen.deferred_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.deferred_pin_gen_before, 1);
+    assert_eq!(seen.after_boundary_gen, 2);
+    assert_eq!(seen.after_boundary_account, ACCOUNT_CLAUDE_TEAM);
+    assert_eq!(
+        seen.after_boundary_event,
+        (
+            Some(v1::RouteEventKind::ManualSwitch as i32),
+            2,
+            "manual_switch_next_turn".into(),
+        )
+    );
+    assert_eq!(
+        seen.after_boundary_handoff,
+        (
+            Some(v1::HandoffReason::Manual as i32),
+            Some(v1::CacheImpact::Cold as i32),
+            2,
+        )
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct MinOutageDelayObs {
+    policy_44: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    policy_0: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    entry_44: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    accepted_45: v1::ReceiptPhase,
+    stored_policy_secs: Option<u64>,
+    stored_entry_secs: Option<u64>,
+}
+
+async fn min_outage_delay_scenario(b: Backend) -> MinOutageDelayObs {
+    let policy_id = "policy-outage-floor-parity";
+    let mk_policy = |secs: Option<u64>| v1::FallbackPolicy {
+        r#ref: Some(v1::Ref {
+            kind: "policies".into(),
+            id: policy_id.into(),
+            revision: 0,
+            environment_id: ENV_LOCAL.into(),
+        }),
+        scope: Some(v1::fallback_policy::Scope::RoleKey(ROLE_PROBE.into())),
+        primary: Some(local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE)),
+        chain: None,
+        trigger: Some(v1::FallbackTrigger {
+            on_macro_quota: true,
+            on_provider_outage_after_secs: secs,
+            on_model_error: false,
+            on_offline_use_local: false,
+        }),
+        failback: Some(v1::FailbackPolicy::FailbackNextTurn as i32),
+    };
+    let mk_entry = |secs: Option<u64>| v1::FallbackEntry {
+        r#ref: None,
+        ordinal: 1,
+        route: Some(local_route(HARNESS_CODEX, MODEL_GPT5, POOL_CODEX_ATLAS)),
+        trigger_override: Some(v1::FallbackTrigger {
+            on_macro_quota: true,
+            on_provider_outage_after_secs: secs,
+            on_model_error: false,
+            on_offline_use_local: false,
+        }),
+    };
+
+    let p44 = b
+        .store
+        .set_fallback_policy(mk_policy(Some(44)), vec![])
+        .await
+        .expect("policy 44");
+    let p0 = b
+        .store
+        .set_fallback_policy(mk_policy(Some(0)), vec![])
+        .await
+        .expect("policy 0");
+    let e44 = b
+        .store
+        .set_fallback_policy(mk_policy(Some(45)), vec![mk_entry(Some(44))])
+        .await
+        .expect("entry 44");
+    let ok45 = b
+        .store
+        .set_fallback_policy(mk_policy(Some(45)), vec![mk_entry(Some(45))])
+        .await
+        .expect("policy + entry 45");
+
+    let policies = b
+        .client
+        .list_policies(v1::ListPoliciesRequest {
+            window: window(50, ""),
+        })
+        .await
+        .expect("list policies");
+    let stored = policies
+        .rows
+        .iter()
+        .find(|p| rid(&p.r#ref) == policy_id)
+        .expect("stored policy");
+    let chain_id = rid(&stored.chain.as_ref().expect("chain").r#ref);
+    let entries = b
+        .client
+        .list_fallback_entries(v1::ListFallbackEntriesRequest {
+            window: window(50, ""),
+            chain_id,
+        })
+        .await
+        .expect("list entries");
+
+    let out = MinOutageDelayObs {
+        policy_44: (phase(&p44), issue_code(&p44)),
+        policy_0: (phase(&p0), issue_code(&p0)),
+        entry_44: (phase(&e44), issue_code(&e44)),
+        accepted_45: phase(&ok45),
+        stored_policy_secs: stored.trigger.and_then(|t| t.on_provider_outage_after_secs),
+        stored_entry_secs: entries
+            .rows
+            .first()
+            .and_then(|e| e.trigger_override)
+            .and_then(|t| t.on_provider_outage_after_secs),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn min_outage_failover_delay_enforced_parity() {
+    let seen = each_backend!(min_outage_delay_scenario);
+    let invalid = (
+        v1::ReceiptPhase::Rejected,
+        Some(v1::IssueCode::InvalidArgument),
+    );
+    assert_eq!(seen.policy_44, invalid);
+    assert_eq!(seen.policy_0, invalid);
+    assert_eq!(seen.entry_44, invalid);
+    assert_eq!(seen.accepted_45, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.stored_policy_secs, Some(45));
+    assert_eq!(seen.stored_entry_secs, Some(45));
+}
+
+#[derive(Debug, PartialEq)]
+struct CreateMissionThreadObs {
+    unknown_project: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    empty_goal: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    created_phase: v1::ReceiptPhase,
+    mission_title: String,
+    mission_project: String,
+    mission_running: u64,
+    root_role: String,
+    root_state: Option<i32>,
+    initial_pin_route: Option<v1::RouteTarget>,
+    goal_transcript: (String, Option<i32>, Option<String>),
+    child_accepted: bool,
+    child_role: String,
+    child_state: Option<i32>,
+    child_pool: String,
+    child2_accepted: bool,
+    child2_pool: String,
+    root_child_count: u64,
+}
+
+async fn create_mission_and_thread_scenario(b: Backend) -> CreateMissionThreadObs {
+    let unknown = b
+        .store
+        .create_mission(
+            "proj-does-not-exist",
+            "Goal on missing project",
+            None,
+            v1::RuntimeMode::ApprovalRequired,
+            v1::InteractionMode::Default,
+            v1::WorktreePolicy::IsolatedPerLane,
+            None,
+        )
+        .await
+        .expect("unknown project");
+    let empty_goal = b
+        .store
+        .create_mission(
+            PROJECT_ATLAS,
+            "   ",
+            None,
+            v1::RuntimeMode::ApprovalRequired,
+            v1::InteractionMode::Default,
+            v1::WorktreePolicy::IsolatedPerLane,
+            None,
+        )
+        .await
+        .expect("empty goal");
+
+    let route = local_route(HARNESS_CODEX, MODEL_GPT5, POOL_CODEX_ATLAS);
+    let created = b
+        .store
+        .create_mission(
+            PROJECT_ATLAS,
+            "Ship Wave 2 parity suite",
+            Some("Wave 2 Parity".into()),
+            v1::RuntimeMode::FullAccess,
+            v1::InteractionMode::Default,
+            v1::WorktreePolicy::IsolatedPerLane,
+            Some(route.clone()),
+        )
+        .await
+        .expect("create mission");
+    let mission_id = rid(&created.result);
+    let m_key = mission_id.clone();
+    let s = until(&b.store, move |s| {
+        s.missions
+            .get(&m_key)
+            .is_some_and(|m| s.agents.contains_key(&m.root_id) && s.pins.contains_key(&m.root_id))
+    })
+    .await;
+    let mission = s.missions[&mission_id].clone();
+    let root_id = mission.root_id.clone();
+    let root = s.agents[&root_id].clone();
+    let initial_pin = s.pins[&root_id].clone();
+
+    let goal_items = b
+        .client
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(root.thread_id.clone()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("goal transcript")
+        .rows;
+    let goal_transcript = match goal_items.first().and_then(|i| i.body.as_ref()) {
+        Some(v1::transcript_item::Body::Text(seg)) => {
+            (seg.text.clone(), seg.author_role, seg.author_label.clone())
+        }
+        other => panic!("expected owner goal text, got {other:?}"),
+    };
+
+    let child1_receipt = b
+        .store
+        .create_thread(&root_id, "worker", None)
+        .await
+        .expect("create_thread inheriting parent pin");
+    let child1_id = rid(&child1_receipt.result);
+    let c1 = child1_id.clone();
+    let s1 = until(&b.store, move |s| {
+        s.agents.contains_key(&c1) && s.pins.contains_key(&c1)
+    })
+    .await;
+    let child1 = s1.agents[&child1_id].clone();
+    let child1_pin = s1.pins[&child1_id].clone();
+    assert_eq!(child1.parent_id.as_deref(), Some(root_id.as_str()));
+
+    let child2_receipt = b
+        .store
+        .create_thread(
+            &root_id,
+            "lead",
+            Some(v1::Ref {
+                kind: "pool".into(),
+                id: POOL_CLAUDE.into(),
+                revision: 0,
+                environment_id: ENV_LOCAL.into(),
+            }),
+        )
+        .await
+        .expect("create_thread explicit pool");
+    let child2_id = rid(&child2_receipt.result);
+    let c2 = child2_id.clone();
+    let r_id = root_id.clone();
+    let s2 = until(&b.store, move |s| {
+        s.agents.contains_key(&c2)
+            && s.pins.contains_key(&c2)
+            && s.agents.get(&r_id).is_some_and(|a| a.child_count == 2)
+    })
+    .await;
+    let child2_pin = s2.pins[&child2_id].clone();
+    let root_child_count = s2.agents[&root_id].child_count;
+
+    let out = CreateMissionThreadObs {
+        unknown_project: (phase(&unknown), issue_code(&unknown)),
+        empty_goal: (phase(&empty_goal), issue_code(&empty_goal)),
+        created_phase: phase(&created),
+        mission_title: mission.title,
+        mission_project: mission.project_id,
+        mission_running: mission.counts.map_or(0, |c| c.running),
+        root_role: root.role_key,
+        root_state: root.state,
+        initial_pin_route: initial_pin.route,
+        goal_transcript,
+        child_accepted: phase(&child1_receipt) != v1::ReceiptPhase::Rejected,
+        child_role: child1.role_key,
+        child_state: child1.state,
+        child_pool: child1_pin.route.map(|r| r.pool_key).unwrap_or_default(),
+        child2_accepted: phase(&child2_receipt) != v1::ReceiptPhase::Rejected,
+        child2_pool: child2_pin.route.map(|r| r.pool_key).unwrap_or_default(),
+        root_child_count,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn create_mission_and_create_thread_parity() {
+    let seen = each_backend!(create_mission_and_thread_scenario);
+    assert_eq!(
+        seen.unknown_project,
+        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::NotFound))
+    );
+    assert_eq!(
+        seen.empty_goal,
+        (
+            v1::ReceiptPhase::Rejected,
+            Some(v1::IssueCode::InvalidArgument),
+        )
+    );
+    assert_eq!(seen.created_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.mission_title, "Wave 2 Parity");
+    assert_eq!(seen.mission_project, PROJECT_ATLAS);
+    assert_eq!(seen.mission_running, 1);
+    assert_eq!(seen.root_role, "coordinator");
+    assert_eq!(seen.root_state, Some(v1::AgentState::Running as i32));
+    assert_eq!(
+        seen.initial_pin_route,
+        Some(local_route(HARNESS_CODEX, MODEL_GPT5, POOL_CODEX_ATLAS))
+    );
+    assert_eq!(
+        seen.goal_transcript,
+        (
+            "Ship Wave 2 parity suite".into(),
+            Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+            Some("Owner".into()),
+        )
+    );
+    assert!(seen.child_accepted);
+    assert_eq!(seen.child_role, "worker");
+    assert_eq!(seen.child_state, Some(v1::AgentState::Running as i32));
+    assert_eq!(seen.child_pool, POOL_CODEX_ATLAS);
+    assert!(seen.child2_accepted);
+    assert_eq!(seen.child2_pool, POOL_CLAUDE);
+    assert_eq!(seen.root_child_count, 2);
+}
+
+#[derive(Debug, PartialEq)]
+struct SteerObs {
+    stale: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    inline_phase: v1::ReceiptPhase,
+    promote_seeded_phase: v1::ReceiptPhase,
+    queue_ids_after_seeded_promote: Vec<String>,
+    promote_staged_phase: v1::ReceiptPhase,
+    queue_ids_after_staged_promote: Vec<String>,
+    steered_owner_texts: Vec<String>,
+}
+
+async fn steer_promote_scenario(b: Backend) -> SteerObs {
+    b.store
+        .open_interest(transcript_interest("tx-coord", THREAD_COORDINATOR));
+    until(&b.store, |s| live(s, "tx-coord")).await;
+
+    let stale = b
+        .store
+        .steer_agent(
+            AGENT_COORDINATOR,
+            "turn-stale-999",
+            v1::SteerMethod::SendNow,
+            Some("Should not land".into()),
+            None,
+        )
+        .await
+        .expect("stale steer");
+
+    let inline = b
+        .store
+        .steer_agent(
+            AGENT_COORDINATOR,
+            "turn-0101",
+            v1::SteerMethod::SendNow,
+            Some("Focus on offline retry".into()),
+            None,
+        )
+        .await
+        .expect("inline steer");
+
+    let promote_seeded = b
+        .store
+        .steer_agent(
+            AGENT_COORDINATOR,
+            "turn-0101",
+            v1::SteerMethod::SafeRestart,
+            None,
+            Some("queue-001".into()),
+        )
+        .await
+        .expect("promote queue-001");
+    let s1 = until(&b.store, |s| {
+        !s.queue.contains_key("queue-001")
+            && s.pending.is_empty()
+            && s.thread_transcript(THREAD_COORDINATOR).iter().any(|item| {
+                matches!(
+                    &item.body,
+                    Some(v1::transcript_item::Body::Text(seg))
+                        if seg.text == "Add a fallback marker test"
+                )
+            })
+    })
+    .await;
+    let queue_ids_after_seeded_promote: Vec<String> = s1
+        .queue_view(THREAD_COORDINATOR)
+        .into_iter()
+        .map(|q| q.item_id)
+        .collect();
+
+    let queued = b
+        .store
+        .queue_message(THREAD_COORDINATOR, "Promoted staged note")
+        .await
+        .expect("queue staged note");
+    let staged_id = rid(&queued.result);
+    let sid = staged_id.clone();
+    until(&b.store, move |s| {
+        s.queue.contains_key(&sid) && s.pending.is_empty()
+    })
+    .await;
+
+    let promote_staged = b
+        .store
+        .steer_agent(
+            AGENT_COORDINATOR,
+            "turn-0101",
+            v1::SteerMethod::SendNow,
+            None,
+            Some(staged_id.clone()),
+        )
+        .await
+        .expect("promote staged queue item");
+    let sid2 = staged_id.clone();
+    let s2 = until(&b.store, move |s| {
+        !s.queue.contains_key(&sid2)
+            && s.pending.is_empty()
+            && s.thread_transcript(THREAD_COORDINATOR).iter().any(|item| {
+                matches!(
+                    &item.body,
+                    Some(v1::transcript_item::Body::Text(seg))
+                        if seg.text == "Promoted staged note"
+                )
+            })
+    })
+    .await;
+    let queue_ids_after_staged_promote: Vec<String> = s2
+        .queue_view(THREAD_COORDINATOR)
+        .into_iter()
+        .map(|q| q.item_id)
+        .collect();
+    let steered_owner_texts: Vec<String> = s2
+        .thread_transcript(THREAD_COORDINATOR)
+        .into_iter()
+        .filter_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Text(seg))
+                if seg.author_role
+                    == Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32) =>
+            {
+                Some(seg.text.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
+    let out = SteerObs {
+        stale: (phase(&stale), issue_code(&stale)),
+        inline_phase: phase(&inline),
+        promote_seeded_phase: phase(&promote_seeded),
+        queue_ids_after_seeded_promote,
+        promote_staged_phase: phase(&promote_staged),
+        queue_ids_after_staged_promote,
+        steered_owner_texts,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn steer_including_promote_item_id_parity() {
+    let seen = each_backend!(steer_promote_scenario);
+    assert_eq!(
+        seen.stale,
+        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::StaleTurn))
+    );
+    assert_eq!(seen.inline_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.promote_seeded_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.queue_ids_after_seeded_promote, vec!["queue-002"]);
+    assert_eq!(seen.promote_staged_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.queue_ids_after_staged_promote, vec!["queue-002"]);
+    assert_eq!(
+        seen.steered_owner_texts,
+        vec![
+            "Focus on offline retry",
+            "Add a fallback marker test",
+            "Promoted staged note",
+        ]
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct QueueEditObs {
+    initial_texts: Vec<Option<String>>,
+    after_append_texts: Vec<Option<String>>,
+    replace_phase: v1::ReceiptPhase,
+    after_replace_texts: Vec<Option<String>>,
+    move_front_phase: v1::ReceiptPhase,
+    after_move_front_texts: Vec<Option<String>>,
+    move_end_phase: v1::ReceiptPhase,
+    after_move_end_texts: Vec<Option<String>>,
+    remove_phase: v1::ReceiptPhase,
+    after_remove_texts: Vec<Option<String>>,
+}
+
+async fn queue_edit_scenario(b: Backend) -> QueueEditObs {
+    let texts = |s: &StoreSnapshot| -> Vec<Option<String>> {
+        s.queue_view(THREAD_COORDINATOR)
+            .into_iter()
+            .map(|e| e.text)
+            .collect()
+    };
+    let initial_texts = texts(&b.store.snapshot());
+
+    let appended = b
+        .store
+        .queue_message(THREAD_COORDINATOR, "Third queued prompt")
+        .await
+        .expect("append queue item");
+    let third_id = rid(&appended.result);
+    let s1 = until(&b.store, |s| {
+        s.queue_view(THREAD_COORDINATOR).len() == 3 && s.pending.is_empty()
+    })
+    .await;
+    let after_append_texts = texts(&s1);
+
+    let replace = b
+        .store
+        .edit_queue(
+            "queue-001",
+            QueueEdit::Replace("Updated fallback marker test".into()),
+        )
+        .await
+        .expect("replace queue item");
+    let s2 = until(&b.store, |s| {
+        s.pending.is_empty()
+            && s.queue_view(THREAD_COORDINATOR)
+                .first()
+                .and_then(|e| e.text.as_deref())
+                == Some("Updated fallback marker test")
+    })
+    .await;
+    let after_replace_texts = texts(&s2);
+
+    let move_front = b
+        .store
+        .edit_queue(&third_id, QueueEdit::MoveBefore(Some("queue-001".into())))
+        .await
+        .expect("move before queue-001");
+    let tid = third_id.clone();
+    let s3 = until(&b.store, move |s| {
+        s.pending.is_empty()
+            && s.queue_view(THREAD_COORDINATOR)
+                .first()
+                .is_some_and(|e| e.item_id == tid)
+    })
+    .await;
+    let after_move_front_texts = texts(&s3);
+
+    let move_end = b
+        .store
+        .edit_queue(&third_id, QueueEdit::MoveBefore(None))
+        .await
+        .expect("move to end");
+    let tid2 = third_id.clone();
+    let s4 = until(&b.store, move |s| {
+        s.pending.is_empty()
+            && s.queue_view(THREAD_COORDINATOR)
+                .last()
+                .is_some_and(|e| e.item_id == tid2)
+    })
+    .await;
+    let after_move_end_texts = texts(&s4);
+
+    let remove = b
+        .store
+        .edit_queue("queue-002", QueueEdit::Remove)
+        .await
+        .expect("remove queue-002");
+    let s5 = until(&b.store, |s| {
+        s.pending.is_empty() && !s.queue.contains_key("queue-002")
+    })
+    .await;
+    let after_remove_texts = texts(&s5);
+
+    let out = QueueEditObs {
+        initial_texts,
+        after_append_texts,
+        replace_phase: phase(&replace),
+        after_replace_texts,
+        move_front_phase: phase(&move_front),
+        after_move_front_texts,
+        move_end_phase: phase(&move_end),
+        after_move_end_texts,
+        remove_phase: phase(&remove),
+        after_remove_texts,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn queue_edit_preserves_text_and_moves_parity() {
+    let seen = each_backend!(queue_edit_scenario);
+    assert_eq!(
+        seen.initial_texts,
+        vec![
+            Some("Add a fallback marker test".into()),
+            Some("Summarize Wave 03 when the barrier wakes".into()),
+        ]
+    );
+    assert_eq!(
+        seen.after_append_texts,
+        vec![
+            Some("Add a fallback marker test".into()),
+            Some("Summarize Wave 03 when the barrier wakes".into()),
+            Some("Third queued prompt".into()),
+        ]
+    );
+    assert_eq!(seen.replace_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(
+        seen.after_replace_texts,
+        vec![
+            Some("Updated fallback marker test".into()),
+            Some("Summarize Wave 03 when the barrier wakes".into()),
+            Some("Third queued prompt".into()),
+        ]
+    );
+    assert_eq!(seen.move_front_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(
+        seen.after_move_front_texts,
+        vec![
+            Some("Third queued prompt".into()),
+            Some("Updated fallback marker test".into()),
+            Some("Summarize Wave 03 when the barrier wakes".into()),
+        ]
+    );
+    assert_eq!(seen.move_end_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(
+        seen.after_move_end_texts,
+        vec![
+            Some("Updated fallback marker test".into()),
+            Some("Summarize Wave 03 when the barrier wakes".into()),
+            Some("Third queued prompt".into()),
+        ]
+    );
+    assert_eq!(seen.remove_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(
+        seen.after_remove_texts,
+        vec![
+            Some("Updated fallback marker test".into()),
+            Some("Third queued prompt".into()),
+        ]
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct LiveUiCommandsObs {
+    restart_phase: v1::ReceiptPhase,
+    restart_state: Option<i32>,
+    restart_marker_label: Option<String>,
+    watcher_disabled_state: Option<i32>,
+    watcher_enabled_state: Option<i32>,
+    pause_phase_and_rev_bump: (v1::ReceiptPhase, Option<i32>, bool),
+    resume_tree_phase_and_rev_bump: (v1::ReceiptPhase, Option<i32>, bool),
+    stop_all: (v1::ReceiptPhase, u64, usize),
+    resume_agent: (v1::ReceiptPhase, Option<i32>),
+    resume_running_blocked: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    watch_pr_true: (v1::ReceiptPhase, bool),
+    watch_pr_false: (v1::ReceiptPhase, bool, Option<i32>),
+    approve_pr_wrong_sha: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    approve_pr_ok: (v1::ReceiptPhase, Option<String>),
+    run_ready_first: (v1::ReceiptPhase, u64, u64),
+    run_ready_repeat: (v1::ReceiptPhase, u64),
+    reactivate_disconnected: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    connect_account: (v1::ReceiptPhase, Option<i32>, Option<i32>, bool),
+    failback_phase: v1::ReceiptPhase,
+    failback_pin: (u64, String),
+    failback_handoff: (Option<i32>, Option<i32>, String, String, u64),
+}
+
+async fn zero_stub_live_ui_commands_scenario(b: Backend) -> LiveUiCommandsObs {
+    b.store
+        .open_interest(transcript_interest("tx-client", "thread-client"));
+    b.store
+        .open_interest(transcript_interest("tx-map", THREAD_MAP_VIEW));
+    until(&b.store, |s| live(s, "tx-client") && live(s, "tx-map")).await;
+
+    // 1. restart_agent
+    let restart = b
+        .store
+        .restart_agent(AGENT_CLIENT, v1::ContextPolicy::Compact)
+        .await
+        .expect("restart_agent");
+    let s_restart = until(&b.store, |s| {
+        s.agents
+            .get(AGENT_CLIENT)
+            .is_some_and(|a| a.state == Some(v1::AgentState::Running as i32))
+            && s.thread_transcript("thread-client").iter().any(|item| {
+                matches!(
+                    &item.body,
+                    Some(v1::transcript_item::Body::Marker(m)) if m.label == "restarted:compact"
+                )
+            })
+    })
+    .await;
+    let restart_marker_label = s_restart
+        .thread_transcript("thread-client")
+        .into_iter()
+        .find_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Marker(m)) => Some(m.label.clone()),
+            _ => None,
+        });
+
+    // 2. set_watcher disable + enable flipping linked agent state
+    let w_dis = b
+        .store
+        .set_watcher(AGENT_PR_WATCH, v1::WatcherAction::Disable)
+        .await
+        .expect("disable watcher");
+    assert_eq!(phase(&w_dis), v1::ReceiptPhase::Completed);
+    let s_wdis = until(&b.store, |s| {
+        s.agents
+            .get(AGENT_PR_WATCH)
+            .is_some_and(|a| a.state == Some(v1::AgentState::Stopped as i32))
+    })
+    .await;
+    let watcher_disabled_state = s_wdis.agents[AGENT_PR_WATCH].state;
+
+    let w_en = b
+        .store
+        .set_watcher("watcher-prs", v1::WatcherAction::Enable)
+        .await
+        .expect("enable watcher");
+    assert_eq!(phase(&w_en), v1::ReceiptPhase::Completed);
+    let s_wen = until(&b.store, |s| {
+        s.agents
+            .get(AGENT_PR_WATCH)
+            .is_some_and(|a| a.state == Some(v1::AgentState::Waiting as i32))
+    })
+    .await;
+    let watcher_enabled_state = s_wen.agents[AGENT_PR_WATCH].state;
+
+    // 3. pause_tree + resume_tree with real mission revision
+    let rev_before = b.store.snapshot().missions[MISSION_SEARCH]
+        .r#ref
+        .as_ref()
+        .expect("mission ref")
+        .revision;
+    let paused = b
+        .store
+        .pause_tree(MISSION_SEARCH)
+        .await
+        .expect("pause_tree");
+    let s_paused = until(&b.store, move |s| {
+        s.missions.get(MISSION_SEARCH).is_some_and(|m| {
+            m.pause_phase == Some(v1::PausePhase::Paused as i32)
+                && m.r#ref.as_ref().is_some_and(|r| r.revision > rev_before)
+        })
+    })
+    .await;
+    let rev_paused = s_paused.missions[MISSION_SEARCH]
+        .r#ref
+        .as_ref()
+        .expect("paused ref")
+        .revision;
+    let resumed_tree = b
+        .store
+        .resume_tree(MISSION_SEARCH)
+        .await
+        .expect("resume_tree");
+    let s_resumed_tree = until(&b.store, move |s| {
+        s.missions.get(MISSION_SEARCH).is_some_and(|m| {
+            m.pause_phase == Some(v1::PausePhase::Live as i32)
+                && m.r#ref.as_ref().is_some_and(|r| r.revision > rev_paused)
+        })
+    })
+    .await;
+    let rev_resumed = s_resumed_tree.missions[MISSION_SEARCH]
+        .r#ref
+        .as_ref()
+        .expect("resumed ref")
+        .revision;
+
+    // 4. stop_all + 5. resume_agent
+    let stopped_all = b.store.stop_all(MISSION_SEARCH).await.expect("stop_all");
+    let sr_rows = b
+        .client
+        .list_subtree(v1::ListSubtreeRequest {
+            window: window(20, ""),
+            root_id: "agent-sr-root".into(),
+            min_depth: 0,
+            max_depth: 0,
+        })
+        .await
+        .expect("sr subtree")
+        .rows;
+    let sr_stopped_count = sr_rows
+        .iter()
+        .filter(|a| a.state == Some(v1::AgentState::Stopped as i32))
+        .count();
+
+    let resumed_agent = b
+        .store
+        .resume_agent("agent-sr-1")
+        .await
+        .expect("resume_agent");
+    let sr1_state = b
+        .client
+        .list_subtree(v1::ListSubtreeRequest {
+            window: window(20, ""),
+            root_id: "agent-sr-root".into(),
+            min_depth: 0,
+            max_depth: 0,
+        })
+        .await
+        .expect("sr subtree after resume")
+        .rows
+        .into_iter()
+        .find(|a| rid(&a.r#ref) == "agent-sr-1")
+        .and_then(|a| a.state);
+    let resume_running_blocked = b
+        .store
+        .resume_agent("agent-sr-1")
+        .await
+        .expect("resume running agent");
+
+    // 6. watch_pr true/false + 7. approve_pr
+    let wp_true = b.store.watch_pr(PR_248, true).await.expect("watch_pr true");
+    let s_wpt = until(&b.store, |s| s.prs.get(PR_248).is_some_and(|p| p.watched)).await;
+    let pr_watched_true = s_wpt.prs[PR_248].watched;
+
+    let wp_false = b
+        .store
+        .watch_pr(PR_248, false)
+        .await
+        .expect("watch_pr false");
+    let s_wpf = until(&b.store, |s| {
+        s.prs.get(PR_248).is_some_and(|p| !p.watched)
+            && s.agents
+                .get(AGENT_PR_WATCH)
+                .is_some_and(|a| a.state == Some(v1::AgentState::Stopped as i32))
+    })
+    .await;
+    let pr_watched_false = s_wpf.prs[PR_248].watched;
+    let pr_watch_after_unwatch = s_wpf.agents[AGENT_PR_WATCH].state;
+
+    let bad_approve = b
+        .store
+        .approve_pr(PR_248, "deadbeef")
+        .await
+        .expect("approve wrong sha");
+    let ok_approve = b
+        .store
+        .approve_pr(PR_248, HEAD_248)
+        .await
+        .expect("approve head sha");
+    let s_app = until(&b.store, |s| {
+        s.prs
+            .get(PR_248)
+            .and_then(|p| p.approved_head_sha.as_deref())
+            == Some(HEAD_248)
+    })
+    .await;
+    let approved_sha = s_app.prs[PR_248].approved_head_sha.clone();
+
+    // 8. run_ready with staged NodeRevisionPrecondition selection
+    let node_rev_before = b.store.snapshot().plan_nodes[NODE_REFRESH_INTERVAL].revision;
+    let rr1 = b
+        .store
+        .run_ready(MISSION_LIVE, vec![NODE_REFRESH_INTERVAL.into()])
+        .await
+        .expect("run_ready first");
+    let s_rr = until(&b.store, move |s| {
+        s.plan_nodes
+            .get(NODE_REFRESH_INTERVAL)
+            .is_some_and(|n| n.revision > node_rev_before)
+    })
+    .await;
+    let node_rev_after = s_rr.plan_nodes[NODE_REFRESH_INTERVAL].revision;
+    let rr2 = b
+        .store
+        .run_ready(MISSION_LIVE, vec![NODE_REFRESH_INTERVAL.into()])
+        .await
+        .expect("run_ready repeat");
+
+    // 9. connect_account vs set_account_status(Active) on Disconnected account
+    let disc = b
+        .store
+        .set_account_status(
+            HARNESS_CLAUDE,
+            ACCOUNT_CLAUDE_MAX,
+            v1::AccountLifecycleStatus::AccountStatusDisconnected,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .expect("disconnect claude-max");
+    assert_eq!(phase(&disc), v1::ReceiptPhase::Completed);
+    until(&b.store, |s| {
+        s.accounts.get(ACCOUNT_CLAUDE_MAX).is_some_and(|a| {
+            a.status == Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32)
+        })
+    })
+    .await;
+    let reactivate_blocked = b
+        .store
+        .set_account_status(
+            HARNESS_CLAUDE,
+            ACCOUNT_CLAUDE_MAX,
+            v1::AccountLifecycleStatus::AccountStatusActive,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .expect("reactivate disconnected must be GateBlocked");
+    let reconnected = b
+        .store
+        .connect_account(HARNESS_CLAUDE, ACCOUNT_CLAUDE_MAX, Some(POOL_CLAUDE))
+        .await
+        .expect("connect_account");
+    let s_reconn = until(&b.store, |s| {
+        s.accounts.get(ACCOUNT_CLAUDE_MAX).is_some_and(|a| {
+            a.status == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+        })
+    })
+    .await;
+    let reconnected_acct = &s_reconn.accounts[ACCOUNT_CLAUDE_MAX];
+    let reconnected_status = reconnected_acct.status;
+    let reconnected_health = reconnected_acct.health;
+    let reconnected_measured_absent = reconnected_acct.measured_at.is_none();
+
+    // 10. failback emitting Handoff(Failback)
+    b.recover_studio_quota().await;
+    let fb = b.store.failback(AGENT_MAP_VIEW, 2).await.expect("failback");
+    let s_fb = until(&b.store, |s| {
+        s.pins
+            .get(AGENT_MAP_VIEW)
+            .is_some_and(|p| p.generation == 3)
+            && s.latest_handoff(THREAD_MAP_VIEW)
+                .is_some_and(|h| h.pin_generation == 3)
+    })
+    .await;
+    let fb_pin = &s_fb.pins[AGENT_MAP_VIEW];
+    let fb_ho = s_fb
+        .latest_handoff(THREAD_MAP_VIEW)
+        .expect("failback handoff");
+
+    let out = LiveUiCommandsObs {
+        restart_phase: phase(&restart),
+        restart_state: s_restart.agents[AGENT_CLIENT].state,
+        restart_marker_label,
+        watcher_disabled_state,
+        watcher_enabled_state,
+        pause_phase_and_rev_bump: (
+            phase(&paused),
+            s_paused.missions[MISSION_SEARCH].pause_phase,
+            rev_paused > rev_before,
+        ),
+        resume_tree_phase_and_rev_bump: (
+            phase(&resumed_tree),
+            s_resumed_tree.missions[MISSION_SEARCH].pause_phase,
+            rev_resumed > rev_paused,
+        ),
+        stop_all: (phase(&stopped_all), stopped_all.revision, sr_stopped_count),
+        resume_agent: (phase(&resumed_agent), sr1_state),
+        resume_running_blocked: (
+            phase(&resume_running_blocked),
+            issue_code(&resume_running_blocked),
+        ),
+        watch_pr_true: (phase(&wp_true), pr_watched_true),
+        watch_pr_false: (phase(&wp_false), pr_watched_false, pr_watch_after_unwatch),
+        approve_pr_wrong_sha: (phase(&bad_approve), issue_code(&bad_approve)),
+        approve_pr_ok: (phase(&ok_approve), approved_sha),
+        run_ready_first: (phase(&rr1), rr1.revision, node_rev_after - node_rev_before),
+        run_ready_repeat: (phase(&rr2), rr2.revision),
+        reactivate_disconnected: (phase(&reactivate_blocked), issue_code(&reactivate_blocked)),
+        connect_account: (
+            phase(&reconnected),
+            reconnected_status,
+            reconnected_health,
+            reconnected_measured_absent,
+        ),
+        failback_phase: phase(&fb),
+        failback_pin: (fb_pin.generation, fb_pin.account_key.clone()),
+        failback_handoff: (
+            fb_ho.reason,
+            fb_ho.cache_impact,
+            fb_ho.from_account_key.clone(),
+            fb_ho.to_account_key.clone(),
+            fb_ho.pin_generation,
+        ),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn zero_stub_live_ui_commands_parity() {
+    let seen = each_backend!(zero_stub_live_ui_commands_scenario);
+    assert_eq!(seen.restart_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.restart_state, Some(v1::AgentState::Running as i32));
+    assert_eq!(
+        seen.restart_marker_label.as_deref(),
+        Some("restarted:compact")
+    );
+    assert_eq!(
+        seen.watcher_disabled_state,
+        Some(v1::AgentState::Stopped as i32)
+    );
+    assert_eq!(
+        seen.watcher_enabled_state,
+        Some(v1::AgentState::Waiting as i32)
+    );
+    assert_eq!(
+        seen.pause_phase_and_rev_bump,
+        (
+            v1::ReceiptPhase::Completed,
+            Some(v1::PausePhase::Paused as i32),
+            true,
+        )
+    );
+    assert_eq!(
+        seen.resume_tree_phase_and_rev_bump,
+        (
+            v1::ReceiptPhase::Completed,
+            Some(v1::PausePhase::Live as i32),
+            true,
+        )
+    );
+    assert_eq!(seen.stop_all, (v1::ReceiptPhase::Completed, 5, 5));
+    assert_eq!(
+        seen.resume_agent,
+        (
+            v1::ReceiptPhase::Accepted,
+            Some(v1::AgentState::Running as i32),
+        )
+    );
+    assert_eq!(
+        seen.resume_running_blocked,
+        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
+    );
+    assert_eq!(seen.watch_pr_true, (v1::ReceiptPhase::Completed, true));
+    assert_eq!(
+        seen.watch_pr_false,
+        (
+            v1::ReceiptPhase::Completed,
+            false,
+            Some(v1::AgentState::Stopped as i32),
+        )
+    );
+    assert_eq!(
+        seen.approve_pr_wrong_sha,
+        (
+            v1::ReceiptPhase::Rejected,
+            Some(v1::IssueCode::RevisionConflict),
+        )
+    );
+    assert_eq!(
+        seen.approve_pr_ok,
+        (v1::ReceiptPhase::Completed, Some(HEAD_248.into()))
+    );
+    assert_eq!(seen.run_ready_first, (v1::ReceiptPhase::Accepted, 1, 1));
+    assert_eq!(seen.run_ready_repeat, (v1::ReceiptPhase::Accepted, 0));
+    assert_eq!(
+        seen.reactivate_disconnected,
+        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
+    );
+    assert_eq!(
+        seen.connect_account,
+        (
+            v1::ReceiptPhase::Completed,
+            Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+            Some(v1::AccountHealth::Unknown as i32),
+            true,
+        )
+    );
+    assert_eq!(seen.failback_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.failback_pin, (3, ACCOUNT_CODEX_STUDIO.into()));
+    assert_eq!(
+        seen.failback_handoff,
+        (
+            Some(v1::HandoffReason::Failback as i32),
+            Some(v1::CacheImpact::Partial as i32),
+            ACCOUNT_NORTH.into(),
+            ACCOUNT_CODEX_STUDIO.into(),
+            3,
+        )
+    );
+}
+
+type RouteStateObs = (
+    Option<(String, u64)>,
+    Option<i32>,
+    Option<String>,
+    usize,
+    Option<String>,
+    bool,
+);
+type RequestSourceObs = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+type CapabilityRowObs = (String, Option<i32>, String);
+type HarnessCapabilitiesObs = (String, Vec<CapabilityRowObs>);
+type UsageSampleObs = (String, String, u64, u64, u64, Option<u64>);
+
+#[derive(Debug, PartialEq)]
+struct SnapshotProjectionObs {
+    plan_edges: Vec<(String, String, String)>,
+    plan_node_titles: Vec<(String, Option<String>)>,
+    quotas: Vec<(String, String, u32)>,
+    route_events: Vec<(String, u64, Option<i32>, String)>,
+    map_view_route_state: RouteStateObs,
+    studio_routes: Vec<(Option<i32>, String, bool)>,
+    studio_preferred: Option<String>,
+    approval_previews: (Option<String>, Option<String>),
+    request_sources: Vec<RequestSourceObs>,
+    map_view_speaker_roles: Vec<(Option<i32>, Option<String>)>,
+    capabilities: Vec<HarnessCapabilitiesObs>,
+    usage_samples: Vec<UsageSampleObs>,
+    delegation_efficiency: DelegationEfficiency,
+}
+
+async fn snapshot_projection_scenario(b: Backend) -> SnapshotProjectionObs {
+    b.store
+        .open_interest(transcript_interest("tx-proj-map", THREAD_MAP_VIEW));
+    let s = until(&b.store, |s| live(s, "tx-proj-map")).await;
+
+    let mut plan_edges: Vec<(String, String, String)> = s
+        .plan_edges
+        .values()
+        .map(|e| {
+            (
+                e.prerequisite_id.clone(),
+                e.dependent_id.clone(),
+                e.required_output.clone(),
+            )
+        })
+        .collect();
+    plan_edges.sort();
+
+    let plan_node_titles: Vec<(String, Option<String>)> = s
+        .plan_nodes
+        .iter()
+        .map(|(id, n)| (id.clone(), n.title.clone()))
+        .collect();
+
+    let mut quotas: Vec<(String, String, u32)> = s
+        .quotas
+        .values()
+        .map(|q| {
+            (
+                q.account_key.clone(),
+                q.window_key.clone(),
+                (q.used_fraction * 100.0).round() as u32,
+            )
+        })
+        .collect();
+    quotas.sort();
+
+    let mut route_events: Vec<(String, u64, Option<i32>, String)> = s
+        .route_events
+        .values()
+        .map(|e| {
+            (
+                e.agent_id.clone(),
+                e.pin_generation,
+                e.kind,
+                e.to_account_key.clone(),
+            )
+        })
+        .collect();
+    route_events.sort();
+
+    let rs = s.agent_route_state(AGENT_MAP_VIEW);
+    let map_view_route_state = (
+        rs.pin.map(|p| (p.account_key.clone(), p.generation)),
+        rs.latest_event.and_then(|e| e.kind),
+        rs.account.map(|a| a.label.clone()),
+        rs.quotas.len(),
+        rs.effective_policy.map(|p| rid(&p.r#ref)),
+        rs.can_failback,
+    );
+
+    let studio_routes: Vec<(Option<i32>, String, bool)> = s
+        .environment_routes(ENV_STUDIO)
+        .into_iter()
+        .map(|r| (r.kind, r.address.clone(), r.preferred))
+        .collect();
+    let studio_preferred = s.preferred_route(ENV_STUDIO).map(|r| r.address.clone());
+
+    let approval_req = &s.requests[REQUEST_SNAPSHOTS];
+    let approval_previews = match approval_req.body.as_ref() {
+        Some(v1::owner_request::Body::Approval(body)) => {
+            (body.command_preview.clone(), body.payload_preview.clone())
+        }
+        other => panic!("expected approval body, got {other:?}"),
+    };
+
+    let request_sources: Vec<_> = s
+        .open_requests()
+        .into_iter()
+        .map(|req| {
+            let src = s.needs_you_source(req);
+            (
+                rid(&req.r#ref),
+                src.mission_id.map(str::to_owned),
+                src.mission_title.map(str::to_owned),
+                src.agent_title.map(str::to_owned),
+                src.agent_role.map(str::to_owned),
+            )
+        })
+        .collect();
+
+    let map_view_speaker_roles: Vec<(Option<i32>, Option<String>)> = s
+        .thread_transcript(THREAD_MAP_VIEW)
+        .into_iter()
+        .filter_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Text(seg)) => {
+                Some((seg.author_role, seg.author_label.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut capabilities = Vec::new();
+    for harness_key in [
+        HARNESS_CLAUDE,
+        HARNESS_CODEX,
+        HARNESS_OPENCODE,
+        HARNESS_ANTIGRAVITY,
+        HARNESS_LOCAL_V1,
+        "lab-runner",
+        "cursor",
+        "pi",
+    ] {
+        let mut caps: Vec<(String, Option<i32>, String)> = b
+            .client
+            .list_capabilities(v1::ListCapabilitiesRequest {
+                window: window(20, ""),
+                harness_key: harness_key.into(),
+                ..Default::default()
+            })
+            .await
+            .expect("list capabilities")
+            .rows
+            .into_iter()
+            .map(|c| (c.key, c.support, c.reason))
+            .collect();
+        caps.sort_by(|a, b| a.0.cmp(&b.0));
+        capabilities.push((harness_key.to_owned(), caps));
+    }
+
+    let usage_samples: Vec<(String, String, u64, u64, u64, Option<u64>)> = s
+        .usage_samples
+        .iter()
+        .map(|(id, u)| {
+            (
+                id.clone(),
+                u.agent_id.clone(),
+                u.input_tokens,
+                u.output_tokens,
+                u.cached_tokens,
+                u.cost_micros,
+            )
+        })
+        .collect();
+    let delegation_efficiency = s.delegation_efficiency();
+
+    let out = SnapshotProjectionObs {
+        plan_edges,
+        plan_node_titles,
+        quotas,
+        route_events,
+        map_view_route_state,
+        studio_routes,
+        studio_preferred,
+        approval_previews,
+        request_sources,
+        map_view_speaker_roles,
+        capabilities,
+        usage_samples,
+        delegation_efficiency,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn snapshot_projection_no_fabrication_and_low_memory_parity() {
+    assert_eq!(
+        StoreSnapshot::default().delegation_efficiency(),
+        DelegationEfficiency::default(),
+        "empty snapshot must fabricate zero efficiency metrics"
+    );
+    let seen = each_backend!(snapshot_projection_scenario);
+    assert_eq!(seen.plan_edges.len(), 6);
+    assert_eq!(seen.plan_node_titles.len(), 7);
+    assert!(
+        seen.plan_node_titles
+            .iter()
+            .all(|(_, title)| title.as_deref().is_some_and(|t| !t.is_empty()))
+    );
+    assert_eq!(seen.quotas.len(), 5);
+    assert_eq!(seen.route_events.len(), 2);
+    assert_eq!(
+        seen.map_view_route_state,
+        (
+            Some((ACCOUNT_NORTH.into(), 2)),
+            Some(v1::RouteEventKind::Rollover as i32),
+            Some("North".into()),
+            1,
+            Some(POLICY_CODEX_POOL.into()),
+            true,
+        )
+    );
+    assert_eq!(seen.studio_routes.len(), 4);
+    assert_eq!(
+        seen.studio_preferred.as_deref(),
+        Some("grpc://10.0.0.12:50051")
+    );
+    assert_eq!(
+        seen.approval_previews,
+        (
+            Some("akort-tool map.snapshot --viewport active --format png".into()),
+            Some("{\"lane\":\"node-map-view\",\"include_cluster_bounds\":true}".into()),
+        )
+    );
+    assert_eq!(seen.request_sources.len(), 2);
+    assert_eq!(
+        seen.request_sources[0],
+        (
+            REQUEST_REFRESH.into(),
+            Some(MISSION_LIVE.into()),
+            Some("Live courier tracking".into()),
+            Some("Location stream".into()),
+            Some("lead".into()),
+        )
+    );
+    assert_eq!(seen.map_view_speaker_roles.len(), 4);
+    assert_eq!(
+        seen.map_view_speaker_roles[0],
+        (
+            Some(v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator as i32),
+            Some("Coordinator".into()),
+        )
+    );
+    assert_eq!(
+        seen.map_view_speaker_roles[1],
+        (
+            Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+            Some("Map view".into()),
+        )
+    );
+    for (harness, caps) in &seen.capabilities {
+        assert_eq!(caps.len(), 9, "{harness} must expose 9 capabilities");
+        let low_mem = caps
+            .iter()
+            .find(|(k, _, _)| k == "low_memory")
+            .expect("low_memory column");
+        assert!(
+            !low_mem.2.is_empty(),
+            "{harness} low_memory must explain support reason"
+        );
+    }
+    assert_eq!(seen.usage_samples.len(), 6);
+    let eff = seen.delegation_efficiency;
+    assert_eq!(eff.actual_total_tokens, 1_240_000);
+    assert_eq!(eff.actual_input_tokens, 60_000);
+    assert_eq!(eff.actual_cached_tokens, 1_070_000);
+    assert_eq!(eff.actual_cost_micros, 8_420_000);
+    assert_eq!(eff.active_agent_count, 6);
+    assert!(eff.input_token_savings_pct > 0);
+    assert!(eff.estimated_single_thread_tokens > eff.actual_total_tokens);
+    assert!(eff.estimated_single_thread_cost_micros > eff.actual_cost_micros);
+    assert_eq!(eff.planned_lane_count, 5);
+    assert_eq!(eff.planned_reviewed_count, 3);
+    assert_eq!(eff.planned_first_pass_count, 1);
+    assert_eq!(eff.adhoc_lane_count, 1);
+    assert_eq!(eff.adhoc_reviewed_count, 0);
+    assert_eq!(eff.adhoc_first_pass_count, 0);
+    assert_eq!(eff.adhoc_first_pass_pct, 0);
+    assert!(eff.has_cost_data);
+    assert_eq!(eff.priced_sample_count, 6);
+    assert_eq!(eff.total_sample_count, 6);
+    assert!(eff.all_samples_priced);
+    assert!(eff.usage_pages_complete);
+    assert_eq!(eff.resolved_spec_decisions, 0);
+    assert_eq!(eff.open_spec_decisions, 1);
+    assert_eq!(eff.precode_spec_catches, 0);
+    assert_eq!(eff.delta_review_saves, 0);
+    assert_eq!(eff.file_lock_collisions, 0);
+}
+
+#[derive(Debug, PartialEq)]
+struct NextTurnFenceObs {
+    rollover_deferred_phase: v1::ReceiptPhase,
+    rollover_after_boundary_pin: (String, u64),
+    rollover_settled_store: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    rollover_settled_lookup: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    lost_target_deferred_phase: v1::ReceiptPhase,
+    lost_target_after_boundary_pin: (String, u64),
+    lost_target_settled_store: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    lost_target_settled_lookup: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    lost_target_follow_up_phase: v1::ReceiptPhase,
+    lost_target_follow_up_pin: (String, u64),
+    apply_deferred_phase: v1::ReceiptPhase,
+    apply_settled_store: (v1::ReceiptPhase, u64, bool),
+    apply_settled_lookup: (v1::ReceiptPhase, u64, bool),
+    apply_after_boundary_pin: (String, u64),
+}
+
+async fn lookup_receipt_by_id(b: &Backend, id: &str) -> v1::Receipt {
+    match b
+        .client
+        .get_receipt(v1::ReceiptQuery {
+            environment_id: ENV_LOCAL.into(),
+            device_id: String::new(),
+            client_request_id: id.into(),
+        })
+        .await
+        .expect("get_receipt")
+        .lookup
+    {
+        Some(v1::receipt_lookup::Lookup::Receipt(r)) => r,
+        other => panic!("expected receipt for {id}, got {other:?}"),
+    }
+}
+
+async fn next_turn_fence_scenario(b: Backend) -> NextTurnFenceObs {
+    let claude = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE);
+
+    // (a) Quota rollover between NextTurn acceptance and turn_boundary discards stale pending_route and resolves receipt.
+    let rollover_deferred = b
+        .store
+        .set_agent_route(
+            AGENT_EVENTS,
+            claude.clone(),
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+            Some(ACCOUNT_CLAUDE_TEAM.into()),
+        )
+        .await
+        .expect("queue next-turn on events");
+    let rollover_cid = rollover_deferred.client_request_id.clone();
+    b.macro_quota_exhausted(AGENT_EVENTS, ACCOUNT_NORTH).await;
+    until(&b.store, |s| {
+        s.pins
+            .get(AGENT_EVENTS)
+            .is_some_and(|p| p.generation == 2 && p.account_key == ACCOUNT_CODEX_TEAM)
+    })
+    .await;
+    b.turn_boundary(AGENT_EVENTS).await;
+    let cid_wait = rollover_cid.clone();
+    let s_after_rollover = until(&b.store, move |s| {
+        s.receipts
+            .get(&cid_wait)
+            .is_some_and(|r| phase(r) == v1::ReceiptPhase::Rejected)
+    })
+    .await;
+    let rollover_pin = &s_after_rollover.pins[AGENT_EVENTS];
+    let rollover_after_boundary_pin = (rollover_pin.account_key.clone(), rollover_pin.generation);
+    let rollover_store_r = &s_after_rollover.receipts[&rollover_cid];
+    let rollover_lookup_r = lookup_receipt_by_id(&b, &rollover_cid).await;
+
+    // (b) Target account disconnected before turn_boundary discards pending_route and resolves receipt with GateBlocked.
+    let lost_target_deferred = b
+        .store
+        .set_agent_route(
+            "agent-w007",
+            claude.clone(),
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+            Some(ACCOUNT_CLAUDE_MAX.into()),
+        )
+        .await
+        .expect("queue next-turn on agent-w007");
+    let lost_cid = lost_target_deferred.client_request_id.clone();
+    let disc = b
+        .store
+        .set_account_status(
+            HARNESS_CLAUDE,
+            ACCOUNT_CLAUDE_MAX,
+            v1::AccountLifecycleStatus::AccountStatusDisconnected,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .expect("disconnect target account");
+    assert_eq!(phase(&disc), v1::ReceiptPhase::Completed);
+    until(&b.store, |s| {
+        s.accounts.get(ACCOUNT_CLAUDE_MAX).is_some_and(|a| {
+            a.status == Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32)
+        })
+    })
+    .await;
+    b.turn_boundary("agent-w007").await;
+    let lost_wait = lost_cid.clone();
+    let s_after_lost = until(&b.store, move |s| {
+        s.receipts
+            .get(&lost_wait)
+            .is_some_and(|r| phase(r) == v1::ReceiptPhase::Rejected)
+    })
+    .await;
+    let lost_pin = &s_after_lost.pins["agent-w007"];
+    let lost_target_after_boundary_pin = (lost_pin.account_key.clone(), lost_pin.generation);
+    let lost_store_r = &s_after_lost.receipts[&lost_cid];
+    let lost_lookup_r = lookup_receipt_by_id(&b, &lost_cid).await;
+
+    // Follow-up immediate switch still succeeds at the original generation, confirming no stuck pending state.
+    let follow_up = b
+        .store
+        .set_agent_route(
+            "agent-w007",
+            claude.clone(),
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+            Some(ACCOUNT_CLAUDE_TEAM.into()),
+        )
+        .await
+        .expect("follow-up immediate switch");
+    let s_follow = until(&b.store, |s| {
+        s.pins
+            .get("agent-w007")
+            .is_some_and(|p| p.generation == 2 && p.account_key == ACCOUNT_CLAUDE_TEAM)
+    })
+    .await;
+    let fp = &s_follow.pins["agent-w007"];
+
+    // (c) Clean NextTurn application at turn_boundary resolves original command_id receipt to Completed.
+    let apply_deferred = b
+        .store
+        .set_agent_route(
+            "agent-w008",
+            claude,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+            Some(ACCOUNT_CLAUDE_TEAM.into()),
+        )
+        .await
+        .expect("queue next-turn apply on agent-w008");
+    let apply_cid = apply_deferred.client_request_id.clone();
+    b.turn_boundary("agent-w008").await;
+    let apply_wait = apply_cid.clone();
+    let s_after_apply = until(&b.store, move |s| {
+        s.pins
+            .get("agent-w008")
+            .is_some_and(|p| p.generation == 2 && p.account_key == ACCOUNT_CLAUDE_TEAM)
+            && s.receipts
+                .get(&apply_wait)
+                .is_some_and(|r| phase(r) == v1::ReceiptPhase::Completed)
+    })
+    .await;
+    let apply_pin = &s_after_apply.pins["agent-w008"];
+    let apply_store_r = &s_after_apply.receipts[&apply_cid];
+    let apply_lookup_r = lookup_receipt_by_id(&b, &apply_cid).await;
+
+    let out = NextTurnFenceObs {
+        rollover_deferred_phase: phase(&rollover_deferred),
+        rollover_after_boundary_pin,
+        rollover_settled_store: (phase(rollover_store_r), issue_code(rollover_store_r)),
+        rollover_settled_lookup: (phase(&rollover_lookup_r), issue_code(&rollover_lookup_r)),
+        lost_target_deferred_phase: phase(&lost_target_deferred),
+        lost_target_after_boundary_pin,
+        lost_target_settled_store: (phase(lost_store_r), issue_code(lost_store_r)),
+        lost_target_settled_lookup: (phase(&lost_lookup_r), issue_code(&lost_lookup_r)),
+        lost_target_follow_up_phase: phase(&follow_up),
+        lost_target_follow_up_pin: (fp.account_key.clone(), fp.generation),
+        apply_deferred_phase: phase(&apply_deferred),
+        apply_settled_store: (
+            phase(apply_store_r),
+            apply_store_r.revision,
+            apply_store_r.result.is_some(),
+        ),
+        apply_settled_lookup: (
+            phase(&apply_lookup_r),
+            apply_lookup_r.revision,
+            apply_lookup_r.result.is_some(),
+        ),
+        apply_after_boundary_pin: (apply_pin.account_key.clone(), apply_pin.generation),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn next_turn_route_switch_generation_fence_and_lost_target_parity() {
+    let seen = each_backend!(next_turn_fence_scenario);
+    assert_eq!(seen.rollover_deferred_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(
+        seen.rollover_after_boundary_pin,
+        (ACCOUNT_CODEX_TEAM.into(), 2)
+    );
+    assert_eq!(
+        seen.rollover_settled_store,
+        (
+            v1::ReceiptPhase::Rejected,
+            Some(v1::IssueCode::RevisionConflict),
+        )
+    );
+    assert_eq!(seen.rollover_settled_lookup, seen.rollover_settled_store);
+    assert_eq!(seen.lost_target_deferred_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(
+        seen.lost_target_after_boundary_pin,
+        (ACCOUNT_CODEX_TEAM.into(), 1)
+    );
+    assert_eq!(
+        seen.lost_target_settled_store,
+        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
+    );
+    assert_eq!(
+        seen.lost_target_settled_lookup,
+        seen.lost_target_settled_store
+    );
+    assert_eq!(
+        seen.lost_target_follow_up_phase,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        seen.lost_target_follow_up_pin,
+        (ACCOUNT_CLAUDE_TEAM.into(), 2)
+    );
+    assert_eq!(seen.apply_deferred_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(
+        seen.apply_settled_store,
+        (v1::ReceiptPhase::Completed, 2, true)
+    );
+    assert_eq!(seen.apply_settled_lookup, seen.apply_settled_store);
+    assert_eq!(
+        seen.apply_after_boundary_pin,
+        (ACCOUNT_CLAUDE_TEAM.into(), 2)
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct DrainForceMigrateObs {
+    unsettled_reject: (v1::ReceiptPhase, Option<v1::IssueCode>, Option<u64>),
+    north_still_active: Option<i32>,
+    migrate_phase: v1::ReceiptPhase,
+    claude_team_status: (Option<i32>, Option<i32>, usize),
+    coordinator_pin: (String, u64),
+    location_pin: (String, u64),
+    coordinator_handoff: (Option<i32>, u64, bool),
+    coordinator_route_event_kind: Option<i32>,
+}
+
+async fn draining_force_migrate_scenario(b: Backend) -> DrainForceMigrateObs {
+    b.store
+        .open_interest(transcript_interest("tx-coord", THREAD_COORDINATOR));
+    until(&b.store, |s| live(s, "tx-coord")).await;
+
+    let unsettled = b
+        .store
+        .set_account_status(
+            HARNESS_CODEX,
+            ACCOUNT_NORTH,
+            v1::AccountLifecycleStatus::AccountStatusDraining,
+            v1::AccountDrainPolicy::AccountDrainForceMigratePins,
+        )
+        .await
+        .expect("unsettled force drain");
+    let north_still_active = b.store.snapshot().accounts[ACCOUNT_NORTH].status;
+
+    let migrated = b
+        .store
+        .set_account_status(
+            HARNESS_CLAUDE,
+            ACCOUNT_CLAUDE_TEAM,
+            v1::AccountLifecycleStatus::AccountStatusDraining,
+            v1::AccountDrainPolicy::AccountDrainForceMigratePins,
+        )
+        .await
+        .expect("settled force drain");
+    let s = until(&b.store, |s| {
+        s.accounts.get(ACCOUNT_CLAUDE_TEAM).is_some_and(|a| {
+            a.status == Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32)
+        }) && s
+            .pins
+            .get(AGENT_COORDINATOR)
+            .is_some_and(|p| p.account_key == ACCOUNT_CLAUDE_MAX && p.generation == 2)
+            && s.pins
+                .get(AGENT_LOCATION_STREAM)
+                .is_some_and(|p| p.account_key == ACCOUNT_CLAUDE_MAX && p.generation == 2)
+            && s.latest_handoff(THREAD_COORDINATOR)
+                .is_some_and(|h| h.pin_generation == 2)
+            && s.agent_route_state(AGENT_COORDINATOR)
+                .latest_event
+                .is_some_and(|e| e.pin_generation == 2)
+    })
+    .await;
+    let acct = &s.accounts[ACCOUNT_CLAUDE_TEAM];
+    let coord_pin = &s.pins[AGENT_COORDINATOR];
+    let loc_pin = &s.pins[AGENT_LOCATION_STREAM];
+    let ho = s
+        .latest_handoff(THREAD_COORDINATOR)
+        .expect("coordinator handoff");
+    let ev = s
+        .agent_route_state(AGENT_COORDINATOR)
+        .latest_event
+        .expect("coordinator route event");
+
+    let out = DrainForceMigrateObs {
+        unsettled_reject: (
+            phase(&unsettled),
+            issue_code(&unsettled),
+            unsettled.issue.and_then(|i| i.blocker_count),
+        ),
+        north_still_active,
+        migrate_phase: phase(&migrated),
+        claude_team_status: (
+            acct.status,
+            acct.pending_status,
+            s.pins_on(ACCOUNT_CLAUDE_TEAM),
+        ),
+        coordinator_pin: (coord_pin.account_key.clone(), coord_pin.generation),
+        location_pin: (loc_pin.account_key.clone(), loc_pin.generation),
+        coordinator_handoff: (ho.reason, ho.pin_generation, ho.summary_stats.is_none()),
+        coordinator_route_event_kind: ev.kind,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn draining_force_migrate_pins_reconciliation_and_migration_parity() {
+    let seen = each_backend!(draining_force_migrate_scenario);
+    assert_eq!(
+        seen.unsettled_reject,
+        (
+            v1::ReceiptPhase::Rejected,
+            Some(v1::IssueCode::OwnershipUncertain),
+            Some(7),
+        )
+    );
+    assert_eq!(
+        seen.north_still_active,
+        Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+    );
+    assert_eq!(seen.migrate_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(
+        seen.claude_team_status,
+        (
+            Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32),
+            None,
+            0,
+        )
+    );
+    assert_eq!(seen.coordinator_pin, (ACCOUNT_CLAUDE_MAX.into(), 2));
+    assert_eq!(seen.location_pin, (ACCOUNT_CLAUDE_MAX.into(), 2));
+    assert_eq!(
+        seen.coordinator_handoff,
+        (Some(v1::HandoffReason::Quota as i32), 2, true)
+    );
+    assert_eq!(
+        seen.coordinator_route_event_kind,
+        Some(v1::RouteEventKind::Rollover as i32)
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct EmptyMissionAndHostValidationObs {
+    both_blank: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    empty_goal_phase: v1::ReceiptPhase,
+    empty_goal_title: String,
+    empty_goal_root_state: Option<i32>,
+    empty_goal_counts: (u64, u64),
+    empty_goal_transcript_len: usize,
+    first_prompt_accepted: bool,
+    after_first_prompt_state: Option<i32>,
+    after_first_prompt_counts: (u64, u64),
+    after_first_prompt_queue_len: usize,
+    after_first_prompt_transcript: Vec<String>,
+    bad_local_on_remote_create: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    bad_remote_on_local_create: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    bad_local_on_remote_route: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    bad_remote_on_local_route: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    seeded_map_handoff_stats: (u64, u64, u64, u64),
+    coord_summary_ts_secs: i64,
+}
+
+async fn empty_mission_and_host_validation_scenario(
+    b: Backend,
+) -> EmptyMissionAndHostValidationObs {
+    let both_blank = b
+        .store
+        .create_mission(
+            PROJECT_ATLAS,
+            "   ",
+            Some("  ".into()),
+            v1::RuntimeMode::ApprovalRequired,
+            v1::InteractionMode::Default,
+            v1::WorktreePolicy::IsolatedPerLane,
+            None,
+        )
+        .await
+        .expect("both blank");
+
+    let created = b
+        .store
+        .create_mission(
+            PROJECT_ATLAS,
+            "   ",
+            Some("Empty scratchpad".into()),
+            v1::RuntimeMode::ApprovalRequired,
+            v1::InteractionMode::Default,
+            v1::WorktreePolicy::IsolatedPerLane,
+            None,
+        )
+        .await
+        .expect("empty goal with title");
+    let mission_id = rid(&created.result);
+    let m_key = mission_id.clone();
+    let s = until(&b.store, move |s| {
+        s.missions
+            .get(&m_key)
+            .is_some_and(|m| s.agents.contains_key(&m.root_id))
+    })
+    .await;
+    let mission = &s.missions[&mission_id];
+    let root = &s.agents[&mission.root_id];
+    let empty_goal_root_state = root.state;
+    let empty_goal_counts = mission
+        .counts
+        .as_ref()
+        .map(|c| (c.running, c.waiting))
+        .unwrap_or_default();
+    let empty_thread_id = root.thread_id.clone();
+    let empty_root_id = mission.root_id.clone();
+    let empty_goal_transcript_len = b
+        .client
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(empty_thread_id.clone()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("empty thread transcript")
+        .rows
+        .len();
+
+    let first_prompt = b
+        .store
+        .enter_message(&empty_thread_id, "Start turn 1 directly")
+        .await
+        .expect("first prompt on empty waiting mission");
+    let first_prompt_accepted = phase(&first_prompt) != v1::ReceiptPhase::Rejected;
+    let mid_wait = mission_id.clone();
+    let rid_wait = empty_root_id.clone();
+    let s_started = until(&b.store, move |s| {
+        s.agents
+            .get(&rid_wait)
+            .is_some_and(|a| a.state == Some(v1::AgentState::Running as i32))
+            && s.missions
+                .get(&mid_wait)
+                .and_then(|m| m.counts.as_ref())
+                .is_some_and(|c| c.running == 1 && c.waiting == 0)
+    })
+    .await;
+    let after_first_prompt_state = s_started.agents[&empty_root_id].state;
+    let after_first_prompt_counts = s_started.missions[&mission_id]
+        .counts
+        .as_ref()
+        .map(|c| (c.running, c.waiting))
+        .unwrap_or_default();
+    let after_first_prompt_queue_len = b
+        .client
+        .list_queue(v1::ListQueueRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(empty_thread_id.clone()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("queue after first prompt")
+        .rows
+        .len();
+    let after_first_prompt_transcript: Vec<String> = b
+        .client
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(empty_thread_id),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("transcript after first prompt")
+        .rows
+        .into_iter()
+        .filter_map(|item| match item.body {
+            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text),
+            _ => None,
+        })
+        .collect();
+
+    let bad_local_on_remote = v1::RouteTarget {
+        environment_id: ENV_STUDIO.into(),
+        harness_key: HARNESS_CODEX.into(),
+        model_key: MODEL_GPT5.into(),
+        pool_key: POOL_CODEX_ATLAS.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+    let bad_remote_on_local = v1::RouteTarget {
+        environment_id: ENV_LOCAL.into(),
+        harness_key: HARNESS_CODEX.into(),
+        model_key: MODEL_GPT5.into(),
+        pool_key: POOL_CODEX_ATLAS.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::RemoteInferenceLocalExecution as i32),
+    };
+
+    let bad_c1 = b
+        .store
+        .create_mission(
+            PROJECT_ATLAS,
+            "Mismatch route",
+            None,
+            v1::RuntimeMode::ApprovalRequired,
+            v1::InteractionMode::Default,
+            v1::WorktreePolicy::IsolatedPerLane,
+            Some(bad_local_on_remote.clone()),
+        )
+        .await
+        .expect("bad create 1");
+    let bad_c2 = b
+        .store
+        .create_mission(
+            PROJECT_ATLAS,
+            "Mismatch route 2",
+            None,
+            v1::RuntimeMode::ApprovalRequired,
+            v1::InteractionMode::Default,
+            v1::WorktreePolicy::IsolatedPerLane,
+            Some(bad_remote_on_local.clone()),
+        )
+        .await
+        .expect("bad create 2");
+    let bad_r1 = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            bad_local_on_remote,
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+            None,
+        )
+        .await
+        .expect("bad route 1");
+    let bad_r2 = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            bad_remote_on_local,
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+            None,
+        )
+        .await
+        .expect("bad route 2");
+
+    let map_rows = b
+        .client
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(THREAD_MAP_VIEW.into()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 20,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("map transcript")
+        .rows;
+    let seeded_stats = map_rows
+        .iter()
+        .find_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Handoff(h)) => h.summary_stats,
+            _ => None,
+        })
+        .expect("seeded map handoff");
+    let coord_rows = b
+        .client
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    thread_id: Some(THREAD_COORDINATOR.into()),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: String::new(),
+                }),
+                direction: Some(v1::Direction::Backward as i32),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("coord transcript")
+        .rows;
+    let coord_summary_ts_secs = coord_rows
+        .iter()
+        .find(|item| match &item.body {
+            Some(v1::transcript_item::Body::Text(seg)) => {
+                seg.text.contains("Wave 03 · Live updates")
+            }
+            _ => false,
+        })
+        .and_then(|item| item.occurred_at.as_ref())
+        .map(|ts| ts.seconds)
+        .expect("coordinator summary timestamp");
+
+    let out = EmptyMissionAndHostValidationObs {
+        both_blank: (phase(&both_blank), issue_code(&both_blank)),
+        empty_goal_phase: phase(&created),
+        empty_goal_title: mission.title.clone(),
+        empty_goal_root_state,
+        empty_goal_counts,
+        empty_goal_transcript_len,
+        first_prompt_accepted,
+        after_first_prompt_state,
+        after_first_prompt_counts,
+        after_first_prompt_queue_len,
+        after_first_prompt_transcript,
+        bad_local_on_remote_create: (phase(&bad_c1), issue_code(&bad_c1)),
+        bad_remote_on_local_create: (phase(&bad_c2), issue_code(&bad_c2)),
+        bad_local_on_remote_route: (phase(&bad_r1), issue_code(&bad_r1)),
+        bad_remote_on_local_route: (phase(&bad_r2), issue_code(&bad_r2)),
+        seeded_map_handoff_stats: (
+            seeded_stats.turns_compacted,
+            seeded_stats.tokens_before,
+            seeded_stats.tokens_after,
+            seeded_stats.files_touched,
+        ),
+        coord_summary_ts_secs,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn empty_create_mission_and_execution_host_validation_parity() {
+    let seen = each_backend!(empty_mission_and_host_validation_scenario);
+    let invalid = (
+        v1::ReceiptPhase::Rejected,
+        Some(v1::IssueCode::InvalidArgument),
+    );
+    assert_eq!(seen.both_blank, invalid);
+    assert_eq!(seen.empty_goal_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.empty_goal_title, "Empty scratchpad");
+    assert_eq!(
+        seen.empty_goal_root_state,
+        Some(v1::AgentState::Waiting as i32)
+    );
+    assert_eq!(seen.empty_goal_counts, (0, 1));
+    assert_eq!(seen.empty_goal_transcript_len, 0);
+    assert!(seen.first_prompt_accepted);
+    assert_eq!(
+        seen.after_first_prompt_state,
+        Some(v1::AgentState::Running as i32)
+    );
+    assert_eq!(seen.after_first_prompt_counts, (1, 0));
+    assert_eq!(seen.after_first_prompt_queue_len, 0);
+    assert_eq!(
+        seen.after_first_prompt_transcript,
+        vec!["Start turn 1 directly".to_owned()]
+    );
+    assert_eq!(seen.bad_local_on_remote_create, invalid);
+    assert_eq!(seen.bad_remote_on_local_create, invalid);
+    assert_eq!(seen.bad_local_on_remote_route, invalid);
+    assert_eq!(seen.bad_remote_on_local_route, invalid);
+    assert_eq!(seen.seeded_map_handoff_stats, (0, 1800, 1800, 1));
+    assert_eq!(
+        seen.coord_summary_ts_secs,
+        akort_daemon::fixture::at(10, 43).timestamp()
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct RunReadyScopeObs {
+    search_run_ready: (v1::ReceiptPhase, u64),
+    live_node_rev_unchanged: bool,
+    live_run_ready: (v1::ReceiptPhase, u64),
+    archived_run_ready: (v1::ReceiptPhase, Option<v1::IssueCode>),
+}
+
+async fn run_ready_scope_scenario(b: Backend) -> RunReadyScopeObs {
+    b.add_plan_node(
+        MISSION_SEARCH,
+        v1::PlanNode {
+            id: "node-search-ready".into(),
+            revision: 1,
+            kind: Some(v1::PlanNodeKind::Lane as i32),
+            title: Some("Search ready lane".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    until(&b.store, |s| s.plan_nodes.contains_key("node-search-ready")).await;
+    let live_rev_before = b.store.snapshot().plan_nodes[NODE_REFRESH_INTERVAL].revision;
+
+    let rr_search = b
+        .store
+        .run_ready(MISSION_SEARCH, vec![])
+        .await
+        .expect("run_ready search");
+    until(&b.store, |s| s.plan_nodes["node-search-ready"].revision > 1).await;
+    let live_rev_after_search = b.store.snapshot().plan_nodes[NODE_REFRESH_INTERVAL].revision;
+
+    let rr_live = b
+        .store
+        .run_ready(MISSION_LIVE, vec![])
+        .await
+        .expect("run_ready live");
+    until(&b.store, move |s| {
+        s.plan_nodes[NODE_REFRESH_INTERVAL].revision > live_rev_before
+    })
+    .await;
+
+    let search_rev = b.store.snapshot().missions[MISSION_SEARCH]
+        .r#ref
+        .as_ref()
+        .unwrap()
+        .revision;
+    let archived = b
+        .client
+        .archive_mission(v1::ArchiveMissionRequest {
+            meta: common::meta(
+                v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    mission_id: Some(MISSION_SEARCH.into()),
+                    ..Default::default()
+                },
+                search_rev,
+            ),
+            archived: true,
+        })
+        .await
+        .expect("archive search");
+    assert_eq!(phase(&archived), v1::ReceiptPhase::Completed);
+    let rr_archived = b
+        .store
+        .run_ready(MISSION_SEARCH, vec![])
+        .await
+        .expect("run_ready archived");
+
+    let out = RunReadyScopeObs {
+        search_run_ready: (phase(&rr_search), rr_search.revision),
+        live_node_rev_unchanged: live_rev_after_search == live_rev_before,
+        live_run_ready: (phase(&rr_live), rr_live.revision),
+        archived_run_ready: (phase(&rr_archived), issue_code(&rr_archived)),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn run_ready_mission_scoping_and_archived_rejection_parity() {
+    let seen = each_backend!(run_ready_scope_scenario);
+    assert_eq!(seen.search_run_ready, (v1::ReceiptPhase::Accepted, 1));
+    assert!(seen.live_node_rev_unchanged);
+    assert_eq!(seen.live_run_ready, (v1::ReceiptPhase::Accepted, 1));
+    assert_eq!(
+        seen.archived_run_ready,
+        (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked))
+    );
+}
+
+#[derive(Debug, PartialEq)]
+struct LargeQueuePromoteObs {
+    preview_len_capped: bool,
+    promote_phase: v1::ReceiptPhase,
+    promoted_text_len: usize,
+    promoted_text_matches_full: bool,
+    queue_item_removed: bool,
+}
+
+async fn large_queue_promote_scenario(b: Backend) -> LargeQueuePromoteObs {
+    b.store
+        .open_interest(transcript_interest("tx-coord-big", THREAD_COORDINATOR));
+    until(&b.store, |s| live(s, "tx-coord-big")).await;
+
+    let queued = b
+        .store
+        .queue_message(THREAD_COORDINATOR, "short initial body")
+        .await
+        .expect("queue initial");
+    let item_id = rid(&queued.result);
+    let id_wait = item_id.clone();
+    until(&b.store, move |s| s.queue.contains_key(&id_wait)).await;
+
+    let large_body = format!("HEAD-{}TAIL", "x".repeat(5200));
+    let edited = b
+        .store
+        .edit_queue(&item_id, QueueEdit::Replace(large_body.clone()))
+        .await
+        .expect("edit queue with >4096 body");
+    assert_eq!(phase(&edited), v1::ReceiptPhase::Completed);
+    let id_wait2 = item_id.clone();
+    let s_edited = until(&b.store, move |s| {
+        s.queue
+            .get(&id_wait2)
+            .is_some_and(|q| q.text_preview.starts_with("HEAD-"))
+    })
+    .await;
+    let preview_len_capped = s_edited.queue[&item_id].text_preview.len() <= 4096;
+
+    let promoted = b
+        .store
+        .steer_agent(
+            AGENT_COORDINATOR,
+            "turn-0101",
+            v1::SteerMethod::SendNow,
+            None,
+            Some(item_id.clone()),
+        )
+        .await
+        .expect("promote large edited queue item");
+    let id_wait3 = item_id.clone();
+    let expected_body = large_body.clone();
+    let s_done = until(&b.store, move |s| {
+        !s.queue.contains_key(&id_wait3)
+            && s.thread_transcript(THREAD_COORDINATOR).iter().any(|item| {
+                matches!(
+                    &item.body,
+                    Some(v1::transcript_item::Body::Text(seg)) if seg.text == expected_body
+                )
+            })
+    })
+    .await;
+    let promoted_text = s_done
+        .thread_transcript(THREAD_COORDINATOR)
+        .into_iter()
+        .rev()
+        .find_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Text(seg)) if seg.text.starts_with("HEAD-") => {
+                Some(seg.text.clone())
+            }
+            _ => None,
+        })
+        .expect("promoted text in transcript");
+
+    let out = LargeQueuePromoteObs {
+        preview_len_capped,
+        promote_phase: phase(&promoted),
+        promoted_text_len: promoted_text.len(),
+        promoted_text_matches_full: promoted_text == large_body,
+        queue_item_removed: !s_done.queue.contains_key(&item_id),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn queue_edit_and_promote_over_4096_bytes_parity() {
+    let seen = each_backend!(large_queue_promote_scenario);
+    assert!(seen.preview_len_capped);
+    assert_eq!(seen.promote_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.promoted_text_len, 5209);
+    assert!(seen.promoted_text_matches_full);
+    assert!(seen.queue_item_removed);
+}
+
+#[derive(Debug, PartialEq)]
+struct PauseAdmissionBoundsObs {
+    repeat_resume_live: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    pause_pending_phase: v1::ReceiptPhase,
+    pause_pending_mission_phase: Option<i32>,
+    repeat_pause_blocked: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    connect_wrong_pool_harness: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    connect_wrong_account_harness: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    codex_count_unchanged: bool,
+    outage_explicit_account_blocked: (v1::ReceiptPhase, Option<v1::IssueCode>),
+    outage_above_max_rejected: (v1::ReceiptPhase, Option<v1::IssueCode>),
+}
+
+async fn pause_admission_bounds_scenario(b: Backend) -> PauseAdmissionBoundsObs {
+    let repeat_resume_live = b
+        .store
+        .resume_tree(MISSION_SEARCH)
+        .await
+        .expect("resume already live");
+
+    b.set_host_unreachable(ENV_STUDIO).await;
+    let pause_pending = b
+        .store
+        .pause_tree(MISSION_LIVE)
+        .await
+        .expect("pause with unreachable studio");
+    let s_pp = until(&b.store, |s| {
+        s.missions[MISSION_LIVE].pause_phase == Some(v1::PausePhase::PausePending as i32)
+    })
+    .await;
+    let pause_pending_mission_phase = s_pp.missions[MISSION_LIVE].pause_phase;
+    let repeat_pause_blocked = b
+        .store
+        .pause_tree(MISSION_LIVE)
+        .await
+        .expect("repeat pause while pending");
+
+    let codex_count_before = b.store.snapshot().harnesses[HARNESS_CODEX].account_count;
+    let connect_wrong_pool = b
+        .store
+        .connect_account(HARNESS_CODEX, "acct-new-bad-pool", Some(POOL_CLAUDE))
+        .await
+        .expect("connect into wrong harness pool");
+    let connect_wrong_account = b
+        .store
+        .connect_account(HARNESS_CODEX, ACCOUNT_CLAUDE_MAX, Some(POOL_CODEX_ATLAS))
+        .await
+        .expect("connect existing account under wrong harness");
+    let codex_count_after = b.store.snapshot().harnesses[HARNESS_CODEX].account_count;
+
+    b.micro_rate_limit(AGENT_EVENTS, ACCOUNT_NORTH, 30_000)
+        .await;
+    let outage_explicit = b
+        .store
+        .set_agent_route(
+            AGENT_COORDINATOR,
+            local_route(HARNESS_CODEX, MODEL_GPT5, POOL_CODEX_ATLAS),
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+            Some(ACCOUNT_NORTH.into()),
+        )
+        .await
+        .expect("route to degraded/throttled account");
+
+    let mut policy = b.store.snapshot().policies[POLICY_CODEX_POOL].clone();
+    policy.trigger = Some(v1::FallbackTrigger {
+        on_macro_quota: true,
+        on_provider_outage_after_secs: Some(akort_proto::MAX_OUTAGE_FAILOVER_SECS + 1),
+        on_model_error: false,
+        on_offline_use_local: false,
+    });
+    let above_max = b
+        .store
+        .set_fallback_policy(policy, vec![])
+        .await
+        .expect("outage above max");
+
+    let out = PauseAdmissionBoundsObs {
+        repeat_resume_live: (phase(&repeat_resume_live), issue_code(&repeat_resume_live)),
+        pause_pending_phase: phase(&pause_pending),
+        pause_pending_mission_phase,
+        repeat_pause_blocked: (
+            phase(&repeat_pause_blocked),
+            issue_code(&repeat_pause_blocked),
+        ),
+        connect_wrong_pool_harness: (phase(&connect_wrong_pool), issue_code(&connect_wrong_pool)),
+        connect_wrong_account_harness: (
+            phase(&connect_wrong_account),
+            issue_code(&connect_wrong_account),
+        ),
+        codex_count_unchanged: codex_count_after == codex_count_before,
+        outage_explicit_account_blocked: (phase(&outage_explicit), issue_code(&outage_explicit)),
+        outage_above_max_rejected: (phase(&above_max), issue_code(&above_max)),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn pause_resume_and_admission_and_outage_bounds_parity() {
+    let seen = each_backend!(pause_admission_bounds_scenario);
+    let gate_blocked = (v1::ReceiptPhase::Rejected, Some(v1::IssueCode::GateBlocked));
+    let invalid = (
+        v1::ReceiptPhase::Rejected,
+        Some(v1::IssueCode::InvalidArgument),
+    );
+    assert_eq!(seen.repeat_resume_live, gate_blocked);
+    assert_eq!(seen.pause_pending_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(
+        seen.pause_pending_mission_phase,
+        Some(v1::PausePhase::PausePending as i32)
+    );
+    assert_eq!(seen.repeat_pause_blocked, gate_blocked);
+    assert_eq!(seen.connect_wrong_pool_harness, invalid);
+    assert_eq!(seen.connect_wrong_account_harness, invalid);
+    assert!(seen.codex_count_unchanged);
+    assert_eq!(seen.outage_explicit_account_blocked, gate_blocked);
+    assert_eq!(seen.outage_above_max_rejected, invalid);
+}
+
+#[derive(Debug, PartialEq)]
+struct UsagePaginationAndScopeObs {
+    paged_usage_count: usize,
+    paged_usage_complete: bool,
+    codex_tokens: u64,
+    claude_tokens: u64,
+    north_tokens: u64,
+    coord_tokens: u64,
+    live_tokens: u64,
+    search_tokens: u64,
+}
+
+async fn usage_pagination_and_scope_scenario(b: Backend) -> UsagePaginationAndScopeObs {
+    let paged_store = AkortStore::new(b.client.clone(), scope());
+    paged_store.open_interest(InterestSpec {
+        interest_id: "routing-paged".into(),
+        collection: Collection::Routing,
+        target: v1::Target {
+            environment_id: ENV_LOCAL.into(),
+            ..Default::default()
+        },
+        filter: String::new(),
+        page_size: 2,
+    });
+    paged_store.start();
+    let s_paged = until(&paged_store, |s| live(s, "routing-paged")).await;
+    let paged_usage_count = s_paged.usage_samples.len();
+    let paged_usage_complete = s_paged.delegation_efficiency().usage_pages_complete;
+    paged_store.close();
+
+    let s = b.store.snapshot();
+    let codex = s.delegation_efficiency_scoped(None, None, None, Some(HARNESS_CODEX));
+    let claude = s.delegation_efficiency_scoped(None, None, None, Some(HARNESS_CLAUDE));
+    let north = s.delegation_efficiency_scoped(None, None, Some(ACCOUNT_NORTH), None);
+    let coord = s.delegation_efficiency_scoped(None, Some(AGENT_COORDINATOR), None, None);
+    let live_eff = s.delegation_efficiency_scoped(Some(MISSION_LIVE), None, None, None);
+    let search_eff = s.delegation_efficiency_scoped(Some(MISSION_SEARCH), None, None, None);
+    b.close();
+    UsagePaginationAndScopeObs {
+        paged_usage_count,
+        paged_usage_complete,
+        codex_tokens: codex.actual_total_tokens,
+        claude_tokens: claude.actual_total_tokens,
+        north_tokens: north.actual_total_tokens,
+        coord_tokens: coord.actual_total_tokens,
+        live_tokens: live_eff.actual_total_tokens,
+        search_tokens: search_eff.actual_total_tokens,
+    }
+}
+
+#[tokio::test]
+async fn routing_usage_paginates_all_pages_and_scopes_delegation_efficiency_parity() {
+    let seen = each_backend!(usage_pagination_and_scope_scenario);
+    assert_eq!(seen.paged_usage_count, 6);
+    assert!(seen.paged_usage_complete);
+    assert!(seen.codex_tokens > 0);
+    assert!(seen.claude_tokens > 0);
+    assert_eq!(seen.codex_tokens + seen.claude_tokens, 1_240_000);
+    assert!(seen.north_tokens > 0 && seen.north_tokens < seen.codex_tokens);
+    assert_eq!(seen.coord_tokens, 300_000);
+    assert_eq!(seen.live_tokens, 1_240_000);
+    assert_eq!(seen.search_tokens, 0);
+}
+
+#[derive(Debug, PartialEq)]
+struct PauseHostRecoveryObs {
+    pause_receipt_phase: v1::ReceiptPhase,
+    pending_phase: Option<i32>,
+    pending_has_checkpoint: bool,
+    after_first_host_phase: Option<i32>,
+    after_first_host_has_checkpoint: bool,
+    settled_phase: Option<i32>,
+    settled_checkpoint_matches_mission_rev: bool,
+    settled_checkpoint_kind: Option<String>,
+}
+
+async fn pause_host_recovery_scenario(b: Backend) -> PauseHostRecoveryObs {
+    b.set_host_unreachable(ENV_LOCAL).await;
+    b.set_host_unreachable(ENV_STUDIO).await;
+
+    let pause = b.store.pause_tree(MISSION_LIVE).await.expect("pause live");
+    let s_pp = until(&b.store, |s| {
+        s.missions[MISSION_LIVE].pause_phase == Some(v1::PausePhase::PausePending as i32)
+    })
+    .await;
+    let pending_phase = s_pp.missions[MISSION_LIVE].pause_phase;
+    let pending_has_checkpoint = b.mission_checkpoint(MISSION_LIVE).is_some();
+
+    b.set_host_reachable(ENV_LOCAL).await;
+    let after_first = b
+        .client
+        .list_missions(v1::ListMissionsRequest {
+            window: Some(v1::Window {
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.into(),
+                    ..Default::default()
+                }),
+                page: Some(v1::PageRequest {
+                    page_size: 10,
+                    page_token: String::new(),
+                }),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("missions after first host")
+        .rows
+        .into_iter()
+        .find(|m| rid(&m.r#ref) == MISSION_LIVE)
+        .expect("mission live");
+    let after_first_host_phase = after_first.pause_phase;
+    let after_first_host_has_checkpoint = b.mission_checkpoint(MISSION_LIVE).is_some();
+
+    b.set_host_reachable(ENV_STUDIO).await;
+    let s_paused = until(&b.store, |s| {
+        s.missions[MISSION_LIVE].pause_phase == Some(v1::PausePhase::Paused as i32)
+    })
+    .await;
+    let settled_mission = &s_paused.missions[MISSION_LIVE];
+    let settled_rev = settled_mission.r#ref.as_ref().map_or(0, |r| r.revision);
+    let ckpt = b.mission_checkpoint(MISSION_LIVE);
+    let settled_checkpoint_matches_mission_rev = ckpt.as_ref().is_some_and(|c| {
+        c.revision == settled_rev && c.id == format!("ckpt-{MISSION_LIVE}-{settled_rev}")
+    });
+    let settled_checkpoint_kind = ckpt.map(|c| c.kind);
+
+    let out = PauseHostRecoveryObs {
+        pause_receipt_phase: phase(&pause),
+        pending_phase,
+        pending_has_checkpoint,
+        after_first_host_phase,
+        after_first_host_has_checkpoint,
+        settled_phase: settled_mission.pause_phase,
+        settled_checkpoint_matches_mission_rev,
+        settled_checkpoint_kind,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn pause_pending_settles_and_creates_checkpoint_after_all_hosts_recover_parity() {
+    let seen = each_backend!(pause_host_recovery_scenario);
+    assert_eq!(seen.pause_receipt_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(
+        seen.pending_phase,
+        Some(v1::PausePhase::PausePending as i32)
+    );
+    assert!(!seen.pending_has_checkpoint);
+    assert_eq!(
+        seen.after_first_host_phase,
+        Some(v1::PausePhase::PausePending as i32),
+        "mission must remain PausePending while ENV_STUDIO is still unreachable"
+    );
+    assert!(!seen.after_first_host_has_checkpoint);
+    assert_eq!(seen.settled_phase, Some(v1::PausePhase::Paused as i32));
+    assert!(seen.settled_checkpoint_matches_mission_rev);
+    assert_eq!(seen.settled_checkpoint_kind.as_deref(), Some("checkpoints"));
+}
+
+#[derive(Debug, PartialEq)]
+struct ConnectUnverifiedObs {
+    new_account: (v1::ReceiptPhase, Option<i32>, Option<i32>, bool),
+    drain_and_reactivate: (v1::ReceiptPhase, v1::ReceiptPhase),
+    explicit_route: (v1::ReceiptPhase, String),
+}
+
+async fn connect_unverified_health_scenario(b: Backend) -> ConnectUnverifiedObs {
+    let connected = b
+        .store
+        .connect_account(HARNESS_CODEX, "codex-unverified", Some(POOL_CODEX_ATLAS))
+        .await
+        .expect("connect unverified account");
+    let s1 = until(&b.store, |s| s.accounts.contains_key("codex-unverified")).await;
+    let acct = &s1.accounts["codex-unverified"];
+    let new_account = (
+        phase(&connected),
+        acct.status,
+        acct.health,
+        acct.measured_at.is_none(),
+    );
+
+    let drained = b
+        .store
+        .set_account_status(
+            HARNESS_CODEX,
+            "codex-unverified",
+            v1::AccountLifecycleStatus::AccountStatusDraining,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .expect("drain unverified");
+    until(&b.store, |s| {
+        s.accounts["codex-unverified"].status
+            == Some(v1::AccountLifecycleStatus::AccountStatusDraining as i32)
+    })
+    .await;
+    let reactivated = b
+        .store
+        .set_account_status(
+            HARNESS_CODEX,
+            "codex-unverified",
+            v1::AccountLifecycleStatus::AccountStatusActive,
+            v1::AccountDrainPolicy::AccountDrainKeepPins,
+        )
+        .await
+        .expect("reactivate unverified");
+    until(&b.store, |s| {
+        s.accounts["codex-unverified"].status
+            == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+    })
+    .await;
+
+    let routed = b
+        .store
+        .set_agent_route(
+            AGENT_COORDINATOR,
+            local_route(HARNESS_CODEX, MODEL_GPT5, POOL_CODEX_ATLAS),
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+            Some("codex-unverified".into()),
+        )
+        .await
+        .expect("route to unverified account");
+    let s2 = until(&b.store, |s| {
+        s.pins
+            .get(AGENT_COORDINATOR)
+            .is_some_and(|p| p.account_key == "codex-unverified")
+    })
+    .await;
+
+    let out = ConnectUnverifiedObs {
+        new_account,
+        drain_and_reactivate: (phase(&drained), phase(&reactivated)),
+        explicit_route: (
+            phase(&routed),
+            s2.pins[AGENT_COORDINATOR].account_key.clone(),
+        ),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn connect_account_unverified_health_and_admission_parity() {
+    let seen = each_backend!(connect_unverified_health_scenario);
+    assert_eq!(
+        seen.new_account,
+        (
+            v1::ReceiptPhase::Completed,
+            Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+            Some(v1::AccountHealth::Unknown as i32),
+            true,
+        )
+    );
+    assert_eq!(
+        seen.drain_and_reactivate,
+        (v1::ReceiptPhase::Completed, v1::ReceiptPhase::Completed)
+    );
+    assert_eq!(
+        seen.explicit_route,
+        (v1::ReceiptPhase::Completed, "codex-unverified".to_owned())
+    );
 }

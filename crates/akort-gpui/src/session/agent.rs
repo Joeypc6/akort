@@ -41,6 +41,7 @@ pub enum AgentAction {
     PopOutWindow,
     PinToGrid,
     SteerNow,
+    SwitchModel,
     FocusSubtree,
     ViewDetailsAndLogs,
     CopyThreadLink,
@@ -49,11 +50,12 @@ pub enum AgentAction {
 }
 
 impl AgentAction {
-    pub const ALL: [AgentAction; 9] = [
+    pub const ALL: [AgentAction; 10] = [
         Self::OpenInline,
         Self::PopOutWindow,
         Self::PinToGrid,
         Self::SteerNow,
+        Self::SwitchModel,
         Self::FocusSubtree,
         Self::ViewDetailsAndLogs,
         Self::CopyThreadLink,
@@ -67,6 +69,7 @@ impl AgentAction {
             Self::PopOutWindow => "Pop out window",
             Self::PinToGrid => "Pin to Grid",
             Self::SteerNow => "Steer now",
+            Self::SwitchModel => "Switch model / hand off…",
             Self::FocusSubtree => "Focus subtree",
             Self::ViewDetailsAndLogs => "View details & logs",
             Self::CopyThreadLink => "Copy thread link",
@@ -77,6 +80,133 @@ impl AgentAction {
 
     pub const fn is_destructive(self) -> bool {
         matches!(self, Self::RestartFresh | Self::StopAgentOrSubtree)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HandoffTiming {
+    #[default]
+    AfterCurrentTurn,
+    Immediate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HandoffContextMode {
+    #[default]
+    SmartSummary,
+    FullContext,
+    FreshStart,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedHandoff {
+    pub target_route: v1::RouteTarget,
+    pub account_key: String,
+    pub display_label: String,
+    pub context_mode: HandoffContextMode,
+    pub timing: HandoffTiming,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentRouteView {
+    pub agent_id: String,
+    pub harness_key: String,
+    pub model_key: String,
+    pub account_key: String,
+    pub display_pill: String,
+    pub display_full: String,
+    pub pin_generation: u64,
+    pub latest_handoff: Option<v1::RouteEvent>,
+    pub can_switch_back: bool,
+    pub quota_remaining_pct: Option<u8>,
+    pub quota_reset_hint: Option<String>,
+}
+
+pub fn default_context_mode(from_harness: &str, to_harness: &str) -> HandoffContextMode {
+    if !from_harness.is_empty() && from_harness == to_harness {
+        HandoffContextMode::FullContext
+    } else {
+        HandoffContextMode::SmartSummary
+    }
+}
+
+pub fn to_proto_context_policy(mode: HandoffContextMode) -> v1::ContextPolicy {
+    match mode {
+        HandoffContextMode::FullContext => v1::ContextPolicy::Keep,
+        HandoffContextMode::SmartSummary => v1::ContextPolicy::Compact,
+        HandoffContextMode::FreshStart => v1::ContextPolicy::Fresh,
+    }
+}
+
+pub fn to_proto_apply_timing(timing: HandoffTiming) -> v1::RouteApplyTiming {
+    match timing {
+        HandoffTiming::AfterCurrentTurn => v1::RouteApplyTiming::NextTurn,
+        HandoffTiming::Immediate => v1::RouteApplyTiming::Immediate,
+    }
+}
+
+pub fn resolve_agent_route_view(snapshot: &StoreSnapshot, agent_id: &str) -> AgentRouteView {
+    let state = snapshot.agent_route_state(agent_id);
+    let pin = state.pin;
+    let route = pin.and_then(|p| p.route.as_ref());
+    let harness_key = route.map(|r| r.harness_key.clone()).unwrap_or_default();
+    let model_key = route.map(|r| r.model_key.clone()).unwrap_or_default();
+    let account_key = pin.map(|p| p.account_key.clone()).unwrap_or_default();
+    let pin_generation = pin.map_or(0, |p| p.generation);
+
+    let model_id = format!("{harness_key}/{model_key}");
+    let model_label = snapshot
+        .models
+        .get(&model_id)
+        .or_else(|| {
+            snapshot
+                .models
+                .values()
+                .find(|m| m.harness_key == harness_key && m.model_key == model_key)
+        })
+        .map(|m| m.label.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!model_key.is_empty()).then_some(model_key.as_str()));
+
+    let account_label = state
+        .account
+        .map(|a| a.label.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!account_key.is_empty()).then_some(account_key.as_str()));
+
+    let display_pill = model_label.unwrap_or("Default route").to_owned();
+    let display_full = match (model_label, account_label) {
+        (Some(model), Some(account)) => format!("{model} · {account}"),
+        (Some(model), None) => model.to_owned(),
+        (None, Some(account)) => account.to_owned(),
+        (None, None) => "Unpinned".to_owned(),
+    };
+
+    let most_used_quota = state
+        .quotas
+        .iter()
+        .copied()
+        .max_by(|a, b| a.used_fraction.total_cmp(&b.used_fraction));
+    let quota_remaining_pct =
+        most_used_quota.map(|q| ((1.0 - q.used_fraction).clamp(0.0, 1.0) * 100.0).round() as u8);
+    let quota_reset_hint = most_used_quota
+        .and_then(|q| q.resets_at.as_ref())
+        .or_else(|| state.account.and_then(|a| a.resets_at.as_ref()))
+        .and_then(|ts| chrono::DateTime::from_timestamp(ts.seconds, ts.nanos.max(0) as u32))
+        .map(|dt| format!("Resets {}", dt.format("%H:%M UTC")));
+
+    AgentRouteView {
+        agent_id: agent_id.to_owned(),
+        harness_key,
+        model_key,
+        account_key,
+        display_pill,
+        display_full,
+        pin_generation,
+        latest_handoff: state.latest_event.cloned(),
+        can_switch_back: state.can_failback,
+        quota_remaining_pct,
+        quota_reset_hint,
     }
 }
 
@@ -637,6 +767,85 @@ mod tests {
         );
         assert!(fetch_enabled(store.clone()).await);
 
+        store.close();
+    }
+
+    #[test]
+    fn handoff_helpers_map_modes_and_timings() {
+        assert_eq!(
+            default_context_mode("claude", "claude"),
+            HandoffContextMode::FullContext
+        );
+        assert_eq!(
+            default_context_mode("claude", "codex"),
+            HandoffContextMode::SmartSummary
+        );
+        assert_eq!(
+            default_context_mode("", ""),
+            HandoffContextMode::SmartSummary
+        );
+        assert_eq!(
+            to_proto_context_policy(HandoffContextMode::FullContext),
+            v1::ContextPolicy::Keep
+        );
+        assert_eq!(
+            to_proto_context_policy(HandoffContextMode::SmartSummary),
+            v1::ContextPolicy::Compact
+        );
+        assert_eq!(
+            to_proto_context_policy(HandoffContextMode::FreshStart),
+            v1::ContextPolicy::Fresh
+        );
+        assert_eq!(
+            to_proto_apply_timing(HandoffTiming::AfterCurrentTurn),
+            v1::RouteApplyTiming::NextTurn
+        );
+        assert_eq!(
+            to_proto_apply_timing(HandoffTiming::Immediate),
+            v1::RouteApplyTiming::Immediate
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_agent_route_view_reads_real_store_state_without_fabricating_quota() {
+        use akort_client::shadow::atlas::{ACCOUNT_NORTH, AGENT_MAP_VIEW, ENV_LOCAL};
+        use akort_client::{BackendMode, DeviceScope, connect};
+
+        let connected = connect(BackendMode::Shadow)
+            .await
+            .expect("shadow backend connects");
+        let store = AkortStore::new(
+            connected.client,
+            DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-route-view-test".to_owned(),
+            },
+        );
+        crate::session::bootstrap_store(&store)
+            .await
+            .expect("store bootstraps");
+        let snap = store.snapshot();
+
+        let map_view = resolve_agent_route_view(&snap, AGENT_MAP_VIEW);
+        assert_eq!(map_view.account_key, ACCOUNT_NORTH);
+        assert_eq!(map_view.pin_generation, 2);
+        assert_eq!(map_view.display_pill, "GPT-5");
+        assert_eq!(map_view.display_full, "GPT-5 · North");
+        assert!(map_view.can_switch_back);
+        assert!(map_view.latest_handoff.is_some());
+        assert_eq!(map_view.quota_remaining_pct, Some(62));
+        assert!(
+            map_view
+                .quota_reset_hint
+                .as_deref()
+                .is_some_and(|h| h.starts_with("Resets "))
+        );
+
+        let unpinned = resolve_agent_route_view(&snap, "agent-does-not-exist");
+        assert_eq!(unpinned.quota_remaining_pct, None);
+        assert_eq!(unpinned.quota_reset_hint, None);
+        assert!(!unpinned.can_switch_back);
         store.close();
     }
 }

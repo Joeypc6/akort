@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 
 use akort_client::BackendMode;
-use akort_gpui::session::{DensityMode, VIEW_STEMS};
+use akort_gpui::session::VIEW_STEMS;
 
-pub const USAGE: &str = "usage: akort-desktop [--backend shadow|grpc://host:port] [--mode guided|dense] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
+pub const USAGE: &str = "usage: akort-desktop [--backend shadow|grpc://host:port] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub backend: BackendMode,
-    pub density: DensityMode,
+    pub dev: bool,
     pub size: (u32, u32),
     pub view: Option<String>,
     pub screenshot: Option<PathBuf>,
@@ -18,7 +18,7 @@ pub struct Args {
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         backend: BackendMode::Shadow,
-        density: DensityMode::Dense,
+        dev: false,
         size: (1440, 900),
         view: None,
         screenshot: None,
@@ -30,11 +30,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 parsed.backend =
                     BackendMode::parse(&value("--backend")?).map_err(|e| e.to_string())?;
             }
-            "--mode" => {
-                let mode = value("--mode")?;
-                parsed.density = DensityMode::parse(&mode)
-                    .ok_or_else(|| format!("--mode must be guided or dense, got `{mode}`"))?;
-            }
+            "--dev" => parsed.dev = true,
             "--size" => parsed.size = parse_size(&value("--size")?)?,
             "--view" => {
                 let view = value("--view")?;
@@ -79,10 +75,10 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_shadow_dense_1440x900() {
+    fn defaults_are_shadow_prod_1440x900() {
         let a = args(&[]).unwrap();
         assert_eq!(a.backend, BackendMode::Shadow);
-        assert_eq!(a.density, DensityMode::Dense);
+        assert!(!a.dev);
         assert_eq!(a.size, (1440, 900));
     }
 
@@ -91,25 +87,37 @@ mod tests {
         let a = args(&[
             "--backend",
             "grpc://127.0.0.1:50051",
-            "--mode",
-            "guided",
+            "--dev",
             "--size",
             "2560x1440",
             "--view",
-            "122-command-center-4k",
+            "w2-4k",
             "--screenshot",
             "/tmp/x.png",
         ])
         .unwrap();
         assert!(matches!(a.backend, BackendMode::Grpc { .. }));
+        assert!(a.dev);
         assert_eq!(a.size, (2560, 1440));
+        assert_eq!(a.view.as_deref(), Some("w2-4k"));
     }
 
     #[test]
     fn accepts_inline_agent_chat_and_all_view_stems() {
         let inline = args(&["--view", "131-inline-agent-chat"]).unwrap();
         assert_eq!(inline.view.as_deref(), Some("131-inline-agent-chat"));
-        assert_eq!(VIEW_STEMS.len(), 28);
+        assert_eq!(VIEW_STEMS.len(), 35);
+        for w2 in [
+            "w2-tree",
+            "w2-new-thread-popover",
+            "w2-context-handoff",
+            "w2-account-popover",
+            "w2-environments-3mode",
+            "w2-portrait",
+            "w2-4k",
+        ] {
+            assert!(VIEW_STEMS.contains(&w2), "missing Wave 2 stem `{w2}`");
+        }
         for stem in VIEW_STEMS {
             let parsed = args(&["--view", stem]).unwrap();
             assert_eq!(parsed.view.as_deref(), Some(stem));
@@ -119,7 +127,8 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         assert!(args(&["--backend", "http://x"]).is_err());
-        assert!(args(&["--mode", "cozy"]).is_err());
+        assert!(args(&["--mode", "guided"]).is_err());
+        assert!(args(&["--mode", "dense"]).is_err());
         assert!(args(&["--size", "1440"]).is_err());
         assert!(args(&["--view", "999-nope"]).is_err());
         assert!(args(&["--screenshot", "/tmp/x.jpg"]).is_err());

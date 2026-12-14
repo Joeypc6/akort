@@ -105,6 +105,9 @@ async fn main() -> ExitCode {
         daemon.shutdown();
         return ExitCode::FAILURE;
     }
+    tracing::info!(
+        "no agent execution adapter configured; Steer and RestartAgent outbox intents remain durably pending until an execution adapter attaches"
+    );
     println!(
         "akortd ready environment={} epoch={} listen={bound}",
         daemon.environment_id(),

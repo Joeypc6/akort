@@ -3,9 +3,11 @@
 
 use akort_proto::v1;
 use akort_proto::v1::{
-    AccountDrainPolicy, AccountHealth, AccountLifecycleStatus as Status, AgentState, ErrorClass,
-    FailbackPolicy, IssueCode, RecoveryOutcomeStatus, RouteEventKind, RouteExecutionMode,
+    AccountDrainPolicy, AccountHealth, AccountLifecycleStatus as Status, AgentState, CacheImpact,
+    ContextPolicy, ErrorClass, FailbackPolicy, HandoffReason, IssueCode, RecoveryOutcomeStatus,
+    RouteApplyTiming, RouteEventKind, RouteExecutionMode,
 };
+use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
 use crate::clock::{digest_hex, from_ts, ts};
@@ -15,7 +17,8 @@ use crate::mission::{
     revision, set_agent_state, target,
 };
 use crate::state::{
-    AccountMeta, AgentMeta, DaemonState, account_health, account_status, agent_state, ref_id,
+    AccountMeta, AgentMeta, DaemonState, PendingRouteSwitch, account_health, account_status,
+    agent_state, ref_id,
 };
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -78,13 +81,28 @@ fn now_ms(tx: &Tx) -> i64 {
     tx.now.timestamp_millis()
 }
 
-/// Only healthy ACTIVE accounts admit new pins, subject to AIMD and slot capacity.
+fn account_health_admits(account: &v1::Account) -> bool {
+    matches!(
+        account_health(account),
+        Some(AccountHealth::Healthy | AccountHealth::Unknown)
+    )
+}
+
+fn account_health_rank(account: &v1::Account) -> u8 {
+    match account_health(account) {
+        Some(AccountHealth::Healthy) => 0,
+        Some(AccountHealth::Unknown) => 1,
+        _ => 2,
+    }
+}
+
+/// Only ACTIVE accounts with healthy or unverified health admit new pins, subject to AIMD and slot capacity.
 pub fn account_admits(state: &DaemonState, account_key: &str, now_ms: i64) -> bool {
     let Some(account) = state.get::<v1::Account>(account_key) else {
         return false;
     };
     if account_status(account) != Some(Status::AccountStatusActive)
-        || account_health(account) != Some(AccountHealth::Healthy)
+        || !account_health_admits(account)
     {
         return false;
     }
@@ -119,28 +137,30 @@ fn pin_count(state: &DaemonState, account_key: &str) -> usize {
         .count()
 }
 
-/// Eligible accounts of a pool ranked by unreserved headroom, workload, then stable key.
+/// Eligible accounts of a pool ranked by verified health, unreserved headroom, workload, then stable key.
 pub fn ranked_accounts(state: &DaemonState, pool_key: &str, now_ms: i64) -> Vec<String> {
-    let mut eligible: Vec<(String, f64, usize)> = state
+    let mut eligible: Vec<(String, u8, f64, usize)> = state
         .internal
         .accounts
         .iter()
         .filter(|(key, meta)| meta.pool_key == pool_key && account_admits(state, key, now_ms))
         .map(|(key, _)| {
+            let health_rank = state.get::<v1::Account>(key).map_or(2, account_health_rank);
             (
                 key.clone(),
+                health_rank,
                 used_fraction(state, key),
                 pin_count(state, key),
             )
         })
         .collect();
     eligible.sort_by(|a, b| {
-        a.1.partial_cmp(&b.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.2.cmp(&b.2))
+        a.1.cmp(&b.1)
+            .then_with(|| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then(a.3.cmp(&b.3))
             .then(a.0.cmp(&b.0))
     });
-    eligible.into_iter().map(|(key, _, _)| key).collect()
+    eligible.into_iter().map(|(key, _, _, _)| key).collect()
 }
 
 /// `LOCAL_EXECUTION` keeps inference on the execution host; remote inference must name another host.
@@ -261,6 +281,68 @@ fn new_route_event(
     tx.put(event);
 }
 
+pub(crate) fn emit_handoff_transcript(
+    tx: &mut Tx,
+    agent_id: &str,
+    from_pin: Option<&v1::Pin>,
+    to_pin: &v1::Pin,
+    reason: HandoffReason,
+    context_policy: ContextPolicy,
+) {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return;
+    };
+    let from_route = from_pin.and_then(|pin| pin.route.as_ref());
+    let to_route = to_pin.route.as_ref();
+    let same_harness_and_model = match (from_route, to_route) {
+        (Some(a), Some(b)) => a.harness_key == b.harness_key && a.model_key == b.model_key,
+        _ => false,
+    };
+    let same_account = from_pin.is_some_and(|pin| pin.account_key == to_pin.account_key);
+    let cache_impact = match context_policy {
+        ContextPolicy::Fresh => CacheImpact::Cold,
+        _ if !same_harness_and_model => CacheImpact::Cold,
+        ContextPolicy::Keep if same_account => CacheImpact::Warm,
+        _ => CacheImpact::Partial,
+    };
+    let max_ordinal = tx
+        .rows::<v1::TranscriptItem>()
+        .values()
+        .filter(|item| item.thread_id == agent.thread_id)
+        .map(|item| item.ordinal)
+        .max()
+        .unwrap_or(0);
+    let turn_id = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .map(|meta| meta.turn_id.clone())
+        .unwrap_or_default();
+    let id = tx.next_id("transcript");
+    let item = v1::TranscriptItem {
+        r#ref: Some(tx.make_ref("transcript", &id, 1)),
+        thread_id: agent.thread_id,
+        turn_id,
+        wave_id: agent.wave_id.unwrap_or_default(),
+        ordinal: max_ordinal + 1,
+        occurred_at: Some(ts(tx.now)),
+        body: Some(v1::transcript_item::Body::Handoff(v1::HandoffNotice {
+            from_route: from_pin.and_then(|pin| pin.route.clone()),
+            to_route: to_pin.route.clone(),
+            reason: Some(reason as i32),
+            summary_stats: None,
+            cache_impact: Some(cache_impact as i32),
+            from_account_key: from_pin
+                .map(|pin| pin.account_key.clone())
+                .unwrap_or_default(),
+            to_account_key: to_pin.account_key.clone(),
+            context_policy: Some(context_policy as i32),
+            pin_generation: to_pin.generation,
+        })),
+    };
+    tx.put(item);
+}
+
 /// Installs the agent's single active pin at `generation`, debiting one launch from the account window.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn install_pin(
@@ -302,13 +384,359 @@ pub(crate) fn install_pin(
         bump(&mut agent.r#ref);
         tx.put(agent);
     }
+    let same_model = previous
+        .as_ref()
+        .and_then(|p| p.route.as_ref())
+        .is_some_and(|r| r.harness_key == route.harness_key && r.model_key == route.model_key);
+    let auto_policy = if same_model {
+        ContextPolicy::Keep
+    } else {
+        ContextPolicy::Compact
+    };
+    match kind {
+        RouteEventKind::Rollover => {
+            let handoff_reason = match cause {
+                Some(ErrorClass::MacroQuotaExhausted) | None => HandoffReason::Quota,
+                Some(_) => HandoffReason::Outage,
+            };
+            emit_handoff_transcript(
+                tx,
+                agent_id,
+                previous.as_ref(),
+                &pin,
+                handoff_reason,
+                auto_policy,
+            );
+        }
+        RouteEventKind::Failback => {
+            emit_handoff_transcript(
+                tx,
+                agent_id,
+                previous.as_ref(),
+                &pin,
+                HandoffReason::Failback,
+                auto_policy,
+            );
+        }
+        _ => {}
+    }
     pin
+}
+
+fn resolve_route_account(
+    tx: &Tx,
+    target_route: &v1::RouteTarget,
+    target_account_key: Option<&str>,
+) -> Result<String, crate::error::Rejection> {
+    if tx
+        .get::<v1::Pool>(&target_route.pool_key)
+        .is_some_and(|pool| pool.harness_key != target_route.harness_key)
+    {
+        return Err(invalid());
+    }
+    match target_account_key.filter(|key| !key.is_empty()) {
+        Some(key) => {
+            let account = tx.get::<v1::Account>(key).ok_or_else(not_found)?;
+            let in_pool = tx
+                .internal_ref()
+                .accounts
+                .get(key)
+                .is_some_and(|meta| meta.pool_key == target_route.pool_key);
+            if !in_pool || account.harness_key != target_route.harness_key {
+                return Err(invalid());
+            }
+            if !account_admits(tx.state(), key, now_ms(tx)) {
+                return Err(issue(IssueCode::GateBlocked));
+            }
+            Ok(key.to_owned())
+        }
+        None => ranked_accounts(tx.state(), &target_route.pool_key, now_ms(tx))
+            .into_iter()
+            .find(|key| {
+                tx.get::<v1::Account>(key)
+                    .is_some_and(|a| a.harness_key == target_route.harness_key)
+            })
+            .ok_or_else(|| issue(IssueCode::GateBlocked)),
+    }
+}
+
+fn pending_route_target(tx: &Tx, agent_id: &str, pending: &PendingRouteSwitch) -> v1::Target {
+    if !pending.target_bytes.is_empty()
+        && let Ok(decoded) = v1::Target::decode(pending.target_bytes.as_slice())
+    {
+        return decoded;
+    }
+    v1::Target {
+        environment_id: tx.env.to_owned(),
+        entity_id: Some(agent_id.to_owned()),
+        ..Default::default()
+    }
+}
+
+fn settle_pending_route_completed(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: PendingRouteSwitch,
+    next: &v1::Pin,
+) {
+    if pending.command_id.is_empty() {
+        return;
+    }
+    let target = pending_route_target(tx, agent_id, &pending);
+    tx.settle_receipt(
+        pending.actor,
+        v1::Receipt {
+            client_request_id: pending.command_id,
+            target: Some(target),
+            phase: Some(v1::ReceiptPhase::Completed as i32),
+            revision: next.generation,
+            result: next.r#ref.clone(),
+            ..Default::default()
+        },
+    );
+}
+
+fn settle_pending_route_rejected(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: PendingRouteSwitch,
+    code: IssueCode,
+    current_revision: u64,
+    winner: Option<v1::Ref>,
+) {
+    if pending.command_id.is_empty() {
+        return;
+    }
+    let target = pending_route_target(tx, agent_id, &pending);
+    tx.settle_receipt(
+        pending.actor,
+        v1::Receipt {
+            client_request_id: pending.command_id,
+            target: Some(target),
+            phase: Some(v1::ReceiptPhase::Rejected as i32),
+            revision: current_revision,
+            issue: Some(v1::Issue {
+                code: Some(code as i32),
+                current_revision: (code == IssueCode::RevisionConflict).then_some(current_revision),
+                winner,
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_manual_route_switch(
+    tx: &mut Tx,
+    agent_id: &str,
+    target_route: v1::RouteTarget,
+    account_key: &str,
+    context_policy: ContextPolicy,
+    mode: RouteExecutionMode,
+    existing_pin: Option<&v1::Pin>,
+    cur_gen: u64,
+    reason: &str,
+) -> v1::Pin {
+    if let Some(lease) = existing_pin.and_then(|pin| pin.inference_slot_lease_id.clone()) {
+        crate::remote::enqueue_slot_release(tx, agent_id, &lease);
+    }
+    let next = install_pin(
+        tx,
+        agent_id,
+        target_route,
+        account_key,
+        cur_gen + 1,
+        RouteEventKind::ManualSwitch,
+        None,
+        reason,
+    );
+    if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
+        crate::remote::enqueue_slot_reservation(tx, agent_id, &next);
+    }
+    emit_handoff_transcript(
+        tx,
+        agent_id,
+        existing_pin,
+        &next,
+        HandoffReason::Manual,
+        context_policy,
+    );
+    let superseded = tx.internal().agents.get_mut(agent_id).and_then(|meta| {
+        meta.failback_pending = false;
+        meta.pending_route.take()
+    });
+    if let Some(pending) = superseded {
+        settle_pending_route_rejected(
+            tx,
+            agent_id,
+            pending,
+            IssueCode::RevisionConflict,
+            next.generation,
+            next.r#ref.clone(),
+        );
+    }
+    next
+}
+
+pub(crate) fn pin_initial_route(
+    tx: &mut Tx,
+    agent_id: &str,
+    route: &v1::RouteTarget,
+) -> Result<v1::Pin, crate::error::Rejection> {
+    let exec_env = tx
+        .get::<v1::Agent>(agent_id)
+        .map(|agent| agent.execution_environment_id.clone())
+        .filter(|env| !env.is_empty())
+        .unwrap_or_else(|| tx.env.to_owned());
+    if route.model_key.is_empty() {
+        return Err(invalid());
+    }
+    let mode = validate_route(route, &exec_env)?;
+    let account_key = resolve_route_account(tx, route, None)?;
+    let pin = install_pin(
+        tx,
+        agent_id,
+        route.clone(),
+        &account_key,
+        1,
+        RouteEventKind::Pinned,
+        None,
+        "initial_route",
+    );
+    if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
+        crate::remote::enqueue_slot_reservation(tx, agent_id, &pin);
+    }
+    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
+    let role_key = tx
+        .get::<v1::Agent>(agent_id)
+        .map(|agent| agent.role_key.clone())
+        .unwrap_or_default();
+    if let Some(policy) = resolve_policy(tx.state(), &mission_id, &role_key, &route.pool_key)
+        && let Some(meta) = tx.internal().agents.get_mut(agent_id)
+    {
+        meta.policy_id = Some(policy_id(&policy));
+    }
+    Ok(pin)
+}
+
+pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -> Decision {
+    let agent = tx
+        .get::<v1::Agent>(&request.agent_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let target_route = request.target_route.clone().ok_or_else(invalid)?;
+    let exec_env = if agent.execution_environment_id.is_empty() {
+        tx.env.to_owned()
+    } else {
+        agent.execution_environment_id.clone()
+    };
+    if target_route.model_key.is_empty() {
+        return Err(invalid());
+    }
+    let mode = validate_route(&target_route, &exec_env)?;
+    let context_policy: ContextPolicy = enum_field("context_policy", request.context_policy)?;
+    let apply_timing: RouteApplyTiming = enum_field("apply_timing", request.apply_timing)?;
+    let existing_pin = tx.get::<v1::Pin>(&request.agent_id).cloned();
+    let cur_gen = existing_pin.as_ref().map_or(0, |pin| pin.generation);
+    if request.expected_generation != cur_gen {
+        let mut rejection = revision_conflict(cur_gen);
+        if let Some(winner) = existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()) {
+            rejection = rejection.with_winner(winner);
+        }
+        return Err(rejection);
+    }
+    let account_key =
+        resolve_route_account(tx, &target_route, request.target_account_key.as_deref())?;
+    let turn_settled = tx
+        .internal_ref()
+        .agents
+        .get(&request.agent_id)
+        .is_some_and(|meta| meta.turn_settled);
+    let mid_turn = agent_state(&agent) == Some(AgentState::Running) && !turn_settled;
+    match apply_timing {
+        RouteApplyTiming::NextTurn if mid_turn => {
+            let command_id = tx
+                .request_id
+                .map(str::to_owned)
+                .or_else(|| request.meta.as_ref().map(|m| m.client_request_id.clone()))
+                .unwrap_or_default();
+            let target_bytes = request
+                .meta
+                .as_ref()
+                .and_then(|m| m.target.as_ref())
+                .map(Message::encode_to_vec)
+                .unwrap_or_default();
+            let actor = tx.actor.to_owned();
+            let replaced = tx
+                .internal()
+                .agents
+                .entry(request.agent_id.clone())
+                .or_default()
+                .pending_route
+                .replace(PendingRouteSwitch {
+                    route_bytes: target_route.encode_to_vec(),
+                    account_key: request.target_account_key.clone(),
+                    context_policy: context_policy as i32,
+                    requested_generation: cur_gen,
+                    command_id,
+                    actor,
+                    target_bytes,
+                });
+            if let Some(previous) = replaced {
+                settle_pending_route_rejected(
+                    tx,
+                    &request.agent_id,
+                    previous,
+                    IssueCode::RevisionConflict,
+                    cur_gen,
+                    existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
+                );
+            }
+            Ok(Accepted::intent(
+                cur_gen,
+                existing_pin.and_then(|pin| pin.r#ref),
+            ))
+        }
+        RouteApplyTiming::Immediate if !turn_reconciled(tx, &request.agent_id)? => {
+            Err(issue(IssueCode::OwnershipUncertain))
+        }
+        RouteApplyTiming::NextTurn | RouteApplyTiming::Immediate => {
+            let next = apply_manual_route_switch(
+                tx,
+                &request.agent_id,
+                target_route,
+                &account_key,
+                context_policy,
+                mode,
+                existing_pin.as_ref(),
+                cur_gen,
+                "manual_switch",
+            );
+            Ok(Accepted::completed(next.generation, next.r#ref))
+        }
+    }
 }
 
 pub(crate) fn release_pin(tx: &mut Tx, agent_id: &str, kind: RouteEventKind, reason: &str) {
     let Some(pin) = tx.remove::<v1::Pin>(agent_id) else {
         return;
     };
+    if let Some(pending) = tx
+        .internal()
+        .agents
+        .get_mut(agent_id)
+        .and_then(|meta| meta.pending_route.take())
+    {
+        settle_pending_route_rejected(
+            tx,
+            agent_id,
+            pending,
+            IssueCode::GateBlocked,
+            pin.generation,
+            None,
+        );
+    }
     new_route_event(
         tx,
         agent_id,
@@ -465,7 +893,23 @@ fn turn_safe(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
 
 pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     let target = target(&request.meta)?.clone();
-    let mission_id = required(target.mission_id.as_ref())?;
+    let mut parent = tx
+        .get::<v1::Agent>(&request.parent_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let parent_mission = mission_of_agent(tx.state(), &request.parent_id).ok_or_else(not_found)?;
+    let mission_id = match target.mission_id.as_deref().filter(|id| !id.is_empty()) {
+        Some(explicit) => {
+            if tx.get::<v1::Mission>(explicit).is_none() {
+                return Err(not_found());
+            }
+            if explicit != parent_mission {
+                return Err(invalid());
+            }
+            explicit.to_owned()
+        }
+        None => parent_mission,
+    };
     let mission = tx
         .get::<v1::Mission>(&mission_id)
         .cloned()
@@ -489,14 +933,8 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         .stages_ref
         .clone()
         .filter(|r| !r.id.is_empty())
-        .ok_or_else(invalid)?;
-    let mut parent = tx
-        .get::<v1::Agent>(&request.parent_id)
-        .cloned()
-        .ok_or_else(not_found)?;
-    if mission_of_agent(tx.state(), &request.parent_id).as_deref() != Some(mission_id.as_str()) {
-        return Err(invalid());
-    }
+        .or_else(|| parent.stage_ref.clone())
+        .unwrap_or_else(|| tx.make_ref("stages", "guided", 1));
     if let Some(wave_id) = &request.wave_id
         && tx.get::<v1::Wave>(wave_id).is_none()
     {
@@ -505,7 +943,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     let pool_hint = request
         .route_ref
         .as_ref()
-        .filter(|r| r.kind == "pools")
+        .filter(|r| matches!(r.kind.as_str(), "pool" | "pools"))
         .map(|r| r.id.clone())
         .unwrap_or_default();
     let policy = resolve_policy(tx.state(), &mission_id, &request.role_key, &pool_hint);
@@ -542,16 +980,30 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             .get::<v1::Pool>(&pool_hint)
             .cloned()
             .ok_or_else(not_found)?;
+        let model_key = tx
+            .rows::<v1::Model>()
+            .values()
+            .find(|m| m.harness_key == pool.harness_key)
+            .map(|m| m.model_key.clone())
+            .unwrap_or_default();
         let route = v1::RouteTarget {
             environment_id: exec_env.clone(),
             harness_key: pool.harness_key.clone(),
-            model_key: String::new(),
+            model_key,
             pool_key: pool_hint.clone(),
             effort_key: None,
             execution_mode: Some(RouteExecutionMode::LocalExecution as i32),
         };
         if let Some(account) = ranked_accounts(tx.state(), &pool_hint, now).first() {
             chosen = Some((0, route, account.clone()));
+        }
+    } else if let Some(parent_route) = tx
+        .get::<v1::Pin>(&request.parent_id)
+        .and_then(|pin| pin.route.clone())
+    {
+        validate_route(&parent_route, &exec_env)?;
+        if let Some(account) = ranked_accounts(tx.state(), &parent_route.pool_key, now).first() {
+            chosen = Some((0, parent_route, account.clone()));
         }
     } else {
         return Err(invalid());
@@ -796,12 +1248,18 @@ pub(crate) fn report_provider_error(
                 .and_then(|meta| meta.policy_id.clone())
                 .and_then(|id| tx.get::<v1::FallbackPolicy>(&id).cloned())
                 .and_then(|policy| policy.trigger.and_then(|t| t.on_provider_outage_after_secs));
-            if let Some(secs) = threshold
-                && secs > 0
-                && now - since >= (secs as i64) * 1000
-            {
-                next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
-                clear_overlay(tx, agent_id);
+            if let Some(secs) = threshold {
+                let effective_secs = secs.clamp(
+                    akort_proto::MIN_OUTAGE_FAILOVER_SECS,
+                    akort_proto::MAX_OUTAGE_FAILOVER_SECS,
+                );
+                let threshold_ms = i64::try_from(effective_secs)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1_000);
+                if now.saturating_sub(since) >= threshold_ms {
+                    next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
+                    clear_overlay(tx, agent_id);
+                }
             }
         }
         ErrorClass::MicroRateLimit => {
@@ -875,6 +1333,25 @@ pub(crate) fn report_green(
     if account_status(&account) == Some(Status::AccountStatusCooldown) && reset_passed {
         account.status = Some(Status::AccountStatusActive as i32);
         account.resets_at = None;
+        let expired_quotas: Vec<v1::QuotaWindow> = tx
+            .rows::<v1::QuotaWindow>()
+            .values()
+            .filter(|quota| {
+                quota.account_key == account_key
+                    && quota
+                        .resets_at
+                        .as_ref()
+                        .and_then(from_ts)
+                        .is_none_or(|reset| reset <= tx.now)
+            })
+            .cloned()
+            .collect();
+        for mut quota in expired_quotas {
+            quota.used_fraction = 0.0;
+            quota.measured_at = Some(ts(tx.now));
+            bump(&mut quota.r#ref);
+            tx.put(quota);
+        }
     }
     let active_after = account_status(&account) == Some(Status::AccountStatusActive);
     let harness_key = account.harness_key.clone();
@@ -999,7 +1476,8 @@ pub(crate) fn turn_boundary(
         .get(agent_id)
         .cloned()
         .ok_or_else(not_found)?;
-    let generation = tx.get::<v1::Pin>(agent_id).map(|pin| pin.generation);
+    let existing_pin = tx.get::<v1::Pin>(agent_id).cloned();
+    let generation = existing_pin.as_ref().map(|pin| pin.generation);
     if turn_id.is_empty()
         || meta.turn_id != turn_id
         || turn_generation == 0
@@ -1015,6 +1493,64 @@ pub(crate) fn turn_boundary(
         && let Some(meta) = tx.internal().agents.get_mut(agent_id)
     {
         meta.turn_settled = true;
+    }
+    let pending_route = tx
+        .internal()
+        .agents
+        .get_mut(agent_id)
+        .and_then(|meta| meta.pending_route.take());
+    if let Some(pending) = pending_route {
+        if pending.requested_generation != pin_generation {
+            settle_pending_route_rejected(
+                tx,
+                agent_id,
+                pending,
+                IssueCode::RevisionConflict,
+                pin_generation,
+                existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
+            );
+        } else {
+            let exec_env = tx
+                .get::<v1::Agent>(agent_id)
+                .map(|agent| agent.execution_environment_id.clone())
+                .filter(|env| !env.is_empty())
+                .unwrap_or_else(|| tx.env.to_owned());
+            let resolved = v1::RouteTarget::decode(pending.route_bytes.as_slice())
+                .ok()
+                .filter(|route| !route.model_key.is_empty())
+                .and_then(|target_route| {
+                    let mode = validate_route(&target_route, &exec_env).ok()?;
+                    let account_key =
+                        resolve_route_account(tx, &target_route, pending.account_key.as_deref())
+                            .ok()?;
+                    Some((target_route, mode, account_key))
+                });
+            if let Some((target_route, mode, account_key)) = resolved {
+                let context_policy =
+                    ContextPolicy::try_from(pending.context_policy).unwrap_or(ContextPolicy::Keep);
+                let next = apply_manual_route_switch(
+                    tx,
+                    agent_id,
+                    target_route,
+                    &account_key,
+                    context_policy,
+                    mode,
+                    existing_pin.as_ref(),
+                    pin_generation,
+                    "manual_switch_next_turn",
+                );
+                settle_pending_route_completed(tx, agent_id, pending, &next);
+                return Ok(Some(next));
+            }
+            settle_pending_route_rejected(
+                tx,
+                agent_id,
+                pending,
+                IssueCode::GateBlocked,
+                pin_generation,
+                existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
+            );
+        }
     }
     if !meta.failback_pending {
         return Ok(None);
@@ -1070,20 +1606,43 @@ pub(crate) fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) 
         .get::<v1::Harness>(&harness_key)
         .cloned()
         .ok_or_else(not_found)?;
-    let pool_key = target(&request.meta)?
+    let requested_pool = target(&request.meta)?
         .entity_id
         .clone()
-        .filter(|pool| !pool.is_empty())
+        .filter(|pool| !pool.is_empty());
+    let pool_key = requested_pool
+        .clone()
         .unwrap_or_else(|| format!("{harness_key}-default"));
+    if let Some(pool) = tx.get::<v1::Pool>(&pool_key)
+        && pool.harness_key != harness_key
+    {
+        return Err(invalid());
+    }
     let entity = account_key;
     let mut account = match tx.get::<v1::Account>(&entity).cloned() {
         Some(existing) => {
+            if existing.harness_key != harness_key {
+                return Err(invalid());
+            }
+            if let Some(req_pool) = requested_pool.as_deref()
+                && tx
+                    .internal_ref()
+                    .accounts
+                    .get(&entity)
+                    .is_some_and(|meta| !meta.pool_key.is_empty() && meta.pool_key != req_pool)
+            {
+                return Err(invalid());
+            }
             let status = account_status(&existing);
             if !matches!(
                 status,
                 Some(Status::AccountStatusDisconnected | Status::AccountStatusActive)
             ) {
                 return Err(issue(IssueCode::GateBlocked));
+            }
+            if let Some(meta) = tx.internal().accounts.get_mut(&entity) {
+                meta.outage_since_ms = None;
+                meta.retry_after_until_ms = None;
             }
             existing
         }
@@ -1123,8 +1682,8 @@ pub(crate) fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) 
     };
     account.status = Some(Status::AccountStatusActive as i32);
     account.pending_status = None;
-    account.health = Some(AccountHealth::Healthy as i32);
-    account.measured_at = Some(ts(tx.now));
+    account.health = Some(AccountHealth::Unknown as i32);
+    account.measured_at = None;
     let rev = bump(&mut account.r#ref);
     let result = account.r#ref.clone();
     tx.put(account);
@@ -1150,13 +1709,9 @@ fn validate_fallback_entries(
         if !seen_routes.insert(route_key) {
             return Err(invalid());
         }
-        if entry
-            .trigger_override
-            .as_ref()
-            .and_then(|t| t.on_provider_outage_after_secs)
-            == Some(0)
-        {
-            return Err(invalid());
+        if let Some(trigger) = entry.trigger_override.as_ref() {
+            akort_proto::validate_outage_failover_secs(trigger.on_provider_outage_after_secs)
+                .map_err(|_| invalid())?;
         }
     }
     Ok(())
@@ -1208,13 +1763,9 @@ pub(crate) fn set_fallback_policy(tx: &mut Tx, request: &v1::SetFallbackPolicyRe
                 .unwrap_or(FailbackPolicy::FailbackNewAgentsImmediately as i32),
         ),
     )?;
-    if policy
-        .trigger
-        .as_ref()
-        .and_then(|t| t.on_provider_outage_after_secs)
-        == Some(0)
-    {
-        return Err(invalid());
+    if let Some(trigger) = policy.trigger.as_ref() {
+        akort_proto::validate_outage_failover_secs(trigger.on_provider_outage_after_secs)
+            .map_err(|_| invalid())?;
     }
     let staged_entries = match &request.entries_ref {
         Some(entries_ref) => {
@@ -1302,6 +1853,43 @@ pub(crate) fn set_fallback_chain(
     Ok(chain)
 }
 
+fn ensure_pins_turn_safe(tx: &Tx, pins: &[String]) -> Result<(), crate::error::Rejection> {
+    let mut uncertain = 0u64;
+    let mut first_uncertain = None;
+    for agent_id in pins {
+        if !turn_safe(tx, agent_id)? {
+            uncertain += 1;
+            if first_uncertain.is_none() {
+                first_uncertain = tx.get::<v1::Agent>(agent_id).and_then(|a| a.r#ref.clone());
+            }
+        }
+    }
+    if uncertain > 0 {
+        let mut rejection = issue(IssueCode::OwnershipUncertain).with_count(uncertain);
+        if let Some(winner) = first_uncertain {
+            rejection = rejection.with_winner(winner);
+        }
+        return Err(rejection);
+    }
+    Ok(())
+}
+
+fn force_migrate_pins(tx: &mut Tx, pins: Vec<String>, reason: &str) {
+    for agent_id in pins {
+        if rollover(tx, &agent_id, None, reason)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            set_agent_state(tx, &agent_id, AgentState::Stopped);
+            release_pin(tx, &agent_id, RouteEventKind::Stopped, reason);
+        }
+        if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
+            refresh_mission(tx, &mission_id);
+        }
+    }
+}
+
 pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequest) -> Decision {
     let wanted: Status = enum_field("status", request.status)?;
     let drain: AccountDrainPolicy = enum_field("drain_policy", request.drain_policy)?;
@@ -1318,16 +1906,34 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
         .filter(|pin| pin.account_key == entity)
         .map(|pin| pin.agent_id.clone())
         .collect();
-    let healthy = account_health(&account) == Some(AccountHealth::Healthy);
+    let healthy = account_health_admits(&account);
     match (current, wanted) {
         (Status::AccountStatusDisconnected, _) => return Err(issue(IssueCode::GateBlocked)),
         (
-            Status::AccountStatusActive | Status::AccountStatusCooldown,
+            Status::AccountStatusActive
+            | Status::AccountStatusCooldown
+            | Status::AccountStatusDraining,
             Status::AccountStatusDraining,
-        ) => {
-            account.status = Some(Status::AccountStatusDraining as i32);
-            account.pending_status = None;
-        }
+        ) => match drain {
+            AccountDrainPolicy::AccountDrainKeepPins => {
+                if current == Status::AccountStatusDraining {
+                    return Err(issue(IssueCode::GateBlocked));
+                }
+                account.status = Some(Status::AccountStatusDraining as i32);
+                account.pending_status = None;
+            }
+            AccountDrainPolicy::AccountDrainForceMigratePins => {
+                ensure_pins_turn_safe(tx, &pins)?;
+                account.status = Some(Status::AccountStatusDraining as i32);
+                account.pending_status = None;
+                let rev = bump(&mut account.r#ref);
+                let result = account.r#ref.clone();
+                tx.put(account);
+                let reason = format!("force_drain:{}", tx.request_id.unwrap_or_default());
+                force_migrate_pins(tx, pins, &reason);
+                return Ok(Accepted::completed(rev, result));
+            }
+        },
         (
             Status::AccountStatusDraining | Status::AccountStatusDisabled,
             Status::AccountStatusActive,
@@ -1359,42 +1965,13 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
                 }
             }
             AccountDrainPolicy::AccountDrainForceMigratePins => {
-                let mut uncertain = 0u64;
-                let mut first_uncertain = None;
-                for agent_id in &pins {
-                    if !turn_safe(tx, agent_id)? {
-                        uncertain += 1;
-                        if first_uncertain.is_none() {
-                            first_uncertain =
-                                tx.get::<v1::Agent>(agent_id).and_then(|a| a.r#ref.clone());
-                        }
-                    }
-                }
-                if uncertain > 0 {
-                    let mut rejection = issue(IssueCode::OwnershipUncertain).with_count(uncertain);
-                    if let Some(winner) = first_uncertain {
-                        rejection = rejection.with_winner(winner);
-                    }
-                    return Err(rejection);
-                }
+                ensure_pins_turn_safe(tx, &pins)?;
                 account.status = Some(Status::AccountStatusDraining as i32);
                 account.pending_status = Some(Status::AccountStatusDisconnected as i32);
                 let rev = bump(&mut account.r#ref);
                 tx.put(account);
                 let reason = format!("force_disconnect:{}", tx.request_id.unwrap_or_default());
-                for agent_id in pins {
-                    if rollover(tx, &agent_id, None, &reason)
-                        .ok()
-                        .flatten()
-                        .is_none()
-                    {
-                        set_agent_state(tx, &agent_id, AgentState::Stopped);
-                        release_pin(tx, &agent_id, RouteEventKind::Stopped, &reason);
-                    }
-                    if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
-                        refresh_mission(tx, &mission_id);
-                    }
-                }
+                force_migrate_pins(tx, pins, &reason);
                 complete_pending_disconnect(tx, &entity)?;
                 let final_rev = tx
                     .get::<v1::Account>(&entity)

@@ -46,7 +46,7 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_BACKEND);
         }
     };
-    let backend = match rt.block_on(open_backend(args.backend.clone())) {
+    let backend = match rt.block_on(open_backend(args.backend.clone(), args.dev)) {
         Ok(backend) => backend,
         Err(message) => {
             eprintln!("backend unavailable: {message}");
@@ -63,12 +63,38 @@ struct Backend {
     mission_id: String,
 }
 
+fn backend_label(mode: &BackendMode, dev: bool) -> String {
+    if dev {
+        return match mode {
+            BackendMode::Shadow => "Shadow".to_owned(),
+            BackendMode::Grpc { endpoint } => format!("gRPC · {endpoint}"),
+        };
+    }
+    match mode {
+        BackendMode::Shadow => "Local".to_owned(),
+        BackendMode::Grpc { endpoint } => {
+            let trimmed = endpoint
+                .strip_prefix("grpc://")
+                .or_else(|| endpoint.strip_prefix("http://"))
+                .or_else(|| endpoint.strip_prefix("https://"))
+                .unwrap_or(endpoint)
+                .trim_end_matches('/');
+            let host = trimmed
+                .strip_prefix('[')
+                .and_then(|rest| rest.split_once(']').map(|(h, _)| h))
+                .unwrap_or_else(|| trimmed.split(':').next().unwrap_or(trimmed));
+            if host.is_empty() || matches!(host, "127.0.0.1" | "localhost" | "::1") {
+                "Local".to_owned()
+            } else {
+                host.to_owned()
+            }
+        }
+    }
+}
+
 /// Connects the chosen backend and bootstraps the store; an unreachable endpoint never falls back to Shadow.
-async fn open_backend(mode: BackendMode) -> Result<Backend, String> {
-    let label = match &mode {
-        BackendMode::Shadow => "Shadow".to_owned(),
-        BackendMode::Grpc { endpoint } => format!("gRPC · {endpoint}"),
-    };
+async fn open_backend(mode: BackendMode, dev: bool) -> Result<Backend, String> {
+    let label = backend_label(&mode, dev);
     let connected = connect(mode).await.map_err(|e| e.to_string())?;
     let probe = connected
         .client
@@ -124,17 +150,20 @@ fn run_app(args: cli::Args, rt: Arc<tokio::runtime::Runtime>, backend: Backend) 
                 return;
             }
             akort_gpui::views::shortcuts::register_keybindings(cx);
+            if args.screenshot.is_some() {
+                cx.set_reduce_motion(true);
+            }
             let Backend {
                 store,
                 shadow,
                 label,
                 mission_id,
             } = backend;
-            let density = args.density;
+            let dev_mode = args.dev;
             let view = args.view.clone();
             let session = cx.new(|cx| {
                 let mut session =
-                    DesktopSession::new(rt, store, shadow, label, mission_id, density, cx);
+                    DesktopSession::new(rt, store, shadow, label, mission_id, dev_mode, cx);
                 if let Some(view) = view.as_deref() {
                     session
                         .apply_initial_view(view)
@@ -219,6 +248,39 @@ mod tests {
             at: Some(v1::Cursor::default()),
         };
         assert_eq!(serving_environment_id(&response), None);
+    }
+
+    #[test]
+    fn backend_label_hides_internal_jargon_unless_dev_mode() {
+        assert_eq!(backend_label(&BackendMode::Shadow, false), "Local");
+        assert_eq!(backend_label(&BackendMode::Shadow, true), "Shadow");
+        assert_eq!(
+            backend_label(
+                &BackendMode::Grpc {
+                    endpoint: "grpc://127.0.0.1:50051".to_owned()
+                },
+                false
+            ),
+            "Local"
+        );
+        assert_eq!(
+            backend_label(
+                &BackendMode::Grpc {
+                    endpoint: "grpc://mac-studio.tailnet:50051".to_owned()
+                },
+                false
+            ),
+            "mac-studio.tailnet"
+        );
+        assert_eq!(
+            backend_label(
+                &BackendMode::Grpc {
+                    endpoint: "grpc://127.0.0.1:50051".to_owned()
+                },
+                true
+            ),
+            "gRPC · grpc://127.0.0.1:50051"
+        );
     }
 
     #[test]

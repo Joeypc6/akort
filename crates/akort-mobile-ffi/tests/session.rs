@@ -321,12 +321,18 @@ fn uniffi_connect_constructor_and_typed_actions() {
         None,
     )
     .unwrap();
-    session
+    let initial = session
         .wait_until(
             |s| s.connection == MobileConnectionState::Live && !s.missions.is_empty(),
             TIMEOUT,
         )
         .unwrap();
+    let rev_initial = initial
+        .missions
+        .iter()
+        .find(|m| m.id == MISSION_LIVE)
+        .expect("live mission present")
+        .revision;
 
     let search = session
         .search("courier".to_owned(), 20, String::new())
@@ -343,17 +349,61 @@ fn uniffi_connect_constructor_and_typed_actions() {
         .unwrap();
     assert_eq!(answer.phase, MobileReceiptPhase::Completed);
 
+    let after_answer = session
+        .wait_until(
+            move |s| {
+                s.missions
+                    .iter()
+                    .any(|m| m.id == MISSION_LIVE && m.revision > rev_initial)
+            },
+            TIMEOUT,
+        )
+        .unwrap();
+    let rev_after_answer = after_answer
+        .missions
+        .iter()
+        .find(|m| m.id == MISSION_LIVE)
+        .unwrap()
+        .revision;
+
     let pause = session.pause_tree(MISSION_LIVE.to_owned()).unwrap();
     assert!(matches!(
         pause.phase,
         MobileReceiptPhase::Accepted | MobileReceiptPhase::Completed
     ));
 
+    let after_pause = session
+        .wait_until(
+            move |s| {
+                s.missions.iter().any(|m| {
+                    m.id == MISSION_LIVE && m.revision > rev_after_answer && m.pause_phase != "Live"
+                })
+            },
+            TIMEOUT,
+        )
+        .unwrap();
+    let rev_after_pause = after_pause
+        .missions
+        .iter()
+        .find(|m| m.id == MISSION_LIVE)
+        .unwrap()
+        .revision;
+
     let resume = session.resume_tree(MISSION_LIVE.to_owned()).unwrap();
     assert!(matches!(
         resume.phase,
         MobileReceiptPhase::Accepted | MobileReceiptPhase::Completed
     ));
+    session
+        .wait_until(
+            move |s| {
+                s.missions.iter().any(|m| {
+                    m.id == MISSION_LIVE && m.revision > rev_after_pause && m.pause_phase == "Live"
+                })
+            },
+            TIMEOUT,
+        )
+        .unwrap();
 
     session.close();
 }

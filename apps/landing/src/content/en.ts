@@ -48,7 +48,7 @@ export const COPY = {
     heading: "Compare harness capabilities",
     badge: "Example capabilities",
     summary:
-      "Akort tracks eight normalized capabilities per harness. Live capabilities depend on adapter discovery, model, account, host policy, and turn. Local models require discovery and handshake; Custom ACP requires permission review.",
+      "Akort tracks nine normalized capabilities per harness. Live capabilities depend on adapter discovery, model, account, host policy, and turn. Local models require discovery and handshake; Custom ACP requires permission review.",
     searchLabel: "Filter harnesses",
     searchPlaceholder: "Search harness or model...",
     clearFilters: "Clear filters",
@@ -64,6 +64,7 @@ export const COPY = {
       { key: "subagents", label: "Subagents" },
       { key: "effort", label: "Effort" },
       { key: "cost", label: "Cost" },
+      { key: "low_memory", label: "Low memory" },
     ] as const,
   },
   routing: {
@@ -77,6 +78,46 @@ export const COPY = {
     resetStep: "Reset scenario",
     offlineToggle: "Offline local scene",
     exitOffline: "Return to outage scene",
+    calculator: {
+      badge: "Interactive calculator · Token & cost model",
+      reset: "Reset defaults",
+      title: "1-Thread vs. Delegated Team",
+      summary:
+        "Every turn re-sends the growing prompt prefix. Splitting a long run across scoped agents keeps each thread shorter, reduces quadratic prefix growth, preserves sticky-account caches, and avoids >200k surcharge turns.",
+      turnsLabel: "Total Turns",
+      agentsLabel: "Scoped Agents",
+      growthLabel: "Context Added per Turn",
+      growthFormula: "Starts at 20k/thread · compacts to 80k above 300k",
+      singleTitle: "1-Thread",
+      singleFormula: "Σ prefix(t)",
+      teamTitle: "Delegated Team",
+      teamFormula: "Σ_agents Σ prefix(t)",
+      totalInputLabel: "Total input tokens",
+      estimatedCostLabel: "Estimated input cost",
+      cacheHitLabel: "Effective cache hit",
+      tokensLowerLabel: "fewer input tokens",
+      tokensHigherLabel: "more input tokens",
+      tokensSameLabel: "same input tokens",
+      costLowerLabel: (savedUsd: string) => `lower input cost (${savedUsd} saved)`,
+      costHigherLabel: (extraUsd: string) => `higher input cost (+${extraUsd})`,
+      costSameLabel: "same input cost ($0.00 difference)",
+      cliffHeading: "Long-context surcharge cliff (>200k)",
+      cliffBodyActive:
+        "1-Thread sends turns above 200k and pays the 2× long-context rate on those turns, while every scoped agent peaks at or under 200k on 1× base rates.",
+      cliffBodyBoth:
+        "Both modes send turns above 200k and pay the 2× long-context rate on those turns. Add more scoped agents or lower per-turn context growth to keep team threads at or under 200k.",
+      cliffBodyIdle:
+        "Both modes peak at or under 200k context, so neither triggers the 2× long-context surcharge cliff.",
+      bustHeading: "Compaction cache busts (>300k)",
+      bustBodyActive:
+        "1-Thread crosses the 300k compaction ceiling, rewriting its prefix to 80k and invalidating prompt caches. Each scoped agent stays under 300k with zero compaction busts and warm sticky-account caches.",
+      bustBodyBoth:
+        "Both 1-Thread and Delegated Team cross the 300k compaction ceiling and incur compaction cache busts, though scoped agents reset less often. Add more agents or lower per-turn growth to eliminate team busts.",
+      bustBodyIdle:
+        "Neither mode reaches the 300k compaction ceiling; after each thread’s cold first turn, both retain warm prompt caches.",
+      disclosure:
+        "Model: turn-by-turn prefix growth (20k base + Δ/turn per thread; compacts to 80k above 300k, busting prompt cache). Rates: $3.00/MTok uncached, $0.30/MTok cached read, 90% warm cache hit after turn 1, 2× surcharge on turns >200k.",
+    },
   },
   architecture: {
     heading: "Your machines run the work",

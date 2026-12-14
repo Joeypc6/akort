@@ -240,7 +240,15 @@ impl Render for PopoutView {
         let body = self.session.update(cx, |session, cx| {
             let chrome =
                 render_popout_chrome(session, &key, agent_target.as_ref(), &local, &layout, cx);
-            let surface = render_surface(session, &key, agent_target.as_ref(), &layout, &local, cx);
+            let surface = render_surface(
+                session,
+                &key,
+                agent_target.as_ref(),
+                Some(window_id),
+                &layout,
+                &local,
+                cx,
+            );
             let overlay = overlays::render_overlays_for_window(
                 session,
                 &layout,
@@ -325,7 +333,9 @@ fn return_to_main(
     } else {
         None
     };
-    session.select_mission(key.mission_id.clone(), cx);
+    if key.mission_id != session.active_mission_id {
+        session.select_mission(key.mission_id.clone(), cx);
+    }
     match key.surface {
         PopoutSurface::Tree => session.set_tab(PanelTab::Tree, cx),
         PopoutSurface::Grid => session.set_tab(PanelTab::Grid, cx),
@@ -440,6 +450,7 @@ fn render_surface(
     session: &mut DesktopSession,
     key: &WindowKey,
     agent_target: Option<&AgentTarget>,
+    window_id: Option<gpui::WindowId>,
     layout: &LayoutRects,
     local: &Entity<PopoutLocalState>,
     cx: &mut Context<DesktopSession>,
@@ -460,7 +471,14 @@ fn render_surface(
                     agent_id: key.target_id.clone(),
                     thread_id: String::new(),
                 });
-            agent_chat::render_agent_chat(session, &target, AgentPresentation::Detached, layout, cx)
+            agent_chat::render_agent_chat_for_window(
+                session,
+                &target,
+                AgentPresentation::Detached,
+                window_id,
+                layout,
+                cx,
+            )
         }
         PopoutSurface::Grid => grid::render_grid_for_mission(session, &key.mission_id, layout, cx),
         PopoutSurface::Plan => plan::render_plan(session, layout, cx),
@@ -656,7 +674,6 @@ mod tests {
         use gpui::{Modifiers, MouseButton, VisualContext as _, point, size};
 
         use crate::perf::layout_tree;
-        use crate::session::DensityMode;
         use crate::views::tree::{build_topology, effective_camera, metrics_for_layout};
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
@@ -672,15 +689,7 @@ mod tests {
             (store, connected.shadow, mission_id)
         });
         let session = cx.new(|cx| {
-            DesktopSession::new(
-                rt,
-                store,
-                shadow,
-                "shadow",
-                mission_id.clone(),
-                DensityMode::Dense,
-                cx,
-            )
+            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
         });
         let key = WindowKey::tree(mission_id);
         let (popout, vcx) =
@@ -700,23 +709,10 @@ mod tests {
                 .active_mission()
                 .map(|m| m.root_id.clone())
                 .unwrap_or_default();
-            let metrics = metrics_for_layout(&layout, s.density);
-            let topo = build_topology(
-                &s.snapshot.agents,
-                &root_id,
-                None,
-                false,
-                None,
-                layout.mode,
-                s.density,
-            );
+            let metrics = metrics_for_layout(&layout);
+            let topo = build_topology(&s.snapshot.agents, &root_id, None, false, None, layout.mode);
             let tree_layout = layout_tree(&topo.nodes, metrics);
-            let camera = effective_camera(
-                &TreeViewState::default(),
-                &layout,
-                s.density,
-                tree_layout.world,
-            );
+            let camera = effective_camera(&TreeViewState::default(), &layout, tree_layout.world);
             let card = tree_layout
                 .card(AGENT_PR_WATCH)
                 .expect("PR watch card visible");
@@ -747,14 +743,14 @@ mod tests {
             assert_eq!(s.context_menu.as_ref().map(|m| m.selected_index), Some(0));
         });
 
-        // Up wraps 0 -> 8, Down wraps 8 -> 0, and Escape dismisses the menu cleanly.
+        // Up wraps 0 -> 9, Down wraps 9 -> 0, and Escape dismisses the menu cleanly.
         vcx.simulate_keystrokes("up");
         assert_eq!(
             session.read_with(&vcx, |s, _| s
                 .context_menu
                 .as_ref()
                 .map(|m| m.selected_index)),
-            Some(8)
+            Some(9)
         );
         vcx.simulate_keystrokes("down");
         assert_eq!(
@@ -790,7 +786,6 @@ mod tests {
 
         use crate::RootView;
         use crate::perf::layout_tree;
-        use crate::session::DensityMode;
         use crate::views::shortcuts::register_keybindings;
         use crate::views::tree::{build_topology, effective_camera, metrics_for_layout};
 
@@ -808,15 +803,7 @@ mod tests {
         });
         cx.update(register_keybindings);
         let session = cx.new(|cx| {
-            DesktopSession::new(
-                rt,
-                store,
-                shadow,
-                "shadow",
-                mission_id.clone(),
-                DensityMode::Dense,
-                cx,
-            )
+            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
         });
 
         let (_root, main_vcx) =
@@ -859,23 +846,12 @@ mod tests {
                     .active_mission()
                     .map(|m| m.root_id.clone())
                     .unwrap_or_default();
-                let metrics = metrics_for_layout(&layout, s.density);
-                let topo = build_topology(
-                    &s.snapshot.agents,
-                    &root_id,
-                    None,
-                    false,
-                    None,
-                    layout.mode,
-                    s.density,
-                );
+                let metrics = metrics_for_layout(&layout);
+                let topo =
+                    build_topology(&s.snapshot.agents, &root_id, None, false, None, layout.mode);
                 let tree_layout = layout_tree(&topo.nodes, metrics);
-                let camera = effective_camera(
-                    &TreeViewState::default(),
-                    &layout,
-                    s.density,
-                    tree_layout.world,
-                );
+                let camera =
+                    effective_camera(&TreeViewState::default(), &layout, tree_layout.world);
                 let card = tree_layout.card(agent_id).expect("card visible in popout");
                 let (sx, sy) = camera.world_to_screen((card.rect.x, card.rect.y));
                 (
@@ -980,6 +956,53 @@ mod tests {
         popout_b_vcx.simulate_keystrokes("escape");
         session.read_with(&popout_b_vcx, |s, _| {
             assert!(s.context_menu.is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn return_to_main_same_mission_preserves_camera_and_selection(cx: &mut gpui::TestAppContext) {
+        use std::sync::Arc;
+
+        use akort_client::shadow::atlas::AGENT_MAP_VIEW;
+
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let scope = DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-popout-return-test".to_owned(),
+            };
+            let store = AkortStore::new(connected.client.clone(), scope);
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+        let session = cx.new(|cx| {
+            DesktopSession::new(rt, store, shadow, "shadow", mission_id.clone(), false, cx)
+        });
+        session.update(cx, |s, _| {
+            s.tree_zoom = 1.42;
+            s.tree_pan = (120.0, -45.0);
+            s.tree_camera_custom = true;
+            s.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+        });
+        let key = WindowKey::tree(mission_id);
+        let (popout, vcx) = cx.add_window_view(|window, cx| {
+            PopoutView::new(session.clone(), key.clone(), window, cx)
+        });
+        let mut vcx = vcx.clone();
+        let local = popout.read_with(&vcx, |view, _| view.local_state().clone());
+        vcx.update(|window, cx| {
+            session.update(cx, |s, cx| {
+                return_to_main(s, &key, None, &local, window, cx);
+            });
+        });
+
+        session.read_with(cx, |s, _| {
+            assert_eq!(s.tree_zoom, 1.42);
+            assert_eq!(s.tree_pan, (120.0, -45.0));
+            assert!(s.tree_camera_custom);
+            assert_eq!(s.selected_agent_id.as_deref(), Some(AGENT_MAP_VIEW));
         });
     }
 }

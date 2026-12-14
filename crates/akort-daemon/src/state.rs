@@ -91,14 +91,15 @@ tables! {
     tree_milestones: v1::Milestone => "tree_milestones", |v| ref_id(&v.r#ref);
     watchers: v1::Watcher => "watchers", |v| ref_id(&v.r#ref);
     plan_nodes: v1::PlanNode => "plan_nodes", |v| v.id.clone(), change PlanNode;
-    edges: v1::Edge => "edges", |v| ref_id(&v.r#ref);
+    edges: v1::Edge => "edges", |v| ref_id(&v.r#ref), change Edge;
     findings: v1::Finding => "findings", |v| ref_id(&v.r#ref), change Finding;
     milestones: v1::MilestoneSummary => "milestones", |v| ref_id(&v.r#ref);
     file_locks: v1::FileLock => "file_locks", |v| ref_id(&v.r#ref);
     landing_stages: v1::LandingStage => "landing_stages", |v| ref_id(&v.r#ref);
     structural_changes: v1::StructuralChange => "structural_changes", |v| ref_id(&v.r#ref);
-    prs: v1::PullRequest => "prs", |v| ref_id(&v.r#ref);
+    prs: v1::PullRequest => "prs", |v| ref_id(&v.r#ref), change PullRequest;
     pr_checks: v1::PrCheck => "pr_checks", |v| ref_id(&v.r#ref);
+    review_threads: v1::ReviewThread => "review_threads", |v| ref_id(&v.r#ref);
     harnesses: v1::Harness => "harnesses", |v| v.harness_key.clone();
     models: v1::Model => "models", |v| ref_id(&v.r#ref);
     pools: v1::Pool => "pools", |v| v.pool_key.clone();
@@ -109,10 +110,11 @@ tables! {
     fallback_entries: v1::FallbackEntry => "fallback_entries", |v| ref_id(&v.r#ref);
     capabilities: CapabilityRow => "capabilities", |v| v.key.clone();
     roles: v1::Role => "roles", |v| v.role_key.clone();
-    quotas: v1::QuotaWindow => "quotas", |v| ref_id(&v.r#ref);
+    mcp_servers: v1::McpServer => "mcp_servers", |v| v.server_key.clone();
+    quotas: v1::QuotaWindow => "quotas", |v| ref_id(&v.r#ref), change QuotaWindow;
     usage: v1::UsageSample => "usage", |v| ref_id(&v.r#ref);
     environments: v1::Environment => "environments", |v| ref_id(&v.r#ref), change Environment;
-    routes: v1::ConnectionRoute => "routes", |v| ref_id(&v.r#ref);
+    routes: v1::ConnectionRoute => "routes", |v| ref_id(&v.r#ref), change ConnectionRoute;
     devices: v1::Device => "devices", |v| ref_id(&v.r#ref);
     leases: v1::Lease => "leases", |v| ref_id(&v.r#ref);
     waiters: v1::Waiter => "waiters", |v| ref_id(&v.r#ref);
@@ -125,6 +127,20 @@ tables! {
 
 fn default_turn_generation() -> u64 {
     1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRouteSwitch {
+    pub route_bytes: Vec<u8>,
+    pub account_key: Option<String>,
+    pub context_policy: i32,
+    pub requested_generation: u64,
+    #[serde(default)]
+    pub command_id: String,
+    #[serde(default)]
+    pub actor: String,
+    #[serde(default)]
+    pub target_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +160,8 @@ pub struct AgentMeta {
     /// True only once `turn_boundary` affirmatively recorded the end of `turn_id`.
     #[serde(default)]
     pub turn_settled: bool,
+    #[serde(default)]
+    pub pending_route: Option<PendingRouteSwitch>,
 }
 
 impl Default for AgentMeta {
@@ -160,6 +178,7 @@ impl Default for AgentMeta {
             reconnect_attempts: 0,
             ordinal: 0,
             turn_settled: false,
+            pending_route: None,
         }
     }
 }
@@ -175,6 +194,8 @@ pub struct Attestation {
 pub struct NodeMeta {
     pub mission_id: String,
     pub done: bool,
+    #[serde(default)]
+    pub running: bool,
     pub repo_id: String,
     pub attestation: Option<Attestation>,
 }
@@ -244,6 +265,9 @@ pub struct InternalState {
     /// Handoff ID to the destination acknowledgment of one exact preparation.
     #[serde(default)]
     pub transfer_acknowledgments: BTreeMap<String, TransferAck>,
+    /// Claimed agent outbox intents fenced as uncertain after recovery reconciliation.
+    #[serde(default)]
+    pub uncertain_outbox_intents: BTreeMap<String, String>,
 }
 
 /// A destination's acceptance of one preparation of a handoff; a re-prepare needs a fresh one.

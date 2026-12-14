@@ -1,6 +1,6 @@
 use prost::Message;
 
-use super::world::{FallbackState, World, bump, ref_id, ts};
+use super::world::{AccountRec, FallbackState, PendingRouteSwitch, World, bump, ref_id, ts};
 use super::{Committed, Outcome, Rejection, Shared, check_revision, issue, revision_conflict};
 use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
@@ -46,16 +46,87 @@ impl MoveCause {
             Self::ForcedDrain => "forced_drain",
         }
     }
+
+    fn handoff_reason(self) -> v1::HandoffReason {
+        match self {
+            Self::MacroQuota | Self::ForcedDrain => v1::HandoffReason::Quota,
+            Self::SustainedOutage | Self::ModelError => v1::HandoffReason::Outage,
+        }
+    }
+}
+
+fn account_health_admits(account: &v1::Account) -> bool {
+    matches!(
+        account
+            .health
+            .and_then(|h| v1::AccountHealth::try_from(h).ok()),
+        Some(v1::AccountHealth::Healthy | v1::AccountHealth::Unknown)
+    )
+}
+
+fn account_health_rank(account: &v1::Account) -> u8 {
+    match account
+        .health
+        .and_then(|h| v1::AccountHealth::try_from(h).ok())
+    {
+        Some(v1::AccountHealth::Healthy) => 0,
+        Some(v1::AccountHealth::Unknown) => 1,
+        _ => 2,
+    }
 }
 
 impl World {
     fn account_eligible(&self, key: &str) -> bool {
         self.accounts.get(key).is_some_and(|a| {
+            let slots_ok = match (a.account.slots_used, a.account.slots_total) {
+                (Some(used), Some(total)) => used < total,
+                _ => true,
+            };
             status_of(&a.account) == Some(Status::AccountStatusActive)
-                && a.account.health == Some(v1::AccountHealth::Healthy as i32)
+                && account_health_admits(&a.account)
                 && a.outage_since.is_none()
                 && !a.fatal
+                && slots_ok
         })
+    }
+
+    pub(crate) fn resolve_route_account(
+        &self,
+        target_route: &v1::RouteTarget,
+        target_account_key: Option<&str>,
+    ) -> Result<String, Rejection> {
+        if self
+            .pools
+            .get(&target_route.pool_key)
+            .is_some_and(|pool| pool.harness_key != target_route.harness_key)
+        {
+            return Err(issue(v1::IssueCode::InvalidArgument));
+        }
+        match target_account_key.filter(|k| !k.is_empty()) {
+            Some(key) => {
+                let acc = self
+                    .accounts
+                    .get(key)
+                    .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+                if acc.pool_key != target_route.pool_key
+                    || acc.account.harness_key != target_route.harness_key
+                {
+                    return Err(issue(v1::IssueCode::InvalidArgument));
+                }
+                if !self.account_eligible(key) {
+                    return Err(gate(self, "account_unavailable", key));
+                }
+                Ok(key.to_owned())
+            }
+            None => self
+                .best_account(&target_route.pool_key, &[])
+                .filter(|key| {
+                    self.accounts
+                        .get(key)
+                        .is_some_and(|a| a.account.harness_key == target_route.harness_key)
+                })
+                .ok_or_else(|| gate(self, "pool_exhausted", &target_route.pool_key)),
+        }
     }
 
     fn quota_used(&self, key: &str) -> f64 {
@@ -76,8 +147,14 @@ impl World {
             .map(|(key, _)| key)
             .collect();
         candidates.sort_by(|a, b| {
-            self.quota_used(a)
-                .total_cmp(&self.quota_used(b))
+            let rank = |key: &str| {
+                self.accounts
+                    .get(key)
+                    .map_or(2, |rec| account_health_rank(&rec.account))
+            };
+            rank(a)
+                .cmp(&rank(b))
+                .then_with(|| self.quota_used(a).total_cmp(&self.quota_used(b)))
                 .then_with(|| a.cmp(b))
         });
         candidates.first().map(|k| (*k).clone())
@@ -181,6 +258,43 @@ impl World {
         cause: Option<v1::ErrorClass>,
         reason: &str,
     ) -> Option<v1::Pin> {
+        self.repin_inner(agent_id, route, account, kind, cause, reason, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn repin_with_handoff(
+        &mut self,
+        agent_id: &str,
+        route: v1::RouteTarget,
+        account: &str,
+        kind: v1::RouteEventKind,
+        cause: Option<v1::ErrorClass>,
+        reason: &str,
+        handoff_reason: v1::HandoffReason,
+        context_policy: v1::ContextPolicy,
+    ) -> Option<v1::Pin> {
+        self.repin_inner(
+            agent_id,
+            route,
+            account,
+            kind,
+            cause,
+            reason,
+            Some((handoff_reason, context_policy)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn repin_inner(
+        &mut self,
+        agent_id: &str,
+        route: v1::RouteTarget,
+        account: &str,
+        kind: v1::RouteEventKind,
+        cause: Option<v1::ErrorClass>,
+        reason: &str,
+        handoff: Option<(v1::HandoffReason, v1::ContextPolicy)>,
+    ) -> Option<v1::Pin> {
         let old = self.pins.get(agent_id).cloned();
         let lease =
             if mode_of(&route) == Some(v1::RouteExecutionMode::RemoteInferenceLocalExecution) {
@@ -203,18 +317,20 @@ impl World {
             inference_slot_lease_id: lease,
         };
         self.pins.insert(agent_id.to_owned(), pin.clone());
+        let from_route = old.as_ref().and_then(|p| p.route.clone());
+        let from_account_key = old
+            .as_ref()
+            .map(|p| p.account_key.clone())
+            .unwrap_or_default();
         let event_id = self.next_id("route-event");
         let event = v1::RouteEvent {
             r#ref: Some(self.r("route_event", &event_id, 1)),
             agent_id: agent_id.to_owned(),
             pin_generation: generation,
             kind: Some(kind as i32),
-            from_route: old.as_ref().and_then(|p| p.route.clone()),
-            to_route: Some(route),
-            from_account_key: old
-                .as_ref()
-                .map(|p| p.account_key.clone())
-                .unwrap_or_default(),
+            from_route: from_route.clone(),
+            to_route: Some(route.clone()),
+            from_account_key: from_account_key.clone(),
             to_account_key: account.to_owned(),
             cause: cause.map(|c| c as i32),
             reason_code: reason.to_owned(),
@@ -223,6 +339,18 @@ impl World {
         self.route_history.insert(event_id, event.clone());
         self.emit(Change::Pin(pin.clone()));
         self.emit(Change::RouteEvent(event));
+        if let Some((handoff_reason, context_policy)) = handoff {
+            self.emit_handoff_transcript(
+                agent_id,
+                from_route,
+                route,
+                &from_account_key,
+                account,
+                handoff_reason,
+                context_policy,
+                generation,
+            );
+        }
         let pin_ref = pin.r#ref.clone();
         self.update_agent(agent_id, |rec| {
             rec.agent.pin_ref = pin_ref;
@@ -260,6 +388,14 @@ impl World {
         self.emit(Change::Deleted(deleted));
         self.emit(Change::RouteEvent(event));
         self.fallback.remove(agent_id);
+        if let Some(pending) = self.pending_routes.remove(agent_id) {
+            self.settle_pending_route_rejected(
+                pending,
+                v1::IssueCode::GateBlocked,
+                pin.generation,
+                None,
+            );
+        }
         self.settle_account(&pin.account_key);
     }
 
@@ -300,13 +436,15 @@ impl World {
         {
             self.remember_primary(agent_id, policy.as_deref(), &pin, state.as_ref());
             return self
-                .repin(
+                .repin_with_handoff(
                     agent_id,
                     route,
                     &account,
                     v1::RouteEventKind::Rollover,
                     cause.error_class(),
                     cause.reason(),
+                    cause.handoff_reason(),
+                    v1::ContextPolicy::Keep,
                 )
                 .is_some();
         }
@@ -341,13 +479,15 @@ impl World {
             };
             self.remember_primary(agent_id, Some(&policy), &pin, state.as_ref());
             if self
-                .repin(
+                .repin_with_handoff(
                     agent_id,
                     target,
                     &account,
                     v1::RouteEventKind::Rollover,
                     cause.error_class(),
                     cause.reason(),
+                    cause.handoff_reason(),
+                    v1::ContextPolicy::Keep,
                 )
                 .is_some()
             {
@@ -389,16 +529,134 @@ impl World {
         if !self.account_eligible(&state.primary_account) {
             return None;
         }
-        let pin = self.repin(
+        let pin = self.repin_with_handoff(
             agent_id,
             state.primary_route.clone(),
             &state.primary_account,
             v1::RouteEventKind::Failback,
             None,
             "failback",
+            v1::HandoffReason::Failback,
+            v1::ContextPolicy::Keep,
         )?;
         self.fallback.remove(agent_id);
         Some(pin)
+    }
+
+    fn settle_pending_route_completed(&mut self, pending: PendingRouteSwitch, pin: &v1::Pin) {
+        if pending.command_id.is_empty() {
+            return;
+        }
+        self.settle_receipt(v1::Receipt {
+            client_request_id: pending.command_id,
+            target: Some(pending.target),
+            phase: Some(v1::ReceiptPhase::Completed as i32),
+            revision: pin.generation,
+            result: pin.r#ref.clone(),
+            ..Default::default()
+        });
+    }
+
+    fn settle_pending_route_rejected(
+        &mut self,
+        pending: PendingRouteSwitch,
+        code: v1::IssueCode,
+        current_revision: u64,
+        winner: Option<v1::Ref>,
+    ) {
+        if pending.command_id.is_empty() {
+            return;
+        }
+        self.settle_receipt(v1::Receipt {
+            client_request_id: pending.command_id,
+            target: Some(pending.target),
+            phase: Some(v1::ReceiptPhase::Rejected as i32),
+            revision: current_revision,
+            issue: Some(v1::Issue {
+                code: Some(code as i32),
+                current_revision: (code == v1::IssueCode::RevisionConflict)
+                    .then_some(current_revision),
+                winner,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+
+    pub(crate) fn apply_pending_route(&mut self, agent_id: &str) -> bool {
+        let Some(pending) = self.pending_routes.remove(agent_id) else {
+            return false;
+        };
+        let existing_pin = self.pins.get(agent_id).cloned();
+        let cur_gen = existing_pin.as_ref().map_or(0, |p| p.generation);
+        let winner = existing_pin.and_then(|p| p.r#ref);
+        if cur_gen != pending.requested_generation {
+            self.settle_pending_route_rejected(
+                pending,
+                v1::IssueCode::RevisionConflict,
+                cur_gen,
+                winner,
+            );
+            return false;
+        }
+        if pending.route.model_key.is_empty() {
+            self.settle_pending_route_rejected(
+                pending,
+                v1::IssueCode::GateBlocked,
+                cur_gen,
+                winner,
+            );
+            return false;
+        }
+        let exec_env = self
+            .agents
+            .get(agent_id)
+            .map(|a| a.agent.execution_environment_id.clone())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| self.env_id.clone());
+        if validate_route(&pending.route, &exec_env).is_err() {
+            self.settle_pending_route_rejected(
+                pending,
+                v1::IssueCode::GateBlocked,
+                cur_gen,
+                winner,
+            );
+            return false;
+        }
+        let Ok(account) =
+            self.resolve_route_account(&pending.route, pending.account_key.as_deref())
+        else {
+            self.settle_pending_route_rejected(
+                pending,
+                v1::IssueCode::GateBlocked,
+                cur_gen,
+                winner,
+            );
+            return false;
+        };
+        let context_policy =
+            v1::ContextPolicy::try_from(pending.context_policy).unwrap_or(v1::ContextPolicy::Keep);
+        let Some(pin) = self.repin_with_handoff(
+            agent_id,
+            pending.route.clone(),
+            &account,
+            v1::RouteEventKind::ManualSwitch,
+            None,
+            "manual_switch_next_turn",
+            v1::HandoffReason::Manual,
+            context_policy,
+        ) else {
+            self.settle_pending_route_rejected(
+                pending,
+                v1::IssueCode::GateBlocked,
+                cur_gen,
+                winner,
+            );
+            return false;
+        };
+        self.fallback.remove(agent_id);
+        self.settle_pending_route_completed(pending, &pin);
+        true
     }
 
     /// The primary's green edge: apply each fallen-back agent's failback policy.
@@ -426,6 +684,7 @@ impl World {
 
     fn spawn_route(
         &self,
+        parent_id: &str,
         role: &str,
         route_ref: &Option<v1::Ref>,
     ) -> Result<(v1::RouteTarget, String), Rejection> {
@@ -434,7 +693,7 @@ impl World {
             .and_then(|id| self.policies.get(&id).cloned());
         let primary = policy.as_ref().and_then(|p| p.primary.clone());
         match route_ref {
-            Some(r) if r.kind == "account" => {
+            Some(r) if matches!(r.kind.as_str(), "account" | "accounts") => {
                 let rec = self
                     .accounts
                     .get(&r.id)
@@ -451,7 +710,7 @@ impl World {
                     .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
                 Ok((route, r.id.clone()))
             }
-            Some(r) if r.kind == "pool" => {
+            Some(r) if matches!(r.kind.as_str(), "pool" | "pools") => {
                 let account = self
                     .best_account(&r.id, &[])
                     .ok_or_else(|| gate(self, "pool_exhausted", &r.id))?;
@@ -461,7 +720,9 @@ impl World {
                 Ok((route, account))
             }
             _ => {
-                let route = primary.ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+                let route = primary
+                    .or_else(|| self.pins.get(parent_id).and_then(|p| p.route.clone()))
+                    .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
                 let account = self
                     .best_account(&route.pool_key, &[])
                     .ok_or_else(|| gate(self, "pool_exhausted", &route.pool_key))?;
@@ -514,14 +775,18 @@ fn fatal_route(world: &World, account: &str) -> Rejection {
     })
 }
 
-fn validate_route(route: &v1::RouteTarget, origin: &str) -> Result<(), Rejection> {
-    match mode_of(route) {
-        Some(v1::RouteExecutionMode::LocalExecution) if route.environment_id == origin => Ok(()),
-        Some(v1::RouteExecutionMode::RemoteInferenceLocalExecution)
-            if route.environment_id != origin =>
-        {
-            Ok(())
-        }
+pub(crate) fn validate_route(
+    route: &v1::RouteTarget,
+    origin: &str,
+) -> Result<v1::RouteExecutionMode, Rejection> {
+    let mode = mode_of(route).ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+    if route.harness_key.is_empty() || route.pool_key.is_empty() {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let same_host = route.environment_id.is_empty() || route.environment_id == origin;
+    match (mode, same_host) {
+        (v1::RouteExecutionMode::LocalExecution, true) => Ok(mode),
+        (v1::RouteExecutionMode::RemoteInferenceLocalExecution, false) => Ok(mode),
         _ => Err(issue(v1::IssueCode::InvalidArgument)),
     }
 }
@@ -537,7 +802,7 @@ impl Shared {
             if req.role_key.is_empty() {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
-            let (route, account) = w.spawn_route(&req.role_key, &req.route_ref)?;
+            let (route, account) = w.spawn_route(&req.parent_id, &req.role_key, &req.route_ref)?;
             validate_route(&route, &parent.agent.execution_environment_id)?;
             let id = w.next_id("agent");
             let ordinal = w.seq;
@@ -564,6 +829,9 @@ impl Shared {
                     ordinal,
                     current_turn: format!("turn-{id}-01"),
                     recovery_paused: false,
+                    explicit_stop: false,
+                    turn_generation: 1,
+                    turn_settled: false,
                 },
             );
             w.update_agent(&req.parent_id, |rec| rec.agent.child_count += 1);
@@ -598,6 +866,10 @@ impl Shared {
             } else {
                 policy.failback = Some(v1::FailbackPolicy::FailbackNewAgentsImmediately as i32);
             }
+            if let Some(trigger) = &policy.trigger {
+                akort_proto::validate_outage_failover_secs(trigger.on_provider_outage_after_secs)
+                    .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            }
             let origin = ctx.target.environment_id.clone();
             let primary = policy
                 .primary
@@ -617,6 +889,12 @@ impl Shared {
                 None => Vec::new(),
             };
             for entry in &entries {
+                if let Some(trigger) = &entry.trigger_override {
+                    akort_proto::validate_outage_failover_secs(
+                        trigger.on_provider_outage_after_secs,
+                    )
+                    .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+                }
                 validate_route(
                     entry
                         .route
@@ -762,6 +1040,188 @@ impl Shared {
         let key = req.idempotency_key.clone();
         self.keyed("set_account_status", &req, &key, |w, _| set_status(w, &req))
     }
+
+    pub(crate) fn connect_account(&self, req: v1::ConnectAccountRequest) -> R<v1::Receipt> {
+        self.command("connect_account", &req, req.meta.as_ref(), |w, ctx| {
+            let profile = req
+                .host_profile_ref
+                .clone()
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            let harness_key = profile.kind;
+            let account_key = profile.id;
+            if harness_key.is_empty() || account_key.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            if !w.harnesses.contains_key(&harness_key) {
+                return Err(issue(v1::IssueCode::NotFound));
+            }
+            let requested_pool = ctx.target.entity_id.clone().filter(|pool| !pool.is_empty());
+            let pool_key = requested_pool
+                .clone()
+                .unwrap_or_else(|| format!("{harness_key}-default"));
+            if let Some(pool) = w.pools.get(&pool_key)
+                && pool.harness_key != harness_key
+            {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            if let Some(existing) = w.accounts.get(&account_key) {
+                if existing.account.harness_key != harness_key {
+                    return Err(issue(v1::IssueCode::InvalidArgument));
+                }
+                if let Some(req_pool) = requested_pool.as_deref()
+                    && !existing.pool_key.is_empty()
+                    && existing.pool_key != req_pool
+                {
+                    return Err(issue(v1::IssueCode::InvalidArgument));
+                }
+                let status = status_of(&existing.account);
+                if !matches!(
+                    status,
+                    Some(Status::AccountStatusDisconnected | Status::AccountStatusActive)
+                ) {
+                    return Err(gate(w, "account_not_reconnectable", &account_key));
+                }
+            } else {
+                if let Some(harness) = w.harnesses.get_mut(&harness_key) {
+                    harness.account_count += 1;
+                    bump(&mut harness.r#ref);
+                }
+                let pool_ref = w.r("pool", &pool_key, 0);
+                let pool = w.pools.entry(pool_key.clone()).or_insert_with(|| v1::Pool {
+                    r#ref: Some(pool_ref),
+                    pool_key: pool_key.clone(),
+                    harness_key: harness_key.clone(),
+                    label: pool_key.clone(),
+                    account_count: 0,
+                });
+                pool.account_count += 1;
+                bump(&mut pool.r#ref);
+                w.accounts.insert(
+                    account_key.clone(),
+                    AccountRec {
+                        account: v1::Account {
+                            r#ref: Some(w.r("account", &account_key, 0)),
+                            harness_key: harness_key.clone(),
+                            label: account_key.clone(),
+                            quotas_ref: Some(w.r("quotas", &account_key, 1)),
+                            ..Default::default()
+                        },
+                        pool_key: pool_key.clone(),
+                        outage_since: None,
+                        fatal: false,
+                    },
+                );
+                w.labels.insert(
+                    format!("account:{account_key}"),
+                    format!("{account_key} · {pool_key}"),
+                );
+            }
+            let rec = w
+                .accounts
+                .get_mut(&account_key)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            rec.account.status = Some(Status::AccountStatusActive as i32);
+            rec.account.pending_status = None;
+            rec.account.health = Some(v1::AccountHealth::Unknown as i32);
+            rec.account.measured_at = None;
+            rec.outage_since = None;
+            rec.fatal = false;
+            bump(&mut rec.account.r#ref);
+            let account = rec.account.clone();
+            let r = account.r#ref.clone().unwrap_or_default();
+            w.emit(Change::Account(account));
+            Ok(Committed::completed(r))
+        })
+    }
+
+    pub(crate) fn set_agent_route(&self, req: v1::SetAgentRouteRequest) -> R<v1::Receipt> {
+        self.command("set_agent_route", &req, req.meta.as_ref(), |w, ctx| {
+            let rec = w
+                .agents
+                .get(&req.agent_id)
+                .cloned()
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            let target_route = req
+                .target_route
+                .clone()
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            let exec_env = if rec.agent.execution_environment_id.is_empty() {
+                w.env_id.clone()
+            } else {
+                rec.agent.execution_environment_id.clone()
+            };
+            if target_route.model_key.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            validate_route(&target_route, &exec_env)?;
+            let context_policy = req
+                .context_policy
+                .and_then(|raw| v1::ContextPolicy::try_from(raw).ok())
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            let apply_timing = req
+                .apply_timing
+                .and_then(|raw| v1::RouteApplyTiming::try_from(raw).ok())
+                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            let cur_gen = w.pins.get(&req.agent_id).map_or(0, |p| p.generation);
+            if req.expected_generation != cur_gen {
+                return Err(revision_conflict(cur_gen));
+            }
+            let account_key =
+                w.resolve_route_account(&target_route, req.target_account_key.as_deref())?;
+            let mid_turn = rec.agent.state == Some(v1::AgentState::Running as i32);
+            if apply_timing == v1::RouteApplyTiming::NextTurn && mid_turn {
+                let pin_ref = w
+                    .pins
+                    .get(&req.agent_id)
+                    .and_then(|p| p.r#ref.clone())
+                    .unwrap_or_else(|| w.r("pin", &format!("pin-{}", req.agent_id), cur_gen));
+                if let Some(previous) = w.pending_routes.insert(
+                    req.agent_id.clone(),
+                    PendingRouteSwitch {
+                        command_id: ctx.request_id.clone(),
+                        target: ctx.target.clone(),
+                        route: target_route,
+                        account_key: req.target_account_key.clone().filter(|k| !k.is_empty()),
+                        context_policy: context_policy as i32,
+                        requested_generation: cur_gen,
+                    },
+                ) {
+                    w.settle_pending_route_rejected(
+                        previous,
+                        v1::IssueCode::RevisionConflict,
+                        cur_gen,
+                        Some(pin_ref.clone()),
+                    );
+                }
+                return Ok(Committed::accepted(pin_ref));
+            }
+            if apply_timing == v1::RouteApplyTiming::Immediate && rec.agent.overlay.is_some() {
+                return Err(issue(v1::IssueCode::OwnershipUncertain));
+            }
+            let pin = w
+                .repin_with_handoff(
+                    &req.agent_id,
+                    target_route,
+                    &account_key,
+                    v1::RouteEventKind::ManualSwitch,
+                    None,
+                    "manual_switch",
+                    v1::HandoffReason::Manual,
+                    context_policy,
+                )
+                .ok_or_else(|| gate(w, "inference_slots_full", &req.agent_id))?;
+            if let Some(superseded) = w.pending_routes.remove(&req.agent_id) {
+                w.settle_pending_route_rejected(
+                    superseded,
+                    v1::IssueCode::RevisionConflict,
+                    pin.generation,
+                    pin.r#ref.clone(),
+                );
+            }
+            w.fallback.remove(&req.agent_id);
+            Ok(Committed::completed(pin.r#ref.unwrap_or_default()))
+        })
+    }
 }
 
 fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
@@ -782,12 +1242,12 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
         return Err(issue(v1::IssueCode::NotFound));
     }
     let current = status_of(&rec.account);
+    if current == Some(Status::AccountStatusDisconnected) {
+        return Err(gate(w, "reconnect_required", &req.account_id));
+    }
     match status {
         Status::AccountStatusCooldown => return Err(issue(v1::IssueCode::Unsupported)),
         Status::AccountStatusActive => {
-            if current == Some(Status::AccountStatusDisconnected) {
-                return Err(gate(w, "reconnect_required", &req.account_id));
-            }
             let resets = rec
                 .account
                 .resets_at
@@ -797,10 +1257,81 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
             if current == Some(Status::AccountStatusCooldown) && w.now.timestamp() < resets {
                 return Err(gate(w, "cooldown", &req.account_id));
             }
+            if matches!(
+                current,
+                Some(Status::AccountStatusDraining | Status::AccountStatusDisabled)
+            ) && !account_health_admits(&rec.account)
+            {
+                return Err(gate(w, "account_unhealthy", &req.account_id));
+            }
         }
-        Status::AccountStatusDraining
-        | Status::AccountStatusDisabled
-        | Status::AccountStatusDisconnected => {}
+        Status::AccountStatusDraining => {
+            if !matches!(
+                current,
+                Some(
+                    Status::AccountStatusActive
+                        | Status::AccountStatusCooldown
+                        | Status::AccountStatusDraining
+                )
+            ) {
+                return Err(gate(w, "drain_blocked", &req.account_id));
+            }
+            if drain == v1::AccountDrainPolicy::AccountDrainKeepPins
+                && current == Some(Status::AccountStatusDraining)
+            {
+                return Err(gate(w, "already_draining", &req.account_id));
+            }
+        }
+        Status::AccountStatusDisabled | Status::AccountStatusDisconnected => {}
+    }
+    if status == Status::AccountStatusDraining
+        && drain == v1::AccountDrainPolicy::AccountDrainForceMigratePins
+    {
+        let mut pinned: Vec<String> = w
+            .pins
+            .values()
+            .filter(|p| p.account_key == req.account_id)
+            .map(|p| p.agent_id.clone())
+            .collect();
+        pinned.sort();
+        let mut uncertain = 0u64;
+        let mut first_uncertain = None;
+        for agent_id in &pinned {
+            let safe = w
+                .agents
+                .get(agent_id)
+                .is_some_and(|a| a.turn_settled && a.agent.overlay.is_none());
+            if !safe {
+                uncertain += 1;
+                if first_uncertain.is_none() {
+                    first_uncertain = w.agents.get(agent_id).and_then(|a| a.agent.r#ref.clone());
+                }
+            }
+        }
+        if uncertain > 0 {
+            return Err(Box::new(v1::Issue {
+                code: Some(v1::IssueCode::OwnershipUncertain as i32),
+                blocker_count: Some(uncertain),
+                winner: first_uncertain,
+                ..Default::default()
+            }));
+        }
+        let rec = w
+            .accounts
+            .get_mut(&req.account_id)
+            .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+        rec.account.status = Some(Status::AccountStatusDraining as i32);
+        rec.account.pending_status = None;
+        bump(&mut rec.account.r#ref);
+        let account = rec.account.clone();
+        let r = account.r#ref.clone().unwrap_or_default();
+        w.emit(Change::Account(account));
+        for agent in pinned {
+            if !w.fall_back(&agent, MoveCause::ForcedDrain) {
+                w.stop_agent_now(&agent);
+            }
+        }
+        return Ok(Committed::completed(r));
     }
     let terminal = matches!(
         status,
@@ -814,6 +1345,30 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
             .map(|p| p.agent_id.clone())
             .collect();
         pinned.sort();
+        let mut uncertain = 0u64;
+        let mut first_uncertain = None;
+        for agent_id in &pinned {
+            if w.agents
+                .get(agent_id)
+                .is_some_and(|a| a.agent.overlay.is_some())
+            {
+                uncertain += 1;
+                if first_uncertain.is_none() {
+                    first_uncertain = w.agents.get(agent_id).and_then(|a| a.agent.r#ref.clone());
+                }
+            }
+        }
+        if uncertain > 0 {
+            return Err(Box::new(v1::Issue {
+                code: Some(v1::IssueCode::OwnershipUncertain as i32),
+                blocker_count: Some(uncertain),
+                winner: first_uncertain,
+                ..Default::default()
+            }));
+        }
+        if let Some(rec) = w.accounts.get_mut(&req.account_id) {
+            rec.account.status = Some(Status::AccountStatusDraining as i32);
+        }
         for agent in pinned {
             if !w.fall_back(&agent, MoveCause::ForcedDrain) {
                 w.stop_agent_now(&agent);

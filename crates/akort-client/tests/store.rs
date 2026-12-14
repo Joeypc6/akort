@@ -514,3 +514,118 @@ async fn grpc_mode_never_falls_back_to_shadow() {
     assert_eq!(BackendMode::parse("shadow").unwrap(), BackendMode::Shadow);
     assert!(BackendMode::parse("http://x").is_err());
 }
+
+#[tokio::test]
+async fn store_fetches_new_collections_and_projects_read_helpers() {
+    let (_client, _controls, store) = started().await;
+    let s = store.snapshot();
+    assert!(!s.plan_edges.is_empty(), "plan_edges loaded");
+    assert!(!s.quotas.is_empty(), "quotas loaded");
+    assert!(!s.harnesses.is_empty(), "harnesses loaded");
+    assert!(!s.models.is_empty(), "models loaded");
+    assert!(!s.pools.is_empty(), "pools loaded");
+    assert!(!s.connection_routes.is_empty(), "connection_routes loaded");
+
+    let route_state = s.agent_route_state(AGENT_MAP_VIEW);
+    assert!(route_state.pin.is_some());
+    assert!(route_state.account.is_some());
+
+    let routes = s.environment_routes(ENV_LOCAL);
+    assert!(!routes.is_empty());
+    assert!(s.preferred_route(ENV_LOCAL).is_some());
+
+    let req = s.open_requests()[0];
+    let src = s.needs_you_source(req);
+    assert!(src.mission_id.is_some());
+    assert!(src.agent_title.is_some());
+    store.close();
+}
+
+#[tokio::test]
+async fn edit_queue_replace_and_move_before_roundtrip() {
+    let (_client, _controls, store) = started().await;
+    let replaced = store
+        .edit_queue(
+            "queue-001",
+            QueueEdit::Replace("Updated prompt text".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(phase(&replaced), v1::ReceiptPhase::Completed);
+
+    let moved = store
+        .edit_queue("queue-002", QueueEdit::MoveBefore(Some("queue-001".into())))
+        .await
+        .unwrap();
+    assert_eq!(phase(&moved), v1::ReceiptPhase::Completed);
+
+    let s = until(&store, |s| {
+        let view = s.queue_view(THREAD_COORDINATOR);
+        view.len() == 2 && view[0].item_id == "queue-002" && s.pending.is_empty()
+    })
+    .await;
+    assert_eq!(s.queue_view(THREAD_COORDINATOR)[1].item_id, "queue-001");
+    store.close();
+}
+
+#[tokio::test]
+async fn pause_and_resume_tree_use_current_mission_revision() {
+    use akort_client::{DeviceScope, DeviceStorage, LocalBatch, LocalState, PendingIntent, Rpc};
+    use parking_lot::Mutex;
+    use prost::Message;
+
+    #[derive(Clone, Default)]
+    struct RecordingStorage {
+        inner: MemoryDeviceStorage,
+        intents: Arc<Mutex<Vec<PendingIntent>>>,
+    }
+
+    impl DeviceStorage for RecordingStorage {
+        fn load(&self, scope: DeviceScope) -> Rpc<LocalState> {
+            self.inner.load(scope)
+        }
+        fn commit(&self, batch: LocalBatch) -> Rpc<()> {
+            self.intents.lock().extend(batch.put_intents.clone());
+            self.inner.commit(batch)
+        }
+    }
+
+    let connected = connect(BackendMode::Shadow).await.unwrap();
+    let storage = RecordingStorage::default();
+    let store = AkortStore::with_storage(connected.client, scope(), Arc::new(storage.clone()));
+    store.open_environment_interest();
+    store.start();
+    let s = until(&store, |s| live(s, "environment")).await;
+
+    let rev_before_pause = s.missions[MISSION_SEARCH].r#ref.as_ref().unwrap().revision;
+    assert!(rev_before_pause > 0);
+    let pause_receipt = store.pause_tree(MISSION_SEARCH).await.unwrap();
+    assert_eq!(phase(&pause_receipt), v1::ReceiptPhase::Completed);
+
+    let s = until(&store, move |s| {
+        s.missions[MISSION_SEARCH].r#ref.as_ref().unwrap().revision > rev_before_pause
+    })
+    .await;
+    let rev_before_resume = s.missions[MISSION_SEARCH].r#ref.as_ref().unwrap().revision;
+    let resume_receipt = store.resume_tree(MISSION_SEARCH).await.unwrap();
+    assert_eq!(phase(&resume_receipt), v1::ReceiptPhase::Completed);
+
+    let recorded = storage.intents.lock().clone();
+    let pause_intent = recorded
+        .iter()
+        .find(|i| i.method == "pause_tree")
+        .expect("pause_tree intent");
+    let pause_req = v1::PauseTreeRequest::decode(pause_intent.payload.as_slice()).unwrap();
+    assert_eq!(pause_req.meta.unwrap().expected_revision, rev_before_pause);
+
+    let resume_intent = recorded
+        .iter()
+        .find(|i| i.method == "resume_tree")
+        .expect("resume_tree intent");
+    let resume_req = v1::ResumeTreeRequest::decode(resume_intent.payload.as_slice()).unwrap();
+    assert_eq!(
+        resume_req.meta.unwrap().expected_revision,
+        rev_before_resume
+    );
+    store.close();
+}

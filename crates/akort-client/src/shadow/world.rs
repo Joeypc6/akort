@@ -111,6 +111,16 @@ pub(crate) struct ResumeAttempt {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct PendingRouteSwitch {
+    pub command_id: String,
+    pub target: v1::Target,
+    pub route: v1::RouteTarget,
+    pub account_key: Option<String>,
+    pub context_policy: i32,
+    pub requested_generation: u64,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct AgentRec {
     pub agent: v1::Agent,
     pub mission_id: String,
@@ -118,6 +128,9 @@ pub(crate) struct AgentRec {
     pub ordinal: u64,
     pub current_turn: String,
     pub recovery_paused: bool,
+    pub explicit_stop: bool,
+    pub turn_generation: u64,
+    pub turn_settled: bool,
 }
 
 pub(crate) const CHECKPOINT_KIND: &str = "checkpoints";
@@ -149,9 +162,11 @@ pub(crate) struct MissionRec {
 #[derive(Debug, Clone)]
 pub(crate) struct NodeRec {
     pub node: v1::PlanNode,
+    pub mission_id: String,
     pub ordinal: u64,
     pub title: String,
     pub done: bool,
+    pub launched: bool,
     pub lease_holder: bool,
     pub unsettled_effect: bool,
 }
@@ -246,6 +261,7 @@ pub(crate) struct World {
     pub roles: BTreeMap<String, v1::Role>,
     pub mcp_servers: BTreeMap<String, v1::McpServer>,
     pub fallback: BTreeMap<String, FallbackState>,
+    pub pending_routes: BTreeMap<String, PendingRouteSwitch>,
 
     pub environments: BTreeMap<String, v1::Environment>,
     pub routes: BTreeMap<String, v1::ConnectionRoute>,
@@ -439,6 +455,67 @@ impl World {
         self.pins.insert(agent_id.to_owned(), pin);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_handoff_transcript(
+        &mut self,
+        agent_id: &str,
+        from_route: Option<v1::RouteTarget>,
+        to_route: v1::RouteTarget,
+        from_account_key: &str,
+        to_account_key: &str,
+        reason: v1::HandoffReason,
+        context_policy: v1::ContextPolicy,
+        pin_generation: u64,
+    ) {
+        let Some(rec) = self.agents.get(agent_id) else {
+            return;
+        };
+        let thread_id = rec.agent.thread_id.clone();
+        let turn_id = rec.current_turn.clone();
+        let wave_id = rec.agent.wave_id.clone().unwrap_or_default();
+        let same_model = from_route.as_ref().is_some_and(|from| {
+            from.harness_key == to_route.harness_key && from.model_key == to_route.model_key
+        });
+        let same_account = !from_account_key.is_empty() && from_account_key == to_account_key;
+        let cache_impact =
+            if same_model && same_account && context_policy == v1::ContextPolicy::Keep {
+                v1::CacheImpact::Warm
+            } else if same_model && context_policy != v1::ContextPolicy::Fresh {
+                v1::CacheImpact::Partial
+            } else {
+                v1::CacheImpact::Cold
+            };
+        let max_ordinal = self
+            .transcript
+            .values()
+            .filter(|i| i.thread_id == thread_id)
+            .map(|i| i.ordinal)
+            .max()
+            .unwrap_or(0);
+        let id = self.next_id("ti");
+        let item = v1::TranscriptItem {
+            r#ref: Some(self.r("transcript_item", &id, 1)),
+            thread_id,
+            turn_id,
+            wave_id,
+            ordinal: max_ordinal + 1,
+            occurred_at: ts(self.now),
+            body: Some(v1::transcript_item::Body::Handoff(v1::HandoffNotice {
+                from_route,
+                to_route: Some(to_route),
+                reason: Some(reason as i32),
+                summary_stats: None,
+                cache_impact: Some(cache_impact as i32),
+                from_account_key: from_account_key.to_owned(),
+                to_account_key: to_account_key.to_owned(),
+                context_policy: Some(context_policy as i32),
+                pin_generation,
+            })),
+        };
+        self.transcript.insert(id, item.clone());
+        self.emit(Change::TranscriptItem(item));
+    }
+
     pub fn agent_mission(&self, agent_id: &str) -> Option<String> {
         self.agents.get(agent_id).map(|a| a.mission_id.clone())
     }
@@ -489,11 +566,17 @@ impl World {
                 self.agent_mission(&request.source_id),
                 None,
             ),
-            Change::PlanNode(_) | Change::Finding(_) => (Collection::Plan, None, None),
-            Change::Pin(_) | Change::Account(_) | Change::RouteEvent(_) => {
-                (Collection::Routing, None, None)
+            Change::PlanNode(_) | Change::Finding(_) | Change::Edge(_) => {
+                (Collection::Plan, None, None)
             }
-            Change::Environment(_) => (Collection::Environments, None, None),
+            Change::Pin(_)
+            | Change::Account(_)
+            | Change::RouteEvent(_)
+            | Change::QuotaWindow(_) => (Collection::Routing, None, None),
+            Change::Environment(_) | Change::ConnectionRoute(_) => {
+                (Collection::Environments, None, None)
+            }
+            Change::PullRequest(_) => (Collection::Prs, None, None),
             Change::Receipt(_) => (Collection::Receipts, None, None),
             Change::RecoveryBatch(_) | Change::RecoveryLead(_) => {
                 (Collection::Recovery, None, None)
@@ -514,9 +597,15 @@ impl World {
         self.head += 1;
         let cursor = self.head;
         let scope = self.scope_of(&change);
+        let event_request_id = match &change {
+            Change::Receipt(r) if !r.client_request_id.is_empty() => {
+                Some(r.client_request_id.clone())
+            }
+            _ => self.request_id.clone(),
+        };
         let event = v1::Event {
             event_id: format!("{}:{cursor}", self.epoch),
-            client_request_id: self.request_id.clone(),
+            client_request_id: event_request_id,
             change: Some(change),
         };
         let logged = Logged {
@@ -532,6 +621,18 @@ impl World {
             }
         }
         cursor
+    }
+
+    pub(crate) fn settle_receipt(&mut self, mut receipt: v1::Receipt) {
+        if receipt.client_request_id.is_empty() {
+            return;
+        }
+        let cursor = self.head + 1;
+        receipt.committed_at = Some(self.cursor(cursor));
+        if let Some(stored) = self.receipts.get_mut(&receipt.client_request_id) {
+            stored.receipt = receipt.clone();
+        }
+        self.emit(Change::Receipt(receipt));
     }
 
     fn deliver(&mut self, logged: &Logged) {

@@ -87,8 +87,10 @@ describe("Atlas scenario state machine", () => {
     expect(reset.outageOverlayActive).toBe(false);
   });
 
-  it("filters 17 capability rows accurately and includes Local /v1 exact glyphs", () => {
+  it("filters 17 capability rows accurately and includes Local /v1 and Low memory exact glyphs", () => {
     expect(CAPABILITY_ROWS).toHaveLength(17);
+    expect(COPY.capabilities.columns).toHaveLength(9);
+    expect(COPY.capabilities.columns.at(-1)).toEqual({ key: "low_memory", label: "Low memory" });
     expect(filterCapabilityRows(CAPABILITY_ROWS, "connected", "")).toHaveLength(7);
     expect(filterCapabilityRows(CAPABILITY_ROWS, "custom_acp", "")).toHaveLength(2);
 
@@ -101,6 +103,17 @@ describe("Atlas scenario state machine", () => {
     expect(local.capabilities.subagents.support).toBe("supported");
     expect(local.capabilities.effort.support).toBe("unavailable");
     expect(local.capabilities.cost.support).toBe("partial");
+    expect(local.capabilities.low_memory.support).toBe("supported");
+
+    const byId = new Map(CAPABILITY_ROWS.map((r) => [r.id, r]));
+    expect(byId.get("claude")!.capabilities.low_memory.support).toBe("unavailable");
+    expect(byId.get("codex")!.capabilities.low_memory.support).toBe("supported");
+    expect(byId.get("opencode")!.capabilities.low_memory.support).toBe("supported");
+    expect(byId.get("antigravity")!.capabilities.low_memory.support).toBe("supported");
+    expect(byId.get("ollama-v1")!.capabilities.low_memory.support).toBe("supported");
+    expect(byId.get("llama-cpp-v1")!.capabilities.low_memory.support).toBe("supported");
+    expect(byId.get("custom-acp-rust")!.capabilities.low_memory.support).toBe("partial");
+    expect(byId.get("custom-acp-design")!.capabilities.low_memory.support).toBe("partial");
   });
 
   it("contains zero banned CUT words in copy", () => {

@@ -1,9 +1,10 @@
 //! SQLite WAL event store: one writer thread per state database, an atomic commit of projection
 //! rows + ordered events + receipt + outbox, and short read transactions on a separate connection.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread::JoinHandle;
 
 use akort_proto::v1;
@@ -12,7 +13,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use prost::Message;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast, oneshot};
 
 use crate::clock::digest_hex;
 use crate::error::{DaemonError, issue};
@@ -112,6 +113,7 @@ pub struct Tx<'a> {
     undo: Vec<Undo>,
     writes: Vec<RowWrite>,
     events: Vec<(Change, EventScope)>,
+    settled_receipts: Vec<(String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
     internal_backup: Option<InternalState>,
 }
@@ -203,6 +205,13 @@ impl<'a> Tx<'a> {
         self.events.push((change, scope));
     }
 
+    pub fn settle_receipt(&mut self, actor: impl Into<String>, receipt: v1::Receipt) {
+        if receipt.client_request_id.is_empty() {
+            return;
+        }
+        self.settled_receipts.push((actor.into(), receipt));
+    }
+
     /// Records an idempotent effect intent against its target entity; a repeated key keeps the first.
     pub fn enqueue(
         &mut self,
@@ -240,6 +249,7 @@ impl<'a> Tx<'a> {
             undo: self.undo,
             writes: self.writes,
             events: self.events,
+            settled_receipts: self.settled_receipts,
             outbox: self.outbox,
             internal_backup: self.internal_backup,
         }
@@ -251,6 +261,7 @@ struct Staged {
     undo: Vec<Undo>,
     writes: Vec<RowWrite>,
     events: Vec<(Change, EventScope)>,
+    settled_receipts: Vec<(String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
     internal_backup: Option<InternalState>,
 }
@@ -284,6 +295,10 @@ pub fn change_identity(change: &Change) -> (String, String) {
         Change::Receipt(v) => ("receipts", v.client_request_id.clone()),
         Change::RecoveryBatch(v) => (v1::RecoveryBatch::KIND, v.recovery_id.clone()),
         Change::RecoveryLead(v) => (v1::RecoveryLeadEntry::KIND, v.key()),
+        Change::Edge(v) => (v1::Edge::KIND, ref_id(&v.r#ref)),
+        Change::QuotaWindow(v) => (v1::QuotaWindow::KIND, ref_id(&v.r#ref)),
+        Change::ConnectionRoute(v) => (v1::ConnectionRoute::KIND, ref_id(&v.r#ref)),
+        Change::PullRequest(v) => (v1::PullRequest::KIND, ref_id(&v.r#ref)),
         Change::Deleted(r) | Change::Invalidated(r) => return (r.kind.clone(), r.id.clone()),
     };
     (kind.to_owned(), id)
@@ -297,6 +312,7 @@ pub(crate) struct Writer {
     head: u64,
     head_shared: Arc<AtomicU64>,
     events: broadcast::Sender<Arc<CommitBatch>>,
+    outbox_notify: Arc<Notify>,
     clock: Arc<dyn crate::clock::Clock>,
 }
 
@@ -329,6 +345,7 @@ impl Writer {
             undo: Vec::new(),
             writes: Vec::new(),
             events: Vec::new(),
+            settled_receipts: Vec::new(),
             outbox: Vec::new(),
             internal_backup: None,
         };
@@ -363,6 +380,12 @@ impl Writer {
                 receipt.issue = Some(rejection.into_issue());
             }
         }
+        let notify_agent_outbox = staged.outbox.iter().any(|intent| {
+            matches!(
+                intent.kind.as_str(),
+                crate::mission::OUTBOX_KIND_STEER | crate::mission::OUTBOX_KIND_RESTART_AGENT
+            )
+        });
         let flushed = flush(
             &sql,
             &self.env,
@@ -400,6 +423,9 @@ impl Writer {
             Ok(batch) => {
                 drop(guard);
                 self.publish(batch);
+                if notify_agent_outbox {
+                    self.outbox_notify.notify_one();
+                }
                 Ok(receipt)
             }
             Err(error) => {
@@ -431,6 +457,7 @@ impl Writer {
             undo: Vec::new(),
             writes: Vec::new(),
             events: Vec::new(),
+            settled_receipts: Vec::new(),
             outbox: Vec::new(),
             internal_backup: None,
         };
@@ -444,6 +471,12 @@ impl Writer {
                 return Ok(Err(rejection));
             }
         };
+        let notify_agent_outbox = staged.outbox.iter().any(|intent| {
+            matches!(
+                intent.kind.as_str(),
+                crate::mission::OUTBOX_KIND_STEER | crate::mission::OUTBOX_KIND_RESTART_AGENT
+            )
+        });
         let flushed = flush(
             &sql,
             &self.env,
@@ -462,6 +495,9 @@ impl Writer {
             Ok(batch) => {
                 drop(guard);
                 self.publish(batch);
+                if notify_agent_outbox {
+                    self.outbox_notify.notify_one();
+                }
                 Ok(Ok(value))
             }
             Err(error) => {
@@ -501,8 +537,22 @@ fn flush(
     request_id: Option<&str>,
 ) -> Result<CommitBatch, DaemonError> {
     let mut cursor = head;
-    let mut events = Vec::with_capacity(staged.events.len() + 1);
+    let mut events = Vec::with_capacity(staged.events.len() + staged.settled_receipts.len() + 1);
     let mut changes = std::mem::take(&mut staged.events);
+    let mut settled_updates: Vec<(String, String, Vec<u8>, u64)> = Vec::new();
+    for (actor, mut settled) in staged.settled_receipts.drain(..) {
+        let settled_cursor = head + changes.len() as u64 + 1;
+        settled.committed_at = Some(v1::Cursor {
+            environment_id: env.to_owned(),
+            stream_epoch: epoch.to_owned(),
+            cursor: settled_cursor,
+        });
+        let cid = settled.client_request_id.clone();
+        let body = settled.encode_to_vec();
+        let scope = receipt_scope(&settled);
+        changes.push((Change::Receipt(settled), scope));
+        settled_updates.push((actor, cid, body, settled_cursor));
+    }
     if let Some(receipt) = receipt {
         let receipt_cursor = head + changes.len() as u64 + 1;
         receipt.committed_at = Some(v1::Cursor {
@@ -515,9 +565,15 @@ fn flush(
     for (change, scope) in changes {
         cursor += 1;
         let (kind, id) = change_identity(&change);
+        let event_request_id = match &change {
+            Change::Receipt(r) if !r.client_request_id.is_empty() => {
+                Some(r.client_request_id.clone())
+            }
+            _ => request_id.map(str::to_owned),
+        };
         let event = v1::Event {
             event_id: format!("{epoch}:{cursor}"),
-            client_request_id: request_id.map(str::to_owned),
+            client_request_id: event_request_id,
             change: Some(change),
         };
         sql.execute(
@@ -536,6 +592,21 @@ fn flush(
             ],
         )?;
         events.push((cursor, event, scope));
+    }
+    for (actor, cid, body, settled_cursor) in settled_updates {
+        if actor.is_empty() {
+            sql.execute(
+                "UPDATE receipts SET receipt = ?1, committed_cursor = ?2
+                 WHERE environment_id = ?3 AND client_request_id = ?4",
+                params![body, settled_cursor as i64, env, cid],
+            )?;
+        } else {
+            sql.execute(
+                "UPDATE receipts SET receipt = ?1, committed_cursor = ?2
+                 WHERE actor = ?3 AND environment_id = ?4 AND client_request_id = ?5",
+                params![body, settled_cursor as i64, actor, env, cid],
+            )?;
+        }
     }
     for write in staged.writes.drain(..) {
         persist_row(sql, &write, cursor)?;
@@ -1072,6 +1143,12 @@ fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> {
     Ok(state)
 }
 
+struct WriterMailbox {
+    /// Holds admitted jobs alongside their bounded semaphore permits plus the shutdown flag.
+    queue: StdMutex<(VecDeque<(Job, OwnedSemaphorePermit)>, bool)>,
+    wake: Condvar,
+}
+
 pub(crate) struct Store {
     pub env: String,
     pub epoch: String,
@@ -1079,7 +1156,8 @@ pub(crate) struct Store {
     pub state: Arc<RwLock<DaemonState>>,
     pub events: broadcast::Sender<Arc<CommitBatch>>,
     head: Arc<AtomicU64>,
-    mailbox: Mutex<Option<mpsc::Sender<Job>>>,
+    permits: Arc<Semaphore>,
+    mailbox: Arc<WriterMailbox>,
     reader: Arc<Mutex<Connection>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1088,6 +1166,7 @@ pub(crate) struct OpenOptions<'a> {
     pub state_dir: &'a Path,
     pub environment_id: Option<&'a str>,
     pub clock: Arc<dyn crate::clock::Clock>,
+    pub outbox_notify: Arc<Notify>,
 }
 
 impl Store {
@@ -1151,6 +1230,7 @@ impl Store {
             head,
             head_shared: head_shared.clone(),
             events: events.clone(),
+            outbox_notify: options.outbox_notify,
             clock: options.clock,
         };
         prepare(&mut writer)?;
@@ -1161,11 +1241,33 @@ impl Store {
         )?;
         reader.busy_timeout(std::time::Duration::from_secs(5))?;
 
-        let (mailbox, mut jobs) = mpsc::channel::<Job>(MAILBOX_DEPTH);
+        let permits = Arc::new(Semaphore::new(MAILBOX_DEPTH));
+        let mailbox = Arc::new(WriterMailbox {
+            queue: StdMutex::new((VecDeque::with_capacity(MAILBOX_DEPTH), false)),
+            wake: Condvar::new(),
+        });
+        let worker_mailbox = mailbox.clone();
         let thread = std::thread::Builder::new()
             .name(format!("akortd-writer-{env}"))
             .spawn(move || {
-                while let Some(job) = jobs.blocking_recv() {
+                loop {
+                    let next = {
+                        let mut state = worker_mailbox
+                            .queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        while state.0.is_empty() && !state.1 {
+                            state = worker_mailbox
+                                .wake
+                                .wait(state)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                        match state.0.pop_front() {
+                            Some(entry) => entry,
+                            None => break,
+                        }
+                    };
+                    let (job, _permit) = next;
                     job(&mut writer);
                 }
             })?;
@@ -1176,7 +1278,8 @@ impl Store {
             state,
             events,
             head: head_shared,
-            mailbox: Mutex::new(Some(mailbox)),
+            permits,
+            mailbox,
             reader: Arc::new(Mutex::new(reader)),
             thread: Mutex::new(Some(thread)),
         })
@@ -1190,18 +1293,30 @@ impl Store {
         &self,
         job: impl FnOnce(&mut Writer) -> R + Send + 'static,
     ) -> Result<R, DaemonError> {
-        let sender = self
-            .mailbox
-            .lock()
+        let permit = self
+            .permits
             .clone()
-            .ok_or(DaemonError::WriterStopped)?;
-        let (reply, response) = oneshot::channel();
-        sender
-            .send(Box::new(move |writer: &mut Writer| {
-                let _ = reply.send(job(writer));
-            }))
+            .acquire_owned()
             .await
             .map_err(|_| DaemonError::WriterStopped)?;
+        let (reply, response) = oneshot::channel();
+        {
+            let mut state = self
+                .mailbox
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.1 {
+                return Err(DaemonError::WriterStopped);
+            }
+            state.0.push_back((
+                Box::new(move |writer: &mut Writer| {
+                    let _ = reply.send(job(writer));
+                }),
+                permit,
+            ));
+            self.mailbox.wake.notify_one();
+        }
         response.await.map_err(|_| DaemonError::WriterStopped)
     }
 
@@ -1218,9 +1333,18 @@ impl Store {
         .map_err(|error| DaemonError::Invalid(format!("reader task failed: {error}")))?
     }
 
-    /// Stops accepting jobs and waits for the writer to drain; idempotent.
+    /// Stops accepting new jobs and drains every already-admitted job before exiting; idempotent.
     pub fn shutdown(&self) {
-        self.mailbox.lock().take();
+        self.permits.close();
+        {
+            let mut state = self
+                .mailbox
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.1 = true;
+            self.mailbox.wake.notify_all();
+        }
         if let Some(thread) = self.thread.lock().take() {
             let _ = thread.join();
         }
@@ -1254,6 +1378,7 @@ pub(crate) fn run_detached<R>(
         undo: Vec::new(),
         writes: Vec::new(),
         events: Vec::new(),
+        settled_receipts: Vec::new(),
         outbox: Vec::new(),
         internal_backup: None,
     };
@@ -1359,6 +1484,102 @@ mod tests {
         );
 
         drop(writer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn writer_mailbox_is_bounded_and_drains_admitted_jobs_on_shutdown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir =
+            std::env::temp_dir().join(format!("akort-mailbox-drain-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Arc::new(
+            Store::open(
+                OpenOptions {
+                    state_dir: &dir,
+                    environment_id: Some("env-test"),
+                    clock: Arc::new(crate::clock::SystemClock),
+                    outbox_notify: Arc::new(Notify::new()),
+                },
+                |_| Ok(()),
+            )
+            .expect("open store"),
+        );
+        assert_eq!(store.permits.available_permits(), MAILBOX_DEPTH);
+
+        let completed = Arc::new(AtomicUsize::new(0));
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+
+        // Submit the blocking job through Store::run so subsequent Store::run calls queue behind it.
+        let gate_done = completed.clone();
+        let store_first = store.clone();
+        let first_task = tokio::spawn(async move {
+            store_first
+                .run(move |_writer| {
+                    let _ = started_tx.send(());
+                    let _ = gate_rx.recv();
+                    gate_done.fetch_add(1, Ordering::AcqRel);
+                    Ok::<_, DaemonError>(())
+                })
+                .await
+        });
+        started_rx.await.expect("writer picked up first job");
+
+        let mut queued_tasks = Vec::new();
+        for _ in 0..8 {
+            let store_q = store.clone();
+            let done = completed.clone();
+            queued_tasks.push(tokio::spawn(async move {
+                store_q
+                    .run(move |_writer| {
+                        done.fetch_add(1, Ordering::AcqRel);
+                        Ok::<_, DaemonError>(())
+                    })
+                    .await
+            }));
+        }
+        // Wait until all 8 queued Store::run calls have acquired bounded mailbox permits.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while store.permits.available_permits() != MAILBOX_DEPTH - 9 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all 8 queued jobs admitted into bounded mailbox");
+
+        let store_for_shutdown = store.clone();
+        let shutdown_thread = std::thread::spawn(move || {
+            store_for_shutdown.shutdown();
+        });
+        // Confirm shutdown has closed admission BEFORE unblocking the writer thread.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !store.permits.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown closes mailbox admission");
+
+        let rejected_mid_drain = store.run(|_| Ok::<_, DaemonError>(())).await;
+        assert!(matches!(
+            rejected_mid_drain,
+            Err(DaemonError::WriterStopped)
+        ));
+
+        // Unblock the writer: shutdown must drain all 8 already-admitted jobs before joining.
+        gate_tx.send(()).expect("unblock writer");
+        shutdown_thread.join().expect("shutdown finishes");
+
+        assert_eq!(completed.load(Ordering::Acquire), 9);
+        assert!(first_task.await.expect("join first").is_ok());
+        for task in queued_tasks {
+            assert!(task.await.expect("join queued").is_ok());
+        }
+        let rejected = store.run(|_| Ok::<_, DaemonError>(())).await;
+        assert!(matches!(rejected, Err(DaemonError::WriterStopped)));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

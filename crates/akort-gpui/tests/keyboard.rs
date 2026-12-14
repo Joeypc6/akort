@@ -1,16 +1,25 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use akort_client::shadow::atlas::{AGENT_CLIENT, AGENT_MAP_VIEW, AGENT_PR_WATCH, ENV_LOCAL};
+use akort_client::shadow::atlas::{
+    ACCOUNT_CLAUDE_MAX, ACCOUNT_CODEX_TEAM, AGENT_CLIENT, AGENT_COORDINATOR, AGENT_MAP_VIEW,
+    AGENT_PR_WATCH, ENV_LOCAL, HARNESS_CLAUDE, HARNESS_CODEX, MISSION_LIVE, THREAD_MAP_VIEW,
+};
 use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
 use akort_gpui::perf::{cull, layout_tree};
-use akort_gpui::session::{DensityMode, DesktopSession, MenuAnchor, PanelTab, bootstrap_store};
+use akort_gpui::session::{
+    DesktopSession, HandoffContextMode, ManagementView, MenuAnchor, PanelTab, RoutingTab,
+    bootstrap_store, default_context_mode,
+};
+use akort_gpui::text_input::input_for;
+use akort_gpui::v1;
 use akort_gpui::views::coordinator::coordinator_composer_focus_handle;
 use akort_gpui::views::overlays::{MENU_H, menu_rect};
 use akort_gpui::views::popout::PopoutView;
 use akort_gpui::views::shell::layout_for;
 use akort_gpui::views::shortcuts::{TogglePalette, register_keybindings};
 use akort_gpui::views::tree::{self, TreeViewState};
-use akort_gpui::{RootView, WindowKey};
+use akort_gpui::{RootView, TextInput, TextInputConfig, TextInputEvent, WindowKey};
 use gpui::{
     AppContext as _, Entity, FocusHandle, Modifiers, TestAppContext, VisualTestContext, point, px,
     size,
@@ -23,7 +32,12 @@ struct Harness {
 }
 
 fn open_root(cx: &mut TestAppContext) -> Harness {
-    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let rt = Arc::new(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
     let (store, shadow, mission_id) = rt.block_on(async {
         let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
         let scope = DeviceScope {
@@ -36,17 +50,8 @@ fn open_root(cx: &mut TestAppContext) -> Harness {
         (store, connected.shadow, mission_id)
     });
     cx.update(register_keybindings);
-    let session = cx.new(|cx| {
-        DesktopSession::new(
-            rt,
-            store,
-            shadow,
-            "shadow",
-            mission_id,
-            DensityMode::Dense,
-            cx,
-        )
-    });
+    let session =
+        cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
     let (root, vcx) = cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
     let vcx = vcx.clone();
     vcx.simulate_resize(size(px(1440.0), px(900.0)));
@@ -186,43 +191,168 @@ fn ctrl_b_toggles_drawer_in_portrait(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn escape_unwinds_one_layer_per_press_without_leaving_inline_chat(cx: &mut TestAppContext) {
+fn escape_unwinds_one_layer_per_press(cx: &mut TestAppContext) {
     let mut h = open_root(cx);
-    h.vcx.simulate_resize(size(px(900.0), px(1200.0)));
+    h.vcx.simulate_resize(size(px(899.0), px(1200.0)));
     h.session.update(&mut h.vcx, |s, cx| {
         assert!(s.open_agent_inline_by_id(AGENT_CLIENT, cx));
+        s.tree_focused_subtree = Some(AGENT_CLIENT.to_owned());
         s.set_drawer_open(true, cx);
+        s.queue_editor_open = true;
+        s.recovery_drawer_open = true;
+        cx.notify();
     });
     h.vcx.run_until_parked();
-    h.vcx.simulate_keystrokes("ctrl-k");
+
+    h.vcx.simulate_keystrokes("ctrl-shift-.");
+    h.vcx.run_until_parked();
+
     h.session.update(&mut h.vcx, |s, cx| {
+        s.command_palette_open = true;
+        s.route_picker_open = true;
+        s.new_thread_popover_open = true;
+        s.account_popover_open = true;
         s.open_context_menu(AGENT_CLIENT.to_owned(), (100.0, 100.0), cx);
     });
     h.vcx.run_until_parked();
 
-    let layers = |h: &mut Harness| {
+    let snapshot_layers = |h: &mut Harness| {
         h.session.read_with(&h.vcx, |s, _| {
             (
                 s.context_menu.is_some(),
+                s.account_popover_open,
+                s.new_thread_popover_open,
+                s.route_picker_open,
                 s.command_palette_open,
+                s.recovery_drawer_open,
+                s.queue_editor_open,
                 s.drawer_open,
+                s.inline_agent.is_some(),
+                s.tree_focused_subtree.is_some(),
+                s.selected_agent_id.is_some(),
             )
         })
     };
-    assert_eq!(layers(&mut h), (true, true, true));
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            true, true, true, true, true, true, true, true, true, true, true
+        )
+    );
 
     h.vcx.simulate_keystrokes("escape");
-    assert_eq!(layers(&mut h), (false, true, true), "context menu first");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, true, true, true, true, true, true, true, true, true, true
+        ),
+        "1: context menu"
+    );
     h.vcx.simulate_keystrokes("escape");
-    assert_eq!(layers(&mut h), (false, false, true), "then the palette");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, true, true, true, true, true, true, true, true, true
+        ),
+        "2: account popover"
+    );
     h.vcx.simulate_keystrokes("escape");
-    assert_eq!(layers(&mut h), (false, false, false), "then the drawer");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, true, true, true, true, true, true, true, true
+        ),
+        "3: new thread popover"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, true, true, true, true, true, true, true
+        ),
+        "4: route picker"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, false, true, true, true, true, true, true
+        ),
+        "5: command palette"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, false, true, true, true, true, true, true
+        ),
+        "6: shell dropdown closes before recovery drawer while inline chat stays open"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, false, false, true, true, true, true, true
+        ),
+        "7: recovery drawer"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, false, false, false, true, true, true, true
+        ),
+        "8: queue editor"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, false, false, false, false, true, true, true
+        ),
+        "9: portrait sidebar drawer closes while inline chat stays open"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, false, false, false, false, false, true, true
+        ),
+        "10: inline agent chat closes when no overlay remains"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, false, false, false, false, false, false, true
+        ),
+        "11: focused subtree"
+    );
+    h.vcx.simulate_keystrokes("escape");
+    assert_eq!(
+        snapshot_layers(&mut h),
+        (
+            false, false, false, false, false, false, false, false, false, false, false
+        ),
+        "12: selected agent"
+    );
 
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.active_management = Some(ManagementView::Routing(RoutingTab::Pools));
+        s.settings_open = true;
+        cx.notify();
+    });
+    h.vcx.run_until_parked();
+    h.vcx.simulate_keystrokes("escape");
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(!s.settings_open, "13: settings closes first");
+        assert!(s.active_management.is_some());
+    });
     h.vcx.simulate_keystrokes("escape");
     h.session.read_with(&h.vcx, |s, _| {
         assert!(
-            s.inline_agent.is_some(),
-            "inline chat survives every Escape"
+            s.active_management.is_none(),
+            "14: management view closes last"
         );
         assert_eq!(s.window_registry.len(), 0);
     });
@@ -334,26 +464,21 @@ fn context_menu_keyboard_nav_and_occlusion(cx: &mut TestAppContext) {
 
     let (pr_watch_center, layout) = h.session.read_with(&h.vcx, |s, _| {
         let layout = layout_for(s, 1440.0, 900.0);
-        let metrics = tree::metrics_for_layout(&layout, s.density);
+        let metrics = tree::metrics_for_layout(&layout);
         let root_id = s
             .coordinator_agent_id()
             .expect("mission has coordinator root");
-        let topo = tree::build_topology(
+        let topo = tree::build_topology_with_decks(
             &s.snapshot.agents,
             &root_id,
             s.tree_focused_subtree.as_deref(),
-            s.tree_expanded_folded,
+            &s.tree_expanded_decks,
+            false,
             s.selected_agent_id.as_deref(),
             layout.mode,
-            s.density,
         );
         let tree_layout = layout_tree(&topo.nodes, metrics);
-        let camera = tree::effective_camera(
-            &TreeViewState::default(),
-            &layout,
-            s.density,
-            tree_layout.world,
-        );
+        let camera = tree::effective_camera(&TreeViewState::default(), &layout, tree_layout.world);
         let visible = cull(
             &tree_layout,
             &camera,
@@ -563,6 +688,22 @@ fn detached_context_menu_stays_scoped_to_originating_window(cx: &mut TestAppCont
         "Escape in main window must not dismiss a detached pop-out context menu"
     );
 
+    session.update(&mut main_window, |s, cx| {
+        s.select_agent(Some(AGENT_CLIENT.to_owned()), cx);
+    });
+    main_window.run_until_parked();
+    main_window.simulate_keystrokes("escape");
+    assert_eq!(
+        session.read_with(&main_window, |s, _| s.selected_agent_id.clone()),
+        None,
+        "Escape in main window still clears main-window selection"
+    );
+    assert_eq!(
+        menu_state(&main_window),
+        Some((0, Some(popout_window_id))),
+        "clearing main-window selection on Escape must preserve detached pop-out context menu"
+    );
+
     main_window.simulate_keystrokes("ctrl-k");
     assert!(session.read_with(&main_window, |s, _| s.command_palette_open));
     main_window.simulate_keystrokes("escape");
@@ -691,4 +832,548 @@ fn detached_context_menu_stays_scoped_to_originating_window(cx: &mut TestAppCont
         None,
         "closing a detached pop-out clears any context menu owned by that window"
     );
+}
+
+#[gpui::test]
+fn text_input_editing_shift_enter_newline_enter_submit_and_ctrl_enter_steer(
+    cx: &mut TestAppContext,
+) {
+    let (standalone, svcx) = cx
+        .add_window_view(|_window, cx| TextInput::new(TextInputConfig::composer("Composer…"), cx));
+    let mut events = svcx.events(&standalone);
+    svcx.update(|window, cx| {
+        standalone.update(cx, |ti, cx| ti.focus(window, cx));
+    });
+    svcx.run_until_parked();
+
+    svcx.simulate_input("alpha beta!");
+    svcx.simulate_keystrokes("backspace");
+    assert_eq!(
+        standalone.read_with(svcx, |i, _| i.text().to_owned()),
+        "alpha beta"
+    );
+
+    while events.try_recv().is_ok() {}
+    svcx.simulate_keystrokes("shift-enter");
+    assert_eq!(
+        standalone.read_with(svcx, |i, _| i.text().to_owned()),
+        "alpha beta\n"
+    );
+    let shift_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(
+        shift_events,
+        vec![TextInputEvent::Change("alpha beta\n".into())],
+        "Shift+Enter must insert a newline and never emit Submit or SecondarySubmit"
+    );
+
+    svcx.simulate_keystrokes("enter");
+    let enter_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(enter_events, vec![TextInputEvent::Submit]);
+
+    let steer_key = if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+    svcx.simulate_keystrokes(steer_key);
+    let steer_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert_eq!(steer_events, vec![TextInputEvent::SecondarySubmit]);
+
+    let mut h = open_root(cx);
+    let (rt, store) = h
+        .session
+        .read_with(&h.vcx, |s, _| (s.rt.clone(), s.store.clone()));
+    h.session.update(&mut h.vcx, |s, cx| {
+        assert!(s.open_agent_inline_by_id(AGENT_MAP_VIEW, cx));
+    });
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(|snap| {
+                snap.transcript
+                    .values()
+                    .any(|item| item.thread_id == THREAD_MAP_VIEW)
+            }),
+        )
+        .await
+        .expect("inline map-view transcript arrives")
+        .expect("store stream alive");
+    });
+    h.vcx.run_until_parked();
+
+    let inline_input_pos = h.session.read_with(&h.vcx, |s, _| {
+        let layout = layout_for(s, 1440.0, 900.0);
+        point(
+            px(layout.panel.x + layout.panel.w * 0.5),
+            px(layout.panel.bottom() - 74.0),
+        )
+    });
+    h.vcx.simulate_click(inline_input_pos, Modifiers::none());
+    h.vcx.run_until_parked();
+
+    let initial_queue = store
+        .snapshot()
+        .queue
+        .values()
+        .filter(|q| q.thread_id == THREAD_MAP_VIEW)
+        .count();
+    let initial_transcript = store
+        .snapshot()
+        .transcript
+        .values()
+        .filter(|t| t.thread_id == THREAD_MAP_VIEW)
+        .count();
+
+    h.vcx.simulate_input("first linex");
+    h.vcx.simulate_keystrokes("backspace");
+    h.vcx.simulate_keystrokes("shift-enter");
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.session
+            .read_with(&h.vcx, |s, _| s.thread_draft(THREAD_MAP_VIEW)),
+        "first line\n",
+        "Shift+Enter in live composer inserts newline"
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .queue
+            .values()
+            .filter(|q| q.thread_id == THREAD_MAP_VIEW)
+            .count(),
+        initial_queue,
+        "Shift+Enter must never enqueue or submit"
+    );
+    assert_eq!(
+        store
+            .snapshot()
+            .transcript
+            .values()
+            .filter(|t| t.thread_id == THREAD_MAP_VIEW)
+            .count(),
+        initial_transcript,
+        "Shift+Enter must never steer"
+    );
+
+    h.vcx.simulate_input("second line");
+    assert_eq!(
+        h.session
+            .read_with(&h.vcx, |s, _| s.thread_draft(THREAD_MAP_VIEW)),
+        "first line\nsecond line"
+    );
+    h.vcx.simulate_keystrokes("enter");
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(|snap| {
+                snap.queue.values().any(|q| {
+                    q.thread_id == THREAD_MAP_VIEW && q.text_preview == "first line\nsecond line"
+                })
+            }),
+        )
+        .await
+        .expect("Enter enqueues multi-line message in store")
+        .expect("store stream alive");
+    });
+    h.vcx.run_until_parked();
+    assert_eq!(
+        h.session
+            .read_with(&h.vcx, |s, _| s.thread_draft(THREAD_MAP_VIEW)),
+        "",
+        "draft clears after Enter submit receipt"
+    );
+
+    h.vcx.simulate_input("pivot to cached tiles");
+    h.vcx.simulate_keystrokes(steer_key);
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(|snap| {
+                snap.transcript.values().any(|item| {
+                    item.thread_id == THREAD_MAP_VIEW
+                        && matches!(
+                            item.body.as_ref(),
+                            Some(v1::transcript_item::Body::Text(t)) if t.text == "pivot to cached tiles"
+                        )
+                })
+            }),
+        )
+        .await
+        .expect("Ctrl+Enter steers current turn via real store RPC")
+        .expect("store stream alive");
+    });
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error, None);
+        assert_eq!(s.thread_draft(THREAD_MAP_VIEW), "");
+    });
+    store.close();
+}
+
+#[gpui::test]
+fn ctrl_n_new_thread_popover_preserves_active_thread_dismisses_on_esc_and_creates_via_rpc(
+    cx: &mut TestAppContext,
+) {
+    let mut h = open_root(cx);
+    let (rt, store, initial_mission, initial_count) = h.session.update(&mut h.vcx, |s, cx| {
+        s.set_composer_draft("keep current draft".to_owned(), cx);
+        (
+            s.rt.clone(),
+            s.store.clone(),
+            s.active_mission_id.clone(),
+            s.snapshot.missions.len(),
+        )
+    });
+    assert_eq!(initial_mission, MISSION_LIVE);
+
+    h.vcx.simulate_keystrokes("ctrl-n");
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(s.new_thread_popover_open);
+        assert_eq!(s.active_mission_id, MISSION_LIVE);
+        assert_eq!(s.composer_draft, "keep current draft");
+    });
+
+    h.vcx.simulate_input("Temporary draft prompt");
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.active_mission_id, MISSION_LIVE);
+        assert_eq!(s.composer_draft, "keep current draft");
+    });
+
+    h.vcx.simulate_keystrokes("escape");
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(!s.new_thread_popover_open);
+        assert_eq!(s.active_mission_id, MISSION_LIVE);
+        assert_eq!(s.composer_draft, "keep current draft");
+        assert_eq!(s.snapshot.missions.len(), initial_count);
+    });
+
+    h.vcx.simulate_keystrokes("ctrl-n");
+    h.vcx.run_until_parked();
+    h.vcx.simulate_input("Ship offline tile cache");
+    h.vcx.simulate_keystrokes("enter");
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(|snap| {
+                snap.missions
+                    .values()
+                    .any(|m| m.title.contains("Ship offline tile cache"))
+            }),
+        )
+        .await
+        .expect("created thread arrives via CreateMission RPC")
+        .expect("store stream alive");
+    });
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(!s.new_thread_popover_open);
+        assert_eq!(s.last_error, None);
+        assert_ne!(s.active_mission_id, MISSION_LIVE);
+        assert!(
+            s.active_mission()
+                .is_some_and(|m| m.title.contains("Ship offline tile cache"))
+        );
+    });
+    store.close();
+}
+
+#[gpui::test]
+fn ctrl_m_route_picker_searches_auto_selects_context_mode_and_dispatches_handoff(
+    cx: &mut TestAppContext,
+) {
+    assert_eq!(
+        default_context_mode(HARNESS_CLAUDE, HARNESS_CLAUDE),
+        HandoffContextMode::FullContext
+    );
+    assert_eq!(
+        default_context_mode(HARNESS_CLAUDE, HARNESS_CODEX),
+        HandoffContextMode::SmartSummary
+    );
+
+    let mut h = open_root(cx);
+    let (rt, store) = h
+        .session
+        .read_with(&h.vcx, |s, _| (s.rt.clone(), s.store.clone()));
+
+    h.vcx.simulate_keystrokes("ctrl-m");
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(s.route_picker_open);
+        assert_eq!(
+            s.route_picker_target_agent.as_deref(),
+            Some(AGENT_COORDINATOR)
+        );
+    });
+
+    // Coordinator starts pinned on Claude; searching another Claude route auto-selects Full context.
+    h.vcx.simulate_input("claude opus max");
+    h.vcx.simulate_keystrokes("enter");
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(!s.route_picker_open);
+        let staged = s
+            .staged_handoffs
+            .get(AGENT_COORDINATOR)
+            .expect("same-provider route staged for Coordinator");
+        assert_eq!(staged.account_key, ACCOUNT_CLAUDE_MAX);
+        assert_eq!(staged.context_mode, HandoffContextMode::FullContext);
+    });
+
+    // Cross-provider switch from Claude -> Codex auto-selects Smart summary.
+    h.vcx.simulate_keystrokes("ctrl-m");
+    h.vcx.run_until_parked();
+    h.vcx.simulate_input("codex team");
+    h.vcx.simulate_keystrokes("enter");
+    h.vcx.run_until_parked();
+    let staged = h.session.read_with(&h.vcx, |s, _| {
+        assert!(!s.route_picker_open);
+        s.staged_handoffs
+            .get(AGENT_COORDINATOR)
+            .expect("cross-provider route staged for Coordinator")
+            .clone()
+    });
+    assert_eq!(staged.account_key, ACCOUNT_CODEX_TEAM);
+    assert_eq!(staged.context_mode, HandoffContextMode::SmartSummary);
+
+    // Sending the next message commits SetAgentRoute with SmartSummary (Compact) via real store RPC.
+    let coord_target = h.session.read_with(&h.vcx, |s, _| {
+        s.resolve_agent_target(AGENT_COORDINATOR)
+            .expect("coordinator target")
+    });
+    h.session.update(&mut h.vcx, |s, cx| {
+        s.send_or_queue_for_target(&coord_target, "Continue on Codex".to_owned(), cx);
+    });
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(|snap| {
+                snap.pins
+                    .get(AGENT_COORDINATOR)
+                    .is_some_and(|p| p.account_key == ACCOUNT_CODEX_TEAM)
+                    && snap.route_events.values().any(|ev| {
+                        ev.agent_id == AGENT_COORDINATOR
+                            && ev.to_account_key == ACCOUNT_CODEX_TEAM
+                            && ev.kind == Some(v1::RouteEventKind::ManualSwitch as i32)
+                    })
+                    && snap.transcript.values().any(|item| {
+                        matches!(
+                            item.body.as_ref(),
+                            Some(v1::transcript_item::Body::Handoff(h))
+                                if h.to_account_key == ACCOUNT_CODEX_TEAM
+                                    && h.context_policy == Some(v1::ContextPolicy::Compact as i32)
+                        )
+                    })
+            }),
+        )
+        .await
+        .expect("SetAgentRoute handoff committed in store")
+        .expect("store stream alive");
+    });
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert_eq!(s.last_error, None);
+        assert!(!s.staged_handoffs.contains_key(AGENT_COORDINATOR));
+    });
+    store.close();
+}
+
+#[gpui::test]
+fn compact_sidebar_account_avatar_opens_anchored_popover_and_esc_dismisses(
+    cx: &mut TestAppContext,
+) {
+    let mut h = open_root(cx);
+    assert!(!h.session.read_with(&h.vcx, |s, _| s.account_popover_open));
+
+    // Expanded rail bottom-left avatar button (#rail-account-avatar): x=10..36, y=864..890 at 1440x900.
+    h.vcx
+        .simulate_click(point(px(23.0), px(877.0)), Modifiers::none());
+    h.vcx.run_until_parked();
+    assert!(
+        h.session.read_with(&h.vcx, |s, _| s.account_popover_open),
+        "clicking sidebar account avatar opens anchored Account Popover"
+    );
+
+    h.vcx.simulate_keystrokes("escape");
+    h.vcx.run_until_parked();
+    assert!(
+        !h.session.read_with(&h.vcx, |s, _| s.account_popover_open),
+        "Escape dismisses Account Popover cleanly"
+    );
+
+    h.vcx.simulate_keystrokes("ctrl-b");
+    h.vcx.run_until_parked();
+    assert!(h.session.read_with(&h.vcx, |s, _| s.sidebar_collapsed));
+
+    // Folded rail bottom avatar button (#folded-account-avatar): centered in 60px rail above 30px settings icon.
+    h.vcx
+        .simulate_click(point(px(30.0), px(839.0)), Modifiers::none());
+    h.vcx.run_until_parked();
+    assert!(
+        h.session.read_with(&h.vcx, |s, _| s.account_popover_open),
+        "clicking folded sidebar account avatar opens anchored Account Popover"
+    );
+
+    h.vcx.simulate_keystrokes("escape");
+    h.vcx.run_until_parked();
+    assert!(
+        !h.session.read_with(&h.vcx, |s, _| s.account_popover_open),
+        "Escape dismisses Account Popover opened from folded rail"
+    );
+}
+
+#[gpui::test]
+fn new_thread_popover_keeps_open_and_preserves_draft_edited_mid_submit(cx: &mut TestAppContext) {
+    let mut h = open_root(cx);
+    let (rt, store) = h
+        .session
+        .read_with(&h.vcx, |s, _| (s.rt.clone(), s.store.clone()));
+
+    h.vcx.simulate_keystrokes("ctrl-n");
+    h.vcx.run_until_parked();
+    assert!(
+        h.session
+            .read_with(&h.vcx, |s, _| s.new_thread_popover_open)
+    );
+
+    h.vcx.simulate_input("First thread draft");
+    h.vcx.simulate_keystrokes("enter");
+    h.vcx.run_until_parked();
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(s.new_thread_popover_open);
+        assert!(
+            s.new_thread_submitting,
+            "current_thread tokio runtime keeps CreateMission in flight until driven"
+        );
+    });
+
+    h.vcx.simulate_input(" — edited mid submit");
+    h.vcx.run_until_parked();
+    let new_thread_input = h.vcx.update(|_, cx| {
+        input_for(
+            "new-thread-prompt",
+            TextInputConfig::composer("What do you want to work on? (optional)"),
+            cx,
+        )
+    });
+    assert_eq!(
+        h.vcx
+            .update(|_, cx| new_thread_input.read(cx).text().to_owned()),
+        "First thread draft — edited mid submit"
+    );
+
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(|snap| {
+                snap.missions
+                    .values()
+                    .any(|m| m.title.contains("First thread draft"))
+            }),
+        )
+        .await
+        .expect("first submission arrives via CreateMission RPC")
+        .expect("store stream alive");
+    });
+    h.vcx.run_until_parked();
+    h.session.update(&mut h.vcx, |_, cx| cx.notify());
+    h.vcx.run_until_parked();
+
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(
+            s.new_thread_popover_open,
+            "popover must remain open when prompt was edited while submission was in flight"
+        );
+        assert!(!s.new_thread_submitting);
+        assert_eq!(s.active_mission_id, MISSION_LIVE);
+        assert!(
+            s.toasts
+                .iter()
+                .any(|t| t.title.as_ref() == "Thread created"),
+            "expected Thread created toast, got {:?}",
+            s.toasts
+        );
+    });
+    assert_eq!(
+        h.vcx
+            .update(|_, cx| new_thread_input.read(cx).text().to_owned()),
+        "First thread draft — edited mid submit",
+        "newer mid-submit draft must stay intact after completion and subsequent renders"
+    );
+
+    h.vcx.simulate_keystrokes("enter");
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(|snap| {
+                snap.missions
+                    .values()
+                    .any(|m| m.title.contains("First thread draft — edited mid submit"))
+            }),
+        )
+        .await
+        .expect("edited draft submits cleanly as second thread")
+        .expect("store stream alive");
+    });
+    h.vcx.run_until_parked();
+
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(
+            !s.new_thread_popover_open,
+            "unchanged second submission closes popover cleanly"
+        );
+        assert!(!s.new_thread_submitting);
+        assert!(
+            s.active_mission()
+                .is_some_and(|m| m.title.contains("First thread draft — edited mid submit"))
+        );
+    });
+    assert_eq!(
+        h.vcx
+            .update(|_, cx| new_thread_input.read(cx).text().to_owned()),
+        ""
+    );
+
+    store.close();
+}
+
+#[gpui::test]
+fn create_empty_with_prefilled_text_closes_popover_and_selects_new_thread(cx: &mut TestAppContext) {
+    let mut h = open_root(cx);
+    let (rt, store) = h
+        .session
+        .read_with(&h.vcx, |s, _| (s.rt.clone(), s.store.clone()));
+    let before_count = store.snapshot().missions.len();
+
+    h.vcx.simulate_keystrokes("ctrl-n");
+    h.vcx.run_until_parked();
+    h.vcx
+        .simulate_input("Prefilled text ignored by Create empty");
+    h.vcx.run_until_parked();
+
+    h.vcx.simulate_keystrokes("ctrl-shift-enter");
+    rt.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.wait_for(move |snap| snap.missions.len() > before_count),
+        )
+        .await
+        .expect("create empty thread arrives via CreateMission RPC")
+        .expect("store stream alive");
+    });
+    h.vcx.run_until_parked();
+
+    h.session.read_with(&h.vcx, |s, _| {
+        assert!(
+            !s.new_thread_popover_open,
+            "Create empty with prefilled text must close popover when draft was not edited mid-submit"
+        );
+        assert_ne!(
+            s.active_mission_id, MISSION_LIVE,
+            "Create empty must select the newly created thread"
+        );
+    });
+    store.close();
 }

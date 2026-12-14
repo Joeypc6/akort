@@ -57,6 +57,8 @@ pub enum PendingPreview {
         item_id: String,
         held: Option<bool>,
         removed: bool,
+        text: Option<String>,
+        before_id: Option<Option<String>>,
     },
     Triage {
         finding_id: String,
@@ -101,6 +103,59 @@ pub enum QueueEdit {
     MoveBefore(Option<String>),
 }
 
+#[derive(Debug, Clone)]
+pub struct AgentRouteState<'a> {
+    pub pin: Option<&'a v1::Pin>,
+    pub latest_event: Option<&'a v1::RouteEvent>,
+    pub account: Option<&'a v1::Account>,
+    pub quotas: Vec<&'a v1::QuotaWindow>,
+    pub effective_policy: Option<&'a v1::FallbackPolicy>,
+    pub can_failback: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeedsYouSource<'a> {
+    pub mission_id: Option<&'a str>,
+    pub mission_title: Option<&'a str>,
+    pub agent_title: Option<&'a str>,
+    pub agent_role: Option<&'a str>,
+}
+
+/// Transparent token/cost counterfactual and planning efficiency metrics derived from snapshot state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DelegationEfficiency {
+    pub actual_total_tokens: u64,
+    pub actual_input_tokens: u64,
+    pub actual_cached_tokens: u64,
+    pub actual_cost_micros: u64,
+    pub has_cost_data: bool,
+    pub priced_sample_count: usize,
+    pub total_sample_count: usize,
+    pub all_samples_priced: bool,
+    pub usage_pages_complete: bool,
+    pub active_agent_count: usize,
+    pub estimated_single_thread_tokens: u64,
+    pub estimated_single_thread_cost_micros: u64,
+    pub input_token_savings_pct: u8,
+    pub planned_lane_count: usize,
+    pub planned_reviewed_count: usize,
+    pub planned_first_pass_count: usize,
+    pub planned_first_pass_pct: u8,
+    pub planned_avg_rounds_tenths: u16,
+    pub adhoc_lane_count: usize,
+    pub adhoc_reviewed_count: usize,
+    pub adhoc_first_pass_count: usize,
+    pub adhoc_first_pass_pct: u8,
+    pub adhoc_avg_rounds_tenths: u16,
+    pub resolved_spec_decisions: usize,
+    pub open_spec_decisions: usize,
+    pub precode_spec_catches: usize,
+    pub delta_review_saves: usize,
+    pub file_lock_collisions: usize,
+}
+
+const LONG_CONTEXT_CLIFF_TOKENS: u128 = 200_000;
+
 /// Immutable projection published after every applied change; unchanged collections share their `Arc`.
 #[derive(Debug, Clone, Default)]
 pub struct StoreSnapshot {
@@ -115,14 +170,23 @@ pub struct StoreSnapshot {
     pub transcript: Arc<BTreeMap<String, v1::TranscriptItem>>,
     pub requests: Arc<BTreeMap<String, v1::OwnerRequest>>,
     pub plan_nodes: Arc<BTreeMap<String, v1::PlanNode>>,
+    pub plan_edges: Arc<BTreeMap<String, v1::Edge>>,
     pub findings: Arc<BTreeMap<String, v1::Finding>>,
     pub lane_gates: Arc<BTreeMap<String, v1::LaneGate>>,
+    pub file_locks: Arc<BTreeMap<String, v1::FileLock>>,
     pub prs: Arc<BTreeMap<String, v1::PullRequest>>,
     pub pins: Arc<BTreeMap<String, v1::Pin>>,
     pub accounts: Arc<BTreeMap<String, v1::Account>>,
+    pub quotas: Arc<BTreeMap<String, v1::QuotaWindow>>,
+    pub harnesses: Arc<BTreeMap<String, v1::Harness>>,
+    pub models: Arc<BTreeMap<String, v1::Model>>,
+    pub pools: Arc<BTreeMap<String, v1::Pool>>,
     pub route_events: Arc<BTreeMap<String, v1::RouteEvent>>,
     pub policies: Arc<BTreeMap<String, v1::FallbackPolicy>>,
+    pub usage_samples: Arc<BTreeMap<String, v1::UsageSample>>,
+    pub usage_pages_complete: bool,
     pub environments: Arc<BTreeMap<String, v1::Environment>>,
+    pub connection_routes: Arc<BTreeMap<String, v1::ConnectionRoute>>,
     pub recovery_batches: Arc<BTreeMap<String, v1::RecoveryBatch>>,
     pub recovery_leads: Arc<BTreeMap<(String, String), v1::RecoveryLeadEntry>>,
     pub recovery_outcomes: Arc<BTreeMap<(String, String), v1::RecoveryLeadOutcome>>,
@@ -207,7 +271,7 @@ impl StoreSnapshot {
         self.agents.values().find(|a| a.thread_id == thread_id)
     }
 
-    pub fn agent_mission(&self, agent_id: &str) -> Option<String> {
+    fn agent_mission_entry(&self, agent_id: &str) -> Option<(&str, &v1::Mission)> {
         let mut cursor = agent_id;
         for _ in 0..=self.agents.len() {
             let agent = self.agents.get(cursor)?;
@@ -218,11 +282,180 @@ impl StoreSnapshot {
                         .missions
                         .iter()
                         .find(|(_, m)| m.root_id == cursor)
-                        .map(|(id, _)| id.clone());
+                        .map(|(id, m)| (id.as_str(), m));
                 }
             }
         }
         None
+    }
+
+    pub fn agent_mission(&self, agent_id: &str) -> Option<String> {
+        self.agent_mission_entry(agent_id)
+            .map(|(id, _)| id.to_owned())
+    }
+
+    pub fn thread_transcript(&self, thread_id: &str) -> Vec<&v1::TranscriptItem> {
+        let mut items: Vec<&v1::TranscriptItem> = self
+            .transcript
+            .values()
+            .filter(|t| t.thread_id == thread_id)
+            .collect();
+        items.sort_by(|a, b| {
+            a.ordinal
+                .cmp(&b.ordinal)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        items
+    }
+
+    pub fn latest_handoff(&self, thread_id: &str) -> Option<&v1::HandoffNotice> {
+        self.thread_transcript(thread_id)
+            .into_iter()
+            .rev()
+            .find_map(|item| match &item.body {
+                Some(v1::transcript_item::Body::Handoff(notice)) => Some(notice),
+                _ => None,
+            })
+    }
+
+    pub fn agent_route_state(&self, agent_id: &str) -> AgentRouteState<'_> {
+        use v1::fallback_policy::Scope;
+        let pin = self.pins.get(agent_id);
+        let latest_event = self
+            .route_events
+            .values()
+            .filter(|e| e.agent_id == agent_id)
+            .max_by(|a, b| {
+                let ts = |e: &v1::RouteEvent| {
+                    e.occurred_at
+                        .as_ref()
+                        .map_or((0, 0), |t| (t.seconds, t.nanos))
+                };
+                ts(a)
+                    .cmp(&ts(b))
+                    .then_with(|| a.pin_generation.cmp(&b.pin_generation))
+                    .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+            });
+        let account_key = pin
+            .map(|p| p.account_key.as_str())
+            .filter(|k| !k.is_empty());
+        let account = account_key.and_then(|k| self.accounts.get(k));
+        let mut quotas: Vec<&v1::QuotaWindow> = match account_key {
+            Some(key) => self
+                .quotas
+                .values()
+                .filter(|q| q.account_key == key)
+                .collect(),
+            None => Vec::new(),
+        };
+        quotas.sort_by(|a, b| {
+            a.window_key
+                .cmp(&b.window_key)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        let mission_id = self.agent_mission_entry(agent_id).map(|(id, _)| id);
+        let role_key = self
+            .agents
+            .get(agent_id)
+            .map(|a| a.role_key.as_str())
+            .filter(|k| !k.is_empty());
+        let pool_key = pin
+            .and_then(|p| p.route.as_ref())
+            .map(|r| r.pool_key.as_str())
+            .filter(|k| !k.is_empty());
+        let find_policy = |pred: &dyn Fn(&Scope) -> bool| {
+            self.policies
+                .values()
+                .find(|p| p.scope.as_ref().is_some_and(pred))
+        };
+        let effective_policy = mission_id
+            .and_then(|id| find_policy(&|s| matches!(s, Scope::MissionId(m) if m == id)))
+            .or_else(|| {
+                role_key
+                    .and_then(|key| find_policy(&|s| matches!(s, Scope::RoleKey(r) if r == key)))
+            })
+            .or_else(|| {
+                pool_key
+                    .and_then(|key| find_policy(&|s| matches!(s, Scope::PoolKey(p) if p == key)))
+            });
+        let on_non_primary = pin
+            .and_then(|p| p.route.as_ref())
+            .zip(effective_policy.and_then(|pol| pol.primary.as_ref()))
+            .is_some_and(|(cur, primary)| {
+                cur.harness_key != primary.harness_key
+                    || cur.model_key != primary.model_key
+                    || cur.pool_key != primary.pool_key
+                    || (!primary.environment_id.is_empty()
+                        && cur.environment_id != primary.environment_id)
+            });
+        let rolled_over = pin.zip(latest_event).is_some_and(|(p, e)| {
+            e.pin_generation == p.generation && e.kind == Some(v1::RouteEventKind::Rollover as i32)
+        });
+        AgentRouteState {
+            pin,
+            latest_event,
+            account,
+            quotas,
+            effective_policy,
+            can_failback: pin.is_some() && (on_non_primary || rolled_over),
+        }
+    }
+
+    pub fn environment_routes(&self, env_id: &str) -> Vec<&v1::ConnectionRoute> {
+        let mut routes: Vec<&v1::ConnectionRoute> = self
+            .connection_routes
+            .values()
+            .filter(|r| r.environment_id == env_id)
+            .collect();
+        routes.sort_by(|a, b| {
+            b.preferred
+                .cmp(&a.preferred)
+                .then_with(|| rid(&a.r#ref).cmp(rid(&b.r#ref)))
+        });
+        routes
+    }
+
+    pub fn preferred_route(&self, env_id: &str) -> Option<&v1::ConnectionRoute> {
+        let env_route_id = self
+            .environments
+            .get(env_id)
+            .and_then(|e| e.route_ref.as_ref())
+            .map(|r| r.id.as_str())
+            .filter(|id| !id.is_empty());
+        let routes = self.environment_routes(env_id);
+        routes
+            .iter()
+            .copied()
+            .find(|r| r.preferred)
+            .or_else(|| {
+                env_route_id.and_then(|id| routes.iter().copied().find(|r| rid(&r.r#ref) == id))
+            })
+            .or_else(|| routes.into_iter().next())
+    }
+
+    pub fn needs_you_source<'a>(&'a self, req: &'a v1::OwnerRequest) -> NeedsYouSource<'a> {
+        let non_empty = |s: Option<&'a str>| s.filter(|v| !v.is_empty());
+        let agent = self.agents.get(&req.source_id);
+        let mission_entry = self.agent_mission_entry(&req.source_id);
+        let mission_id =
+            non_empty(req.source_mission_id.as_deref()).or_else(|| mission_entry.map(|(id, _)| id));
+        let mission_title = non_empty(req.source_mission_title.as_deref()).or_else(|| {
+            mission_id
+                .and_then(|id| self.missions.get(id))
+                .or_else(|| mission_entry.map(|(_, m)| m))
+                .map(|m| m.title.as_str())
+                .filter(|t| !t.is_empty())
+        });
+        let agent_title = non_empty(req.source_agent_title.as_deref())
+            .or_else(|| agent.map(|a| a.title.as_str()).filter(|t| !t.is_empty()));
+        let agent_role = non_empty(req.source_agent_role.as_deref())
+            .or_else(|| agent.map(|a| a.role_key.as_str()).filter(|r| !r.is_empty()));
+        NeedsYouSource {
+            mission_id,
+            mission_title,
+            agent_title,
+            agent_role,
+        }
     }
 
     /// Confirmed queue items with tentative edits applied, followed by tentative appends in submit order.
@@ -238,16 +471,22 @@ impl StoreSnapshot {
             let id = rid(&item.r#ref).to_owned();
             let mut held = item.held;
             let mut removed = false;
+            let mut text = (!item.text_preview.is_empty()).then(|| item.text_preview.clone());
             for pending in self.pending.values() {
                 if let PendingPreview::QueueEdit {
                     item_id,
                     held: h,
                     removed: r,
+                    text: t,
+                    ..
                 } = &pending.preview
                     && item_id == &id
                 {
                     held = h.unwrap_or(held);
                     removed |= *r;
+                    if let Some(replacement) = t {
+                        text = Some(replacement.clone());
+                    }
                 }
             }
             if !removed {
@@ -256,9 +495,28 @@ impl StoreSnapshot {
                     order_key: item.order_key.clone(),
                     held,
                     tentative: false,
-                    text: None,
+                    text,
                     revision: rrev(&item.r#ref),
                 });
+            }
+        }
+        for pending in self.pending.values() {
+            if let PendingPreview::QueueEdit {
+                item_id,
+                before_id: Some(before),
+                ..
+            } = &pending.preview
+                && let Some(from) = out.iter().position(|e| e.item_id == *item_id)
+            {
+                let entry = out.remove(from);
+                let to = match before.as_deref() {
+                    Some(target_id) => out
+                        .iter()
+                        .position(|e| e.item_id == target_id)
+                        .unwrap_or(out.len()),
+                    None => out.len(),
+                };
+                out.insert(to, entry);
             }
         }
         for pending in self.pending.values() {
@@ -304,7 +562,412 @@ impl StoreSnapshot {
             .count()
     }
 
-    fn apply_change(&mut self, change: Change, seen: &mut BTreeSet<String>) {
+    /// Computes multi-agent delegation savings and planning-discipline metrics directly from real snapshot records.
+    pub fn delegation_efficiency(&self) -> DelegationEfficiency {
+        self.delegation_efficiency_scoped(None, None, None, None)
+    }
+
+    pub fn delegation_efficiency_scoped(
+        &self,
+        mission_id: Option<&str>,
+        agent_id: Option<&str>,
+        account_key: Option<&str>,
+        harness_key: Option<&str>,
+    ) -> DelegationEfficiency {
+        let mission_id = mission_id.filter(|s| !s.is_empty());
+        let agent_id = agent_id.filter(|s| !s.is_empty());
+        let account_key = account_key.filter(|s| !s.is_empty());
+        let harness_key = harness_key.filter(|s| !s.is_empty());
+        let scoped = mission_id.is_some()
+            || agent_id.is_some()
+            || account_key.is_some()
+            || harness_key.is_some();
+
+        let sample_harness = |sample: &v1::UsageSample| -> Option<&str> {
+            self.accounts
+                .get(&sample.account_key)
+                .map(|a| a.harness_key.as_str())
+                .filter(|h| !h.is_empty())
+                .or_else(|| {
+                    self.pins
+                        .get(&sample.agent_id)
+                        .and_then(|p| p.route.as_ref())
+                        .map(|r| r.harness_key.as_str())
+                        .filter(|h| !h.is_empty())
+                })
+                .or_else(|| {
+                    self.models
+                        .values()
+                        .find(|m| m.model_key == sample.model_key)
+                        .map(|m| m.harness_key.as_str())
+                        .filter(|h| !h.is_empty())
+                })
+        };
+
+        let mut by_agent: BTreeMap<&str, (u64, u64, u64, u64)> = BTreeMap::new();
+        let mut actual_input_tokens = 0u64;
+        let mut actual_cached_tokens = 0u64;
+        let mut actual_output_tokens = 0u64;
+        let mut actual_cost_micros = 0u64;
+        let mut priced_sample_count = 0usize;
+        let mut total_sample_count = 0usize;
+
+        for (sample_id, sample) in self.usage_samples.iter() {
+            if let Some(aid) = agent_id
+                && sample.agent_id != aid
+            {
+                continue;
+            }
+            if let Some(akey) = account_key
+                && sample.account_key != akey
+            {
+                continue;
+            }
+            if let Some(mid) = mission_id
+                && !self
+                    .agent_mission_entry(&sample.agent_id)
+                    .is_some_and(|(id, _)| id == mid)
+            {
+                continue;
+            }
+            if let Some(hkey) = harness_key
+                && sample_harness(sample) != Some(hkey)
+            {
+                continue;
+            }
+            total_sample_count += 1;
+            if sample.cost_micros.is_some() {
+                priced_sample_count += 1;
+            }
+            let total = sample
+                .input_tokens
+                .saturating_add(sample.cached_tokens)
+                .saturating_add(sample.output_tokens);
+            let cost = sample.cost_micros.unwrap_or(0);
+            if total == 0 && cost == 0 {
+                continue;
+            }
+            actual_input_tokens = actual_input_tokens.saturating_add(sample.input_tokens);
+            actual_cached_tokens = actual_cached_tokens.saturating_add(sample.cached_tokens);
+            actual_output_tokens = actual_output_tokens.saturating_add(sample.output_tokens);
+            actual_cost_micros = actual_cost_micros.saturating_add(cost);
+            let key = if sample.agent_id.is_empty() {
+                sample_id.as_str()
+            } else {
+                sample.agent_id.as_str()
+            };
+            let entry = by_agent.entry(key).or_default();
+            entry.0 = entry.0.saturating_add(sample.input_tokens);
+            entry.1 = entry.1.saturating_add(sample.cached_tokens);
+            entry.2 = entry.2.saturating_add(sample.output_tokens);
+            entry.3 = entry.3.saturating_add(cost);
+        }
+
+        let has_cost_data = priced_sample_count > 0;
+        let all_samples_priced =
+            total_sample_count > 0 && priced_sample_count == total_sample_count;
+        let active_agent_count = by_agent.len();
+        let actual_prompt = u128::from(actual_input_tokens) + u128::from(actual_cached_tokens);
+        let actual_total_tokens = actual_input_tokens
+            .saturating_add(actual_cached_tokens)
+            .saturating_add(actual_output_tokens);
+
+        let (
+            estimated_single_thread_tokens,
+            estimated_single_thread_cost_micros,
+            input_token_savings_pct,
+        ) = if active_agent_count <= 1 || actual_prompt == 0 {
+            (
+                actual_total_tokens,
+                if all_samples_priced {
+                    actual_cost_micros
+                } else {
+                    0
+                },
+                0u8,
+            )
+        } else {
+            let mut total_context = 0u128;
+            let mut agents: Vec<(u128, u128)> = Vec::with_capacity(active_agent_count);
+            for &(input, cached, output, _) in by_agent.values() {
+                let prompt = u128::from(input) + u128::from(cached);
+                let delta = u128::from(input) + u128::from(output);
+                let context = if delta > 0 { delta } else { prompt };
+                let turns = (2 * prompt)
+                    .checked_div(delta)
+                    .map_or(1, |q| q.saturating_sub(1).max(1));
+                total_context += context;
+                agents.push((turns, context));
+            }
+            let mut extra_prompt_twice = 0u128;
+            for (turns, context) in agents {
+                let other_context = total_context.saturating_sub(context);
+                extra_prompt_twice += turns.saturating_mul(other_context);
+            }
+            let extra_prompt = extra_prompt_twice / 2;
+            let single_prompt = actual_prompt + extra_prompt;
+            let single_total =
+                (u128::from(actual_total_tokens) + extra_prompt).min(u128::from(u64::MAX)) as u64;
+            let savings_pct = (extra_prompt * 100 + single_prompt / 2)
+                .checked_div(single_prompt)
+                .map_or(0, |v| v.min(99) as u8);
+            let single_cost = if actual_cost_micros == 0 || !all_samples_priced {
+                0
+            } else {
+                let actual_in = u128::from(actual_input_tokens);
+                let actual_cache = u128::from(actual_cached_tokens);
+                let actual_out = u128::from(actual_output_tokens);
+                let actual_input_units = actual_in * 10 + actual_cache;
+                let actual_units = actual_input_units + actual_out * 50;
+                let extra_cached = (extra_prompt * actual_cache) / actual_prompt;
+                let extra_uncached = extra_prompt - extra_cached;
+                let single_input_units =
+                    (actual_in + extra_uncached) * 10 + (actual_cache + extra_cached);
+                let surcharge_units = if total_context > LONG_CONTEXT_CLIFF_TOKENS {
+                    let c2 = total_context.saturating_mul(total_context);
+                    let cliff2 = LONG_CONTEXT_CLIFF_TOKENS * LONG_CONTEXT_CLIFF_TOKENS;
+                    single_input_units.saturating_mul(c2 - cliff2) / c2.max(1)
+                } else {
+                    0
+                };
+                let single_units = single_input_units + surcharge_units + actual_out * 50;
+                u128::from(actual_cost_micros)
+                    .saturating_mul(single_units)
+                    .saturating_add(actual_units / 2)
+                    .checked_div(actual_units)
+                    .map_or(actual_cost_micros, |scaled| {
+                        scaled
+                            .max(u128::from(actual_cost_micros))
+                            .min(u128::from(u64::MAX)) as u64
+                    })
+            };
+            (single_total, single_cost, savings_pct)
+        };
+
+        let node_in_scope = |node: &v1::PlanNode| -> bool {
+            if let Some(aid) = agent_id
+                && node.owner != aid
+            {
+                return false;
+            }
+            if let Some(mid) = mission_id
+                && !self
+                    .agent_mission_entry(&node.owner)
+                    .is_some_and(|(id, _)| id == mid)
+            {
+                return false;
+            }
+            if let Some(akey) = account_key
+                && !self
+                    .pins
+                    .get(&node.owner)
+                    .is_some_and(|p| p.account_key == akey)
+            {
+                return false;
+            }
+            if let Some(hkey) = harness_key {
+                let node_harness = self.pins.get(&node.owner).and_then(|p| {
+                    p.route
+                        .as_ref()
+                        .map(|r| r.harness_key.as_str())
+                        .filter(|h| !h.is_empty())
+                        .or_else(|| {
+                            self.accounts
+                                .get(&p.account_key)
+                                .map(|a| a.harness_key.as_str())
+                                .filter(|h| !h.is_empty())
+                        })
+                });
+                if node_harness != Some(hkey) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let mut planned_lane_count = 0usize;
+        let mut planned_reviewed = 0u64;
+        let mut planned_first_pass = 0u64;
+        let mut planned_rounds = 0u64;
+        let mut adhoc_lane_count = 0usize;
+        let mut adhoc_reviewed = 0u64;
+        let mut adhoc_first_pass = 0u64;
+        let mut adhoc_rounds = 0u64;
+        let mut resolved_spec_decisions = 0usize;
+        let mut open_spec_decisions = 0usize;
+        let mut precode_spec_catches = 0usize;
+        let mut delta_review_saves = 0usize;
+        let mut in_scope_nodes: BTreeSet<&str> = BTreeSet::new();
+
+        for node in self.plan_nodes.values().filter(|n| node_in_scope(n)) {
+            in_scope_nodes.insert(node.id.as_str());
+            let gate = self.lane_gates.get(&node.id);
+            let verified_done = node.verdict == Some(v1::Verdict::Approve as i32)
+                && node.reviewed_sha.as_deref().is_some_and(|s| !s.is_empty())
+                && gate.is_some_and(|g| {
+                    g.eligible
+                        && g.blocker_count == 0
+                        && (g.head_sha.is_empty()
+                            || node.reviewed_sha.as_deref() == Some(g.head_sha.as_str()))
+                });
+            if verified_done {
+                delta_review_saves += 1;
+            }
+            let kind = node
+                .kind
+                .and_then(|raw| v1::PlanNodeKind::try_from(raw).ok());
+            if kind == Some(v1::PlanNodeKind::Decision) {
+                if node.verdict == Some(v1::Verdict::Approve as i32) {
+                    resolved_spec_decisions += 1;
+                    precode_spec_catches += 1;
+                } else {
+                    open_spec_decisions += 1;
+                }
+                continue;
+            }
+            let reviewed = node.review_count > 0 || node.verdict.is_some();
+            let rounds = if reviewed {
+                node.review_count.max(1)
+            } else {
+                0
+            };
+            let first_pass = node.verdict == Some(v1::Verdict::Approve as i32) && rounds == 1;
+            match kind {
+                Some(
+                    v1::PlanNodeKind::Seam
+                    | v1::PlanNodeKind::Lane
+                    | v1::PlanNodeKind::Build
+                    | v1::PlanNodeKind::Review,
+                ) => {
+                    planned_lane_count += 1;
+                    if reviewed {
+                        planned_reviewed += 1;
+                        planned_rounds = planned_rounds.saturating_add(rounds);
+                        if first_pass {
+                            planned_first_pass += 1;
+                        }
+                    }
+                }
+                Some(v1::PlanNodeKind::Hotfix) | None => {
+                    adhoc_lane_count += 1;
+                    if reviewed {
+                        adhoc_reviewed += 1;
+                        adhoc_rounds = adhoc_rounds.saturating_add(rounds);
+                        if first_pass {
+                            adhoc_first_pass += 1;
+                        }
+                    }
+                }
+                Some(v1::PlanNodeKind::Decision) => {}
+            }
+        }
+
+        let pct = |num: u64, den: u64| -> u8 {
+            (num * 100 + den / 2)
+                .checked_div(den)
+                .map_or(0, |v| v.min(100) as u8)
+        };
+        let avg_tenths = |sum: u64, den: u64| -> u16 {
+            (sum * 10 + den / 2)
+                .checked_div(den)
+                .map_or(0, |v| v.min(u64::from(u16::MAX)) as u16)
+        };
+
+        for finding in self.findings.values() {
+            if scoped && !in_scope_nodes.contains(finding.lane_id.as_str()) {
+                continue;
+            }
+            let deferred = finding.disposition == Some(v1::TriageDisposition::Deferred as i32)
+                || finding.state == Some(v1::FindingState::Deferred as i32);
+            if !deferred {
+                let on_spec_node = self
+                    .plan_nodes
+                    .get(&finding.lane_id)
+                    .and_then(|n| n.kind)
+                    .and_then(|raw| v1::PlanNodeKind::try_from(raw).ok())
+                    .is_some_and(|k| {
+                        matches!(k, v1::PlanNodeKind::Decision | v1::PlanNodeKind::Seam)
+                    });
+                if on_spec_node
+                    || finding.disposition == Some(v1::TriageDisposition::BoundLane as i32)
+                    || finding.prerequisite.is_some()
+                {
+                    precode_spec_catches += 1;
+                }
+            }
+        }
+
+        let mut lock_holders: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        for lock in self.file_locks.values() {
+            if lock.canonical_path.is_empty() || lock.holder_lane_id.is_empty() {
+                continue;
+            }
+            if scoped && !in_scope_nodes.contains(lock.holder_lane_id.as_str()) {
+                continue;
+            }
+            let inactive = self
+                .plan_nodes
+                .get(&lock.holder_lane_id)
+                .and_then(|node| self.agents.get(&node.owner))
+                .and_then(|agent| agent.state)
+                .and_then(|s| v1::AgentState::try_from(s).ok())
+                .is_some_and(|state| {
+                    matches!(
+                        state,
+                        v1::AgentState::Done | v1::AgentState::Failed | v1::AgentState::Stopped
+                    )
+                });
+            if inactive {
+                continue;
+            }
+            lock_holders
+                .entry((lock.repo_id.as_str(), lock.canonical_path.as_str()))
+                .or_default()
+                .insert(lock.holder_lane_id.as_str());
+        }
+        let file_lock_collisions: usize = lock_holders
+            .values()
+            .map(|holders| holders.len().saturating_sub(1))
+            .sum();
+
+        DelegationEfficiency {
+            actual_total_tokens,
+            actual_input_tokens,
+            actual_cached_tokens,
+            actual_cost_micros,
+            has_cost_data,
+            priced_sample_count,
+            total_sample_count,
+            all_samples_priced,
+            usage_pages_complete: self.usage_pages_complete,
+            active_agent_count,
+            estimated_single_thread_tokens,
+            estimated_single_thread_cost_micros,
+            input_token_savings_pct,
+            planned_lane_count,
+            planned_reviewed_count: planned_reviewed as usize,
+            planned_first_pass_count: planned_first_pass as usize,
+            planned_first_pass_pct: pct(planned_first_pass, planned_reviewed),
+            planned_avg_rounds_tenths: avg_tenths(planned_rounds, planned_reviewed),
+            adhoc_lane_count,
+            adhoc_reviewed_count: adhoc_reviewed as usize,
+            adhoc_first_pass_count: adhoc_first_pass as usize,
+            adhoc_first_pass_pct: pct(adhoc_first_pass, adhoc_reviewed),
+            adhoc_avg_rounds_tenths: avg_tenths(adhoc_rounds, adhoc_reviewed),
+            resolved_spec_decisions,
+            open_spec_decisions,
+            precode_spec_catches,
+            delta_review_saves,
+            file_lock_collisions,
+        }
+    }
+
+    pub fn apply_change(&mut self, change: Change) {
+        let mut seen = BTreeSet::new();
+        self.apply_change_with_seen(change, &mut seen);
+    }
+
+    fn apply_change_with_seen(&mut self, change: Change, seen: &mut BTreeSet<String>) {
         match change {
             Change::Agent(a) => {
                 let (id, rev) = (rid(&a.r#ref).to_owned(), rrev(&a.r#ref));
@@ -335,6 +998,10 @@ impl StoreSnapshot {
                 let (id, rev) = (n.id.clone(), n.revision);
                 upsert(&mut self.plan_nodes, &id, rev, n, |x| x.revision);
             }
+            Change::Edge(e) => {
+                let (id, rev) = (rid(&e.r#ref).to_owned(), rrev(&e.r#ref));
+                upsert(&mut self.plan_edges, &id, rev, e, |x| rrev(&x.r#ref));
+            }
             Change::Finding(f) => {
                 Arc::make_mut(&mut self.lane_gates).remove(&f.lane_id);
                 let (id, rev) = (rid(&f.r#ref).to_owned(), rrev(&f.r#ref));
@@ -348,6 +1015,10 @@ impl StoreSnapshot {
                 let (id, rev) = (rid(&a.r#ref).to_owned(), rrev(&a.r#ref));
                 upsert(&mut self.accounts, &id, rev, a, |x| rrev(&x.r#ref));
             }
+            Change::QuotaWindow(q) => {
+                let (id, rev) = (rid(&q.r#ref).to_owned(), rrev(&q.r#ref));
+                upsert(&mut self.quotas, &id, rev, q, |x| rrev(&x.r#ref));
+            }
             Change::RouteEvent(e) => {
                 let (id, rev) = (rid(&e.r#ref).to_owned(), rrev(&e.r#ref));
                 upsert(&mut self.route_events, &id, rev, e, |x| rrev(&x.r#ref));
@@ -360,6 +1031,17 @@ impl StoreSnapshot {
                 let (id, rev) = (rid(&e.r#ref).to_owned(), rrev(&e.r#ref));
                 upsert(&mut self.environments, &id, rev, e, |x| rrev(&x.r#ref));
             }
+            Change::ConnectionRoute(r) => {
+                let (id, rev) = (rid(&r.r#ref).to_owned(), rrev(&r.r#ref));
+                upsert(&mut self.connection_routes, &id, rev, r, |x| rrev(&x.r#ref));
+            }
+            Change::PullRequest(pr) => {
+                if !pr.lane_id.is_empty() {
+                    Arc::make_mut(&mut self.lane_gates).remove(&pr.lane_id);
+                }
+                let (id, rev) = (rid(&pr.r#ref).to_owned(), rrev(&pr.r#ref));
+                upsert(&mut self.prs, &id, rev, pr, |x| rrev(&x.r#ref));
+            }
             Change::Receipt(r) => self.reduce_receipt(r, seen),
             Change::RecoveryBatch(b) => self.apply_recovery_batch(b),
             Change::RecoveryLead(l) => {
@@ -371,7 +1053,14 @@ impl StoreSnapshot {
                 Arc::make_mut(&mut self.stale).insert(r.kind.clone());
                 if matches!(
                     r.kind.as_str(),
-                    "pull_request" | "landing_stage" | "file_lock" | "lane_gate"
+                    "pull_request"
+                        | "prs"
+                        | "landing_stage"
+                        | "landing_stages"
+                        | "file_lock"
+                        | "file_locks"
+                        | "lane_gate"
+                        | "lane_gates"
                 ) {
                     Arc::make_mut(&mut self.lane_gates).clear();
                 }
@@ -398,26 +1087,51 @@ impl StoreSnapshot {
             }
         }
         match r.kind.as_str() {
-            "agent" => remove(&mut self.agents, &r.id),
-            "mission" => remove(&mut self.missions, &r.id),
-            "queue_item" => remove(&mut self.queue, &r.id),
-            "transcript_item" => remove(&mut self.transcript, &r.id),
-            "owner_request" => remove(&mut self.requests, &r.id),
-            "plan_node" => {
+            "agent" | "agents" => remove(&mut self.agents, &r.id),
+            "mission" | "missions" => remove(&mut self.missions, &r.id),
+            "wave" | "waves" => remove(&mut self.waves, &r.id),
+            "queue_item" | "queue" => remove(&mut self.queue, &r.id),
+            "transcript_item" | "transcript" => remove(&mut self.transcript, &r.id),
+            "owner_request" | "requests" => remove(&mut self.requests, &r.id),
+            "plan_node" | "plan_nodes" => {
                 remove(&mut self.plan_nodes, &r.id);
                 remove(&mut self.lane_gates, &r.id);
             }
-            "finding" => remove(&mut self.findings, &r.id),
-            "pin" => {
+            "edge" | "edges" => remove(&mut self.plan_edges, &r.id),
+            "finding" | "findings" => {
+                if let Some(lane_id) = self.findings.get(&r.id).map(|f| f.lane_id.clone()) {
+                    remove(&mut self.lane_gates, &lane_id);
+                }
+                remove(&mut self.findings, &r.id);
+            }
+            "lane_gate" | "lane_gates" => remove(&mut self.lane_gates, &r.id),
+            "file_lock" | "file_locks" => remove(&mut self.file_locks, &r.id),
+            "pull_request" | "prs" => {
+                if let Some(lane_id) = self.prs.get(&r.id).map(|pr| pr.lane_id.clone()) {
+                    remove(&mut self.lane_gates, &lane_id);
+                }
+                remove(&mut self.prs, &r.id);
+            }
+            "pin" | "pins" => {
                 let agent = r.id.trim_start_matches("pin-").to_owned();
                 if self
                     .pins
                     .get(&agent)
-                    .is_some_and(|p| p.generation < r.revision)
+                    .is_some_and(|p| r.revision == 0 || p.generation < r.revision)
                 {
                     Arc::make_mut(&mut self.pins).remove(&agent);
                 }
             }
+            "account" | "accounts" => remove(&mut self.accounts, &r.id),
+            "quota" | "quota_window" | "quotas" => remove(&mut self.quotas, &r.id),
+            "harness" | "harnesses" => remove(&mut self.harnesses, &r.id),
+            "model" | "models" => remove(&mut self.models, &r.id),
+            "pool" | "pools" => remove(&mut self.pools, &r.id),
+            "route_event" | "route_events" => remove(&mut self.route_events, &r.id),
+            "policy" | "policies" => remove(&mut self.policies, &r.id),
+            "usage" | "usage_sample" | "usage_samples" => remove(&mut self.usage_samples, &r.id),
+            "environment" | "environments" => remove(&mut self.environments, &r.id),
+            "connection_route" | "routes" => remove(&mut self.connection_routes, &r.id),
             other => {
                 Arc::make_mut(&mut self.stale).insert(other.to_owned());
             }
@@ -472,17 +1186,50 @@ impl StoreSnapshot {
         let Some(r) = result else { return true };
         let at_least = |rev: Option<u64>| rev.is_some_and(|rev| rev >= r.revision);
         match r.kind.as_str() {
-            "agent" => at_least(self.agents.get(&r.id).map(|x| rrev(&x.r#ref))),
-            "mission" => at_least(self.missions.get(&r.id).map(|x| rrev(&x.r#ref))),
-            "queue_item" => {
+            "agent" | "agents" => at_least(self.agents.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "mission" | "missions" => at_least(self.missions.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "wave" | "waves" => at_least(self.waves.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "queue_item" | "queue" => {
                 at_least(self.queue.get(&r.id).map(|x| rrev(&x.r#ref)))
                     || !self.queue.contains_key(&r.id)
             }
-            "transcript_item" => at_least(self.transcript.get(&r.id).map(|x| rrev(&x.r#ref))),
-            "owner_request" => at_least(self.requests.get(&r.id).map(|x| rrev(&x.r#ref))),
-            "plan_node" => at_least(self.plan_nodes.get(&r.id).map(|x| x.revision)),
-            "finding" => at_least(self.findings.get(&r.id).map(|x| rrev(&x.r#ref))),
-            "account" => at_least(self.accounts.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "transcript_item" | "transcript" => {
+                at_least(self.transcript.get(&r.id).map(|x| rrev(&x.r#ref)))
+            }
+            "owner_request" | "requests" => {
+                at_least(self.requests.get(&r.id).map(|x| rrev(&x.r#ref)))
+            }
+            "plan_node" | "plan_nodes" => at_least(self.plan_nodes.get(&r.id).map(|x| x.revision)),
+            "edge" | "edges" => at_least(self.plan_edges.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "finding" | "findings" => at_least(self.findings.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "lane_gate" | "lane_gates" => {
+                at_least(self.lane_gates.get(&r.id).map(|x| x.target_revision))
+            }
+            "pull_request" | "prs" => at_least(self.prs.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "pin" | "pins" => {
+                let agent = r.id.trim_start_matches("pin-");
+                at_least(self.pins.get(agent).map(|x| x.generation))
+            }
+            "account" | "accounts" => at_least(self.accounts.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "quota" | "quota_window" | "quotas" => {
+                at_least(self.quotas.get(&r.id).map(|x| rrev(&x.r#ref)))
+            }
+            "harness" | "harnesses" => at_least(self.harnesses.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "model" | "models" => at_least(self.models.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "pool" | "pools" => at_least(self.pools.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "route_event" | "route_events" => {
+                at_least(self.route_events.get(&r.id).map(|x| rrev(&x.r#ref)))
+            }
+            "policy" | "policies" => at_least(self.policies.get(&r.id).map(|x| rrev(&x.r#ref))),
+            "usage" | "usage_sample" | "usage_samples" => {
+                at_least(self.usage_samples.get(&r.id).map(|x| rrev(&x.r#ref)))
+            }
+            "environment" | "environments" => {
+                at_least(self.environments.get(&r.id).map(|x| rrev(&x.r#ref)))
+            }
+            "connection_route" | "routes" => {
+                at_least(self.connection_routes.get(&r.id).map(|x| rrev(&x.r#ref)))
+            }
             _ => true,
         }
     }
@@ -492,8 +1239,13 @@ impl StoreSnapshot {
 #[allow(clippy::large_enum_variant)]
 enum Loaded {
     Change(Change),
-    Pr(v1::PullRequest),
     Policy(v1::FallbackPolicy),
+    Harness(v1::Harness),
+    Model(v1::Model),
+    Pool(v1::Pool),
+    FileLock(v1::FileLock),
+    UsageSample(v1::UsageSample),
+    UsagePagesComplete(bool),
 }
 
 struct State {
@@ -526,7 +1278,7 @@ impl State {
                 Arc::make_mut(&mut self.view.pending).remove(id);
             }
         }
-        self.view.apply_change(change, &mut self.seen);
+        self.view.apply_change_with_seen(change, &mut self.seen);
     }
 }
 
@@ -925,14 +1677,21 @@ impl AkortStore {
         })
     }
 
-    /// Enter: sends only when the agent is idle without backlog, otherwise queues.
+    /// Enter: sends when the agent is idle (or waiting without an armed barrier) and has no backlog.
     pub fn enter_message(&self, thread_id: &str, text: &str) -> Rpc<v1::Receipt> {
         let snapshot = self.snapshot();
         let idle = snapshot.agent_by_thread(thread_id).is_some_and(|a| {
-            matches!(
-                a.state.and_then(|s| v1::AgentState::try_from(s).ok()),
-                Some(v1::AgentState::Done | v1::AgentState::Stopped | v1::AgentState::Failed)
-            )
+            let agent_id = rid(&a.r#ref);
+            match a.state.and_then(|s| v1::AgentState::try_from(s).ok()) {
+                Some(v1::AgentState::Done | v1::AgentState::Stopped | v1::AgentState::Failed) => {
+                    true
+                }
+                Some(v1::AgentState::Waiting) => !snapshot
+                    .waves
+                    .values()
+                    .any(|w| w.parent_id == agent_id && w.wake_receipt.is_none()),
+                _ => false,
+            }
         });
         if idle && snapshot.queue_view(thread_id).is_empty() {
             self.send_message(thread_id, text)
@@ -952,12 +1711,35 @@ impl AkortStore {
                 .get(&item_id)
                 .cloned()
                 .ok_or_else(|| ClientError::NotFound(format!("queue item {item_id}")))?;
+            let mission_id = snapshot
+                .agent_by_thread(&item.thread_id)
+                .and_then(|a| snapshot.agent_mission(rid(&a.r#ref)));
+            let target = v1::Target {
+                mission_id,
+                thread_id: Some(item.thread_id.clone()),
+                entity_id: Some(item_id.clone()),
+                ..store.target()
+            };
             let (edit, before, preview) = match edit {
                 QueueEdit::Replace(text) => {
                     let r = store
-                        .stage(v1::StagePurpose::MessageBody, text.into_bytes())
+                        .stage_for(
+                            v1::StagePurpose::MessageBody,
+                            target.clone(),
+                            text.clone().into_bytes(),
+                        )
                         .await?;
-                    (Edit::ReplaceMessageRef(r), None, PendingPreview::None)
+                    (
+                        Edit::ReplaceMessageRef(r),
+                        None,
+                        PendingPreview::QueueEdit {
+                            item_id: item_id.clone(),
+                            held: None,
+                            removed: false,
+                            text: Some(text),
+                            before_id: None,
+                        },
+                    )
                 }
                 QueueEdit::SetHeld(held) => (
                     Edit::SetHeld(held),
@@ -966,6 +1748,8 @@ impl AkortStore {
                         item_id: item_id.clone(),
                         held: Some(held),
                         removed: false,
+                        text: None,
+                        before_id: None,
                     },
                 ),
                 QueueEdit::Remove => (
@@ -975,16 +1759,21 @@ impl AkortStore {
                         item_id: item_id.clone(),
                         held: None,
                         removed: true,
+                        text: None,
+                        before_id: None,
                     },
                 ),
-                QueueEdit::MoveBefore(before) => {
-                    (Edit::Move(v1::QueueMove {}), before, PendingPreview::None)
-                }
-            };
-            let target = v1::Target {
-                thread_id: Some(item.thread_id.clone()),
-                entity_id: Some(item_id.clone()),
-                ..store.target()
+                QueueEdit::MoveBefore(before) => (
+                    Edit::Move(v1::QueueMove {}),
+                    before.clone(),
+                    PendingPreview::QueueEdit {
+                        item_id: item_id.clone(),
+                        held: None,
+                        removed: false,
+                        text: None,
+                        before_id: Some(before),
+                    },
+                ),
             };
             let request = v1::EditQueueRequest {
                 meta: store.meta(target, rrev(&item.r#ref)),
@@ -1056,18 +1845,239 @@ impl AkortStore {
         }
     }
 
+    fn mission_revision(&self, mission_id: &str) -> u64 {
+        self.snapshot()
+            .missions
+            .get(mission_id)
+            .map_or(0, |m| rrev(&m.r#ref))
+    }
+
     pub fn pause_tree(&self, mission_id: &str) -> Rpc<v1::Receipt> {
         let request = v1::PauseTreeRequest {
-            meta: self.meta(self.mission_target(mission_id), 0),
+            meta: self.meta(
+                self.mission_target(mission_id),
+                self.mission_revision(mission_id),
+            ),
         };
         self.submit(Command::PauseTree(request))
     }
 
     pub fn resume_tree(&self, mission_id: &str) -> Rpc<v1::Receipt> {
         let request = v1::ResumeTreeRequest {
-            meta: self.meta(self.mission_target(mission_id), 0),
+            meta: self.meta(
+                self.mission_target(mission_id),
+                self.mission_revision(mission_id),
+            ),
         };
         self.submit(Command::ResumeTree(request))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mission(
+        &self,
+        project_id: &str,
+        goal: &str,
+        title: Option<String>,
+        runtime_mode: v1::RuntimeMode,
+        interaction_mode: v1::InteractionMode,
+        worktree_policy: v1::WorktreePolicy,
+        initial_route: Option<v1::RouteTarget>,
+    ) -> Rpc<v1::Receipt> {
+        let target = v1::Target {
+            project_id: Some(project_id.to_owned()),
+            ..self.target()
+        };
+        let request = v1::CreateMissionRequest {
+            meta: self.meta(target, 0),
+            goal: goal.to_owned(),
+            stages_ref: None,
+            runtime_mode: Some(runtime_mode as i32),
+            interaction_mode: Some(interaction_mode as i32),
+            worktree_policy: Some(worktree_policy as i32),
+            title,
+            initial_route,
+        };
+        self.submit(Command::CreateMission(request))
+    }
+
+    pub fn create_thread(
+        &self,
+        parent_agent_id: &str,
+        role_key: &str,
+        route_ref: Option<v1::Ref>,
+    ) -> Rpc<v1::Receipt> {
+        self.spawn(parent_agent_id, role_key, route_ref)
+    }
+
+    pub fn restart_agent(&self, agent_id: &str, policy: v1::ContextPolicy) -> Rpc<v1::Receipt> {
+        let request = v1::RestartAgentRequest {
+            meta: self.meta(self.agent_target(agent_id), 0),
+            context_policy: Some(policy as i32),
+        };
+        self.submit(Command::RestartAgent(request))
+    }
+
+    pub fn set_watcher(
+        &self,
+        watcher_or_agent_id: &str,
+        action: v1::WatcherAction,
+    ) -> Rpc<v1::Receipt> {
+        let target = v1::Target {
+            entity_id: Some(watcher_or_agent_id.to_owned()),
+            ..self.target()
+        };
+        let request = v1::SetWatcherRequest {
+            meta: self.meta(target, 0),
+            rule_ref: Some(v1::Ref {
+                kind: "watcher".to_owned(),
+                id: watcher_or_agent_id.to_owned(),
+                revision: 0,
+                environment_id: self.inner.scope.environment_id.clone(),
+            }),
+            action: Some(action as i32),
+        };
+        self.submit(Command::SetWatcher(request))
+    }
+
+    pub fn stop_all(&self, mission_id: &str) -> Rpc<v1::Receipt> {
+        let revision = self.mission_revision(mission_id);
+        let request = v1::StopAllRequest {
+            meta: self.meta(self.mission_target(mission_id), revision),
+            scope_ref: Some(v1::Ref {
+                kind: "mission".to_owned(),
+                id: mission_id.to_owned(),
+                revision,
+                environment_id: self.inner.scope.environment_id.clone(),
+            }),
+        };
+        self.submit(Command::StopAll(request))
+    }
+
+    pub fn resume_agent(&self, agent_id: &str) -> Rpc<v1::Receipt> {
+        let request = v1::ResumeAgentRequest {
+            meta: self.meta(self.agent_target(agent_id), 0),
+            checkpoint_ref: None,
+        };
+        self.submit(Command::ResumeAgent(request))
+    }
+
+    pub fn watch_pr(&self, pr_id: &str, enabled: bool) -> Rpc<v1::Receipt> {
+        let revision = self
+            .snapshot()
+            .prs
+            .get(pr_id)
+            .map_or(0, |pr| rrev(&pr.r#ref));
+        let target = v1::Target {
+            entity_id: Some(pr_id.to_owned()),
+            ..self.target()
+        };
+        let request = v1::WatchPrRequest {
+            meta: self.meta(target, revision),
+            enabled,
+        };
+        self.submit(Command::WatchPr(request))
+    }
+
+    pub fn approve_pr(&self, pr_id: &str, head_sha: &str) -> Rpc<v1::Receipt> {
+        let revision = self
+            .snapshot()
+            .prs
+            .get(pr_id)
+            .map_or(0, |pr| rrev(&pr.r#ref));
+        let target = v1::Target {
+            entity_id: Some(pr_id.to_owned()),
+            ..self.target()
+        };
+        let request = v1::ApprovePrRequest {
+            meta: self.meta(target, revision),
+            head_sha: head_sha.to_owned(),
+        };
+        self.submit(Command::ApprovePr(request))
+    }
+
+    pub fn run_ready(&self, mission_id: &str, node_ids: Vec<String>) -> Rpc<v1::Receipt> {
+        let store = self.clone();
+        let mission_id = mission_id.to_owned();
+        Box::pin(async move {
+            let target = store.mission_target(&mission_id);
+            let selection_ref = if node_ids.is_empty() {
+                None
+            } else {
+                let snapshot = store.snapshot();
+                let selection: Vec<v1::NodeRevisionPrecondition> = node_ids
+                    .into_iter()
+                    .map(|node_id| {
+                        let expected_revision =
+                            snapshot.plan_nodes.get(&node_id).map_or(0, |n| n.revision);
+                        v1::NodeRevisionPrecondition {
+                            node_id,
+                            expected_revision,
+                        }
+                    })
+                    .collect();
+                Some(
+                    store
+                        .stage_for(
+                            v1::StagePurpose::RunSelection,
+                            target.clone(),
+                            staging::encode_rows(&selection),
+                        )
+                        .await?,
+                )
+            };
+            let request = v1::RunReadyRequest {
+                meta: store.meta(target, store.mission_revision(&mission_id)),
+                selection_ref,
+            };
+            store.submit(Command::RunReady(request)).await
+        })
+    }
+
+    pub fn connect_account(
+        &self,
+        harness_key: &str,
+        account_id: &str,
+        pool_key: Option<&str>,
+    ) -> Rpc<v1::Receipt> {
+        let target = v1::Target {
+            entity_id: pool_key.map(str::to_owned),
+            ..self.target()
+        };
+        let request = v1::ConnectAccountRequest {
+            meta: self.meta(target, 0),
+            host_profile_ref: Some(v1::Ref {
+                kind: harness_key.to_owned(),
+                id: account_id.to_owned(),
+                revision: 0,
+                environment_id: self.inner.scope.environment_id.clone(),
+            }),
+        };
+        self.submit(Command::ConnectAccount(request))
+    }
+
+    pub fn set_agent_route(
+        &self,
+        agent_id: &str,
+        target_route: v1::RouteTarget,
+        context_policy: v1::ContextPolicy,
+        apply_timing: v1::RouteApplyTiming,
+        target_account_key: Option<String>,
+    ) -> Rpc<v1::Receipt> {
+        let expected_generation = self
+            .snapshot()
+            .pins
+            .get(agent_id)
+            .map_or(0, |p| p.generation);
+        let request = v1::SetAgentRouteRequest {
+            meta: self.meta(self.agent_target(agent_id), 0),
+            agent_id: agent_id.to_owned(),
+            target_route: Some(target_route),
+            context_policy: Some(context_policy as i32),
+            apply_timing: Some(apply_timing as i32),
+            expected_generation,
+            target_account_key,
+        };
+        self.submit(Command::SetAgentRoute(request))
     }
 
     pub fn answer_request(&self, request_id: &str, answer: v1::RequestAnswer) -> Rpc<v1::Receipt> {
@@ -1723,17 +2733,67 @@ impl Inner {
                 match row {
                     Loaded::Change(change) => {
                         let State { view, seen, .. } = &mut *state;
-                        view.apply_change(change, seen);
-                    }
-                    Loaded::Pr(pr) => {
-                        let (id, rev) = (rid(&pr.r#ref).to_owned(), rrev(&pr.r#ref));
-                        upsert(&mut state.view.prs, &id, rev, pr, |x| rrev(&x.r#ref));
+                        view.apply_change_with_seen(change, seen);
                     }
                     Loaded::Policy(policy) => {
                         let (id, rev) = (rid(&policy.r#ref).to_owned(), rrev(&policy.r#ref));
                         upsert(&mut state.view.policies, &id, rev, policy, |x| {
                             rrev(&x.r#ref)
                         });
+                    }
+                    Loaded::Harness(harness) => {
+                        let id = if rid(&harness.r#ref).is_empty() {
+                            harness.harness_key.clone()
+                        } else {
+                            rid(&harness.r#ref).to_owned()
+                        };
+                        let rev = rrev(&harness.r#ref);
+                        upsert(&mut state.view.harnesses, &id, rev, harness, |x| {
+                            rrev(&x.r#ref)
+                        });
+                    }
+                    Loaded::Model(model) => {
+                        let id = if rid(&model.r#ref).is_empty() {
+                            format!("{}/{}", model.harness_key, model.model_key)
+                        } else {
+                            rid(&model.r#ref).to_owned()
+                        };
+                        let rev = rrev(&model.r#ref);
+                        upsert(&mut state.view.models, &id, rev, model, |x| rrev(&x.r#ref));
+                    }
+                    Loaded::Pool(pool) => {
+                        let id = if rid(&pool.r#ref).is_empty() {
+                            pool.pool_key.clone()
+                        } else {
+                            rid(&pool.r#ref).to_owned()
+                        };
+                        let rev = rrev(&pool.r#ref);
+                        upsert(&mut state.view.pools, &id, rev, pool, |x| rrev(&x.r#ref));
+                    }
+                    Loaded::FileLock(lock) => {
+                        let id = if rid(&lock.r#ref).is_empty() {
+                            format!("{}:{}", lock.repo_id, lock.canonical_path)
+                        } else {
+                            rid(&lock.r#ref).to_owned()
+                        };
+                        let rev = rrev(&lock.r#ref);
+                        upsert(&mut state.view.file_locks, &id, rev, lock, |x| {
+                            rrev(&x.r#ref)
+                        });
+                    }
+                    Loaded::UsageSample(sample) => {
+                        let id = if rid(&sample.r#ref).is_empty() {
+                            sample.event_id.clone()
+                        } else {
+                            rid(&sample.r#ref).to_owned()
+                        };
+                        let rev = rrev(&sample.r#ref);
+                        upsert(&mut state.view.usage_samples, &id, rev, sample, |x| {
+                            rrev(&x.r#ref)
+                        });
+                    }
+                    Loaded::UsagePagesComplete(complete) => {
+                        state.view.usage_pages_complete = complete;
                     }
                 }
             }
@@ -1869,6 +2929,10 @@ impl Inner {
                             .map(|x| Loaded::Change(Change::PlanNode(x))),
                     );
                     let r = client
+                        .list_edges(v1::ListEdgesRequest { window: fwd() })
+                        .await?;
+                    rows.extend(r.rows.into_iter().map(|x| Loaded::Change(Change::Edge(x))));
+                    let r = client
                         .list_findings(v1::ListFindingsRequest { window: fwd() })
                         .await?;
                     rows.extend(
@@ -1876,13 +2940,24 @@ impl Inner {
                             .into_iter()
                             .map(|x| Loaded::Change(Change::Finding(x))),
                     );
+                    let r = client
+                        .list_file_locks(v1::ListFileLocksRequest {
+                            window: fwd(),
+                            repo_id: String::new(),
+                        })
+                        .await?;
+                    rows.extend(r.rows.into_iter().map(Loaded::FileLock));
                 }
                 Collection::Prs => {
                     let r = client
                         .list_prs(v1::ListPrsRequest { window: fwd() })
                         .await?;
                     at = r.at;
-                    rows.extend(r.rows.into_iter().map(Loaded::Pr));
+                    rows.extend(
+                        r.rows
+                            .into_iter()
+                            .map(|x| Loaded::Change(Change::PullRequest(x))),
+                    );
                 }
                 Collection::Routing => {
                     let r = client
@@ -1910,6 +2985,80 @@ impl Inner {
                         .list_policies(v1::ListPoliciesRequest { window: fwd() })
                         .await?;
                     rows.extend(r.rows.into_iter().map(Loaded::Policy));
+                    let r = client
+                        .list_route_history(v1::ListRouteHistoryRequest {
+                            window: fwd(),
+                            agent_id: None,
+                        })
+                        .await?;
+                    rows.extend(
+                        r.rows
+                            .into_iter()
+                            .map(|x| Loaded::Change(Change::RouteEvent(x))),
+                    );
+                    let r = client
+                        .list_quotas(v1::ListQuotasRequest {
+                            window: fwd(),
+                            account_key: String::new(),
+                        })
+                        .await?;
+                    rows.extend(
+                        r.rows
+                            .into_iter()
+                            .map(|x| Loaded::Change(Change::QuotaWindow(x))),
+                    );
+                    let r = client
+                        .list_harnesses(v1::ListHarnessesRequest { window: fwd() })
+                        .await?;
+                    rows.extend(r.rows.into_iter().map(Loaded::Harness));
+                    let r = client
+                        .list_models(v1::ListModelsRequest {
+                            window: fwd(),
+                            harness_key: None,
+                        })
+                        .await?;
+                    rows.extend(r.rows.into_iter().map(Loaded::Model));
+                    let r = client
+                        .list_pools(v1::ListPoolsRequest {
+                            window: fwd(),
+                            harness_key: None,
+                        })
+                        .await?;
+                    rows.extend(r.rows.into_iter().map(Loaded::Pool));
+                    const MAX_USAGE_PAGES: usize = 256;
+                    let mut page_token = String::new();
+                    let mut pages_fetched = 0usize;
+                    let mut usage_complete = false;
+                    while pages_fetched < MAX_USAGE_PAGES {
+                        let mut usage_window = fwd();
+                        if !page_token.is_empty()
+                            && let Some(page) = usage_window.as_mut().and_then(|w| w.page.as_mut())
+                        {
+                            page.page_token = page_token.clone();
+                        }
+                        let r = client
+                            .list_usage(v1::ListUsageRequest {
+                                window: usage_window,
+                                account_key: None,
+                            })
+                            .await?;
+                        rows.extend(r.rows.into_iter().map(Loaded::UsageSample));
+                        pages_fetched += 1;
+                        match r.page {
+                            Some(info) if info.has_more && !info.next_page_token.is_empty() => {
+                                if info.next_page_token == page_token {
+                                    break;
+                                }
+                                page_token = info.next_page_token;
+                            }
+                            Some(info) if info.has_more => break,
+                            _ => {
+                                usage_complete = true;
+                                break;
+                            }
+                        }
+                    }
+                    rows.push(Loaded::UsagePagesComplete(usage_complete));
                 }
                 Collection::Environments => {
                     let r = client
@@ -1920,6 +3069,14 @@ impl Inner {
                         r.rows
                             .into_iter()
                             .map(|x| Loaded::Change(Change::Environment(x))),
+                    );
+                    let r = client
+                        .list_routes(v1::ListRoutesRequest { window: fwd() })
+                        .await?;
+                    rows.extend(
+                        r.rows
+                            .into_iter()
+                            .map(|x| Loaded::Change(Change::ConnectionRoute(x))),
                     );
                 }
                 Collection::Recovery => {
@@ -2002,5 +3159,338 @@ async fn read_stream(weak: Weak<Inner>, session: u64, mut inbound: Inbound) {
         if link.session == session {
             link.outbound = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(
+        id: &str,
+        agent: &str,
+        input: u64,
+        cached: u64,
+        output: u64,
+        cost_micros: u64,
+    ) -> v1::UsageSample {
+        v1::UsageSample {
+            r#ref: Some(v1::Ref {
+                kind: "usage".into(),
+                id: id.into(),
+                revision: 1,
+                environment_id: "env-local".into(),
+            }),
+            event_id: format!("evt-{id}"),
+            account_key: "acct".into(),
+            agent_id: agent.into(),
+            model_key: "model".into(),
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+            cost_micros: Some(cost_micros),
+            occurred_at: None,
+        }
+    }
+
+    #[test]
+    fn delegation_efficiency_empty_snapshot_returns_all_zeros() {
+        let snap = StoreSnapshot::default();
+        assert_eq!(
+            snap.delegation_efficiency(),
+            DelegationEfficiency::default()
+        );
+    }
+
+    #[test]
+    fn delegation_efficiency_single_agent_has_zero_savings() {
+        let mut snap = StoreSnapshot::default();
+        Arc::make_mut(&mut snap.usage_samples).insert(
+            "u1".into(),
+            sample("u1", "agent-a", 20_000, 180_000, 30_000, 2_000_000),
+        );
+        let eff = snap.delegation_efficiency();
+        assert_eq!(eff.active_agent_count, 1);
+        assert_eq!(eff.actual_total_tokens, 230_000);
+        assert_eq!(eff.estimated_single_thread_tokens, 230_000);
+        assert_eq!(eff.estimated_single_thread_cost_micros, 2_000_000);
+        assert_eq!(eff.input_token_savings_pct, 0);
+    }
+
+    #[test]
+    fn delegation_efficiency_crosses_200k_surcharge_cliff_and_derives_plan_metrics() {
+        let mut below = StoreSnapshot::default();
+        for (id, agent) in [("u1", "a1"), ("u2", "a2"), ("u3", "a3"), ("u4", "a4")] {
+            Arc::make_mut(&mut below.usage_samples).insert(
+                id.into(),
+                sample(id, agent, 10_000, 100_000, 10_000, 1_000_000),
+            );
+        }
+        let eff_below = below.delegation_efficiency();
+        assert_eq!(eff_below.active_agent_count, 4);
+        assert!(eff_below.input_token_savings_pct > 50);
+        assert!(eff_below.estimated_single_thread_cost_micros > eff_below.actual_cost_micros);
+
+        // Scale each agent's tokens & cost by 4x so summed context crosses 200k (320k > 200k).
+        let mut above = StoreSnapshot::default();
+        for (id, agent) in [("u1", "a1"), ("u2", "a2"), ("u3", "a3"), ("u4", "a4")] {
+            Arc::make_mut(&mut above.usage_samples).insert(
+                id.into(),
+                sample(id, agent, 40_000, 400_000, 40_000, 4_000_000),
+            );
+        }
+        let eff_above = above.delegation_efficiency();
+        assert_eq!(
+            eff_above.input_token_savings_pct,
+            eff_below.input_token_savings_pct
+        );
+        assert!(
+            eff_above.estimated_single_thread_cost_micros
+                > eff_below.estimated_single_thread_cost_micros * 4,
+            "crossing the 200k cliff must add a long-context surcharge beyond linear scaling"
+        );
+
+        let nodes = Arc::make_mut(&mut above.plan_nodes);
+        nodes.insert(
+            "n-plan-1".into(),
+            v1::PlanNode {
+                id: "n-plan-1".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                review_count: 1,
+                verdict: Some(v1::Verdict::Approve as i32),
+                exclusive_resource: Some("ios-01".into()),
+                ..Default::default()
+            },
+        );
+        nodes.insert(
+            "n-plan-2".into(),
+            v1::PlanNode {
+                id: "n-plan-2".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                review_count: 2,
+                verdict: Some(v1::Verdict::Approve as i32),
+                exclusive_resource: Some("ios-01".into()),
+                ..Default::default()
+            },
+        );
+        nodes.insert(
+            "n-hotfix".into(),
+            v1::PlanNode {
+                id: "n-hotfix".into(),
+                kind: Some(v1::PlanNodeKind::Hotfix as i32),
+                review_count: 3,
+                verdict: Some(v1::Verdict::RequestChanges as i32),
+                ..Default::default()
+            },
+        );
+        nodes.insert(
+            "n-decision".into(),
+            v1::PlanNode {
+                id: "n-decision".into(),
+                kind: Some(v1::PlanNodeKind::Decision as i32),
+                ..Default::default()
+            },
+        );
+        nodes.insert(
+            "n-decision-resolved".into(),
+            v1::PlanNode {
+                id: "n-decision-resolved".into(),
+                kind: Some(v1::PlanNodeKind::Decision as i32),
+                verdict: Some(v1::Verdict::Approve as i32),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut above.findings).insert(
+            "f-conflict".into(),
+            v1::Finding {
+                r#ref: Some(v1::Ref {
+                    kind: "finding".into(),
+                    id: "f-conflict".into(),
+                    revision: 1,
+                    environment_id: "env-local".into(),
+                }),
+                lane_id: "n-plan-2".into(),
+                summary: "Stream file conflict".into(),
+                state: Some(v1::FindingState::Open as i32),
+                disposition: Some(v1::TriageDisposition::BoundLane as i32),
+                ..Default::default()
+            },
+        );
+        let eff_plan = above.delegation_efficiency();
+        assert!(eff_plan.has_cost_data);
+        assert_eq!(eff_plan.priced_sample_count, 4);
+        assert_eq!(eff_plan.total_sample_count, 4);
+        assert!(eff_plan.all_samples_priced);
+        assert!(!eff_plan.usage_pages_complete);
+        assert_eq!(eff_plan.planned_lane_count, 2);
+        assert_eq!(eff_plan.planned_reviewed_count, 2);
+        assert_eq!(eff_plan.planned_first_pass_count, 1);
+        assert_eq!(eff_plan.planned_first_pass_pct, 50);
+        assert_eq!(eff_plan.planned_avg_rounds_tenths, 15);
+        assert_eq!(eff_plan.adhoc_lane_count, 1);
+        assert_eq!(eff_plan.adhoc_reviewed_count, 1);
+        assert_eq!(eff_plan.adhoc_first_pass_count, 0);
+        assert_eq!(eff_plan.adhoc_first_pass_pct, 0);
+        assert_eq!(eff_plan.adhoc_avg_rounds_tenths, 30);
+        assert_eq!(eff_plan.resolved_spec_decisions, 1);
+        assert_eq!(eff_plan.open_spec_decisions, 1);
+        assert_eq!(eff_plan.precode_spec_catches, 2);
+        assert_eq!(eff_plan.delta_review_saves, 0);
+        assert_eq!(eff_plan.file_lock_collisions, 0);
+
+        Arc::make_mut(&mut above.plan_nodes)
+            .get_mut("n-plan-1")
+            .unwrap()
+            .reviewed_sha = Some("abc1234".into());
+        Arc::make_mut(&mut above.lane_gates).insert(
+            "n-plan-1".into(),
+            v1::LaneGate {
+                eligible: true,
+                head_sha: "abc1234".into(),
+                blocker_count: 0,
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut above.file_locks).insert(
+            "lock-1".into(),
+            v1::FileLock {
+                repo_id: "atlas-app".into(),
+                canonical_path: "src/shared.rs".into(),
+                holder_lane_id: "n-plan-1".into(),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut above.file_locks).insert(
+            "lock-2".into(),
+            v1::FileLock {
+                repo_id: "atlas-app".into(),
+                canonical_path: "src/shared.rs".into(),
+                holder_lane_id: "n-plan-2".into(),
+                ..Default::default()
+            },
+        );
+        let eff_verified = above.delegation_efficiency();
+        assert_eq!(eff_verified.delta_review_saves, 1);
+        assert_eq!(eff_verified.file_lock_collisions, 1);
+    }
+
+    #[test]
+    fn delegation_efficiency_scoped_filters_and_honest_zero_reviews_and_missing_cost() {
+        let mut snap = StoreSnapshot {
+            usage_pages_complete: true,
+            ..Default::default()
+        };
+        Arc::make_mut(&mut snap.accounts).insert(
+            "acct-codex".into(),
+            v1::Account {
+                harness_key: "codex".into(),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut snap.accounts).insert(
+            "acct-claude".into(),
+            v1::Account {
+                harness_key: "claude".into(),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut snap.missions).insert(
+            "m1".into(),
+            v1::Mission {
+                r#ref: Some(v1::Ref {
+                    kind: "mission".into(),
+                    id: "m1".into(),
+                    revision: 1,
+                    environment_id: "env-local".into(),
+                }),
+                root_id: "a1".into(),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut snap.agents).insert(
+            "a1".into(),
+            v1::Agent {
+                r#ref: Some(v1::Ref {
+                    kind: "agent".into(),
+                    id: "a1".into(),
+                    revision: 1,
+                    environment_id: "env-local".into(),
+                }),
+                ..Default::default()
+            },
+        );
+        let mut no_cost = sample("u1", "a1", 10_000, 5_000, 20_000, 0);
+        no_cost.account_key = "acct-codex".into();
+        no_cost.cost_micros = None;
+        let mut with_cost = sample("u2", "a2", 20_000, 10_000, 40_000, 900_000);
+        with_cost.account_key = "acct-claude".into();
+        Arc::make_mut(&mut snap.usage_samples).insert("u1".into(), no_cost);
+        Arc::make_mut(&mut snap.usage_samples).insert("u2".into(), with_cost);
+        Arc::make_mut(&mut snap.plan_nodes).insert(
+            "n-unreviewed".into(),
+            v1::PlanNode {
+                id: "n-unreviewed".into(),
+                kind: Some(v1::PlanNodeKind::Hotfix as i32),
+                owner: "a1".into(),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut snap.plan_nodes).insert(
+            "n-adhoc-first-pass".into(),
+            v1::PlanNode {
+                id: "n-adhoc-first-pass".into(),
+                kind: Some(v1::PlanNodeKind::Hotfix as i32),
+                owner: "a2".into(),
+                review_count: 1,
+                verdict: Some(v1::Verdict::Approve as i32),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut snap.plan_nodes).insert(
+            "n-open-decision".into(),
+            v1::PlanNode {
+                id: "n-open-decision".into(),
+                kind: Some(v1::PlanNodeKind::Decision as i32),
+                owner: "a1".into(),
+                ..Default::default()
+            },
+        );
+
+        let codex = snap.delegation_efficiency_scoped(Some("m1"), None, None, Some("codex"));
+        assert!(!codex.has_cost_data);
+        assert_eq!(codex.priced_sample_count, 0);
+        assert_eq!(codex.total_sample_count, 1);
+        assert!(!codex.all_samples_priced);
+        assert!(codex.usage_pages_complete);
+        assert_eq!(codex.actual_total_tokens, 35_000);
+        assert_eq!(codex.actual_cost_micros, 0);
+        assert_eq!(codex.estimated_single_thread_cost_micros, 0);
+        assert_eq!(codex.adhoc_lane_count, 0);
+        assert_eq!(codex.adhoc_reviewed_count, 0);
+        assert_eq!(codex.adhoc_first_pass_count, 0);
+        assert_eq!(codex.adhoc_first_pass_pct, 0);
+
+        let by_account = snap.delegation_efficiency_scoped(None, None, Some("acct-claude"), None);
+        assert!(by_account.has_cost_data);
+        assert_eq!(by_account.priced_sample_count, 1);
+        assert_eq!(by_account.total_sample_count, 1);
+        assert!(by_account.all_samples_priced);
+        assert_eq!(by_account.actual_cost_micros, 900_000);
+        assert_eq!(by_account.estimated_single_thread_cost_micros, 900_000);
+        assert_eq!(by_account.active_agent_count, 1);
+
+        let all = snap.delegation_efficiency();
+        assert!(all.has_cost_data);
+        assert_eq!(all.priced_sample_count, 1);
+        assert_eq!(all.total_sample_count, 2);
+        assert!(!all.all_samples_priced);
+        assert_eq!(all.estimated_single_thread_cost_micros, 0);
+        assert_eq!(all.adhoc_lane_count, 2);
+        assert_eq!(all.adhoc_reviewed_count, 1);
+        assert_eq!(all.adhoc_first_pass_count, 1);
+        assert_eq!(all.adhoc_first_pass_pct, 100);
+        assert_eq!(all.resolved_spec_decisions, 0);
+        assert_eq!(all.open_spec_decisions, 1);
+        assert_eq!(all.precode_spec_catches, 0);
     }
 }

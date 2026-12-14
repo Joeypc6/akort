@@ -63,6 +63,7 @@ pub const RAISED: Token = Token(0x18181B);
 pub const TRAY: Token = Token(0x1C1D21);
 pub const MENU: Token = Token(0x1F2024);
 pub const PALETTE: Token = Token(0x232428);
+pub const SURFACE_ACTIVE: Token = Token(0x28292F);
 pub const ELEVATIONS: [Token; 7] = [BG, NAV, PANEL, RAISED, TRAY, MENU, PALETTE];
 pub const TILE: Token = Token(0x161619);
 pub const DOTS: Token = Token(0x0D0D0F);
@@ -103,6 +104,7 @@ pub const STATUS_RED: Token = Token(0x3E2228);
 
 /// Palette scrim: 64% pure black over the work area.
 pub const SCRIM_ALPHA: f32 = 0.64;
+pub const POPOVER_SCRIM_ALPHA: f32 = 0.45;
 pub const HAIRLINE_ALPHA: f32 = 0.06;
 
 pub const RUNNING_DOT: Token = AgentState::Running.color();

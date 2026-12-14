@@ -1,17 +1,22 @@
-//! Editable per-thread composer for inline and detached agent chat surfaces.
+//! Editable per-window, per-agent multi-line composer for inline and detached agent chat surfaces.
 
 use std::collections::HashMap;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Corners, FocusHandle, FontWeight, Global,
-    InteractiveElement, IntoElement, KeyDownEvent, Keystroke, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, StyledText, Window, canvas, div, fill, point, px, size,
+    AnyElement, App, ClickEvent, Context, Entity, EntityId, FontWeight, Global, InteractiveElement,
+    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Window, WindowId, div, px,
 };
 
 use crate::components;
 use crate::layout::LayoutRects;
-use crate::session::{AgentPresentation, AgentTarget, DesktopSession};
+use crate::session::{
+    AgentPresentation, AgentTarget, DesktopSession, HandoffContextMode, HandoffTiming,
+    StagedHandoff, resolve_agent_route_view,
+};
+use crate::text_input::{self, TextInput, TextInputConfig, TextInputEvent};
 use crate::theme;
+use crate::views::shortcuts;
 
 use super::{StopButtonSpec, stop_spec_for_session};
 
@@ -22,34 +27,40 @@ pub(crate) fn composer_stop_spec(session: &DesktopSession, agent_id: &str) -> St
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ComposerKey {
     presentation: AgentPresentation,
+    draft_key: String,
     thread_id: String,
 }
 
 #[derive(Default)]
 struct AgentChatInputState {
-    focus_handles: HashMap<ComposerKey, FocusHandle>,
-    cursors: HashMap<ComposerKey, usize>,
+    inputs: HashMap<ComposerKey, Entity<TextInput>>,
+    subscriptions: HashMap<String, (EntityId, Subscription)>,
+    last_synced_drafts: HashMap<String, String>,
 }
 
 impl Global for AgentChatInputState {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ComposerKeyOutcome {
-    Bubble,
-    MoveCursor(usize),
-    UpdateDraft { text: String, cursor: usize },
-    Paste,
-    SubmitQueue,
-    SubmitSteer,
-    Ignore,
+pub(crate) fn composer_draft_key(
+    presentation: AgentPresentation,
+    window_id: Option<WindowId>,
+    agent_id: &str,
+) -> String {
+    let pres_tag = match presentation {
+        AgentPresentation::Inline => "inline",
+        AgentPresentation::Detached => "detached",
+    };
+    match window_id {
+        Some(id) => format!("agent-composer:{pres_tag}:{id:?}:{agent_id}"),
+        None => format!("agent-composer:{pres_tag}:main:{agent_id}"),
+    }
 }
 
 pub fn is_any_composer_focused(window: &Window, cx: &App) -> bool {
     cx.try_global::<AgentChatInputState>().is_some_and(|state| {
         state
-            .focus_handles
+            .inputs
             .values()
-            .any(|handle| handle.is_focused(window))
+            .any(|entity| entity.read(cx).is_focused(window))
     })
 }
 
@@ -58,208 +69,246 @@ pub fn prune_unmounted_composers(
     active_thread_id: Option<&str>,
     cx: &mut App,
 ) {
-    let has_stale = cx.try_global::<AgentChatInputState>().is_some_and(|state| {
-        state
-            .focus_handles
-            .keys()
-            .chain(state.cursors.keys())
-            .any(|key| {
-                key.presentation == presentation && active_thread_id != Some(key.thread_id.as_str())
-            })
-    });
-    if !has_stale {
+    let stale_keys: Vec<ComposerKey> = cx
+        .try_global::<AgentChatInputState>()
+        .map(|state| {
+            state
+                .inputs
+                .keys()
+                .filter(|key| {
+                    key.presentation == presentation
+                        && active_thread_id != Some(key.thread_id.as_str())
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if stale_keys.is_empty() {
         return;
     }
     let state = cx.global_mut::<AgentChatInputState>();
-    state.focus_handles.retain(|key, _| {
-        key.presentation != presentation || active_thread_id == Some(key.thread_id.as_str())
-    });
-    state.cursors.retain(|key, _| {
-        key.presentation != presentation || active_thread_id == Some(key.thread_id.as_str())
-    });
-}
-
-pub(crate) fn clamp_cursor(draft: &str, cursor: usize) -> usize {
-    let mut idx = cursor.min(draft.len());
-    while idx > 0 && !draft.is_char_boundary(idx) {
-        idx -= 1;
+    for key in &stale_keys {
+        state.inputs.remove(key);
+        state.subscriptions.remove(&key.draft_key);
+        state.last_synced_drafts.remove(&key.draft_key);
     }
-    idx
-}
-
-pub(crate) fn prev_char_boundary(draft: &str, cursor: usize) -> usize {
-    let idx = clamp_cursor(draft, cursor);
-    draft[..idx]
-        .char_indices()
-        .next_back()
-        .map_or(0, |(pos, _)| pos)
-}
-
-pub(crate) fn next_char_boundary(draft: &str, cursor: usize) -> usize {
-    let idx = clamp_cursor(draft, cursor);
-    draft[idx..]
-        .chars()
-        .next()
-        .map_or(draft.len(), |ch| idx + ch.len_utf8())
-}
-
-pub(crate) fn sanitize_paste_text(raw: &str) -> String {
-    raw.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .chars()
-        .filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t')
-        .collect()
-}
-
-pub(crate) fn insert_text_at_cursor(
-    draft: &str,
-    cursor: usize,
-    insertion: &str,
-) -> (String, usize) {
-    let idx = clamp_cursor(draft, cursor);
-    let mut next = String::with_capacity(draft.len() + insertion.len());
-    next.push_str(&draft[..idx]);
-    next.push_str(insertion);
-    next.push_str(&draft[idx..]);
-    (next, idx + insertion.len())
-}
-
-pub(crate) fn paste_at_cursor(draft: &str, cursor: usize, clipboard_text: &str) -> (String, usize) {
-    let sanitized = sanitize_paste_text(clipboard_text);
-    insert_text_at_cursor(draft, cursor, &sanitized)
-}
-
-pub(crate) fn is_paste_shortcut(keystroke: &Keystroke) -> bool {
-    (keystroke.modifiers.control || keystroke.modifiers.platform)
-        && !keystroke.modifiers.alt
-        && !keystroke.modifiers.shift
-        && keystroke.key.eq_ignore_ascii_case("v")
-}
-
-pub(crate) fn is_global_shortcut(keystroke: &Keystroke) -> bool {
-    keystroke.key == "escape"
-        || ((keystroke.modifiers.control || keystroke.modifiers.platform)
-            && !is_paste_shortcut(keystroke))
-}
-
-pub(crate) fn apply_composer_key(
-    draft: &str,
-    cursor: usize,
-    keystroke: &Keystroke,
-    steer_armed: bool,
-) -> ComposerKeyOutcome {
-    if is_paste_shortcut(keystroke) {
-        return ComposerKeyOutcome::Paste;
-    }
-    if is_global_shortcut(keystroke) {
-        return ComposerKeyOutcome::Bubble;
-    }
-    let idx = clamp_cursor(draft, cursor);
-    match keystroke.key.as_str() {
-        "left" => ComposerKeyOutcome::MoveCursor(prev_char_boundary(draft, idx)),
-        "right" => ComposerKeyOutcome::MoveCursor(next_char_boundary(draft, idx)),
-        "home" => ComposerKeyOutcome::MoveCursor(0),
-        "end" => ComposerKeyOutcome::MoveCursor(draft.len()),
-        "backspace" => {
-            if idx == 0 {
-                return ComposerKeyOutcome::MoveCursor(0);
-            }
-            let start = prev_char_boundary(draft, idx);
-            let mut next = String::with_capacity(draft.len() - (idx - start));
-            next.push_str(&draft[..start]);
-            next.push_str(&draft[idx..]);
-            ComposerKeyOutcome::UpdateDraft {
-                text: next,
-                cursor: start,
-            }
-        }
-        "delete" => {
-            if idx >= draft.len() {
-                return ComposerKeyOutcome::MoveCursor(idx);
-            }
-            let end = next_char_boundary(draft, idx);
-            let mut next = String::with_capacity(draft.len() - (end - idx));
-            next.push_str(&draft[..idx]);
-            next.push_str(&draft[end..]);
-            ComposerKeyOutcome::UpdateDraft {
-                text: next,
-                cursor: idx,
-            }
-        }
-        "enter" if !keystroke.modifiers.shift => {
-            if steer_armed {
-                ComposerKeyOutcome::SubmitSteer
-            } else {
-                ComposerKeyOutcome::SubmitQueue
-            }
-        }
-        "space" if keystroke.key_char.is_none() => {
-            let (text, cursor) = insert_text_at_cursor(draft, idx, " ");
-            ComposerKeyOutcome::UpdateDraft { text, cursor }
-        }
-        _ => {
-            if let Some(ch) = keystroke.key_char.as_deref()
-                && !ch.is_empty()
-                && !ch.chars().any(char::is_control)
-            {
-                let (text, cursor) = insert_text_at_cursor(draft, idx, ch);
-                return ComposerKeyOutcome::UpdateDraft { text, cursor };
-            }
-            if keystroke.key_char.is_none()
-                && !keystroke.modifiers.alt
-                && keystroke.key.chars().count() == 1
-                && !keystroke.key.chars().any(char::is_control)
-            {
-                let inserted = if keystroke.modifiers.shift {
-                    keystroke.key.to_ascii_uppercase()
-                } else {
-                    keystroke.key.clone()
-                };
-                let (text, cursor) = insert_text_at_cursor(draft, idx, &inserted);
-                return ComposerKeyOutcome::UpdateDraft { text, cursor };
-            }
-            ComposerKeyOutcome::Ignore
-        }
+    if presentation == AgentPresentation::Inline && active_thread_id.is_none() {
+        text_input::prune_text_inputs("agent-composer:inline:", None, cx);
     }
 }
 
-fn focus_handle_for(key: &ComposerKey, cx: &mut Context<DesktopSession>) -> FocusHandle {
-    let has_stale_inline = key.presentation == AgentPresentation::Inline
-        && cx.try_global::<AgentChatInputState>().is_some_and(|state| {
-            state.focus_handles.keys().any(|existing| {
-                existing.presentation == AgentPresentation::Inline && existing != key
+pub(crate) fn handoff_context_mode_label(mode: HandoffContextMode) -> &'static str {
+    match mode {
+        HandoffContextMode::SmartSummary => "Smart summary",
+        HandoffContextMode::FullContext => "Full context",
+        HandoffContextMode::FreshStart => "Fresh start",
+    }
+}
+
+pub(crate) fn format_staged_handoff_pill_summary(
+    staged: &StagedHandoff,
+    backend_queued: bool,
+) -> String {
+    let mode_label = handoff_context_mode_label(staged.context_mode);
+    if backend_queued {
+        format!(
+            "Queued for next turn → {} · {mode_label}",
+            staged.display_label
+        )
+    } else {
+        format!("Next message → {} · {mode_label}", staged.display_label)
+    }
+}
+
+pub(crate) fn render_staged_handoff_pill(
+    agent_id: &str,
+    staged: &StagedHandoff,
+    backend_queued: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let summary = format_staged_handoff_pill_summary(staged, backend_queued);
+    let mut pill = div()
+        .id(SharedString::from(format!("staged-handoff-{agent_id}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .w_full()
+        .min_w_0()
+        .gap(px(8.0))
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::ACCENT.alpha(0.45))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .overflow_hidden()
+                .child(components::icon("arrow-left-right", 12.0, theme::ACCENT))
+                .child(
+                    components::text(theme::size::CHROME_SMALL + bump, theme::INK, summary)
+                        .min_w_0()
+                        .truncate(),
+                ),
+        );
+
+    if !backend_queued {
+        let now_agent = agent_id.to_owned();
+        let now_handoff = StagedHandoff {
+            timing: HandoffTiming::Immediate,
+            ..staged.clone()
+        };
+        let undo_agent = agent_id.to_owned();
+        pill = pill.child(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    components::secondary_button(
+                        SharedString::from(format!("staged-handoff-now-{agent_id}")),
+                        "Hand off now",
+                    )
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        s.handoff_agent_route(&now_agent, now_handoff.clone(), cx);
+                    })),
+                )
+                .child(
+                    components::secondary_button(
+                        SharedString::from(format!("staged-handoff-undo-{agent_id}")),
+                        "Undo",
+                    )
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                        s.cancel_staged_handoff(&undo_agent, cx);
+                    })),
+                ),
+        );
+    }
+
+    pill.into_any_element()
+}
+
+fn ensure_agent_composer_input(
+    session: &DesktopSession,
+    target: &AgentTarget,
+    presentation: AgentPresentation,
+    window_id: Option<WindowId>,
+    placeholder: String,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> (String, Entity<TextInput>) {
+    let draft_key = composer_draft_key(presentation, window_id, &target.agent_id);
+    let mut config = TextInputConfig::composer(placeholder);
+    config.font_size = theme::size::CONVERSATION + bump;
+    config.line_height = 20.0 + bump;
+    let input = text_input::input_for(&draft_key, config, cx);
+
+    let composer_key = ComposerKey {
+        presentation,
+        draft_key: draft_key.clone(),
+        thread_id: target.thread_id.clone(),
+    };
+
+    if presentation == AgentPresentation::Inline {
+        let stale: Vec<ComposerKey> = cx
+            .try_global::<AgentChatInputState>()
+            .map(|state| {
+                state
+                    .inputs
+                    .keys()
+                    .filter(|k| k.presentation == AgentPresentation::Inline && *k != &composer_key)
+                    .cloned()
+                    .collect()
             })
-        });
-    if has_stale_inline {
-        let state = cx.global_mut::<AgentChatInputState>();
-        state.focus_handles.retain(|existing, _| {
-            existing.presentation != AgentPresentation::Inline || existing == key
-        });
+            .unwrap_or_default();
+        if !stale.is_empty() {
+            let state = cx.global_mut::<AgentChatInputState>();
+            for k in stale {
+                state.inputs.remove(&k);
+                state.subscriptions.remove(&k.draft_key);
+                state.last_synced_drafts.remove(&k.draft_key);
+            }
+        }
     }
-    if let Some(existing) = cx
+
+    let ext_draft = session.thread_draft(&target.thread_id);
+    let needs_sync = cx
         .try_global::<AgentChatInputState>()
-        .and_then(|state| state.focus_handles.get(key))
-        .cloned()
-    {
-        return existing;
+        .and_then(|s| s.last_synced_drafts.get(&draft_key))
+        .is_none_or(|prev| prev != &ext_draft);
+    if needs_sync {
+        input.update(cx, |ti, cx| ti.sync_external(&ext_draft, cx));
+        cx.default_global::<AgentChatInputState>()
+            .last_synced_drafts
+            .insert(draft_key.clone(), ext_draft);
     }
-    let handle = cx.focus_handle();
-    cx.default_global::<AgentChatInputState>()
-        .focus_handles
-        .insert(key.clone(), handle.clone());
-    handle
-}
 
-fn cursor_for(key: &ComposerKey, draft: &str, cx: &App) -> usize {
-    cx.try_global::<AgentChatInputState>()
-        .and_then(|state| state.cursors.get(key).copied())
-        .map_or(draft.len(), |pos| clamp_cursor(draft, pos))
-}
+    let entity_id = input.entity_id();
+    let needs_sub = cx
+        .try_global::<AgentChatInputState>()
+        .and_then(|s| s.subscriptions.get(&draft_key))
+        .is_none_or(|(id, _)| *id != entity_id);
 
-fn set_cursor(key: &ComposerKey, cursor: usize, cx: &mut App) {
+    if needs_sub {
+        let sub_target = target.clone();
+        let sub_key = draft_key.clone();
+        let sub = cx.subscribe(
+            &input,
+            move |session, entity, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Change(text) => {
+                    cx.default_global::<AgentChatInputState>()
+                        .last_synced_drafts
+                        .insert(sub_key.clone(), text.clone());
+                    session.set_thread_draft(&sub_target.thread_id, text.clone(), cx);
+                }
+                TextInputEvent::Submit => {
+                    let current = entity.read(cx).text().to_owned();
+                    if !current.trim().is_empty() {
+                        if presentation == AgentPresentation::Inline && session.inline_steer_armed {
+                            session.inline_steer_armed = false;
+                        }
+                        session.send_or_queue_for_target(&sub_target, current, cx);
+                    }
+                }
+                TextInputEvent::SecondarySubmit => {
+                    let current = entity.read(cx).text().to_owned();
+                    if !current.trim().is_empty() {
+                        session.steer_thread(&sub_target, current, cx);
+                    }
+                }
+                TextInputEvent::TertiarySubmit
+                | TextInputEvent::Up
+                | TextInputEvent::Down
+                | TextInputEvent::Tab(_) => {}
+            },
+        );
+        let state = cx.default_global::<AgentChatInputState>();
+        state
+            .subscriptions
+            .insert(draft_key.clone(), (entity_id, sub));
+    }
+
     cx.default_global::<AgentChatInputState>()
-        .cursors
-        .insert(key.clone(), cursor);
+        .inputs
+        .insert(composer_key, input.clone());
+
+    (draft_key, input)
 }
 
 #[cfg(test)]
@@ -267,22 +316,28 @@ pub(crate) fn focus_handle_for_test(
     presentation: AgentPresentation,
     thread_id: &str,
     cx: &mut App,
-) -> FocusHandle {
-    let key = ComposerKey {
-        presentation,
-        thread_id: thread_id.to_owned(),
-    };
-    if let Some(existing) = cx
-        .try_global::<AgentChatInputState>()
-        .and_then(|state| state.focus_handles.get(&key))
-        .cloned()
-    {
+) -> gpui::FocusHandle {
+    use gpui::Focusable as _;
+    if let Some(existing) = cx.try_global::<AgentChatInputState>().and_then(|state| {
+        state
+            .inputs
+            .iter()
+            .find(|(k, _)| k.presentation == presentation && k.thread_id == thread_id)
+            .map(|(_, entity)| entity.focus_handle(cx))
+    }) {
         return existing;
     }
-    let handle = cx.focus_handle();
-    cx.default_global::<AgentChatInputState>()
-        .focus_handles
-        .insert(key, handle.clone());
+    let draft_key = composer_draft_key(presentation, None, thread_id);
+    let entity = text_input::input_for(&draft_key, TextInputConfig::composer("Message…"), cx);
+    let handle = entity.focus_handle(cx);
+    cx.default_global::<AgentChatInputState>().inputs.insert(
+        ComposerKey {
+            presentation,
+            draft_key,
+            thread_id: thread_id.to_owned(),
+        },
+        entity,
+    );
     handle
 }
 
@@ -290,17 +345,19 @@ pub(crate) fn focus_handle_for_test(
 pub(crate) fn tracked_composer_count_for_test(presentation: AgentPresentation, cx: &App) -> usize {
     cx.try_global::<AgentChatInputState>().map_or(0, |state| {
         state
-            .focus_handles
+            .inputs
             .keys()
             .filter(|k| k.presentation == presentation)
             .count()
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_composer(
     session: &DesktopSession,
     target: &AgentTarget,
     presentation: AgentPresentation,
+    window_id: Option<WindowId>,
     agent_title: &str,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
@@ -308,24 +365,9 @@ pub(crate) fn render_composer(
     let stop_spec = composer_stop_spec(session, &target.agent_id);
     let bump = layout.type_bump;
     let compact = layout.panel.h < 500.0;
-    let draft = session.thread_draft(&target.thread_id);
     let steer_armed = presentation == AgentPresentation::Inline && session.inline_steer_armed;
     let overlay_owns_focus =
         presentation == AgentPresentation::Inline && session.main_window_overlay_open();
-
-    let composer_key = ComposerKey {
-        presentation,
-        thread_id: target.thread_id.clone(),
-    };
-    let focus = focus_handle_for(&composer_key, cx);
-    let focus_click = focus.clone();
-    let click_key = composer_key.clone();
-    let key_state = composer_key.clone();
-
-    let key_target = target.clone();
-    let queue_target = target.clone();
-    let steer_target = target.clone();
-    let stop_target = target.clone();
 
     let placeholder = if steer_armed {
         format!("Steer {agent_title} on the current turn…")
@@ -333,16 +375,43 @@ pub(crate) fn render_composer(
         format!("Message {agent_title}…")
     };
 
-    let btn_h = if compact { 26.0 } else { 28.0 };
-    let queue_primary = !steer_armed && !overlay_owns_focus;
-    let steer_primary = steer_armed && !overlay_owns_focus;
+    let (draft_key, input_entity) = ensure_agent_composer_input(
+        session,
+        target,
+        presentation,
+        window_id,
+        placeholder,
+        bump,
+        cx,
+    );
+    let draft_text = input_entity.read(cx).text().to_owned();
+    let draft_is_blank = draft_text.trim().is_empty();
 
-    let queue_icon_color = if queue_primary {
+    let route_view = resolve_agent_route_view(&session.snapshot, &target.agent_id);
+    let route_agent_id = target.agent_id.clone();
+    let route_picker_active = session.route_picker_open
+        && session.route_picker_target_agent.as_deref() == Some(target.agent_id.as_str());
+
+    let queue_target = target.clone();
+    let queue_input = input_entity.clone();
+    let steer_target = target.clone();
+    let steer_input = input_entity.clone();
+    let stop_target = target.clone();
+
+    let btn_h = if compact { 26.0 } else { 28.0 };
+    let queue_primary = !steer_armed && !overlay_owns_focus && !draft_is_blank;
+    let steer_primary = steer_armed && !overlay_owns_focus && !draft_is_blank;
+
+    let queue_icon_color = if draft_is_blank {
+        theme::DISABLED
+    } else if queue_primary {
         theme::ON_PRIMARY
     } else {
         theme::BODY
     };
-    let steer_icon_color = if steer_primary {
+    let steer_icon_color = if draft_is_blank {
+        theme::DISABLED
+    } else if steer_primary {
         theme::ON_PRIMARY
     } else if steer_armed {
         theme::ACCENT
@@ -366,29 +435,46 @@ pub(crate) fn render_composer(
             .font_family(theme::FONT_SANS)
             .text_size(theme::type_px(theme::size::CHROME, bump))
             .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
             .child(components::icon("list-plus", 13.0, queue_icon_color))
-            .child("Queue")
+            .child("Send")
+            .tooltip(components::text_tooltip(if draft_is_blank {
+                "Type a message to send or queue"
+            } else {
+                "Send or queue message (Enter)"
+            }))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let text = s.thread_draft(&queue_target.thread_id);
+                let text = queue_input.read(cx).text().to_owned();
+                if text.trim().is_empty() {
+                    return;
+                }
                 if presentation == AgentPresentation::Inline && s.inline_steer_armed {
                     s.inline_steer_armed = false;
                 }
-                s.queue_thread(&queue_target, text, cx);
+                s.send_or_queue_for_target(&queue_target, text, cx);
             }));
-        if queue_primary {
-            base.bg(theme::PRIMARY).text_color(theme::ON_PRIMARY)
+        if draft_is_blank {
+            base.bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .text_color(theme::DISABLED)
+                .cursor_not_allowed()
+        } else if queue_primary {
+            base.bg(theme::PRIMARY)
+                .text_color(theme::ON_PRIMARY)
+                .cursor_pointer()
         } else {
             base.bg(theme::RAISED)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
                 .text_color(theme::BODY)
+                .cursor_pointer()
                 .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
         }
     };
 
+    let steer_shortcut = shortcuts::chord("↵");
     let steer_btn = {
-        let base = div()
+        let mut base = div()
             .id("agent-chat-steer")
             .flex_none()
             .flex()
@@ -403,25 +489,44 @@ pub(crate) fn render_composer(
             .font_family(theme::FONT_SANS)
             .text_size(theme::type_px(theme::size::CHROME, bump))
             .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
             .child(components::icon("zap", 13.0, steer_icon_color))
             .child("Steer")
+            .tooltip(components::tooltip_with_shortcut(
+                "Steer current turn now",
+                steer_shortcut.clone(),
+            ))
             .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                let text = s.thread_draft(&steer_target.thread_id);
+                let text = steer_input.read(cx).text().to_owned();
+                if text.trim().is_empty() {
+                    return;
+                }
                 s.steer_thread(&steer_target, text, cx);
             }));
-        if steer_primary {
-            base.bg(theme::PRIMARY).text_color(theme::ON_PRIMARY)
+        if !compact {
+            base = base.child(components::keycap(steer_shortcut));
+        }
+        if draft_is_blank {
+            base.bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::CARD_EDGE)
+                .text_color(theme::DISABLED)
+                .cursor_not_allowed()
+        } else if steer_primary {
+            base.bg(theme::PRIMARY)
+                .text_color(theme::ON_PRIMARY)
+                .cursor_pointer()
         } else if steer_armed {
             base.bg(theme::STATUS_PURPLE)
                 .border_1()
                 .border_color(theme::ACCENT)
                 .text_color(theme::INK)
+                .cursor_pointer()
         } else {
             base.bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::CARD_EDGE)
                 .text_color(theme::BODY)
+                .cursor_pointer()
                 .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
         }
     };
@@ -463,6 +568,40 @@ pub(crate) fn render_composer(
         }
     };
 
+    let route_pill = div()
+        .id("agent-chat-route-pill")
+        .min_w_0()
+        .flex_shrink(1.0)
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .h(px(btn_h))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .bg(theme::RAISED)
+        .border_1()
+        .border_color(if route_picker_active {
+            theme::ACCENT
+        } else {
+            theme::LINE
+        })
+        .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
+        .font_family(theme::FONT_SANS)
+        .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
+        .text_color(theme::BODY)
+        .cursor_pointer()
+        .tooltip(components::tooltip_with_shortcut(
+            "Switch model / Context handoff",
+            shortcuts::chord("M"),
+        ))
+        .child(div().min_w_0().truncate().child(route_view.display_pill))
+        .child(components::icon("chevron-down", 12.0, theme::TERTIARY))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            s.open_route_picker_for(Some(route_agent_id.clone()), cx);
+        }));
+
     let mut controls_left = div()
         .flex_1()
         .min_w_0()
@@ -471,6 +610,7 @@ pub(crate) fn render_composer(
         .items_center()
         .overflow_hidden()
         .gap(px(6.0))
+        .child(route_pill)
         .child(
             div()
                 .id("agent-chat-steer-method")
@@ -489,9 +629,9 @@ pub(crate) fn render_composer(
                 .text_color(theme::MUTED)
                 .cursor_pointer()
                 .child(if session.composer_steer_native {
-                    if compact { "Native" } else { "Native steer" }
+                    "Live steer"
                 } else {
-                    "Safe restart"
+                    "Restart & steer"
                 })
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.composer_steer_native = !s.composer_steer_native;
@@ -526,16 +666,6 @@ pub(crate) fn render_composer(
                     cx.notify();
                 })),
         );
-    } else if !compact {
-        controls_left = controls_left.child(
-            components::text(
-                theme::size::TRAY_LABEL + bump,
-                theme::TERTIARY,
-                "Enter to queue",
-            )
-            .min_w_0()
-            .truncate(),
-        );
     }
 
     let controls_right = div()
@@ -548,98 +678,10 @@ pub(crate) fn render_composer(
         .child(steer_btn)
         .child(queue_btn);
 
-    let line_h = px(20.0 + bump);
-    let draft_is_empty = draft.is_empty();
-    let cursor = cursor_for(&composer_key, &draft, cx);
-    let display_text = if draft_is_empty { placeholder } else { draft };
-    let styled_text = StyledText::new(display_text);
-    let text_layout = styled_text.layout().clone();
-    let click_layout = text_layout.clone();
-    let caret_layout = text_layout;
-    let caret_focus = focus.clone();
-
-    let caret_overlay = canvas(
-        move |_, window, _| caret_focus.is_focused(window),
-        move |bounds, focused, window, _| {
-            if !focused {
-                return;
-            }
-            let caret_pos = if draft_is_empty {
-                bounds.origin
-            } else {
-                caret_layout
-                    .position_for_index(cursor)
-                    .unwrap_or(bounds.origin)
-            };
-            let caret_h = px(16.0 + bump);
-            let caret_y = caret_pos.y + ((line_h - caret_h) * 0.5).max(px(0.0));
-            let max_x = (bounds.right() - px(1.5)).max(bounds.left());
-            let caret_x = caret_pos.x.clamp(bounds.left(), max_x);
-            let mut quad = fill(
-                Bounds::new(point(caret_x, caret_y), size(px(1.5), caret_h)),
-                theme::ACCENT,
-            );
-            quad.corner_radii = Corners::all(px(0.75));
-            window.paint_quad(quad);
-        },
-    )
-    .absolute()
-    .inset_0();
-
-    let input_row = div()
-        .id("agent-chat-input")
-        .w_full()
-        .min_w_0()
-        .min_h(px(if compact { 22.0 } else { 26.0 }))
-        .flex()
-        .flex_row()
-        .items_center()
-        .overflow_hidden()
-        .cursor_text()
-        .on_click(cx.listener(move |s, event: &ClickEvent, window, cx| {
-            window.focus(&focus_click, cx);
-            let current = s.thread_draft(&click_key.thread_id);
-            let next_cursor = if draft_is_empty || current.is_empty() {
-                current.len()
-            } else {
-                let idx = match click_layout.index_for_position(event.position()) {
-                    Ok(i) | Err(i) => i,
-                };
-                clamp_cursor(&current, idx)
-            };
-            set_cursor(&click_key, next_cursor, cx);
-            cx.notify();
-        }))
-        .child(
-            div()
-                .relative()
-                .w_full()
-                .min_w_0()
-                .pr(px(2.0))
-                .overflow_hidden()
-                .font_family(theme::FONT_SANS)
-                .text_size(theme::type_px(14.0, bump))
-                .line_height(line_h)
-                .text_color(if draft_is_empty {
-                    theme::TERTIARY
-                } else {
-                    theme::INK
-                })
-                .child(styled_text)
-                .child(caret_overlay),
-        );
-
-    let pres_tag = match presentation {
-        AgentPresentation::Inline => "inline",
-        AgentPresentation::Detached => "detached",
-    };
-
-    div()
+    let box_el = div()
         .id(SharedString::from(format!(
-            "agent-chat-composer-{pres_tag}-{}",
-            target.thread_id
+            "agent-chat-composer-{draft_key}"
         )))
-        .track_focus(&focus)
         .flex()
         .flex_col()
         .w_full()
@@ -655,49 +697,14 @@ pub(crate) fn render_composer(
         } else {
             theme::CARD_EDGE
         })
-        .focus(|s| s.border_color(theme::FOCUS))
-        .on_key_down(cx.listener(move |s, event: &KeyDownEvent, _, cx| {
-            let active_steer = presentation == AgentPresentation::Inline && s.inline_steer_armed;
-            let current = s.thread_draft(&key_target.thread_id);
-            let current_cursor = cursor_for(&key_state, &current, cx);
-            match apply_composer_key(&current, current_cursor, &event.keystroke, active_steer) {
-                ComposerKeyOutcome::Bubble | ComposerKeyOutcome::Ignore => {}
-                ComposerKeyOutcome::MoveCursor(next_cursor) => {
-                    set_cursor(&key_state, next_cursor, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                }
-                ComposerKeyOutcome::UpdateDraft { text, cursor } => {
-                    set_cursor(&key_state, cursor, cx);
-                    s.set_thread_draft(&key_target.thread_id, text, cx);
-                    cx.stop_propagation();
-                }
-                ComposerKeyOutcome::Paste => {
-                    if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                        let (next_text, next_cursor) =
-                            paste_at_cursor(&current, current_cursor, &pasted);
-                        if next_text != current {
-                            set_cursor(&key_state, next_cursor, cx);
-                            s.set_thread_draft(&key_target.thread_id, next_text, cx);
-                        }
-                    }
-                    cx.stop_propagation();
-                }
-                ComposerKeyOutcome::SubmitQueue => {
-                    if !current.trim().is_empty() {
-                        s.queue_thread(&key_target, current, cx);
-                    }
-                    cx.stop_propagation();
-                }
-                ComposerKeyOutcome::SubmitSteer => {
-                    if !current.trim().is_empty() {
-                        s.steer_thread(&key_target, current, cx);
-                    }
-                    cx.stop_propagation();
-                }
-            }
-        }))
-        .child(input_row)
+        .child(
+            div()
+                .id("agent-chat-input")
+                .w_full()
+                .min_w_0()
+                .min_h(px(if compact { 22.0 } else { 26.0 }))
+                .child(input_entity),
+        )
         .child(
             div()
                 .flex()
@@ -709,6 +716,25 @@ pub(crate) fn render_composer(
                 .gap(px(6.0))
                 .child(controls_left)
                 .child(controls_right),
-        )
-        .into_any_element()
+        );
+
+    if let Some(staged) = session.staged_handoffs.get(&target.agent_id) {
+        return div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_w_0()
+            .gap(px(6.0))
+            .child(render_staged_handoff_pill(
+                &target.agent_id,
+                staged,
+                session.is_handoff_backend_queued(&target.agent_id),
+                bump,
+                cx,
+            ))
+            .child(box_el)
+            .into_any_element();
+    }
+
+    box_el.into_any_element()
 }

@@ -1,6 +1,6 @@
-//! Global GPUI keyboard actions, root keybindings, and Escape unwind precedence.
+//! Global GPUI keyboard actions, root keybindings, platform keycaps, and Escape unwind precedence.
 
-use gpui::{KeyBinding, actions};
+use gpui::{KeyBinding, Modifiers, SharedString, actions};
 
 pub const ROOT_KEY_CONTEXT: &str = "AkortRoot";
 
@@ -16,35 +16,118 @@ actions!(
         SwitchTab4,
         SwitchTab5,
         SwitchTab6,
+        NewThread,
+        OpenRoutePicker,
+        OpenSettings,
+        PopOutActive,
+        ZoomReset,
+        ZoomIn,
+        ZoomOut,
     ]
 );
+
+pub const fn mod_symbol() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "⌘"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Ctrl+"
+    }
+}
+
+pub fn chord(key: &str) -> SharedString {
+    format!("{}{key}", mod_symbol()).into()
+}
+
+pub fn shift_chord(key: &str) -> SharedString {
+    #[cfg(target_os = "macos")]
+    {
+        format!("⌘⇧{key}").into()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        format!("Ctrl+⇧+{key}").into()
+    }
+}
+
+pub fn is_primary_mod(mods: &Modifiers) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mods.platform
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        mods.control
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DismissTarget {
     ContextMenu,
+    AccountPopover,
+    NewThreadPopover,
     RoutePicker,
     CommandPalette,
     ShellDropdown,
+    RecoveryDrawer,
+    QueueEditor,
     SidebarDrawer,
+    InlineAgent,
+    FocusedSubtree,
+    SelectedAgent,
+    Settings,
+    ManagementView,
 }
 
-pub fn resolve_dismiss_target(
-    context_menu_open: bool,
-    route_picker_open: bool,
-    command_palette_open: bool,
-    shell_dropdown_open: bool,
-    drawer_open: bool,
-) -> Option<DismissTarget> {
-    if context_menu_open {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DismissState {
+    pub context_menu_open: bool,
+    pub account_popover_open: bool,
+    pub new_thread_popover_open: bool,
+    pub route_picker_open: bool,
+    pub command_palette_open: bool,
+    pub shell_dropdown_open: bool,
+    pub recovery_drawer_open: bool,
+    pub queue_editor_open: bool,
+    pub drawer_open: bool,
+    pub inline_agent_open: bool,
+    pub focused_subtree_active: bool,
+    pub selected_agent_active: bool,
+    pub settings_open: bool,
+    pub management_open: bool,
+}
+
+pub fn resolve_dismiss_state(state: &DismissState) -> Option<DismissTarget> {
+    if state.context_menu_open {
         Some(DismissTarget::ContextMenu)
-    } else if route_picker_open {
+    } else if state.account_popover_open {
+        Some(DismissTarget::AccountPopover)
+    } else if state.new_thread_popover_open {
+        Some(DismissTarget::NewThreadPopover)
+    } else if state.route_picker_open {
         Some(DismissTarget::RoutePicker)
-    } else if command_palette_open {
+    } else if state.command_palette_open {
         Some(DismissTarget::CommandPalette)
-    } else if shell_dropdown_open {
+    } else if state.shell_dropdown_open {
         Some(DismissTarget::ShellDropdown)
-    } else if drawer_open {
+    } else if state.recovery_drawer_open {
+        Some(DismissTarget::RecoveryDrawer)
+    } else if state.queue_editor_open {
+        Some(DismissTarget::QueueEditor)
+    } else if state.drawer_open {
         Some(DismissTarget::SidebarDrawer)
+    } else if state.inline_agent_open {
+        Some(DismissTarget::InlineAgent)
+    } else if state.focused_subtree_active {
+        Some(DismissTarget::FocusedSubtree)
+    } else if state.selected_agent_active {
+        Some(DismissTarget::SelectedAgent)
+    } else if state.settings_open {
+        Some(DismissTarget::Settings)
+    } else if state.management_open {
+        Some(DismissTarget::ManagementView)
     } else {
         None
     }
@@ -70,6 +153,20 @@ pub fn root_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-5", SwitchTab5, ctx),
         KeyBinding::new("ctrl-6", SwitchTab6, ctx),
         KeyBinding::new("cmd-6", SwitchTab6, ctx),
+        KeyBinding::new("ctrl-n", NewThread, ctx),
+        KeyBinding::new("cmd-n", NewThread, ctx),
+        KeyBinding::new("ctrl-m", OpenRoutePicker, ctx),
+        KeyBinding::new("cmd-m", OpenRoutePicker, ctx),
+        KeyBinding::new("ctrl-,", OpenSettings, ctx),
+        KeyBinding::new("cmd-,", OpenSettings, ctx),
+        KeyBinding::new("ctrl-shift-o", PopOutActive, ctx),
+        KeyBinding::new("cmd-shift-o", PopOutActive, ctx),
+        KeyBinding::new("ctrl-0", ZoomReset, ctx),
+        KeyBinding::new("cmd-0", ZoomReset, ctx),
+        KeyBinding::new("ctrl-=", ZoomIn, ctx),
+        KeyBinding::new("cmd-=", ZoomIn, ctx),
+        KeyBinding::new("ctrl--", ZoomOut, ctx),
+        KeyBinding::new("cmd--", ZoomOut, ctx),
     ]
 }
 
@@ -86,7 +183,7 @@ mod tests {
     #[test]
     fn root_bindings_cover_ctrl_and_cmd_without_duplicate_dispatch() {
         let bindings = root_keybindings();
-        assert_eq!(bindings.len(), 17);
+        assert_eq!(bindings.len(), 31);
 
         let root_ctx = [KeyContext::parse(ROOT_KEY_CONTEXT).expect("valid root context")];
         let other_ctx = [KeyContext::parse("OtherView").expect("valid other context")];
@@ -116,6 +213,20 @@ mod tests {
             ("cmd-5", SwitchTab5.name()),
             ("ctrl-6", SwitchTab6.name()),
             ("cmd-6", SwitchTab6.name()),
+            ("ctrl-n", NewThread.name()),
+            ("cmd-n", NewThread.name()),
+            ("ctrl-m", OpenRoutePicker.name()),
+            ("cmd-m", OpenRoutePicker.name()),
+            ("ctrl-,", OpenSettings.name()),
+            ("cmd-,", OpenSettings.name()),
+            ("ctrl-shift-o", PopOutActive.name()),
+            ("cmd-shift-o", PopOutActive.name()),
+            ("ctrl-0", ZoomReset.name()),
+            ("cmd-0", ZoomReset.name()),
+            ("ctrl-=", ZoomIn.name()),
+            ("cmd-=", ZoomIn.name()),
+            ("ctrl--", ZoomOut.name()),
+            ("cmd--", ZoomOut.name()),
         ];
 
         for (stroke_src, action_name) in expected {
@@ -134,24 +245,42 @@ mod tests {
     }
 
     #[test]
-    fn escape_precedence_unwinds_one_top_layer_at_a_time() {
-        let mut context_menu = true;
-        let mut route_picker = true;
-        let mut palette = true;
-        let mut dropdown = true;
-        let mut drawer = true;
+    fn escape_precedence_unwinds_all_fourteen_layers_in_order() {
+        let mut state = DismissState {
+            context_menu_open: true,
+            account_popover_open: true,
+            new_thread_popover_open: true,
+            route_picker_open: true,
+            command_palette_open: true,
+            shell_dropdown_open: true,
+            recovery_drawer_open: true,
+            queue_editor_open: true,
+            drawer_open: true,
+            inline_agent_open: true,
+            focused_subtree_active: true,
+            selected_agent_active: true,
+            settings_open: true,
+            management_open: true,
+        };
 
         let mut unwound = Vec::new();
-        while let Some(target) =
-            resolve_dismiss_target(context_menu, route_picker, palette, dropdown, drawer)
-        {
+        while let Some(target) = resolve_dismiss_state(&state) {
             unwound.push(target);
             match target {
-                DismissTarget::ContextMenu => context_menu = false,
-                DismissTarget::RoutePicker => route_picker = false,
-                DismissTarget::CommandPalette => palette = false,
-                DismissTarget::ShellDropdown => dropdown = false,
-                DismissTarget::SidebarDrawer => drawer = false,
+                DismissTarget::ContextMenu => state.context_menu_open = false,
+                DismissTarget::AccountPopover => state.account_popover_open = false,
+                DismissTarget::NewThreadPopover => state.new_thread_popover_open = false,
+                DismissTarget::RoutePicker => state.route_picker_open = false,
+                DismissTarget::CommandPalette => state.command_palette_open = false,
+                DismissTarget::ShellDropdown => state.shell_dropdown_open = false,
+                DismissTarget::RecoveryDrawer => state.recovery_drawer_open = false,
+                DismissTarget::QueueEditor => state.queue_editor_open = false,
+                DismissTarget::SidebarDrawer => state.drawer_open = false,
+                DismissTarget::InlineAgent => state.inline_agent_open = false,
+                DismissTarget::FocusedSubtree => state.focused_subtree_active = false,
+                DismissTarget::SelectedAgent => state.selected_agent_active = false,
+                DismissTarget::Settings => state.settings_open = false,
+                DismissTarget::ManagementView => state.management_open = false,
             }
         }
 
@@ -159,15 +288,46 @@ mod tests {
             unwound,
             vec![
                 DismissTarget::ContextMenu,
+                DismissTarget::AccountPopover,
+                DismissTarget::NewThreadPopover,
                 DismissTarget::RoutePicker,
                 DismissTarget::CommandPalette,
                 DismissTarget::ShellDropdown,
+                DismissTarget::RecoveryDrawer,
+                DismissTarget::QueueEditor,
                 DismissTarget::SidebarDrawer,
+                DismissTarget::InlineAgent,
+                DismissTarget::FocusedSubtree,
+                DismissTarget::SelectedAgent,
+                DismissTarget::Settings,
+                DismissTarget::ManagementView,
             ]
         );
-        assert_eq!(
-            resolve_dismiss_target(false, false, false, false, false),
-            None
-        );
+        assert_eq!(resolve_dismiss_state(&DismissState::default()), None);
+    }
+
+    #[test]
+    fn platform_chords_and_primary_mod_match_target_os() {
+        let plat = Modifiers {
+            platform: true,
+            ..Modifiers::none()
+        };
+        let ctrl = Modifiers::control();
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(mod_symbol(), "⌘");
+            assert_eq!(chord("K").as_ref(), "⌘K");
+            assert_eq!(shift_chord("↵").as_ref(), "⌘⇧↵");
+            assert!(is_primary_mod(&plat));
+            assert!(!is_primary_mod(&ctrl));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(mod_symbol(), "Ctrl+");
+            assert_eq!(chord("K").as_ref(), "Ctrl+K");
+            assert_eq!(shift_chord("↵").as_ref(), "Ctrl+⇧+↵");
+            assert!(is_primary_mod(&ctrl));
+            assert!(!is_primary_mod(&plat));
+        }
     }
 }

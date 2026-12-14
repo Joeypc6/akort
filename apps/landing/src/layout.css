@@ -1012,7 +1012,7 @@ select {
 .capability-table {
   width: 100%;
   border-collapse: collapse;
-  min-width: 780px;
+  min-width: 860px;
 }
 
 .capability-table th,
@@ -1023,12 +1023,13 @@ select {
 
 .capability-table thead th {
   height: 40px;
-  padding: 0 12px;
+  padding: 0 10px;
   background: var(--nav);
   color: var(--muted);
   font-size: 12px;
   font-weight: 500;
   text-align: center;
+  white-space: nowrap;
 }
 
 .capability-table thead th.sticky-col {
@@ -1249,6 +1250,7 @@ select {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   min-height: 44px;
   padding: 0 10px;
   background: var(--bg);
@@ -1256,6 +1258,10 @@ select {
   border-radius: 6px;
   font-size: 12px;
   cursor: pointer;
+}
+
+.matrix-card-col {
+  white-space: nowrap;
 }
 
 .matrix-card-cell.is-selected {
@@ -1628,6 +1634,339 @@ select {
   border-color: var(--hairline);
 }
 
+.routing-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.calc-body {
+  padding: 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.calc-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.calc-headline-savings {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.calc-saving-pill {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg);
+  border: 1px solid var(--card-edge);
+  border-radius: var(--radius-control);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.calc-saving-pill-cost {
+  border-color: var(--accent);
+  background: var(--tint);
+  color: var(--body);
+}
+
+.calc-saving-pill-higher {
+  border-color: var(--reconnect);
+  background: var(--warn);
+  color: var(--body);
+}
+
+.calc-saving-pill-higher .calc-saving-num {
+  color: var(--reconnect);
+}
+
+.calc-saving-pill-neutral {
+  border-color: var(--line);
+  background: var(--raised);
+  color: var(--body);
+}
+
+.calc-saving-pill-neutral .calc-saving-num {
+  color: var(--ink);
+}
+
+.calc-saving-num {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--state-running);
+}
+
+.calc-saving-label {
+  color: var(--body);
+}
+
+.calc-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.calc-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.calc-slider-card {
+  padding: 14px;
+  background: var(--bg);
+  border: 1px solid var(--card-edge);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.calc-slider-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.calc-slider-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.calc-slider-readout {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.calc-range {
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  background: transparent;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.calc-slider-bounds {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--tertiary);
+}
+
+.calc-results {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.calc-compare-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.calc-mode-card {
+  padding: 14px;
+  background: var(--bg);
+  border: 1px solid var(--card-edge);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.calc-mode-team {
+  border-color: var(--hover-edge);
+}
+
+.calc-mode-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.calc-mode-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.calc-mode-formula {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--tertiary);
+}
+
+.calc-bar-track {
+  width: 100%;
+  height: 6px;
+  background: var(--raised);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.calc-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+}
+
+.calc-bar-single {
+  background: var(--reconnect);
+}
+
+.calc-bar-team {
+  background: var(--state-running);
+}
+
+.calc-metrics {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.calc-metric {
+  padding: 8px 10px;
+  background: var(--panel);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.calc-metric dt {
+  font-size: 11px;
+  line-height: 14px;
+  color: var(--muted);
+}
+
+.calc-metric dd {
+  margin: 0;
+  font-size: 15px;
+  line-height: 20px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.calc-cost-single {
+  color: var(--reconnect);
+}
+
+.calc-cost-team {
+  color: var(--state-running);
+}
+
+.calc-cost-team-higher {
+  color: var(--reconnect);
+}
+
+.calc-cost-team-neutral {
+  color: var(--ink);
+}
+
+.calc-mode-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.calc-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 16px;
+  border: 1px solid transparent;
+}
+
+.calc-badge-warn {
+  background: var(--warn);
+  border-color: var(--reconnect);
+  color: var(--reconnect);
+}
+
+.calc-badge-ok {
+  background: var(--raised);
+  border-color: var(--line);
+  color: var(--state-running);
+}
+
+.calc-rate-chip {
+  color: var(--tertiary);
+}
+
+.calc-mechanisms {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.calc-mech-card {
+  padding: 12px 14px;
+  background: var(--nav);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.calc-mech-card.is-triggered {
+  border-color: var(--card-edge);
+}
+
+.calc-mech-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.calc-mech-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 19px;
+  color: var(--body);
+}
+
+.calc-disclosure {
+  padding: 10px 16px;
+  background: var(--nav);
+  border-top: 1px solid var(--line);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--tertiary);
+}
+
 .arch-grid {
   display: grid;
   grid-template-columns: minmax(0, 7fr) minmax(0, 5fr);
@@ -1859,6 +2198,7 @@ select {
   }
 
   .chain-grid,
+  .calc-grid,
   .arch-grid {
     grid-template-columns: 1fr;
   }
@@ -1913,8 +2253,14 @@ select {
     display: inline-flex;
   }
 
-  .platform-grid {
+  .platform-grid,
+  .calc-compare-cards,
+  .calc-mechanisms {
     grid-template-columns: 1fr;
+  }
+
+  .calc-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .outline-row {

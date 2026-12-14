@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use prost::Message;
 
 use super::world::{
-    CHECKPOINT_KIND, MissionCheckpoint, MissionRec, StagedBatch, TRANSFER_ACK_KIND, TransferAck,
-    World, bump, ref_id, ref_rev, rref, target_key, ts,
+    AgentRec, CHECKPOINT_KIND, MissionCheckpoint, MissionRec, StagedBatch, TRANSFER_ACK_KIND,
+    TransferAck, World, bump, ref_id, ref_rev, rref, target_key, ts,
 };
 use super::{Committed, Ctx, Rejection, Shared, check_revision, issue, revision_conflict};
 use crate::v1::event::Change;
@@ -13,6 +13,16 @@ use crate::{ClientError, staging, v1};
 type R<T> = Result<T, ClientError>;
 
 const MAX_CHUNK: usize = 1024 * 1024;
+const MAX_INLINE_EXCERPT: usize = 4096;
+
+fn truncate_preview(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut end = text.len().min(MAX_INLINE_EXCERPT);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
 
 fn enum_of<E: TryFrom<i32>>(value: Option<i32>) -> Result<E, Rejection> {
     value
@@ -61,23 +71,17 @@ unsupported!(
     commit_import(CommitImportRequest),
     cancel_import(CancelImportRequest),
     remove_import(RemoveImportRequest),
-    create_mission(CreateMissionRequest),
     update_stage(UpdateStageRequest),
     ask_parent(AskParentRequest),
     escalate(EscalateRequest),
     set_permissions(SetPermissionsRequest),
-    resume_agent(ResumeAgentRequest),
-    restart_agent(RestartAgentRequest),
     review_delta(ReviewDeltaRequest),
-    run_ready(RunReadyRequest),
     publish_contract(PublishContractRequest),
     link_pr(LinkPrRequest),
     unlink_pr(UnlinkPrRequest),
     generate_guide(GenerateGuideRequest),
-    approve_pr(ApprovePrRequest),
     withdraw_merge(WithdrawMergeRequest),
     discover_models(DiscoverModelsRequest),
-    connect_account(ConnectAccountRequest),
     update_role(UpdateRoleRequest),
     begin_pairing(BeginPairingRequest),
     pair_device(PairDeviceRequest),
@@ -216,6 +220,29 @@ impl World {
             .unwrap_or(0)
             + 1;
         let id = self.next_id("ti");
+        let (author_role, author_label) = if author == "owner" {
+            (
+                v1::TranscriptSpeakerRole::TranscriptSpeakerOwner,
+                "Owner".to_owned(),
+            )
+        } else if author == "system" {
+            (
+                v1::TranscriptSpeakerRole::TranscriptSpeakerSystem,
+                "System".to_owned(),
+            )
+        } else if let Some(rec) = self.agents.get(author) {
+            let role = if rec.agent.role_key == "coordinator" {
+                v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator
+            } else {
+                v1::TranscriptSpeakerRole::TranscriptSpeakerAgent
+            };
+            (role, rec.agent.title.clone())
+        } else {
+            (
+                v1::TranscriptSpeakerRole::TranscriptSpeakerSystem,
+                author.to_owned(),
+            )
+        };
         let item = v1::TranscriptItem {
             r#ref: Some(self.r("transcript_item", &id, 1)),
             thread_id: thread_id.to_owned(),
@@ -227,6 +254,8 @@ impl World {
                 author_id: author.to_owned(),
                 text,
                 continuation_ref: None,
+                author_role: Some(author_role as i32),
+                author_label: Some(author_label),
             })),
         };
         let r = item.r#ref.clone().unwrap_or_default();
@@ -380,6 +409,7 @@ impl World {
         self.update_agent(agent_id, |rec| {
             rec.agent.state = Some(v1::AgentState::Stopped as i32);
             rec.agent.overlay = None;
+            rec.explicit_stop = true;
         });
         let held: Vec<String> = self
             .queue
@@ -547,6 +577,140 @@ impl Shared {
         })
     }
 
+    pub(crate) fn create_mission(&self, req: v1::CreateMissionRequest) -> R<v1::Receipt> {
+        self.command("create_mission", &req, req.meta.as_ref(), |w, ctx| {
+            let project_id = non_empty(&ctx.target.project_id)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?
+                .to_owned();
+            if !w.projects.contains_key(&project_id) {
+                return Err(issue(v1::IssueCode::NotFound));
+            }
+            let goal = req.goal.trim();
+            let title = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned);
+            if goal.is_empty() && title.is_none() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            akort_proto::require_enum::<v1::RuntimeMode>("runtime_mode", req.runtime_mode)
+                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            akort_proto::require_enum::<v1::InteractionMode>(
+                "interaction_mode",
+                req.interaction_mode,
+            )
+            .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            akort_proto::require_enum::<v1::WorktreePolicy>("worktree_policy", req.worktree_policy)
+                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+            let initial_pin = if let Some(route) = req.initial_route.clone() {
+                if route.model_key.is_empty() {
+                    return Err(issue(v1::IssueCode::InvalidArgument));
+                }
+                super::routing::validate_route(&route, &w.env_id)?;
+                let account = w.resolve_route_account(&route, None)?;
+                Some((route, account))
+            } else {
+                None
+            };
+            let mission_id = w.next_id("mission");
+            let root_id = w.next_id("agent");
+            let thread_id = format!("thread-{root_id}");
+            let turn_id = format!("turn-{root_id}-01");
+            let title = title.unwrap_or_else(|| goal.chars().take(80).collect());
+            let stages_ref = req
+                .stages_ref
+                .clone()
+                .filter(|r| !r.id.is_empty())
+                .unwrap_or_else(|| w.r("stage", &format!("stage-{mission_id}-build"), 1));
+            let (initial_state, initial_counts) = if goal.is_empty() {
+                (
+                    v1::AgentState::Waiting,
+                    v1::AgentCounts {
+                        waiting: 1,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                (
+                    v1::AgentState::Running,
+                    v1::AgentCounts {
+                        running: 1,
+                        ..Default::default()
+                    },
+                )
+            };
+            let root_agent = v1::Agent {
+                r#ref: Some(w.r("agent", &root_id, 1)),
+                parent_id: None,
+                thread_id: thread_id.clone(),
+                title: "Coordinator".to_owned(),
+                role_key: "coordinator".to_owned(),
+                state: Some(initial_state as i32),
+                overlay: None,
+                pin_ref: None,
+                stage_ref: Some(stages_ref.clone()),
+                child_count: 0,
+                wave_id: None,
+                execution_environment_id: w.env_id.clone(),
+            };
+            w.agents.insert(
+                root_id.clone(),
+                AgentRec {
+                    agent: root_agent.clone(),
+                    mission_id: mission_id.clone(),
+                    depth: 0,
+                    ordinal: 0,
+                    current_turn: turn_id.clone(),
+                    recovery_paused: false,
+                    explicit_stop: false,
+                    turn_generation: 1,
+                    turn_settled: true,
+                },
+            );
+            let mission = v1::Mission {
+                r#ref: Some(w.r("mission", &mission_id, 1)),
+                project_id,
+                root_id: root_id.clone(),
+                title: title.clone(),
+                stage_ref: Some(stages_ref),
+                pause_phase: Some(v1::PausePhase::Live as i32),
+                counts: Some(initial_counts),
+                request_count: 0,
+                stale_since: None,
+                archived: false,
+            };
+            let mission_ref = mission.r#ref.clone().unwrap_or_default();
+            w.missions.insert(
+                mission_id.clone(),
+                MissionRec {
+                    mission: mission.clone(),
+                    owner_epoch: 1,
+                    execution_environment_id: w.env_id.clone(),
+                    checkpoint: None,
+                },
+            );
+            w.labels.insert(mission_id.clone(), title);
+            w.emit(Change::Agent(root_agent));
+            w.emit(Change::Mission(mission));
+            if let Some((route, account)) = initial_pin {
+                w.repin(
+                    &root_id,
+                    route,
+                    &account,
+                    v1::RouteEventKind::Pinned,
+                    None,
+                    "create_mission",
+                );
+            }
+            if !goal.is_empty() {
+                w.append_transcript(&thread_id, &turn_id, "owner", goal.to_owned());
+            }
+            Ok(Committed::completed(mission_ref))
+        })
+    }
+
     pub(crate) fn archive_mission(&self, req: v1::ArchiveMissionRequest) -> R<v1::Receipt> {
         self.command("archive_mission", &req, req.meta.as_ref(), |w, ctx| {
             let id = ctx.target.mission_id.clone().unwrap_or_default();
@@ -571,7 +735,12 @@ impl Shared {
             let stored_target = w.agent_stored_target(&agent_id);
             let rec = &w.agents[&agent_id];
             let thread = rec.agent.thread_id.clone();
-            let idle = is_terminal(state_of(&rec.agent));
+            let armed_barrier = w
+                .waves
+                .values()
+                .any(|wave| wave.parent_id == agent_id && wave.wake_receipt.is_none());
+            let idle = is_terminal(state_of(&rec.agent))
+                || (state_of(&rec.agent) == Some(v1::AgentState::Waiting) && !armed_barrier);
             if !idle || !w.thread_queue(&thread).is_empty() {
                 return Err(blocked(w, "busy", &agent_id, 1));
             }
@@ -589,6 +758,8 @@ impl Shared {
             );
             w.update_agent(&agent_id, |rec| {
                 rec.current_turn = turn.clone();
+                rec.turn_generation += 1;
+                rec.turn_settled = false;
                 rec.agent.state = Some(v1::AgentState::Running as i32);
             });
             Ok(Committed::completed(r))
@@ -605,19 +776,29 @@ impl Shared {
                 v1::StagePurpose::MessageBody,
                 &stored_target,
             )?;
+            let text =
+                String::from_utf8(body).map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
             let thread = w.agents[&agent_id].agent.thread_id.clone();
             let id = w.next_id("queue");
-            let body_id = format!("body-{id}");
-            w.bodies.insert(body_id.clone(), body);
+            let text_preview = truncate_preview(text.as_bytes());
+            let message_ref = match req.message_ref.clone() {
+                Some(r) if r.kind == "staged_batch" => Some(r),
+                _ => {
+                    let body_id = format!("body-{id}");
+                    w.bodies.insert(body_id.clone(), text.into_bytes());
+                    Some(w.r("message", &body_id, 1))
+                }
+            };
             let order_key = format!("q{:08}", w.seq);
             let item = v1::QueueItem {
                 r#ref: Some(w.r("queue_item", &id, 1)),
                 thread_id: thread,
                 order_key,
-                message_ref: Some(w.r("message", &body_id, 1)),
+                message_ref,
                 origin_device: ctx.device_id.clone(),
                 held: false,
                 claim_id: None,
+                text_preview,
             };
             let r = item.r#ref.clone().unwrap_or_default();
             w.queue.insert(id, item.clone());
@@ -659,14 +840,25 @@ impl Shared {
                 .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?
             {
                 Edit::ReplaceMessageRef(r) => {
-                    let body =
-                        w.body_of_scoped(&Some(r), v1::StagePurpose::MessageBody, &stored_target)?;
-                    let body_id = format!("body-{}-{}", req.item_id, w.seq + 1);
-                    w.seq += 1;
-                    w.bodies.insert(body_id.clone(), body);
-                    let r = w.r("message", &body_id, 1);
+                    let body = w.body_of_scoped(
+                        &Some(r.clone()),
+                        v1::StagePurpose::MessageBody,
+                        &stored_target,
+                    )?;
+                    let text = String::from_utf8(body)
+                        .map_err(|_| issue(v1::IssueCode::InvalidArgument))?;
+                    let text_preview = truncate_preview(text.as_bytes());
+                    let stored_ref = if r.kind == "staged_batch" {
+                        r
+                    } else {
+                        let body_id = format!("body-{}-{}", req.item_id, w.seq + 1);
+                        w.seq += 1;
+                        w.bodies.insert(body_id.clone(), text.into_bytes());
+                        w.r("message", &body_id, 1)
+                    };
                     if let Some(item) = w.queue.get_mut(&req.item_id) {
-                        item.message_ref = Some(r);
+                        item.message_ref = Some(stored_ref);
+                        item.text_preview = text_preview;
                     }
                     w.emit_queue(&req.item_id);
                 }
@@ -727,46 +919,90 @@ impl Shared {
             let agent_id = w.ctx_agent(ctx)?;
             let method = enum_of::<v1::SteerMethod>(req.method)?;
             let rec = &w.agents[&agent_id];
-            if rec.current_turn != req.turn_id
-                || state_of(&rec.agent) != Some(v1::AgentState::Running)
+            if !matches!(
+                state_of(&rec.agent),
+                Some(v1::AgentState::Running | v1::AgentState::Waiting | v1::AgentState::NeedsYou)
+            ) || req.turn_id.is_empty()
+                || rec.current_turn != req.turn_id
             {
                 return Err(issue(v1::IssueCode::StaleTurn));
             }
+            let stored_target = w.agent_stored_target(&agent_id);
             let thread = rec.agent.thread_id.clone();
-            let body = match &req.promote_item_id {
-                Some(item_id) => {
+            let promote_id = non_empty(&req.promote_item_id).map(str::to_owned);
+            let text = match (req.message_ref.clone(), promote_id) {
+                (Some(_), Some(_)) | (None, None) => {
+                    return Err(issue(v1::IssueCode::InvalidArgument));
+                }
+                (None, Some(item_id)) => {
                     let item = w
                         .queue
-                        .get(item_id)
-                        .filter(|q| q.thread_id == thread && q.claim_id.is_none())
+                        .get(&item_id)
+                        .filter(|q| q.thread_id == thread)
                         .cloned()
                         .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-                    let body = w.body_of_scoped(
-                        &item.message_ref,
+                    if item.claim_id.is_some() {
+                        return Err(issue(v1::IssueCode::StaleTurn));
+                    }
+                    let text = match item.message_ref.as_ref() {
+                        Some(msg_ref) if msg_ref.kind == "staged_batch" => {
+                            let item_target = v1::Target {
+                                entity_id: Some(item_id.clone()),
+                                ..stored_target.clone()
+                            };
+                            let bytes = match w.body_of_scoped(
+                                &item.message_ref,
+                                v1::StagePurpose::MessageBody,
+                                &item_target,
+                            ) {
+                                Ok(bytes) => bytes,
+                                Err(rej)
+                                    if rej.code == Some(v1::IssueCode::PermissionDenied as i32) =>
+                                {
+                                    w.body_of_scoped(
+                                        &item.message_ref,
+                                        v1::StagePurpose::MessageBody,
+                                        &stored_target,
+                                    )?
+                                }
+                                Err(rej) => return Err(rej),
+                            };
+                            String::from_utf8(bytes)
+                                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
+                        }
+                        Some(_) => {
+                            let bytes = w.body_of_scoped(
+                                &item.message_ref,
+                                v1::StagePurpose::MessageBody,
+                                &stored_target,
+                            )?;
+                            String::from_utf8(bytes)
+                                .map_err(|_| issue(v1::IssueCode::InvalidArgument))?
+                        }
+                        None if !item.text_preview.is_empty() => item.text_preview.clone(),
+                        None => return Err(issue(v1::IssueCode::InvalidArgument)),
+                    };
+                    w.delete_queue(&item_id);
+                    text
+                }
+                (Some(msg_ref), None) => {
+                    let bytes = w.body_of_scoped(
+                        &Some(msg_ref),
                         v1::StagePurpose::MessageBody,
-                        &ctx.target,
+                        &stored_target,
                     )?;
-                    w.delete_queue(item_id);
-                    body
-                }
-                None => {
-                    w.body_of_scoped(&req.message_ref, v1::StagePurpose::MessageBody, &ctx.target)?
+                    String::from_utf8(bytes).map_err(|_| issue(v1::IssueCode::InvalidArgument))?
                 }
             };
-            let turn = match method {
-                v1::SteerMethod::SendNow => req.turn_id.clone(),
-                v1::SteerMethod::SafeRestart => w.next_id("turn"),
-            };
-            let r = w.append_transcript(
-                &thread,
-                &turn,
-                "owner",
-                String::from_utf8_lossy(&body).into_owned(),
-            );
-            if turn != req.turn_id {
-                w.update_agent(&agent_id, |rec| rec.current_turn = turn.clone());
+            let turn = req.turn_id.clone();
+            let r = w.append_transcript(&thread, &turn, "owner", text);
+            if method == v1::SteerMethod::SafeRestart {
+                w.update_agent(&agent_id, |rec| {
+                    rec.turn_generation += 1;
+                    rec.turn_settled = false;
+                });
             }
-            Ok(Committed::completed(r))
+            Ok(Committed::accepted(r))
         })
     }
 
@@ -919,7 +1155,97 @@ impl Shared {
             for id in &ids {
                 w.stop_agent_now(id);
             }
-            Ok(Committed::completed(w.r("mission", &mission, 0)))
+            Ok(Committed::completed(w.r(
+                "mission",
+                &mission,
+                ids.len() as u64,
+            )))
+        })
+    }
+
+    pub(crate) fn resume_agent(&self, req: v1::ResumeAgentRequest) -> R<v1::Receipt> {
+        self.command("resume_agent", &req, req.meta.as_ref(), |w, ctx| {
+            let agent_id = w.ctx_agent(ctx)?;
+            let rec = &w.agents[&agent_id];
+            if state_of(&rec.agent) != Some(v1::AgentState::Stopped) {
+                return Err(blocked(w, "agent_not_stopped", &agent_id, 1));
+            }
+            let mission_id = rec.mission_id.clone();
+            if w.missions
+                .get(&mission_id)
+                .is_some_and(|m| m.mission.pause_phase != Some(v1::PausePhase::Live as i32))
+            {
+                return Err(blocked(w, "mission_paused", &mission_id, 1));
+            }
+            w.update_agent(&agent_id, |rec| {
+                rec.agent.state = Some(v1::AgentState::Running as i32);
+                rec.agent.overlay = None;
+                rec.explicit_stop = false;
+                rec.recovery_paused = false;
+                rec.turn_settled = false;
+            });
+            Ok(Committed::accepted(
+                w.agents[&agent_id].agent.r#ref.clone().unwrap_or_default(),
+            ))
+        })
+    }
+
+    pub(crate) fn restart_agent(&self, req: v1::RestartAgentRequest) -> R<v1::Receipt> {
+        self.command("restart_agent", &req, req.meta.as_ref(), |w, ctx| {
+            let agent_id = w.ctx_agent(ctx)?;
+            let policy = enum_of::<v1::ContextPolicy>(req.context_policy)?;
+            let rec = &w.agents[&agent_id];
+            let mission_id = rec.mission_id.clone();
+            if w.missions
+                .get(&mission_id)
+                .is_some_and(|m| m.mission.pause_phase != Some(v1::PausePhase::Live as i32))
+            {
+                return Err(blocked(w, "mission_paused", &mission_id, 1));
+            }
+            let thread_id = rec.agent.thread_id.clone();
+            let wave_id = rec.agent.wave_id.clone().unwrap_or_default();
+            let turn_id = w.next_id("turn");
+            let marker_id = w.next_id("marker");
+            let policy_label = match policy {
+                v1::ContextPolicy::Keep => "keep",
+                v1::ContextPolicy::Compact => "compact",
+                v1::ContextPolicy::Fresh => "fresh",
+            };
+            let ordinal = w
+                .transcript
+                .values()
+                .filter(|i| i.thread_id == thread_id)
+                .map(|i| i.ordinal)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let item_id = w.next_id("ti");
+            let item = v1::TranscriptItem {
+                r#ref: Some(w.r("transcript_item", &item_id, 1)),
+                thread_id,
+                turn_id: turn_id.clone(),
+                wave_id,
+                ordinal,
+                occurred_at: ts(w.now),
+                body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                    marker_id,
+                    label: format!("restarted:{policy_label}"),
+                })),
+            };
+            w.transcript.insert(item_id, item.clone());
+            w.emit(Change::TranscriptItem(item));
+            w.update_agent(&agent_id, |rec| {
+                rec.explicit_stop = false;
+                rec.recovery_paused = false;
+                rec.turn_generation += 1;
+                rec.current_turn = turn_id;
+                rec.turn_settled = false;
+                rec.agent.state = Some(v1::AgentState::Running as i32);
+                rec.agent.overlay = None;
+            });
+            Ok(Committed::accepted(
+                w.agents[&agent_id].agent.r#ref.clone().unwrap_or_default(),
+            ))
         })
     }
 
@@ -927,8 +1253,25 @@ impl Shared {
     pub(crate) fn pause_tree(&self, req: v1::PauseTreeRequest) -> R<v1::Receipt> {
         self.command("pause_tree", &req, req.meta.as_ref(), |w, ctx| {
             let id = ctx.target.mission_id.clone().unwrap_or_default();
-            if !w.missions.contains_key(&id) {
-                return Err(issue(v1::IssueCode::NotFound));
+            let (current_rev, current_phase) = w
+                .missions
+                .get(&id)
+                .map(|rec| {
+                    (
+                        ref_rev(&rec.mission.r#ref),
+                        rec.mission
+                            .pause_phase
+                            .and_then(|p| v1::PausePhase::try_from(p).ok())
+                            .unwrap_or(v1::PausePhase::Live),
+                    )
+                })
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            check_revision(ctx.expected_revision, current_rev)?;
+            if !matches!(
+                current_phase,
+                v1::PausePhase::Live | v1::PausePhase::Resuming
+            ) {
+                return Err(blocked(w, "pause_transition", &id, 1));
             }
             let hosts: BTreeSet<String> = w
                 .agents
@@ -936,7 +1279,13 @@ impl Shared {
                 .filter(|a| a.mission_id == id && !is_terminal(state_of(&a.agent)))
                 .map(|a| a.agent.execution_environment_id.clone())
                 .collect();
-            let pending = hosts.iter().any(|h| w.host_unreachable.contains(h));
+            let pending = hosts.iter().any(|h| {
+                w.host_unreachable.contains(h)
+                    || (h != &w.env_id
+                        && w.environments
+                            .get(h)
+                            .is_some_and(|env| env.stale_since.is_some()))
+            });
             let phase = if pending {
                 v1::PausePhase::PausePending
             } else {
@@ -967,6 +1316,26 @@ impl Shared {
     pub(crate) fn resume_tree(&self, req: v1::ResumeTreeRequest) -> R<v1::Receipt> {
         self.command("resume_tree", &req, req.meta.as_ref(), |w, ctx| {
             let id = ctx.target.mission_id.clone().unwrap_or_default();
+            let (current_rev, current_phase) = w
+                .missions
+                .get(&id)
+                .map(|rec| {
+                    (
+                        ref_rev(&rec.mission.r#ref),
+                        rec.mission
+                            .pause_phase
+                            .and_then(|p| v1::PausePhase::try_from(p).ok())
+                            .unwrap_or(v1::PausePhase::Live),
+                    )
+                })
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            check_revision(ctx.expected_revision, current_rev)?;
+            if !matches!(
+                current_phase,
+                v1::PausePhase::Paused | v1::PausePhase::PausePending
+            ) {
+                return Err(blocked(w, "resume_transition", &id, 1));
+            }
             let rec = w
                 .missions
                 .get_mut(&id)
@@ -982,29 +1351,60 @@ impl Shared {
     }
 
     pub(crate) fn set_watcher(&self, req: v1::SetWatcherRequest) -> R<v1::Receipt> {
-        self.command("set_watcher", &req, req.meta.as_ref(), |w, _| {
+        self.command("set_watcher", &req, req.meta.as_ref(), |w, ctx| {
             let action = enum_of::<v1::WatcherAction>(req.action)?;
-            let rule = ref_id(&req.rule_ref).to_owned();
-            let id = w
-                .watchers
-                .iter()
-                .find(|(_, watcher)| ref_id(&watcher.rule_ref) == rule)
-                .map(|(id, _)| id.clone())
+            let entity = non_empty(&ctx.target.entity_id);
+            let rule = req
+                .rule_ref
+                .as_ref()
+                .map(|r| r.id.as_str())
+                .filter(|id| !id.is_empty());
+            let id = entity
+                .and_then(|eid| {
+                    if w.watchers.contains_key(eid) {
+                        Some(eid.to_owned())
+                    } else {
+                        w.watchers
+                            .iter()
+                            .find(|(_, watcher)| watcher.root_id == eid)
+                            .map(|(wid, _)| wid.clone())
+                    }
+                })
+                .or_else(|| {
+                    rule.and_then(|rid| {
+                        w.watchers
+                            .iter()
+                            .find(|(_, watcher)| ref_id(&watcher.rule_ref) == rid)
+                            .map(|(wid, _)| wid.clone())
+                    })
+                })
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-            if action == v1::WatcherAction::Remove {
+            let agent_id = w.watchers[&id].root_id.clone();
+            let next_agent_state = match action {
+                v1::WatcherAction::Enable => v1::AgentState::Waiting,
+                v1::WatcherAction::Disable | v1::WatcherAction::Remove => v1::AgentState::Stopped,
+            };
+            let r = if action == v1::WatcherAction::Remove {
                 w.watchers.remove(&id);
-                let r = w.r("watcher", &id, 0);
-                w.emit(Change::Deleted(r.clone()));
-                return Ok(Committed::completed(r));
-            }
-            let watcher = w
-                .watchers
-                .get_mut(&id)
-                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-            watcher.enabled = action == v1::WatcherAction::Enable;
-            bump(&mut watcher.r#ref);
-            let r = watcher.r#ref.clone().unwrap_or_default();
-            w.emit(Change::Invalidated(r.clone()));
+                let deleted = w.r("watcher", &id, 0);
+                w.emit(Change::Deleted(deleted.clone()));
+                w.emit(Change::Invalidated(w.r("watchers", &id, 0)));
+                deleted
+            } else {
+                let watcher = w
+                    .watchers
+                    .get_mut(&id)
+                    .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+                watcher.enabled = action == v1::WatcherAction::Enable;
+                let rev = bump(&mut watcher.r#ref);
+                let r = watcher.r#ref.clone().unwrap_or_default();
+                w.emit(Change::Invalidated(w.r("watchers", &id, rev)));
+                r
+            };
+            w.update_agent(&agent_id, |rec| {
+                rec.agent.state = Some(next_agent_state as i32);
+                rec.agent.overlay = None;
+            });
             Ok(Committed::completed(r))
         })
     }
@@ -1359,6 +1759,11 @@ impl Shared {
             }
             if let Some(rec) = w.nodes.get_mut(&node_id) {
                 rec.done = true;
+                if rec.node.kind == Some(v1::PlanNodeKind::Decision as i32)
+                    && rec.node.verdict.is_none()
+                {
+                    rec.node.verdict = Some(v1::Verdict::Approve as i32);
+                }
             }
             let r = w.emit_node(&node_id).unwrap_or_default();
             Ok(Committed::completed(r))
@@ -1418,6 +1823,11 @@ impl Shared {
             }
             if let Some(rec) = w.nodes.get_mut(&node_id) {
                 rec.done = true;
+                if rec.node.kind == Some(v1::PlanNodeKind::Decision as i32)
+                    && rec.node.verdict.is_none()
+                {
+                    rec.node.verdict = Some(v1::Verdict::Approve as i32);
+                }
             }
             let r = w.emit_node(&node_id).unwrap_or_default();
             Ok(Committed::completed(r))
@@ -1559,16 +1969,167 @@ impl Shared {
         })
     }
 
-    pub(crate) fn watch_pr(&self, req: v1::WatchPrRequest) -> R<v1::Receipt> {
-        self.command("watch_pr", &req, req.meta.as_ref(), |w, _| {
-            let watcher = w
-                .watchers
-                .get_mut("watcher-prs")
+    pub(crate) fn run_ready(&self, req: v1::RunReadyRequest) -> R<v1::Receipt> {
+        self.command("run_ready", &req, req.meta.as_ref(), |w, ctx| {
+            let mission_id = non_empty(&ctx.target.mission_id)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?
+                .to_owned();
+            let mission = w
+                .missions
+                .get(&mission_id)
                 .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
-            watcher.enabled = req.enabled;
-            bump(&mut watcher.r#ref);
-            let r = watcher.r#ref.clone().unwrap_or_default();
-            w.emit(Change::Invalidated(r.clone()));
+            if mission.mission.archived
+                || mission.mission.pause_phase != Some(v1::PausePhase::Live as i32)
+            {
+                return Err(blocked(w, "mission_paused", &mission_id, 1));
+            }
+            let filter_ids: Option<BTreeSet<String>> = match &req.selection_ref {
+                Some(r) if r.kind == "staged_batch" => {
+                    let body = w.body_of_scoped(
+                        &req.selection_ref,
+                        v1::StagePurpose::RunSelection,
+                        &ctx.target,
+                    )?;
+                    let decoded = staging::decode_rows::<v1::NodeRevisionPrecondition>(&body)
+                        .ok()
+                        .filter(|rows| {
+                            !rows.is_empty()
+                                && rows.iter().all(|row| {
+                                    !row.node_id.is_empty()
+                                        && !row.node_id.contains('\n')
+                                        && !row.node_id.contains('\r')
+                                })
+                        });
+                    let ids: BTreeSet<String> = if let Some(preconditions) = decoded {
+                        let mut out = BTreeSet::new();
+                        for item in preconditions {
+                            if item.expected_revision != 0
+                                && let Some(rec) = w.nodes.get(&item.node_id)
+                                && rec.node.revision != item.expected_revision
+                            {
+                                return Err(revision_conflict(rec.node.revision));
+                            }
+                            out.insert(item.node_id);
+                        }
+                        out
+                    } else {
+                        String::from_utf8_lossy(&body)
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    };
+                    Some(ids)
+                }
+                Some(r) if !r.id.is_empty() => Some(BTreeSet::from([r.id.clone()])),
+                _ => None,
+            };
+            let ready: Vec<String> = w
+                .nodes
+                .iter()
+                .filter(|(id, rec)| {
+                    if rec.mission_id != mission_id || rec.done || rec.launched {
+                        return false;
+                    }
+                    if let Some(filter) = &filter_ids
+                        && !filter.contains(*id)
+                    {
+                        return false;
+                    }
+                    let owner_running = w
+                        .agents
+                        .get(&rec.node.owner)
+                        .is_some_and(|a| state_of(&a.agent) == Some(v1::AgentState::Running));
+                    if owner_running {
+                        return false;
+                    }
+                    w.edges
+                        .values()
+                        .filter(|e| e.dependent_id == **id)
+                        .all(|e| w.nodes.get(&e.prerequisite_id).is_none_or(|p| p.done))
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let launched_count = ready.len() as u64;
+            for node_id in ready {
+                let owner = if let Some(rec) = w.nodes.get_mut(&node_id) {
+                    rec.launched = true;
+                    rec.node.owner.clone()
+                } else {
+                    continue;
+                };
+                w.emit_node(&node_id);
+                if w.agents.get(&owner).is_some_and(|a| {
+                    matches!(
+                        state_of(&a.agent),
+                        Some(v1::AgentState::Queued | v1::AgentState::Waiting)
+                    )
+                }) {
+                    w.update_agent(&owner, |a| {
+                        a.agent.state = Some(v1::AgentState::Running as i32);
+                    });
+                }
+            }
+            let r = w.r("mission", &mission_id, launched_count);
+            Ok(Committed::accepted(r))
+        })
+    }
+
+    pub(crate) fn watch_pr(&self, req: v1::WatchPrRequest) -> R<v1::Receipt> {
+        self.command("watch_pr", &req, req.meta.as_ref(), |w, ctx| {
+            let pr_id = non_empty(&ctx.target.entity_id)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?
+                .to_owned();
+            let pr = w
+                .prs
+                .get_mut(&pr_id)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            pr.watched = req.enabled;
+            bump(&mut pr.r#ref);
+            let pr_clone = pr.clone();
+            let r = pr_clone.r#ref.clone().unwrap_or_default();
+            w.emit(Change::PullRequest(pr_clone));
+            let any_watched = w.prs.values().any(|p| p.watched);
+            if let Some(watcher) = w.watchers.get_mut("watcher-prs")
+                && watcher.enabled != any_watched
+            {
+                watcher.enabled = any_watched;
+                let wrev = bump(&mut watcher.r#ref);
+                let agent_id = watcher.root_id.clone();
+                w.emit(Change::Invalidated(w.r("watchers", "watcher-prs", wrev)));
+                w.update_agent(&agent_id, |rec| {
+                    rec.agent.state = Some(if any_watched {
+                        v1::AgentState::Waiting
+                    } else {
+                        v1::AgentState::Stopped
+                    } as i32);
+                });
+            }
+            Ok(Committed::completed(r))
+        })
+    }
+
+    pub(crate) fn approve_pr(&self, req: v1::ApprovePrRequest) -> R<v1::Receipt> {
+        self.command("approve_pr", &req, req.meta.as_ref(), |w, ctx| {
+            let pr_id = non_empty(&ctx.target.entity_id)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?
+                .to_owned();
+            let pr = w
+                .prs
+                .get_mut(&pr_id)
+                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+            if req.head_sha.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            if req.head_sha != pr.head_sha {
+                return Err(revision_conflict(ref_rev(&pr.r#ref)));
+            }
+            pr.approved_head_sha = Some(req.head_sha.clone());
+            bump(&mut pr.r#ref);
+            let pr_clone = pr.clone();
+            let r = pr_clone.r#ref.clone().unwrap_or_default();
+            w.emit(Change::PullRequest(pr_clone));
             Ok(Committed::completed(r))
         })
     }

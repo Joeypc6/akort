@@ -9,11 +9,11 @@ use crate::Io;
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
 use crate::error::{invalid, issue, not_found};
-use crate::mission::{bump, required, target};
+use crate::mission::{bump, enum_field, required, revision, target};
 use crate::state::{CapabilityRow, DaemonState};
 use crate::storage::{Accepted, Decision, Tx};
 
-pub const CAPABILITY_KEYS: [&str; 8] = [
+pub const CAPABILITY_KEYS: [&str; 9] = [
     "tools",
     "mcp",
     "images",
@@ -22,6 +22,7 @@ pub const CAPABILITY_KEYS: [&str; 8] = [
     "subagents",
     "effort",
     "cost",
+    "low_memory",
 ];
 
 /// Protocol family of an adapter implementation; harness identities stay open strings.
@@ -38,7 +39,7 @@ pub struct AdapterDescriptor {
     pub adapter_key: &'static str,
     pub label: &'static str,
     pub family: AdapterFamily,
-    pub capabilities: [CapabilitySupport; 8],
+    pub capabilities: [CapabilitySupport; 9],
 }
 
 use CapabilitySupport::{Partial as P, Supported as S, Unavailable as U, Unknown as Q};
@@ -49,25 +50,25 @@ pub const LAUNCH_ADAPTERS: [AdapterDescriptor; 4] = [
         adapter_key: "claude",
         label: "Claude",
         family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, S, S, S, S],
+        capabilities: [S, S, S, S, S, S, S, S, U],
     },
     AdapterDescriptor {
         adapter_key: "antigravity",
         label: "Antigravity",
         family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, P, S, S, P],
+        capabilities: [S, S, S, S, P, S, S, P, S],
     },
     AdapterDescriptor {
         adapter_key: "opencode",
         label: "OpenCode",
         family: AdapterFamily::NativeCli,
-        capabilities: [S, S, P, S, S, P, P, P],
+        capabilities: [S, S, P, S, S, P, P, P, S],
     },
     AdapterDescriptor {
         adapter_key: "codex",
         label: "Codex",
         family: AdapterFamily::NativeCli,
-        capabilities: [S, S, S, S, S, S, S, S],
+        capabilities: [S, S, S, S, S, S, S, S, S],
     },
 ];
 
@@ -75,14 +76,14 @@ pub const LOCAL_V1: AdapterDescriptor = AdapterDescriptor {
     adapter_key: "local-v1",
     label: "Local /v1",
     family: AdapterFamily::LocalOpenAiCompatible,
-    capabilities: [S, S, P, P, P, S, U, P],
+    capabilities: [S, S, P, P, P, S, U, P, S],
 };
 
 pub const CUSTOM_ACP: AdapterDescriptor = AdapterDescriptor {
     adapter_key: "acp",
     label: "Custom ACP",
     family: AdapterFamily::CustomAcp,
-    capabilities: [S, P, Q, P, P, Q, Q, Q],
+    capabilities: [S, P, Q, P, P, Q, Q, Q, P],
 };
 
 pub fn descriptor(adapter_key: &str) -> AdapterDescriptor {
@@ -95,8 +96,24 @@ pub fn descriptor(adapter_key: &str) -> AdapterDescriptor {
             adapter_key: "generic",
             label: "Adapter",
             family: AdapterFamily::Generic,
-            capabilities: [Q; 8],
+            capabilities: [Q; 9],
         })
+}
+
+fn low_memory_reason(adapter_key: &str) -> &'static str {
+    match adapter_key {
+        "claude" => {
+            "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process."
+        }
+        "codex" => "Single shared codex app-server multiplexes concurrent threads in one process.",
+        "opencode" => "Single shared opencode serve daemon serves unlimited concurrent sessions.",
+        "antigravity" => "Single shared ACP server per account multiplexes concurrent sessions.",
+        "local-v1" => {
+            "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess)."
+        }
+        "acp" => "Depends on whether the custom ACP binary multiplexes sessions.",
+        _ => "",
+    }
 }
 
 pub(crate) fn new_harness(
@@ -233,7 +250,14 @@ pub fn effective_capabilities(
         .zip(adapter.capabilities)
         .map(|(key, support)| {
             let (support, reason) = match gate {
-                Ok(()) => (support, String::new()),
+                Ok(()) => (
+                    support,
+                    if *key == "low_memory" {
+                        low_memory_reason(adapter.adapter_key).to_owned()
+                    } else {
+                        String::new()
+                    },
+                ),
                 Err(reason) => (CapabilitySupport::Unavailable, reason.to_owned()),
             };
             v1::Capability {
@@ -245,6 +269,91 @@ pub fn effective_capabilities(
             }
         })
         .collect()
+}
+
+pub(crate) fn set_mcp_server(tx: &mut Tx, request: &v1::SetMcpServerRequest) -> Decision {
+    use v1::McpServerAction as A;
+    let action: A = enum_field("action", request.action)?;
+    let key = request
+        .config_ref
+        .as_ref()
+        .map(|r| r.id.as_str())
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            target(&request.meta)
+                .ok()
+                .and_then(|t| t.entity_id.as_deref())
+                .filter(|id| !id.is_empty())
+        })
+        .ok_or_else(invalid)?
+        .to_owned();
+    let transport_from = |config: &v1::Ref| -> Option<String> {
+        (!config.kind.is_empty()
+            && !matches!(
+                config.kind.as_str(),
+                "mcp_config" | "mcp_servers" | "mcp_server"
+            ))
+        .then(|| config.kind.clone())
+    };
+    match action {
+        A::Add => {
+            let config = request.config_ref.clone().ok_or_else(invalid)?;
+            if tx.get::<v1::McpServer>(&key).is_some() {
+                return Err(issue(IssueCode::RevisionConflict));
+            }
+            let transport_key = transport_from(&config).unwrap_or_else(|| "stdio".to_owned());
+            let server = v1::McpServer {
+                r#ref: Some(tx.make_ref("mcp_servers", &key, 1)),
+                server_key: key.clone(),
+                label: key,
+                transport_key,
+                state: Some(v1::McpServerState::Enabled as i32),
+                tool_count: 0,
+                config_ref: Some(config),
+            };
+            let result = server.r#ref.clone();
+            tx.put(server);
+            Ok(Accepted::completed(1, result))
+        }
+        A::Update => {
+            let config = request.config_ref.clone().ok_or_else(invalid)?;
+            let mut server = tx
+                .get::<v1::McpServer>(&key)
+                .cloned()
+                .ok_or_else(not_found)?;
+            if let Some(transport) = transport_from(&config) {
+                server.transport_key = transport;
+            }
+            server.config_ref = Some(config);
+            let rev = bump(&mut server.r#ref);
+            let result = server.r#ref.clone();
+            tx.put(server);
+            Ok(Accepted::completed(rev, result))
+        }
+        A::Enable | A::Disable => {
+            let mut server = tx
+                .get::<v1::McpServer>(&key)
+                .cloned()
+                .ok_or_else(not_found)?;
+            server.state = Some(if action == A::Enable {
+                v1::McpServerState::Enabled
+            } else {
+                v1::McpServerState::Disabled
+            } as i32);
+            let rev = bump(&mut server.r#ref);
+            let result = server.r#ref.clone();
+            tx.put(server);
+            Ok(Accepted::completed(rev, result))
+        }
+        A::Remove => {
+            let removed = tx.remove::<v1::McpServer>(&key).ok_or_else(not_found)?;
+            let rev = revision(&removed.r#ref) + 1;
+            Ok(Accepted::completed(
+                rev,
+                Some(tx.make_ref("mcp_servers", &key, 0)),
+            ))
+        }
+    }
 }
 
 pub(crate) fn project_capabilities(tx: &mut Tx, harness_key: &str) {

@@ -41,7 +41,8 @@ export type CapabilityKey =
   | "resume"
   | "subagents"
   | "effort"
-  | "cost";
+  | "cost"
+  | "low_memory";
 
 export type CapabilitySupport = "supported" | "partial" | "unavailable" | "unknown";
 
@@ -309,6 +310,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("supported", "Spawns isolated child agents mapped directly into the Akort tree."),
       effort: cell("supported", "Configurable reasoning effort levels per role and fallback entry."),
       cost: cell("supported", "Reports token usage, cache read/write split, and USD estimates per turn."),
+      low_memory: cell(
+        "unavailable",
+        "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process.",
+      ),
     },
   },
   {
@@ -326,6 +331,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("supported", "Delegates child tasks with scoped worktrees and receipt tracking."),
       effort: cell("supported", "Exposes low, medium, and high reasoning effort controls."),
       cost: cell("partial", "Reports token counts; seat-included plans display quota headroom instead of USD."),
+      low_memory: cell(
+        "supported",
+        "Single shared codex app-server multiplexes concurrent threads in one process.",
+      ),
     },
   },
   {
@@ -343,6 +352,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("supported", "Supports parallel research and implementation child agents."),
       effort: cell("supported", "Selectable reasoning effort per mission role."),
       cost: cell("partial", "Token accounting reported; billing visibility depends on account tier."),
+      low_memory: cell(
+        "supported",
+        "Single shared ACP server per account multiplexes concurrent sessions.",
+      ),
     },
   },
   {
@@ -360,6 +373,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("partial", "Single-level child delegation; deep nesting flattens to parent."),
       effort: cell("partial", "Forwarded only when the active model adapter exposes effort levels."),
       cost: cell("supported", "Tracks per-turn token usage and provider rate-card estimates."),
+      low_memory: cell(
+        "supported",
+        "Single shared opencode serve daemon serves unlimited concurrent sessions.",
+      ),
     },
   },
   {
@@ -378,6 +395,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("supported", "Akort orchestrates child agents across available GPU slots; full slots queue."),
       effort: cell("unavailable", "Local vLLM endpoint does not expose a standardized reasoning effort parameter."),
       cost: cell("partial", "Zero API spend ($0.00); reports local token throughput and KV cache reuse."),
+      low_memory: cell(
+        "supported",
+        "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess).",
+      ),
     },
   },
   {
@@ -396,6 +417,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("unavailable", "Leaf verifier harness; cannot spawn child agents."),
       effort: cell("unavailable", "Deterministic harness without model reasoning knobs."),
       cost: cell("unavailable", "Runs locally without metered token billing."),
+      low_memory: cell(
+        "partial",
+        "Depends on whether the custom ACP binary multiplexes sessions.",
+      ),
     },
   },
   {
@@ -414,6 +439,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("unavailable", "Leaf auditor harness."),
       effort: cell("unavailable", "Rule-based checker with fixed execution depth."),
       cost: cell("unavailable", "No metered model calls."),
+      low_memory: cell(
+        "partial",
+        "Depends on whether the custom ACP binary multiplexes sessions.",
+      ),
     },
   },
   {
@@ -431,6 +460,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("partial", "Limited concurrency based on account plan."),
       effort: cell("partial", "Exposed for reasoning-capable models only."),
       cost: cell("partial", "Usage reported in request units rather than exact USD."),
+      low_memory: cell(
+        "unavailable",
+        "Spawns one CLI subprocess per active agent session without daemon multiplexing.",
+      ),
     },
   },
   {
@@ -448,6 +481,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("unavailable", "Single-agent execution per thread."),
       effort: cell("unavailable", "Fixed model reasoning configuration."),
       cost: cell("partial", "Quota usage reported per workspace."),
+      low_memory: cell(
+        "unavailable",
+        "Spawns a dedicated CLI process per active session.",
+      ),
     },
   },
   {
@@ -465,6 +502,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("unavailable", "No native child delegation."),
       effort: cell("supported", "Supports reasoning effort flag."),
       cost: cell("supported", "Exact token and cost reporting."),
+      low_memory: cell(
+        "partial",
+        "Lightweight CLI subprocess per session; low baseline footprint without multiplexing.",
+      ),
     },
   },
   {
@@ -482,6 +523,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("unavailable", "Single-thread execution."),
       effort: cell("partial", "Reasoning toggle available on supported models."),
       cost: cell("supported", "Reports prompt and completion token spend."),
+      low_memory: cell(
+        "unavailable",
+        "Spawns one CLI subprocess per active agent thread.",
+      ),
     },
   },
   {
@@ -499,6 +544,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("partial", "Supports up to 4 concurrent child tasks."),
       effort: cell("partial", "Configurable per profile."),
       cost: cell("supported", "Reports token usage per turn."),
+      low_memory: cell(
+        "supported",
+        "Runs in shared daemon mode to multiplex concurrent agent sessions.",
+      ),
     },
   },
   {
@@ -516,6 +565,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("supported", "Forks isolated worker branches."),
       effort: cell("unavailable", "Model defaults only."),
       cost: cell("partial", "Token counts only."),
+      low_memory: cell(
+        "partial",
+        "Lightweight native binary per session; small footprint without multiplexing.",
+      ),
     },
   },
   {
@@ -534,6 +587,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("partial", "Bounded by local parallel request slots."),
       effort: cell("unavailable", "Not exposed on standard Ollama /v1."),
       cost: cell("partial", "Zero API spend; local hardware telemetry only."),
+      low_memory: cell(
+        "supported",
+        "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess).",
+      ),
     },
   },
   {
@@ -552,6 +609,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("partial", "Queued when server slots are full."),
       effort: cell("unavailable", "Not exposed via /v1."),
       cost: cell("partial", "Zero API spend; reports tok/s and cache reuse."),
+      low_memory: cell(
+        "supported",
+        "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess).",
+      ),
     },
   },
   {
@@ -569,6 +630,10 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("unavailable", "Single repo-map loop."),
       effort: cell("unknown", "Refresh adapter discovery to inspect model effort support."),
       cost: cell("supported", "Reports session cost summary."),
+      low_memory: cell(
+        "unknown",
+        "Refresh adapter discovery to inspect whether the bridge multiplexes sessions.",
+      ),
     },
   },
   {
@@ -586,6 +651,7 @@ export const CAPABILITY_ROWS: readonly CapabilityRow[] = [
       subagents: cell("unavailable", "Disabled by operator host policy."),
       effort: cell("unavailable", "Disabled by operator host policy."),
       cost: cell("unavailable", "Disabled by operator host policy."),
+      low_memory: cell("unavailable", "Disabled by operator host policy."),
     },
   },
 ];

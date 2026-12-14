@@ -153,6 +153,7 @@ fn agent(tx: &mut Tx, seed: &AgentSeed<'_>) {
             mission_id: seed.mission.to_owned(),
             turn_id: format!("turn-{}-01", short(seed.id)),
             ordinal: seed.ordinal,
+            turn_settled: seed.state != AgentState::Running,
             ..Default::default()
         },
     );
@@ -691,6 +692,10 @@ fn seed_coordinator(tx: &mut Tx) {
                     author_id: AGENT_COORDINATOR.to_owned(),
                     text: format!("{label}: turn {index} of {turns}"),
                     continuation_ref: None,
+                    author_role: Some(
+                        v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator as i32,
+                    ),
+                    author_label: Some("Coordinator".to_owned()),
                 }),
             ));
         }
@@ -724,18 +729,26 @@ fn seed_coordinator(tx: &mut Tx) {
             author_id: AGENT_COORDINATOR.to_owned(),
             text: "Wave 03 · Live updates · 4/6 leads done · Barrier armed".to_owned(),
             continuation_ref: None,
+            author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator as i32),
+            author_label: Some("Coordinator".to_owned()),
         }),
     ));
+    let total_items = items.len();
     for (index, (wave, turn, body)) in items.into_iter().enumerate() {
         let ordinal = index as u64 + 1;
         let id = format!("ti-{ordinal:05}");
+        let occurred_at = if index + 1 == total_items {
+            at(10, 43)
+        } else {
+            at(9, 0) + Duration::minutes(ordinal as i64 / 2)
+        };
         tx.put(v1::TranscriptItem {
             r#ref: r(tx, "transcript", &id),
             thread_id: THREAD_COORDINATOR.to_owned(),
             turn_id: format!("turn-{turn:04}"),
             wave_id: wave.to_owned(),
             ordinal,
-            occurred_at: Some(ts(at(9, 0) + Duration::minutes(ordinal as i64 / 2))),
+            occurred_at: Some(ts(occurred_at)),
             body: Some(body),
         });
     }
@@ -750,6 +763,8 @@ fn seed_coordinator(tx: &mut Tx) {
                 author_id: AGENT_COORDINATOR.to_owned(),
                 text: "Hold the last known courier marker when the live stream drops, keep cluster labels readable, and verify replay_keeps_marker passes.".to_owned(),
                 continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator as i32),
+                author_label: Some("Coordinator".to_owned()),
             }),
         ),
         (
@@ -759,6 +774,8 @@ fn seed_coordinator(tx: &mut Tx) {
                 author_id: AGENT_MAP_VIEW.to_owned(),
                 text: "Inspecting the courier map renderer and stale-stream fallback path before patching marker retention.".to_owned(),
                 continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                author_label: Some("Map view".to_owned()),
             }),
         ),
         (
@@ -778,6 +795,8 @@ fn seed_coordinator(tx: &mut Tx) {
                 author_id: AGENT_MAP_VIEW.to_owned(),
                 text: "Found it: stale ticks clear the active pin buffer on disconnect. Caching the last known point and clamping cluster label anchors.".to_owned(),
                 continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                author_label: Some("Map view".to_owned()),
             }),
         ),
         (
@@ -807,6 +826,28 @@ fn seed_coordinator(tx: &mut Tx) {
                 author_id: AGENT_MAP_VIEW.to_owned(),
                 text: "Holding last known point during reconnect; waiting on cargo test -p delivery to finish.".to_owned(),
                 continuation_ref: None,
+                author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                author_label: Some("Map view".to_owned()),
+            }),
+        ),
+        (
+            "turn-map-view-01",
+            at(10, 42),
+            Body::Handoff(v1::HandoffNotice {
+                from_route: Some(codex_route()),
+                to_route: Some(codex_route()),
+                reason: Some(v1::HandoffReason::Quota as i32),
+                summary_stats: Some(v1::HandoffSummaryStats {
+                    turns_compacted: 0,
+                    tokens_before: 1800,
+                    tokens_after: 1800,
+                    files_touched: 1,
+                }),
+                cache_impact: Some(v1::CacheImpact::Partial as i32),
+                from_account_key: ACCOUNT_CODEX_STUDIO.to_owned(),
+                to_account_key: ACCOUNT_NORTH.to_owned(),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                pin_generation: 2,
             }),
         ),
     ];
@@ -824,7 +865,14 @@ fn seed_coordinator(tx: &mut Tx) {
         });
     }
 
-    for (id, order_key) in [("queue-001", "a0"), ("queue-002", "a1")] {
+    for (id, order_key, text) in [
+        ("queue-001", "a0", "Add a fallback marker test"),
+        (
+            "queue-002",
+            "a1",
+            "Summarize Wave 03 when the barrier wakes",
+        ),
+    ] {
         tx.put(v1::QueueItem {
             r#ref: r(tx, "queue", id),
             thread_id: THREAD_COORDINATOR.to_owned(),
@@ -833,6 +881,7 @@ fn seed_coordinator(tx: &mut Tx) {
             origin_device: "device-desktop".to_owned(),
             held: false,
             claim_id: None,
+            text_preview: text.to_owned(),
         });
     }
     for (index, (title, state)) in [
@@ -854,18 +903,93 @@ fn seed_coordinator(tx: &mut Tx) {
             unblock_when: None,
         });
     }
-    tx.put(v1::UsageSample {
-        r#ref: r(tx, "usage", "usage-coordinator"),
-        event_id: "usage-evt-coordinator".to_owned(),
-        account_key: ACCOUNT_CLAUDE_TEAM.to_owned(),
-        agent_id: AGENT_COORDINATOR.to_owned(),
-        model_key: MODEL_CLAUDE_OPUS.to_owned(),
-        input_tokens: 60_000,
-        output_tokens: 110_000,
-        cached_tokens: 1_070_000,
-        cost_micros: Some(8_420_000),
-        occurred_at: Some(ts(epoch_time())),
-    });
+    for (id, event_id, account, agent, model, input, output, cached, cost, when) in [
+        (
+            "usage-coordinator",
+            "usage-evt-coordinator",
+            ACCOUNT_CLAUDE_TEAM,
+            AGENT_COORDINATOR,
+            MODEL_CLAUDE_OPUS,
+            14_000u64,
+            24_000u64,
+            262_000u64,
+            2_460_000u64,
+            epoch_time(),
+        ),
+        (
+            "usage-location-stream",
+            "usage-evt-location-stream",
+            ACCOUNT_CLAUDE_TEAM,
+            AGENT_LOCATION_STREAM,
+            MODEL_CLAUDE_OPUS,
+            10_000,
+            18_000,
+            172_000,
+            1_640_000,
+            at(10, 46),
+        ),
+        (
+            "usage-map-view",
+            "usage-evt-map-view",
+            ACCOUNT_NORTH,
+            AGENT_MAP_VIEW,
+            MODEL_GPT5,
+            12_000,
+            22_000,
+            206_000,
+            1_520_000,
+            at(10, 45),
+        ),
+        (
+            "usage-events",
+            "usage-evt-events",
+            ACCOUNT_NORTH,
+            AGENT_EVENTS,
+            MODEL_GPT5,
+            10_000,
+            20_000,
+            180_000,
+            1_280_000,
+            at(10, 44),
+        ),
+        (
+            "usage-quality",
+            "usage-evt-quality",
+            ACCOUNT_CODEX_TEAM,
+            AGENT_QUALITY,
+            MODEL_GPT5,
+            8_000,
+            14_000,
+            138_000,
+            860_000,
+            at(10, 43),
+        ),
+        (
+            "usage-route-replay",
+            "usage-evt-route-replay",
+            ACCOUNT_CODEX_TEAM,
+            AGENT_ROUTE_REPLAY,
+            MODEL_GPT5,
+            6_000,
+            12_000,
+            112_000,
+            660_000,
+            at(10, 42),
+        ),
+    ] {
+        tx.put(v1::UsageSample {
+            r#ref: r(tx, "usage", id),
+            event_id: event_id.to_owned(),
+            account_key: account.to_owned(),
+            agent_id: agent.to_owned(),
+            model_key: model.to_owned(),
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+            cost_micros: Some(cost),
+            occurred_at: Some(ts(when)),
+        });
+    }
     for (id, title, turns, evidence, folded) in [
         (
             "tree-milestone-01",
@@ -948,6 +1072,10 @@ fn seed_requests(tx: &mut Tx) {
             ],
         })),
         resolution: None,
+        source_mission_id: Some(MISSION_LIVE.to_owned()),
+        source_mission_title: Some("Live courier tracking".to_owned()),
+        source_agent_title: Some("Location stream".to_owned()),
+        source_agent_role: Some("lead".to_owned()),
     });
     tx.put(v1::OwnerRequest {
         r#ref: r(tx, "requests", REQUEST_SNAPSHOTS),
@@ -960,13 +1088,24 @@ fn seed_requests(tx: &mut Tx) {
             kind: Some(v1::ApprovalKind::Tool as i32),
             summary: "Allow map snapshots?".to_owned(),
             detail_ref: r(tx, "tool_calls", "tool-map-snapshot"),
+            command_preview: Some(
+                "akort-tool map.snapshot --viewport active --format png".to_owned(),
+            ),
+            payload_preview: Some(
+                "{\"lane\":\"node-map-view\",\"include_cluster_bounds\":true}".to_owned(),
+            ),
         })),
         resolution: None,
+        source_mission_id: Some(MISSION_LIVE.to_owned()),
+        source_mission_title: Some("Live courier tracking".to_owned()),
+        source_agent_title: Some("Replay tests".to_owned()),
+        source_agent_role: Some("lead".to_owned()),
     });
 }
 
 struct NodeSeed<'a> {
     id: &'a str,
+    title: &'a str,
     kind: PlanNodeKind,
     revision: u64,
     owner: &'a str,
@@ -994,12 +1133,14 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
         review_count: seed.review_count,
         review_slot_id: seed.review_slot.map(str::to_owned),
         gate_ref: Some(tx.make_ref("lane_blockers", seed.id, 0)),
+        title: Some(seed.title.to_owned()),
     });
     tx.internal().nodes.insert(
         seed.id.to_owned(),
         NodeMeta {
             mission_id: MISSION_LIVE.to_owned(),
             done: seed.done,
+            running: false,
             repo_id: "atlas-app".to_owned(),
             attestation,
         },
@@ -1008,8 +1149,9 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
 
 fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
     use PlanNodeKind::{Build, Decision, Hotfix, Lane, Review, Seam};
-    let node = |id, kind, revision, owner| NodeSeed {
+    let node = |id, title, kind, revision, owner| NodeSeed {
         id,
+        title,
         kind,
         revision,
         owner,
@@ -1024,28 +1166,52 @@ fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             reviewed_sha: Some("9f1c2e0"),
             review_count: 1,
             done: true,
-            ..node(NODE_POSITION_EVENT, Seam, 3, AGENT_EVENTS)
+            ..node(NODE_POSITION_EVENT, "Position event", Seam, 3, AGENT_EVENTS)
         },
         NodeSeed {
             reviewed_sha: Some(HEAD_248),
             review_count: 2,
             review_slot: Some("slot-route-replay"),
-            ..node(NODE_MAP_VIEW, Lane, 7, AGENT_MAP_VIEW)
+            ..node(NODE_MAP_VIEW, "Map view", Lane, 7, AGENT_MAP_VIEW)
         },
-        node(NODE_LOCATION_STREAM, Lane, 5, AGENT_LOCATION_STREAM),
-        node(NODE_FALLBACK_MARKER, Hotfix, 2, AGENT_CLIENT),
+        node(
+            NODE_LOCATION_STREAM,
+            "Location stream",
+            Lane,
+            5,
+            AGENT_LOCATION_STREAM,
+        ),
+        node(
+            NODE_FALLBACK_MARKER,
+            "Fallback marker",
+            Hotfix,
+            2,
+            AGENT_CLIENT,
+        ),
         NodeSeed {
             exclusive_resource: Some("ios-01"),
-            ..node(NODE_MOBILE_BUNDLE, Build, 4, AGENT_QUALITY)
+            ..node(NODE_MOBILE_BUNDLE, "Mobile bundle", Build, 4, AGENT_QUALITY)
         },
         NodeSeed {
             reviewed_sha: Some(HEAD_248),
             review_count: 2,
             review_slot: Some("slot-route-replay"),
             done: true,
-            ..node(NODE_ROUTE_REPLAY, Review, 6, AGENT_ROUTE_REPLAY)
+            ..node(
+                NODE_ROUTE_REPLAY,
+                "Route replay",
+                Review,
+                6,
+                AGENT_ROUTE_REPLAY,
+            )
         },
-        node(NODE_REFRESH_INTERVAL, Decision, 1, AGENT_LOCATION_STREAM),
+        node(
+            NODE_REFRESH_INTERVAL,
+            "Refresh interval",
+            Decision,
+            1,
+            AGENT_LOCATION_STREAM,
+        ),
     ];
     for seed in &nodes {
         let attestation = (seed.id == NODE_MAP_VIEW).then(|| Attestation {
@@ -1251,6 +1417,7 @@ fn seed_prs(tx: &mut Tx) {
             unresolved_count: unresolved,
             queue_state: Some(v1::MergeQueueState::NotQueued as i32),
             gate_ref: (!lane.is_empty()).then(|| tx.make_ref("lane_blockers", lane, 0)),
+            ..Default::default()
         });
     }
     let mut check = |pr: &str, name: &str, head: &str, status: CheckStatus, log: &str| {
@@ -1299,6 +1466,35 @@ fn seed_prs(tx: &mut Tx) {
         CheckStatus::Running,
         "",
     );
+    let quote = |tx: &Tx, path: &str, start: u32, end: u32| v1::CodeQuote {
+        repo_id: "atlas-app".to_owned(),
+        sha: HEAD_248.to_owned(),
+        path: path.to_owned(),
+        start_line: start,
+        end_line: end,
+        excerpt_ref: r(tx, "excerpt", &format!("{path}:{start}-{end}")),
+    };
+    for (id, pr, resolved, path, start, end) in [
+        (
+            "thread-248-1",
+            PR_248,
+            true,
+            "src/delivery/map.rs",
+            87u32,
+            89u32,
+        ),
+        ("thread-193-1", PR_193, false, "src/tiles/cache.rs", 12, 20),
+    ] {
+        let q = quote(tx, path, start, end);
+        tx.put(v1::ReviewThread {
+            r#ref: r(tx, "review_threads", id),
+            pr_id: pr.to_owned(),
+            quote: Some(q),
+            resolved,
+            comment_count: 2,
+            comments_ref: r(tx, "comments", id),
+        });
+    }
 }
 
 fn seed_routing(tx: &mut Tx) {
@@ -1345,6 +1541,7 @@ fn seed_routing(tx: &mut Tx) {
         ));
     }
     harnesses.push(("pi".into(), "Pi".into(), "pi", Disabled));
+    let harness_keys: Vec<String> = harnesses.iter().map(|(key, _, _, _)| key.clone()).collect();
     for (key, label, adapter, connection) in harnesses {
         let mut record = harness::new_harness(tx, &key, &label, adapter, connection);
         if connection == Connected {
@@ -1376,6 +1573,9 @@ fn seed_routing(tx: &mut Tx) {
                 label: label.to_owned(),
             }],
         );
+    }
+    for key in &harness_keys {
+        harness::project_capabilities(tx, key);
     }
 
     let pools = [
@@ -1544,9 +1744,18 @@ fn seed_routing(tx: &mut Tx) {
     for agent_id in north {
         let generation = if agent_id == AGENT_MAP_VIEW { 2 } else { 1 };
         pin(tx, agent_id, codex_route(), ACCOUNT_NORTH, generation);
+        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+            meta.policy_id = Some(POLICY_CODEX_POOL.to_owned());
+            if agent_id == AGENT_MAP_VIEW {
+                meta.turn_settled = true;
+            }
+        }
     }
     for agent_id in team {
         pin(tx, agent_id, codex_route(), ACCOUNT_CODEX_TEAM, 1);
+        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+            meta.policy_id = Some(POLICY_CODEX_POOL.to_owned());
+        }
     }
     for agent_id in [AGENT_COORDINATOR, AGENT_LOCATION_STREAM] {
         pin(tx, agent_id, claude_route(), ACCOUNT_CLAUDE_TEAM, 1);
@@ -1621,6 +1830,22 @@ fn seed_routing(tx: &mut Tx) {
             role_key: key.to_owned(),
             label: label.to_owned(),
             config_ref: r(tx, "role_configs", key),
+        });
+    }
+    for (key, label, transport, tools) in [
+        ("github", "GitHub", "stdio", 41u64),
+        ("linear", "Linear", "http", 18),
+        ("filesystem", "Filesystem", "stdio", 9),
+        ("browser", "Browser", "stdio", 22),
+    ] {
+        tx.put(v1::McpServer {
+            r#ref: r(tx, "mcp_servers", key),
+            server_key: key.to_owned(),
+            label: label.to_owned(),
+            transport_key: transport.to_owned(),
+            state: Some(v1::McpServerState::Enabled as i32),
+            tool_count: tools,
+            config_ref: r(tx, "mcp_config", key),
         });
     }
 }

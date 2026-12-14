@@ -141,7 +141,67 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .await
         .expect("capabilities")
         .into_inner();
-    assert_eq!(capabilities.rows.len(), 8);
+    assert_eq!(capabilities.rows.len(), 9);
+    let low_mem = capabilities
+        .rows
+        .iter()
+        .find(|c| c.key == "low_memory")
+        .expect("low_memory capability");
+    assert_eq!(
+        low_mem.support,
+        Some(v1::CapabilitySupport::Supported as i32)
+    );
+    assert_eq!(
+        low_mem.reason,
+        "Direct Rust HTTP streaming (~1 MB/agent in akortd; zero per-agent CLI subprocess)."
+    );
+    for (harness_key, expected_support, expected_reason) in [
+        (
+            ids::HARNESS_CLAUDE,
+            v1::CapabilitySupport::Unavailable,
+            "Spawns one Bun/Node CLI process per active agent (~350–800 MB each); cannot multiplex sessions in one process.",
+        ),
+        (
+            ids::HARNESS_CODEX,
+            v1::CapabilitySupport::Supported,
+            "Single shared codex app-server multiplexes concurrent threads in one process.",
+        ),
+        (
+            ids::HARNESS_OPENCODE,
+            v1::CapabilitySupport::Supported,
+            "Single shared opencode serve daemon serves unlimited concurrent sessions.",
+        ),
+        (
+            ids::HARNESS_ANTIGRAVITY,
+            v1::CapabilitySupport::Supported,
+            "Single shared ACP server per account multiplexes concurrent sessions.",
+        ),
+        (
+            "lab-runner",
+            v1::CapabilitySupport::Partial,
+            "Depends on whether the custom ACP binary multiplexes sessions.",
+        ),
+    ] {
+        let caps = routing
+            .list_capabilities(v1::ListCapabilitiesRequest {
+                window: window(50, ""),
+                harness_key: harness_key.into(),
+                model_key: None,
+                account_key: None,
+                host_environment_id: None,
+            })
+            .await
+            .expect("harness capabilities")
+            .into_inner();
+        assert_eq!(caps.rows.len(), 9);
+        let row = caps
+            .rows
+            .iter()
+            .find(|c| c.key == "low_memory")
+            .expect("low_memory row");
+        assert_eq!(row.support, Some(expected_support as i32), "{harness_key}");
+        assert_eq!(row.reason, expected_reason, "{harness_key}");
+    }
     let pins = routing
         .list_pins(v1::ListPinsRequest {
             window: window(100, ""),
@@ -791,6 +851,7 @@ fn paging_enforces_byte_budget_on_first_row() {
             author_id: "owner".into(),
             text: "x".repeat(akort_daemon::paging::MAX_PAGE_BYTES + 128),
             continuation_ref: None,
+            ..Default::default()
         })),
         ..Default::default()
     };
@@ -817,6 +878,7 @@ fn paging_enforces_byte_budget_on_first_row() {
             author_id: "owner".into(),
             text: "fits".into(),
             continuation_ref: None,
+            ..Default::default()
         })),
         ..Default::default()
     };
@@ -2059,4 +2121,1776 @@ async fn pending_credential_scrub_flag_retries_compaction_when_receipts_are_alre
         );
     }
     shutdown(reopened);
+}
+
+#[tokio::test]
+async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() {
+    let dir = TestDir::new("live-ui-commands");
+    let daemon = open_seeded(&dir, clock());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+
+    let mut missions = MissionServiceClient::new(channel.clone());
+    let mut tree = TreeServiceClient::new(channel.clone());
+    let mut routing = RoutingServiceClient::new(channel.clone());
+    let mut prs = PrServiceClient::new(channel.clone());
+
+    let long_goal = format!("  {}  ", "a".repeat(95));
+    let project_target = v1::Target {
+        project_id: Some(ids::PROJECT_ATLAS.into()),
+        ..local()
+    };
+    let created = missions
+        .create_mission(v1::CreateMissionRequest {
+            meta: meta(project_target, 0),
+            goal: long_goal,
+            stages_ref: None,
+            runtime_mode: Some(v1::RuntimeMode::FullAccess as i32),
+            interaction_mode: Some(v1::InteractionMode::Default as i32),
+            worktree_policy: Some(v1::WorktreePolicy::IsolatedPerLane as i32),
+            title: None,
+            initial_route: Some(v1::RouteTarget {
+                environment_id: ids::ENV_LOCAL.into(),
+                harness_key: ids::HARNESS_CODEX.into(),
+                model_key: ids::MODEL_GPT5.into(),
+                pool_key: ids::POOL_CODEX_ATLAS.into(),
+                effort_key: None,
+                execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+            }),
+        })
+        .await
+        .expect("create mission")
+        .into_inner();
+    assert_eq!(phase(&created), v1::ReceiptPhase::Completed);
+    assert_eq!(created.revision, 1);
+    let mission_id = created.result.as_ref().expect("mission ref").id.clone();
+    let stored_mission = daemon
+        .read(|s| s.get::<v1::Mission>(&mission_id).cloned())
+        .expect("stored mission");
+    assert_eq!(
+        stored_mission.r#ref.as_ref().map(|r| r.revision),
+        Some(created.revision)
+    );
+    assert_eq!(stored_mission.title.chars().count(), 80);
+    assert_eq!(
+        stored_mission
+            .counts
+            .as_ref()
+            .map(|c| (c.running, c.waiting, c.done)),
+        Some((1, 0, 0))
+    );
+    let root_id = stored_mission.root_id.clone();
+    let root_agent = daemon
+        .read(|s| s.get::<v1::Agent>(&root_id).cloned())
+        .expect("root agent");
+    assert!(daemon.read(|s| {
+        s.internal
+            .agents
+            .get(&root_id)
+            .is_some_and(|m| m.turn_settled)
+    }));
+    assert!(daemon.read(|s| s.get::<v1::Pin>(&root_id).is_some()));
+    let goal_items: Vec<v1::TranscriptItem> = daemon.read(|s| {
+        s.tables
+            .transcript
+            .values()
+            .filter(|t| t.thread_id == root_agent.thread_id)
+            .cloned()
+            .collect()
+    });
+    assert_eq!(goal_items.len(), 1);
+    assert!(matches!(
+        goal_items[0].body.as_ref(),
+        Some(v1::transcript_item::Body::Text(seg))
+            if seg.author_role == Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32)
+    ));
+
+    // Queue text_preview + EditQueue(ReplaceMessageRef, Move) returning moved_ref & moved_rev.
+    let q_target = v1::Target {
+        entity_id: Some(root_id.clone()),
+        thread_id: Some(root_agent.thread_id.clone()),
+        ..local()
+    };
+    let body_1 = b"Promote this follow-up instruction".to_vec();
+    let staged_1 = missions
+        .stage_batch(v1::StageBatchRequest {
+            meta: meta(q_target.clone(), 0),
+            batch_id: rid(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            digest: akort_daemon::staging::digest(&body_1),
+            chunk: body_1,
+            final_chunk: true,
+        })
+        .await
+        .expect("stage queue body")
+        .into_inner();
+    assert_accepted(&staged_1);
+    let q1 = missions
+        .queue(v1::QueueRequest {
+            meta: meta(q_target.clone(), 0),
+            message_ref: staged_1.result.clone(),
+        })
+        .await
+        .expect("queue 1")
+        .into_inner();
+    assert_accepted(&q1);
+    let q1_id = q1.result.as_ref().expect("q1 ref").id.clone();
+    assert_eq!(
+        daemon
+            .read(|s| s
+                .get::<v1::QueueItem>(&q1_id)
+                .map(|i| i.text_preview.clone()))
+            .as_deref(),
+        Some("Promote this follow-up instruction")
+    );
+    let q2 = missions
+        .queue(v1::QueueRequest {
+            meta: meta(q_target.clone(), 0),
+            message_ref: Some(v1::Ref {
+                kind: "messages".into(),
+                id: "Second queued note".into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("queue 2")
+        .into_inner();
+    assert_accepted(&q2);
+    let q2_id = q2.result.as_ref().expect("q2 ref").id.clone();
+    let moved = missions
+        .edit_queue(v1::EditQueueRequest {
+            meta: meta(entity(&q2_id), 1),
+            item_id: q2_id.clone(),
+            edit: Some(v1::edit_queue_request::Edit::Move(v1::QueueMove {})),
+            before_id: Some(q1_id.clone()),
+        })
+        .await
+        .expect("move queue item")
+        .into_inner();
+    assert_accepted(&moved);
+    let stored_q2_rev = daemon
+        .read(|s| {
+            s.get::<v1::QueueItem>(&q2_id)
+                .and_then(|i| i.r#ref.as_ref().map(|r| r.revision))
+        })
+        .expect("q2 rev");
+    assert_eq!(moved.revision, stored_q2_rev);
+    assert_eq!(
+        moved.result.as_ref().map(|r| r.revision),
+        Some(stored_q2_rev)
+    );
+
+    // Steer: stale turn_id fence + promote_item_id deletes queue item and bumps turn_generation.
+    let (active_turn, _) = daemon.active_turn(&root_id).expect("root turn");
+    let gen_before = daemon
+        .active_turn_generation(&root_id)
+        .expect("turn generation");
+    let stale_steer = missions
+        .steer(v1::SteerRequest {
+            meta: meta(entity(&root_id), 0),
+            turn_id: "wrong-turn".into(),
+            method: Some(v1::SteerMethod::SafeRestart as i32),
+            message_ref: None,
+            promote_item_id: Some(q1_id.clone()),
+        })
+        .await
+        .expect("stale steer")
+        .into_inner();
+    assert_rejected(&stale_steer, v1::IssueCode::StaleTurn);
+    let promoted = missions
+        .steer(v1::SteerRequest {
+            meta: meta(entity(&root_id), 0),
+            turn_id: active_turn,
+            method: Some(v1::SteerMethod::SafeRestart as i32),
+            message_ref: None,
+            promote_item_id: Some(q1_id.clone()),
+        })
+        .await
+        .expect("promote steer")
+        .into_inner();
+    assert_eq!(phase(&promoted), v1::ReceiptPhase::Accepted);
+    assert_eq!(
+        daemon.read(|s| {
+            s.get::<v1::QueueItem>(&q1_id)
+                .and_then(|q| q.claim_id.clone())
+        }),
+        Some(promoted.client_request_id.clone()),
+        "promoted queue item is claimed until an execution adapter confirms delivery"
+    );
+    struct SmokeExecAdapter;
+    impl akort_daemon::AgentRunner for SmokeExecAdapter {
+        fn dispatch(
+            &self,
+            intent: akort_daemon::mission::AgentDispatch,
+        ) -> akort_daemon::Io<
+            '_,
+            Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>,
+        > {
+            Box::pin(async move {
+                Ok(akort_daemon::DispatchAck::new(format!(
+                    "ack:{}",
+                    intent.intent_key
+                )))
+            })
+        }
+    }
+    let drain_report = daemon
+        .drain_agent_outbox(&SmokeExecAdapter)
+        .await
+        .expect("drain promoted steer");
+    assert_eq!(drain_report.settled, 1);
+    assert!(daemon.read(|s| s.get::<v1::QueueItem>(&q1_id).is_none()));
+    assert_eq!(
+        daemon.active_turn_generation(&root_id),
+        Some(gen_before + 1)
+    );
+
+    // StopAll with singular "mission" scope kind + RestartAgent (and paused mission GateBlocked).
+    let stopped_all = tree
+        .stop_all(v1::StopAllRequest {
+            meta: meta(local(), 0),
+            scope_ref: Some(v1::Ref {
+                kind: "mission".into(),
+                id: mission_id.clone(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("stop all singular")
+        .into_inner();
+    assert_accepted(&stopped_all);
+    assert_eq!(stopped_all.revision, 1);
+
+    let mission_rev = daemon
+        .read(|s| {
+            s.get::<v1::Mission>(&mission_id)
+                .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+        })
+        .expect("mission rev");
+    let paused = tree
+        .pause_tree(v1::PauseTreeRequest {
+            meta: meta(mission(&mission_id), mission_rev),
+        })
+        .await
+        .expect("pause")
+        .into_inner();
+    assert_accepted(&paused);
+    let restart_blocked = tree
+        .restart_agent(v1::RestartAgentRequest {
+            meta: meta(entity(&root_id), 0),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+        })
+        .await
+        .expect("restart paused")
+        .into_inner();
+    assert_rejected(&restart_blocked, v1::IssueCode::GateBlocked);
+
+    let paused_rev = daemon
+        .read(|s| {
+            s.get::<v1::Mission>(&mission_id)
+                .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+        })
+        .expect("paused rev");
+    let resumed = tree
+        .resume_tree(v1::ResumeTreeRequest {
+            meta: meta(mission(&mission_id), paused_rev),
+        })
+        .await
+        .expect("resume")
+        .into_inner();
+    assert_accepted(&resumed);
+    let old_turn = daemon
+        .read(|s| s.internal.agents.get(&root_id).map(|m| m.turn_id.clone()))
+        .expect("old turn");
+    let restarted = tree
+        .restart_agent(v1::RestartAgentRequest {
+            meta: meta(entity(&root_id), 0),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+        })
+        .await
+        .expect("restart live")
+        .into_inner();
+    assert_eq!(phase(&restarted), v1::ReceiptPhase::Accepted);
+    let new_turn = daemon
+        .read(|s| s.internal.agents.get(&root_id).map(|m| m.turn_id.clone()))
+        .expect("new turn");
+    assert_ne!(new_turn, old_turn);
+    assert!(daemon.read(|s| {
+        s.tables.transcript.values().any(|t| {
+            t.thread_id == root_agent.thread_id
+                && matches!(
+                    t.body.as_ref(),
+                    Some(v1::transcript_item::Body::Marker(m)) if m.label == "restarted:compact"
+                )
+        })
+    }));
+
+    // SetWatcher by watcher_id AND by linked agent_id syncs Watcher.enabled and Agent.state.
+    let disabled_w = tree
+        .set_watcher(v1::SetWatcherRequest {
+            meta: meta(entity(ids::AGENT_PR_WATCH), 0),
+            rule_ref: None,
+            action: Some(v1::WatcherAction::Disable as i32),
+        })
+        .await
+        .expect("disable watcher via agent_id")
+        .into_inner();
+    assert_accepted(&disabled_w);
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::Watcher>(ids::WATCHER_PRS).map(|w| w.enabled)),
+        Some(false)
+    );
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::Agent>(ids::AGENT_PR_WATCH)
+            .and_then(|a| a.state)),
+        Some(v1::AgentState::Stopped as i32)
+    );
+    let enabled_w = tree
+        .set_watcher(v1::SetWatcherRequest {
+            meta: meta(entity(ids::WATCHER_PRS), 0),
+            rule_ref: None,
+            action: Some(v1::WatcherAction::Enable as i32),
+        })
+        .await
+        .expect("enable watcher via watcher_id")
+        .into_inner();
+    assert_accepted(&enabled_w);
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::Agent>(ids::AGENT_PR_WATCH)
+            .and_then(|a| a.state)),
+        Some(v1::AgentState::Waiting as i32)
+    );
+
+    // ListMcpServers + SetMcpServer lifecycle.
+    let listed_mcp = routing
+        .list_mcp_servers(v1::ListMcpServersRequest {
+            window: window(20, ""),
+        })
+        .await
+        .expect("list mcp")
+        .into_inner();
+    assert_eq!(listed_mcp.rows.len(), 4);
+    let disable_mcp = routing
+        .set_mcp_server(v1::SetMcpServerRequest {
+            meta: meta(entity("github"), 0),
+            config_ref: Some(v1::Ref {
+                kind: "mcp_config".into(),
+                id: "github".into(),
+                ..Default::default()
+            }),
+            action: Some(v1::McpServerAction::Disable as i32),
+        })
+        .await
+        .expect("disable mcp")
+        .into_inner();
+    assert_accepted(&disable_mcp);
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::McpServer>("github").and_then(|m| m.state)),
+        Some(v1::McpServerState::Disabled as i32)
+    );
+
+    // SyncEvents delivers Edge, QuotaWindow, ConnectionRoute, and PullRequest changes.
+    let (outbound, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);
+    let mut inbound = EventStreamServiceClient::new(channel.clone())
+        .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .expect("sync")
+        .into_inner();
+    for (interest, collection) in [
+        ("i-plan", "plan"),
+        ("i-routing", "routing"),
+        ("i-envs", "environments"),
+        ("i-prs", "prs"),
+    ] {
+        outbound
+            .send(v1::ClientFrame {
+                frame: Some(Out::Subscribe(v1::SubscribeRequest {
+                    interest_id: interest.into(),
+                    generation: 1,
+                    target: Some(local()),
+                    collection: collection.into(),
+                    filter: String::new(),
+                    after_cursor: None,
+                    stream_epoch: Some(daemon.stream_epoch().into()),
+                })),
+            })
+            .await
+            .expect("subscribe");
+        assert!(matches!(next(&mut inbound).await, In::Ready(_)));
+        assert!(matches!(next(&mut inbound).await, In::CaughtUp(_)));
+    }
+
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "atlas-app",
+            v1::PlanNode {
+                id: "evt-node-a".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("node a");
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "atlas-app",
+            v1::PlanNode {
+                id: "evt-node-b".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("node b");
+    daemon
+        .plan_add_edge("evt-node-a", "evt-node-b")
+        .await
+        .expect("edge");
+    daemon
+        .host(|tx| {
+            tx.put(v1::QuotaWindow {
+                r#ref: Some(tx.make_ref("quotas", "quota-live-5h", 1)),
+                account_key: ids::ACCOUNT_NORTH.into(),
+                window_key: "five_hour".into(),
+                used_fraction: 0.45,
+                ..Default::default()
+            });
+            tx.put(v1::ConnectionRoute {
+                r#ref: Some(tx.make_ref("routes", "route-live-test", 1)),
+                environment_id: ids::ENV_LOCAL.into(),
+                kind: Some(v1::ConnectionRouteKind::Lan as i32),
+                address: "grpc://10.0.0.99:50051".into(),
+                preferred: false,
+                last_ok: None,
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("put quota and route");
+    let watched = prs
+        .watch_pr(v1::WatchPrRequest {
+            meta: meta(entity(ids::PR_248), 0),
+            enabled: true,
+        })
+        .await
+        .expect("watch pr")
+        .into_inner();
+    assert_accepted(&watched);
+
+    let (mut saw_edge, mut saw_quota, mut saw_route, mut saw_pr) = (false, false, false, false);
+    for _ in 0..32 {
+        if saw_edge && saw_quota && saw_route && saw_pr {
+            break;
+        }
+        if let In::Delta(delta) = next(&mut inbound).await {
+            match delta.event.and_then(|e| e.change) {
+                Some(v1::event::Change::Edge(_)) if delta.interest_id == "i-plan" => {
+                    saw_edge = true;
+                }
+                Some(v1::event::Change::QuotaWindow(_)) if delta.interest_id == "i-routing" => {
+                    saw_quota = true;
+                }
+                Some(v1::event::Change::ConnectionRoute(_)) if delta.interest_id == "i-envs" => {
+                    saw_route = true;
+                }
+                Some(v1::event::Change::PullRequest(_)) if delta.interest_id == "i-prs" => {
+                    saw_pr = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_edge, "expected Change::Edge on plan collection");
+    assert!(
+        saw_quota,
+        "expected Change::QuotaWindow on routing collection"
+    );
+    assert!(
+        saw_route,
+        "expected Change::ConnectionRoute on environments collection"
+    );
+    assert!(saw_pr, "expected Change::PullRequest on prs collection");
+
+    drop(outbound);
+    drop(inbound);
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
+    use akort_daemon::mission::{
+        AgentDispatch, AgentDispatchAction, AgentOutboxPayload, AgentOutboxReport, AgentRunner,
+        DispatchAck, DispatchError, OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER, ReconcileOutcome,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedRunner {
+        dispatches: Arc<Mutex<Vec<AgentDispatch>>>,
+        confirmed: Arc<Mutex<BTreeMap<String, DispatchAck>>>,
+        fail_promoted_transient: bool,
+        fail_restart_transient: bool,
+        fail_permanent: bool,
+    }
+
+    impl AgentRunner for ScriptedRunner {
+        fn dispatch(
+            &self,
+            intent: AgentDispatch,
+        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+            let dispatches = self.dispatches.clone();
+            let confirmed = self.confirmed.clone();
+            let fail_promoted = self.fail_promoted_transient;
+            let fail_restart = self.fail_restart_transient;
+            let fail_perm = self.fail_permanent;
+            Box::pin(async move {
+                let intent_key = intent.intent_key.clone();
+                let action = intent.action.clone();
+                let ack = DispatchAck::new(format!("runtime-ack-{intent_key}"));
+                dispatches.lock().expect("lock").push(intent);
+                if fail_perm {
+                    return Err(DispatchError::Permanent("provider rejected".into()));
+                }
+                match action {
+                    AgentDispatchAction::Steer {
+                        promoted_item_id: Some(_),
+                        ..
+                    } if fail_promoted => {
+                        Err(DispatchError::Transient("transient steer timeout".into()))
+                    }
+                    AgentDispatchAction::RestartAgent { .. } if fail_restart => {
+                        Err(DispatchError::Transient("transient restart timeout".into()))
+                    }
+                    _ => {
+                        confirmed
+                            .lock()
+                            .expect("lock")
+                            .insert(intent_key, ack.clone());
+                        Ok(ack)
+                    }
+                }
+            })
+        }
+
+        fn reconcile(
+            &self,
+            intent_key: &str,
+        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            let confirmed = self.confirmed.clone();
+            let key = intent_key.to_owned();
+            Box::pin(async move {
+                if let Some(ack) = confirmed.lock().expect("lock").get(&key).cloned() {
+                    Ok(ReconcileOutcome::Confirmed(ack))
+                } else {
+                    Ok(ReconcileOutcome::NotExecuted)
+                }
+            })
+        }
+    }
+
+    async fn lookup_receipt(daemon: &akort_daemon::AkortDaemon, command_id: &str) -> v1::Receipt {
+        match daemon
+            .get_receipt(
+                &owner(),
+                v1::ReceiptQuery {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    device_id: "desktop-local".into(),
+                    client_request_id: command_id.to_owned(),
+                },
+            )
+            .await
+            .expect("get_receipt")
+            .lookup
+        {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+            other => panic!("expected receipt, got {other:?}"),
+        }
+    }
+
+    let dir = TestDir::new("durable-steer-restart");
+    let daemon = open_seeded(&dir, clock());
+    let coord_turn = daemon
+        .active_turn(ids::AGENT_COORDINATOR)
+        .expect("coordinator turn")
+        .0;
+    let coord_target = v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        mission_id: Some(ids::MISSION_LIVE.into()),
+        thread_id: Some(ids::THREAD_COORDINATOR.into()),
+        entity_id: Some(ids::AGENT_COORDINATOR.into()),
+        ..Default::default()
+    };
+
+    let inline_ref = daemon
+        .submit(
+            &owner(),
+            stage_message(coord_target.clone(), "Inline durable steer payload"),
+        )
+        .await
+        .expect("stage inline")
+        .result
+        .expect("inline ref");
+    let inline_receipt = daemon
+        .submit(
+            &owner(),
+            v1::SteerRequest {
+                meta: meta(coord_target.clone(), 0),
+                turn_id: coord_turn.clone(),
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(inline_ref),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("inline steer");
+    assert_accepted(&inline_receipt);
+    assert_eq!(phase(&inline_receipt), v1::ReceiptPhase::Accepted);
+
+    let promoted_body = format!("Promoted durable steer payload: {}", "z".repeat(4600));
+    let queued_ref = daemon
+        .submit(
+            &owner(),
+            stage_message(coord_target.clone(), &promoted_body),
+        )
+        .await
+        .expect("stage queued")
+        .result
+        .expect("queued ref");
+    let queued = daemon
+        .submit(
+            &owner(),
+            v1::QueueRequest {
+                meta: meta(coord_target.clone(), 0),
+                message_ref: Some(queued_ref),
+            },
+        )
+        .await
+        .expect("queue item");
+    assert_accepted(&queued);
+    let queued_id = queued.result.expect("queue ref").id;
+
+    let promote_receipt = daemon
+        .submit(
+            &owner(),
+            v1::SteerRequest {
+                meta: meta(coord_target.clone(), 0),
+                turn_id: coord_turn.clone(),
+                method: Some(v1::SteerMethod::SafeRestart as i32),
+                message_ref: None,
+                promote_item_id: Some(queued_id.clone()),
+            },
+        )
+        .await
+        .expect("promote steer");
+    assert_accepted(&promote_receipt);
+    assert_eq!(phase(&promote_receipt), v1::ReceiptPhase::Accepted);
+
+    let restart_receipt = daemon
+        .submit(
+            &owner(),
+            v1::RestartAgentRequest {
+                meta: meta(entity(ids::AGENT_CLIENT), 0),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+            },
+        )
+        .await
+        .expect("restart agent");
+    assert_accepted(&restart_receipt);
+    assert_eq!(phase(&restart_receipt), v1::ReceiptPhase::Accepted);
+
+    assert_eq!(
+        daemon.read(|s| {
+            s.get::<v1::QueueItem>(&queued_id)
+                .and_then(|q| q.claim_id.clone())
+        }),
+        Some(promote_receipt.client_request_id.clone()),
+        "promoted queue item remains claimed until runtime confirms delivery"
+    );
+
+    let outbox_rows: Vec<(String, String, String, Vec<u8>)> = daemon
+        .query_ledger(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT intent_key, kind, state, payload FROM outbox
+                 WHERE kind IN (?1, ?2) ORDER BY created_cursor ASC, intent_key ASC",
+            )?;
+            let rows = stmt.query_map([OUTBOX_KIND_STEER, OUTBOX_KIND_RESTART_AGENT], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .expect("read outbox rows");
+    assert_eq!(outbox_rows.len(), 3);
+    assert!(
+        outbox_rows
+            .iter()
+            .all(|(_, _, state, _)| state == "pending")
+    );
+    let promoted_outbox_payload: AgentOutboxPayload =
+        serde_json::from_slice(&outbox_rows[1].3).expect("decode promoted outbox payload");
+    assert!(matches!(
+        promoted_outbox_payload,
+        AgentOutboxPayload::Steer {
+            ref payload_text,
+            ref promoted_item_id,
+            ..
+        } if payload_text == &promoted_body && promoted_item_id.as_deref() == Some(queued_id.as_str())
+    ));
+
+    // Pass 1: inline steer succeeds; promoted steer and restart fail transiently.
+    let pass1_log = Arc::new(Mutex::new(Vec::new()));
+    let pass1_confirmed = Arc::new(Mutex::new(BTreeMap::new()));
+    let pass1_runner = ScriptedRunner {
+        dispatches: pass1_log.clone(),
+        confirmed: pass1_confirmed.clone(),
+        fail_promoted_transient: true,
+        fail_restart_transient: true,
+        fail_permanent: false,
+    };
+    let report1 = daemon
+        .drain_agent_outbox(&pass1_runner)
+        .await
+        .expect("drain pass 1");
+    assert_eq!(
+        report1,
+        AgentOutboxReport {
+            claimed: 3,
+            settled: 1,
+            retryable: 2,
+            failed: 0,
+            uncertain: 0,
+        }
+    );
+    assert_eq!(
+        daemon.read(|s| {
+            s.get::<v1::QueueItem>(&queued_id)
+                .and_then(|q| q.claim_id.clone())
+        }),
+        Some(promote_receipt.client_request_id.clone()),
+        "transient failure keeps promoted queue item claimed rather than dropping it"
+    );
+    assert_eq!(
+        phase(&lookup_receipt(&daemon, &inline_receipt.client_request_id).await),
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        phase(&lookup_receipt(&daemon, &promote_receipt.client_request_id).await),
+        v1::ReceiptPhase::Accepted
+    );
+    assert_eq!(
+        phase(&lookup_receipt(&daemon, &restart_receipt.client_request_id).await),
+        v1::ReceiptPhase::Accepted
+    );
+
+    // Simulate a crash leaving restart_agent in 'claimed' before daemon shutdown.
+    let restart_key = outbox_rows[2].0.clone();
+    daemon
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'claimed' WHERE intent_key = ?1",
+                    [restart_key],
+                )
+                .expect("simulate mid-claim crash");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("mark claimed");
+
+    shutdown(daemon);
+
+    // Reopen daemon: claimed rows stay 'claimed' until the runner reconciles by intent_key (no blind reset).
+    let reopened = open_plain(&dir, ids::ENV_LOCAL, clock());
+    assert_eq!(
+        reopened.read(|s| {
+            s.get::<v1::QueueItem>(&queued_id)
+                .and_then(|q| q.claim_id.clone())
+        }),
+        Some(promote_receipt.client_request_id.clone())
+    );
+    let (pending_after_restart, claimed_after_restart): (i64, i64) = reopened
+        .query_ledger(|conn| {
+            let pending: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind IN (?1, ?2) AND state = 'pending'",
+                [OUTBOX_KIND_STEER, OUTBOX_KIND_RESTART_AGENT],
+                |r| r.get(0),
+            )?;
+            let claimed: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind IN (?1, ?2) AND state = 'claimed'",
+                [OUTBOX_KIND_STEER, OUTBOX_KIND_RESTART_AGENT],
+                |r| r.get(0),
+            )?;
+            Ok((pending, claimed))
+        })
+        .await
+        .expect("count pending/claimed after restart");
+    assert_eq!(pending_after_restart, 1);
+    assert_eq!(claimed_after_restart, 1);
+
+    // Pass 2 after restart: reconcile proves restart was NotExecuted, then both retry at claim_generation 2 and settle.
+    let pass2_log = Arc::new(Mutex::new(Vec::new()));
+    let pass2_runner = ScriptedRunner {
+        dispatches: pass2_log.clone(),
+        confirmed: pass1_confirmed.clone(),
+        fail_promoted_transient: false,
+        fail_restart_transient: false,
+        fail_permanent: false,
+    };
+    let report2 = reopened
+        .drain_agent_outbox(&pass2_runner)
+        .await
+        .expect("drain pass 2");
+    assert_eq!(
+        report2,
+        AgentOutboxReport {
+            claimed: 2,
+            settled: 2,
+            retryable: 0,
+            failed: 0,
+            uncertain: 0,
+        }
+    );
+    assert!(
+        reopened.read(|s| s.get::<v1::QueueItem>(&queued_id).is_none()),
+        "promoted queue item removed once runtime confirms delivery"
+    );
+    let retried = pass2_log.lock().expect("lock").clone();
+    assert_eq!(retried.len(), 2);
+    assert_eq!(retried[0].claim_generation, 2);
+    assert_eq!(
+        retried[0].action,
+        AgentDispatchAction::Steer {
+            method: v1::SteerMethod::SafeRestart,
+            payload_text: promoted_body,
+            promoted_item_id: Some(queued_id),
+        }
+    );
+    assert_eq!(retried[1].claim_generation, 2);
+    assert_eq!(
+        retried[1].action,
+        AgentDispatchAction::RestartAgent {
+            context_policy: v1::ContextPolicy::Compact,
+        }
+    );
+    assert_eq!(
+        phase(&lookup_receipt(&reopened, &promote_receipt.client_request_id).await),
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        phase(&lookup_receipt(&reopened, &restart_receipt.client_request_id).await),
+        v1::ReceiptPhase::Completed
+    );
+    let done_count: i64 = reopened
+        .query_ledger(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind IN (?1, ?2) AND state = 'done'",
+                [OUTBOX_KIND_STEER, OUTBOX_KIND_RESTART_AGENT],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .expect("count done");
+    assert_eq!(done_count, 3);
+
+    // Pass 3 is a no-op once every intent settled.
+    let report3 = reopened
+        .drain_agent_outbox(&pass2_runner)
+        .await
+        .expect("drain pass 3");
+    assert_eq!(report3, AgentOutboxReport::default());
+
+    // Permanent dispatch failure marks outbox done, settles receipt Failed(ProviderFailure),
+    // and restores a promoted queue item's original rank (claim_id cleared).
+    let perm_q_ref = reopened
+        .submit(
+            &owner(),
+            stage_message(coord_target.clone(), "Restore me on permanent failure"),
+        )
+        .await
+        .expect("stage restore queue")
+        .result
+        .expect("restore ref");
+    let perm_q = reopened
+        .submit(
+            &owner(),
+            v1::QueueRequest {
+                meta: meta(coord_target.clone(), 0),
+                message_ref: Some(perm_q_ref),
+            },
+        )
+        .await
+        .expect("queue restore item");
+    let perm_q_id = perm_q.result.expect("queue ref").id;
+    let orig_order_key = reopened
+        .read(|s| {
+            s.get::<v1::QueueItem>(&perm_q_id)
+                .map(|q| q.order_key.clone())
+        })
+        .expect("orig order_key");
+    let coord_turn_now = reopened
+        .active_turn(ids::AGENT_COORDINATOR)
+        .expect("turn now")
+        .0;
+    let perm_promote_receipt = reopened
+        .submit(
+            &owner(),
+            v1::SteerRequest {
+                meta: meta(coord_target.clone(), 0),
+                turn_id: coord_turn_now,
+                method: Some(v1::SteerMethod::SafeRestart as i32),
+                message_ref: None,
+                promote_item_id: Some(perm_q_id.clone()),
+            },
+        )
+        .await
+        .expect("promote for permanent failure");
+    assert_eq!(phase(&perm_promote_receipt), v1::ReceiptPhase::Accepted);
+    let perm_receipt = reopened
+        .submit(
+            &owner(),
+            v1::RestartAgentRequest {
+                meta: meta(entity(ids::AGENT_CLIENT), 0),
+                context_policy: Some(v1::ContextPolicy::Fresh as i32),
+            },
+        )
+        .await
+        .expect("restart for permanent failure");
+    assert_eq!(phase(&perm_receipt), v1::ReceiptPhase::Accepted);
+    let perm_runner = ScriptedRunner {
+        dispatches: Arc::new(Mutex::new(Vec::new())),
+        confirmed: Arc::new(Mutex::new(BTreeMap::new())),
+        fail_promoted_transient: false,
+        fail_restart_transient: false,
+        fail_permanent: true,
+    };
+    let perm_report = reopened
+        .drain_agent_outbox(&perm_runner)
+        .await
+        .expect("drain permanent");
+    assert_eq!(
+        perm_report,
+        AgentOutboxReport {
+            claimed: 2,
+            settled: 0,
+            retryable: 0,
+            failed: 2,
+            uncertain: 0,
+        }
+    );
+    let failed_receipt = lookup_receipt(&reopened, &perm_receipt.client_request_id).await;
+    assert_eq!(phase(&failed_receipt), v1::ReceiptPhase::Failed);
+    assert_eq!(
+        failed_receipt.issue.and_then(|i| i.code),
+        Some(v1::IssueCode::ProviderFailure as i32)
+    );
+    let failed_promote = lookup_receipt(&reopened, &perm_promote_receipt.client_request_id).await;
+    assert_eq!(phase(&failed_promote), v1::ReceiptPhase::Failed);
+    let restored_q = reopened
+        .read(|s| s.get::<v1::QueueItem>(&perm_q_id).cloned())
+        .expect("promoted queue item restored after permanent failure");
+    assert_eq!(restored_q.claim_id, None);
+    assert_eq!(restored_q.order_key, orig_order_key);
+
+    // Reconciliation of an already-executed 'claimed' intent settles Completed with zero duplicate dispatch.
+    let dedup_receipt = reopened
+        .submit(
+            &owner(),
+            v1::RestartAgentRequest {
+                meta: meta(entity(ids::AGENT_CLIENT), 0),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("restart for reconcile dedup");
+    let dedup_key = format!(
+        "restart:{}:{}",
+        ids::AGENT_CLIENT,
+        dedup_receipt.client_request_id
+    );
+    let dedup_key_sql = dedup_key.clone();
+    reopened
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = ?1",
+                    [dedup_key_sql],
+                )
+                .expect("simulate crash after runtime execution");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("mark claimed");
+    let dedup_dispatches = Arc::new(Mutex::new(Vec::new()));
+    let dedup_confirmed = Arc::new(Mutex::new(BTreeMap::from([(
+        dedup_key,
+        DispatchAck::new("already-ran-ack"),
+    )])));
+    let dedup_runner = ScriptedRunner {
+        dispatches: dedup_dispatches.clone(),
+        confirmed: dedup_confirmed,
+        fail_promoted_transient: false,
+        fail_restart_transient: false,
+        fail_permanent: false,
+    };
+    let dedup_report = reopened
+        .drain_agent_outbox(&dedup_runner)
+        .await
+        .expect("drain dedup");
+    assert_eq!(
+        dedup_report,
+        AgentOutboxReport {
+            claimed: 0,
+            settled: 1,
+            retryable: 0,
+            failed: 0,
+            uncertain: 0,
+        }
+    );
+    assert!(
+        dedup_dispatches.lock().expect("lock").is_empty(),
+        "already-executed intent must reconcile without double-dispatch"
+    );
+    assert_eq!(
+        phase(&lookup_receipt(&reopened, &dedup_receipt.client_request_id).await),
+        v1::ReceiptPhase::Completed
+    );
+
+    // Uncertain claim reconciliation fences the claimed intent durably (zero SQLite CHECK failure,
+    // survives daemon restart, never re-dispatched) while later pending intents still drain cleanly.
+    let uncertain_receipt = reopened
+        .submit(
+            &owner(),
+            v1::RestartAgentRequest {
+                meta: meta(entity(ids::AGENT_CLIENT), 0),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+            },
+        )
+        .await
+        .expect("restart for uncertain reconciliation");
+    let uncertain_key = format!(
+        "restart:{}:{}",
+        ids::AGENT_CLIENT,
+        uncertain_receipt.client_request_id
+    );
+    let uncertain_key_sql = uncertain_key.clone();
+    reopened
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = ?1",
+                    [uncertain_key_sql],
+                )
+                .expect("simulate uncertain claimed row");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("mark uncertain claimed");
+    let later_pending = reopened
+        .submit(
+            &owner(),
+            v1::RestartAgentRequest {
+                meta: meta(entity(ids::AGENT_CLIENT), 0),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("later pending restart");
+    struct UncertainFirstRunner {
+        uncertain_key: String,
+        dispatches: Arc<Mutex<Vec<AgentDispatch>>>,
+    }
+    impl AgentRunner for UncertainFirstRunner {
+        fn dispatch(
+            &self,
+            intent: AgentDispatch,
+        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+            let dispatches = self.dispatches.clone();
+            Box::pin(async move {
+                let ack = DispatchAck::new(format!("after-uncertain:{}", intent.intent_key));
+                dispatches.lock().expect("lock").push(intent);
+                Ok(ack)
+            })
+        }
+        fn reconcile(
+            &self,
+            intent_key: &str,
+        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            let is_uncertain = intent_key == self.uncertain_key;
+            Box::pin(async move {
+                if is_uncertain {
+                    Ok(ReconcileOutcome::Uncertain(
+                        "provider session outcome unknowable".into(),
+                    ))
+                } else {
+                    Ok(ReconcileOutcome::NotExecuted)
+                }
+            })
+        }
+    }
+    let after_uncertain_log = Arc::new(Mutex::new(Vec::new()));
+    let uncertain_runner = UncertainFirstRunner {
+        uncertain_key: uncertain_key.clone(),
+        dispatches: after_uncertain_log.clone(),
+    };
+    let uncertain_report = reopened
+        .drain_agent_outbox(&uncertain_runner)
+        .await
+        .expect("uncertain claim must not fail SQLite CHECK or stall later pending jobs");
+    assert_eq!(
+        uncertain_report,
+        AgentOutboxReport {
+            claimed: 1,
+            settled: 1,
+            retryable: 0,
+            failed: 0,
+            uncertain: 1,
+        }
+    );
+    assert_eq!(
+        reopened
+            .uncertain_outbox_intents()
+            .get(&uncertain_key)
+            .map(String::as_str),
+        Some("provider session outcome unknowable")
+    );
+    assert_eq!(
+        phase(&lookup_receipt(&reopened, &uncertain_receipt.client_request_id).await),
+        v1::ReceiptPhase::Accepted,
+        "fenced uncertain intent must not falsely complete or fail"
+    );
+    assert_eq!(
+        phase(&lookup_receipt(&reopened, &later_pending.client_request_id).await),
+        v1::ReceiptPhase::Completed,
+        "later pending intent must still dispatch and settle cleanly"
+    );
+    assert_eq!(after_uncertain_log.lock().expect("lock").len(), 1);
+
+    // Restarting preserves the uncertain fence and never re-dispatches the fenced intent.
+    shutdown(reopened);
+    let reopened2 = open_plain(&dir, ids::ENV_LOCAL, clock());
+    assert_eq!(
+        reopened2
+            .uncertain_outbox_intents()
+            .get(&uncertain_key)
+            .map(String::as_str),
+        Some("provider session outcome unknowable")
+    );
+    let post_restart_report = reopened2
+        .drain_agent_outbox(&uncertain_runner)
+        .await
+        .expect("drain after restart");
+    assert_eq!(post_restart_report, AgentOutboxReport::default());
+    assert_eq!(after_uncertain_log.lock().expect("lock").len(), 1);
+    shutdown(reopened2);
+}
+
+#[tokio::test]
+async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_drain() {
+    use akort_daemon::mission::{
+        AgentDispatch, AgentDispatchAction, AgentRunner, DispatchAck, DispatchError,
+        OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER, ReconcileOutcome,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    async fn wait_for_completed_receipts(
+        inbound: &mut tonic::Streaming<v1::ServerFrame>,
+        expected: &[String],
+    ) {
+        let mut remaining: BTreeSet<String> = expected.iter().cloned().collect();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !remaining.is_empty() {
+                if let In::Delta(delta) = next(inbound).await
+                    && let Some(v1::event::Change::Receipt(receipt)) =
+                        delta.event.and_then(|e| e.change)
+                    && receipt.phase == Some(v1::ReceiptPhase::Completed as i32)
+                {
+                    remaining.remove(&receipt.client_request_id);
+                }
+            }
+        })
+        .await
+        .expect("background outbox worker settles receipts within deadline");
+    }
+
+    async fn grpc_get_receipt(
+        missions: &mut MissionServiceClient<tonic::transport::Channel>,
+        command_id: &str,
+    ) -> v1::Receipt {
+        match missions
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ids::ENV_LOCAL.into(),
+                device_id: "desktop-local".into(),
+                client_request_id: command_id.to_owned(),
+            })
+            .await
+            .expect("get_receipt")
+            .into_inner()
+            .lookup
+        {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+            other => panic!("expected receipt, got {other:?}"),
+        }
+    }
+
+    // Part 1: live gRPC server auto-starts InProcessAgentRuntime (same runner wired into akortd)
+    // and enforces exclusive single-worker ownership.
+    struct RecordingAckRunner {
+        dispatches: Arc<Mutex<Vec<AgentDispatch>>>,
+        empty_ack: bool,
+    }
+
+    impl AgentRunner for RecordingAckRunner {
+        fn dispatch(
+            &self,
+            intent: AgentDispatch,
+        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+            let dispatches = self.dispatches.clone();
+            let empty_ack = self.empty_ack;
+            Box::pin(async move {
+                let ack = if empty_ack {
+                    DispatchAck::new("   ")
+                } else {
+                    DispatchAck::new(format!(
+                        "runtime-ack-{}-{}",
+                        intent.intent_key, intent.claim_generation
+                    ))
+                };
+                dispatches.lock().expect("lock").push(intent);
+                Ok(ack)
+            })
+        }
+
+        fn reconcile(
+            &self,
+            _intent_key: &str,
+        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
+        }
+    }
+
+    let dir = TestDir::new("grpc-live-outbox-worker");
+    let live_dispatches = Arc::new(Mutex::new(Vec::new()));
+    let adapter = Arc::new(RecordingAckRunner {
+        dispatches: live_dispatches.clone(),
+        empty_ack: false,
+    });
+    let daemon = akort_daemon::AkortDaemon::open(
+        akort_daemon::DaemonConfig::new(dir.path())
+            .with_clock(clock())
+            .with_atlas_seed()
+            .with_agent_runner(adapter.clone()),
+    )
+    .expect("open daemon with configured execution adapter");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+
+    let mut missions = MissionServiceClient::new(channel.clone());
+    let mut tree = TreeServiceClient::new(channel.clone());
+    let (outbound, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);
+    let mut inbound = EventStreamServiceClient::new(channel.clone())
+        .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .expect("sync")
+        .into_inner();
+    outbound
+        .send(v1::ClientFrame {
+            frame: Some(Out::Subscribe(v1::SubscribeRequest {
+                interest_id: "live-receipts".into(),
+                generation: 1,
+                target: Some(local()),
+                collection: "receipts".into(),
+                filter: String::new(),
+                after_cursor: None,
+                stream_epoch: Some(daemon.stream_epoch().into()),
+            })),
+        })
+        .await
+        .expect("subscribe receipts");
+    assert!(matches!(next(&mut inbound).await, In::Ready(_)));
+    assert!(matches!(next(&mut inbound).await, In::CaughtUp(_)));
+
+    let coord_turn = daemon
+        .active_turn(ids::AGENT_COORDINATOR)
+        .expect("coordinator turn")
+        .0;
+    let coord_target = v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        mission_id: Some(ids::MISSION_LIVE.into()),
+        thread_id: Some(ids::THREAD_COORDINATOR.into()),
+        entity_id: Some(ids::AGENT_COORDINATOR.into()),
+        ..Default::default()
+    };
+    let staged = missions
+        .stage_batch(stage_message(
+            coord_target.clone(),
+            "Background-drained promoted steer payload",
+        ))
+        .await
+        .expect("stage message")
+        .into_inner();
+    let queued = missions
+        .queue(v1::QueueRequest {
+            meta: meta(coord_target.clone(), 0),
+            message_ref: staged.result,
+        })
+        .await
+        .expect("queue")
+        .into_inner();
+    let queued_id = queued.result.expect("queue ref").id;
+
+    let steer_receipt = missions
+        .steer(v1::SteerRequest {
+            meta: meta(coord_target.clone(), 0),
+            turn_id: coord_turn,
+            method: Some(v1::SteerMethod::SafeRestart as i32),
+            message_ref: None,
+            promote_item_id: Some(queued_id.clone()),
+        })
+        .await
+        .expect("steer")
+        .into_inner();
+    assert_eq!(phase(&steer_receipt), v1::ReceiptPhase::Accepted);
+
+    let restart_receipt = tree
+        .restart_agent(v1::RestartAgentRequest {
+            meta: meta(entity(ids::AGENT_CLIENT), 0),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+        })
+        .await
+        .expect("restart_agent")
+        .into_inner();
+    assert_eq!(phase(&restart_receipt), v1::ReceiptPhase::Accepted);
+
+    wait_for_completed_receipts(
+        &mut inbound,
+        &[
+            steer_receipt.client_request_id.clone(),
+            restart_receipt.client_request_id.clone(),
+        ],
+    )
+    .await;
+
+    let settled_steer = grpc_get_receipt(&mut missions, &steer_receipt.client_request_id).await;
+    assert_eq!(phase(&settled_steer), v1::ReceiptPhase::Completed);
+    let settled_restart = grpc_get_receipt(&mut missions, &restart_receipt.client_request_id).await;
+    assert_eq!(phase(&settled_restart), v1::ReceiptPhase::Completed);
+    assert!(daemon.read(|s| s.get::<v1::QueueItem>(&queued_id).is_none()));
+    let done_count: i64 = daemon
+        .query_ledger(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind IN (?1, ?2) AND state = 'done'",
+                [OUTBOX_KIND_STEER, OUTBOX_KIND_RESTART_AGENT],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .expect("count done outbox");
+    assert_eq!(done_count, 2);
+    // Exclusive worker ownership applies to BOTH spawn_agent_outbox_worker AND public drain_agent_outbox.
+    assert!(
+        daemon.spawn_agent_outbox_worker(adapter.clone()).is_none(),
+        "second concurrent outbox worker must be rejected"
+    );
+    let overlap_err = daemon
+        .drain_agent_outbox(adapter.as_ref())
+        .await
+        .expect_err("direct drain_agent_outbox must reject overlap with active worker");
+    assert_eq!(overlap_err.code(), tonic::Code::FailedPrecondition);
+
+    let recorded_live = live_dispatches.lock().expect("lock").clone();
+    assert_eq!(recorded_live.len(), 2);
+    assert!(recorded_live.iter().any(|d| matches!(
+        &d.action,
+        AgentDispatchAction::Steer { payload_text, promoted_item_id, .. }
+            if payload_text == "Background-drained promoted steer payload"
+                && promoted_item_id.as_deref() == Some(queued_id.as_str())
+    )));
+    assert!(recorded_live.iter().any(|d| matches!(
+        &d.action,
+        AgentDispatchAction::RestartAgent { context_policy }
+            if *context_policy == v1::ContextPolicy::Compact
+    )));
+
+    drop(outbound);
+    drop(inbound);
+    let _ = stop.send(());
+    server.await.expect("join server").expect("serve ok");
+    shutdown(daemon);
+
+    // Part 1b: unattached daemon keeps Steer durably pending (never rubber-stamps Completed),
+    // and an empty runtime ack fails permanently instead of settling Completed.
+    let dir_unattached = TestDir::new("grpc-unattached-outbox");
+    let unattached = open_seeded(&dir_unattached, clock());
+    let u_turn = unattached
+        .active_turn(ids::AGENT_COORDINATOR)
+        .expect("turn")
+        .0;
+    let u_staged = unattached
+        .submit(
+            &owner(),
+            stage_message(coord_target.clone(), "Pending until runtime attaches"),
+        )
+        .await
+        .expect("stage")
+        .result
+        .expect("ref");
+    let u_steer = unattached
+        .submit(
+            &owner(),
+            v1::SteerRequest {
+                meta: meta(coord_target.clone(), 0),
+                turn_id: u_turn,
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(u_staged),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("unattached steer");
+    assert_eq!(phase(&u_steer), v1::ReceiptPhase::Accepted);
+    let pending_count: i64 = unattached
+        .query_ledger(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM outbox WHERE kind = ?1 AND state = 'pending'",
+                [OUTBOX_KIND_STEER],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .expect("pending count");
+    assert_eq!(pending_count, 1);
+    let empty_ack_runner = RecordingAckRunner {
+        dispatches: Arc::new(Mutex::new(Vec::new())),
+        empty_ack: true,
+    };
+    let empty_report = unattached
+        .drain_agent_outbox(&empty_ack_runner)
+        .await
+        .expect("drain empty ack");
+    assert_eq!(empty_report.settled, 0);
+    assert_eq!(empty_report.failed, 1);
+    let failed_receipt = match unattached
+        .get_receipt(
+            &owner(),
+            v1::ReceiptQuery {
+                environment_id: ids::ENV_LOCAL.into(),
+                device_id: "desktop-local".into(),
+                client_request_id: u_steer.client_request_id.clone(),
+            },
+        )
+        .await
+        .expect("receipt")
+        .lookup
+    {
+        Some(v1::receipt_lookup::Lookup::Receipt(r)) => r,
+        other => panic!("expected failed receipt, got {other:?}"),
+    };
+    assert_eq!(phase(&failed_receipt), v1::ReceiptPhase::Failed);
+    shutdown(unattached);
+
+    // Part 2: crash-reclaimed startup drain + transient backoff retry + notify wake + clean shutdown.
+    struct FlakyOnceRunner {
+        dispatches: Arc<Mutex<Vec<AgentDispatch>>>,
+        fail_first_steer: std::sync::atomic::AtomicBool,
+    }
+
+    impl AgentRunner for FlakyOnceRunner {
+        fn dispatch(
+            &self,
+            intent: AgentDispatch,
+        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+            let dispatches = self.dispatches.clone();
+            let should_fail = matches!(intent.action, AgentDispatchAction::Steer { .. })
+                && self
+                    .fail_first_steer
+                    .swap(false, std::sync::atomic::Ordering::AcqRel);
+            Box::pin(async move {
+                let ack = DispatchAck::new(format!(
+                    "flaky-ack-{}-{}",
+                    intent.intent_key, intent.claim_generation
+                ));
+                dispatches.lock().expect("lock").push(intent);
+                if should_fail {
+                    Err(DispatchError::Transient("retry me".into()))
+                } else {
+                    Ok(ack)
+                }
+            })
+        }
+
+        fn reconcile(
+            &self,
+            _intent_key: &str,
+        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
+        }
+    }
+
+    let dir2 = TestDir::new("grpc-worker-retry-shutdown");
+    let pre_crash = open_seeded(&dir2, clock());
+    let turn = pre_crash
+        .active_turn(ids::AGENT_COORDINATOR)
+        .expect("turn")
+        .0;
+    let staged_ref = pre_crash
+        .submit(
+            &owner(),
+            stage_message(coord_target.clone(), "Reclaimed steer across crash"),
+        )
+        .await
+        .expect("stage")
+        .result
+        .expect("staged ref");
+    let reclaimed_steer = pre_crash
+        .submit(
+            &owner(),
+            v1::SteerRequest {
+                meta: meta(coord_target, 0),
+                turn_id: turn,
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(staged_ref),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("pre-crash steer");
+    assert_eq!(phase(&reclaimed_steer), v1::ReceiptPhase::Accepted);
+    pre_crash
+        .host(|tx| {
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'claimed' WHERE kind = ?1",
+                    [OUTBOX_KIND_STEER],
+                )
+                .expect("simulate crash while claimed");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("mark claimed");
+    shutdown(pre_crash);
+
+    let reopened = open_plain(&dir2, ids::ENV_LOCAL, clock());
+    let dispatches = Arc::new(Mutex::new(Vec::new()));
+    let worker = reopened
+        .spawn_agent_outbox_worker(Arc::new(FlakyOnceRunner {
+            dispatches: dispatches.clone(),
+            fail_first_steer: std::sync::atomic::AtomicBool::new(true),
+        }))
+        .expect("first worker acquires exclusive slot");
+    assert!(
+        reopened
+            .spawn_agent_outbox_worker(Arc::new(RecordingAckRunner {
+                dispatches: Arc::new(Mutex::new(Vec::new())),
+                empty_ack: false,
+            }))
+            .is_none(),
+        "second worker spawn rejected while first worker is active"
+    );
+
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind 2");
+    let addr2 = listener2.local_addr().expect("addr 2");
+    let (stop2, stopped2) = tokio::sync::oneshot::channel::<()>();
+    let server2 = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener2,
+        reopened.clone(),
+        async {
+            let _ = stopped2.await;
+        },
+    ));
+    let channel2 = tonic::transport::Endpoint::from_shared(format!("http://{addr2}"))
+        .expect("endpoint 2")
+        .connect()
+        .await
+        .expect("connect 2");
+    let mut missions2 = MissionServiceClient::new(channel2.clone());
+    let mut tree2 = TreeServiceClient::new(channel2.clone());
+    let (outbound2, rx2) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);
+    let mut inbound2 = EventStreamServiceClient::new(channel2.clone())
+        .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx2))
+        .await
+        .expect("sync 2")
+        .into_inner();
+    outbound2
+        .send(v1::ClientFrame {
+            frame: Some(Out::Subscribe(v1::SubscribeRequest {
+                interest_id: "reclaimed-receipts".into(),
+                generation: 1,
+                target: Some(local()),
+                collection: "receipts".into(),
+                filter: String::new(),
+                after_cursor: Some(0),
+                stream_epoch: Some(reopened.stream_epoch().into()),
+            })),
+        })
+        .await
+        .expect("subscribe 2");
+    assert!(matches!(next(&mut inbound2).await, In::Ready(_)));
+
+    wait_for_completed_receipts(
+        &mut inbound2,
+        std::slice::from_ref(&reclaimed_steer.client_request_id),
+    )
+    .await;
+    let settled_reclaimed =
+        grpc_get_receipt(&mut missions2, &reclaimed_steer.client_request_id).await;
+    assert_eq!(phase(&settled_reclaimed), v1::ReceiptPhase::Completed);
+
+    let live_restart = tree2
+        .restart_agent(v1::RestartAgentRequest {
+            meta: meta(entity(ids::AGENT_CLIENT), 0),
+            context_policy: Some(v1::ContextPolicy::Fresh as i32),
+        })
+        .await
+        .expect("live restart")
+        .into_inner();
+    assert_eq!(phase(&live_restart), v1::ReceiptPhase::Accepted);
+    wait_for_completed_receipts(
+        &mut inbound2,
+        std::slice::from_ref(&live_restart.client_request_id),
+    )
+    .await;
+    let settled_live_restart =
+        grpc_get_receipt(&mut missions2, &live_restart.client_request_id).await;
+    assert_eq!(phase(&settled_live_restart), v1::ReceiptPhase::Completed);
+
+    let recorded = dispatches.lock().expect("lock").clone();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].claim_generation, 1);
+    assert_eq!(recorded[1].claim_generation, 2);
+    assert_eq!(recorded[2].claim_generation, 1);
+
+    drop(outbound2);
+    drop(inbound2);
+    let _ = stop2.send(());
+    server2.await.expect("join server 2").expect("serve 2 ok");
+    reopened.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), worker)
+        .await
+        .expect("worker exits promptly on shutdown")
+        .expect("worker task ok");
+
+    // Part 3: direct drain_agent_outbox holds exclusive ownership across overlapping direct drain & worker spawn.
+    let dir_excl = TestDir::new("grpc-direct-drain-exclusivity");
+    let excl = open_seeded(&dir_excl, clock());
+    let _excl_restart = excl
+        .submit(
+            &owner(),
+            v1::RestartAgentRequest {
+                meta: meta(entity(ids::AGENT_CLIENT), 0),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+            },
+        )
+        .await
+        .expect("submit restart for exclusivity");
+    struct BarrierRunner {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl AgentRunner for BarrierRunner {
+        fn dispatch(
+            &self,
+            intent: AgentDispatch,
+        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(DispatchAck::new(format!("barrier:{}", intent.intent_key)))
+            })
+        }
+        fn reconcile(
+            &self,
+            _intent_key: &str,
+        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
+        }
+    }
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let barrier_runner = Arc::new(BarrierRunner {
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+    let excl_bg = excl.clone();
+    let runner_bg = barrier_runner.clone();
+    let active_drain =
+        tokio::spawn(async move { excl_bg.drain_agent_outbox(runner_bg.as_ref()).await });
+    entered.notified().await;
+    // While active_drain is mid-dispatch, both a second direct drain and worker spawn are rejected.
+    let second_drain_err = excl
+        .drain_agent_outbox(barrier_runner.as_ref())
+        .await
+        .expect_err("overlapping direct drain must be rejected");
+    assert_eq!(second_drain_err.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        excl.spawn_agent_outbox_worker(barrier_runner.clone())
+            .is_none(),
+        "worker spawn must be rejected while direct drain holds ownership"
+    );
+    release.notify_one();
+    let active_report = active_drain.await.expect("join drain").expect("drain ok");
+    assert_eq!(active_report.settled, 1);
+    shutdown(excl);
+
+    // Part 4: shutdown before a newly spawned worker ever polls exits immediately without hanging.
+    let dir_early = TestDir::new("grpc-early-shutdown-worker");
+    let early = open_seeded(&dir_early, clock());
+    early.shutdown();
+    let early_worker = early
+        .spawn_agent_outbox_worker(Arc::new(RecordingAckRunner {
+            dispatches: Arc::new(Mutex::new(Vec::new())),
+            empty_ack: false,
+        }))
+        .expect("early shutdown worker spawns and exits");
+    tokio::time::timeout(Duration::from_secs(2), early_worker)
+        .await
+        .expect("worker spawned after shutdown exits immediately")
+        .expect("worker ok");
 }

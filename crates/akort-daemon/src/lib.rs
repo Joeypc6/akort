@@ -27,6 +27,8 @@ use std::sync::Arc;
 pub use akort_proto::v1;
 pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig};
 pub use error::DaemonError;
+pub use mission::{AgentRunner, DispatchAck, ReconcileOutcome};
+pub use server::{serve, serve_with_shutdown};
 pub use state::DaemonState;
 
 /// Owned, sendable future returned by adapter seams.
@@ -53,26 +55,4 @@ pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
         .add_service(EnvironmentServiceServer::from_arc(service.clone()))
         .add_service(SearchServiceServer::from_arc(service.clone()))
         .add_service(EventStreamServiceServer::from_arc(service))
-}
-
-/// Serves every service on an already-bound listener until the process ends.
-pub async fn serve(
-    listener: tokio::net::TcpListener,
-    daemon: Arc<AkortDaemon>,
-) -> Result<(), DaemonError> {
-    serve_with_shutdown(listener, daemon, std::future::pending()).await
-}
-
-/// Serves until `shutdown` resolves, then drains in-flight calls; refuses unapproved non-loopback plaintext.
-pub async fn serve_with_shutdown(
-    listener: tokio::net::TcpListener,
-    daemon: Arc<AkortDaemon>,
-    shutdown: impl Future<Output = ()> + Send,
-) -> Result<(), DaemonError> {
-    daemon.check_plaintext_listener(listener.local_addr()?)?;
-    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
-    router(daemon)
-        .serve_with_incoming_shutdown(incoming, shutdown)
-        .await?;
-    Ok(())
 }

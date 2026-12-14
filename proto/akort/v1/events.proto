@@ -6,6 +6,7 @@ import "akort/v1/common.proto";
 import "akort/v1/environment.proto";
 import "akort/v1/mission.proto";
 import "akort/v1/plan.proto";
+import "akort/v1/pr.proto";
 import "akort/v1/routing.proto";
 import "akort/v1/tree.proto";
 import "google/protobuf/timestamp.proto";
@@ -114,5 +115,9 @@ message Event {
     RecoveryLeadEntry recovery_lead = 17;
     Ref deleted = 18;
     Ref invalidated = 19;
+    Edge edge = 20;
+    QuotaWindow quota_window = 21;
+    ConnectionRoute connection_route = 22;
+    PullRequest pull_request = 23;
   }
 }

@@ -1,6 +1,7 @@
 //! Single-agent chat surface shared by inline Control Panel drill-in and detached agent pop-outs.
 
 mod input;
+pub(crate) use input::render_staged_handoff_pill;
 pub use input::{is_any_composer_focused, prune_unmounted_composers};
 
 use std::cmp::Ordering;
@@ -11,17 +12,19 @@ use akort_client::{QueueEdit, QueueEntry, StoreSnapshot};
 use chrono::DateTime;
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, Global, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
+    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WindowId, div,
+    px,
 };
 
 use crate::components;
 use crate::layout::LayoutRects;
 use crate::session::{
     AgentAction, AgentPresentation, AgentTarget, DesktopSession, OperationalStopKind, PanelTab,
-    operational_stop_kind,
+    ToastUndoAction, operational_stop_kind, resolve_agent_route_view,
 };
 use crate::theme::{self, AgentState};
 use crate::v1;
+use crate::views::shortcuts;
 
 const CONTENT_MAX_W: f32 = 760.0;
 const MESSAGE_AVATAR_SIZE: f32 = 28.0;
@@ -38,7 +41,140 @@ struct TranscriptWindowState {
 impl Global for TranscriptWindowState {}
 
 #[derive(Default)]
+struct HandoffDisclosureState {
+    overrides: HashMap<String, bool>,
+}
+
+impl Global for HandoffDisclosureState {}
+
+fn handoff_disclosure_expanded(key: &str, default_open: bool, cx: &App) -> bool {
+    cx.try_global::<HandoffDisclosureState>()
+        .and_then(|s| s.overrides.get(key).copied())
+        .unwrap_or(default_open)
+}
+
+fn toggle_handoff_disclosure(key: &str, default_open: bool, cx: &mut App) {
+    let current = handoff_disclosure_expanded(key, default_open, cx);
+    cx.default_global::<HandoffDisclosureState>()
+        .overrides
+        .insert(key.to_owned(), !current);
+}
+
+pub(crate) struct ThreadScrollEntry {
+    pub(crate) handle: ScrollHandle,
+    pub(crate) stick_to_bottom: bool,
+    pub(crate) last_item_count: usize,
+    pub(crate) unread_count: usize,
+}
+
+impl Default for ThreadScrollEntry {
+    fn default() -> Self {
+        Self {
+            handle: ScrollHandle::new(),
+            stick_to_bottom: true,
+            last_item_count: 0,
+            unread_count: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TranscriptScrollState {
+    entries: HashMap<String, ThreadScrollEntry>,
+}
+
+impl Global for TranscriptScrollState {}
+
+pub(crate) fn sync_transcript_scroll(
+    key: &str,
+    item_count: usize,
+    cx: &mut App,
+) -> (ScrollHandle, bool, usize) {
+    let state = cx.default_global::<TranscriptScrollState>();
+    let entry = state.entries.entry(key.to_owned()).or_default();
+    let max_h = f32::from(entry.handle.max_offset().y);
+    if max_h > 0.0 {
+        let offset_y = f32::from(entry.handle.offset().y);
+        let dist_from_bottom = (max_h + offset_y).max(0.0);
+        if dist_from_bottom <= 24.0 {
+            entry.stick_to_bottom = true;
+            entry.unread_count = 0;
+        } else if entry.last_item_count == item_count {
+            entry.stick_to_bottom = false;
+        }
+    }
+    if item_count > entry.last_item_count {
+        if entry.stick_to_bottom {
+            entry.handle.scroll_to_bottom();
+            entry.unread_count = 0;
+        } else {
+            entry.unread_count = entry
+                .unread_count
+                .saturating_add(item_count - entry.last_item_count);
+        }
+    }
+    entry.last_item_count = item_count;
+    (
+        entry.handle.clone(),
+        !entry.stick_to_bottom && max_h > 0.0,
+        entry.unread_count,
+    )
+}
+
+pub(crate) fn jump_transcript_to_bottom(key: &str, cx: &mut App) {
+    let state = cx.default_global::<TranscriptScrollState>();
+    let entry = state.entries.entry(key.to_owned()).or_default();
+    entry.stick_to_bottom = true;
+    entry.unread_count = 0;
+    entry.handle.scroll_to_bottom();
+}
+
+pub(crate) fn render_new_messages_pill(
+    scroll_key: &str,
+    unread_count: usize,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let label = if unread_count > 0 {
+        format!("{unread_count} new")
+    } else {
+        "New messages".to_owned()
+    };
+    let key = scroll_key.to_owned();
+    div()
+        .id(SharedString::from(format!("jump-bottom-{scroll_key}")))
+        .absolute()
+        .bottom(px(12.0))
+        .right(px(16.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded_full()
+        .bg(theme::MENU)
+        .border_1()
+        .border_color(theme::ACCENT.alpha(0.55))
+        .shadow_md()
+        .hover(|s| s.bg(theme::RAISED).border_color(theme::ACCENT))
+        .font_family(theme::FONT_SANS)
+        .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::INK)
+        .cursor_pointer()
+        .child(components::icon("arrow-down", 12.0, theme::ACCENT))
+        .child(label)
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            jump_transcript_to_bottom(&key, cx);
+            cx.notify();
+        }))
+        .into_any_element()
+}
+
+#[derive(Default)]
 struct TranscriptCacheState {
+    snapshot_revision: Option<u64>,
     snapshot_transcript: Option<Arc<BTreeMap<String, v1::TranscriptItem>>>,
     threads: HashMap<String, Arc<Vec<String>>>,
     #[cfg(test)]
@@ -225,6 +361,7 @@ fn cached_thread_transcript_keys(
         .as_ref()
         .is_some_and(|cached| Arc::ptr_eq(cached, &snapshot.transcript));
     if !same_snapshot {
+        state.snapshot_revision = Some(snapshot.revision);
         state.snapshot_transcript = Some(Arc::clone(&snapshot.transcript));
         state.threads.clear();
     }
@@ -256,6 +393,21 @@ pub fn render_agent_chat(
     session: &DesktopSession,
     target: &AgentTarget,
     presentation: AgentPresentation,
+    layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let window_id = match presentation {
+        AgentPresentation::Inline => session.main_window_id,
+        AgentPresentation::Detached => None,
+    };
+    render_agent_chat_for_window(session, target, presentation, window_id, layout, cx)
+}
+
+pub fn render_agent_chat_for_window(
+    session: &DesktopSession,
+    target: &AgentTarget,
+    presentation: AgentPresentation,
+    window_id: Option<WindowId>,
     layout: &LayoutRects,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
@@ -321,6 +473,7 @@ pub fn render_agent_chat(
     if !queue_entries.is_empty() {
         footer_inner = footer_inner.child(render_queue_strip(
             session,
+            target,
             &queue_entries,
             compact,
             bump,
@@ -336,6 +489,7 @@ pub fn render_agent_chat(
         session,
         target,
         presentation,
+        window_id,
         &title,
         layout,
         cx,
@@ -441,25 +595,37 @@ fn render_header(
     }
 
     if let Some(route) = route_pill {
+        let route_agent_id = target.agent_id.clone();
         left = left.child(
             div()
+                .id("agent-chat-header-route-pill")
                 .min_w_0()
                 .flex_shrink(1.0)
                 .overflow_hidden()
                 .flex()
                 .flex_row()
                 .items_center()
+                .gap(px(4.0))
                 .h(px(20.0))
                 .px(px(7.0))
                 .rounded(px(5.0))
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::hairline_rgba())
+                .hover(|s| s.border_color(theme::HOVER_EDGE))
+                .cursor_pointer()
+                .tooltip(components::tooltip_with_shortcut(
+                    "Switch model / Context handoff",
+                    shortcuts::chord("M"),
+                ))
                 .child(
                     components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, route)
                         .min_w_0()
                         .truncate(),
-                ),
+                )
+                .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                    s.open_route_picker_for(Some(route_agent_id.clone()), cx);
+                })),
         );
     }
 
@@ -658,14 +824,18 @@ fn render_transcript(
         }
     }
 
-    div()
+    let scroll_key = format!("agent-chat:{}", target.thread_id);
+    let (scroll_handle, show_jump_pill, unread_count) =
+        sync_transcript_scroll(&scroll_key, item_keys.len(), cx);
+
+    let scroll_view = div()
         .id("agent-chat-transcript")
-        .flex_1()
+        .size_full()
         .min_h_0()
         .min_w_0()
-        .w_full()
         .overflow_hidden()
         .overflow_y_scroll()
+        .track_scroll(&scroll_handle)
         .bg(theme::BG)
         .child(
             div()
@@ -677,8 +847,27 @@ fn render_transcript(
                 .px(px(pad_x))
                 .py(px(pad_y))
                 .child(column),
-        )
-        .into_any_element()
+        );
+
+    let mut wrapper = div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .overflow_hidden()
+        .child(scroll_view);
+
+    if show_jump_pill {
+        wrapper = wrapper.child(render_new_messages_pill(
+            &scroll_key,
+            unread_count,
+            bump,
+            cx,
+        ));
+    }
+
+    wrapper.into_any_element()
 }
 
 fn render_transcript_item(
@@ -691,6 +880,12 @@ fn render_transcript_item(
     cx: &mut Context<DesktopSession>,
 ) -> Option<AnyElement> {
     let time = format_timestamp(item.occurred_at.as_ref().map(|t| (t.seconds, t.nanos)));
+    let item_key = item
+        .r#ref
+        .as_ref()
+        .map(|r| r.id.as_str())
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format!("{}-{idx}", target.thread_id), str::to_owned);
     match item.body.as_ref()? {
         v1::transcript_item::Body::Text(seg) => {
             Some(render_text_item(session, target, agent, seg, &time, bump))
@@ -706,18 +901,60 @@ fn render_transcript_item(
         v1::transcript_item::Body::Evidence(evidence_ref) => {
             Some(render_evidence_item(evidence_ref, &time, bump))
         }
+        v1::transcript_item::Body::Handoff(notice) => Some(render_handoff_divider(
+            session,
+            &target.agent_id,
+            &item_key,
+            notice,
+            &time,
+            bump,
+            cx,
+        )),
     }
 }
 
-enum AuthorIdentity<'a> {
+pub(crate) enum AuthorIdentity<'a> {
     Owner,
     Coordinator(&'a str),
     Agent { role_key: &'a str, title: &'a str },
+    System(&'a str),
+}
+
+pub(crate) fn resolve_text_author<'a>(
+    session: &'a DesktopSession,
+    target: Option<&'a AgentTarget>,
+    current_agent: Option<&'a v1::Agent>,
+    seg: &'a v1::TextSegment,
+) -> AuthorIdentity<'a> {
+    let label = seg.author_label.as_deref().filter(|s| !s.is_empty());
+    match seg
+        .author_role
+        .and_then(|raw| v1::TranscriptSpeakerRole::try_from(raw).ok())
+    {
+        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner) => AuthorIdentity::Owner,
+        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerCoordinator) => {
+            AuthorIdentity::Coordinator(label.unwrap_or("Coordinator"))
+        }
+        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent) => {
+            let author_agent = session.agent(&seg.author_id).or(current_agent);
+            AuthorIdentity::Agent {
+                role_key: author_agent.map_or("worker", |a| a.role_key.as_str()),
+                title: label
+                    .or_else(|| author_agent.map(|a| a.title.as_str()))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Agent"),
+            }
+        }
+        Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem) => {
+            AuthorIdentity::System(label.unwrap_or("System"))
+        }
+        None => classify_author(session, target, current_agent, &seg.author_id),
+    }
 }
 
 fn classify_author<'a>(
     session: &'a DesktopSession,
-    target: &'a AgentTarget,
+    target: Option<&'a AgentTarget>,
     current_agent: Option<&'a v1::Agent>,
     author_id: &'a str,
 ) -> AuthorIdentity<'a> {
@@ -726,6 +963,9 @@ fn classify_author<'a>(
         || (!principal.is_empty() && author_id == principal)
     {
         return AuthorIdentity::Owner;
+    }
+    if author_id == "system" {
+        return AuthorIdentity::System("System");
     }
     if let Some(author_agent) = session.agent(author_id) {
         if matches!(author_agent.role_key.as_str(), "coordinator" | "root") {
@@ -749,10 +989,13 @@ fn classify_author<'a>(
     {
         return AuthorIdentity::Coordinator("Coordinator");
     }
-    if author_id.is_empty() || author_id == target.agent_id {
+    if author_id.is_empty() || target.is_some_and(|t| author_id == t.agent_id) {
         return AuthorIdentity::Agent {
             role_key: current_agent.map_or("worker", |a| a.role_key.as_str()),
-            title: current_agent.map_or(target.agent_id.as_str(), |a| a.title.as_str()),
+            title: current_agent
+                .map(|a| a.title.as_str())
+                .or_else(|| target.map(|t| t.agent_id.as_str()))
+                .unwrap_or("Agent"),
         };
     }
     AuthorIdentity::Owner
@@ -766,7 +1009,7 @@ fn render_text_item(
     time: &str,
     bump: f32,
 ) -> AnyElement {
-    let identity = classify_author(session, target, current_agent, &seg.author_id);
+    let identity = resolve_text_author(session, Some(target), current_agent, seg);
     let (avatar, author_name, author_color, body_color) = match identity {
         AuthorIdentity::Owner => (
             div()
@@ -823,6 +1066,22 @@ fn render_text_item(
             title.to_owned(),
             theme::INK,
             theme::BODY,
+        ),
+        AuthorIdentity::System(name) => (
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(MESSAGE_AVATAR_SIZE))
+                .rounded(px(7.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::hairline_rgba())
+                .child(components::icon("info", 13.0, theme::MUTED)),
+            name.to_owned(),
+            theme::MUTED,
+            theme::MUTED,
         ),
     };
 
@@ -930,7 +1189,7 @@ fn tool_outcome_badge(
     }
 }
 
-fn render_tool_item(tool: &v1::ToolSummary, time: &str, bump: f32) -> AnyElement {
+pub(crate) fn render_tool_item(tool: &v1::ToolSummary, time: &str, bump: f32) -> AnyElement {
     let icon_name = tool_icon_name(&tool.tool_key);
     let (status_icon, status_label, status_color, status_bg) = tool_outcome_badge(tool.outcome);
     let summary = if tool.summary.is_empty() {
@@ -1135,7 +1394,7 @@ fn render_spawn_item(
         .into_any_element()
 }
 
-fn render_approval_item(
+pub(crate) fn render_approval_item(
     session: &DesktopSession,
     notice: &v1::ApprovalNotice,
     time: &str,
@@ -1227,7 +1486,7 @@ fn render_approval_item(
         .into_any_element()
 }
 
-fn render_marker_item(notice: &v1::MarkerNotice, bump: f32) -> AnyElement {
+pub(crate) fn render_marker_item(notice: &v1::MarkerNotice, bump: f32) -> AnyElement {
     let label = if notice.label.is_empty() {
         notice.marker_id.clone()
     } else {
@@ -1251,7 +1510,7 @@ fn render_marker_item(notice: &v1::MarkerNotice, bump: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn render_evidence_item(evidence_ref: &v1::Ref, time: &str, bump: f32) -> AnyElement {
+pub(crate) fn render_evidence_item(evidence_ref: &v1::Ref, time: &str, bump: f32) -> AnyElement {
     let label = if evidence_ref.kind.is_empty() {
         evidence_ref.id.clone()
     } else if evidence_ref.id.is_empty() {
@@ -1308,8 +1567,446 @@ fn render_evidence_item(evidence_ref: &v1::Ref, time: &str, bump: f32) -> AnyEle
     row.into_any_element()
 }
 
+pub(crate) fn handoff_reason_label(reason: Option<i32>) -> &'static str {
+    match reason.and_then(|raw| v1::HandoffReason::try_from(raw).ok()) {
+        Some(v1::HandoffReason::Manual) => "Manual",
+        Some(v1::HandoffReason::Quota) => "Auto · quota",
+        Some(v1::HandoffReason::Outage) => "Auto · outage",
+        Some(v1::HandoffReason::Failback) => "Switch back",
+        None => "Manual",
+    }
+}
+
+pub(crate) fn handoff_cache_impact_label(impact: Option<i32>) -> &'static str {
+    match impact.and_then(|raw| v1::CacheImpact::try_from(raw).ok()) {
+        Some(v1::CacheImpact::Warm) => "Warm cache preserved",
+        Some(v1::CacheImpact::Partial) => "Partial cache rebuild",
+        Some(v1::CacheImpact::Cold) => "Prompt cache rebuilt on new provider",
+        None => "Prompt cache impact unavailable",
+    }
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000 {
+        format!("{:.1}k tok", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens} tok")
+    }
+}
+
+pub(crate) fn format_handoff_carried_line(notice: &v1::HandoffNotice) -> String {
+    let policy = notice
+        .context_policy
+        .and_then(|raw| v1::ContextPolicy::try_from(raw).ok())
+        .unwrap_or(v1::ContextPolicy::Compact);
+    match policy {
+        v1::ContextPolicy::Keep => match notice.summary_stats.as_ref() {
+            Some(stats) if stats.tokens_after > 0 => format!(
+                "Full context · {} retained",
+                format_compact_tokens(stats.tokens_after)
+            ),
+            _ => "Full context requested".to_owned(),
+        },
+        v1::ContextPolicy::Compact => match notice.summary_stats.as_ref() {
+            Some(stats) if stats.turns_compacted > 0 && stats.tokens_before > 0 => {
+                let unit = if stats.turns_compacted == 1 {
+                    "turn"
+                } else {
+                    "turns"
+                };
+                format!(
+                    "Smart summary · {} {unit} compacted · {} → {}",
+                    stats.turns_compacted,
+                    format_compact_tokens(stats.tokens_before),
+                    format_compact_tokens(stats.tokens_after),
+                )
+            }
+            Some(stats) if stats.turns_compacted > 0 => {
+                let unit = if stats.turns_compacted == 1 {
+                    "turn"
+                } else {
+                    "turns"
+                };
+                format!("Smart summary · {} {unit} compacted", stats.turns_compacted)
+            }
+            Some(stats) if stats.tokens_after > 0 => format!(
+                "Smart summary · {} retained",
+                format_compact_tokens(stats.tokens_after)
+            ),
+            _ => "Smart summary requested".to_owned(),
+        },
+        v1::ContextPolicy::Fresh => match notice.summary_stats.as_ref() {
+            Some(_) => "Fresh start · clean context".to_owned(),
+            None => "Fresh start requested".to_owned(),
+        },
+    }
+}
+
+fn handoff_model_label(
+    snapshot: &StoreSnapshot,
+    route: Option<&v1::RouteTarget>,
+) -> Option<String> {
+    route.and_then(|r| {
+        let model_id = format!("{}/{}", r.harness_key, r.model_key);
+        snapshot
+            .models
+            .get(&model_id)
+            .or_else(|| {
+                snapshot
+                    .models
+                    .values()
+                    .find(|m| m.harness_key == r.harness_key && m.model_key == r.model_key)
+            })
+            .map(|m| m.label.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!r.model_key.is_empty()).then(|| model_display(&r.model_key)))
+            .or_else(|| (!r.harness_key.is_empty()).then(|| harness_display(&r.harness_key)))
+    })
+}
+
+fn handoff_account_label(snapshot: &StoreSnapshot, account_key: &str) -> Option<String> {
+    if account_key.is_empty() {
+        return None;
+    }
+    Some(
+        snapshot
+            .accounts
+            .get(account_key)
+            .map(|a| a.label.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| account_key.to_owned()),
+    )
+}
+
+fn short_handoff_model_label(label: &str) -> String {
+    let trimmed = label
+        .strip_prefix("Codex · ")
+        .or_else(|| label.strip_prefix("Claude "))
+        .unwrap_or(label)
+        .trim();
+    match trimmed {
+        "Qwen4-35B-A3B" => "Qwen4-35B".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn format_handoff_endpoint(
+    snapshot: &StoreSnapshot,
+    route: Option<&v1::RouteTarget>,
+    account_key: &str,
+) -> String {
+    let model = handoff_model_label(snapshot, route);
+    let account = handoff_account_label(snapshot, account_key);
+    match (model, account) {
+        (Some(m), Some(a)) => format!("{m} ({a})"),
+        (Some(m), None) => m,
+        (None, Some(a)) => a,
+        (None, None) => "Default route".to_owned(),
+    }
+}
+
+pub(crate) fn format_handoff_route_detail(
+    snapshot: &StoreSnapshot,
+    notice: &v1::HandoffNotice,
+    time: &str,
+) -> String {
+    let from = format_handoff_endpoint(
+        snapshot,
+        notice.from_route.as_ref(),
+        &notice.from_account_key,
+    );
+    let to = format_handoff_endpoint(snapshot, notice.to_route.as_ref(), &notice.to_account_key);
+    let reason = handoff_reason_label(notice.reason);
+    if time.is_empty() {
+        format!("{from} → {to} · {reason}")
+    } else {
+        format!("{from} → {to} · {reason} · {time}")
+    }
+}
+
+pub(crate) fn format_handoff_headline(
+    snapshot: &StoreSnapshot,
+    notice: &v1::HandoffNotice,
+    time: &str,
+) -> String {
+    format!(
+        "Context handoff · {}",
+        format_handoff_route_detail(snapshot, notice, time)
+    )
+}
+
+pub(crate) fn format_handoff_concise_headline(
+    snapshot: &StoreSnapshot,
+    notice: &v1::HandoffNotice,
+) -> String {
+    let same_model = match (notice.from_route.as_ref(), notice.to_route.as_ref()) {
+        (Some(from), Some(to)) if !from.model_key.is_empty() && !to.model_key.is_empty() => {
+            from.model_key == to.model_key && from.harness_key == to.harness_key
+        }
+        _ => false,
+    };
+    let from_account = handoff_account_label(snapshot, &notice.from_account_key);
+    let to_account = handoff_account_label(snapshot, &notice.to_account_key);
+    if same_model
+        && let (Some(from_acc), Some(to_acc)) = (from_account.as_deref(), to_account.as_deref())
+        && from_acc != to_acc
+    {
+        return format!("Context handoff · {from_acc} → {to_acc}");
+    }
+    let from_model = handoff_model_label(snapshot, notice.from_route.as_ref())
+        .map(|label| short_handoff_model_label(&label));
+    let to_model = handoff_model_label(snapshot, notice.to_route.as_ref())
+        .map(|label| short_handoff_model_label(&label));
+    let from = from_model
+        .or(from_account)
+        .unwrap_or_else(|| "Default".to_owned());
+    let to = to_model
+        .or(to_account)
+        .unwrap_or_else(|| "Default".to_owned());
+    format!("Context handoff · {from} → {to}")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_handoff_divider(
+    session: &DesktopSession,
+    agent_id: &str,
+    item_key: &str,
+    notice: &v1::HandoffNotice,
+    time: &str,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_handoff_divider_inner(session, agent_id, item_key, notice, time, bump, false, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_handoff_divider_concise(
+    session: &DesktopSession,
+    agent_id: &str,
+    item_key: &str,
+    notice: &v1::HandoffNotice,
+    time: &str,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    render_handoff_divider_inner(session, agent_id, item_key, notice, time, bump, true, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_handoff_divider_inner(
+    session: &DesktopSession,
+    agent_id: &str,
+    item_key: &str,
+    notice: &v1::HandoffNotice,
+    time: &str,
+    bump: f32,
+    concise: bool,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let headline = if concise {
+        format_handoff_concise_headline(&session.snapshot, notice)
+    } else {
+        format_handoff_headline(&session.snapshot, notice, time)
+    };
+    let default_open = session.route_picker_open;
+    let expanded = handoff_disclosure_expanded(item_key, default_open, cx);
+    let route_view = resolve_agent_route_view(&session.snapshot, agent_id);
+    let is_failback = notice.reason == Some(v1::HandoffReason::Failback as i32);
+    let show_switch_back = route_view.can_switch_back && !is_failback;
+
+    let toggle_key = item_key.to_owned();
+    let failback_agent = agent_id.to_owned();
+
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .gap(px(6.0))
+        .py(px(2.0))
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_none()
+                .h(px(1.0))
+                .bg(theme::hairline_rgba()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .overflow_hidden()
+                .child(components::icon("arrow-left-right", 12.0, theme::ACCENT))
+                .child(
+                    components::text(theme::size::CHROME_SMALL + bump, theme::MUTED, headline)
+                        .min_w_0()
+                        .truncate(),
+                ),
+        )
+        .child(
+            div()
+                .w(px(14.0))
+                .flex_none()
+                .h(px(1.0))
+                .bg(theme::hairline_rgba()),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("handoff-details-{item_key}")))
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(3.0))
+                .h(px(20.0))
+                .px(px(6.0))
+                .rounded(px(5.0))
+                .bg(theme::PANEL)
+                .border_1()
+                .border_color(theme::hairline_rgba())
+                .hover(|s| {
+                    s.bg(theme::RAISED)
+                        .border_color(theme::HOVER_EDGE)
+                        .text_color(theme::INK)
+                })
+                .font_family(theme::FONT_SANS)
+                .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                .text_color(theme::MUTED)
+                .cursor_pointer()
+                .child("Details")
+                .child(components::icon(
+                    if expanded {
+                        "chevron-down"
+                    } else {
+                        "chevron-right"
+                    },
+                    11.0,
+                    theme::TERTIARY,
+                ))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    toggle_handoff_disclosure(&toggle_key, default_open, cx);
+                    cx.notify();
+                })),
+        );
+
+    if show_switch_back {
+        row = row.child(
+            components::secondary_button(
+                SharedString::from(format!("handoff-switch-back-{item_key}")),
+                "Switch back",
+            )
+            .h(px(20.0))
+            .px(px(7.0))
+            .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                s.failback_agent(&failback_agent, cx);
+            })),
+        );
+    }
+
+    if !expanded {
+        return row.into_any_element();
+    }
+
+    let carried = format_handoff_carried_line(notice);
+    let cache_impact = handoff_cache_impact_label(notice.cache_impact);
+
+    let mut details_card = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .gap(px(3.0))
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(7.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::hairline_rgba());
+
+    if concise {
+        let route_detail = format_handoff_route_detail(&session.snapshot, notice, time);
+        details_card = details_card.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(
+                    components::text(theme::size::TRAY_LABEL + bump, theme::TERTIARY, "Route:")
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_none(),
+                )
+                .child(
+                    components::text(theme::size::TRAY_LABEL + bump, theme::BODY, route_detail)
+                        .min_w_0()
+                        .truncate(),
+                ),
+        );
+    }
+
+    details_card = details_card
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(
+                    components::text(theme::size::TRAY_LABEL + bump, theme::TERTIARY, "Carried:")
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_none(),
+                )
+                .child(
+                    components::text(theme::size::TRAY_LABEL + bump, theme::BODY, carried)
+                        .min_w_0()
+                        .truncate(),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .min_w_0()
+                .child(
+                    components::text(
+                        theme::size::TRAY_LABEL + bump,
+                        theme::TERTIARY,
+                        "Cache impact:",
+                    )
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex_none(),
+                )
+                .child(
+                    components::text(theme::size::TRAY_LABEL + bump, theme::MUTED, cache_impact)
+                        .min_w_0()
+                        .truncate(),
+                ),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .gap(px(4.0))
+        .child(row)
+        .child(details_card)
+        .into_any_element()
+}
+
 fn render_queue_strip(
     session: &DesktopSession,
+    target: &AgentTarget,
     entries: &[QueueEntry],
     compact: bool,
     bump: f32,
@@ -1421,9 +2118,16 @@ fn render_queue_strip(
             let next_held = !entry.held;
             let hold_store = session.store.clone();
             let hold_rt = session.rt.clone();
+            let steer_target = target.clone();
+            let steer_item_id = entry.item_id.clone();
             let rm_id = entry.item_id.clone();
             let rm_store = session.store.clone();
             let rm_rt = session.rt.clone();
+            let rm_thread_id = target.thread_id.clone();
+            let rm_text = entry
+                .text
+                .clone()
+                .unwrap_or_else(|| format!("Queued prompt #{}", idx + 1));
 
             row = row.child(
                 div()
@@ -1449,6 +2153,20 @@ fn render_queue_strip(
                         )),
                     )
                     .child(
+                        components::secondary_button(
+                            SharedString::from(format!("agent-chat-q-steer-{idx}")),
+                            "Steer now",
+                        )
+                        .h(px(20.0))
+                        .px(px(6.0))
+                        .text_size(theme::type_px(theme::size::TRAY_LABEL, bump))
+                        .on_click(cx.listener(
+                            move |s, _: &ClickEvent, _, cx| {
+                                s.steer_queue_item(&steer_target, &steer_item_id, cx);
+                            },
+                        )),
+                    )
+                    .child(
                         div()
                             .id(SharedString::from(format!("agent-chat-q-rm-{idx}")))
                             .flex_none()
@@ -1463,9 +2181,18 @@ fn render_queue_strip(
                             .hover(|s| s.border_color(theme::DANGER))
                             .cursor_pointer()
                             .child(components::icon("x", 11.0, theme::MUTED))
-                            .on_click(cx.listener(move |_, _: &ClickEvent, _, _| {
+                            .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                                 let rpc = rm_store.edit_queue(&rm_id, QueueEdit::Remove);
                                 rm_rt.spawn(rpc);
+                                s.push_undo_toast(
+                                    "Removed queued prompt",
+                                    "Undo",
+                                    ToastUndoAction::RestoreQueueItem {
+                                        thread_id: rm_thread_id.clone(),
+                                        text: rm_text.clone(),
+                                    },
+                                    cx,
+                                );
                             })),
                     ),
             );
@@ -1699,7 +2426,7 @@ fn harness_display(key: &str) -> String {
     }
 }
 
-fn format_timestamp(ts: Option<(i64, i32)>) -> String {
+pub(crate) fn format_timestamp(ts: Option<(i64, i32)>) -> String {
     let Some((seconds, nanos)) = ts else {
         return String::new();
     };
@@ -1711,13 +2438,10 @@ fn format_timestamp(ts: Option<(i64, i32)>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AssetSource, Keystroke, Modifiers};
+    use gpui::AssetSource;
 
     use super::*;
-    use crate::views::agent_chat::input::{
-        ComposerKeyOutcome, apply_composer_key, clamp_cursor, focus_handle_for_test,
-        is_global_shortcut, is_paste_shortcut, paste_at_cursor, tracked_composer_count_for_test,
-    };
+    use crate::views::agent_chat::input::{focus_handle_for_test, tracked_composer_count_for_test};
 
     fn make_item(
         id: &str,
@@ -1776,6 +2500,7 @@ mod tests {
                     author_id: "agent-map-view".to_owned(),
                     text: "Third message".to_owned(),
                     continuation_ref: None,
+                    ..Default::default()
                 }),
             ),
         );
@@ -1789,6 +2514,7 @@ mod tests {
                     author_id: "agent-coordinator".to_owned(),
                     text: "First prompt".to_owned(),
                     continuation_ref: None,
+                    ..Default::default()
                 }),
             ),
         );
@@ -1816,6 +2542,7 @@ mod tests {
                     author_id: "agent-events".to_owned(),
                     text: "Unrelated thread".to_owned(),
                     continuation_ref: None,
+                    ..Default::default()
                 }),
             ),
         );
@@ -1918,7 +2645,7 @@ mod tests {
         use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
         use gpui::AppContext as _;
 
-        use crate::session::{DensityMode, bootstrap_store};
+        use crate::session::bootstrap_store;
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
         let (store, shadow, mission_id) = rt.block_on(async {
@@ -1932,17 +2659,8 @@ mod tests {
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
             (store, connected.shadow, mission_id)
         });
-        let session = cx.new(|cx| {
-            DesktopSession::new(
-                rt,
-                store,
-                shadow,
-                "shadow",
-                mission_id,
-                DensityMode::Dense,
-                cx,
-            )
-        });
+        let session =
+            cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
 
         session.update(cx, |s, _| {
             let raw = stop_spec(s.agent(AGENT_PR_WATCH));
@@ -1994,6 +2712,7 @@ mod tests {
                     author_id: "agent-a".to_owned(),
                     text: "Second".to_owned(),
                     continuation_ref: None,
+                    ..Default::default()
                 }),
             ),
         );
@@ -2007,6 +2726,7 @@ mod tests {
                     author_id: "owner".to_owned(),
                     text: "First".to_owned(),
                     continuation_ref: None,
+                    ..Default::default()
                 }),
             ),
         );
@@ -2039,6 +2759,7 @@ mod tests {
                         author_id: "agent-a".to_owned(),
                         text: "Third".to_owned(),
                         continuation_ref: None,
+                        ..Default::default()
                     }),
                 ),
             );
@@ -2063,134 +2784,196 @@ mod tests {
     }
 
     #[test]
-    fn composer_never_swallows_global_shortcuts_and_supports_cursor_editing_and_paste() {
-        let bubble_cases = [
-            ("k", Modifiers::control()),
-            ("k", Modifiers::command()),
-            ("b", Modifiers::control()),
-            ("b", Modifiers::command()),
-            ("1", Modifiers::control()),
-            ("6", Modifiers::command()),
-            ("w", Modifiers::command()),
-            ("escape", Modifiers::none()),
-        ];
-        for (key, modifiers) in bubble_cases {
-            let ks = Keystroke {
-                modifiers,
-                key: key.to_owned(),
-                key_char: None,
-            };
-            assert!(is_global_shortcut(&ks));
-            assert!(!is_paste_shortcut(&ks));
-            assert_eq!(
-                apply_composer_key("draft", 2, &ks, false),
-                ComposerKeyOutcome::Bubble
-            );
-        }
-
-        let key = |k: &str| Keystroke {
-            modifiers: Modifiers::none(),
-            key: k.to_owned(),
-            key_char: None,
+    fn handoff_divider_formats_headline_carried_stats_and_cache_impact() {
+        let mut models = BTreeMap::new();
+        models.insert(
+            "codex/gpt-5".to_owned(),
+            v1::Model {
+                harness_key: "codex".to_owned(),
+                model_key: "gpt-5".to_owned(),
+                label: "Codex · GPT-5".to_owned(),
+                ..Default::default()
+            },
+        );
+        let mut accounts = BTreeMap::new();
+        accounts.insert(
+            "codex-studio".to_owned(),
+            v1::Account {
+                harness_key: "codex".to_owned(),
+                label: "Studio".to_owned(),
+                ..Default::default()
+            },
+        );
+        accounts.insert(
+            "codex-north".to_owned(),
+            v1::Account {
+                harness_key: "codex".to_owned(),
+                label: "North".to_owned(),
+                ..Default::default()
+            },
+        );
+        let snapshot = StoreSnapshot {
+            models: Arc::new(models),
+            accounts: Arc::new(accounts),
+            ..StoreSnapshot::default()
         };
-        let ch = |c: &str| Keystroke {
-            modifiers: Modifiers::none(),
-            key: c.to_owned(),
-            key_char: Some(c.to_owned()),
+        let notice = v1::HandoffNotice {
+            from_route: Some(v1::RouteTarget {
+                harness_key: "codex".to_owned(),
+                model_key: "gpt-5".to_owned(),
+                ..Default::default()
+            }),
+            to_route: Some(v1::RouteTarget {
+                harness_key: "codex".to_owned(),
+                model_key: "gpt-5".to_owned(),
+                ..Default::default()
+            }),
+            reason: Some(v1::HandoffReason::Quota as i32),
+            summary_stats: Some(v1::HandoffSummaryStats {
+                turns_compacted: 12,
+                tokens_before: 18_400,
+                tokens_after: 6_100,
+                files_touched: 3,
+            }),
+            cache_impact: Some(v1::CacheImpact::Cold as i32),
+            from_account_key: "codex-studio".to_owned(),
+            to_account_key: "codex-north".to_owned(),
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            pin_generation: 2,
         };
 
         assert_eq!(
-            apply_composer_key("hi", 2, &ch("a"), false),
-            ComposerKeyOutcome::UpdateDraft {
-                text: "hia".to_owned(),
-                cursor: 3,
-            }
+            format_handoff_headline(&snapshot, &notice, "10:42"),
+            "Context handoff · Codex · GPT-5 (Studio) → Codex · GPT-5 (North) · Auto · quota · 10:42"
         );
         assert_eq!(
-            apply_composer_key("hia", 3, &key("left"), false),
-            ComposerKeyOutcome::MoveCursor(2)
+            format_handoff_concise_headline(&snapshot, &notice),
+            "Context handoff · Studio → North"
         );
         assert_eq!(
-            apply_composer_key("hia", 2, &ch("!"), false),
-            ComposerKeyOutcome::UpdateDraft {
-                text: "hi!a".to_owned(),
-                cursor: 3,
-            }
+            format_handoff_route_detail(&snapshot, &notice, "10:42"),
+            "Codex · GPT-5 (Studio) → Codex · GPT-5 (North) · Auto · quota · 10:42"
         );
         assert_eq!(
-            apply_composer_key("hi!a", 3, &key("home"), false),
-            ComposerKeyOutcome::MoveCursor(0)
+            format_handoff_carried_line(&notice),
+            "Smart summary · 12 turns compacted · 18.4k tok → 6.1k tok"
         );
         assert_eq!(
-            apply_composer_key("hi!a", 0, &key("delete"), false),
-            ComposerKeyOutcome::UpdateDraft {
-                text: "i!a".to_owned(),
-                cursor: 0,
-            }
+            handoff_cache_impact_label(notice.cache_impact),
+            "Prompt cache rebuilt on new provider"
         );
         assert_eq!(
-            apply_composer_key("i!a", 0, &key("right"), false),
-            ComposerKeyOutcome::MoveCursor(1)
+            handoff_cache_impact_label(Some(v1::CacheImpact::Warm as i32)),
+            "Warm cache preserved"
         );
         assert_eq!(
-            apply_composer_key("i!a", 1, &key("end"), false),
-            ComposerKeyOutcome::MoveCursor(3)
-        );
-        assert_eq!(
-            apply_composer_key("i!a", 3, &key("backspace"), false),
-            ComposerKeyOutcome::UpdateDraft {
-                text: "i!".to_owned(),
-                cursor: 2,
-            }
-        );
-        assert_eq!(
-            apply_composer_key("i!", 0, &key("backspace"), false),
-            ComposerKeyOutcome::MoveCursor(0)
-        );
-        assert_eq!(
-            apply_composer_key("i!", 2, &key("delete"), false),
-            ComposerKeyOutcome::MoveCursor(2)
+            handoff_cache_impact_label(Some(v1::CacheImpact::Partial as i32)),
+            "Partial cache rebuild"
         );
 
+        let keep_with_stale_compacted = v1::HandoffNotice {
+            context_policy: Some(v1::ContextPolicy::Keep as i32),
+            summary_stats: Some(v1::HandoffSummaryStats {
+                turns_compacted: 2,
+                tokens_before: 1_840,
+                tokens_after: 1_840,
+                files_touched: 1,
+            }),
+            ..notice.clone()
+        };
         assert_eq!(
-            apply_composer_key("aé!", 3, &key("left"), false),
-            ComposerKeyOutcome::MoveCursor(1)
-        );
-        assert_eq!(
-            apply_composer_key("aé!", 1, &key("delete"), false),
-            ComposerKeyOutcome::UpdateDraft {
-                text: "a!".to_owned(),
-                cursor: 1,
-            }
-        );
-        assert_eq!(clamp_cursor("aé", 2), 1);
-        assert_eq!(clamp_cursor("aé", 99), 3);
-
-        for modifiers in [Modifiers::control(), Modifiers::command()] {
-            let paste_ks = Keystroke {
-                modifiers,
-                key: "v".to_owned(),
-                key_char: None,
-            };
-            assert!(is_paste_shortcut(&paste_ks));
-            assert!(!is_global_shortcut(&paste_ks));
-            assert_eq!(
-                apply_composer_key("hello world", 5, &paste_ks, false),
-                ComposerKeyOutcome::Paste
-            );
-        }
-        assert_eq!(
-            paste_at_cursor("hello world", 5, " brave\r\n\x07new"),
-            ("hello brave\nnew world".to_owned(), 15)
+            format_handoff_carried_line(&keep_with_stale_compacted),
+            "Full context · 1.8k tok retained"
         );
 
+        let keep_zero = v1::HandoffNotice {
+            context_policy: Some(v1::ContextPolicy::Keep as i32),
+            summary_stats: Some(v1::HandoffSummaryStats::default()),
+            ..notice.clone()
+        };
         assert_eq!(
-            apply_composer_key("check logs", 10, &key("enter"), false),
-            ComposerKeyOutcome::SubmitQueue
+            format_handoff_carried_line(&keep_zero),
+            "Full context requested"
+        );
+        let keep_none = v1::HandoffNotice {
+            context_policy: Some(v1::ContextPolicy::Keep as i32),
+            summary_stats: None,
+            ..notice.clone()
+        };
+        assert_eq!(
+            format_handoff_carried_line(&keep_none),
+            "Full context requested"
+        );
+
+        let compact_without_counts = v1::HandoffNotice {
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            summary_stats: Some(v1::HandoffSummaryStats::default()),
+            ..notice.clone()
+        };
+        assert_eq!(
+            format_handoff_carried_line(&compact_without_counts),
+            "Smart summary requested"
+        );
+        let compact_none_stats = v1::HandoffNotice {
+            context_policy: Some(v1::ContextPolicy::Compact as i32),
+            summary_stats: None,
+            ..notice.clone()
+        };
+        assert_eq!(
+            format_handoff_carried_line(&compact_none_stats),
+            "Smart summary requested"
+        );
+
+        let fresh = v1::HandoffNotice {
+            context_policy: Some(v1::ContextPolicy::Fresh as i32),
+            ..notice.clone()
+        };
+        assert_eq!(
+            format_handoff_carried_line(&fresh),
+            "Fresh start · clean context"
+        );
+        let fresh_none_stats = v1::HandoffNotice {
+            context_policy: Some(v1::ContextPolicy::Fresh as i32),
+            summary_stats: None,
+            ..notice.clone()
+        };
+        assert_eq!(
+            format_handoff_carried_line(&fresh_none_stats),
+            "Fresh start requested"
+        );
+
+        let staged = crate::session::StagedHandoff {
+            target_route: v1::RouteTarget::default(),
+            account_key: String::new(),
+            display_label: "Claude Opus · Max".to_owned(),
+            context_mode: crate::session::HandoffContextMode::SmartSummary,
+            timing: crate::session::HandoffTiming::AfterCurrentTurn,
+        };
+        assert_eq!(
+            input::format_staged_handoff_pill_summary(&staged, false),
+            "Next message → Claude Opus · Max · Smart summary"
         );
         assert_eq!(
-            apply_composer_key("check logs", 10, &key("enter"), true),
-            ComposerKeyOutcome::SubmitSteer
+            input::format_staged_handoff_pill_summary(&staged, true),
+            "Queued for next turn → Claude Opus · Max · Smart summary"
+        );
+
+        let cross_model = v1::HandoffNotice {
+            from_route: Some(v1::RouteTarget {
+                harness_key: "claude".to_owned(),
+                model_key: "claude-opus".to_owned(),
+                ..Default::default()
+            }),
+            to_route: Some(v1::RouteTarget {
+                harness_key: "codex".to_owned(),
+                model_key: "gpt-5".to_owned(),
+                ..Default::default()
+            }),
+            ..notice
+        };
+        assert_eq!(
+            format_handoff_concise_headline(&snapshot, &cross_model),
+            "Context handoff · Opus → GPT-5"
         );
     }
 
@@ -2283,7 +3066,7 @@ mod tests {
         use gpui::{AppContext as _, ClipboardItem, size};
 
         use crate::RootView;
-        use crate::session::{DensityMode, bootstrap_store};
+        use crate::session::bootstrap_store;
         use crate::views::shortcuts::register_keybindings;
 
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
@@ -2299,17 +3082,8 @@ mod tests {
             (store, connected.shadow, mission_id)
         });
         cx.update(register_keybindings);
-        let session = cx.new(|cx| {
-            DesktopSession::new(
-                rt,
-                store,
-                shadow,
-                "shadow",
-                mission_id,
-                DensityMode::Dense,
-                cx,
-            )
-        });
+        let session =
+            cx.new(|cx| DesktopSession::new(rt, store, shadow, "shadow", mission_id, false, cx));
         let (_root, vcx) =
             cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
         let mut vcx = vcx.clone();
@@ -2424,8 +3198,11 @@ mod tests {
     fn agent_chat_lucide_icons_exist_in_assets() {
         let assets = crate::AkortAssets;
         for name in [
+            "arrow-down",
             "arrow-left",
+            "arrow-left-right",
             "arrow-up",
+            "chevron-down",
             "external-link",
             "square",
             "pause",

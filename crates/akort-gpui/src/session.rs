@@ -1,7 +1,8 @@
 //! `DesktopSession`: the one shared entity every window observes. It bridges store revisions into GPUI and owns device-local view state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use akort_client::shadow::atlas::{
     AGENT_CLIENT, AGENT_EVENTS, AGENT_LOCATION_STREAM, AGENT_MAP_VIEW, MISSION_LIVE, PR_248,
@@ -9,38 +10,24 @@ use akort_client::shadow::atlas::{
 };
 use akort_client::{AkortStore, Command, Rpc, ScenarioInput, ShadowControls, StoreSnapshot};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Task, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, SharedString, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, px, size,
 };
 
 mod agent;
 pub use agent::{
-    AgentAction, AgentPresentation, AgentTarget, GRID_PIN_LIMIT_ERROR, MAX_GRID_PINS, MenuAnchor,
-    OperationalStopKind, PinGridOutcome, ReceiptOutcome, apply_receipt_outcome, classify_receipt,
+    AgentAction, AgentPresentation, AgentRouteView, AgentTarget, GRID_PIN_LIMIT_ERROR,
+    HandoffContextMode, HandoffTiming, MAX_GRID_PINS, MenuAnchor, OperationalStopKind,
+    PinGridOutcome, ReceiptOutcome, StagedHandoff, apply_receipt_outcome, classify_receipt,
     clear_thread_draft_if_unchanged, close_inline_interest_pair, close_thread_interest_pair,
-    format_receipt_issue, is_watcher_paused, open_inline_interest_pair, open_thread_interest_pair,
-    operational_stop_kind, pin_or_toggle_grid_agent, thread_interests_live,
+    default_context_mode, format_receipt_issue, is_watcher_paused, open_inline_interest_pair,
+    open_thread_interest_pair, operational_stop_kind, pin_or_toggle_grid_agent,
+    resolve_agent_route_view, thread_interests_live, to_proto_apply_timing,
+    to_proto_context_policy,
 };
 
 use crate::theme::AgentState;
 use crate::v1;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum DensityMode {
-    Guided,
-    #[default]
-    Dense,
-}
-
-impl DensityMode {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "guided" => Some(Self::Guided),
-            "dense" => Some(Self::Dense),
-            _ => None,
-        }
-    }
-}
 
 /// Control Panel tabs in Cmd/Ctrl+1–6 order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -117,7 +104,84 @@ pub enum ManagementView {
     Routing(RoutingTab),
     Environments(EnvTab),
     Onboarding(OnboardingStep),
-    NewMission,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Remote,
+    Routing,
+    Keyboard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinationAccountState {
+    pub enabled: bool,
+    pub signed_in: bool,
+    pub server_url: String,
+    pub user_initials: Option<String>,
+    pub user_email: Option<String>,
+    pub sync_error: Option<String>,
+}
+
+impl Default for CoordinationAccountState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            signed_in: false,
+            server_url: "https://sync.akort.dev".to_owned(),
+            user_initials: None,
+            user_email: None,
+            sync_error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RemoteConnectMode {
+    #[default]
+    TailscalePairing,
+    CoordinationServer,
+    DirectPublicIp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToastKind {
+    Info,
+    Undo,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastUndoAction {
+    RestoreQueueItem {
+        thread_id: String,
+        text: String,
+    },
+    CancelStagedHandoff {
+        agent_id: String,
+    },
+    RepinGrid {
+        agent_id: String,
+    },
+    ReconnectAccount {
+        harness_key: String,
+        account_id: String,
+        pool_key: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastItem {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub title: SharedString,
+    pub detail: Option<SharedString>,
+    pub action_label: Option<SharedString>,
+    pub undo: Option<ToastUndoAction>,
+    pub retry_label: Option<SharedString>,
+    pub hovered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -262,7 +326,7 @@ pub enum WindowSlot {
 }
 
 /// Every view stem the capture harness accepts, matching board numbers without `-dark`.
-pub const VIEW_STEMS: [&str; 28] = [
+pub const VIEW_STEMS: [&str; 35] = [
     "101-focused",
     "102-veteran",
     "103-grid",
@@ -291,7 +355,18 @@ pub const VIEW_STEMS: [&str; 28] = [
     "130-agent-menu",
     "131-inline-agent-chat",
     "201-portrait",
+    "w2-tree",
+    "w2-new-thread-popover",
+    "w2-context-handoff",
+    "w2-account-popover",
+    "w2-environments-3mode",
+    "w2-portrait",
+    "w2-4k",
 ];
+
+const TOAST_INFO_MS: u64 = 3_500;
+const TOAST_UNDO_MS: u64 = 5_000;
+const MAX_VISIBLE_TOASTS: usize = 5;
 
 pub struct DesktopSession {
     pub rt: Arc<tokio::runtime::Runtime>,
@@ -300,7 +375,7 @@ pub struct DesktopSession {
     pub snapshot: Arc<StoreSnapshot>,
     pub backend_label: String,
 
-    pub density: DensityMode,
+    pub dev_mode: bool,
     pub sidebar_collapsed: bool,
     pub active_mission_id: String,
     pub active_tab: PanelTab,
@@ -308,7 +383,6 @@ pub struct DesktopSession {
     pub active_details: DetailsSubView,
     pub active_management: Option<ManagementView>,
     pub selected_agent_id: Option<String>,
-    pub hovered_agent_id: Option<String>,
     pub inline_agent: Option<AgentTarget>,
     pub inline_transcript_interest: Option<String>,
     pub inline_queue_interest: Option<String>,
@@ -317,6 +391,24 @@ pub struct DesktopSession {
     pub portrait_fraction: f32,
     pub drawer_open: bool,
     pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub new_thread_popover_open: bool,
+    pub new_thread_submitting: bool,
+    pub new_thread_submit_seq: u64,
+    new_thread_open_seq: u64,
+    pub account_popover_open: bool,
+    pub route_picker_target_agent: Option<String>,
+    pub staged_handoffs: HashMap<String, StagedHandoff>,
+    backend_queued_handoffs: HashMap<String, String>,
+    pub coordination_account: CoordinationAccountState,
+    pub remote_connect_mode: RemoteConnectMode,
+    pub tree_expanded_decks: HashSet<String>,
+    pub pending_reveal_agent: Option<String>,
+    pub recovery_drawer_open: bool,
+    pub queue_editor_open: bool,
+    pub toasts: Vec<ToastItem>,
+    next_toast_id: u64,
+    toast_timer_gen: HashMap<u64, u64>,
     pub capture_hover_agent: Option<String>,
     pub capture_menu_agent: Option<String>,
     pub pinned_grid_ids: Vec<String>,
@@ -336,7 +428,6 @@ pub struct DesktopSession {
     pub tree_camera_custom: bool,
     pub tree_outline_mode: bool,
     pub tree_focused_subtree: Option<String>,
-    pub tree_expanded_folded: bool,
     pub window_registry: HashMap<WindowKey, WindowSlot>,
     pub main_window_id: Option<gpui::WindowId>,
     pub watcher_enabled_overrides: HashMap<String, bool>,
@@ -358,7 +449,7 @@ impl DesktopSession {
         shadow: Option<ShadowControls>,
         backend_label: impl Into<String>,
         active_mission_id: String,
-        density: DensityMode,
+        dev_mode: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let snapshot = store.snapshot();
@@ -368,8 +459,7 @@ impl DesktopSession {
             while changes.changed().await.is_ok() {
                 let next = listener_store.snapshot();
                 let alive = this.update(cx, |session, cx| {
-                    if next.revision != session.snapshot.revision {
-                        session.snapshot = next;
+                    if session.apply_store_snapshot(next, cx) {
                         cx.notify();
                     }
                 });
@@ -406,7 +496,7 @@ impl DesktopSession {
             shadow,
             snapshot,
             backend_label: backend_label.into(),
-            density,
+            dev_mode,
             sidebar_collapsed: false,
             active_mission_id,
             active_tab: PanelTab::Tree,
@@ -414,7 +504,6 @@ impl DesktopSession {
             active_details: DetailsSubView::Resources,
             active_management: None,
             selected_agent_id: None,
-            hovered_agent_id: None,
             inline_agent: None,
             inline_transcript_interest: None,
             inline_queue_interest: None,
@@ -423,6 +512,24 @@ impl DesktopSession {
             portrait_fraction: crate::layout::PORTRAIT_TOP_FRACTION,
             drawer_open: false,
             settings_open: false,
+            settings_tab: SettingsTab::General,
+            new_thread_popover_open: false,
+            new_thread_submitting: false,
+            new_thread_submit_seq: 0,
+            new_thread_open_seq: 0,
+            account_popover_open: false,
+            route_picker_target_agent: None,
+            staged_handoffs: HashMap::new(),
+            backend_queued_handoffs: HashMap::new(),
+            coordination_account: CoordinationAccountState::default(),
+            remote_connect_mode: RemoteConnectMode::default(),
+            tree_expanded_decks: HashSet::new(),
+            pending_reveal_agent: None,
+            recovery_drawer_open: false,
+            queue_editor_open: false,
+            toasts: Vec::new(),
+            next_toast_id: 0,
+            toast_timer_gen: HashMap::new(),
             capture_hover_agent: None,
             capture_menu_agent: None,
             pinned_grid_ids: [
@@ -449,7 +556,6 @@ impl DesktopSession {
             tree_camera_custom: false,
             tree_outline_mode: false,
             tree_focused_subtree: None,
-            tree_expanded_folded: false,
             window_registry: HashMap::new(),
             main_window_id: None,
             watcher_enabled_overrides: HashMap::new(),
@@ -464,6 +570,18 @@ impl DesktopSession {
             .and_then(|thread| session.snapshot.drafts.get(&thread).cloned())
             .unwrap_or_default();
         session
+    }
+
+    pub fn with_dev_mode(mut self, dev_mode: bool) -> Self {
+        self.dev_mode = dev_mode;
+        self
+    }
+
+    pub fn set_dev_mode(&mut self, dev: bool, cx: &mut Context<Self>) {
+        if self.dev_mode != dev {
+            self.dev_mode = dev;
+            cx.notify();
+        }
     }
 
     // ---- selectors -------------------------------------------------------
@@ -636,7 +754,7 @@ impl DesktopSession {
         self.active_management = None;
         self.settings_open = false;
         self.drawer_open = false;
-        self.context_menu = None;
+        self.clear_main_window_context_menu();
         self.command_palette_open = false;
         self.command_palette_query.clear();
         self.route_picker_open = false;
@@ -676,7 +794,7 @@ impl DesktopSession {
         self.active_tab = PanelTab::Tree;
         self.active_management = None;
         self.settings_open = false;
-        self.context_menu = None;
+        self.clear_main_window_context_menu();
         cx.notify();
     }
 
@@ -692,7 +810,7 @@ impl DesktopSession {
         if self.drawer_open != open {
             self.drawer_open = open;
             if open {
-                self.context_menu = None;
+                self.clear_main_window_context_menu();
             }
             cx.notify();
         }
@@ -707,7 +825,7 @@ impl DesktopSession {
             self.settings_open = open;
             if open {
                 self.drawer_open = false;
-                self.context_menu = None;
+                self.clear_main_window_context_menu();
                 self.command_palette_open = false;
                 self.command_palette_query.clear();
                 self.route_picker_open = false;
@@ -718,6 +836,351 @@ impl DesktopSession {
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.set_settings_open(!self.settings_open, cx);
+    }
+
+    pub fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
+        if self.settings_tab != tab {
+            self.settings_tab = tab;
+            cx.notify();
+        }
+    }
+
+    fn apply_store_snapshot(&mut self, next: Arc<StoreSnapshot>, cx: &mut Context<Self>) -> bool {
+        if next.revision == self.snapshot.revision {
+            return false;
+        }
+        let advanced_local: Vec<String> = self
+            .staged_handoffs
+            .keys()
+            .filter(|agent_id| {
+                !self.backend_queued_handoffs.contains_key(agent_id.as_str()) && {
+                    let prev_gen = self
+                        .snapshot
+                        .pins
+                        .get(agent_id.as_str())
+                        .map_or(0, |p| p.generation);
+                    let next_gen = next.pins.get(agent_id.as_str()).map_or(0, |p| p.generation);
+                    next_gen > prev_gen
+                }
+            })
+            .cloned()
+            .collect();
+        for agent_id in advanced_local {
+            self.staged_handoffs.remove(&agent_id);
+        }
+        self.snapshot = next;
+        self.reconcile_backend_queued_handoffs(cx);
+        true
+    }
+
+    fn reconcile_backend_queued_handoffs(&mut self, cx: &mut Context<Self>) {
+        let mut settled = Vec::new();
+        for (agent_id, command_id) in &self.backend_queued_handoffs {
+            let Some(receipt) = self.snapshot.receipts.get(command_id) else {
+                continue;
+            };
+            let phase = receipt
+                .phase
+                .and_then(|raw| v1::ReceiptPhase::try_from(raw).ok());
+            match phase {
+                Some(v1::ReceiptPhase::Completed) => {
+                    settled.push((agent_id.clone(), Ok(())));
+                }
+                Some(v1::ReceiptPhase::Rejected) => {
+                    let detail = if receipt.issue.is_some() {
+                        format_receipt_issue("Queued route switch", receipt)
+                    } else {
+                        "Queued route switch was rejected".to_owned()
+                    };
+                    settled.push((agent_id.clone(), Err(detail)));
+                }
+                Some(v1::ReceiptPhase::Failed) => {
+                    let detail = if receipt.issue.is_some() {
+                        format_receipt_issue("Queued route switch", receipt)
+                    } else {
+                        "Queued route switch failed".to_owned()
+                    };
+                    settled.push((agent_id.clone(), Err(detail)));
+                }
+                Some(v1::ReceiptPhase::Accepted) | None => {}
+            }
+        }
+        settled.sort_by(|a, b| a.0.cmp(&b.0));
+        for (agent_id, outcome) in settled {
+            self.backend_queued_handoffs.remove(&agent_id);
+            let staged = self.staged_handoffs.remove(&agent_id);
+            match outcome {
+                Ok(()) => {
+                    let title = match staged.as_ref().map(|h| h.display_label.as_str()) {
+                        Some(label) if !label.is_empty() => format!("Switched route to {label}"),
+                        _ => "Switched route".to_owned(),
+                    };
+                    self.push_info_toast(title, None, cx);
+                }
+                Err(message) => {
+                    self.status_notice = None;
+                    self.last_error = Some(message.clone());
+                    self.push_error_toast(message, None, cx);
+                }
+            }
+        }
+    }
+
+    pub fn is_handoff_backend_queued(&self, agent_id: &str) -> bool {
+        self.backend_queued_handoffs.contains_key(agent_id)
+    }
+
+    #[cfg(test)]
+    fn backend_queued_command_id(&self, agent_id: &str) -> Option<&str> {
+        self.backend_queued_handoffs
+            .get(agent_id)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn new_thread_open_seq(&self) -> u64 {
+        self.new_thread_open_seq
+    }
+
+    fn set_new_thread_popover_open(&mut self, open: bool) {
+        if self.new_thread_popover_open != open {
+            self.new_thread_popover_open = open;
+            self.new_thread_open_seq = self.new_thread_open_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn open_new_thread_popover(&mut self, cx: &mut Context<Self>) {
+        self.clear_main_window_context_menu();
+        self.account_popover_open = false;
+        self.route_picker_open = false;
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.set_new_thread_popover_open(true);
+        cx.notify();
+    }
+
+    pub fn close_new_thread_popover(&mut self, cx: &mut Context<Self>) {
+        if self.new_thread_popover_open {
+            self.set_new_thread_popover_open(false);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_account_popover(&mut self, cx: &mut Context<Self>) {
+        let next = !self.account_popover_open;
+        if next {
+            self.clear_main_window_context_menu();
+            self.set_new_thread_popover_open(false);
+            self.route_picker_open = false;
+            self.command_palette_open = false;
+            self.command_palette_query.clear();
+        }
+        self.account_popover_open = next;
+        cx.notify();
+    }
+
+    pub fn close_account_popover(&mut self, cx: &mut Context<Self>) {
+        if self.account_popover_open {
+            self.account_popover_open = false;
+            cx.notify();
+        }
+    }
+
+    pub fn open_route_picker_for(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
+        self.clear_main_window_context_menu();
+        self.set_new_thread_popover_open(false);
+        self.account_popover_open = false;
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.route_picker_target_agent = agent_id.or_else(|| self.composer_target_agent_id());
+        self.route_picker_open = true;
+        cx.notify();
+    }
+
+    pub fn toggle_tree_deck(&mut self, deck_id: &str, cx: &mut Context<Self>) {
+        if !self.tree_expanded_decks.remove(deck_id) {
+            self.tree_expanded_decks.insert(deck_id.to_owned());
+        }
+        cx.notify();
+    }
+
+    pub fn collapse_all_tree_decks(&mut self, cx: &mut Context<Self>) {
+        if !self.tree_expanded_decks.is_empty() {
+            self.tree_expanded_decks.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn request_reveal_agent(&mut self, agent_id: String, cx: &mut Context<Self>) {
+        self.pending_reveal_agent = Some(agent_id);
+        cx.notify();
+    }
+
+    pub fn take_pending_reveal_agent(&mut self) -> Option<String> {
+        self.pending_reveal_agent.take()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        action_label: Option<SharedString>,
+        undo: Option<ToastUndoAction>,
+        retry_label: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.next_toast_id += 1;
+        let id = self.next_toast_id;
+        self.toasts.push(ToastItem {
+            id,
+            kind,
+            title: title.into(),
+            detail,
+            action_label,
+            undo,
+            retry_label,
+            hovered: false,
+        });
+        while self.toasts.len() > MAX_VISIBLE_TOASTS {
+            let removed = self.toasts.remove(0);
+            self.toast_timer_gen.remove(&removed.id);
+        }
+        self.schedule_toast_auto_dismiss(id, kind, cx);
+        cx.notify();
+        id
+    }
+
+    pub fn push_info_toast(
+        &mut self,
+        title: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.push_toast(ToastKind::Info, title, detail, None, None, None, cx)
+    }
+
+    pub fn push_error_toast(
+        &mut self,
+        title: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.push_toast(ToastKind::Error, title, detail, None, None, None, cx)
+    }
+
+    pub fn push_undo_toast(
+        &mut self,
+        title: impl Into<SharedString>,
+        action_label: impl Into<SharedString>,
+        undo: ToastUndoAction,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        self.push_toast(
+            ToastKind::Undo,
+            title,
+            None,
+            Some(action_label.into()),
+            Some(undo),
+            None,
+            cx,
+        )
+    }
+
+    fn schedule_toast_auto_dismiss(&mut self, id: u64, kind: ToastKind, cx: &mut Context<Self>) {
+        let duration_ms = match kind {
+            ToastKind::Info => TOAST_INFO_MS,
+            ToastKind::Undo => TOAST_UNDO_MS,
+            ToastKind::Error => return,
+        };
+        let entry = self.toast_timer_gen.entry(id).or_insert(0);
+        *entry += 1;
+        let generation = *entry;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(duration_ms))
+                .await;
+            this.update(cx, |session, cx| {
+                if session.toast_timer_gen.get(&id).copied() != Some(generation) {
+                    return;
+                }
+                if session
+                    .toasts
+                    .iter()
+                    .find(|t| t.id == id)
+                    .is_some_and(|t| !t.hovered)
+                {
+                    session.toasts.retain(|t| t.id != id);
+                    session.toast_timer_gen.remove(&id);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.id != id);
+        self.toast_timer_gen.remove(&id);
+        if self.toasts.len() != before {
+            cx.notify();
+        }
+    }
+
+    pub fn set_toast_hovered(&mut self, id: u64, hovered: bool, cx: &mut Context<Self>) {
+        let Some(toast) = self.toasts.iter_mut().find(|t| t.id == id) else {
+            return;
+        };
+        if toast.hovered == hovered {
+            return;
+        }
+        toast.hovered = hovered;
+        let kind = toast.kind;
+        if hovered {
+            let entry = self.toast_timer_gen.entry(id).or_insert(0);
+            *entry += 1;
+        } else {
+            self.schedule_toast_auto_dismiss(id, kind, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_toast_action(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(index) = self.toasts.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let toast = self.toasts.remove(index);
+        self.toast_timer_gen.remove(&id);
+        if let Some(undo) = toast.undo {
+            match undo {
+                ToastUndoAction::RestoreQueueItem { thread_id, text } => {
+                    let rpc = self.store.enter_message(&thread_id, &text);
+                    self.run_receipt_with_toast(
+                        "restore queued item",
+                        rpc,
+                        Some("Restored queued item"),
+                        cx,
+                        |_, _, _| {},
+                    );
+                }
+                ToastUndoAction::CancelStagedHandoff { agent_id } => {
+                    self.cancel_staged_handoff(&agent_id, cx);
+                }
+                ToastUndoAction::RepinGrid { agent_id } => {
+                    let _ = self.pin_to_grid(&agent_id, cx);
+                }
+                ToastUndoAction::ReconnectAccount {
+                    harness_key,
+                    account_id,
+                    pool_key,
+                } => {
+                    self.reconnect_account(&harness_key, &account_id, pool_key, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     pub fn clear_status_notice(&mut self, cx: &mut Context<Self>) {
@@ -743,14 +1206,6 @@ impl DesktopSession {
         cx.notify();
     }
 
-    pub fn set_density(&mut self, density: DensityMode, cx: &mut Context<Self>) {
-        self.density = density;
-        self.tree_pan = (0.0, 0.0);
-        self.tree_zoom = 1.0;
-        self.tree_camera_custom = false;
-        cx.notify();
-    }
-
     /// Switches active mission and opens fresh tree, queue and transcript interests on the store.
     pub fn select_mission(&mut self, mission_id: String, cx: &mut Context<Self>) {
         self.mission_switch_seq += 1;
@@ -760,13 +1215,18 @@ impl DesktopSession {
         self.active_management = None;
         self.settings_open = false;
         self.drawer_open = false;
+        self.set_new_thread_popover_open(false);
+        self.account_popover_open = false;
+        self.route_picker_target_agent = None;
+        self.recovery_drawer_open = false;
+        self.queue_editor_open = false;
         self.capture_hover_agent = None;
         self.capture_menu_agent = None;
         self.selected_agent_id = None;
-        self.hovered_agent_id = None;
-        self.context_menu = None;
+        self.clear_main_window_context_menu();
         self.tree_focused_subtree = None;
-        self.tree_expanded_folded = false;
+        self.tree_expanded_decks.clear();
+        self.pending_reveal_agent = None;
         self.tree_pan = (0.0, 0.0);
         self.tree_zoom = 1.0;
         self.tree_camera_custom = false;
@@ -857,15 +1317,8 @@ impl DesktopSession {
 
     pub fn select_agent(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
         self.selected_agent_id = agent_id;
-        self.context_menu = None;
+        self.clear_main_window_context_menu();
         cx.notify();
-    }
-
-    pub fn hover_agent(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
-        if self.hovered_agent_id != agent_id {
-            self.hovered_agent_id = agent_id;
-            cx.notify();
-        }
     }
 
     /// Draft text is owned by thread ID in the store so every window and pop-out shares it.
@@ -943,6 +1396,28 @@ impl DesktopSession {
         cx.notify();
     }
 
+    fn is_main_window_id(&self, window_id: Option<gpui::WindowId>) -> bool {
+        match (window_id, self.main_window_id) {
+            (None, _) => true,
+            (Some(owner), Some(main_id)) => owner == main_id,
+            (Some(owner), None) => !self.window_registry.values().any(
+                |slot| matches!(slot, WindowSlot::Open(handle) if handle.window_id() == owner),
+            ),
+        }
+    }
+
+    fn context_menu_owned_by_main_window(&self) -> bool {
+        self.context_menu
+            .as_ref()
+            .is_some_and(|menu| self.is_main_window_id(menu.window_id))
+    }
+
+    fn clear_main_window_context_menu(&mut self) {
+        if self.context_menu_owned_by_main_window() {
+            self.context_menu = None;
+        }
+    }
+
     pub fn open_context_menu(
         &mut self,
         agent_id: String,
@@ -960,7 +1435,9 @@ impl DesktopSession {
         cx: &mut Context<Self>,
     ) {
         let target = self.resolve_agent_target(&agent_id);
-        self.selected_agent_id = Some(agent_id.clone());
+        if self.is_main_window_id(window_id) {
+            self.selected_agent_id = Some(agent_id.clone());
+        }
         self.context_menu = Some(ContextMenuState {
             agent_id,
             position,
@@ -987,7 +1464,9 @@ impl DesktopSession {
         window_id: Option<gpui::WindowId>,
         cx: &mut Context<Self>,
     ) {
-        self.selected_agent_id = Some(target.agent_id.clone());
+        if self.is_main_window_id(window_id) {
+            self.selected_agent_id = Some(target.agent_id.clone());
+        }
         self.context_menu = Some(ContextMenuState {
             agent_id: target.agent_id.clone(),
             position: anchor.as_tuple(),
@@ -1002,28 +1481,55 @@ impl DesktopSession {
     pub fn main_window_overlay_open(&self) -> bool {
         self.command_palette_open
             || self.route_picker_open
-            || self.context_menu.as_ref().is_some_and(|menu| {
-                match (menu.window_id, self.main_window_id) {
-                    (None, _) => true,
-                    (Some(owner), Some(main_id)) => owner == main_id,
-                    (Some(owner), None) => !self.window_registry.values().any(|slot| {
-                        matches!(slot, WindowSlot::Open(handle) if handle.window_id() == owner)
-                    }),
-                }
-            })
+            || self.new_thread_popover_open
+            || self.account_popover_open
+            || self.context_menu_owned_by_main_window()
     }
 
     /// Escape: unwinds the top overlay layer only.
     pub fn dismiss_top_layer(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_none() && !std::mem::take(&mut self.route_picker_open) {
-            if self.command_palette_open {
+        use crate::views::shortcuts::{DismissState, DismissTarget, resolve_dismiss_state};
+
+        let target = resolve_dismiss_state(&DismissState {
+            context_menu_open: self.context_menu_owned_by_main_window(),
+            account_popover_open: self.account_popover_open,
+            new_thread_popover_open: self.new_thread_popover_open,
+            route_picker_open: self.route_picker_open,
+            command_palette_open: self.command_palette_open,
+            shell_dropdown_open: false,
+            recovery_drawer_open: self.recovery_drawer_open,
+            queue_editor_open: self.queue_editor_open,
+            drawer_open: self.drawer_open,
+            inline_agent_open: self.inline_agent.is_some(),
+            focused_subtree_active: self.tree_focused_subtree.is_some(),
+            selected_agent_active: self.selected_agent_id.is_some(),
+            settings_open: self.settings_open,
+            management_open: self.active_management.is_some(),
+        });
+        match target {
+            Some(DismissTarget::ContextMenu) => self.clear_main_window_context_menu(),
+            Some(DismissTarget::AccountPopover) => self.account_popover_open = false,
+            Some(DismissTarget::NewThreadPopover) => {
+                self.set_new_thread_popover_open(false);
+            }
+            Some(DismissTarget::RoutePicker) => {
+                self.route_picker_open = false;
+                self.route_picker_target_agent = None;
+            }
+            Some(DismissTarget::CommandPalette) => {
                 self.command_palette_open = false;
                 self.command_palette_query.clear();
-            } else if self.drawer_open {
-                self.drawer_open = false;
-            } else if self.settings_open {
-                self.settings_open = false;
             }
+            Some(DismissTarget::ShellDropdown) => {}
+            Some(DismissTarget::RecoveryDrawer) => self.recovery_drawer_open = false,
+            Some(DismissTarget::QueueEditor) => self.queue_editor_open = false,
+            Some(DismissTarget::SidebarDrawer) => self.drawer_open = false,
+            Some(DismissTarget::InlineAgent) => self.release_inline_agent(),
+            Some(DismissTarget::FocusedSubtree) => self.tree_focused_subtree = None,
+            Some(DismissTarget::SelectedAgent) => self.selected_agent_id = None,
+            Some(DismissTarget::Settings) => self.settings_open = false,
+            Some(DismissTarget::ManagementView) => self.active_management = None,
+            None => {}
         }
         cx.notify();
     }
@@ -1117,6 +1623,569 @@ impl DesktopSession {
         self.status_notice = None;
         self.last_error = Some(message.into());
         cx.notify();
+    }
+
+    fn run_receipt_with_toast(
+        &mut self,
+        label: &'static str,
+        rpc: Rpc<v1::Receipt>,
+        success_toast: Option<&'static str>,
+        cx: &mut Context<Self>,
+        on_ok: impl FnOnce(&mut Self, v1::Receipt, &mut Context<Self>) + 'static,
+    ) {
+        let handle = self.rt.spawn(rpc);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                match outcome {
+                    Ok(Ok(receipt)) => match classify_receipt(label, &receipt) {
+                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                            session.last_error = None;
+                            on_ok(session, receipt, cx);
+                            if let Some(title) = success_toast {
+                                session.push_info_toast(title, None, cx);
+                            }
+                        }
+                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                            tracing::warn!(reason = %message, action = label, "receipt rejected");
+                            session.status_notice = None;
+                            session.last_error = Some(message.clone());
+                            session.push_error_toast(message, None, cx);
+                        }
+                    },
+                    Ok(Err(error)) => {
+                        let message = format!("{label}: {error}");
+                        tracing::warn!(%error, action = label, "mutation failed");
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(message, None, cx);
+                    }
+                    Err(join) => {
+                        let message = format!("{label}: {join}");
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(message, None, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_thread(
+        &mut self,
+        project_id: String,
+        worktree_policy: v1::WorktreePolicy,
+        env_id: String,
+        prompt: String,
+        starting_route: Option<v1::RouteTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_thread_with_callback(
+            project_id,
+            worktree_policy,
+            env_id,
+            prompt,
+            starting_route,
+            cx,
+            |accepted, _| accepted,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_thread_with_callback(
+        &mut self,
+        project_id: String,
+        worktree_policy: v1::WorktreePolicy,
+        env_id: String,
+        prompt: String,
+        mut starting_route: Option<v1::RouteTarget>,
+        cx: &mut Context<Self>,
+        on_done: impl FnOnce(bool, &mut Context<Self>) -> bool + 'static,
+    ) {
+        if self.new_thread_submitting {
+            let _ = on_done(false, cx);
+            return;
+        }
+        if let Some(route) = starting_route.as_mut() {
+            if route.environment_id.is_empty() && !env_id.is_empty() {
+                route.environment_id = env_id;
+            }
+            if route.execution_mode.is_none() {
+                let local_env = self.snapshot.environment_id.as_str();
+                let mode = if !route.environment_id.is_empty() && route.environment_id != local_env
+                {
+                    v1::RouteExecutionMode::RemoteInferenceLocalExecution
+                } else {
+                    v1::RouteExecutionMode::LocalExecution
+                };
+                route.execution_mode = Some(mode as i32);
+            }
+        }
+        let trimmed = prompt.trim();
+        let (goal, title) = if trimmed.is_empty() {
+            ("", Some("Untitled thread".to_owned()))
+        } else {
+            (trimmed, Some(trimmed.chars().take(60).collect::<String>()))
+        };
+        let rpc = self.store.create_mission(
+            &project_id,
+            goal,
+            title,
+            v1::RuntimeMode::ApprovalRequired,
+            v1::InteractionMode::Default,
+            worktree_policy,
+            starting_route,
+        );
+        self.new_thread_submit_seq = self.new_thread_submit_seq.wrapping_add(1);
+        let submit_seq = self.new_thread_submit_seq;
+        let submit_open_seq = self.new_thread_open_seq;
+        let submitted_while_open = self.new_thread_popover_open;
+        self.new_thread_submitting = true;
+        cx.notify();
+        let handle = self.rt.spawn(rpc);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                let is_current_submit = session.new_thread_submit_seq == submit_seq;
+                if is_current_submit {
+                    session.new_thread_submitting = false;
+                }
+                match outcome {
+                    Ok(Ok(receipt)) => match classify_receipt("create thread", &receipt) {
+                        ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                            session.last_error = None;
+                            let popover_belongs = is_current_submit
+                                && submitted_while_open
+                                && session.new_thread_popover_open
+                                && session.new_thread_open_seq == submit_open_seq;
+                            let should_close = on_done(
+                                if submitted_while_open {
+                                    popover_belongs
+                                } else {
+                                    is_current_submit
+                                },
+                                cx,
+                            );
+                            if popover_belongs && should_close {
+                                session.set_new_thread_popover_open(false);
+                            }
+                            session.apply_store_snapshot(session.store.snapshot(), cx);
+                            if !session.new_thread_popover_open
+                                && let Some(new_id) = receipt
+                                    .result
+                                    .as_ref()
+                                    .map(|r| r.id.clone())
+                                    .filter(|id| !id.is_empty())
+                            {
+                                session.select_mission(new_id, cx);
+                            }
+                            session.push_info_toast("Thread created", None, cx);
+                        }
+                        ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                            tracing::warn!(reason = %message, action = "create thread", "receipt rejected");
+                            let _ = on_done(false, cx);
+                            session.status_notice = None;
+                            session.last_error = Some(message.clone());
+                            session.push_error_toast(message, None, cx);
+                        }
+                    },
+                    Ok(Err(error)) => {
+                        let message = format!("create thread: {error}");
+                        tracing::warn!(%error, action = "create thread", "mutation failed");
+                        let _ = on_done(false, cx);
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(message, None, cx);
+                    }
+                    Err(join) => {
+                        let message = format!("create thread: {join}");
+                        let _ = on_done(false, cx);
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(message, None, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn handoff_agent_route(
+        &mut self,
+        agent_id: &str,
+        handoff: StagedHandoff,
+        cx: &mut Context<Self>,
+    ) {
+        let is_running =
+            self.agent(agent_id).and_then(Self::agent_state) == Some(AgentState::Running);
+        self.route_picker_open = false;
+        self.route_picker_target_agent = None;
+        if handoff.timing == HandoffTiming::AfterCurrentTurn && !is_running {
+            let label = handoff.display_label.clone();
+            self.staged_handoffs.insert(agent_id.to_owned(), handoff);
+            self.backend_queued_handoffs.remove(agent_id);
+            self.push_undo_toast(
+                format!("Staged switch to {label}"),
+                "Undo",
+                ToastUndoAction::CancelStagedHandoff {
+                    agent_id: agent_id.to_owned(),
+                },
+                cx,
+            );
+            return;
+        }
+        let account_opt = (!handoff.account_key.is_empty()).then(|| handoff.account_key.clone());
+        let rpc = self.store.set_agent_route(
+            agent_id,
+            handoff.target_route.clone(),
+            to_proto_context_policy(handoff.context_mode),
+            to_proto_apply_timing(handoff.timing),
+            account_opt,
+        );
+        let agent_key = agent_id.to_owned();
+        let display_label = handoff.display_label.clone();
+        let handle = self.rt.spawn(rpc);
+        cx.spawn(async move |this, cx| {
+            let outcome = handle.await;
+            this.update(cx, |session, cx| {
+                match outcome {
+                    Ok(Ok(receipt)) => {
+                        let latest_snapshot = session.store.snapshot();
+                        let effective = (!receipt.client_request_id.is_empty())
+                            .then(|| latest_snapshot.receipts.get(&receipt.client_request_id))
+                            .flatten()
+                            .unwrap_or(&receipt);
+                        match classify_receipt("switch route", effective) {
+                            ReceiptOutcome::Completed => {
+                                session.last_error = None;
+                                session.staged_handoffs.remove(&agent_key);
+                                session.backend_queued_handoffs.remove(&agent_key);
+                                let title = if display_label.is_empty() {
+                                    "Switched route".to_owned()
+                                } else {
+                                    format!("Switched route to {display_label}")
+                                };
+                                session.push_info_toast(title, None, cx);
+                            }
+                            ReceiptOutcome::Accepted => {
+                                session.last_error = None;
+                                session.staged_handoffs.insert(agent_key.clone(), handoff);
+                                session
+                                    .backend_queued_handoffs
+                                    .insert(agent_key, receipt.client_request_id);
+                                session.push_info_toast(
+                                    "Route switch queued for next turn",
+                                    None,
+                                    cx,
+                                );
+                            }
+                            ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                                tracing::warn!(reason = %message, action = "switch route", "receipt rejected");
+                                let preserves_earlier_queued = session
+                                    .backend_queued_handoffs
+                                    .get(&agent_key)
+                                    .is_some_and(|existing_id| {
+                                        existing_id != &receipt.client_request_id
+                                    });
+                                if !preserves_earlier_queued {
+                                    session.staged_handoffs.remove(&agent_key);
+                                    session.backend_queued_handoffs.remove(&agent_key);
+                                }
+                                session.status_notice = None;
+                                session.last_error = Some(message.clone());
+                                session.push_error_toast(message, None, cx);
+                            }
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        let message = format!("switch route: {error}");
+                        tracing::warn!(%error, action = "switch route", "mutation failed");
+                        if !session.backend_queued_handoffs.contains_key(&agent_key) {
+                            session.staged_handoffs.remove(&agent_key);
+                        }
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(message, None, cx);
+                    }
+                    Err(join) => {
+                        let message = format!("switch route: {join}");
+                        if !session.backend_queued_handoffs.contains_key(&agent_key) {
+                            session.staged_handoffs.remove(&agent_key);
+                        }
+                        session.status_notice = None;
+                        session.last_error = Some(message.clone());
+                        session.push_error_toast(message, None, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn cancel_staged_handoff(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        if self.backend_queued_handoffs.contains_key(agent_id) {
+            return;
+        }
+        if self.staged_handoffs.remove(agent_id).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn failback_agent(&mut self, agent_id: &str, cx: &mut Context<Self>) {
+        let pin_generation = self
+            .snapshot
+            .pins
+            .get(agent_id)
+            .map_or(0, |pin| pin.generation);
+        let rpc = self.store.failback(agent_id, pin_generation);
+        self.run_receipt_with_toast(
+            "switch back",
+            rpc,
+            Some("Switched back to primary route"),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn stop_all_agents(&mut self, cx: &mut Context<Self>) {
+        let mission_id = self.active_mission_id.clone();
+        let rpc = self.store.stop_all(&mission_id);
+        self.run_receipt_with_toast(
+            "stop all",
+            rpc,
+            Some("Stopped all running agents"),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn resume_active_tree(&mut self, cx: &mut Context<Self>) {
+        let mission_id = self.active_mission_id.clone();
+        let rpc = self.store.resume_tree(&mission_id);
+        self.run_receipt_with_toast(
+            "resume thread",
+            rpc,
+            Some("Resumed thread"),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn send_or_queue_for_target(
+        &mut self,
+        target: &AgentTarget,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let thread_id = target.thread_id.clone();
+        let expected_draft = self.expected_draft_snapshot(&thread_id, &text);
+        let staged = if self.backend_queued_handoffs.contains_key(&target.agent_id) {
+            None
+        } else {
+            self.staged_handoffs.remove(&target.agent_id)
+        };
+        if let Some(handoff) = staged {
+            let store = self.store.clone();
+            let agent_id = target.agent_id.clone();
+            let thread_for_rpc = thread_id.clone();
+            let text_for_rpc = trimmed;
+            let route = handoff.target_route.clone();
+            let policy = to_proto_context_policy(handoff.context_mode);
+            let account_opt =
+                (!handoff.account_key.is_empty()).then(|| handoff.account_key.clone());
+            let rpc: Rpc<v1::Receipt> = Box::pin(async move {
+                let route_receipt = store
+                    .set_agent_route(
+                        &agent_id,
+                        route,
+                        policy,
+                        v1::RouteApplyTiming::Immediate,
+                        account_opt,
+                    )
+                    .await?;
+                match classify_receipt("switch route", &route_receipt) {
+                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {}
+                    ReceiptOutcome::Rejected(_) | ReceiptOutcome::Failed(_) => {
+                        return Ok(route_receipt);
+                    }
+                }
+                store.enter_message(&thread_for_rpc, &text_for_rpc).await
+            });
+            let agent_key = target.agent_id.clone();
+            let display_label = handoff.display_label.clone();
+            let handle = self.rt.spawn(rpc);
+            cx.spawn(async move |this, cx| {
+                let outcome = handle.await;
+                this.update(cx, |session, cx| {
+                    match outcome {
+                        Ok(Ok(receipt)) => match classify_receipt("send", &receipt) {
+                            ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                                session.last_error = None;
+                                session.clear_thread_draft_if_unchanged(
+                                    &thread_id,
+                                    &expected_draft,
+                                    cx,
+                                );
+                                session.push_info_toast(
+                                    format!("Switched to {display_label} and sent"),
+                                    None,
+                                    cx,
+                                );
+                            }
+                            ReceiptOutcome::Rejected(message) | ReceiptOutcome::Failed(message) => {
+                                session.staged_handoffs.entry(agent_key).or_insert(handoff);
+                                session.status_notice = None;
+                                session.last_error = Some(message.clone());
+                                session.push_error_toast(message, None, cx);
+                            }
+                        },
+                        Ok(Err(error)) => {
+                            let message = format!("send: {error}");
+                            session.staged_handoffs.entry(agent_key).or_insert(handoff);
+                            session.status_notice = None;
+                            session.last_error = Some(message.clone());
+                            session.push_error_toast(message, None, cx);
+                        }
+                        Err(join) => {
+                            let message = format!("send: {join}");
+                            session.staged_handoffs.entry(agent_key).or_insert(handoff);
+                            session.status_notice = None;
+                            session.last_error = Some(message.clone());
+                            session.push_error_toast(message, None, cx);
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        let rpc = self.store.enter_message(&thread_id, &trimmed);
+        self.run_receipt_with_toast("send", rpc, None, cx, move |session, _receipt, cx| {
+            session.clear_thread_draft_if_unchanged(&thread_id, &expected_draft, cx);
+        });
+    }
+
+    pub fn steer_queue_item(
+        &mut self,
+        target: &AgentTarget,
+        item_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(turn) = self.current_turn(&target.thread_id) else {
+            self.fail("steer: no active turn", cx);
+            self.push_error_toast("steer: no active turn", None, cx);
+            return;
+        };
+        let method = if self.composer_steer_native {
+            v1::SteerMethod::SendNow
+        } else {
+            v1::SteerMethod::SafeRestart
+        };
+        let rpc = self.store.steer_agent(
+            &target.agent_id,
+            &turn,
+            method,
+            None,
+            Some(item_id.to_owned()),
+        );
+        self.run_receipt_with_toast(
+            "steer queued item",
+            rpc,
+            Some("Promoted queued item to steer"),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn toggle_watch_pr(&mut self, pr_id: &str, cx: &mut Context<Self>) {
+        let watched = self.snapshot.prs.get(pr_id).is_some_and(|pr| pr.watched);
+        let next = !watched;
+        let rpc = self.store.watch_pr(pr_id, next);
+        self.run_receipt_with_toast(
+            "watch PR",
+            rpc,
+            Some("PR watch preference saved locally"),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn approve_pr(&mut self, pr_id: &str, head_sha: &str, cx: &mut Context<Self>) {
+        let rpc = self.store.approve_pr(pr_id, head_sha);
+        self.run_receipt_with_toast(
+            "approve PR",
+            rpc,
+            Some("PR approval recorded locally"),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn run_ready_lanes(&mut self, node_ids: Vec<String>, cx: &mut Context<Self>) {
+        let mission_id = self.active_mission_id.clone();
+        let rpc = self.store.run_ready(&mission_id, node_ids);
+        self.run_receipt_with_toast(
+            "run ready lanes",
+            rpc,
+            Some("Started ready lanes"),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn reconnect_account(
+        &mut self,
+        harness_key: &str,
+        account_id: &str,
+        pool_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let rpc = self
+            .store
+            .connect_account(harness_key, account_id, pool_key.as_deref());
+        self.run_receipt_with_toast(
+            "reconnect account",
+            rpc,
+            Some("Account reconnect recorded locally"),
+            cx,
+            |_, _, _| {},
+        );
+    }
+
+    pub fn handoff_thread_to_environment(&mut self, env_id: &str, cx: &mut Context<Self>) {
+        let mission_id = self.active_mission_id.clone();
+        let checkpoint_ref = self
+            .coordinator_agent_id()
+            .and_then(|root| self.snapshot.pins.get(&root))
+            .and_then(|pin| pin.checkpoint_ref.clone());
+        let handoff_fence = self
+            .active_mission()
+            .and_then(|m| m.r#ref.as_ref())
+            .map_or(2, |r| r.revision.saturating_add(1).max(2));
+        let rpc = self
+            .store
+            .handoff_mission(&mission_id, env_id, checkpoint_ref, handoff_fence);
+        self.run_receipt_with_toast(
+            "handoff thread",
+            rpc,
+            Some("Handed off thread"),
+            cx,
+            |_, _, _| {},
+        );
     }
 
     fn expected_draft_snapshot(&self, thread_id: &str, text: &str) -> String {
@@ -1320,6 +2389,10 @@ impl DesktopSession {
                 self.open_agent_inline(target, cx);
                 self.inline_steer_armed = true;
                 cx.notify();
+                true
+            }
+            AgentAction::SwitchModel => {
+                self.open_route_picker_for(Some(target.agent_id), cx);
                 true
             }
             AgentAction::FocusSubtree => {
@@ -1536,37 +2609,38 @@ impl DesktopSession {
         if !VIEW_STEMS.contains(&view_stem) {
             return Err(format!("unknown view `{view_stem}`"));
         }
-        use ManagementView::{Environments, NewMission, Routing};
+        use ManagementView::{Environments, Onboarding, Routing};
         let mut tab = PanelTab::Tree;
         let mut management = None;
         self.release_inline_agent();
         self.settings_open = false;
         self.drawer_open = false;
+        self.set_new_thread_popover_open(false);
+        self.new_thread_submitting = false;
+        self.new_thread_submit_seq = self.new_thread_submit_seq.wrapping_add(1);
+        self.account_popover_open = false;
+        self.route_picker_target_agent = None;
+        self.recovery_drawer_open = false;
+        self.queue_editor_open = false;
+        self.tree_expanded_decks.clear();
+        self.pending_reveal_agent = None;
+        self.staged_handoffs.clear();
+        self.backend_queued_handoffs.clear();
         self.capture_hover_agent = None;
         self.capture_menu_agent = None;
         self.command_palette_open = false;
         self.command_palette_query.clear();
         self.route_picker_open = false;
         self.selected_agent_id = None;
-        self.hovered_agent_id = None;
         self.context_menu = None;
         self.watcher_enabled_overrides.clear();
         self.tree_pan = (0.0, 0.0);
         self.tree_zoom = 1.0;
         self.tree_camera_custom = false;
         match view_stem {
-            "101-focused" => {
-                self.density = DensityMode::Guided;
-            }
+            "101-focused" | "201-portrait" => {}
             "102-veteran" | "122-command-center-4k" => {
-                self.density = DensityMode::Dense;
-                self.hovered_agent_id = Some(AGENT_MAP_VIEW.to_owned());
-                if view_stem == "102-veteran" {
-                    self.capture_hover_agent = Some(AGENT_MAP_VIEW.to_owned());
-                }
-            }
-            "201-portrait" => {
-                self.density = DensityMode::Dense;
+                self.capture_hover_agent = Some(AGENT_MAP_VIEW.to_owned());
             }
             "103-grid" => tab = PanelTab::Grid,
             "104-plan" => {
@@ -1605,7 +2679,7 @@ impl DesktopSession {
             }
             "116-mcp" => management = Some(Routing(RoutingTab::Mcp)),
             "117-machines" => management = Some(Environments(EnvTab::Machines)),
-            "118-launch" => management = Some(NewMission),
+            "118-launch" => management = Some(Onboarding(OnboardingStep::Launch)),
             "123-findings" => {
                 tab = PanelTab::Plan;
                 self.plan_sub_view = PlanSubView::Findings;
@@ -1620,9 +2694,7 @@ impl DesktopSession {
             "128-usage" => management = Some(Routing(RoutingTab::Usage)),
             "129-command-palette" => self.command_palette_open = true,
             "130-agent-menu" => {
-                self.density = DensityMode::Dense;
                 self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
-                self.hovered_agent_id = Some(AGENT_MAP_VIEW.to_owned());
                 self.capture_menu_agent = Some(AGENT_MAP_VIEW.to_owned());
                 self.context_menu = Some(ContextMenuState {
                     agent_id: AGENT_MAP_VIEW.to_owned(),
@@ -1633,7 +2705,6 @@ impl DesktopSession {
                 });
             }
             "131-inline-agent-chat" => {
-                self.density = DensityMode::Dense;
                 let target = self
                     .resolve_agent_target(AGENT_MAP_VIEW)
                     .unwrap_or_else(|| AgentTarget {
@@ -1642,6 +2713,45 @@ impl DesktopSession {
                         thread_id: THREAD_MAP_VIEW.to_owned(),
                     });
                 self.open_agent_inline_headless(target);
+            }
+            "w2-tree" | "w2-4k" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+            }
+            "w2-new-thread-popover" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+                self.set_new_thread_popover_open(true);
+            }
+            "w2-context-handoff" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+                let target = self
+                    .resolve_agent_target(AGENT_MAP_VIEW)
+                    .unwrap_or_else(|| AgentTarget {
+                        mission_id: self.active_mission_id.clone(),
+                        agent_id: AGENT_MAP_VIEW.to_owned(),
+                        thread_id: THREAD_MAP_VIEW.to_owned(),
+                    });
+                self.open_agent_inline_headless(target);
+                self.selected_agent_id = Some(AGENT_MAP_VIEW.to_owned());
+                self.route_picker_target_agent = Some(AGENT_MAP_VIEW.to_owned());
+                self.route_picker_open = true;
+            }
+            "w2-account-popover" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+                self.account_popover_open = true;
+            }
+            "w2-environments-3mode" => {
+                self.dev_mode = false;
+                management = Some(Environments(EnvTab::Connect));
+                self.remote_connect_mode = RemoteConnectMode::TailscalePairing;
+            }
+            "w2-portrait" => {
+                self.dev_mode = false;
+                tab = PanelTab::Tree;
+                self.portrait_fraction = 0.45;
             }
             _ => {}
         }
@@ -2314,7 +3424,7 @@ mod tests {
             .expect("restart_agent returns receipt");
         assert_eq!(
             classify_receipt("restart agent", &restart_receipt),
-            ReceiptOutcome::Rejected("restart agent: unsupported by backend".to_owned())
+            ReceiptOutcome::Accepted
         );
 
         let stop_req = agent::build_stop_subtree_request(
@@ -2346,10 +3456,18 @@ mod tests {
             target.canonical_thread_link(),
             "akort://mission/mission-live-courier/agent/agent-map-view/thread/thread-map-view"
         );
-        assert_eq!(AgentAction::ALL.len(), 9);
+        assert_eq!(AgentAction::ALL.len(), 10);
+        assert_eq!(VIEW_STEMS.len(), 35);
         assert!(VIEW_STEMS.contains(&"131-inline-agent-chat"));
         assert!(VIEW_STEMS.contains(&"102-veteran"));
         assert!(VIEW_STEMS.contains(&"130-agent-menu"));
+        assert!(VIEW_STEMS.contains(&"w2-tree"));
+        assert!(VIEW_STEMS.contains(&"w2-new-thread-popover"));
+        assert!(VIEW_STEMS.contains(&"w2-context-handoff"));
+        assert!(VIEW_STEMS.contains(&"w2-account-popover"));
+        assert!(VIEW_STEMS.contains(&"w2-environments-3mode"));
+        assert!(VIEW_STEMS.contains(&"w2-portrait"));
+        assert!(VIEW_STEMS.contains(&"w2-4k"));
     }
 
     #[test]
@@ -2476,5 +3594,1097 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[gpui::test]
+    fn wave2_view_stems_toasts_and_staged_handoff_lifecycle(cx: &mut gpui::TestAppContext) {
+        use akort_client::shadow::atlas::{
+            ACCOUNT_CLAUDE_MAX, AGENT_PR_WATCH, ENV_LOCAL, HARNESS_CLAUDE, MODEL_CLAUDE_OPUS,
+            POOL_CLAUDE,
+        };
+        use akort_client::{BackendMode, DeviceScope, connect};
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow)
+                .await
+                .expect("shadow backend connects");
+            let store = AkortStore::new(
+                connected.client,
+                DeviceScope {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    principal_id: "owner-test".to_owned(),
+                    device_id: "device-w2-session-test".to_owned(),
+                },
+            );
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+
+        let session = cx.new(|cx| {
+            DesktopSession::new(
+                rt.clone(),
+                store.clone(),
+                shadow,
+                "Shadow",
+                mission_id,
+                false,
+                cx,
+            )
+        });
+
+        session.update(cx, |s, cx| {
+            s.apply_initial_view("w2-new-thread-popover").unwrap();
+            assert!(s.new_thread_popover_open);
+            assert!(!s.dev_mode);
+
+            s.apply_initial_view("w2-context-handoff").unwrap();
+            assert!(s.route_picker_open);
+            assert_eq!(s.route_picker_target_agent.as_deref(), Some(AGENT_MAP_VIEW));
+            assert_eq!(
+                s.inline_agent.as_ref().map(|t| t.agent_id.as_str()),
+                Some(AGENT_MAP_VIEW)
+            );
+
+            s.apply_initial_view("w2-account-popover").unwrap();
+            assert!(s.account_popover_open);
+
+            s.apply_initial_view("w2-environments-3mode").unwrap();
+            assert_eq!(
+                s.active_management,
+                Some(ManagementView::Environments(EnvTab::Connect))
+            );
+            assert_eq!(s.remote_connect_mode, RemoteConnectMode::TailscalePairing);
+
+            s.apply_initial_view("w2-portrait").unwrap();
+            assert!((s.portrait_fraction - 0.45).abs() < f32::EPSILON);
+
+            s.apply_initial_view("w2-tree").unwrap();
+            assert_eq!(s.active_tab, PanelTab::Tree);
+            assert!(s.active_management.is_none());
+
+            // PR watch is Waiting (not Running), so AfterCurrentTurn stages locally + pushes Undo toast.
+            let staged = StagedHandoff {
+                target_route: v1::RouteTarget {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    harness_key: HARNESS_CLAUDE.to_owned(),
+                    model_key: MODEL_CLAUDE_OPUS.to_owned(),
+                    pool_key: POOL_CLAUDE.to_owned(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                },
+                account_key: ACCOUNT_CLAUDE_MAX.to_owned(),
+                display_label: "Claude Opus · Max".to_owned(),
+                context_mode: HandoffContextMode::SmartSummary,
+                timing: HandoffTiming::AfterCurrentTurn,
+            };
+            s.handoff_agent_route(AGENT_PR_WATCH, staged, cx);
+            assert!(s.staged_handoffs.contains_key(AGENT_PR_WATCH));
+            assert_eq!(s.toasts.len(), 1);
+            assert_eq!(s.toasts[0].kind, ToastKind::Undo);
+
+            let toast_id = s.toasts[0].id;
+            s.set_toast_hovered(toast_id, true, cx);
+            assert!(s.toasts[0].hovered);
+            s.trigger_toast_action(toast_id, cx);
+            assert!(!s.staged_handoffs.contains_key(AGENT_PR_WATCH));
+            assert!(s.toasts.is_empty());
+
+            s.toggle_tree_deck("deck-a", cx);
+            assert!(s.tree_expanded_decks.contains("deck-a"));
+            s.collapse_all_tree_decks(cx);
+            assert!(s.tree_expanded_decks.is_empty());
+
+            s.request_reveal_agent(AGENT_MAP_VIEW.to_owned(), cx);
+            assert_eq!(
+                s.take_pending_reveal_agent().as_deref(),
+                Some(AGENT_MAP_VIEW)
+            );
+            assert_eq!(s.take_pending_reveal_agent(), None);
+        });
+
+        store.close();
+    }
+
+    #[gpui::test]
+    fn wave2_mutations_dispatch_real_seam_a_rpcs_against_shadow(cx: &mut gpui::TestAppContext) {
+        use akort_client::shadow::atlas::{
+            ACCOUNT_CLAUDE_MAX, AGENT_COORDINATOR, ENV_LOCAL, HARNESS_CLAUDE, HEAD_248,
+            MODEL_CLAUDE_OPUS, POOL_CLAUDE, PROJECT_ATLAS,
+        };
+        use akort_client::{BackendMode, DeviceScope, connect};
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow)
+                .await
+                .expect("shadow backend connects");
+            let store = AkortStore::new(
+                connected.client,
+                DeviceScope {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    principal_id: "owner-test".to_owned(),
+                    device_id: "device-w2-mutations-test".to_owned(),
+                },
+            );
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+
+        let session = cx.new(|cx| {
+            DesktopSession::new(
+                rt.clone(),
+                store.clone(),
+                shadow,
+                "Shadow",
+                mission_id,
+                false,
+                cx,
+            )
+        });
+
+        let watched_before = store.snapshot().prs.get(PR_248).is_some_and(|p| p.watched);
+        session.update(cx, |s, cx| {
+            s.toggle_watch_pr(PR_248, cx);
+            s.approve_pr(PR_248, HEAD_248, cx);
+            s.handoff_agent_route(
+                AGENT_COORDINATOR,
+                StagedHandoff {
+                    target_route: v1::RouteTarget {
+                        environment_id: ENV_LOCAL.to_owned(),
+                        harness_key: HARNESS_CLAUDE.to_owned(),
+                        model_key: MODEL_CLAUDE_OPUS.to_owned(),
+                        pool_key: POOL_CLAUDE.to_owned(),
+                        effort_key: None,
+                        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                    },
+                    account_key: ACCOUNT_CLAUDE_MAX.to_owned(),
+                    display_label: "Claude Opus · Max".to_owned(),
+                    context_mode: HandoffContextMode::FullContext,
+                    timing: HandoffTiming::Immediate,
+                },
+                cx,
+            );
+            s.create_thread(
+                PROJECT_ATLAS.to_owned(),
+                v1::WorktreePolicy::SharedCheckout,
+                ENV_LOCAL.to_owned(),
+                "Verify wave 2 thread creation".to_owned(),
+                None,
+                cx,
+            );
+        });
+
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                store.wait_for(move |snap| {
+                    snap.prs.get(PR_248).is_some_and(|p| {
+                        p.watched != watched_before
+                            && p.approved_head_sha.as_deref() == Some(HEAD_248)
+                    }) && snap
+                        .pins
+                        .get(AGENT_COORDINATOR)
+                        .is_some_and(|p| p.account_key == ACCOUNT_CLAUDE_MAX)
+                        && snap
+                            .missions
+                            .values()
+                            .any(|m| m.title.contains("Verify wave 2 thread creation"))
+                }),
+            )
+            .await
+            .expect("mutations committed in shadow store")
+            .expect("store stream alive");
+        });
+
+        cx.run_until_parked();
+        session.read_with(cx, |s, _| {
+            assert_eq!(s.last_error, None);
+            assert!(
+                s.toasts
+                    .iter()
+                    .any(|t| t.title.as_ref() == "PR watch preference saved locally"),
+                "expected honest local PR watch toast, got {:?}",
+                s.toasts
+            );
+            assert!(
+                s.toasts
+                    .iter()
+                    .any(|t| t.title.as_ref() == "PR approval recorded locally"),
+                "expected honest local PR approval toast, got {:?}",
+                s.toasts
+            );
+            assert!(
+                s.toasts
+                    .iter()
+                    .any(|t| t.title.as_ref() == "Thread created"),
+                "expected Thread created toast, got {:?}",
+                s.toasts
+            );
+        });
+
+        store.close();
+    }
+
+    #[gpui::test]
+    fn deferred_after_turn_handoff_separates_local_undo_from_backend_queued_info(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use akort_client::shadow::atlas::{
+            ACCOUNT_CLAUDE_MAX, AGENT_PR_WATCH, ENV_LOCAL, HARNESS_CLAUDE, MODEL_CLAUDE_OPUS,
+            POOL_CLAUDE,
+        };
+        use akort_client::{BackendMode, DeviceScope, connect};
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow)
+                .await
+                .expect("shadow backend connects");
+            let store = AkortStore::new(
+                connected.client,
+                DeviceScope {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    principal_id: "owner-test".to_owned(),
+                    device_id: "device-w2-deferred-handoff-test".to_owned(),
+                },
+            );
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+
+        let session = cx.new(|cx| {
+            DesktopSession::new(
+                rt.clone(),
+                store.clone(),
+                shadow,
+                "Shadow",
+                mission_id,
+                false,
+                cx,
+            )
+        });
+
+        let next_turn_handoff = StagedHandoff {
+            target_route: v1::RouteTarget {
+                environment_id: ENV_LOCAL.to_owned(),
+                harness_key: HARNESS_CLAUDE.to_owned(),
+                model_key: MODEL_CLAUDE_OPUS.to_owned(),
+                pool_key: POOL_CLAUDE.to_owned(),
+                effort_key: None,
+                execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+            },
+            account_key: ACCOUNT_CLAUDE_MAX.to_owned(),
+            display_label: "Claude Opus · Max".to_owned(),
+            context_mode: HandoffContextMode::SmartSummary,
+            timing: HandoffTiming::AfterCurrentTurn,
+        };
+
+        // Client-side staged handoff (non-running agent) supports Undo and cancels cleanly.
+        let local_undo_toast_id = session.update(cx, |s, cx| {
+            assert_ne!(
+                s.agent(AGENT_PR_WATCH)
+                    .and_then(DesktopSession::agent_state),
+                Some(AgentState::Running)
+            );
+            s.handoff_agent_route(AGENT_PR_WATCH, next_turn_handoff.clone(), cx);
+            assert!(s.staged_handoffs.contains_key(AGENT_PR_WATCH));
+            assert!(!s.is_handoff_backend_queued(AGENT_PR_WATCH));
+            let toast = s
+                .toasts
+                .iter()
+                .find(|t| t.kind == ToastKind::Undo)
+                .expect("client-side staged handoff must push an Undo toast");
+            assert_eq!(
+                toast.undo,
+                Some(ToastUndoAction::CancelStagedHandoff {
+                    agent_id: AGENT_PR_WATCH.to_owned(),
+                })
+            );
+            toast.id
+        });
+        session.update(cx, |s, cx| {
+            s.trigger_toast_action(local_undo_toast_id, cx);
+        });
+        session.read_with(cx, |s, _| {
+            assert!(!s.staged_handoffs.contains_key(AGENT_PR_WATCH));
+            assert!(!s.is_handoff_backend_queued(AGENT_PR_WATCH));
+        });
+
+        // Backend-accepted NextTurn switch (running agent) pushes a non-undoable Info toast.
+        let pin_gen_before = store
+            .snapshot()
+            .pins
+            .get(AGENT_MAP_VIEW)
+            .map_or(0, |p| p.generation);
+        session.update(cx, |s, cx| {
+            assert_eq!(
+                s.agent(AGENT_MAP_VIEW)
+                    .and_then(DesktopSession::agent_state),
+                Some(AgentState::Running)
+            );
+            s.handoff_agent_route(AGENT_MAP_VIEW, next_turn_handoff.clone(), cx);
+        });
+
+        rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        });
+        cx.run_until_parked();
+
+        session.read_with(cx, |s, _| {
+            assert!(
+                s.staged_handoffs.contains_key(AGENT_MAP_VIEW),
+                "deferred Accepted receipt must keep queued handoff entry visible"
+            );
+            assert!(
+                s.is_handoff_backend_queued(AGENT_MAP_VIEW),
+                "deferred Accepted receipt must mark entry as backend-queued"
+            );
+            assert!(
+                !s.toasts
+                    .iter()
+                    .any(|t| t.title.as_ref().contains("Switched route")),
+                "deferred Accepted receipt must never claim Switched route: {:?}",
+                s.toasts
+            );
+            let toast = s
+                .toasts
+                .iter()
+                .find(|t| t.title.as_ref() == "Route switch queued for next turn")
+                .expect("expected deferred handoff info toast");
+            assert_eq!(toast.kind, ToastKind::Info);
+            assert_eq!(toast.undo, None);
+            assert_eq!(toast.action_label, None);
+        });
+
+        // Local cancel must not clear a backend-queued switch; only a terminal receipt clears it.
+        let queued_cmd_id = session.read_with(cx, |s, _| {
+            s.backend_queued_command_id(AGENT_MAP_VIEW)
+                .expect("backend-queued switch must track command_id")
+                .to_owned()
+        });
+        session.update(cx, |s, cx| {
+            s.cancel_staged_handoff(AGENT_MAP_VIEW, cx);
+        });
+        session.read_with(cx, |s, _| {
+            assert!(s.staged_handoffs.contains_key(AGENT_MAP_VIEW));
+            assert!(s.is_handoff_backend_queued(AGENT_MAP_VIEW));
+        });
+
+        rt.block_on(async {
+            store
+                .set_agent_route(
+                    AGENT_MAP_VIEW,
+                    next_turn_handoff.target_route.clone(),
+                    v1::ContextPolicy::Compact,
+                    v1::RouteApplyTiming::Immediate,
+                    Some(ACCOUNT_CLAUDE_MAX.to_owned()),
+                )
+                .await
+                .expect("pin advancing switch succeeds");
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                store.wait_for(move |snap| {
+                    snap.pins
+                        .get(AGENT_MAP_VIEW)
+                        .is_some_and(|p| p.generation > pin_gen_before)
+                        && snap
+                            .receipts
+                            .get(&queued_cmd_id)
+                            .is_some_and(|r| r.phase == Some(v1::ReceiptPhase::Rejected as i32))
+                }),
+            )
+            .await
+            .expect("superseded receipt settles")
+            .expect("store stream alive");
+        });
+        cx.run_until_parked();
+        session.read_with(cx, |s, _| {
+            assert!(!s.staged_handoffs.contains_key(AGENT_MAP_VIEW));
+            assert!(!s.is_handoff_backend_queued(AGENT_MAP_VIEW));
+        });
+
+        session.update(cx, |s, cx| {
+            s.open_new_thread_popover(cx);
+            s.create_thread(
+                "proj-nonexistent".to_owned(),
+                v1::WorktreePolicy::IsolatedPerLane,
+                ENV_LOCAL.to_owned(),
+                "Should preserve popover on error".to_owned(),
+                None,
+                cx,
+            );
+        });
+        rt.block_on(async {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        });
+        cx.run_until_parked();
+        session.read_with(cx, |s, _| {
+            assert!(
+                s.new_thread_popover_open,
+                "rejected CreateMission must keep popover open"
+            );
+            assert!(!s.new_thread_submitting);
+            assert!(
+                s.toasts.iter().any(|t| t.kind == ToastKind::Error),
+                "rejected CreateMission must push an Error toast"
+            );
+        });
+
+        store.close();
+    }
+
+    #[gpui::test]
+    fn new_thread_submission_fencing_protects_reopened_popover_and_newer_draft(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use akort_client::shadow::atlas::{ENV_LOCAL, PROJECT_ATLAS};
+        use akort_client::{BackendMode, DeviceScope, connect};
+        use parking_lot::Mutex;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow)
+                .await
+                .expect("shadow backend connects");
+            let store = AkortStore::new(
+                connected.client,
+                DeviceScope {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    principal_id: "owner-test".to_owned(),
+                    device_id: "device-w2-new-thread-fence-test".to_owned(),
+                },
+            );
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+
+        let session = cx.new(|cx| {
+            DesktopSession::new(
+                rt.clone(),
+                store.clone(),
+                shadow,
+                "Shadow",
+                mission_id,
+                false,
+                cx,
+            )
+        });
+
+        let initial_missions = store.snapshot().missions.len();
+        let prompt_draft = Arc::new(Mutex::new("First thread draft".to_owned()));
+        let first_cb_accepted = Arc::new(AtomicBool::new(false));
+        let second_cb_accepted = Arc::new(AtomicBool::new(true));
+
+        let prompt_for_cb = prompt_draft.clone();
+        let first_flag = first_cb_accepted.clone();
+        let second_flag = second_cb_accepted.clone();
+        session.update(cx, |s, cx| {
+            s.open_new_thread_popover(cx);
+            let submitted_prompt = prompt_draft.lock().clone();
+            s.create_thread_with_callback(
+                PROJECT_ATLAS.to_owned(),
+                v1::WorktreePolicy::IsolatedPerLane,
+                ENV_LOCAL.to_owned(),
+                submitted_prompt.clone(),
+                None,
+                cx,
+                move |accepted, _| {
+                    first_flag.store(accepted, Ordering::SeqCst);
+                    if !accepted {
+                        return false;
+                    }
+                    let mut draft = prompt_for_cb.lock();
+                    if *draft == submitted_prompt {
+                        draft.clear();
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+            assert!(s.new_thread_submitting);
+            assert_eq!(s.new_thread_submit_seq, 1);
+
+            // Second concurrent submission is blocked while the first is in flight.
+            s.create_thread_with_callback(
+                PROJECT_ATLAS.to_owned(),
+                v1::WorktreePolicy::IsolatedPerLane,
+                ENV_LOCAL.to_owned(),
+                "Blocked concurrent draft".to_owned(),
+                None,
+                cx,
+                move |accepted, _| {
+                    second_flag.store(accepted, Ordering::SeqCst);
+                    accepted
+                },
+            );
+            assert_eq!(s.new_thread_submit_seq, 1);
+
+            // Closing and reopening does not clear new_thread_submitting.
+            s.close_new_thread_popover(cx);
+            assert!(!s.new_thread_popover_open);
+            assert!(s.new_thread_submitting);
+
+            s.open_new_thread_popover(cx);
+            assert!(s.new_thread_popover_open);
+            assert!(s.new_thread_submitting);
+            *prompt_draft.lock() = "Newer reopened draft".to_owned();
+        });
+
+        assert!(!second_cb_accepted.load(Ordering::SeqCst));
+
+        rt.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                store.wait_for(|snap| {
+                    snap.missions
+                        .values()
+                        .any(|m| m.title.contains("First thread draft"))
+                }),
+            )
+            .await
+            .expect("first submission arrives in store")
+            .expect("store stream alive");
+        });
+        cx.run_until_parked();
+
+        session.read_with(cx, |s, _| {
+            assert!(
+                s.new_thread_popover_open,
+                "delayed completion from an earlier submission must not close a reopened popover"
+            );
+            assert!(!s.new_thread_submitting);
+            assert_eq!(s.snapshot.missions.len(), initial_missions + 1);
+        });
+        assert!(!first_cb_accepted.load(Ordering::SeqCst));
+        assert_eq!(*prompt_draft.lock(), "Newer reopened draft");
+
+        store.close();
+    }
+
+    #[gpui::test]
+    fn deferred_next_turn_receipt_clears_on_rejection_without_pin_bump_and_ignores_unrelated_rollover(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use akort_client::shadow::atlas::{
+            ACCOUNT_CLAUDE_MAX, ACCOUNT_NORTH, ENV_LOCAL, HARNESS_CLAUDE, MODEL_CLAUDE_OPUS,
+            POOL_CLAUDE,
+        };
+        use akort_client::{BackendMode, DeviceScope, connect};
+
+        let claude_next_turn = StagedHandoff {
+            target_route: v1::RouteTarget {
+                environment_id: ENV_LOCAL.to_owned(),
+                harness_key: HARNESS_CLAUDE.to_owned(),
+                model_key: MODEL_CLAUDE_OPUS.to_owned(),
+                pool_key: POOL_CLAUDE.to_owned(),
+                effort_key: None,
+                execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+            },
+            account_key: ACCOUNT_CLAUDE_MAX.to_owned(),
+            display_label: "Claude Opus · Max".to_owned(),
+            context_mode: HandoffContextMode::SmartSummary,
+            timing: HandoffTiming::AfterCurrentTurn,
+        };
+
+        // (a) Terminal Rejected receipt with unchanged pin.generation clears queued pill + pushes Error toast.
+        {
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime"),
+            );
+            let (store, shadow, mission_id) = rt.block_on(async {
+                let connected = connect(BackendMode::Shadow)
+                    .await
+                    .expect("shadow backend connects");
+                let store = AkortStore::new(
+                    connected.client,
+                    DeviceScope {
+                        environment_id: ENV_LOCAL.to_owned(),
+                        principal_id: "owner-test".to_owned(),
+                        device_id: "device-w2-rejected-unchanged-pin".to_owned(),
+                    },
+                );
+                let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+                (store, connected.shadow, mission_id)
+            });
+            let shadow_ctl = shadow.clone().expect("shadow controls");
+            let session = cx.new(|cx| {
+                DesktopSession::new(
+                    rt.clone(),
+                    store.clone(),
+                    shadow,
+                    "Shadow",
+                    mission_id,
+                    false,
+                    cx,
+                )
+            });
+
+            let pin_gen_before = store
+                .snapshot()
+                .pins
+                .get(AGENT_MAP_VIEW)
+                .map_or(0, |p| p.generation);
+            session.update(cx, |s, cx| {
+                s.handoff_agent_route(AGENT_MAP_VIEW, claude_next_turn.clone(), cx);
+            });
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            cx.run_until_parked();
+
+            let cmd_id = session.read_with(cx, |s, _| {
+                assert!(s.staged_handoffs.contains_key(AGENT_MAP_VIEW));
+                assert!(s.is_handoff_backend_queued(AGENT_MAP_VIEW));
+                s.backend_queued_command_id(AGENT_MAP_VIEW)
+                    .expect("queued handoff must track command_id")
+                    .to_owned()
+            });
+
+            let wait_cmd_id = cmd_id.clone();
+            rt.block_on(async {
+                shadow_ctl
+                    .inject(ScenarioInput::MacroQuotaExhausted {
+                        account_key: ACCOUNT_CLAUDE_MAX.to_owned(),
+                    })
+                    .await
+                    .expect("exhaust target account");
+                shadow_ctl
+                    .inject(ScenarioInput::TurnBoundary {
+                        agent_id: AGENT_MAP_VIEW.to_owned(),
+                    })
+                    .await
+                    .expect("advance turn boundary");
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    store.wait_for(move |snap| {
+                        snap.receipts
+                            .get(&wait_cmd_id)
+                            .is_some_and(|r| r.phase == Some(v1::ReceiptPhase::Rejected as i32))
+                    }),
+                )
+                .await
+                .expect("terminal Rejected receipt arrives")
+                .expect("store stream alive");
+            });
+            cx.run_until_parked();
+
+            session.read_with(cx, |s, _| {
+                assert_eq!(
+                    s.snapshot
+                        .pins
+                        .get(AGENT_MAP_VIEW)
+                        .map_or(0, |p| p.generation),
+                    pin_gen_before,
+                    "pin.generation must remain unchanged when target account is blocked"
+                );
+                assert!(!s.staged_handoffs.contains_key(AGENT_MAP_VIEW));
+                assert!(!s.is_handoff_backend_queued(AGENT_MAP_VIEW));
+                assert!(
+                    s.toasts.iter().any(|t| {
+                        t.kind == ToastKind::Error && t.title.as_ref().contains("blocked")
+                    }),
+                    "expected Error toast with rejection detail, got {:?}",
+                    s.toasts
+                );
+                assert!(
+                    !s.toasts
+                        .iter()
+                        .any(|t| t.title.as_ref().contains("Switched route")),
+                    "rejected deferred switch must never announce Switched route: {:?}",
+                    s.toasts
+                );
+            });
+            store.close();
+        }
+
+        // (b) Unrelated rollover pin bump while command receipt is still Accepted must not falsely announce Switched route.
+        {
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime"),
+            );
+            let (store, shadow, mission_id) = rt.block_on(async {
+                let connected = connect(BackendMode::Shadow)
+                    .await
+                    .expect("shadow backend connects");
+                let store = AkortStore::new(
+                    connected.client,
+                    DeviceScope {
+                        environment_id: ENV_LOCAL.to_owned(),
+                        principal_id: "owner-test".to_owned(),
+                        device_id: "device-w2-rollover-while-accepted".to_owned(),
+                    },
+                );
+                let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+                (store, connected.shadow, mission_id)
+            });
+            let shadow_ctl = shadow.clone().expect("shadow controls");
+            let session = cx.new(|cx| {
+                DesktopSession::new(
+                    rt.clone(),
+                    store.clone(),
+                    shadow,
+                    "Shadow",
+                    mission_id,
+                    false,
+                    cx,
+                )
+            });
+
+            let pin_gen_before = store
+                .snapshot()
+                .pins
+                .get(AGENT_MAP_VIEW)
+                .map_or(0, |p| p.generation);
+            session.update(cx, |s, cx| {
+                s.handoff_agent_route(AGENT_MAP_VIEW, claude_next_turn.clone(), cx);
+            });
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            cx.run_until_parked();
+
+            let cmd_id = session.read_with(cx, |s, _| {
+                s.backend_queued_command_id(AGENT_MAP_VIEW)
+                    .expect("queued handoff must track command_id")
+                    .to_owned()
+            });
+
+            rt.block_on(async {
+                shadow_ctl
+                    .inject(ScenarioInput::MacroQuotaExhausted {
+                        account_key: ACCOUNT_NORTH.to_owned(),
+                    })
+                    .await
+                    .expect("exhaust current account to trigger rollover");
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    store.wait_for(move |snap| {
+                        snap.pins
+                            .get(AGENT_MAP_VIEW)
+                            .is_some_and(|p| p.generation > pin_gen_before)
+                    }),
+                )
+                .await
+                .expect("unrelated rollover bumps pin.generation")
+                .expect("store stream alive");
+            });
+            cx.run_until_parked();
+
+            session.read_with(cx, |s, _| {
+                assert_eq!(
+                    s.snapshot.receipts.get(&cmd_id).and_then(|r| r.phase),
+                    Some(v1::ReceiptPhase::Accepted as i32),
+                    "command receipt must still be Accepted after unrelated rollover"
+                );
+                assert!(
+                    s.staged_handoffs.contains_key(AGENT_MAP_VIEW)
+                        && s.is_handoff_backend_queued(AGENT_MAP_VIEW),
+                    "unrelated rollover pin bump must not prematurely clear queued handoff"
+                );
+                assert!(
+                    !s.toasts
+                        .iter()
+                        .any(|t| t.title.as_ref().contains("Switched route")),
+                    "unrelated rollover pin bump must never announce Switched route: {:?}",
+                    s.toasts
+                );
+            });
+
+            let wait_cmd_id = cmd_id.clone();
+            rt.block_on(async {
+                shadow_ctl
+                    .inject(ScenarioInput::TurnBoundary {
+                        agent_id: AGENT_MAP_VIEW.to_owned(),
+                    })
+                    .await
+                    .expect("advance turn boundary");
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    store.wait_for(move |snap| {
+                        snap.receipts
+                            .get(&wait_cmd_id)
+                            .is_some_and(|r| r.phase == Some(v1::ReceiptPhase::Rejected as i32))
+                    }),
+                )
+                .await
+                .expect("stale pending switch settles as Rejected")
+                .expect("store stream alive");
+            });
+            cx.run_until_parked();
+
+            session.read_with(cx, |s, _| {
+                assert!(!s.staged_handoffs.contains_key(AGENT_MAP_VIEW));
+                assert!(!s.is_handoff_backend_queued(AGENT_MAP_VIEW));
+                assert!(
+                    s.toasts.iter().any(|t| {
+                        t.kind == ToastKind::Error && t.title.as_ref().contains("revision conflict")
+                    }),
+                    "expected revision conflict Error toast after rollover, got {:?}",
+                    s.toasts
+                );
+                assert!(
+                    !s.toasts
+                        .iter()
+                        .any(|t| t.title.as_ref().contains("Switched route")),
+                    "rejected switch after rollover must never announce Switched route: {:?}",
+                    s.toasts
+                );
+            });
+            store.close();
+        }
+
+        // (c) Terminal Completed receipt at TurnBoundary clears queued pill and pushes Switched route toast.
+        {
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime"),
+            );
+            let (store, shadow, mission_id) = rt.block_on(async {
+                let connected = connect(BackendMode::Shadow)
+                    .await
+                    .expect("shadow backend connects");
+                let store = AkortStore::new(
+                    connected.client,
+                    DeviceScope {
+                        environment_id: ENV_LOCAL.to_owned(),
+                        principal_id: "owner-test".to_owned(),
+                        device_id: "device-w2-deferred-completed".to_owned(),
+                    },
+                );
+                let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+                (store, connected.shadow, mission_id)
+            });
+            let shadow_ctl = shadow.clone().expect("shadow controls");
+            let session = cx.new(|cx| {
+                DesktopSession::new(
+                    rt.clone(),
+                    store.clone(),
+                    shadow,
+                    "Shadow",
+                    mission_id,
+                    false,
+                    cx,
+                )
+            });
+
+            session.update(cx, |s, cx| {
+                s.handoff_agent_route(AGENT_MAP_VIEW, claude_next_turn.clone(), cx);
+            });
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            cx.run_until_parked();
+
+            let cmd_id = session.read_with(cx, |s, _| {
+                s.backend_queued_command_id(AGENT_MAP_VIEW)
+                    .expect("queued handoff must track command_id")
+                    .to_owned()
+            });
+
+            let wait_cmd_id = cmd_id.clone();
+            rt.block_on(async {
+                shadow_ctl
+                    .inject(ScenarioInput::TurnBoundary {
+                        agent_id: AGENT_MAP_VIEW.to_owned(),
+                    })
+                    .await
+                    .expect("advance turn boundary");
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    store.wait_for(move |snap| {
+                        snap.receipts
+                            .get(&wait_cmd_id)
+                            .is_some_and(|r| r.phase == Some(v1::ReceiptPhase::Completed as i32))
+                    }),
+                )
+                .await
+                .expect("terminal Completed receipt arrives")
+                .expect("store stream alive");
+            });
+            cx.run_until_parked();
+
+            session.read_with(cx, |s, _| {
+                assert!(!s.staged_handoffs.contains_key(AGENT_MAP_VIEW));
+                assert!(!s.is_handoff_backend_queued(AGENT_MAP_VIEW));
+                assert!(
+                    s.toasts.iter().any(|t| {
+                        t.kind == ToastKind::Info && t.title.as_ref().contains("Switched route")
+                    }),
+                    "expected Switched route Info toast on Completed receipt, got {:?}",
+                    s.toasts
+                );
+            });
+            store.close();
+        }
+
+        // (d) A rejected second handoff for the same agent must NOT clear an earlier accepted NextTurn command.
+        {
+            let rt = Arc::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime"),
+            );
+            let (store, shadow, mission_id) = rt.block_on(async {
+                let connected = connect(BackendMode::Shadow)
+                    .await
+                    .expect("shadow backend connects");
+                let store = AkortStore::new(
+                    connected.client,
+                    DeviceScope {
+                        environment_id: ENV_LOCAL.to_owned(),
+                        principal_id: "owner-test".to_owned(),
+                        device_id: "device-w2-deferred-second-rejected".to_owned(),
+                    },
+                );
+                let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+                (store, connected.shadow, mission_id)
+            });
+            let shadow_ctl = shadow.clone().expect("shadow controls");
+            let session = cx.new(|cx| {
+                DesktopSession::new(
+                    rt.clone(),
+                    store.clone(),
+                    shadow,
+                    "Shadow",
+                    mission_id,
+                    false,
+                    cx,
+                )
+            });
+
+            // First handoff is accepted and queued for next turn.
+            session.update(cx, |s, cx| {
+                s.handoff_agent_route(AGENT_MAP_VIEW, claude_next_turn.clone(), cx);
+            });
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            cx.run_until_parked();
+
+            let first_cmd_id = session.read_with(cx, |s, _| {
+                s.backend_queued_command_id(AGENT_MAP_VIEW)
+                    .expect("first queued handoff must track command_id")
+                    .to_owned()
+            });
+
+            // Second handoff for the same agent targets a nonexistent model and is rejected.
+            let bad_handoff = StagedHandoff {
+                target_route: v1::RouteTarget {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    harness_key: "claude".to_owned(),
+                    model_key: "model-does-not-exist".to_owned(),
+                    pool_key: "claude-max".to_owned(),
+                    effort_key: None,
+                    execution_mode: None,
+                },
+                account_key: String::new(),
+                display_label: "Missing model".to_owned(),
+                context_mode: HandoffContextMode::SmartSummary,
+                timing: HandoffTiming::AfterCurrentTurn,
+            };
+            session.update(cx, |s, cx| {
+                s.handoff_agent_route(AGENT_MAP_VIEW, bad_handoff, cx);
+            });
+            rt.block_on(async {
+                for _ in 0..8 {
+                    tokio::task::yield_now().await;
+                }
+            });
+            cx.run_until_parked();
+
+            // Earlier accepted NextTurn handoff must remain intact while the rejection surfaces an error toast.
+            session.read_with(cx, |s, _| {
+                assert_eq!(
+                    s.backend_queued_command_id(AGENT_MAP_VIEW),
+                    Some(first_cmd_id.as_str()),
+                    "rejected second handoff must not clear an earlier accepted command"
+                );
+                assert_eq!(
+                    s.staged_handoffs
+                        .get(AGENT_MAP_VIEW)
+                        .map(|h| h.display_label.as_str()),
+                    Some("Claude Opus · Max"),
+                    "earlier accepted staged handoff label must remain visible"
+                );
+                assert!(
+                    s.toasts.iter().any(|t| t.kind == ToastKind::Error),
+                    "rejected second handoff must still surface an error toast"
+                );
+            });
+
+            // Advancing TurnBoundary still settles the first accepted handoff cleanly.
+            let wait_cmd_id = first_cmd_id.clone();
+            rt.block_on(async {
+                shadow_ctl
+                    .inject(ScenarioInput::TurnBoundary {
+                        agent_id: AGENT_MAP_VIEW.to_owned(),
+                    })
+                    .await
+                    .expect("advance turn boundary");
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    store.wait_for(move |snap| {
+                        snap.receipts
+                            .get(&wait_cmd_id)
+                            .is_some_and(|r| r.phase == Some(v1::ReceiptPhase::Completed as i32))
+                    }),
+                )
+                .await
+                .expect("first command settles Completed at turn boundary")
+                .expect("store stream alive");
+            });
+            cx.run_until_parked();
+
+            session.read_with(cx, |s, _| {
+                assert!(!s.staged_handoffs.contains_key(AGENT_MAP_VIEW));
+                assert!(!s.is_handoff_backend_queued(AGENT_MAP_VIEW));
+            });
+            store.close();
+        }
     }
 }

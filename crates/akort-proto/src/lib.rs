@@ -24,6 +24,41 @@ pub enum ConversionError {
     InvalidRequestId { field: &'static str, reason: String },
     #[error("{field} is not a representable timestamp")]
     InvalidTimestamp { field: &'static str },
+    #[error("{field} value {value} is below minimum {min}")]
+    BelowMinimum {
+        field: &'static str,
+        value: u64,
+        min: u64,
+    },
+    #[error("{field} value {value} exceeds maximum {max}")]
+    AboveMaximum {
+        field: &'static str,
+        value: u64,
+        max: u64,
+    },
+}
+
+pub const MIN_OUTAGE_FAILOVER_SECS: u64 = 45;
+pub const MAX_OUTAGE_FAILOVER_SECS: u64 = 86_400;
+
+pub fn validate_outage_failover_secs(secs: Option<u64>) -> Result<(), ConversionError> {
+    if let Some(value) = secs {
+        if value < MIN_OUTAGE_FAILOVER_SECS {
+            return Err(ConversionError::BelowMinimum {
+                field: "on_provider_outage_after_secs",
+                value,
+                min: MIN_OUTAGE_FAILOVER_SECS,
+            });
+        }
+        if value > MAX_OUTAGE_FAILOVER_SECS {
+            return Err(ConversionError::AboveMaximum {
+                field: "on_provider_outage_after_secs",
+                value,
+                max: MAX_OUTAGE_FAILOVER_SECS,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Converts a presence-tracked closed enum field, rejecting absent or unknown values instead of defaulting.

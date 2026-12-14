@@ -8,7 +8,7 @@ use crate::daemon::AkortDaemon;
 use crate::error::issue_status;
 use crate::plan_engine::{self, SettleOutcome};
 use crate::scheduler::{self, ErrorOutcome};
-use crate::{harness, process};
+use crate::{harness, process, remote};
 
 impl AkortDaemon {
     async fn host_call<R: Send + 'static>(
@@ -193,5 +193,23 @@ impl AkortDaemon {
             harness::complete_handshake(tx, &key, verified, permissions_reviewed)
         })
         .await
+    }
+
+    pub async fn report_host_unreachable(
+        &self,
+        environment_id: &str,
+    ) -> Result<v1::Environment, Status> {
+        let env_id = environment_id.to_owned();
+        self.host_call(move |tx| remote::mark_host_unreachable(tx, &env_id))
+            .await
+    }
+
+    pub async fn report_host_reachable(
+        &self,
+        environment_id: &str,
+    ) -> Result<Vec<v1::Mission>, Status> {
+        let env_id = environment_id.to_owned();
+        self.host_call(move |tx| remote::mark_host_reachable(tx, &env_id))
+            .await
     }
 }

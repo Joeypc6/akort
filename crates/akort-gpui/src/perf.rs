@@ -1,6 +1,7 @@
 //! Pure 120fps Tree math: left-to-right layout, viewport culling, zoom LOD, edge curves and the bounded minimap cache.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use crate::layout::Rect;
 use crate::theme::AgentState;
@@ -25,15 +26,7 @@ pub struct TreeMetrics {
 }
 
 impl TreeMetrics {
-    /// Board 101 Guided: 256×120 cards, 320 column pitch, 160 sibling pitch (40px vertical gap).
-    pub const GUIDED: TreeMetrics = TreeMetrics {
-        card_w: 256.0,
-        card_h: 120.0,
-        column_pitch: 320.0,
-        sibling_pitch: 160.0,
-    };
-    /// Board 102 Dense: 156×100 cards, 178 column pitch, 138 sibling pitch (38px vertical gap for L4 tray clearance).
-    pub const DENSE: TreeMetrics = TreeMetrics {
+    pub const DEFAULT: TreeMetrics = TreeMetrics {
         card_w: 156.0,
         card_h: 100.0,
         column_pitch: 178.0,
@@ -283,6 +276,118 @@ impl Camera {
             world.0 - anchor.0 / self.zoom,
             world.1 - anchor.1 / self.zoom,
         );
+    }
+}
+
+pub const CAMERA_ZOOM_MIN: f32 = 0.15;
+pub const CAMERA_ZOOM_MAX: f32 = 1.5;
+pub const CAMERA_TWEEN_DURATION_MS: u64 = 180;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraTween {
+    pub from: Camera,
+    pub to: Camera,
+    pub started_at: Instant,
+    pub duration_ms: u64,
+}
+
+impl CameraTween {
+    pub fn new(from: Camera, to: Camera, started_at: Instant) -> Self {
+        Self {
+            from,
+            to,
+            started_at,
+            duration_ms: CAMERA_TWEEN_DURATION_MS,
+        }
+    }
+
+    pub fn with_duration(from: Camera, to: Camera, started_at: Instant, duration_ms: u64) -> Self {
+        Self {
+            from,
+            to,
+            started_at,
+            duration_ms,
+        }
+    }
+
+    pub fn sample(&self, now: Instant) -> (Camera, bool) {
+        if self.duration_ms == 0 {
+            return (self.to, true);
+        }
+        let elapsed_ms = now.saturating_duration_since(self.started_at).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / self.duration_ms as f32).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            return (self.to, true);
+        }
+        let e = ease_out_quint(t);
+        let cam = Camera {
+            pan: (
+                self.from.pan.0 + (self.to.pan.0 - self.from.pan.0) * e,
+                self.from.pan.1 + (self.to.pan.1 - self.from.pan.1) * e,
+            ),
+            zoom: self.from.zoom + (self.to.zoom - self.from.zoom) * e,
+        };
+        (cam, false)
+    }
+}
+
+pub fn ease_out_quint(t: f32) -> f32 {
+    let clamped = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - clamped).powi(5)
+}
+
+pub fn apply_pan_delta(cam: &mut Camera, dx: f32, dy: f32) {
+    if !dx.is_finite() || !dy.is_finite() || cam.zoom <= 0.0 {
+        return;
+    }
+    cam.pan.0 -= dx / cam.zoom;
+    cam.pan.1 -= dy / cam.zoom;
+}
+
+pub fn apply_damped_zoom(cam: &mut Camera, anchor: (f32, f32), wheel_dy: f32) {
+    if !wheel_dy.is_finite() {
+        return;
+    }
+    let world = cam.screen_to_world(anchor);
+    let factor = (-wheel_dy * 0.0018).exp();
+    cam.zoom = (cam.zoom * factor).clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+    cam.pan = (world.0 - anchor.0 / cam.zoom, world.1 - anchor.1 / cam.zoom);
+}
+
+pub fn apply_pinch_zoom(cam: &mut Camera, anchor: (f32, f32), pinch_delta: f32) {
+    if !pinch_delta.is_finite() {
+        return;
+    }
+    let world = cam.screen_to_world(anchor);
+    let factor = (1.0 + pinch_delta).max(0.01);
+    cam.zoom = (cam.zoom * factor).clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+    cam.pan = (world.0 - anchor.0 / cam.zoom, world.1 - anchor.1 / cam.zoom);
+}
+
+pub fn fit_camera_rect(
+    min_x: f32,
+    min_y: f32,
+    max_x: f32,
+    max_y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    padding: f32,
+) -> Camera {
+    let bw = (max_x - min_x).max(1.0);
+    let bh = (max_y - min_y).max(1.0);
+    let avail_w = (viewport_w - 2.0 * padding).max(1.0);
+    let avail_h = (viewport_h - 2.0 * padding).max(1.0);
+    let zoom = (avail_w / bw)
+        .min(avail_h / bh)
+        .clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    Camera {
+        pan: (
+            cx - viewport_w / (2.0 * zoom),
+            cy - viewport_h / (2.0 * zoom),
+        ),
+        zoom,
     }
 }
 
@@ -569,15 +674,15 @@ mod tests {
     #[test]
     fn parents_center_over_child_spans() {
         let nodes = broad(3);
-        let layout = layout_tree(&nodes, TreeMetrics::GUIDED);
+        let layout = layout_tree(&nodes, TreeMetrics::DEFAULT);
         let root = layout.card("root").unwrap();
         let first = layout.card("n0").unwrap();
         let last = layout.card("n2").unwrap();
         assert_eq!(root.rect.y, (first.rect.y + last.rect.y) / 2.0);
-        assert_eq!(first.rect.x, TreeMetrics::GUIDED.column_pitch);
+        assert_eq!(first.rect.x, TreeMetrics::DEFAULT.column_pitch);
         assert_eq!(
             last.rect.y - first.rect.y,
-            2.0 * TreeMetrics::GUIDED.sibling_pitch
+            2.0 * TreeMetrics::DEFAULT.sibling_pitch
         );
     }
 
@@ -600,7 +705,7 @@ mod tests {
     #[test]
     fn minimap_is_bounded_and_camera_moves_never_rebuild() {
         let nodes = broad(2_000);
-        let layout = layout_tree(&nodes, TreeMetrics::DENSE);
+        let layout = layout_tree(&nodes, TreeMetrics::DEFAULT);
         let mut cache = MinimapCache::default();
         assert!(cache.sync(&layout, 1, 1));
         assert!(cache.buckets.len() <= MINIMAP_BUCKETS_MAX);
@@ -627,7 +732,7 @@ mod tests {
     #[test]
     fn culling_visits_only_the_expanded_viewport() {
         let nodes = broad(2_000);
-        let layout = layout_tree(&nodes, TreeMetrics::DENSE);
+        let layout = layout_tree(&nodes, TreeMetrics::DEFAULT);
         let camera = Camera {
             pan: (0.0, 40_000.0),
             zoom: 1.0,
@@ -666,7 +771,7 @@ mod tests {
         ];
         let metrics = TreeMetrics {
             sibling_pitch: 10_000.0,
-            ..TreeMetrics::GUIDED
+            ..TreeMetrics::DEFAULT
         };
         let layout = layout_tree(&nodes, metrics);
         let (ax, ay) = layout.card("a").unwrap().right_mid();
@@ -690,5 +795,55 @@ mod tests {
         camera.zoom_at(anchor, 0.5);
         let after = camera.screen_to_world(anchor);
         assert!((before.0 - after.0).abs() < 1e-3 && (before.1 - after.1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn camera_tween_and_physics_helpers() {
+        use std::time::Duration;
+
+        let t0 = Instant::now();
+        let from = Camera {
+            pan: (0.0, 0.0),
+            zoom: 0.5,
+        };
+        let to = Camera {
+            pan: (100.0, 200.0),
+            zoom: 1.0,
+        };
+        let tween = CameraTween::new(from, to, t0);
+        let (start_cam, done_start) = tween.sample(t0);
+        assert!(!done_start);
+        assert_eq!(start_cam, from);
+        let (mid_cam, done_mid) = tween.sample(t0 + Duration::from_millis(90));
+        assert!(!done_mid);
+        assert!(mid_cam.zoom > 0.9 && mid_cam.zoom < 1.0);
+        let (end_cam, done_end) = tween.sample(t0 + Duration::from_millis(180));
+        assert!(done_end);
+        assert_eq!(end_cam, to);
+
+        let mut cam = Camera {
+            pan: (10.0, 20.0),
+            zoom: 0.5,
+        };
+        apply_pan_delta(&mut cam, 25.0, -10.0);
+        assert_eq!(cam.pan, (-40.0, 40.0));
+
+        let anchor = (150.0, 100.0);
+        let before = cam.screen_to_world(anchor);
+        apply_damped_zoom(&mut cam, anchor, -120.0);
+        assert!(cam.zoom > 0.5 && cam.zoom <= CAMERA_ZOOM_MAX);
+        let after = cam.screen_to_world(anchor);
+        assert!((before.0 - after.0).abs() < 1e-2 && (before.1 - after.1).abs() < 1e-2);
+
+        apply_damped_zoom(&mut cam, anchor, 100_000.0);
+        assert_eq!(cam.zoom, CAMERA_ZOOM_MIN);
+        apply_pinch_zoom(&mut cam, anchor, 50.0);
+        assert_eq!(cam.zoom, CAMERA_ZOOM_MAX);
+
+        let fit = fit_camera_rect(0.0, 0.0, 400.0, 200.0, 800.0, 600.0, 40.0);
+        assert_eq!(fit.zoom, CAMERA_ZOOM_MAX);
+        let center_screen = fit.world_to_screen((200.0, 100.0));
+        assert!((center_screen.0 - 400.0).abs() < 1e-2);
+        assert!((center_screen.1 - 300.0).abs() < 1e-2);
     }
 }

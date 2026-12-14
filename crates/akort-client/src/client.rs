@@ -143,6 +143,7 @@ macro_rules! for_each_unary_rpc {
                 update_role(UpdateRoleRequest) -> Receipt;
                 set_mcp_server(SetMcpServerRequest) -> Receipt;
                 set_account_status(SetAccountStatusRequest) -> Receipt;
+                set_agent_route(SetAgentRouteRequest) -> Receipt;
             }
             environment_service_client::EnvironmentServiceClient {
                 list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse;

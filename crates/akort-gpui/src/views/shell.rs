@@ -20,16 +20,19 @@ use crate::layout::{
     portrait_fraction_from_pointer_y,
 };
 use crate::session::{
-    AgentPresentation, AgentTarget, DensityMode, DesktopSession, DetailsSubView, EnvTab,
-    ManagementView, PanelTab, RoutingTab,
+    AgentPresentation, AgentTarget, DesktopSession, DetailsSubView, EnvTab, ManagementView,
+    PanelTab, RoutingTab, WindowKey,
 };
 use crate::theme::{self, AgentState};
+use crate::v1;
 use crate::views::coordinator::{
     CoordinatorUiState, coordinator_composer_focus_handle, render_coordinator_with_state,
 };
 use crate::views::shortcuts::{
-    DismissTarget, DismissTopLayer, ROOT_KEY_CONTEXT, SwitchTab1, SwitchTab2, SwitchTab3,
-    SwitchTab4, SwitchTab5, SwitchTab6, TogglePalette, ToggleSidebar, resolve_dismiss_target,
+    DismissState, DismissTarget, DismissTopLayer, NewThread, OpenRoutePicker, OpenSettings,
+    PopOutActive, ROOT_KEY_CONTEXT, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4, SwitchTab5,
+    SwitchTab6, TogglePalette, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset, chord,
+    resolve_dismiss_state, shift_chord,
 };
 use crate::views::{
     agent_chat, details, environments, grid, local, needs_you, onboarding, overlays, placed, plan,
@@ -243,21 +246,29 @@ impl RootView {
     ) {
         let window_id = window.window_handle().window_id();
         let dropdown_open = self.shell_ui.read(cx).has_open_menu();
-        let target = {
+        let state = {
             let s = self.session.read(cx);
-            let context_menu_open = s
-                .context_menu
-                .as_ref()
-                .is_some_and(|m| m.matches_window(window_id, true));
-            resolve_dismiss_target(
-                context_menu_open,
-                s.route_picker_open,
-                s.command_palette_open,
-                dropdown_open,
-                s.drawer_open,
-            )
+            DismissState {
+                context_menu_open: s
+                    .context_menu
+                    .as_ref()
+                    .is_some_and(|m| m.matches_window(window_id, true)),
+                account_popover_open: s.account_popover_open,
+                new_thread_popover_open: s.new_thread_popover_open,
+                route_picker_open: s.route_picker_open,
+                command_palette_open: s.command_palette_open,
+                shell_dropdown_open: dropdown_open,
+                recovery_drawer_open: s.recovery_drawer_open,
+                queue_editor_open: s.queue_editor_open,
+                drawer_open: s.drawer_open,
+                inline_agent_open: s.inline_agent.is_some(),
+                focused_subtree_active: s.tree_focused_subtree.is_some(),
+                selected_agent_active: s.selected_agent_id.is_some(),
+                settings_open: s.settings_open,
+                management_open: s.active_management.is_some(),
+            }
         };
-        match target {
+        match resolve_dismiss_state(&state) {
             Some(DismissTarget::ContextMenu) => {
                 self.session.update(cx, |s, cx| {
                     if s.context_menu
@@ -269,9 +280,17 @@ impl RootView {
                     }
                 });
             }
+            Some(DismissTarget::AccountPopover) => {
+                self.session.update(cx, |s, cx| s.close_account_popover(cx));
+            }
+            Some(DismissTarget::NewThreadPopover) => {
+                self.session
+                    .update(cx, |s, cx| s.close_new_thread_popover(cx));
+            }
             Some(DismissTarget::RoutePicker) => {
                 self.session.update(cx, |s, cx| {
                     s.route_picker_open = false;
+                    s.route_picker_target_agent = None;
                     cx.notify();
                 });
             }
@@ -285,13 +304,139 @@ impl RootView {
                     }
                 });
             }
+            Some(DismissTarget::RecoveryDrawer) => {
+                self.session.update(cx, |s, cx| {
+                    s.recovery_drawer_open = false;
+                    cx.notify();
+                });
+            }
+            Some(DismissTarget::QueueEditor) => {
+                self.session.update(cx, |s, cx| {
+                    s.queue_editor_open = false;
+                    cx.notify();
+                });
+            }
             Some(DismissTarget::SidebarDrawer) => {
                 self.session.update(cx, |s, cx| {
                     s.set_drawer_open(false, cx);
                 });
             }
+            Some(DismissTarget::InlineAgent) => {
+                self.session.update(cx, |s, cx| {
+                    s.back_to_tree(cx);
+                });
+            }
+            Some(DismissTarget::FocusedSubtree) => {
+                self.session.update(cx, |s, cx| {
+                    s.tree_focused_subtree = None;
+                    cx.notify();
+                });
+            }
+            Some(DismissTarget::SelectedAgent) => {
+                self.session.update(cx, |s, cx| {
+                    s.select_agent(None, cx);
+                });
+            }
+            Some(DismissTarget::Settings) => {
+                self.session.update(cx, |s, cx| {
+                    s.set_settings_open(false, cx);
+                });
+            }
+            Some(DismissTarget::ManagementView) => {
+                self.session.update(cx, |s, cx| {
+                    s.open_management(None, cx);
+                });
+            }
             None => {}
         }
+    }
+
+    fn handle_new_thread(&mut self, _: &NewThread, _: &mut Window, cx: &mut Context<Self>) {
+        self.shell_ui.update(cx, |ui, cx| {
+            if ui.close_menus() {
+                cx.notify();
+            }
+        });
+        self.session.update(cx, |s, cx| {
+            s.set_drawer_open(false, cx);
+            s.open_new_thread_popover(cx);
+        });
+    }
+
+    fn handle_open_route_picker(
+        &mut self,
+        _: &OpenRoutePicker,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_ui.update(cx, |ui, cx| {
+            if ui.close_menus() {
+                cx.notify();
+            }
+        });
+        self.session.update(cx, |s, cx| {
+            s.open_route_picker_for(None, cx);
+        });
+    }
+
+    fn handle_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.shell_ui.update(cx, |ui, cx| {
+            if ui.close_menus() {
+                cx.notify();
+            }
+        });
+        self.session.update(cx, |s, cx| {
+            s.open_management(None, cx);
+            s.set_settings_open(true, cx);
+        });
+    }
+
+    fn handle_pop_out_active(
+        &mut self,
+        _: &PopOutActive,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.update(cx, |s, cx| {
+            let key = if let Some(target) = &s.inline_agent {
+                Some(target.popout_key())
+            } else if let Some(agent_id) = &s.selected_agent_id {
+                Some(WindowKey::agent(
+                    s.mission_id_for_agent(agent_id),
+                    agent_id.clone(),
+                ))
+            } else {
+                s.active_popout_key()
+            };
+            if let Some(key) = key {
+                s.open_or_focus_popout(key, window, cx);
+            }
+        });
+    }
+
+    fn handle_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            s.tree_camera_custom = false;
+            s.tree_pan = (0.0, 0.0);
+            s.tree_zoom = 1.0;
+            cx.notify();
+        });
+    }
+
+    fn handle_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            s.tree_zoom = (s.tree_zoom * 1.15).clamp(0.15, 1.5);
+            s.tree_camera_custom = true;
+            cx.notify();
+        });
+    }
+
+    fn handle_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+        self.session.update(cx, |s, cx| {
+            s.tree_zoom = (s.tree_zoom / 1.15).clamp(0.15, 1.5);
+            s.tree_camera_custom = true;
+            cx.notify();
+        });
     }
 
     fn switch_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -556,6 +701,13 @@ impl Render for RootView {
             .on_action(cx.listener(Self::handle_switch_tab_4))
             .on_action(cx.listener(Self::handle_switch_tab_5))
             .on_action(cx.listener(Self::handle_switch_tab_6))
+            .on_action(cx.listener(Self::handle_new_thread))
+            .on_action(cx.listener(Self::handle_open_route_picker))
+            .on_action(cx.listener(Self::handle_open_settings))
+            .on_action(cx.listener(Self::handle_pop_out_active))
+            .on_action(cx.listener(Self::handle_zoom_reset))
+            .on_action(cx.listener(Self::handle_zoom_in))
+            .on_action(cx.listener(Self::handle_zoom_out))
             .capture_key_down(cx.listener(Self::handle_context_menu_key_down))
             .on_key_down(cx.listener(Self::handle_shifted_key_down))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
@@ -575,9 +727,7 @@ pub fn layout_for(session: &DesktopSession, width: f32, height: f32) -> LayoutRe
     compute_layout_with_split(
         width,
         height,
-        session.density,
         session.sidebar_collapsed,
-        session.active_tab,
         session.active_management.is_some(),
         session.portrait_fraction,
     )
@@ -646,9 +796,7 @@ fn compose_with_state(
                 ManagementView::Environments(_) => {
                     environments::render_environments(session, layout, cx)
                 }
-                ManagementView::Onboarding(_) | ManagementView::NewMission => {
-                    onboarding::render_onboarding(session, layout, cx)
-                }
+                ManagementView::Onboarding(_) => onboarding::render_onboarding(session, layout, cx),
             };
             let area = management_area(layout);
             root = root.child(placed(area).child(body));
@@ -876,6 +1024,10 @@ fn render_chrome(
                             theme::MUTED
                         },
                     ))
+                    .tooltip(components::tooltip_with_shortcut(
+                        "Toggle sidebar",
+                        chord("B"),
+                    ))
                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_drawer(cx))),
             )
             .child(brand::pin_block_mark(18.0));
@@ -891,6 +1043,10 @@ fn render_chrome(
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(components::icon("panel-left", 15.0, theme::MUTED))
+                .tooltip(components::tooltip_with_shortcut(
+                    "Expand sidebar",
+                    chord("B"),
+                ))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_sidebar(cx))),
         );
     }
@@ -921,7 +1077,7 @@ fn render_chrome(
             .text_color(theme::BODY)
             .cursor_pointer()
             .child(components::icon("arrow-left", 13.0, theme::MUTED))
-            .child("Back to mission")
+            .child("Back to thread")
             .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                 s.open_management(None, cx);
             }));
@@ -945,13 +1101,8 @@ fn render_chrome(
         .map_or("Live courier tracking", |m| m.title.as_str())
         .to_owned();
     let paused = session.is_paused();
-    let guided = session.density == DensityMode::Guided;
     let requests = session.snapshot.open_requests().len();
-    let stage_label = if guided {
-        "Build · 1/4"
-    } else {
-        "Build · 4/6"
-    };
+    let stage_label = "Build · 4/6";
 
     let pause_ui = shell_ui.cloned();
     let split_pause = div()
@@ -1001,6 +1152,7 @@ fn render_chrome(
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(components::icon("chevron-down", 12.0, theme::MUTED))
+                .tooltip(components::text_tooltip("Thread controls"))
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     if let Some(ui) = &pause_ui {
                         ui.update(cx, |s, cx| {
@@ -1061,24 +1213,13 @@ fn render_chrome(
         );
     }
 
-    let visible_tabs: &[PanelTab] = if guided {
-        &[
-            PanelTab::Tree,
-            PanelTab::Plan,
-            PanelTab::NeedsYou,
-            PanelTab::Details,
-        ]
-    } else {
-        &PanelTab::ALL
-    };
-
     let tabs = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.0))
         .h_full()
-        .children(visible_tabs.iter().copied().map(|tab| {
+        .children(PanelTab::ALL.iter().copied().map(|tab| {
             let active = session.active_tab == tab
                 && session.active_management.is_none()
                 && !session.settings_open;
@@ -1214,7 +1355,6 @@ fn management_header_title(view: ManagementView) -> &'static str {
         ManagementView::Routing(_) => "Routing & Accounts",
         ManagementView::Environments(_) => "Environments",
         ManagementView::Onboarding(_) => "Onboarding",
-        ManagementView::NewMission => "New mission",
     }
 }
 
@@ -1268,7 +1408,7 @@ fn render_shell_dropdowns(
                     theme::INK,
                     if paused { "Resume Tree" } else { "Pause Tree" },
                 ))
-                .child(components::keycap("⇧⌘P"))
+                .child(components::keycap(shift_chord("P")))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                     s.pause_or_resume_tree(cx);
                     ui_pause.update(cx, |u, cx| {
@@ -1295,7 +1435,7 @@ fn render_shell_dropdowns(
                     "Resume all",
                 ))
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    s.resume_all_recovery(cx);
+                    s.resume_active_tree(cx);
                     ui_resume.update(cx, |u, cx| {
                         u.close_menus();
                         cx.notify();
@@ -1325,7 +1465,7 @@ fn render_shell_dropdowns(
                         .text_size(theme::type_px(theme::size::CHROME, bump))
                         .child("Stop all agents"),
                 )
-                .child(components::keycap("⇧⌘."))
+                .child(components::keycap(shift_chord(".")))
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     ui_stop.update(cx, |u, cx| {
                         u.stop_all_armed = true;
@@ -1356,9 +1496,7 @@ fn render_shell_dropdowns(
                     .font_weight(FontWeight::MEDIUM),
                 )
                 .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                    if let Some(root) = s.coordinator_agent_id() {
-                        s.stop_agent(&root, cx);
-                    }
+                    s.stop_all_agents(cx);
                     ui_confirm.update(cx, |u, cx| {
                         u.close_menus();
                         cx.notify();
@@ -1429,6 +1567,14 @@ fn render_expanded_rail_content(
         .hover(|s| s.bg(theme::RAISED))
         .cursor_pointer()
         .child(components::icon("panel-left", 15.0, theme::MUTED))
+        .tooltip(components::tooltip_with_shortcut(
+            if in_drawer {
+                "Close sidebar"
+            } else {
+                "Collapse sidebar"
+            },
+            chord("B"),
+        ))
         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
             if in_drawer {
                 s.set_drawer_open(false, cx);
@@ -1462,7 +1608,7 @@ fn render_expanded_rail_content(
         )
         .child(collapse_btn);
 
-    let new_mission_btn = div()
+    let new_thread_btn = div()
         .id("rail-new-mission")
         .flex()
         .flex_row()
@@ -1482,9 +1628,13 @@ fn render_expanded_rail_content(
         .text_color(theme::INK)
         .cursor_pointer()
         .child(components::icon("plus", 14.0, theme::INK))
-        .child("New mission")
-        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-            s.open_management(Some(ManagementView::NewMission), cx);
+        .child("New thread")
+        .tooltip(components::tooltip_with_shortcut("New thread", chord("N")))
+        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+            if in_drawer {
+                s.set_drawer_open(false, cx);
+            }
+            s.open_new_thread_popover(cx);
         }));
 
     let search_row = div()
@@ -1510,7 +1660,7 @@ fn render_expanded_rail_content(
                 .child(components::icon("search", 14.0, theme::MUTED))
                 .child("Search"),
         )
-        .child(components::keycap("⌘K"))
+        .child(components::keycap(chord("K")))
         .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
             s.set_drawer_open(false, cx);
             s.toggle_command_palette(cx);
@@ -1611,6 +1761,11 @@ fn render_expanded_rail_content(
                         theme::TERTIARY
                     },
                 ))
+                .tooltip(components::text_tooltip(if filter_active {
+                    "Show all threads"
+                } else {
+                    "Active threads"
+                }))
                 .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                     if let Some(ui) = &filter_ui {
                         ui.update(cx, |s, cx| {
@@ -1704,8 +1859,27 @@ fn render_expanded_rail_content(
                 let active = id == session.active_mission_id
                     && active_mgmt.is_none()
                     && !session.settings_open;
-                let summary = mission_status_summary(session, &id, &group.host);
-                let dot_color = mission_status_dot(session, &id);
+                let summary = mission_status_summary(session, &id, &group.env_id);
+                let status_indicator = if mission_is_running_only(session, &id) {
+                    div()
+                        .mt(px(3.0))
+                        .flex_none()
+                        .child(components::running_icon(
+                            SharedString::from(format!("rail-thread-running-{id}")),
+                            12.0,
+                            theme::RUNNING_DOT,
+                        ))
+                        .into_any_element()
+                } else {
+                    let dot_color = mission_status_dot(session, &id);
+                    div()
+                        .mt(px(5.0))
+                        .size(px(8.0))
+                        .rounded_full()
+                        .flex_none()
+                        .bg(dot_color)
+                        .into_any_element()
+                };
                 let mut row = div()
                     .id(SharedString::from(format!("rail-mission-{id}")))
                     .relative()
@@ -1734,49 +1908,42 @@ fn render_expanded_rail_content(
                     row = row.hover(|s| s.bg(theme::PANEL));
                 }
                 section = section.child(
-                    row.child(
-                        div()
-                            .mt(px(5.0))
-                            .size(px(8.0))
-                            .rounded_full()
-                            .flex_none()
-                            .bg(dot_color),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
+                    row.child(status_indicator)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(theme::type_px(theme::size::CHROME, bump))
+                                        .font_weight(if active {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active { theme::INK } else { theme::BODY })
+                                        .child(title),
+                                )
+                                .child(
+                                    components::text(
+                                        theme::size::CHROME_SMALL + bump,
+                                        theme::MUTED,
+                                        summary,
+                                    )
                                     .w_full()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(theme::type_px(theme::size::CHROME, bump))
-                                    .font_weight(if active {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active { theme::INK } else { theme::BODY })
-                                    .child(title),
-                            )
-                            .child(
-                                components::text(
-                                    theme::size::CHROME_SMALL + bump,
-                                    theme::MUTED,
-                                    summary,
-                                )
-                                .w_full()
-                                .min_w_0()
-                                .truncate(),
-                            ),
-                    )
-                    .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
-                        s.select_mission(id.clone(), cx);
-                    })),
+                                    .truncate(),
+                                ),
+                        )
+                        .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
+                            s.select_mission(id.clone(), cx);
+                        })),
                 );
             }
         }
@@ -1787,44 +1954,52 @@ fn render_expanded_rail_content(
     let envs_active = matches!(active_mgmt, Some(ManagementView::Environments(_)));
     let settings_active = session.settings_open && active_mgmt.is_none();
 
-    let bottom_nav = div()
+    let bottom_bar = div()
         .flex()
-        .flex_col()
-        .gap(px(2.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_none()
+        .px(px(10.0))
         .pt(px(8.0))
         .border_t_1()
         .border_color(theme::HAIRLINE)
+        .child(render_account_avatar_button(
+            "rail-account-avatar",
+            session,
+            cx,
+        ))
         .child(
-            rail_nav_row(
-                "rail-routing",
-                "sliders-horizontal",
-                "Routing & Accounts",
-                routing_active,
-                bump,
-            )
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
-            })),
-        )
-        .child(
-            rail_nav_row("rail-envs", "monitor", "Environments", envs_active, bump).on_click(
-                cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
-                }),
-            ),
-        )
-        .child(
-            rail_nav_row(
-                "rail-settings",
-                "settings",
-                "Settings",
-                settings_active,
-                bump,
-            )
-            .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                s.open_management(None, cx);
-                s.set_settings_open(true, cx);
-            })),
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    rail_icon_button("rail-routing", "sliders-horizontal", routing_active)
+                        .tooltip(components::text_tooltip("Routing & Accounts"))
+                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                            s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
+                        })),
+                )
+                .child(
+                    rail_icon_button("rail-envs", "monitor", envs_active)
+                        .tooltip(components::text_tooltip("Environments"))
+                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                            s.open_management(
+                                Some(ManagementView::Environments(EnvTab::Machines)),
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    rail_icon_button("rail-settings", "settings", settings_active)
+                        .tooltip(components::tooltip_with_shortcut("Settings", chord(",")))
+                        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
+                            s.open_management(None, cx);
+                            s.set_settings_open(true, cx);
+                        })),
+                ),
         );
 
     div()
@@ -1836,42 +2011,105 @@ fn render_expanded_rail_content(
         .border_color(theme::HAIRLINE)
         .pb(px(10.0))
         .child(brand_row)
-        .child(new_mission_btn)
+        .child(new_thread_btn)
         .child(search_row)
         .child(needs_row)
         .child(projects_list)
-        .child(bottom_nav)
+        .child(bottom_bar)
         .into_any_element()
 }
 
-fn rail_nav_row(
+fn rail_icon_button(
     id: &'static str,
     icon_name: &'static str,
-    label: &'static str,
     active: bool,
-    bump: f32,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
-        .flex_row()
         .items_center()
-        .gap(px(8.0))
-        .h(px(30.0))
-        .mx(px(8.0))
-        .px(px(10.0))
+        .justify_center()
+        .size(px(26.0))
         .rounded(px(6.0))
         .bg(if active { theme::PANEL } else { theme::NAV })
-        .hover(|s| s.bg(theme::PANEL).text_color(theme::INK))
-        .text_size(theme::type_px(theme::size::CHROME, bump))
-        .text_color(if active { theme::INK } else { theme::MUTED })
+        .hover(|s| s.bg(theme::RAISED))
         .cursor_pointer()
         .child(components::icon(
             icon_name,
             14.0,
             if active { theme::INK } else { theme::MUTED },
         ))
-        .child(label)
+}
+
+fn render_account_avatar_button(
+    id: &'static str,
+    session: &DesktopSession,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let account = &session.coordination_account;
+    let active = session.account_popover_open;
+    let tooltip_label = if account.sync_error.is_some() {
+        "Account · Sync issue"
+    } else {
+        "Account"
+    };
+    let mut avatar = div()
+        .id(id)
+        .relative()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(26.0))
+        .rounded_full()
+        .bg(if active { theme::RAISED } else { theme::PANEL })
+        .border_1()
+        .border_color(if active {
+            theme::HOVER_EDGE
+        } else {
+            theme::CARD_EDGE
+        })
+        .hover(|s| s.bg(theme::RAISED).border_color(theme::HOVER_EDGE))
+        .cursor_pointer()
+        .tooltip(components::text_tooltip(tooltip_label))
+        .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_account_popover(cx)));
+
+    if account.signed_in {
+        let initials = account
+            .user_initials
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("AK")
+            .to_owned();
+        avatar = avatar.child(
+            components::text(theme::size::MONO_COUNTER, theme::INK, initials)
+                .font_weight(FontWeight::SEMIBOLD),
+        );
+    } else {
+        avatar = avatar.child(components::icon("user-round", 14.0, theme::MUTED));
+    }
+
+    if account.sync_error.is_some() {
+        avatar = avatar.child(
+            div()
+                .absolute()
+                .right(px(-1.0))
+                .top(px(-1.0))
+                .size(px(6.0))
+                .rounded_full()
+                .bg(theme::RECONNECT),
+        );
+    }
+
+    avatar.into_any_element()
+}
+
+fn mission_is_running_only(session: &DesktopSession, mission_id: &str) -> bool {
+    session
+        .snapshot
+        .missions
+        .get(mission_id)
+        .and_then(|m| m.counts.as_ref())
+        .is_some_and(|counts| counts.needs_you == 0 && counts.running > 0)
 }
 
 fn mission_status_dot(session: &DesktopSession, mission_id: &str) -> theme::Token {
@@ -1896,7 +2134,24 @@ fn mission_is_active(session: &DesktopSession, mission_id: &str) -> bool {
         .is_some_and(|c| c.running > 0 || c.needs_you > 0)
 }
 
-fn mission_status_summary(session: &DesktopSession, mission_id: &str, host: &str) -> String {
+fn route_kind_label(session: &DesktopSession, env_id: &str) -> &'static str {
+    match session
+        .snapshot
+        .preferred_route(env_id)
+        .and_then(|r| r.kind)
+        .and_then(|k| v1::ConnectionRouteKind::try_from(k).ok())
+    {
+        Some(v1::ConnectionRouteKind::Local) => "Local",
+        Some(v1::ConnectionRouteKind::Lan) => "LAN",
+        Some(v1::ConnectionRouteKind::Tailscale) => "Tailscale",
+        Some(v1::ConnectionRouteKind::Ssh) => "SSH",
+        Some(v1::ConnectionRouteKind::SelfHostedRelay) => "Sync",
+        None if env_id == ENV_LOCAL => "Local",
+        None => "Sync",
+    }
+}
+
+fn mission_status_summary(session: &DesktopSession, mission_id: &str, env_id: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(counts) = session
         .snapshot
@@ -1917,8 +2172,11 @@ fn mission_status_summary(session: &DesktopSession, mission_id: &str, host: &str
             parts.push(format!("{} Done", counts.done));
         }
     }
-    if host != "Local" {
-        parts.push("SSH".to_owned());
+    if env_id != ENV_LOCAL {
+        let route_label = route_kind_label(session, env_id);
+        if route_label != "Local" {
+            parts.push(route_label.to_owned());
+        }
     }
     if parts.is_empty() {
         "Idle".to_owned()
@@ -1941,8 +2199,8 @@ fn render_folded_rail(
         .unwrap_or(PROJECT_ATLAS);
 
     let monograms = [
-        ("A", PROJECT_ATLAS, MISSION_LIVE),
-        ("B", PROJECT_BEACON, MISSION_USAGE),
+        ("A", "Atlas", PROJECT_ATLAS, MISSION_LIVE),
+        ("B", "Beacon", PROJECT_BEACON, MISSION_USAGE),
     ];
 
     let mut rail = div()
@@ -1966,6 +2224,10 @@ fn render_folded_rail(
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(brand::pin_block_mark(24.0))
+                .tooltip(components::tooltip_with_shortcut(
+                    "Expand sidebar",
+                    chord("B"),
+                ))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_sidebar(cx))),
         )
         .child(
@@ -1982,8 +2244,9 @@ fn render_folded_rail(
                 .hover(|s| s.border_color(theme::HOVER_EDGE))
                 .cursor_pointer()
                 .child(components::icon("plus", 15.0, theme::INK))
+                .tooltip(components::tooltip_with_shortcut("New thread", chord("N")))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                    s.open_management(Some(ManagementView::NewMission), cx);
+                    s.open_new_thread_popover(cx);
                 })),
         )
         .child(
@@ -1997,6 +2260,10 @@ fn render_folded_rail(
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(components::icon("search", 15.0, theme::MUTED))
+                .tooltip(components::tooltip_with_shortcut(
+                    "Command palette",
+                    chord("K"),
+                ))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| s.toggle_command_palette(cx))),
         )
         .child(
@@ -2025,13 +2292,14 @@ fn render_folded_rail(
                 } else {
                     components::icon("inbox", 15.0, theme::MUTED).into_any_element()
                 })
+                .tooltip(components::tooltip_with_shortcut("Needs you", chord("5")))
                 .on_click(
                     cx.listener(|s, _: &ClickEvent, _, cx| s.set_tab(PanelTab::NeedsYou, cx)),
                 ),
         )
         .child(components::hairline_h().w(px(32.0)));
 
-    for (letter, project_id, mission_id) in monograms {
+    for (letter, project_name, project_id, mission_id) in monograms {
         let active =
             active_project == project_id && active_mgmt.is_none() && !session.settings_open;
         let target_mission = mission_id.to_owned();
@@ -2047,6 +2315,7 @@ fn render_folded_rail(
             .text_size(theme::type_px(theme::size::CHROME, bump))
             .text_color(if active { theme::INK } else { theme::MUTED })
             .cursor_pointer()
+            .tooltip(components::text_tooltip(project_name))
             .child(letter);
         if active {
             tile = tile.bg(theme::PANEL).child(
@@ -2067,8 +2336,6 @@ fn render_folded_rail(
         })));
     }
 
-    let routing_active = matches!(active_mgmt, Some(ManagementView::Routing(_)));
-    let envs_active = matches!(active_mgmt, Some(ManagementView::Environments(_)));
     let settings_active = session.settings_open && active_mgmt.is_none();
 
     rail = rail.child(div().flex_1()).child(
@@ -2076,70 +2343,19 @@ fn render_folded_rail(
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("folded-routing")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(34.0))
-                    .rounded(px(8.0))
-                    .bg(if routing_active {
-                        theme::PANEL
-                    } else {
-                        theme::NAV
-                    })
-                    .hover(|s| s.bg(theme::RAISED))
-                    .cursor_pointer()
-                    .child(components::icon(
-                        "sliders-horizontal",
-                        15.0,
-                        if routing_active {
-                            theme::INK
-                        } else {
-                            theme::MUTED
-                        },
-                    ))
-                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                        s.open_management(Some(ManagementView::Routing(RoutingTab::Pools)), cx);
-                    })),
-            )
-            .child(
-                div()
-                    .id("folded-envs")
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(34.0))
-                    .rounded(px(8.0))
-                    .bg(if envs_active {
-                        theme::PANEL
-                    } else {
-                        theme::NAV
-                    })
-                    .hover(|s| s.bg(theme::RAISED))
-                    .cursor_pointer()
-                    .child(components::icon(
-                        "monitor",
-                        15.0,
-                        if envs_active {
-                            theme::INK
-                        } else {
-                            theme::MUTED
-                        },
-                    ))
-                    .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
-                        s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
-                    })),
-            )
+            .gap(px(8.0))
+            .child(render_account_avatar_button(
+                "folded-account-avatar",
+                session,
+                cx,
+            ))
             .child(
                 div()
                     .id("folded-settings")
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(34.0))
+                    .size(px(30.0))
                     .rounded(px(8.0))
                     .bg(if settings_active {
                         theme::PANEL
@@ -2157,6 +2373,7 @@ fn render_folded_rail(
                             theme::MUTED
                         },
                     ))
+                    .tooltip(components::tooltip_with_shortcut("Settings", chord(",")))
                     .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                         s.open_management(None, cx);
                         s.set_settings_open(true, cx);
@@ -2170,7 +2387,19 @@ fn render_folded_rail(
 struct ProjectGroup {
     name: String,
     host: String,
+    env_id: String,
     missions: Vec<(String, String)>,
+}
+
+fn group_env_id(session: &DesktopSession, missions: &[(String, String)]) -> String {
+    missions
+        .first()
+        .and_then(|(id, _)| session.snapshot.missions.get(id))
+        .and_then(|m| m.r#ref.as_ref())
+        .map(|r| r.environment_id.as_str())
+        .filter(|id| !id.is_empty())
+        .unwrap_or(ENV_LOCAL)
+        .to_owned()
 }
 
 fn grouped_missions(session: &DesktopSession, active_only: bool) -> Vec<ProjectGroup> {
@@ -2209,23 +2438,37 @@ fn grouped_missions(session: &DesktopSession, active_only: bool) -> Vec<ProjectG
 
     let mut groups = Vec::new();
     if !atlas.is_empty() {
+        let env_id = group_env_id(session, &atlas);
+        let host = route_kind_label(session, &env_id).to_owned();
         groups.push(ProjectGroup {
             name: "Atlas".to_owned(),
-            host: "Local".to_owned(),
+            host,
+            env_id,
             missions: atlas,
         });
     }
     if !beacon.is_empty() {
+        let env_id = group_env_id(session, &beacon);
+        let host = session
+            .snapshot
+            .environments
+            .get(&env_id)
+            .map(|e| e.name.clone())
+            .unwrap_or_else(|| route_kind_label(session, &env_id).to_owned());
         groups.push(ProjectGroup {
             name: "Beacon".to_owned(),
-            host: "Studio".to_owned(),
+            host,
+            env_id,
             missions: beacon,
         });
     }
     if !other.is_empty() {
+        let env_id = group_env_id(session, &other);
+        let host = route_kind_label(session, &env_id).to_owned();
         groups.push(ProjectGroup {
             name: "Other".to_owned(),
-            host: "Local".to_owned(),
+            host,
+            env_id,
             missions: other,
         });
     }
@@ -2255,6 +2498,11 @@ fn render_status(
         Some(0) | None => "12 ms".to_owned(),
         Some(ms) => format!("{ms} ms"),
     };
+    let connection_text = if session.dev_mode {
+        format!("{env_label} · {latency}")
+    } else {
+        format!("Connected · {latency}")
+    };
     let size = theme::size::MONO_COUNTER + bump;
 
     let mut left = div()
@@ -2279,11 +2527,7 @@ fn render_status(
                 .hover(|s| s.bg(theme::RAISED))
                 .cursor_pointer()
                 .child(components::icon("wifi", 13.0, theme::MUTED))
-                .child(components::mono(
-                    size,
-                    theme::MUTED,
-                    format!("{env_label} · {latency}"),
-                ))
+                .child(components::mono(size, theme::MUTED, connection_text))
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.open_management(Some(ManagementView::Environments(EnvTab::Machines)), cx);
                 })),
@@ -2313,15 +2557,7 @@ fn render_status(
                 })),
         );
 
-    if let Some(error) = &session.last_error {
-        left = left.child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .child(components::mono(size, theme::DANGER, error.clone()).truncate()),
-        );
-    } else if let Some(notice) = &session.status_notice {
+    if let Some(notice) = &session.status_notice {
         left = left.child(
             div()
                 .id("status-notice")
@@ -2334,8 +2570,7 @@ fn render_status(
         );
     }
 
-    let backend_text = session.backend_label.clone();
-    let right = div()
+    let mut right = div()
         .flex()
         .flex_row()
         .flex_none()
@@ -2359,8 +2594,10 @@ fn render_status(
                 .on_click(cx.listener(|s, _: &ClickEvent, _, cx| {
                     s.open_management(Some(ManagementView::Routing(RoutingTab::Usage)), cx);
                 })),
-        )
-        .child(
+        );
+
+    if session.dev_mode {
+        right = right.child(
             div()
                 .flex()
                 .items_center()
@@ -2370,8 +2607,13 @@ fn render_status(
                 .bg(theme::PANEL)
                 .border_1()
                 .border_color(theme::HAIRLINE)
-                .child(components::mono(size, theme::TERTIARY, backend_text)),
+                .child(components::mono(
+                    size,
+                    theme::TERTIARY,
+                    session.backend_label.clone(),
+                )),
         );
+    }
 
     div()
         .flex()

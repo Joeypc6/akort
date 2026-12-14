@@ -1,31 +1,43 @@
-//! Plan: DAG canvas, list, findings, land lane triage gate and file ownership.
+//! Plan: layered DAG canvas with shared perf camera, list, findings, land lane triage gate and file ownership.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::OnceLock;
+use std::time::Instant;
 
-use akort_client::Command;
-use akort_client::shadow::atlas::{
-    AGENT_MAP_VIEW, CHECK_REPLAY_KEEPS_MARKER, HEAD_248, MILESTONE_01, NODE_FALLBACK_MARKER,
-    NODE_LOCATION_STREAM, NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, NODE_POSITION_EVENT,
-    NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY, PR_248, STREAM_RS, THREAD_MAP_VIEW,
-};
+use akort_client::StoreSnapshot;
+use akort_client::shadow::atlas::{MILESTONE_01, NODE_LOCATION_STREAM, STREAM_RS};
 use gpui::{
-    AnyElement, Context, Div, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    PathBuilder, SharedString, StatefulInteractiveElement, Styled, canvas, div, point, px,
-    relative,
+    AnyElement, App, Bounds, ClickEvent, Context, CursorStyle, Div, ElementId, FocusHandle,
+    FontWeight, Global, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, PinchEvent, Pixels,
+    ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, WindowId,
+    canvas, div, fill, point, prelude::FluentBuilder as _, px, relative, size,
 };
+use parking_lot::Mutex;
 
 use crate::components;
-use crate::layout::{self, LayoutRects};
-use crate::perf::edge_curve;
-use crate::session::{DesktopSession, PanelTab, PlanSubView, PrSubTab};
+use crate::layout::{self, LayoutRects, Rect};
+use crate::perf::{
+    CAMERA_ZOOM_MAX, CAMERA_ZOOM_MIN, Camera, CameraTween, Lod, apply_damped_zoom, apply_pan_delta,
+    apply_pinch_zoom, edge_curve, fit_camera_rect, lod_for_zoom,
+};
+use crate::session::{
+    DesktopSession, PanelTab, PlanSubView, PopoutSurface, PrSubTab, ReceiptOutcome, WindowSlot,
+    classify_receipt,
+};
 use crate::theme::{self, AgentState, Token};
 use crate::v1;
+use crate::views::shortcuts::{self, ZoomIn, ZoomOut, ZoomReset};
 
 const PLAN_REVISION: u64 = 12;
-const CARD_H: f32 = 112.0;
-const CANVAS_PAD_X: f32 = 16.0;
-const CANVAS_COL_GAP: f32 = 22.0;
+const PLAN_CARD_W: f32 = 220.0;
+const PLAN_CARD_H: f32 = 112.0;
+const PLAN_COL_GAP: f32 = 72.0;
+const PLAN_ROW_GAP: f32 = 36.0;
+const PLAN_FOOTER_H: f32 = 44.0;
+const PLAN_FIT_PADDING: f32 = 24.0;
+const PLAN_DOT_PITCH: f32 = 20.0;
+const PLAN_ZOOM_STEP: f32 = 1.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EdgeStatus {
@@ -52,30 +64,362 @@ impl EdgeStatus {
     }
 }
 
-static MAP_VIEW_ASSIGNED: AtomicBool = AtomicBool::new(false);
+#[derive(Default)]
+struct PlanUiState {
+    selected_lane_id: Option<String>,
+    selected_finding_id: Option<String>,
+    assigned_lanes: HashSet<String>,
+    fetched_gates: HashMap<String, u64>,
+    pr_checks_cache: HashMap<String, (u64, Vec<v1::PrCheck>)>,
+    pr_checks_fetching: HashSet<(String, u64)>,
+}
 
-const DAG_EDGES: [(&str, &str, EdgeStatus); 8] = [
-    (NODE_POSITION_EVENT, NODE_MAP_VIEW, EdgeStatus::Satisfied),
-    (
-        NODE_POSITION_EVENT,
-        NODE_LOCATION_STREAM,
-        EdgeStatus::Satisfied,
-    ),
-    (
-        NODE_REFRESH_INTERVAL,
-        NODE_LOCATION_STREAM,
-        EdgeStatus::Waiting,
-    ),
-    (
-        NODE_REFRESH_INTERVAL,
-        NODE_FALLBACK_MARKER,
-        EdgeStatus::Waiting,
-    ),
-    (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, EdgeStatus::Live),
-    (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER, EdgeStatus::Live),
-    (NODE_MAP_VIEW, NODE_ROUTE_REPLAY, EdgeStatus::Live),
-    (NODE_FALLBACK_MARKER, NODE_ROUTE_REPLAY, EdgeStatus::Waiting),
-];
+fn plan_ui_state() -> &'static Mutex<PlanUiState> {
+    static STATE: OnceLock<Mutex<PlanUiState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(PlanUiState::default()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LandLaneTarget {
+    lane_id: String,
+    lane_title: String,
+    head_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FollowupAssignment {
+    lane_id: String,
+    owner_agent_id: String,
+    owner_title: String,
+    thread_id: String,
+    subject_label: String,
+    detail_line: String,
+    message: String,
+}
+
+fn ensure_plan_lane_gate_fetched(
+    session: &DesktopSession,
+    lane_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if lane_id.is_empty() || session.snapshot.lane_gates.contains_key(lane_id) {
+        return;
+    }
+    let rev = session.snapshot.revision;
+    {
+        let mut st = plan_ui_state().lock();
+        if st.fetched_gates.get(lane_id).copied() == Some(rev) {
+            return;
+        }
+        st.fetched_gates.insert(lane_id.to_owned(), rev);
+    }
+    let rpc = session.store.lane_gate(lane_id);
+    let handle = session.rt.spawn(rpc);
+    let lane_key = lane_id.to_owned();
+    cx.spawn(async move |this, cx| match handle.await {
+        Ok(Ok(_)) => {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+        _ => {
+            let mut st = plan_ui_state().lock();
+            if st.fetched_gates.get(&lane_key).copied() == Some(rev) {
+                st.fetched_gates.remove(&lane_key);
+            }
+        }
+    })
+    .detach();
+}
+
+fn ensure_pr_checks_fetched(
+    session: &DesktopSession,
+    pr_id: &str,
+    cx: &mut Context<DesktopSession>,
+) {
+    if pr_id.is_empty() {
+        return;
+    }
+    let rev = session.snapshot.revision;
+    let key = (pr_id.to_owned(), rev);
+    {
+        let mut st = plan_ui_state().lock();
+        if st
+            .pr_checks_cache
+            .get(pr_id)
+            .is_some_and(|(r, _)| *r == rev)
+            || !st.pr_checks_fetching.insert(key.clone())
+        {
+            return;
+        }
+    }
+    let client = session.store.client();
+    let pr_req_id = pr_id.to_owned();
+    let handle = session.rt.spawn(async move {
+        client
+            .list_pr_checks(v1::ListPrChecksRequest {
+                window: None,
+                pr_id: pr_req_id,
+            })
+            .await
+    });
+    cx.spawn(async move |this, cx| {
+        let result = handle.await;
+        let mut updated = false;
+        {
+            let mut st = plan_ui_state().lock();
+            st.pr_checks_fetching.remove(&key);
+            if let Ok(Ok(resp)) = result {
+                st.pr_checks_cache.insert(key.0.clone(), (rev, resp.rows));
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum PlanDragState {
+    #[default]
+    None,
+    Canvas {
+        button: MouseButton,
+        start_mouse: (f32, f32),
+        start_camera: Camera,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum PlanSurfaceId {
+    MainWindow,
+    Popout,
+}
+
+#[derive(Default)]
+struct PlanWindowSlot {
+    camera: Camera,
+    camera_custom: bool,
+    camera_tween: Option<CameraTween>,
+    pending_camera_commit: Option<(Camera, bool)>,
+    drag: PlanDragState,
+    focus_handle: Option<FocusHandle>,
+    space_held: bool,
+    window_observers: Vec<Subscription>,
+    last_mission_id: String,
+    last_mission_switch_seq: u64,
+}
+
+impl PlanWindowSlot {
+    fn reset_for_mission_change(&mut self) {
+        self.camera = Camera::default();
+        self.camera_custom = false;
+        self.camera_tween = None;
+        self.pending_camera_commit = None;
+        self.drag = PlanDragState::None;
+        self.space_held = false;
+    }
+
+    fn clear_for_blur(&mut self) -> bool {
+        let changed = self.space_held || !matches!(self.drag, PlanDragState::None);
+        self.space_held = false;
+        self.drag = PlanDragState::None;
+        changed
+    }
+}
+
+#[derive(Default)]
+struct PlanCanvasRegistry {
+    windows: HashMap<WindowId, PlanWindowSlot>,
+    surface_to_window: HashMap<PlanSurfaceId, WindowId>,
+    window_closed_registered: bool,
+}
+
+impl Global for PlanCanvasRegistry {}
+
+impl PlanCanvasRegistry {
+    fn slot_mut(&mut self, window_id: WindowId) -> &mut PlanWindowSlot {
+        self.windows.entry(window_id).or_default()
+    }
+
+    fn bind_surface(&mut self, surface: PlanSurfaceId, actual_id: WindowId) {
+        if let Some(prev_id) = self.surface_to_window.insert(surface, actual_id)
+            && prev_id != actual_id
+            && let Some(prev_slot) = self.windows.remove(&prev_id)
+        {
+            let keep_existing = self.windows.get(&actual_id).is_some_and(|existing| {
+                existing.camera_custom
+                    || existing.focus_handle.is_some()
+                    || existing.camera_tween.is_some()
+            });
+            if !keep_existing {
+                self.windows.insert(actual_id, prev_slot);
+            }
+        }
+    }
+
+    fn remove_window(&mut self, window_id: WindowId) {
+        self.windows.remove(&window_id);
+        self.surface_to_window.retain(|_, id| *id != window_id);
+    }
+
+    fn resolve_window_id(
+        &mut self,
+        surface: PlanSurfaceId,
+        session: &DesktopSession,
+        open_windows: &[WindowId],
+    ) -> WindowId {
+        if let Some(&bound) = self.surface_to_window.get(&surface)
+            && (open_windows.is_empty() || open_windows.contains(&bound))
+        {
+            return bound;
+        }
+        match surface {
+            PlanSurfaceId::MainWindow => {
+                if let Some(main_id) = session.main_window_id {
+                    self.bind_surface(surface, main_id);
+                    return main_id;
+                }
+                let fallback = WindowId::from(0);
+                self.surface_to_window.insert(surface, fallback);
+                fallback
+            }
+            PlanSurfaceId::Popout => {
+                for (key, slot) in &session.window_registry {
+                    if key.surface == PopoutSurface::Plan
+                        && let WindowSlot::Open(handle) = slot
+                    {
+                        let id = handle.window_id();
+                        self.bind_surface(surface, id);
+                        return id;
+                    }
+                }
+                let fallback = WindowId::from(1u64 << 62);
+                self.surface_to_window.insert(surface, fallback);
+                fallback
+            }
+        }
+    }
+}
+
+fn ensure_plan_window_closed_observer(cx: &mut App) {
+    let need = {
+        let reg = cx.default_global::<PlanCanvasRegistry>();
+        if reg.window_closed_registered {
+            false
+        } else {
+            reg.window_closed_registered = true;
+            true
+        }
+    };
+    if need {
+        cx.on_window_closed(|cx, window_id| {
+            if cx.has_global::<PlanCanvasRegistry>() {
+                cx.global_mut::<PlanCanvasRegistry>()
+                    .remove_window(window_id);
+            }
+        })
+        .detach();
+    }
+}
+
+fn plan_surface_for_layout(layout: &LayoutRects) -> PlanSurfaceId {
+    if layout.coordinator.w <= 0.0 && layout.status.h <= 0.0 {
+        PlanSurfaceId::Popout
+    } else {
+        PlanSurfaceId::MainWindow
+    }
+}
+
+fn plan_fit_camera(world: Rect, viewport_w: f32, viewport_h: f32) -> Camera {
+    if world.w <= 0.0 || world.h <= 0.0 || viewport_w <= 0.0 || viewport_h <= 0.0 {
+        return Camera::default();
+    }
+    fit_camera_rect(
+        world.x,
+        world.y,
+        world.right(),
+        world.bottom(),
+        viewport_w,
+        viewport_h,
+        PLAN_FIT_PADDING,
+    )
+}
+
+fn plan_effective_camera(slot: &PlanWindowSlot, world: Rect, vp_w: f32, vp_h: f32) -> Camera {
+    if let Some(tween) = slot.camera_tween {
+        return tween.sample(Instant::now()).0;
+    }
+    if slot.camera_custom {
+        Camera {
+            pan: slot.camera.pan,
+            zoom: slot.camera.zoom.clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX),
+        }
+    } else {
+        plan_fit_camera(world, vp_w, vp_h)
+    }
+}
+
+fn move_plan_camera(
+    window: &mut Window,
+    world: Rect,
+    vp_w: f32,
+    vp_h: f32,
+    cx: &mut App,
+    f: impl FnOnce(&mut Camera),
+) {
+    let win_id = window.window_handle().window_id();
+    let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+    let mut cam = plan_effective_camera(slot, world, vp_w, vp_h);
+    slot.camera_tween = None;
+    slot.pending_camera_commit = None;
+    f(&mut cam);
+    cam.zoom = cam.zoom.clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+    slot.camera = cam;
+    slot.camera_custom = true;
+    window.refresh();
+}
+
+fn start_plan_camera_tween(
+    window: &mut Window,
+    world: Rect,
+    vp_w: f32,
+    vp_h: f32,
+    to: Camera,
+    custom_after: bool,
+    cx: &mut App,
+) {
+    let win_id = window.window_handle().window_id();
+    let reduce = cx.reduce_motion();
+    let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+    let from = plan_effective_camera(slot, world, vp_w, vp_h);
+    let already_close = (from.pan.0 - to.pan.0).abs() < 0.5
+        && (from.pan.1 - to.pan.1).abs() < 0.5
+        && (from.zoom - to.zoom).abs() < 1e-4;
+    if reduce || already_close {
+        slot.camera_tween = None;
+        slot.pending_camera_commit = None;
+        slot.camera = to;
+        slot.camera_custom = custom_after;
+        window.refresh();
+        return;
+    }
+    slot.camera_tween = Some(CameraTween::new(from, to, Instant::now()));
+    slot.pending_camera_commit = Some((to, custom_after));
+    window.refresh();
+}
+
+fn plan_zoom_at(cam: &mut Camera, anchor: (f32, f32), target_zoom: f32) {
+    cam.zoom_at(anchor, target_zoom.clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX));
+}
+
+fn plan_state_icon(id: impl Into<ElementId>, state: AgentState, size_px: f32) -> AnyElement {
+    if state == AgentState::Running {
+        components::any(components::running_icon(id, size_px, state.color()))
+    } else {
+        components::any(components::icon(state.icon_name(), size_px, state.color()))
+    }
+}
 
 /// Fills `layout.panel` (36px toolbar + active Plan sub-view body).
 pub fn render_plan(
@@ -244,25 +588,146 @@ fn render_canvas(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let nodes = ordered_plan_nodes(session);
-    let canvas_w = layout.panel_body.w.max(820.0);
-    let canvas_h = (layout.panel_body.h - 44.0).max(460.0);
-    let card_w = ((canvas_w - 2.0 * CANVAS_PAD_X - 3.0 * CANVAS_COL_GAP) / 4.0)
-        .floor()
-        .clamp(184.0, 232.0);
-    let positions = dag_positions(&nodes, canvas_w, canvas_h, card_w);
+    ensure_plan_window_closed_observer(cx);
+    let dag =
+        layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
+    let vp_w = layout.panel_body.w.max(1.0);
+    let vp_h = (layout.panel_body.h - PLAN_FOOTER_H).max(1.0);
+    let surface = plan_surface_for_layout(layout);
+    let open_windows: Vec<WindowId> = cx.windows().into_iter().map(|w| w.window_id()).collect();
+
+    let (window_id, has_focus_handle) = {
+        let reg = cx.default_global::<PlanCanvasRegistry>();
+        let win_id = reg.resolve_window_id(surface, session, &open_windows);
+        let has_handle = reg.slot_mut(win_id).focus_handle.is_some();
+        (win_id, has_handle)
+    };
+    let created_focus = (!has_focus_handle).then(|| cx.focus_handle());
+    let reduce_motion = cx.reduce_motion();
+
+    let (canvas_focus, camera, space_held, canvas_dragging) = {
+        let reg = cx.default_global::<PlanCanvasRegistry>();
+        let slot = reg.slot_mut(window_id);
+        if let Some(handle) = created_focus {
+            slot.focus_handle.get_or_insert(handle);
+        }
+        let focus = slot
+            .focus_handle
+            .clone()
+            .expect("plan canvas focus handle initialized");
+        let mission_changed = slot.last_mission_id != session.active_mission_id
+            || slot.last_mission_switch_seq != session.mission_switch_seq;
+        if mission_changed {
+            slot.reset_for_mission_change();
+            slot.last_mission_id = session.active_mission_id.clone();
+            slot.last_mission_switch_seq = session.mission_switch_seq;
+        }
+        let camera = if let Some(tween) = slot.camera_tween {
+            if reduce_motion {
+                slot.camera_tween = None;
+                tween.to
+            } else {
+                let (sampled, done) = tween.sample(Instant::now());
+                if done {
+                    slot.camera_tween = None;
+                }
+                sampled
+            }
+        } else if slot.camera_custom {
+            Camera {
+                pan: slot.camera.pan,
+                zoom: slot.camera.zoom.clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX),
+            }
+        } else {
+            plan_fit_camera(dag.world, vp_w, vp_h)
+        };
+        (
+            focus,
+            camera,
+            slot.space_held,
+            matches!(slot.drag, PlanDragState::Canvas { .. }),
+        )
+    };
 
     type EdgeCurve = ([(f32, f32); 4], Token);
     let mut edge_curves: Vec<EdgeCurve> = Vec::new();
-    for (from_id, to_id, status) in DAG_EDGES {
-        if let Some(curve) = dag_edge_curve(from_id, to_id, &positions, card_w) {
-            edge_curves.push((curve, status.color()));
+    for edge in &dag.edges {
+        let status = derive_edge_status(session, &edge.prerequisite_id, &edge.dependent_id);
+        let color = status.color();
+        for seg in &edge.segments {
+            let p0 = camera.world_to_screen(seg[0]);
+            let p1 = camera.world_to_screen(seg[1]);
+            let p2 = camera.world_to_screen(seg[2]);
+            let p3 = camera.world_to_screen(seg[3]);
+            edge_curves.push(([p0, p1, p2, p3], color));
         }
     }
 
+    let dot_camera = camera;
+    let prepaint_session = cx.entity();
+    let prepaint_focus = canvas_focus.clone();
     let edge_layer = canvas(
-        |_, _, _| (),
+        move |_, window, cx| {
+            let actual_win_id = window.window_handle().window_id();
+            let need_observers = {
+                let reg = cx.default_global::<PlanCanvasRegistry>();
+                reg.bind_surface(surface, actual_win_id);
+                let slot = reg.slot_mut(actual_win_id);
+                slot.focus_handle
+                    .get_or_insert_with(|| prepaint_focus.clone());
+                if slot.space_held && !prepaint_focus.is_focused(window) {
+                    slot.clear_for_blur();
+                }
+                if slot.camera_tween.is_none()
+                    && let Some((final_cam, custom_after)) = slot.pending_camera_commit.take()
+                {
+                    slot.camera = final_cam;
+                    slot.camera_custom = custom_after;
+                }
+                slot.window_observers.is_empty()
+            };
+            if need_observers {
+                let blur_handle = prepaint_focus.clone();
+                let observers = prepaint_session.update(cx, |_, cx| {
+                    let act = cx.observe_window_activation(window, move |_, window, cx| {
+                        if !window.is_window_active() {
+                            let win_id = window.window_handle().window_id();
+                            if cx
+                                .default_global::<PlanCanvasRegistry>()
+                                .slot_mut(win_id)
+                                .clear_for_blur()
+                            {
+                                window.refresh();
+                            }
+                        }
+                    });
+                    let blur = cx.on_blur(&blur_handle, window, move |_, window, cx| {
+                        let win_id = window.window_handle().window_id();
+                        if cx
+                            .default_global::<PlanCanvasRegistry>()
+                            .slot_mut(win_id)
+                            .clear_for_blur()
+                        {
+                            window.refresh();
+                        }
+                    });
+                    vec![act, blur]
+                });
+                cx.default_global::<PlanCanvasRegistry>()
+                    .slot_mut(actual_win_id)
+                    .window_observers = observers;
+            }
+            let tween_active = cx
+                .default_global::<PlanCanvasRegistry>()
+                .slot_mut(actual_win_id)
+                .camera_tween
+                .is_some();
+            if tween_active && !cx.reduce_motion() {
+                window.request_animation_frame();
+            }
+        },
         move |bounds, (), window, _| {
+            paint_plan_dot_grid(bounds, dot_camera, window);
             let ox = f32::from(bounds.origin.x);
             let oy = f32::from(bounds.origin.y);
             for ([p0, p1, p2, p3], color) in &edge_curves {
@@ -283,22 +748,226 @@ fn render_canvas(
     .inset_0()
     .size_full();
 
+    let world = dag.world;
+    let canvas_origin = (layout.panel_body.x, layout.panel_body.y);
+    let center = (vp_w * 0.5, vp_h * 0.5);
+    let lod = lod_for_zoom(camera.zoom);
+    let capture_focus = canvas_focus.clone();
+    let down_focus = canvas_focus.clone();
+
     let mut graph_layer = div()
+        .id("plan-canvas-stage")
+        .track_focus(&canvas_focus)
         .relative()
         .flex_1()
         .w_full()
         .bg(theme::BG)
         .overflow_hidden()
+        .when(canvas_dragging, |el| el.cursor(CursorStyle::ClosedHand))
+        .when(!canvas_dragging && space_held, |el| {
+            el.cursor(CursorStyle::OpenHand)
+        })
+        .on_action(cx.listener(move |_, _: &ZoomReset, window, cx| {
+            let to = plan_fit_camera(world, vp_w, vp_h);
+            start_plan_camera_tween(window, world, vp_w, vp_h, to, false, cx);
+        }))
+        .on_action(cx.listener(move |_, _: &ZoomIn, window, cx| {
+            move_plan_camera(window, world, vp_w, vp_h, cx, |cam| {
+                plan_zoom_at(cam, center, cam.zoom * PLAN_ZOOM_STEP);
+            });
+        }))
+        .on_action(cx.listener(move |_, _: &ZoomOut, window, cx| {
+            move_plan_camera(window, world, vp_w, vp_h, cx, |cam| {
+                plan_zoom_at(cam, center, cam.zoom / PLAN_ZOOM_STEP);
+            });
+        }))
+        .on_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key.as_str() == "space"
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.alt
+            {
+                let win_id = window.window_handle().window_id();
+                let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                if !slot.space_held {
+                    slot.space_held = true;
+                    window.refresh();
+                }
+            }
+        }))
+        .on_key_up(cx.listener(|_, event: &KeyUpEvent, window, cx| {
+            if event.keystroke.key.as_str() == "space" {
+                let win_id = window.window_handle().window_id();
+                let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                if slot.space_held {
+                    slot.space_held = false;
+                    window.refresh();
+                }
+            }
+        }))
+        .on_scroll(cx.listener(move |_, event: &ScrollEvent, window, cx| {
+            let delta = event.delta.pixel_delta(px(24.0));
+            let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+            let local_cursor = (
+                f32::from(event.position.x) - canvas_origin.0,
+                f32::from(event.position.y) - canvas_origin.1,
+            );
+            let zoom_mod = event.modifiers.control || event.modifiers.platform;
+            move_plan_camera(window, world, vp_w, vp_h, cx, |cam| {
+                if zoom_mod {
+                    if dy.abs() > f32::EPSILON {
+                        apply_damped_zoom(cam, local_cursor, -dy);
+                    }
+                } else {
+                    apply_pan_delta(cam, dx, dy);
+                }
+            });
+        }))
+        .on_pinch(cx.listener(move |_, event: &PinchEvent, window, cx| {
+            if event.delta.abs() <= f32::EPSILON {
+                return;
+            }
+            let local_cursor = (
+                f32::from(event.position.x) - canvas_origin.0,
+                f32::from(event.position.y) - canvas_origin.1,
+            );
+            move_plan_camera(window, world, vp_w, vp_h, cx, |cam| {
+                apply_pinch_zoom(cam, local_cursor, event.delta);
+            });
+        }))
+        .capture_any_mouse_down(cx.listener(move |_, event: &MouseDownEvent, window, cx| {
+            let win_id = window.window_handle().window_id();
+            let space_down = cx
+                .default_global::<PlanCanvasRegistry>()
+                .slot_mut(win_id)
+                .space_held;
+            let pan_override = event.button == MouseButton::Middle
+                || (event.button == MouseButton::Left && space_down);
+            if !pan_override {
+                return;
+            }
+            cx.stop_propagation();
+            capture_focus.focus(window, cx);
+            let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+            let start_camera = plan_effective_camera(slot, world, vp_w, vp_h);
+            slot.camera_tween = None;
+            slot.pending_camera_commit = None;
+            slot.drag = PlanDragState::Canvas {
+                button: event.button,
+                start_mouse: (f32::from(event.position.x), f32::from(event.position.y)),
+                start_camera,
+            };
+            window.refresh();
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |_, event: &MouseDownEvent, window, cx| {
+                let win_id = window.window_handle().window_id();
+                down_focus.focus(window, cx);
+                let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                let start_camera = plan_effective_camera(slot, world, vp_w, vp_h);
+                slot.camera_tween = None;
+                slot.pending_camera_commit = None;
+                slot.drag = PlanDragState::Canvas {
+                    button: MouseButton::Left,
+                    start_mouse: (f32::from(event.position.x), f32::from(event.position.y)),
+                    start_camera,
+                };
+                window.refresh();
+            }),
+        )
+        .on_mouse_move(cx.listener(|_, event: &MouseMoveEvent, window, cx| {
+            let win_id = window.window_handle().window_id();
+            let state = cx
+                .default_global::<PlanCanvasRegistry>()
+                .slot_mut(win_id)
+                .drag;
+            if let PlanDragState::Canvas {
+                button,
+                start_mouse,
+                start_camera,
+            } = state
+            {
+                let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                if event.pressed_button != Some(button) {
+                    slot.drag = PlanDragState::None;
+                    window.refresh();
+                    return;
+                }
+                let zoom = start_camera.zoom.clamp(CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+                let dx = f32::from(event.position.x) - start_mouse.0;
+                let dy = f32::from(event.position.y) - start_mouse.1;
+                slot.camera = Camera {
+                    pan: (
+                        start_camera.pan.0 - dx / zoom,
+                        start_camera.pan.1 - dy / zoom,
+                    ),
+                    zoom,
+                };
+                slot.camera_custom = true;
+                window.refresh();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseUpEvent, window, cx| {
+                let win_id = window.window_handle().window_id();
+                let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                if matches!(slot.drag, PlanDragState::Canvas { .. }) {
+                    slot.drag = PlanDragState::None;
+                    window.refresh();
+                }
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Middle,
+            cx.listener(|_, _: &MouseUpEvent, window, cx| {
+                let win_id = window.window_handle().window_id();
+                let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                if matches!(slot.drag, PlanDragState::Canvas { .. }) {
+                    slot.drag = PlanDragState::None;
+                    window.refresh();
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseUpEvent, window, cx| {
+                let win_id = window.window_handle().window_id();
+                let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                if matches!(slot.drag, PlanDragState::Canvas { .. }) {
+                    slot.drag = PlanDragState::None;
+                    window.refresh();
+                }
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Middle,
+            cx.listener(|_, _: &MouseUpEvent, window, cx| {
+                let win_id = window.window_handle().window_id();
+                let slot = cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                if matches!(slot.drag, PlanDragState::Canvas { .. }) {
+                    slot.drag = PlanDragState::None;
+                    window.refresh();
+                }
+            }),
+        )
         .child(edge_layer);
 
-    for node in &nodes {
-        if let Some(&(x, y)) = positions.get(node.id.as_str()) {
+    for placed_node in &dag.nodes {
+        if let Some(node) = session.snapshot.plan_nodes.get(&placed_node.id) {
+            let (sx, sy) = camera.world_to_screen((placed_node.rect.x, placed_node.rect.y));
+            let sw = placed_node.rect.w * camera.zoom;
+            let sh = placed_node.rect.h * camera.zoom;
+            if sx + sw < -120.0 || sx > vp_w + 120.0 || sy + sh < -120.0 || sy > vp_h + 120.0 {
+                continue;
+            }
             graph_layer = graph_layer.child(
                 div()
                     .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .child(render_dag_card(session, node, card_w, bump, cx)),
+                    .left(px(sx))
+                    .top(px(sy))
+                    .child(render_dag_card(session, node, sw, sh, lod, bump, cx)),
             );
         }
     }
@@ -335,7 +1004,8 @@ fn render_canvas(
                 }),
         );
 
-    graph_layer = graph_layer.child(legend);
+    let zoom_controls = render_plan_camera_controls(world, vp_w, vp_h, camera, bump, cx);
+    graph_layer = graph_layer.child(legend).child(zoom_controls);
 
     let footer = div()
         .flex()
@@ -343,7 +1013,7 @@ fn render_canvas(
         .items_center()
         .justify_between()
         .flex_none()
-        .h(px(44.0))
+        .h(px(PLAN_FOOTER_H))
         .px(px(14.0))
         .bg(theme::NAV)
         .border_t_1()
@@ -387,13 +1057,7 @@ fn render_canvas(
                 .child(
                     components::primary_button("plan-run-ready", "Run ready").on_click(
                         cx.listener(|session, _, _, cx| {
-                            let rpc =
-                                session.store.submit(Command::RunReady(v1::RunReadyRequest {
-                                    meta: Some(v1::CommandMeta::default()),
-                                    selection_ref: None,
-                                }));
-                            session.rt.spawn(rpc);
-                            cx.notify();
+                            session.run_ready_lanes(Vec::new(), cx);
                         }),
                     ),
                 ),
@@ -408,25 +1072,191 @@ fn render_canvas(
         .into_any_element()
 }
 
+fn paint_plan_dot_grid(bounds: Bounds<Pixels>, camera: Camera, window: &mut Window) {
+    let step = (PLAN_DOT_PITCH * camera.zoom).max(PLAN_DOT_PITCH);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let ox = (-camera.pan.0 * camera.zoom).rem_euclid(step);
+    let oy = (-camera.pan.1 * camera.zoom).rem_euclid(step);
+    let dot_size = size(px(1.5), px(1.5));
+    let mut y = oy;
+    while y < h {
+        let mut x = ox;
+        while x < w {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                    dot_size,
+                ),
+                theme::DOTS,
+            ));
+            x += step;
+        }
+        y += step;
+    }
+}
+
+fn render_plan_camera_controls(
+    world: Rect,
+    vp_w: f32,
+    vp_h: f32,
+    camera: Camera,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let center = (vp_w * 0.5, vp_h * 0.5);
+    let pct = format!("{}%", (camera.zoom * 100.0).round() as i32);
+
+    div()
+        .absolute()
+        .right(px(16.0))
+        .bottom(px(14.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+        )
+        .child(
+            div()
+                .id("plan-fit")
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme::NAV)
+                .border_1()
+                .border_color(theme::LINE)
+                .cursor_pointer()
+                .text_size(theme::type_px(theme::size::CHROME_SMALL, bump))
+                .text_color(theme::BODY)
+                .hover(|s| s.border_color(theme::HOVER_EDGE).text_color(theme::INK))
+                .tooltip(components::tooltip_with_shortcut(
+                    "Fit plan to view",
+                    shortcuts::chord("0"),
+                ))
+                .child(components::icon("scan", 12.0, theme::BODY))
+                .child("Fit")
+                .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                    let to = plan_fit_camera(world, vp_w, vp_h);
+                    start_plan_camera_tween(window, world, vp_w, vp_h, to, false, cx);
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(28.0))
+                .rounded(px(8.0))
+                .bg(theme::NAV)
+                .border_1()
+                .border_color(theme::LINE)
+                .child(
+                    div()
+                        .id("plan-zoom-out")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::RAISED))
+                        .tooltip(components::tooltip_with_shortcut(
+                            "Zoom out",
+                            shortcuts::chord("-"),
+                        ))
+                        .child(components::icon("minus", 12.0, theme::BODY))
+                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                            move_plan_camera(window, world, vp_w, vp_h, cx, |cam| {
+                                plan_zoom_at(cam, center, cam.zoom / PLAN_ZOOM_STEP);
+                            });
+                        })),
+                )
+                .child(
+                    div()
+                        .id("plan-zoom-reset")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .h_full()
+                        .min_w(px(44.0))
+                        .px(px(4.0))
+                        .border_x_1()
+                        .border_color(theme::HAIRLINE)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::RAISED))
+                        .tooltip(components::text_tooltip("Reset zoom to 100%"))
+                        .child(components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            theme::MUTED,
+                            pct,
+                        ))
+                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                            let win_id = window.window_handle().window_id();
+                            let from = {
+                                let slot =
+                                    cx.default_global::<PlanCanvasRegistry>().slot_mut(win_id);
+                                plan_effective_camera(slot, world, vp_w, vp_h)
+                            };
+                            let mut to = from;
+                            plan_zoom_at(&mut to, center, 1.0);
+                            start_plan_camera_tween(window, world, vp_w, vp_h, to, true, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .id("plan-zoom-in")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(28.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme::RAISED))
+                        .tooltip(components::tooltip_with_shortcut(
+                            "Zoom in",
+                            shortcuts::chord("+"),
+                        ))
+                        .child(components::icon("plus", 12.0, theme::BODY))
+                        .on_click(cx.listener(move |_, _: &ClickEvent, window, cx| {
+                            move_plan_camera(window, world, vp_w, vp_h, cx, |cam| {
+                                plan_zoom_at(cam, center, cam.zoom * PLAN_ZOOM_STEP);
+                            });
+                        })),
+                ),
+        )
+        .into_any_element()
+}
+
 fn render_dag_card(
     session: &DesktopSession,
     node: &v1::PlanNode,
     card_w: f32,
+    card_h: f32,
+    lod: Lod,
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     let kind_label = plan_kind_label(node.kind);
-    let title = node_title(&node.id);
+    let title = plan_node_title(node);
     let meta = dag_card_meta(session, node);
     let is_conflict = node.id == NODE_LOCATION_STREAM;
     let owner_id = node.owner.clone();
+    let click_node_id = node.id.clone();
 
-    div()
+    let base = div()
         .id(SharedString::from(format!("plan-node-card-{}", node.id)))
         .flex()
         .flex_col()
         .w(px(card_w))
-        .h(px(CARD_H))
+        .h(px(card_h))
         .rounded(px(8.0))
         .bg(theme::PANEL)
         .border_1()
@@ -438,93 +1268,163 @@ fn render_dag_card(
         .overflow_hidden()
         .hover(|s| s.border_color(theme::HOVER_EDGE))
         .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+        )
         .on_click(cx.listener(move |session, _, _, cx| {
+            plan_ui_state().lock().selected_lane_id = Some(click_node_id.clone());
             session.open_agent_inline_by_id(&owner_id, cx);
         }))
-        .child(div().w_full().h(px(2.0)).flex_none().bg(meta.state.color()))
-        .child(
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .justify_between()
-                .px(px(10.0))
-                .py(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(theme::RAISED)
-                                .font_family(theme::FONT_SANS)
-                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme::MUTED)
-                                .child(kind_label),
-                        )
-                        .child(
-                            components::mono(
-                                theme::size::MONO_COUNTER + bump,
-                                theme::TERTIARY,
-                                meta.progress_label,
-                            )
+        .child(div().w_full().h(px(2.0)).flex_none().bg(meta.state.color()));
+
+    match lod {
+        Lod::Micro => base
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(6.0))
+                    .gap(px(4.0))
+                    .child(plan_state_icon(
+                        SharedString::from(format!("plan-micro-run-{}", node.id)),
+                        meta.state,
+                        12.0,
+                    ))
+                    .child(
+                        components::text(10.5 + bump, theme::INK, title)
+                            .flex_1()
+                            .min_w_0()
                             .truncate(),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(theme::FONT_SANS)
-                        .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::INK)
-                        .truncate()
-                        .child(title),
-                )
-                .child(
-                    div().flex().flex_row().items_center().gap(px(4.0)).child(
+                    ),
+            )
+            .into_any_element(),
+        Lod::Compact => base
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
+                            .justify_between()
                             .gap(px(4.0))
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(meta.badge_bg)
-                            .font_family(theme::FONT_MONO)
-                            .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
-                            .text_color(meta.badge_fg)
-                            .child(components::icon(
-                                meta.state.icon_name(),
+                            .child(
+                                components::text(theme::size::CHROME + bump, theme::INK, title)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(plan_state_icon(
+                                SharedString::from(format!("plan-compact-run-{}", node.id)),
+                                meta.state,
                                 12.0,
-                                meta.badge_fg,
-                            ))
-                            .child(meta.badge_text),
+                            )),
+                    )
+                    .child(
+                        components::mono(
+                            theme::size::MONO_COUNTER + bump,
+                            meta.badge_fg,
+                            meta.badge_text,
+                        )
+                        .truncate(),
                     ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(4.0))
-                        .rounded(px(2.0))
-                        .bg(theme::TRACK)
-                        .child(
+            )
+            .into_any_element(),
+        Lod::Full => base
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme::RAISED)
+                                    .font_family(theme::FONT_SANS)
+                                    .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme::MUTED)
+                                    .child(kind_label),
+                            )
+                            .child(
+                                components::mono(
+                                    theme::size::MONO_COUNTER + bump,
+                                    theme::TERTIARY,
+                                    meta.progress_label,
+                                )
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::FONT_SANS)
+                            .text_size(theme::type_px(theme::size::NODE_TITLE, bump))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::INK)
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div().flex().flex_row().items_center().gap(px(4.0)).child(
                             div()
-                                .h_full()
-                                .w(relative(meta.progress.clamp(0.0, 1.0)))
-                                .rounded(px(2.0))
-                                .bg(meta.state.color()),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(meta.badge_bg)
+                                .font_family(theme::FONT_MONO)
+                                .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
+                                .text_color(meta.badge_fg)
+                                .child(plan_state_icon(
+                                    SharedString::from(format!("plan-full-run-{}", node.id)),
+                                    meta.state,
+                                    12.0,
+                                ))
+                                .child(meta.badge_text),
                         ),
-                ),
-        )
-        .into_any_element()
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(theme::TRACK)
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(meta.progress.clamp(0.0, 1.0)))
+                                    .rounded(px(2.0))
+                                    .bg(meta.state.color()),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    }
 }
 
 fn render_list(
@@ -537,6 +1437,7 @@ fn render_list(
     for node in &nodes {
         let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
         let owner_id = node.owner.clone();
+        let row_node_id = node.id.clone();
         let owner_name = session
             .agent(&node.owner)
             .map_or(node.owner.as_str(), |a| a.title.as_str())
@@ -557,6 +1458,7 @@ fn render_list(
                 .hover(|s| s.border_color(theme::HOVER_EDGE))
                 .cursor_pointer()
                 .on_click(cx.listener(move |session, _, _, cx| {
+                    plan_ui_state().lock().selected_lane_id = Some(row_node_id.clone());
                     session.open_agent_inline_by_id(&owner_id, cx);
                 }))
                 .child(
@@ -580,7 +1482,7 @@ fn render_list(
                             components::text(
                                 theme::size::NODE_TITLE + bump,
                                 theme::INK,
-                                node_title(&node.id),
+                                plan_node_title(node),
                             )
                             .font_weight(FontWeight::MEDIUM),
                         )
@@ -659,8 +1561,42 @@ fn render_list(
                         })
                         .collect();
                     let rpc = session.store.compact_plan(MILESTONE_01, selection);
-                    session.rt.spawn(rpc);
-                    cx.notify();
+                    let handle = session.rt.spawn(rpc);
+                    cx.spawn(async move |this, cx| {
+                        let outcome = handle.await;
+                        this.update(cx, |session, cx| {
+                            match outcome {
+                                Ok(Ok(receipt)) => match classify_receipt("compact plan", &receipt)
+                                {
+                                    ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                                        session.last_error = None;
+                                        session.push_info_toast(
+                                            "Compacted verified interior",
+                                            None,
+                                            cx,
+                                        );
+                                    }
+                                    ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
+                                        session.last_error = Some(msg.clone());
+                                        session.push_error_toast(msg, None, cx);
+                                    }
+                                },
+                                Ok(Err(err)) => {
+                                    let msg = format!("compact plan: {err}");
+                                    session.last_error = Some(msg.clone());
+                                    session.push_error_toast(msg, None, cx);
+                                }
+                                Err(join) => {
+                                    let msg = format!("compact plan: {join}");
+                                    session.last_error = Some(msg.clone());
+                                    session.push_error_toast(msg, None, cx);
+                                }
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                    })
+                    .detach();
                 })),
         );
 
@@ -705,25 +1641,97 @@ fn render_land_lane_view(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let untriaged = lane_untriaged_count(session, NODE_MAP_VIEW);
-    let checks_failing = pr_checks_failing(session, NODE_MAP_VIEW);
-    let head_sha = lane_head_sha(session, NODE_MAP_VIEW);
+    let (selected_lane_id, selected_finding_id) = {
+        let st = plan_ui_state().lock();
+        (st.selected_lane_id.clone(), st.selected_finding_id.clone())
+    };
+    let active_lane = resolve_active_plan_lane_id(
+        &session.snapshot,
+        selected_lane_id.as_deref(),
+        session.selected_agent_id.as_deref(),
+        &session.selected_pr_id,
+    );
+    if let Some(ref lane_id) = active_lane {
+        ensure_plan_lane_gate_fetched(session, lane_id, cx);
+    }
+    let linked_pr = active_lane
+        .as_deref()
+        .and_then(|id| associated_pr_for_lane(&session.snapshot, id));
+    let linked_pr_id = linked_pr
+        .and_then(|p| p.r#ref.as_ref())
+        .map(|r| r.id.clone())
+        .unwrap_or_default();
+    if !linked_pr_id.is_empty() {
+        ensure_pr_checks_fetched(session, &linked_pr_id, cx);
+    }
+    let pr_checks: Vec<v1::PrCheck> = if linked_pr_id.is_empty() {
+        Vec::new()
+    } else {
+        plan_ui_state()
+            .lock()
+            .pr_checks_cache
+            .get(&linked_pr_id)
+            .map(|(_, rows)| rows.clone())
+            .unwrap_or_default()
+    };
+
+    let lane_title = active_lane
+        .as_deref()
+        .map(|id| plan_node_title_by_id(session, id))
+        .unwrap_or_else(|| "No lane selected".to_owned());
+    let untriaged = active_lane
+        .as_deref()
+        .map_or(0, |id| lane_untriaged_count(session, id));
+    let gate = active_lane
+        .as_deref()
+        .and_then(|id| session.snapshot.lane_gates.get(id));
+    let head_sha = active_lane
+        .as_deref()
+        .and_then(|id| resolve_lane_head_sha(&session.snapshot, id));
+    let failed_checks = pr_checks
+        .iter()
+        .filter(|c| c.status == Some(v1::CheckStatus::Failure as i32))
+        .count();
+    let passed_checks = pr_checks
+        .iter()
+        .filter(|c| c.status == Some(v1::CheckStatus::Success as i32))
+        .count();
+
+    let (verify_status, verify_ok) = if failed_checks > 0 {
+        (format!("{passed_checks}/{} passed", pr_checks.len()), false)
+    } else if let Some(g) = gate {
+        if g.eligible && g.blocker_count == 0 {
+            ("Pass".to_owned(), true)
+        } else if g.blocker_count > 0 {
+            (format!("{} blocked", g.blocker_count), false)
+        } else {
+            ("Blocked".to_owned(), false)
+        }
+    } else {
+        ("Unverified".to_owned(), false)
+    };
+    let (triage_status, triage_ok) = if active_lane.is_none() {
+        ("Unbound", false)
+    } else if untriaged > 0 {
+        ("Blocked", false)
+    } else {
+        ("Cleared", true)
+    };
 
     let stages = [
-        (
-            "Verify",
-            if checks_failing { "7/8 passed" } else { "Pass" },
-            !checks_failing,
-        ),
-        (
-            "Triage",
-            if untriaged > 0 { "Blocked" } else { "Cleared" },
-            untriaged == 0,
-        ),
-        ("Merge", "Pending", false),
-        ("Queue", "Pending", false),
-        ("Cleanup", "Pending", false),
+        ("Verify", verify_status, verify_ok),
+        ("Triage", triage_status.to_owned(), triage_ok),
+        ("Merge", "Pending".to_owned(), false),
+        ("Queue", "Pending".to_owned(), false),
+        ("Cleanup", "Pending".to_owned(), false),
     ];
+
+    let head_badge = match (linked_pr, head_sha.as_deref()) {
+        (Some(pr), Some(sha)) => format!("PR #{} · head {sha}", pr.number),
+        (Some(pr), None) => format!("PR #{} · head pending", pr.number),
+        (None, Some(sha)) => format!("head {sha}"),
+        (None, None) => "No linked PR".to_owned(),
+    };
 
     let header = div()
         .flex()
@@ -744,14 +1752,14 @@ fn render_land_lane_view(
                     components::text(
                         theme::size::HEADING + bump,
                         theme::INK,
-                        "Land Lane · Map view",
+                        format!("Land Lane · {lane_title}"),
                     )
                     .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(components::mono(
                     theme::size::MONO_COUNTER + bump,
                     theme::MUTED,
-                    format!("PR #248 · head {head_sha}"),
+                    head_badge,
                 )),
         )
         .child(
@@ -807,7 +1815,14 @@ fn render_land_lane_view(
                 .gap(px(14.0))
                 .overflow_y_scroll()
                 .child(header)
-                .child(render_verification_failure_card(session, bump, cx))
+                .child(render_verification_failure_card(
+                    session,
+                    active_lane.as_deref(),
+                    selected_finding_id.as_deref(),
+                    &pr_checks,
+                    bump,
+                    cx,
+                ))
                 .child(render_follow_ups_section(session, bump, cx)),
         )
         .child(render_land_lane_bar(session, bump, cx))
@@ -816,59 +1831,93 @@ fn render_land_lane_view(
 
 fn render_verification_failure_card(
     session: &DesktopSession,
+    lane_id: Option<&str>,
+    selected_finding_id: Option<&str>,
+    pr_checks: &[v1::PrCheck],
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let land_eligible = lane_untriaged_count(session, NODE_MAP_VIEW) == 0
-        && !pr_checks_failing(session, NODE_MAP_VIEW);
-    let assigned = MAP_VIEW_ASSIGNED.load(Ordering::Relaxed);
+    let readiness = plan_land_readiness(&session.snapshot, lane_id);
+    let land_eligible = readiness.is_ok();
+    let assignment =
+        build_followup_assignment(&session.snapshot, lane_id, selected_finding_id, pr_checks);
+    let assigned = lane_id.is_some_and(|id| plan_ui_state().lock().assigned_lanes.contains(id));
 
-    let assign_button = if land_eligible {
-        components::secondary_button("land-assign-map-view", "Assign to Map view")
+    let assign_button: AnyElement = match &assignment {
+        Ok(target) => {
+            let label = format!("Assign to {}", target.owner_title);
+            let thread_id = target.thread_id.clone();
+            let message = target.message.clone();
+            let assign_lane = target.lane_id.clone();
+            let owner_title = target.owner_title.clone();
+            let btn = if land_eligible {
+                components::secondary_button("land-assign-followup", label)
+            } else {
+                components::primary_button("land-assign-followup", label)
+            };
+            btn.on_click(cx.listener(move |session, _, _, cx| {
+                let rpc = session.store.enter_message(&thread_id, &message);
+                let handle = session.rt.spawn(rpc);
+                let lane_key = assign_lane.clone();
+                let owner_name = owner_title.clone();
+                cx.spawn(async move |this, cx| {
+                    let outcome = handle.await;
+                    this.update(cx, |session, cx| {
+                        match outcome {
+                            Ok(Ok(receipt)) => match classify_receipt("assign follow-up", &receipt)
+                            {
+                                ReceiptOutcome::Accepted | ReceiptOutcome::Completed => {
+                                    plan_ui_state().lock().assigned_lanes.insert(lane_key);
+                                    session.last_error = None;
+                                }
+                                ReceiptOutcome::Rejected(msg) | ReceiptOutcome::Failed(msg) => {
+                                    session.last_error =
+                                        Some(format!("assign to {owner_name}: {msg}"));
+                                }
+                            },
+                            Ok(Err(error)) => {
+                                session.last_error =
+                                    Some(format!("assign to {owner_name}: {error}"));
+                            }
+                            Err(join) => {
+                                session.last_error =
+                                    Some(format!("assign to {owner_name}: {join}"));
+                            }
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }))
+            .into_any_element()
+        }
+        Err(reason) => components::disabled_cta(
+            "land-assign-followup-disabled",
+            "Assign follow-up",
+            reason.clone(),
+        )
+        .into_any_element(),
+    };
+
+    let retry_button: AnyElement = if let Some(id) = lane_id {
+        let retry_lane = id.to_owned();
+        components::secondary_button("land-retry-verification", "Retry verification")
+            .on_click(cx.listener(move |session, _, _, cx| {
+                session.run_ready_lanes(vec![retry_lane.clone()], cx);
+            }))
+            .into_any_element()
     } else {
-        components::primary_button("land-assign-map-view", "Assign to Map view")
-    }
-    .on_click(cx.listener(|session, _, _, cx| {
-        let thread_id = session
-            .agent(AGENT_MAP_VIEW)
-            .map(|a| a.thread_id.clone())
-            .unwrap_or_else(|| THREAD_MAP_VIEW.to_owned());
-        let message = format!(
-            "Fix failing check {CHECK_REPLAY_KEEPS_MARKER} at tests/replay.rs:184: Expected Some(Marker {{ lat: 37.7749, lng: -122.4194, fallback: true }}), received None when out-of-order seq 41 < last_seq 42."
-        );
-        let rpc = session.store.enter_message(&thread_id, &message);
-        let handle = session.rt.spawn(rpc);
-        cx.spawn(async move |this, cx| {
-            let outcome = handle.await;
-            this.update(cx, |session, cx| {
-                match outcome {
-                    Ok(Ok(receipt)) if receipt.issue.is_none() => {
-                        MAP_VIEW_ASSIGNED.store(true, Ordering::Relaxed);
-                        session.last_error = None;
-                    }
-                    Ok(Ok(receipt)) => {
-                        let code = receipt
-                            .issue
-                            .and_then(|i| i.code)
-                            .and_then(|c| v1::IssueCode::try_from(c).ok());
-                        session.last_error = Some(format!("assign to Map view: rejected ({code:?})"));
-                    }
-                    Ok(Err(error)) => {
-                        session.last_error = Some(format!("assign to Map view: {error}"));
-                    }
-                    Err(join) => {
-                        session.last_error = Some(format!("assign to Map view: {join}"));
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }));
+        components::disabled_cta(
+            "land-retry-verification-disabled",
+            "Retry verification",
+            "Select a plan lane to retry verification.",
+        )
+        .into_any_element()
+    };
 
     let mut right_actions = div().flex().flex_row().items_center().gap(px(6.0));
-    if assigned {
+    if assigned && let Ok(ref target) = assignment {
         right_actions = right_actions.child(
             div()
                 .id("land-assigned-badge")
@@ -882,30 +1931,49 @@ fn render_verification_failure_card(
                 .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(AgentState::Running.color())
-                .child("Assigned to Map view"),
+                .child(format!("Assigned to {}", target.owner_title)),
         );
     }
-    right_actions = right_actions.child(assign_button).child(
-        components::secondary_button("land-retry-verification", "Retry verification").on_click(
-            cx.listener(|session, _, _, cx| {
-                let rpc = session.store.submit(Command::RunReady(v1::RunReadyRequest {
-                    meta: Some(v1::CommandMeta::default()),
-                    selection_ref: None,
-                }));
-                session.rt.spawn(rpc);
-                cx.notify();
-            }),
+    right_actions = right_actions.child(assign_button).child(retry_button);
+
+    let (badge_label, subject_text, detail_text, is_failure) = match &assignment {
+        Ok(target) => (
+            "Follow-up / Verification",
+            target.subject_label.clone(),
+            target.detail_line.clone(),
+            !land_eligible,
         ),
-    );
+        Err(reason) => match &readiness {
+            Ok(target) => (
+                "Gate ready",
+                target.lane_title.clone(),
+                format!(
+                    "All checks and follow-ups passed at head {}.",
+                    target.head_sha
+                ),
+                false,
+            ),
+            Err(blocker) => ("Verification status", blocker.clone(), reason.clone(), true),
+        },
+    };
+
     div()
         .flex()
         .flex_col()
         .gap(px(10.0))
         .p(px(12.0))
         .rounded(px(8.0))
-        .bg(theme::STATUS_RED)
+        .bg(if is_failure {
+            theme::STATUS_RED
+        } else {
+            theme::PANEL
+        })
         .border_1()
-        .border_color(AgentState::Failed.color())
+        .border_color(if is_failure {
+            AgentState::Failed.color()
+        } else {
+            theme::CARD_EDGE
+        })
         .child(
             div()
                 .flex()
@@ -919,10 +1987,12 @@ fn render_verification_failure_card(
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
+                        .min_w_0()
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
+                                .flex_none()
                                 .items_center()
                                 .gap(px(4.0))
                                 .px(px(6.0))
@@ -932,28 +2002,36 @@ fn render_verification_failure_card(
                                 .font_family(theme::FONT_MONO)
                                 .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(AgentState::Failed.color())
+                                .text_color(if is_failure {
+                                    AgentState::Failed.color()
+                                } else {
+                                    AgentState::Running.color()
+                                })
                                 .child(components::icon(
-                                    AgentState::Failed.icon_name(),
+                                    if is_failure {
+                                        AgentState::Failed.icon_name()
+                                    } else {
+                                        AgentState::Done.icon_name()
+                                    },
                                     12.0,
-                                    AgentState::Failed.color(),
+                                    if is_failure {
+                                        AgentState::Failed.color()
+                                    } else {
+                                        AgentState::Running.color()
+                                    },
                                 ))
-                                .child("Verification failure"),
+                                .child(badge_label),
                         )
                         .child(
                             components::mono(
                                 theme::size::MONO_LOG + bump,
                                 theme::INK,
-                                CHECK_REPLAY_KEEPS_MARKER,
+                                subject_text,
                             )
-                            .font_weight(FontWeight::SEMIBOLD),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .truncate(),
                         ),
-                )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    AgentState::Failed.color(),
-                    "tests/replay.rs:184",
-                )),
+                ),
         )
         .child(
             div()
@@ -965,15 +2043,10 @@ fn render_verification_failure_card(
                 .bg(theme::BG)
                 .border_1()
                 .border_color(theme::LINE)
-                .child(components::mono(
-                    theme::size::MONO_LOG + bump,
-                    AgentState::Running.color(),
-                    "Expected: Some(Marker { lat: 37.7749, lng: -122.4194, fallback: true })",
-                ))
-                .child(components::mono(
-                    theme::size::MONO_LOG + bump,
-                    AgentState::Failed.color(),
-                    "Received: None (marker cleared when out-of-order seq 41 < last_seq 42)",
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::BODY,
+                    detail_text,
                 )),
         )
         .child(
@@ -1007,6 +2080,7 @@ fn render_follow_ups_section(
         .filter(|f| f.disposition.is_none() && f.state != Some(v1::FindingState::Resolved as i32))
         .count();
 
+    let selected_finding = plan_ui_state().lock().selected_finding_id.clone();
     let mut list = div().flex().flex_col().gap(px(8.0));
     for finding in follow_ups {
         let id = finding
@@ -1014,6 +2088,9 @@ fn render_follow_ups_section(
             .as_ref()
             .map(|r| r.id.clone())
             .unwrap_or_default();
+        let is_selected = selected_finding.as_deref() == Some(id.as_str());
+        let select_id = id.clone();
+        let select_lane = finding.lane_id.clone();
         let kind_text = follow_up_kind_label(finding.kind);
         let confirmed_disp = finding
             .disposition
@@ -1081,6 +2158,7 @@ fn render_follow_ups_section(
 
         list = list.child(
             div()
+                .id(SharedString::from(format!("plan-followup-card-{id}")))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
@@ -1088,11 +2166,22 @@ fn render_follow_ups_section(
                 .rounded(px(8.0))
                 .bg(theme::PANEL)
                 .border_1()
-                .border_color(if confirmed_disp.is_none() {
+                .border_color(if is_selected {
+                    theme::PRIMARY
+                } else if confirmed_disp.is_none() {
                     AgentState::NeedsYou.color()
                 } else {
                     theme::CARD_EDGE
                 })
+                .cursor_pointer()
+                .on_click(cx.listener(move |_session, _, _, cx| {
+                    let mut st = plan_ui_state().lock();
+                    st.selected_finding_id = Some(select_id.clone());
+                    if !select_lane.is_empty() {
+                        st.selected_lane_id = Some(select_lane.clone());
+                    }
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .flex()
@@ -1112,7 +2201,7 @@ fn render_follow_ups_section(
                                         .py(px(2.0))
                                         .rounded(px(4.0))
                                         .bg(theme::RAISED)
-                                        .font_family(theme::FONT_MONO)
+                                        .font_family(theme::FONT_SANS)
                                         .text_size(theme::type_px(theme::size::MONO_COUNTER, bump))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme::ACCENT)
@@ -1124,7 +2213,7 @@ fn render_follow_ups_section(
                                     theme::TERTIARY,
                                     format!(
                                         "{} · {}",
-                                        node_title(&finding.lane_id),
+                                        plan_node_title_by_id(session, &finding.lane_id),
                                         finding.reviewed_sha
                                     ),
                                 )),
@@ -1143,21 +2232,9 @@ fn render_follow_ups_section(
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(components::section_label(format!(
-                    "Follow-ups to triage ({untriaged})"
-                )))
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::TERTIARY,
-                    "review_submit(follow_ups[])",
-                )),
-        )
+        .child(components::section_label(format!(
+            "Follow-ups to triage ({untriaged})"
+        )))
         .child(list)
         .into_any_element()
 }
@@ -1225,7 +2302,7 @@ fn render_plan_findings_section(session: &DesktopSession, bump: f32) -> AnyEleme
                         .child(components::text(
                             theme::size::CHROME_SMALL + bump,
                             theme::TERTIARY,
-                            node_title(&finding.lane_id),
+                            plan_node_title_by_id(session, &finding.lane_id),
                         ))
                         .child(components::mono(
                             theme::size::MONO_COUNTER + bump,
@@ -1250,44 +2327,35 @@ fn render_land_lane_bar(
     bump: f32,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
-    let untriaged = lane_untriaged_count(session, NODE_MAP_VIEW);
-    let checks_failing = pr_checks_failing(session, NODE_MAP_VIEW);
-    let eligible = untriaged == 0 && !checks_failing;
-    let head_sha = lane_head_sha(session, NODE_MAP_VIEW);
+    let selected_lane_id = plan_ui_state().lock().selected_lane_id.clone();
+    let active_lane = resolve_active_plan_lane_id(
+        &session.snapshot,
+        selected_lane_id.as_deref(),
+        session.selected_agent_id.as_deref(),
+        &session.selected_pr_id,
+    );
+    if let Some(ref lane_id) = active_lane {
+        ensure_plan_lane_gate_fetched(session, lane_id, cx);
+    }
 
-    let blocker_copy = if untriaged > 0 {
-        format!("Blocked: triage {untriaged} review follow-ups before landing")
-    } else if checks_failing {
-        "Blocked: 1 check failing (replay_keeps_marker) before landing".to_owned()
-    } else {
-        format!("Ready to land Map view at {head_sha}.")
+    let readiness = plan_land_readiness(&session.snapshot, active_lane.as_deref());
+    let eligible = readiness.is_ok();
+    let status_copy = match &readiness {
+        Ok(target) => format!(
+            "Ready to land {} at {}.",
+            target.lane_title, target.head_sha
+        ),
+        Err(reason) => reason.clone(),
     };
 
-    let land_button = if eligible {
-        components::primary_button("plan-land-lane-cta", "Land Lane")
+    let land_button = match readiness {
+        Ok(target) => components::primary_button("plan-land-lane-cta", "Land Lane")
             .on_click(cx.listener(move |session, _, _, cx| {
-                session.land_lane(NODE_MAP_VIEW, &head_sha, cx);
+                session.land_lane(&target.lane_id, &target.head_sha, cx);
             }))
-            .into_any_element()
-    } else {
-        div()
-            .id("plan-land-lane-disabled")
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_center()
-            .h(px(28.0))
-            .px(px(12.0))
-            .rounded(px(7.0))
-            .bg(theme::NAV)
-            .border_1()
-            .border_color(theme::HAIRLINE)
-            .font_family(theme::FONT_SANS)
-            .text_size(theme::type_px(theme::size::CHROME, bump))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme::TERTIARY)
-            .child("Land Lane")
-            .into_any_element()
+            .into_any_element(),
+        Err(reason) => components::disabled_cta("plan-land-lane-disabled", "Land Lane", reason)
+            .into_any_element(),
     };
 
     div()
@@ -1308,7 +2376,7 @@ fn render_land_lane_bar(
             } else {
                 theme::BODY
             },
-            blocker_copy,
+            status_copy,
         ))
         .child(land_button)
         .into_any_element()
@@ -1487,91 +2555,394 @@ fn render_ownership_view(
         .into_any_element()
 }
 
-fn ordered_plan_nodes(session: &DesktopSession) -> Vec<&v1::PlanNode> {
-    let preferred = [
-        NODE_POSITION_EVENT,
-        NODE_REFRESH_INTERVAL,
-        NODE_MAP_VIEW,
-        NODE_LOCATION_STREAM,
-        NODE_ROUTE_REPLAY,
-        NODE_MOBILE_BUNDLE,
-        NODE_FALLBACK_MARKER,
-    ];
-    let mut out: Vec<&v1::PlanNode> = Vec::with_capacity(session.snapshot.plan_nodes.len());
-    for id in preferred {
-        if let Some(node) = session.snapshot.plan_nodes.get(id) {
-            out.push(node);
+#[derive(Debug, Clone, PartialEq)]
+struct PlacedPlanNode {
+    id: String,
+    layer: usize,
+    rect: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RoutedPlanEdge {
+    prerequisite_id: String,
+    dependent_id: String,
+    segments: Vec<[(f32, f32); 4]>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PlanDagLayout {
+    nodes: Vec<PlacedPlanNode>,
+    edges: Vec<RoutedPlanEdge>,
+    world: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DagSlot {
+    Real(String),
+    Dummy { from: String, to: String },
+}
+
+impl DagSlot {
+    fn sort_key(&self) -> (&str, &str, u8) {
+        match self {
+            Self::Real(id) => (id.as_str(), "", 0),
+            Self::Dummy { from, to } => (from.as_str(), to.as_str(), 1),
         }
     }
-    for node in session.snapshot.plan_nodes.values() {
-        if !preferred.contains(&node.id.as_str()) {
+}
+
+fn layout_plan_dag_from_snapshot(
+    plan_nodes: &BTreeMap<String, v1::PlanNode>,
+    plan_edges: &BTreeMap<String, v1::Edge>,
+) -> PlanDagLayout {
+    if plan_nodes.is_empty() {
+        return PlanDagLayout::default();
+    }
+
+    let mut outgoing: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut incoming: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut in_degree: HashMap<&str, usize> = plan_nodes.keys().map(|k| (k.as_str(), 0)).collect();
+    let mut unique_edges: Vec<(&str, &str)> = Vec::new();
+    let mut seen_edges: HashSet<(&str, &str)> = HashSet::new();
+
+    for edge in plan_edges.values() {
+        let from = edge.prerequisite_id.as_str();
+        let to = edge.dependent_id.as_str();
+        if from == to
+            || !plan_nodes.contains_key(from)
+            || !plan_nodes.contains_key(to)
+            || !seen_edges.insert((from, to))
+        {
+            continue;
+        }
+        outgoing.entry(from).or_default().push(to);
+        incoming.entry(to).or_default().push(from);
+        *in_degree.entry(to).or_insert(0) += 1;
+        unique_edges.push((from, to));
+    }
+    unique_edges.sort_unstable();
+    for list in outgoing.values_mut() {
+        list.sort_unstable();
+    }
+    for list in incoming.values_mut() {
+        list.sort_unstable();
+    }
+
+    // Longest-path topological layering (cycle-safe via Kahn's algorithm with deterministic fallback).
+    let mut layer_of: HashMap<&str, usize> = HashMap::with_capacity(plan_nodes.len());
+    let mut ready: Vec<&str> = in_degree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    ready.sort_unstable();
+    let mut queue: VecDeque<&str> = ready.into_iter().collect();
+    for &id in &queue {
+        layer_of.insert(id, 0);
+    }
+
+    let mut visited_order: Vec<&str> = Vec::with_capacity(plan_nodes.len());
+    while let Some(u) = queue.pop_front() {
+        visited_order.push(u);
+        let u_layer = layer_of[u];
+        if let Some(nexts) = outgoing.get(u) {
+            for &v in nexts {
+                let entry = layer_of.entry(v).or_insert(0);
+                *entry = (*entry).max(u_layer + 1);
+                if let Some(deg) = in_degree.get_mut(v) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+    if visited_order.len() < plan_nodes.len() {
+        let fallback_layer = layer_of.values().copied().max().map_or(0, |m| m + 1);
+        for id in plan_nodes.keys() {
+            layer_of.entry(id.as_str()).or_insert(fallback_layer);
+        }
+    }
+
+    let num_layers = layer_of.values().copied().max().map_or(0, |m| m + 1);
+    let mut columns: Vec<Vec<DagSlot>> = vec![Vec::new(); num_layers];
+    for id in plan_nodes.keys() {
+        let col = layer_of[id.as_str()];
+        columns[col].push(DagSlot::Real(id.clone()));
+    }
+    for &(from, to) in &unique_edges {
+        let c0 = layer_of[from];
+        let c1 = layer_of[to];
+        if c1 > c0 + 1 {
+            for column in columns.iter_mut().take(c1).skip(c0 + 1) {
+                column.push(DagSlot::Dummy {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                });
+            }
+        }
+    }
+
+    // Order layer 0 with higher fan-out first so primary seams anchor the top-left cleanly.
+    if let Some(first) = columns.first_mut() {
+        first.sort_by(|a, b| {
+            let fan = |s: &DagSlot| match s {
+                DagSlot::Real(id) => outgoing.get(id.as_str()).map_or(0, Vec::len),
+                DagSlot::Dummy { .. } => 0,
+            };
+            fan(b)
+                .cmp(&fan(a))
+                .then_with(|| a.sort_key().cmp(&b.sort_key()))
+        });
+    }
+
+    let slot_pos_map = |col: &[DagSlot]| -> HashMap<(String, Option<String>), usize> {
+        col.iter()
+            .enumerate()
+            .map(|(i, s)| match s {
+                DagSlot::Real(id) => ((id.clone(), None), i),
+                DagSlot::Dummy { from, to } => ((from.clone(), Some(to.clone())), i),
+            })
+            .collect()
+    };
+
+    let barycenter_forward = |columns: &mut [Vec<DagSlot>]| {
+        for c in 1..columns.len() {
+            let prev_pos = slot_pos_map(&columns[c - 1]);
+            columns[c].sort_by(|a, b| {
+                let score = |slot: &DagSlot| -> f32 {
+                    match slot {
+                        DagSlot::Real(id) => {
+                            let mut sum = 0.0f32;
+                            let mut cnt = 0usize;
+                            if let Some(preds) = incoming.get(id.as_str()) {
+                                for &p in preds {
+                                    let idx = prev_pos.get(&(p.to_owned(), None)).or_else(|| {
+                                        prev_pos.get(&(p.to_owned(), Some(id.clone())))
+                                    });
+                                    if let Some(&r) = idx {
+                                        sum += r as f32;
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                            if cnt == 0 {
+                                f32::INFINITY
+                            } else {
+                                sum / cnt as f32
+                            }
+                        }
+                        DagSlot::Dummy { from, to } => prev_pos
+                            .get(&(from.clone(), None))
+                            .or_else(|| prev_pos.get(&(from.clone(), Some(to.clone()))))
+                            .map_or(f32::INFINITY, |&r| r as f32),
+                    }
+                };
+                score(a)
+                    .total_cmp(&score(b))
+                    .then_with(|| a.sort_key().cmp(&b.sort_key()))
+            });
+        }
+    };
+
+    let barycenter_backward = |columns: &mut [Vec<DagSlot>]| {
+        for c in (0..columns.len().saturating_sub(1)).rev() {
+            let next_pos = slot_pos_map(&columns[c + 1]);
+            columns[c].sort_by(|a, b| {
+                let score = |slot: &DagSlot| -> f32 {
+                    match slot {
+                        DagSlot::Real(id) => {
+                            let mut sum = 0.0f32;
+                            let mut cnt = 0usize;
+                            if let Some(succs) = outgoing.get(id.as_str()) {
+                                for &s in succs {
+                                    let idx = next_pos.get(&(s.to_owned(), None)).or_else(|| {
+                                        next_pos.get(&(id.clone(), Some(s.to_owned())))
+                                    });
+                                    if let Some(&r) = idx {
+                                        sum += r as f32;
+                                        cnt += 1;
+                                    }
+                                }
+                            }
+                            if cnt == 0 {
+                                f32::INFINITY
+                            } else {
+                                sum / cnt as f32
+                            }
+                        }
+                        DagSlot::Dummy { from, to } => next_pos
+                            .get(&(to.clone(), None))
+                            .or_else(|| next_pos.get(&(from.clone(), Some(to.clone()))))
+                            .map_or(f32::INFINITY, |&r| r as f32),
+                    }
+                };
+                score(a)
+                    .total_cmp(&score(b))
+                    .then_with(|| a.sort_key().cmp(&b.sort_key()))
+            });
+        }
+    };
+
+    barycenter_forward(&mut columns);
+    barycenter_backward(&mut columns);
+    barycenter_forward(&mut columns);
+
+    let max_rows = columns.iter().map(Vec::len).max().unwrap_or(0);
+    let total_h = if max_rows == 0 {
+        0.0
+    } else {
+        max_rows as f32 * PLAN_CARD_H + (max_rows - 1) as f32 * PLAN_ROW_GAP
+    };
+    let col_pitch = PLAN_CARD_W + PLAN_COL_GAP;
+    let row_pitch = PLAN_CARD_H + PLAN_ROW_GAP;
+
+    let mut nodes: Vec<PlacedPlanNode> = Vec::with_capacity(plan_nodes.len());
+    let mut node_rects: HashMap<&str, Rect> = HashMap::with_capacity(plan_nodes.len());
+    let mut dummy_rects: HashMap<(&str, &str, usize), Rect> = HashMap::new();
+
+    for (col, slots) in columns.iter().enumerate() {
+        let count = slots.len();
+        let col_h = if count == 0 {
+            0.0
+        } else {
+            count as f32 * PLAN_CARD_H + (count - 1) as f32 * PLAN_ROW_GAP
+        };
+        let col_top = ((total_h - col_h) * 0.5).max(0.0).round();
+        let x = col as f32 * col_pitch;
+        for (row, slot) in slots.iter().enumerate() {
+            let y = (col_top + row as f32 * row_pitch).round();
+            let rect = Rect::new(x, y, PLAN_CARD_W, PLAN_CARD_H);
+            match slot {
+                DagSlot::Real(id) => {
+                    if let Some((key, _)) = plan_nodes.get_key_value(id) {
+                        node_rects.insert(key.as_str(), rect);
+                    }
+                    nodes.push(PlacedPlanNode {
+                        id: id.clone(),
+                        layer: col,
+                        rect,
+                    });
+                }
+                DagSlot::Dummy { from, to } => {
+                    if let (Some((fk, _)), Some((tk, _))) =
+                        (plan_nodes.get_key_value(from), plan_nodes.get_key_value(to))
+                    {
+                        dummy_rects.insert((fk.as_str(), tk.as_str(), col), rect);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut edges: Vec<RoutedPlanEdge> = Vec::with_capacity(unique_edges.len());
+    for &(from, to) in &unique_edges {
+        let Some(&from_rect) = node_rects.get(from) else {
+            continue;
+        };
+        let Some(&to_rect) = node_rects.get(to) else {
+            continue;
+        };
+        let c0 = layer_of[from];
+        let c1 = layer_of[to];
+        let start = (from_rect.right(), from_rect.y + from_rect.h * 0.5);
+        let end = (to_rect.x, to_rect.y + to_rect.h * 0.5);
+
+        let segments = if c1 > c0 + 1 {
+            // Route skip-layer edges through their reserved dummy channel so curves never cross behind cards.
+            let mut segs = Vec::with_capacity(c1 - c0 + 1);
+            let mut prev = start;
+            for col in (c0 + 1)..c1 {
+                if let Some(&slot_rect) = dummy_rects.get(&(from, to, col)) {
+                    let mid_y = slot_rect.y + slot_rect.h * 0.5;
+                    let left_pt = (slot_rect.x, mid_y);
+                    let right_pt = (slot_rect.right(), mid_y);
+                    segs.push(edge_curve(prev, left_pt));
+                    segs.push([left_pt, left_pt, right_pt, right_pt]);
+                    prev = right_pt;
+                }
+            }
+            segs.push(edge_curve(prev, end));
+            segs
+        } else {
+            vec![edge_curve(start, end)]
+        };
+
+        edges.push(RoutedPlanEdge {
+            prerequisite_id: from.to_owned(),
+            dependent_id: to.to_owned(),
+            segments,
+        });
+    }
+
+    let world = nodes.iter().fold(None::<Rect>, |acc, n| {
+        Some(match acc {
+            None => n.rect,
+            Some(r) => {
+                let x = r.x.min(n.rect.x);
+                let y = r.y.min(n.rect.y);
+                Rect::new(
+                    x,
+                    y,
+                    r.right().max(n.rect.right()) - x,
+                    r.bottom().max(n.rect.bottom()) - y,
+                )
+            }
+        })
+    });
+
+    PlanDagLayout {
+        nodes,
+        edges,
+        world: world.unwrap_or_default(),
+    }
+}
+
+fn derive_edge_status(
+    session: &DesktopSession,
+    prerequisite_id: &str,
+    dependent_id: &str,
+) -> EdgeStatus {
+    let Some(prereq) = session.snapshot.plan_nodes.get(prerequisite_id) else {
+        return EdgeStatus::Waiting;
+    };
+    let prereq_approved = prereq.verdict == Some(v1::Verdict::Approve as i32);
+    let prereq_owner = session
+        .agent(&prereq.owner)
+        .and_then(DesktopSession::agent_state);
+    let dep_owner = session
+        .snapshot
+        .plan_nodes
+        .get(dependent_id)
+        .and_then(|d| session.agent(&d.owner))
+        .and_then(DesktopSession::agent_state);
+
+    if prereq_approved
+        && (prereq.kind == Some(v1::PlanNodeKind::Seam as i32)
+            || prereq_owner == Some(AgentState::Done))
+    {
+        EdgeStatus::Satisfied
+    } else if prereq_approved
+        || prereq_owner == Some(AgentState::Running)
+        || dep_owner == Some(AgentState::Running)
+    {
+        EdgeStatus::Live
+    } else {
+        EdgeStatus::Waiting
+    }
+}
+
+fn ordered_plan_nodes(session: &DesktopSession) -> Vec<&v1::PlanNode> {
+    let dag =
+        layout_plan_dag_from_snapshot(&session.snapshot.plan_nodes, &session.snapshot.plan_edges);
+    let mut out: Vec<&v1::PlanNode> = Vec::with_capacity(dag.nodes.len());
+    for placed in &dag.nodes {
+        if let Some(node) = session.snapshot.plan_nodes.get(&placed.id) {
             out.push(node);
         }
     }
     out
-}
-
-fn dag_positions<'a>(
-    nodes: &[&'a v1::PlanNode],
-    canvas_w: f32,
-    canvas_h: f32,
-    card_w: f32,
-) -> HashMap<&'a str, (f32, f32)> {
-    let col_pitch = ((canvas_w - 2.0 * CANVAS_PAD_X - card_w) / 3.0)
-        .floor()
-        .max(card_w + 16.0);
-    let usable_h = (canvas_h - 32.0).max(3.0 * CARD_H + 56.0);
-    let row_gap = ((usable_h - 3.0 * CARD_H) / 2.0).clamp(28.0, 56.0);
-    let total_h = 3.0 * CARD_H + 2.0 * row_gap;
-    let top_y = ((canvas_h - total_h) * 0.44).max(16.0).round();
-    let row_y = |row: usize| (top_y + row as f32 * (CARD_H + row_gap)).round();
-
-    let mut map = HashMap::new();
-    let mut extra_row = 1usize;
-    for node in nodes {
-        let (col, row) = match node.id.as_str() {
-            NODE_POSITION_EVENT => (0, 0),
-            NODE_REFRESH_INTERVAL => (0, 1),
-            NODE_MAP_VIEW => (1, 0),
-            NODE_LOCATION_STREAM => (1, 1),
-            NODE_FALLBACK_MARKER => (2, 1),
-            NODE_MOBILE_BUNDLE => (2, 2),
-            NODE_ROUTE_REPLAY => (3, 0),
-            _ => {
-                let r = extra_row;
-                extra_row += 1;
-                (3, r)
-            }
-        };
-        let x = CANVAS_PAD_X + col as f32 * col_pitch;
-        map.insert(node.id.as_str(), (x, row_y(row)));
-    }
-    map
-}
-
-fn dag_edge_curve(
-    from_id: &str,
-    to_id: &str,
-    positions: &HashMap<&str, (f32, f32)>,
-    card_w: f32,
-) -> Option<[(f32, f32); 4]> {
-    let &(fx, fy) = positions.get(from_id)?;
-    let &(tx, ty) = positions.get(to_id)?;
-    let x0 = fx + card_w;
-    let x3 = tx;
-
-    if from_id == NODE_REFRESH_INTERVAL && to_id == NODE_FALLBACK_MARKER {
-        let y_end = fy + CARD_H * 0.78;
-        let blocker_bottom = positions
-            .iter()
-            .filter(|&(&id, &(bx, _))| id != from_id && id != to_id && bx + card_w > x0 && bx < x3)
-            .map(|(_, &(_, by))| by + CARD_H)
-            .fold(fy + CARD_H, f32::max);
-        let y_ctrl = y_end + ((blocker_bottom + 18.0 - y_end) / 0.42).max(76.0);
-        return Some([(x0, y_end), (x0, y_ctrl), (x3, y_ctrl), (x3, y_end)]);
-    }
-
-    Some(edge_curve((x0, fy + CARD_H / 2.0), (x3, ty + CARD_H / 2.0)))
 }
 
 struct DagCardMeta {
@@ -1584,107 +2955,128 @@ struct DagCardMeta {
 }
 
 fn dag_card_meta(session: &DesktopSession, node: &v1::PlanNode) -> DagCardMeta {
-    match node.id.as_str() {
-        NODE_POSITION_EVENT => DagCardMeta {
-            state: AgentState::Done,
-            badge_text: "Verified".to_owned(),
-            badge_bg: theme::STATUS_POSITIVE,
-            badge_fg: AgentState::Running.color(),
-            progress_label: "Spec 3/3".to_owned(),
-            progress: 1.0,
-        },
-        NODE_MAP_VIEW => DagCardMeta {
-            state: AgentState::Running,
-            badge_text: "Approved".to_owned(),
-            badge_bg: theme::STATUS_POSITIVE,
-            badge_fg: AgentState::Running.color(),
-            progress_label: "Build 3/4".to_owned(),
-            progress: 0.75,
-        },
-        NODE_LOCATION_STREAM => DagCardMeta {
+    let kind = node.kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok());
+    let owner_state = session
+        .agent(&node.owner)
+        .and_then(DesktopSession::agent_state);
+    let approved = node.verdict == Some(v1::Verdict::Approve as i32);
+
+    if node.id == NODE_LOCATION_STREAM {
+        return DagCardMeta {
             state: AgentState::Failed,
             badge_text: "File conflict".to_owned(),
             badge_bg: theme::STATUS_RED,
             badge_fg: AgentState::Failed.color(),
             progress_label: "Spec 2/3".to_owned(),
             progress: 0.67,
-        },
-        NODE_FALLBACK_MARKER => DagCardMeta {
-            state: AgentState::Waiting,
-            badge_text: "In review".to_owned(),
-            badge_bg: theme::STATUS_BLUE,
-            badge_fg: AgentState::Waiting.color(),
-            progress_label: "Review 1/3".to_owned(),
-            progress: 0.33,
-        },
-        NODE_MOBILE_BUNDLE => {
-            let res = node.exclusive_resource.as_deref().unwrap_or("ios-01");
-            DagCardMeta {
-                state: AgentState::Queued,
-                badge_text: format!("Mutex · {res}"),
-                badge_bg: theme::STATUS_PURPLE,
-                badge_fg: AgentState::Queued.color(),
-                progress_label: "0/4".to_owned(),
-                progress: 0.08,
-            }
-        }
-        NODE_ROUTE_REPLAY => {
-            let sha = node.reviewed_sha.as_deref().unwrap_or(HEAD_248);
-            let count = node.review_count.max(2);
-            DagCardMeta {
-                state: AgentState::Running,
-                badge_text: format!("Pass · {count}/3 · {sha}"),
-                badge_bg: theme::STATUS_POSITIVE,
-                badge_fg: AgentState::Running.color(),
-                progress_label: format!("{count}/3"),
-                progress: (count as f32 / 3.0).clamp(0.0, 1.0),
-            }
-        }
-        NODE_REFRESH_INTERVAL => DagCardMeta {
+        };
+    }
+    if let Some(res) = &node.exclusive_resource {
+        return DagCardMeta {
+            state: AgentState::Queued,
+            badge_text: format!("Mutex · {res}"),
+            badge_bg: theme::STATUS_PURPLE,
+            badge_fg: AgentState::Queued.color(),
+            progress_label: "0/4".to_owned(),
+            progress: 0.08,
+        };
+    }
+    if kind == Some(v1::PlanNodeKind::Decision) && !approved {
+        return DagCardMeta {
             state: AgentState::NeedsYou,
             badge_text: "Needs you".to_owned(),
             badge_bg: theme::STATUS_WARN,
             badge_fg: AgentState::NeedsYou.color(),
             progress_label: "Blocking".to_owned(),
             progress: 0.5,
-        },
-        _ => {
-            let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
-            DagCardMeta {
-                state: AgentState::Waiting,
-                badge_text,
-                badge_bg,
-                badge_fg,
-                progress_label: format!("rev {}", node.revision),
-                progress: 0.5,
-            }
-        }
+        };
+    }
+    if kind == Some(v1::PlanNodeKind::Seam) && approved {
+        return DagCardMeta {
+            state: AgentState::Done,
+            badge_text: "Verified".to_owned(),
+            badge_bg: theme::STATUS_POSITIVE,
+            badge_fg: AgentState::Running.color(),
+            progress_label: "Spec 3/3".to_owned(),
+            progress: 1.0,
+        };
+    }
+    if kind == Some(v1::PlanNodeKind::Review) && approved {
+        let sha = node
+            .reviewed_sha
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unreviewed");
+        let count = node.review_count.max(1);
+        return DagCardMeta {
+            state: AgentState::Running,
+            badge_text: format!("Pass · {count}/3 · {sha}"),
+            badge_bg: theme::STATUS_POSITIVE,
+            badge_fg: AgentState::Running.color(),
+            progress_label: format!("{count}/3"),
+            progress: (count as f32 / 3.0).clamp(0.0, 1.0),
+        };
+    }
+    if approved {
+        return DagCardMeta {
+            state: owner_state.unwrap_or(AgentState::Running),
+            badge_text: "Approved".to_owned(),
+            badge_bg: theme::STATUS_POSITIVE,
+            badge_fg: AgentState::Running.color(),
+            progress_label: "Build 3/4".to_owned(),
+            progress: 0.75,
+        };
+    }
+    if kind == Some(v1::PlanNodeKind::Hotfix) {
+        return DagCardMeta {
+            state: owner_state.unwrap_or(AgentState::Waiting),
+            badge_text: "In review".to_owned(),
+            badge_bg: theme::STATUS_BLUE,
+            badge_fg: AgentState::Waiting.color(),
+            progress_label: "Review 1/3".to_owned(),
+            progress: 0.33,
+        };
+    }
+
+    let (badge_text, badge_bg, badge_fg) = node_status_badge(session, node);
+    DagCardMeta {
+        state: owner_state.unwrap_or(AgentState::Waiting),
+        badge_text,
+        badge_bg,
+        badge_fg,
+        progress_label: format!("rev {}", node.revision),
+        progress: 0.5,
     }
 }
 
-fn node_title(id: &str) -> String {
-    match id {
-        NODE_POSITION_EVENT => "Position event".to_owned(),
-        NODE_MAP_VIEW => "Map view".to_owned(),
-        NODE_LOCATION_STREAM => "Location stream".to_owned(),
-        NODE_FALLBACK_MARKER => "Fallback marker".to_owned(),
-        NODE_MOBILE_BUNDLE => "Mobile bundle".to_owned(),
-        NODE_ROUTE_REPLAY => "Route replay".to_owned(),
-        NODE_REFRESH_INTERVAL => "Refresh interval".to_owned(),
-        other => {
-            let trimmed = other.strip_prefix("node-").unwrap_or(other);
-            let mut chars = trimmed.chars();
-            match chars.next() {
-                Some(first) => {
-                    format!(
-                        "{}{}",
-                        first.to_uppercase(),
-                        chars.as_str().replace('-', " ")
-                    )
-                }
-                None => other.to_owned(),
-            }
-        }
+fn plan_node_title(node: &v1::PlanNode) -> String {
+    node.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| humanize_node_id(&node.id))
+}
+
+fn plan_node_title_by_id(session: &DesktopSession, id: &str) -> String {
+    session
+        .snapshot
+        .plan_nodes
+        .get(id)
+        .map(plan_node_title)
+        .unwrap_or_else(|| humanize_node_id(id))
+}
+
+fn humanize_node_id(id: &str) -> String {
+    let trimmed = id.strip_prefix("node-").unwrap_or(id);
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => format!(
+            "{}{}",
+            first.to_uppercase(),
+            chars.as_str().replace('-', " ")
+        ),
+        None => id.to_owned(),
     }
 }
 
@@ -1701,6 +3093,7 @@ fn plan_kind_label(kind: Option<i32>) -> &'static str {
 }
 
 fn node_status_badge(session: &DesktopSession, node: &v1::PlanNode) -> (String, Token, Token) {
+    let kind = node.kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok());
     if node.id == NODE_LOCATION_STREAM {
         return (
             "File conflict".to_owned(),
@@ -1715,33 +3108,31 @@ fn node_status_badge(session: &DesktopSession, node: &v1::PlanNode) -> (String, 
             AgentState::Queued.color(),
         );
     }
-    if node.id == NODE_ROUTE_REPLAY {
-        let sha = node.reviewed_sha.as_deref().unwrap_or(HEAD_248);
-        return (
-            format!("Pass · {}/3 · {sha}", node.review_count.max(2)),
-            theme::STATUS_POSITIVE,
-            AgentState::Running.color(),
-        );
-    }
-    if node.id == NODE_REFRESH_INTERVAL {
+    if kind == Some(v1::PlanNodeKind::Decision) && node.verdict != Some(v1::Verdict::Approve as i32)
+    {
         return (
             "Needs you".to_owned(),
             theme::STATUS_WARN,
             AgentState::NeedsYou.color(),
         );
     }
-    if node.id == NODE_MAP_VIEW {
-        let untriaged = session.snapshot.untriaged(NODE_MAP_VIEW).len();
-        if untriaged > 0 {
-            return (
-                format!("{untriaged} follow-ups"),
-                theme::STATUS_WARN,
-                AgentState::NeedsYou.color(),
-            );
-        }
+    let untriaged = session.snapshot.untriaged(&node.id).len();
+    if untriaged > 0 {
+        return (
+            format!("{untriaged} follow-ups"),
+            theme::STATUS_WARN,
+            AgentState::NeedsYou.color(),
+        );
     }
     if node.verdict == Some(v1::Verdict::Approve as i32) {
         let sha = node.reviewed_sha.as_deref().unwrap_or("ok");
+        if kind == Some(v1::PlanNodeKind::Review) {
+            return (
+                format!("Pass · {}/3 · {sha}", node.review_count.max(1)),
+                theme::STATUS_POSITIVE,
+                AgentState::Running.color(),
+            );
+        }
         return (
             format!("Pass · {sha}"),
             theme::STATUS_POSITIVE,
@@ -1788,30 +3179,272 @@ fn lane_untriaged_count(session: &DesktopSession, lane_id: &str) -> usize {
     session.snapshot.untriaged(lane_id).len()
 }
 
-fn pr_checks_failing(session: &DesktopSession, lane_id: &str) -> bool {
-    if let Some(gate) = session.snapshot.lane_gates.get(lane_id) {
-        return !gate.eligible && lane_untriaged_count(session, lane_id) == 0;
-    }
-    session.snapshot.prs.contains_key(PR_248) && lane_id == NODE_MAP_VIEW
+fn associated_pr_for_lane<'a>(
+    snapshot: &'a StoreSnapshot,
+    lane_id: &str,
+) -> Option<&'a v1::PullRequest> {
+    let node_gate_id = snapshot
+        .plan_nodes
+        .get(lane_id)
+        .and_then(|n| n.gate_ref.as_ref())
+        .map(|r| r.id.as_str())
+        .filter(|id| !id.is_empty());
+    snapshot.prs.values().find(|pr| {
+        pr.lane_id == lane_id
+            || pr.gate_ref.as_ref().is_some_and(|r| {
+                !r.id.is_empty() && (r.id == lane_id || node_gate_id == Some(r.id.as_str()))
+            })
+    })
 }
 
-fn lane_head_sha(session: &DesktopSession, lane_id: &str) -> String {
-    session
-        .snapshot
+fn is_landable_kind(kind: Option<i32>) -> bool {
+    matches!(
+        kind.and_then(|k| v1::PlanNodeKind::try_from(k).ok()),
+        Some(v1::PlanNodeKind::Lane | v1::PlanNodeKind::Build | v1::PlanNodeKind::Review)
+    )
+}
+
+fn resolve_active_plan_lane_id(
+    snapshot: &StoreSnapshot,
+    selected_lane_id: Option<&str>,
+    selected_agent_id: Option<&str>,
+    selected_pr_id: &str,
+) -> Option<String> {
+    if let Some(id) = selected_lane_id
+        && snapshot.plan_nodes.contains_key(id)
+    {
+        return Some(id.to_owned());
+    }
+    if let Some(agent_id) = selected_agent_id
+        && let Some((node_id, _)) = snapshot
+            .plan_nodes
+            .iter()
+            .find(|(_, node)| !node.owner.is_empty() && node.owner == agent_id)
+    {
+        return Some(node_id.clone());
+    }
+    if !selected_pr_id.is_empty()
+        && let Some(pr) = snapshot.prs.get(selected_pr_id)
+        && !pr.lane_id.is_empty()
+        && snapshot.plan_nodes.contains_key(&pr.lane_id)
+    {
+        return Some(pr.lane_id.clone());
+    }
+    if let Some(pr) = snapshot
         .prs
         .values()
-        .find(|p| p.lane_id == lane_id)
-        .map(|p| p.head_sha.clone())
-        .unwrap_or_else(|| HEAD_248.to_owned())
+        .find(|p| !p.lane_id.is_empty() && snapshot.plan_nodes.contains_key(&p.lane_id))
+    {
+        return Some(pr.lane_id.clone());
+    }
+    if let Some(gate_lane) = snapshot
+        .lane_gates
+        .keys()
+        .find(|id| snapshot.plan_nodes.contains_key(*id))
+    {
+        return Some(gate_lane.clone());
+    }
+    if let Some(finding) = snapshot
+        .findings
+        .values()
+        .find(|f| !f.lane_id.is_empty() && snapshot.plan_nodes.contains_key(&f.lane_id))
+    {
+        return Some(finding.lane_id.clone());
+    }
+    snapshot
+        .plan_nodes
+        .iter()
+        .find(|(_, n)| is_landable_kind(n.kind))
+        .or_else(|| snapshot.plan_nodes.iter().next())
+        .map(|(id, _)| id.clone())
+}
+
+fn resolve_lane_head_sha(snapshot: &StoreSnapshot, lane_id: &str) -> Option<String> {
+    associated_pr_for_lane(snapshot, lane_id)
+        .map(|p| p.head_sha.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            snapshot
+                .lane_gates
+                .get(lane_id)
+                .map(|g| g.head_sha.as_str())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            snapshot
+                .plan_nodes
+                .get(lane_id)
+                .and_then(|n| n.reviewed_sha.as_deref())
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+}
+
+fn plan_land_readiness(
+    snapshot: &StoreSnapshot,
+    lane_id: Option<&str>,
+) -> Result<LandLaneTarget, String> {
+    let Some(lane_id) = lane_id.filter(|id| !id.is_empty()) else {
+        return Err("Blocked: no plan lane selected".to_owned());
+    };
+    let Some(node) = snapshot.plan_nodes.get(lane_id) else {
+        return Err("Blocked: selected lane not found in plan".to_owned());
+    };
+    let lane_title = plan_node_title(node);
+    let untriaged = snapshot.untriaged(lane_id).len();
+    if untriaged > 0 {
+        return Err(format!(
+            "Blocked: triage {untriaged} review follow-up{} before landing",
+            if untriaged == 1 { "" } else { "s" }
+        ));
+    }
+    let Some(gate) = snapshot.lane_gates.get(lane_id) else {
+        return Err(format!(
+            "Blocked: lane gate for {lane_title} is not verified yet"
+        ));
+    };
+    if !gate.eligible || gate.blocker_count > 0 {
+        if gate.blocker_count > 0 {
+            return Err(format!(
+                "Blocked: {} gate blocker{} on {lane_title}",
+                gate.blocker_count,
+                if gate.blocker_count == 1 { "" } else { "s" }
+            ));
+        }
+        return Err(format!("Blocked: lane gate for {lane_title} is not ready"));
+    }
+    let pr_head = associated_pr_for_lane(snapshot, lane_id)
+        .map(|p| p.head_sha.as_str())
+        .filter(|s| !s.is_empty());
+    let gate_head = (!gate.head_sha.is_empty()).then_some(gate.head_sha.as_str());
+    if let (Some(ph), Some(gh)) = (pr_head, gate_head)
+        && ph != gh
+    {
+        return Err(format!(
+            "Blocked: lane gate for {lane_title} is stale for head {ph}"
+        ));
+    }
+    let Some(head_sha) = pr_head.or(gate_head) else {
+        return Err(format!(
+            "Blocked: no head commit SHA associated with {lane_title}"
+        ));
+    };
+    Ok(LandLaneTarget {
+        lane_id: lane_id.to_owned(),
+        lane_title,
+        head_sha: head_sha.to_owned(),
+    })
+}
+
+fn build_followup_assignment(
+    snapshot: &StoreSnapshot,
+    lane_id: Option<&str>,
+    selected_finding_id: Option<&str>,
+    pr_checks: &[v1::PrCheck],
+) -> Result<FollowupAssignment, String> {
+    let Some(lane_id) = lane_id.filter(|id| !id.is_empty()) else {
+        return Err("No plan lane selected".to_owned());
+    };
+    let Some(node) = snapshot.plan_nodes.get(lane_id) else {
+        return Err("Selected plan lane is not available".to_owned());
+    };
+    let lane_title = plan_node_title(node);
+    if node.owner.is_empty() {
+        return Err(format!("No owner agent assigned to {lane_title}"));
+    }
+    let Some(owner) = snapshot.agents.get(&node.owner) else {
+        return Err(format!(
+            "Owner agent {} is not active in this thread",
+            node.owner
+        ));
+    };
+    if owner.thread_id.is_empty() {
+        return Err(format!("Owner agent {} has no active thread", owner.title));
+    }
+
+    let selected_finding = selected_finding_id
+        .and_then(|id| snapshot.findings.get(id))
+        .filter(|f| f.lane_id.is_empty() || f.lane_id == lane_id);
+    if let Some(finding) = selected_finding {
+        let kind = follow_up_kind_label(finding.kind);
+        let summary = finding.summary.trim();
+        let sha_part = if finding.reviewed_sha.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", finding.reviewed_sha.trim())
+        };
+        return Ok(FollowupAssignment {
+            lane_id: lane_id.to_owned(),
+            owner_agent_id: node.owner.clone(),
+            owner_title: owner.title.clone(),
+            thread_id: owner.thread_id.clone(),
+            subject_label: format!("{kind} · {lane_title}"),
+            detail_line: summary.to_owned(),
+            message: format!("Follow-up ({kind}) on {lane_title}{sha_part}: {summary}"),
+        });
+    }
+
+    if let Some(failed) = pr_checks
+        .iter()
+        .find(|c| c.status == Some(v1::CheckStatus::Failure as i32))
+    {
+        let sha_part = if failed.head_sha.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" (head {})", failed.head_sha.trim())
+        };
+        let detail = format!("Check {} failed on {lane_title}{sha_part}.", failed.name);
+        return Ok(FollowupAssignment {
+            lane_id: lane_id.to_owned(),
+            owner_agent_id: node.owner.clone(),
+            owner_title: owner.title.clone(),
+            thread_id: owner.thread_id.clone(),
+            subject_label: failed.name.clone(),
+            detail_line: detail.clone(),
+            message: format!(
+                "Investigate failing check {} on {lane_title}{sha_part}.",
+                failed.name
+            ),
+        });
+    }
+
+    let fallback_finding = snapshot.untriaged(lane_id).into_iter().next().or_else(|| {
+        snapshot
+            .findings
+            .values()
+            .find(|f| f.lane_id == lane_id && !f.summary.trim().is_empty())
+    });
+    if let Some(finding) = fallback_finding {
+        let kind = follow_up_kind_label(finding.kind);
+        let summary = finding.summary.trim();
+        let sha_part = if finding.reviewed_sha.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", finding.reviewed_sha.trim())
+        };
+        return Ok(FollowupAssignment {
+            lane_id: lane_id.to_owned(),
+            owner_agent_id: node.owner.clone(),
+            owner_title: owner.title.clone(),
+            thread_id: owner.thread_id.clone(),
+            subject_label: format!("{kind} · {lane_title}"),
+            detail_line: summary.to_owned(),
+            message: format!("Follow-up ({kind}) on {lane_title}{sha_part}: {summary}"),
+        });
+    }
+
+    Err(format!(
+        "No failing check or open follow-up on {lane_title}"
+    ))
 }
 
 fn follow_up_kind_label(kind: Option<i32>) -> &'static str {
     match kind.and_then(|k| v1::FollowUpKind::try_from(k).ok()) {
-        Some(v1::FollowUpKind::CorrectnessEdge) => "correctness_edge",
-        Some(v1::FollowUpKind::TestGap) => "test_gap",
-        Some(v1::FollowUpKind::Invariant) => "invariant",
-        Some(v1::FollowUpKind::Cleanup) => "cleanup",
-        None => "follow_up",
+        Some(v1::FollowUpKind::CorrectnessEdge) => "Edge case",
+        Some(v1::FollowUpKind::TestGap) => "Missing test",
+        Some(v1::FollowUpKind::Invariant) => "Invariant",
+        Some(v1::FollowUpKind::Cleanup) => "Cleanup",
+        None => "Follow-up",
     }
 }
 
@@ -1826,7 +3459,16 @@ fn disposition_label(disposition: v1::TriageDisposition) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use akort_client::shadow::atlas::{
+        ENV_LOCAL, NODE_FALLBACK_MARKER, NODE_MAP_VIEW, NODE_MOBILE_BUNDLE, NODE_POSITION_EVENT,
+        NODE_REFRESH_INTERVAL, NODE_ROUTE_REPLAY,
+    };
+    use akort_client::{AkortStore, BackendMode, DeviceScope, connect};
+
     use super::*;
+    use crate::session::bootstrap_store;
 
     fn eval_cubic(curve: [(f32, f32); 4], t: f32) -> (f32, f32) {
         let u = 1.0 - t;
@@ -1841,55 +3483,495 @@ mod tests {
         (x, y)
     }
 
-    #[test]
-    fn dag_edges_never_pass_behind_intervening_cards() {
-        let node_ids = [
-            NODE_POSITION_EVENT,
-            NODE_REFRESH_INTERVAL,
-            NODE_MAP_VIEW,
-            NODE_LOCATION_STREAM,
-            NODE_FALLBACK_MARKER,
-            NODE_MOBILE_BUNDLE,
-            NODE_ROUTE_REPLAY,
-        ];
-        let owned: Vec<v1::PlanNode> = node_ids
-            .iter()
-            .map(|id| v1::PlanNode {
-                id: (*id).to_owned(),
-                ..Default::default()
-            })
-            .collect();
-        let refs: Vec<&v1::PlanNode> = owned.iter().collect();
-
-        for (canvas_w, canvas_h) in [(820.0, 460.0), (1120.0, 620.0), (1560.0, 820.0)] {
-            let card_w = ((canvas_w - 2.0 * CANVAS_PAD_X - 3.0 * CANVAS_COL_GAP) / 4.0)
-                .floor()
-                .clamp(184.0, 232.0);
-            let positions = dag_positions(&refs, canvas_w, canvas_h, card_w);
-
-            for (from_id, to_id, _) in DAG_EDGES {
-                let curve = dag_edge_curve(from_id, to_id, &positions, card_w)
-                    .expect("edge curve should exist for every DAG edge");
-                for step in 1..50 {
-                    let t = step as f32 / 50.0;
-                    let (px_x, px_y) = eval_cubic(curve, t);
-                    for (&card_id, &(cx, cy)) in &positions {
-                        if card_id == from_id || card_id == to_id {
+    fn assert_dag_edges_clear_intervening_cards(dag: &PlanDagLayout) {
+        for edge in &dag.edges {
+            assert!(!edge.segments.is_empty(), "edge has no segments");
+            for &seg in &edge.segments {
+                assert!(
+                    seg[3].0 >= seg[0].0,
+                    "edge {} -> {} must flow left-to-right without U-loops: {seg:?}",
+                    edge.prerequisite_id,
+                    edge.dependent_id
+                );
+                for step in 1..40 {
+                    let t = step as f32 / 40.0;
+                    let (px_x, px_y) = eval_cubic(seg, t);
+                    for card in &dag.nodes {
+                        if card.id == edge.prerequisite_id || card.id == edge.dependent_id {
                             continue;
                         }
-                        let hits = px_x >= cx - 2.0
-                            && px_x <= cx + card_w + 2.0
-                            && px_y >= cy - 2.0
-                            && px_y <= cy + CARD_H + 2.0;
+                        let hits = px_x >= card.rect.x - 2.0
+                            && px_x <= card.rect.right() + 2.0
+                            && px_y >= card.rect.y - 2.0
+                            && px_y <= card.rect.bottom() + 2.0;
                         assert!(
                             !hits,
-                            "edge {from_id} -> {to_id} at t={t:.2} ({px_x:.1},{px_y:.1}) intersects {card_id} ({cx:.1}..{:.1}, {cy:.1}..{:.1}) on {canvas_w}x{canvas_h}",
-                            cx + card_w,
-                            cy + CARD_H
+                            "edge {} -> {} at t={t:.2} ({px_x:.1},{px_y:.1}) intersects {} ({:?})",
+                            edge.prerequisite_id, edge.dependent_id, card.id, card.rect
                         );
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn dag_edges_never_pass_behind_intervening_cards() {
+        // Verify both the real 6-edge Atlas graph and a skip-layer graph spanning col 0 -> col 2.
+        let mut nodes = BTreeMap::new();
+        for (id, title) in [
+            (NODE_POSITION_EVENT, "Position event"),
+            (NODE_REFRESH_INTERVAL, "Refresh interval"),
+            (NODE_MAP_VIEW, "Map view"),
+            (NODE_LOCATION_STREAM, "Location stream"),
+            (NODE_FALLBACK_MARKER, "Fallback marker"),
+            (NODE_MOBILE_BUNDLE, "Mobile bundle"),
+            (NODE_ROUTE_REPLAY, "Route replay"),
+        ] {
+            nodes.insert(
+                id.to_owned(),
+                v1::PlanNode {
+                    id: id.to_owned(),
+                    title: Some(title.to_owned()),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut edges = BTreeMap::new();
+        for (idx, (from, to)) in [
+            (NODE_POSITION_EVENT, NODE_MAP_VIEW),
+            (NODE_POSITION_EVENT, NODE_LOCATION_STREAM),
+            (NODE_REFRESH_INTERVAL, NODE_LOCATION_STREAM),
+            (NODE_LOCATION_STREAM, NODE_FALLBACK_MARKER),
+            (NODE_MAP_VIEW, NODE_ROUTE_REPLAY),
+            (NODE_MAP_VIEW, NODE_MOBILE_BUNDLE),
+            (NODE_REFRESH_INTERVAL, NODE_FALLBACK_MARKER),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let eid = format!("edge-{idx:02}");
+            edges.insert(
+                eid.clone(),
+                v1::Edge {
+                    r#ref: Some(v1::Ref {
+                        kind: "edge".to_owned(),
+                        id: eid,
+                        revision: 1,
+                        environment_id: ENV_LOCAL.to_owned(),
+                    }),
+                    prerequisite_id: from.to_owned(),
+                    dependent_id: to.to_owned(),
+                    required_output: String::new(),
+                },
+            );
+        }
+
+        let dag = layout_plan_dag_from_snapshot(&nodes, &edges);
+        assert_eq!(dag.nodes.len(), 7);
+        assert_eq!(dag.edges.len(), 7);
+        assert_dag_edges_clear_intervening_cards(&dag);
+
+        // Fitting the world rect cleanly handles narrow viewports without 820px horizontal clipping.
+        let narrow_cam = plan_fit_camera(dag.world, 520.0, 420.0);
+        assert!(narrow_cam.zoom >= CAMERA_ZOOM_MIN && narrow_cam.zoom <= CAMERA_ZOOM_MAX);
+        for card in &dag.nodes {
+            let (sx, sy) = narrow_cam.world_to_screen((card.rect.x, card.rect.y));
+            assert!(sx >= 0.0 && sx + card.rect.w * narrow_cam.zoom <= 520.5);
+            assert!(sy >= 0.0 && sy + card.rect.h * narrow_cam.zoom <= 420.5);
+        }
+    }
+
+    #[test]
+    fn plan_node_title_and_follow_up_labels_strip_internal_jargon() {
+        let titled = v1::PlanNode {
+            id: "node-custom-lane".to_owned(),
+            title: Some("Custom Sync Lane".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(plan_node_title(&titled), "Custom Sync Lane");
+
+        let untitled = v1::PlanNode {
+            id: "node-fallback-marker".to_owned(),
+            title: None,
+            ..Default::default()
+        };
+        assert_eq!(plan_node_title(&untitled), "Fallback marker");
+
+        assert_eq!(
+            follow_up_kind_label(Some(v1::FollowUpKind::CorrectnessEdge as i32)),
+            "Edge case"
+        );
+        assert_eq!(
+            follow_up_kind_label(Some(v1::FollowUpKind::TestGap as i32)),
+            "Missing test"
+        );
+        assert_eq!(
+            follow_up_kind_label(Some(v1::FollowUpKind::Invariant as i32)),
+            "Invariant"
+        );
+        assert_eq!(
+            follow_up_kind_label(Some(v1::FollowUpKind::Cleanup as i32)),
+            "Cleanup"
+        );
+        assert_eq!(follow_up_kind_label(None), "Follow-up");
+    }
+
+    #[test]
+    fn plan_land_readiness_requires_bound_lane_head_sha_and_affirmative_gate() {
+        let empty = StoreSnapshot::default();
+        assert_eq!(resolve_active_plan_lane_id(&empty, None, None, ""), None);
+        assert!(plan_land_readiness(&empty, None).is_err());
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "node-sync".to_owned(),
+            v1::PlanNode {
+                id: "node-sync".to_owned(),
+                title: Some("Sync worker".to_owned()),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                owner: "agent-sync".to_owned(),
+                ..Default::default()
+            },
+        );
+        let mut prs = BTreeMap::new();
+        prs.insert(
+            "pr-77".to_owned(),
+            v1::PullRequest {
+                lane_id: "node-sync".to_owned(),
+                number: 77,
+                head_sha: "deadbeef".to_owned(),
+                ..Default::default()
+            },
+        );
+        let no_gate = StoreSnapshot {
+            plan_nodes: Arc::new(nodes.clone()),
+            prs: Arc::new(prs.clone()),
+            ..StoreSnapshot::default()
+        };
+        assert_eq!(
+            resolve_active_plan_lane_id(&no_gate, None, None, "pr-77").as_deref(),
+            Some("node-sync")
+        );
+        let err = plan_land_readiness(&no_gate, Some("node-sync"))
+            .expect_err("absent LaneGate must block landing");
+        assert!(err.contains("not verified"));
+
+        let mut ready_gates = BTreeMap::new();
+        ready_gates.insert(
+            "node-sync".to_owned(),
+            v1::LaneGate {
+                eligible: true,
+                blocker_count: 0,
+                head_sha: "deadbeef".to_owned(),
+                ..Default::default()
+            },
+        );
+        let ready = StoreSnapshot {
+            plan_nodes: Arc::new(nodes.clone()),
+            prs: Arc::new(prs),
+            lane_gates: Arc::new(ready_gates.clone()),
+            ..StoreSnapshot::default()
+        };
+        assert_eq!(
+            plan_land_readiness(&ready, Some("node-sync")),
+            Ok(LandLaneTarget {
+                lane_id: "node-sync".to_owned(),
+                lane_title: "Sync worker".to_owned(),
+                head_sha: "deadbeef".to_owned(),
+            })
+        );
+
+        let no_sha_gate = BTreeMap::from([(
+            "node-sync".to_owned(),
+            v1::LaneGate {
+                eligible: true,
+                blocker_count: 0,
+                head_sha: String::new(),
+                ..Default::default()
+            },
+        )]);
+        let missing_sha = StoreSnapshot {
+            plan_nodes: Arc::new(nodes),
+            lane_gates: Arc::new(no_sha_gate),
+            ..StoreSnapshot::default()
+        };
+        let err = plan_land_readiness(&missing_sha, Some("node-sync"))
+            .expect_err("missing head SHA must never fall back to HEAD_248");
+        assert!(err.contains("head commit SHA"));
+    }
+
+    #[test]
+    fn followup_assignment_requires_real_owner_and_uses_real_finding_or_check() {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            "node-sync".to_owned(),
+            v1::PlanNode {
+                id: "node-sync".to_owned(),
+                title: Some("Sync worker".to_owned()),
+                owner: "agent-sync".to_owned(),
+                ..Default::default()
+            },
+        );
+        let mut findings = BTreeMap::new();
+        findings.insert(
+            "finding-1".to_owned(),
+            v1::Finding {
+                r#ref: Some(v1::Ref {
+                    kind: "finding".to_owned(),
+                    id: "finding-1".to_owned(),
+                    revision: 1,
+                    environment_id: ENV_LOCAL.to_owned(),
+                }),
+                lane_id: "node-sync".to_owned(),
+                reviewed_sha: "cafebabe".to_owned(),
+                kind: Some(v1::FollowUpKind::Invariant as i32),
+                summary: "Guard empty snapshot cursor before replay".to_owned(),
+                ..Default::default()
+            },
+        );
+
+        let without_owner = StoreSnapshot {
+            plan_nodes: Arc::new(nodes.clone()),
+            findings: Arc::new(findings.clone()),
+            ..StoreSnapshot::default()
+        };
+        assert!(
+            build_followup_assignment(&without_owner, Some("node-sync"), Some("finding-1"), &[])
+                .is_err(),
+            "missing owner agent in snapshot.agents must disable assignment"
+        );
+
+        let mut agents = BTreeMap::new();
+        agents.insert(
+            "agent-sync".to_owned(),
+            v1::Agent {
+                title: "Sync worker".to_owned(),
+                thread_id: "thread-sync".to_owned(),
+                ..Default::default()
+            },
+        );
+        let with_owner = StoreSnapshot {
+            plan_nodes: Arc::new(nodes),
+            findings: Arc::new(findings),
+            agents: Arc::new(agents),
+            ..StoreSnapshot::default()
+        };
+
+        let assigned_finding =
+            build_followup_assignment(&with_owner, Some("node-sync"), Some("finding-1"), &[])
+                .expect("selected finding assigns cleanly");
+        assert_eq!(assigned_finding.owner_agent_id, "agent-sync");
+        assert_eq!(assigned_finding.thread_id, "thread-sync");
+        assert!(
+            assigned_finding
+                .message
+                .contains("Guard empty snapshot cursor before replay")
+        );
+        assert!(assigned_finding.message.contains("cafebabe"));
+        assert!(!assigned_finding.message.contains("tests/replay.rs:184"));
+
+        let failed_check = v1::PrCheck {
+            name: "sync_cursor_monotonic".to_owned(),
+            status: Some(v1::CheckStatus::Failure as i32),
+            head_sha: "cafebabe".to_owned(),
+            ..Default::default()
+        };
+        let assigned_check =
+            build_followup_assignment(&with_owner, Some("node-sync"), None, &[failed_check])
+                .expect("failing check assigns cleanly");
+        assert!(assigned_check.message.contains("sync_cursor_monotonic"));
+        assert!(!assigned_check.message.contains("tests/replay.rs:184"));
+    }
+
+    #[gpui::test]
+    fn plan_canvas_uses_real_snapshot_edges_shared_camera_and_run_ready_toast(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            AppContext as _, Keystroke, Modifiers, PinchEvent, ScrollDelta, ScrollEvent,
+            VisualContext as _, size,
+        };
+
+        use crate::RootView;
+        use crate::views::shortcuts::register_keybindings;
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let (store, shadow, mission_id) = rt.block_on(async {
+            let connected = connect(BackendMode::Shadow).await.expect("shadow connects");
+            let scope = DeviceScope {
+                environment_id: ENV_LOCAL.to_owned(),
+                principal_id: "owner-test".to_owned(),
+                device_id: "device-plan-canvas-test".to_owned(),
+            };
+            let store = AkortStore::new(connected.client.clone(), scope);
+            let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
+            (store, connected.shadow, mission_id)
+        });
+        cx.update(register_keybindings);
+        let session = cx.new(|cx| {
+            DesktopSession::new(rt.clone(), store, shadow, "shadow", mission_id, false, cx)
+        });
+        session.update(cx, |s, cx| {
+            s.set_tab(PanelTab::Plan, cx);
+        });
+
+        let (_root, main_vcx) =
+            cx.add_window_view(|window, cx| RootView::new(session.clone(), window, cx));
+        let mut main_vcx = main_vcx.clone();
+        main_vcx.simulate_resize(size(px(1440.0), px(900.0)));
+        main_vcx.run_until_parked();
+        let main_win_id = main_vcx.window_handle().window_id();
+
+        // Real snapshot plan_edges and node.title are projected cleanly with zero intervening intersections.
+        session.read_with(&main_vcx, |s, _| {
+            assert!(
+                !s.snapshot.plan_edges.is_empty(),
+                "Seam A must project real snapshot.plan_edges"
+            );
+            let dag = layout_plan_dag_from_snapshot(&s.snapshot.plan_nodes, &s.snapshot.plan_edges);
+            assert_eq!(dag.nodes.len(), s.snapshot.plan_nodes.len());
+            assert_eq!(dag.edges.len(), s.snapshot.plan_edges.len());
+            assert_dag_edges_clear_intervening_cards(&dag);
+            for node in s.snapshot.plan_nodes.values() {
+                assert!(
+                    node.title.as_deref().is_some_and(|t| !t.is_empty()),
+                    "plan node {} must carry real title",
+                    node.id
+                );
+            }
+        });
+
+        let stage_pt = point(px(950.0), px(300.0));
+        // Two-finger scroll pans the plan canvas without changing zoom.
+        main_vcx.simulate_event(ScrollEvent {
+            position: stage_pt,
+            delta: ScrollDelta::Pixels(point(px(30.0), px(-20.0))),
+            modifiers: Modifiers::none(),
+            ..Default::default()
+        });
+        main_vcx.run_until_parked();
+        let cam_after_pan = main_vcx.update(|_, cx| {
+            let slot = cx
+                .default_global::<PlanCanvasRegistry>()
+                .slot_mut(main_win_id);
+            assert!(slot.camera_custom);
+            slot.camera
+        });
+
+        // Ctrl+scroll zooms around cursor within 0.15..=1.5.
+        main_vcx.simulate_event(ScrollEvent {
+            position: stage_pt,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(120.0))),
+            modifiers: Modifiers::control(),
+            ..Default::default()
+        });
+        main_vcx.run_until_parked();
+        let cam_after_ctrl = main_vcx.update(|_, cx| {
+            cx.default_global::<PlanCanvasRegistry>()
+                .slot_mut(main_win_id)
+                .camera
+        });
+        assert!(cam_after_ctrl.zoom > cam_after_pan.zoom && cam_after_ctrl.zoom <= CAMERA_ZOOM_MAX);
+
+        // Trackpad pinch zooms around cursor within 0.15..=1.5.
+        main_vcx.simulate_event(PinchEvent {
+            position: stage_pt,
+            delta: -0.2,
+            ..Default::default()
+        });
+        main_vcx.run_until_parked();
+        let cam_after_pinch = main_vcx.update(|_, cx| {
+            cx.default_global::<PlanCanvasRegistry>()
+                .slot_mut(main_win_id)
+                .camera
+        });
+        assert!(
+            cam_after_pinch.zoom < cam_after_ctrl.zoom && cam_after_pinch.zoom >= CAMERA_ZOOM_MIN
+        );
+
+        // Space+drag over canvas pans without opening an inline agent, and blur clears space_held.
+        main_vcx.update(|window, cx| {
+            let handle = cx
+                .default_global::<PlanCanvasRegistry>()
+                .slot_mut(main_win_id)
+                .focus_handle
+                .clone()
+                .expect("plan focus handle");
+            handle.focus(window, cx);
+        });
+        main_vcx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("space").expect("space"),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        main_vcx.simulate_mouse_down(stage_pt, MouseButton::Left, Modifiers::none());
+        main_vcx.simulate_mouse_move(
+            point(stage_pt.x + px(40.0), stage_pt.y + px(25.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        main_vcx.simulate_mouse_up(
+            point(stage_pt.x + px(40.0), stage_pt.y + px(25.0)),
+            MouseButton::Left,
+            Modifiers::none(),
+        );
+        main_vcx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("space").expect("space"),
+        });
+        main_vcx.run_until_parked();
+        let cam_after_drag = main_vcx.update(|_, cx| {
+            let slot = cx
+                .default_global::<PlanCanvasRegistry>()
+                .slot_mut(main_win_id);
+            assert!(!slot.space_held);
+            slot.camera
+        });
+        assert_ne!(cam_after_drag.pan, cam_after_pinch.pan);
+
+        // Middle-mouse drag pans the plan canvas cleanly.
+        main_vcx.simulate_mouse_down(stage_pt, MouseButton::Middle, Modifiers::none());
+        main_vcx.simulate_mouse_move(
+            point(stage_pt.x - px(50.0), stage_pt.y - px(20.0)),
+            MouseButton::Middle,
+            Modifiers::none(),
+        );
+        main_vcx.simulate_mouse_up(
+            point(stage_pt.x - px(50.0), stage_pt.y - px(20.0)),
+            MouseButton::Middle,
+            Modifiers::none(),
+        );
+        main_vcx.run_until_parked();
+        let cam_after_mid = main_vcx.update(|_, cx| {
+            cx.default_global::<PlanCanvasRegistry>()
+                .slot_mut(main_win_id)
+                .camera
+        });
+        assert_ne!(cam_after_mid.pan, cam_after_drag.pan);
+
+        // Run ready wired to session.run_ready_lanes produces toast feedback on receipts/errors.
+        session.update(&mut main_vcx, |s, cx| {
+            s.run_ready_lanes(Vec::new(), cx);
+        });
+        for _ in 0..8 {
+            rt.block_on(async {
+                tokio::task::yield_now().await;
+            });
+            main_vcx.run_until_parked();
+            if !session.read_with(&main_vcx, |s, _| s.toasts.is_empty()) {
+                break;
+            }
+        }
+        session.read_with(&main_vcx, |s, _| {
+            assert!(
+                !s.toasts.is_empty(),
+                "run_ready_lanes must surface receipt or error toast feedback"
+            );
+        });
     }
 }
