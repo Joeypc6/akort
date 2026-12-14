@@ -56,6 +56,7 @@ enum StagePurpose {
   STAGE_PURPOSE_RUN_SELECTION = 5;
   STAGE_PURPOSE_NODE_PATCH = 6;
   STAGE_PURPOSE_CONFIG = 7;
+  STAGE_PURPOSE_STAGES_MANIFEST = 8;
 }
 
 enum ImportStatus {
@@ -99,12 +100,6 @@ enum PausePhase {
   PAUSE_PHASE_PAUSE_PENDING = 1;
   PAUSE_PHASE_PAUSED = 2;
   PAUSE_PHASE_RESUMING = 3;
-}
-
-enum WaveRule {
-  WAVE_RULE_ALL = 0;
-  WAVE_RULE_ANY = 1;
-  WAVE_RULE_QUORUM = 2;
 }
 
 enum ToolOutcome {
@@ -215,6 +210,8 @@ message Wave {
   uint64 finished_count = 6;
   uint64 required_count = 7;
   Receipt wake_receipt = 8;
+  bool sealed = 9;
+  optional WaveFailurePolicy failure_policy = 10;
 }
 
 enum TranscriptSpeakerRole {
@@ -254,6 +251,7 @@ message HandoffNotice {
   string to_account_key = 7;
   optional ContextPolicy context_policy = 8;
   uint64 pin_generation = 9;
+  Ref artifact_ref = 10;
 }
 
 message TextSegment {
@@ -325,6 +323,12 @@ message QueueItem {
   string text_preview = 8;
 }
 
+message StageWaiver {
+  string actor_id = 1;
+  string reason = 2;
+  google.protobuf.Timestamp waived_at = 3;
+}
+
 message StageCheck {
   Ref ref = 1;
   string stage_id = 2;
@@ -332,6 +336,10 @@ message StageCheck {
   string name = 4;
   bool satisfied = 5;
   Ref evidence_ref = 6;
+  string expected_kind = 7;
+  bool required = 8;
+  optional string verified_by = 9;
+  StageWaiver waiver = 10;
 }
 
 message Todo {
@@ -675,6 +683,7 @@ message UpdateStageRequest {
   CommandMeta meta = 1;
   string check_id = 2;
   Ref evidence_ref = 3;
+  optional string waive_reason = 4;
 }
 
 message UpdateTodoRequest {

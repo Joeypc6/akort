@@ -49,6 +49,10 @@ fn upsert_route(
         address: address.to_owned(),
         preferred: true,
         last_ok: Some(ts(tx.now)),
+        tls_spki_sha256: None,
+        next_spki_sha256: None,
+        public_risk_acknowledged: false,
+        coordination_url: None,
     };
     let reference = route.r#ref.clone().unwrap_or_default();
     tx.put(route);
@@ -177,11 +181,43 @@ pub(crate) fn unlink_environment(tx: &mut Tx, request: &v1::UnlinkEnvironmentReq
     ))
 }
 
-pub(crate) fn begin_pairing(tx: &mut Tx, request: &v1::BeginPairingRequest) -> Decision {
-    let identity = request.identity.clone().ok_or_else(invalid)?;
-    if identity.device_id.is_empty() {
+fn is_reserved_device_id(device_id: &str) -> bool {
+    let lower = device_id.to_ascii_lowercase();
+    matches!(lower.as_str(), "desktop-local" | "local" | "owner" | "host")
+        || lower.starts_with("agent-")
+        || lower.starts_with("agent:")
+}
+
+fn ensure_device_pairable(tx: &Tx, device_id: &str) -> Result<(), crate::error::Rejection> {
+    if device_id.trim().is_empty() || device_id == tx.device || is_reserved_device_id(device_id) {
         return Err(invalid());
     }
+    let requires_repair = tx
+        .internal_ref()
+        .devices_requiring_repair
+        .contains(device_id);
+    if let Some(existing) = tx.get::<v1::Device>(device_id)
+        && !existing.revoked
+        && !requires_repair
+    {
+        return Err(crate::error::conflict_with(
+            IssueCode::RevisionConflict,
+            existing.r#ref.clone().unwrap_or_default(),
+        ));
+    }
+    if tx.internal_ref().device_credentials.contains_key(device_id)
+        && !tx
+            .get::<v1::Device>(device_id)
+            .is_some_and(|device| device.revoked)
+    {
+        return Err(issue(IssueCode::RevisionConflict));
+    }
+    Ok(())
+}
+
+pub(crate) fn begin_pairing(tx: &mut Tx, request: &v1::BeginPairingRequest) -> Decision {
+    let identity = request.identity.clone().ok_or_else(invalid)?;
+    ensure_device_pairable(tx, &identity.device_id)?;
     let code = tx.next_id("pair");
     let expires = tx.now.timestamp_millis() + PAIRING_CODE_TTL_MS;
     tx.internal().pairing_codes.insert(
@@ -200,6 +236,7 @@ pub(crate) fn begin_pairing(tx: &mut Tx, request: &v1::BeginPairingRequest) -> D
 pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decision {
     let code = request.code_ref.clone().ok_or_else(invalid)?;
     let identity = request.identity.clone().ok_or_else(invalid)?;
+    ensure_device_pairable(tx, &identity.device_id)?;
     let now = tx.now.timestamp_millis();
     let pending = tx
         .internal()
@@ -212,6 +249,11 @@ pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decis
     if identity.public_key.is_empty() {
         return Err(invalid());
     }
+    let rev = tx
+        .get::<v1::Device>(&identity.device_id)
+        .map(|existing| revision(&existing.r#ref))
+        .unwrap_or(0)
+        + 1;
     let credential = crate::daemon::credential_digest(&identity.device_id, &identity.public_key);
     let internal = tx.internal();
     internal
@@ -222,7 +264,7 @@ pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decis
         .remove(&identity.device_id);
     internal.credential_verifier_version = crate::storage::CREDENTIAL_VERIFIER_VERSION;
     let device = v1::Device {
-        r#ref: Some(tx.make_ref("devices", &identity.device_id, 1)),
+        r#ref: Some(tx.make_ref("devices", &identity.device_id, rev)),
         label: identity.label,
         principal_id: tx.actor.to_owned(),
         platform_key: identity.platform_key,
@@ -232,7 +274,7 @@ pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decis
     };
     let result = device.r#ref.clone();
     tx.put(device);
-    Ok(Accepted::completed(1, result))
+    Ok(Accepted::completed(rev, result))
 }
 
 pub(crate) fn revoke_device(tx: &mut Tx, request: &v1::RevokeDeviceRequest) -> Decision {

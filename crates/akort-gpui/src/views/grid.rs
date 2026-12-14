@@ -1384,7 +1384,7 @@ mod tests {
             let scope = DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-grid-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             };
             let store = AkortStore::new(connected.client.clone(), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");

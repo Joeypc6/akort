@@ -338,6 +338,7 @@ pub(crate) fn emit_handoff_transcript(
             to_account_key: to_pin.account_key.clone(),
             context_policy: Some(context_policy as i32),
             pin_generation: to_pin.generation,
+            artifact_ref: None,
         })),
     };
     tx.put(item);
@@ -473,18 +474,33 @@ fn pending_route_target(tx: &Tx, agent_id: &str, pending: &PendingRouteSwitch) -
     }
 }
 
+fn resolve_pending_route_device(
+    tx: &Tx,
+    pending: &PendingRouteSwitch,
+) -> Result<Option<String>, crate::error::Rejection> {
+    if pending.command_id.is_empty() || pending.actor.is_empty() {
+        return Ok(None);
+    }
+    if !pending.device_id.is_empty() {
+        return Ok(Some(pending.device_id.clone()));
+    }
+    tx.resolve_legacy_receipt_device(&pending.actor, &pending.command_id)
+        .map_err(|_| issue(IssueCode::Unsupported))
+}
+
 fn settle_pending_route_completed(
     tx: &mut Tx,
     agent_id: &str,
     pending: PendingRouteSwitch,
     next: &v1::Pin,
-) {
-    if pending.command_id.is_empty() {
-        return;
-    }
+) -> Result<(), crate::error::Rejection> {
+    let Some(device_id) = resolve_pending_route_device(tx, &pending)? else {
+        return Ok(());
+    };
     let target = pending_route_target(tx, agent_id, &pending);
     tx.settle_receipt(
         pending.actor,
+        device_id,
         v1::Receipt {
             client_request_id: pending.command_id,
             target: Some(target),
@@ -494,6 +510,7 @@ fn settle_pending_route_completed(
             ..Default::default()
         },
     );
+    Ok(())
 }
 
 fn settle_pending_route_rejected(
@@ -503,13 +520,14 @@ fn settle_pending_route_rejected(
     code: IssueCode,
     current_revision: u64,
     winner: Option<v1::Ref>,
-) {
-    if pending.command_id.is_empty() {
-        return;
-    }
+) -> Result<(), crate::error::Rejection> {
+    let Some(device_id) = resolve_pending_route_device(tx, &pending)? else {
+        return Ok(());
+    };
     let target = pending_route_target(tx, agent_id, &pending);
     tx.settle_receipt(
         pending.actor,
+        device_id,
         v1::Receipt {
             client_request_id: pending.command_id,
             target: Some(target),
@@ -524,6 +542,7 @@ fn settle_pending_route_rejected(
             ..Default::default()
         },
     );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -537,7 +556,7 @@ fn apply_manual_route_switch(
     existing_pin: Option<&v1::Pin>,
     cur_gen: u64,
     reason: &str,
-) -> v1::Pin {
+) -> Result<v1::Pin, crate::error::Rejection> {
     if let Some(lease) = existing_pin.and_then(|pin| pin.inference_slot_lease_id.clone()) {
         crate::remote::enqueue_slot_release(tx, agent_id, &lease);
     }
@@ -574,9 +593,9 @@ fn apply_manual_route_switch(
             IssueCode::RevisionConflict,
             next.generation,
             next.r#ref.clone(),
-        );
+        )?;
     }
-    next
+    Ok(next)
 }
 
 pub(crate) fn pin_initial_route(
@@ -668,6 +687,10 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
                 .map(Message::encode_to_vec)
                 .unwrap_or_default();
             let actor = tx.actor.to_owned();
+            let device_id = (!tx.device.is_empty())
+                .then(|| tx.device.to_owned())
+                .or_else(|| request.meta.as_ref().map(|m| m.device_id.clone()))
+                .unwrap_or_default();
             let replaced = tx
                 .internal()
                 .agents
@@ -681,6 +704,7 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
                     requested_generation: cur_gen,
                     command_id,
                     actor,
+                    device_id,
                     target_bytes,
                 });
             if let Some(previous) = replaced {
@@ -691,7 +715,7 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
                     IssueCode::RevisionConflict,
                     cur_gen,
                     existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
-                );
+                )?;
             }
             Ok(Accepted::intent(
                 cur_gen,
@@ -712,15 +736,20 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
                 existing_pin.as_ref(),
                 cur_gen,
                 "manual_switch",
-            );
+            )?;
             Ok(Accepted::completed(next.generation, next.r#ref))
         }
     }
 }
 
-pub(crate) fn release_pin(tx: &mut Tx, agent_id: &str, kind: RouteEventKind, reason: &str) {
+pub(crate) fn release_pin(
+    tx: &mut Tx,
+    agent_id: &str,
+    kind: RouteEventKind,
+    reason: &str,
+) -> Result<(), crate::error::Rejection> {
     let Some(pin) = tx.remove::<v1::Pin>(agent_id) else {
-        return;
+        return Ok(());
     };
     if let Some(pending) = tx
         .internal()
@@ -735,7 +764,7 @@ pub(crate) fn release_pin(tx: &mut Tx, agent_id: &str, kind: RouteEventKind, rea
             IssueCode::GateBlocked,
             pin.generation,
             None,
-        );
+        )?;
     }
     new_route_event(
         tx,
@@ -747,7 +776,8 @@ pub(crate) fn release_pin(tx: &mut Tx, agent_id: &str, kind: RouteEventKind, rea
         None,
         reason,
     );
-    let _ = complete_pending_disconnect(tx, &pin.account_key);
+    complete_pending_disconnect(tx, &pin.account_key)?;
+    Ok(())
 }
 
 /// Explicit account slots plus unresolved remote reservations recorded against this account.
@@ -1508,7 +1538,7 @@ pub(crate) fn turn_boundary(
                 IssueCode::RevisionConflict,
                 pin_generation,
                 existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
-            );
+            )?;
         } else {
             let exec_env = tx
                 .get::<v1::Agent>(agent_id)
@@ -1538,8 +1568,8 @@ pub(crate) fn turn_boundary(
                     existing_pin.as_ref(),
                     pin_generation,
                     "manual_switch_next_turn",
-                );
-                settle_pending_route_completed(tx, agent_id, pending, &next);
+                )?;
+                settle_pending_route_completed(tx, agent_id, pending, &next)?;
                 return Ok(Some(next));
             }
             settle_pending_route_rejected(
@@ -1549,7 +1579,7 @@ pub(crate) fn turn_boundary(
                 IssueCode::GateBlocked,
                 pin_generation,
                 existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
-            );
+            )?;
         }
     }
     if !meta.failback_pending {
@@ -1874,7 +1904,11 @@ fn ensure_pins_turn_safe(tx: &Tx, pins: &[String]) -> Result<(), crate::error::R
     Ok(())
 }
 
-fn force_migrate_pins(tx: &mut Tx, pins: Vec<String>, reason: &str) {
+fn force_migrate_pins(
+    tx: &mut Tx,
+    pins: Vec<String>,
+    reason: &str,
+) -> Result<(), crate::error::Rejection> {
     for agent_id in pins {
         if rollover(tx, &agent_id, None, reason)
             .ok()
@@ -1882,12 +1916,13 @@ fn force_migrate_pins(tx: &mut Tx, pins: Vec<String>, reason: &str) {
             .is_none()
         {
             set_agent_state(tx, &agent_id, AgentState::Stopped);
-            release_pin(tx, &agent_id, RouteEventKind::Stopped, reason);
+            release_pin(tx, &agent_id, RouteEventKind::Stopped, reason)?;
         }
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
             refresh_mission(tx, &mission_id);
         }
     }
+    Ok(())
 }
 
 pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequest) -> Decision {
@@ -1930,7 +1965,7 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
                 let result = account.r#ref.clone();
                 tx.put(account);
                 let reason = format!("force_drain:{}", tx.request_id.unwrap_or_default());
-                force_migrate_pins(tx, pins, &reason);
+                force_migrate_pins(tx, pins, &reason)?;
                 return Ok(Accepted::completed(rev, result));
             }
         },
@@ -1971,7 +2006,7 @@ pub(crate) fn set_account_status(tx: &mut Tx, request: &v1::SetAccountStatusRequ
                 let rev = bump(&mut account.r#ref);
                 tx.put(account);
                 let reason = format!("force_disconnect:{}", tx.request_id.unwrap_or_default());
-                force_migrate_pins(tx, pins, &reason);
+                force_migrate_pins(tx, pins, &reason)?;
                 complete_pending_disconnect(tx, &entity)?;
                 let final_rev = tx
                     .get::<v1::Account>(&entity)

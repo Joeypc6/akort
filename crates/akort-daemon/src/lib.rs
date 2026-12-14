@@ -1,7 +1,4 @@
-//! `akortd`: the sovereign Akort host daemon. One SQLite WAL writer per state directory commits
-//! projection rows, ordered events, receipts and outbox intents atomically; thin tonic handlers serve
-//! all eight `akort.v1` services over an already-bound listener.
-
+pub mod authz;
 pub mod clock;
 pub mod daemon;
 pub mod error;
@@ -25,16 +22,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 pub use akort_proto::v1;
-pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig};
+pub use authz::ActorKind;
+pub use daemon::{Actor, AkortDaemon, Command, DaemonConfig, PeerTransport};
 pub use error::DaemonError;
 pub use mission::{AgentRunner, DispatchAck, ReconcileOutcome};
+#[cfg(unix)]
+pub use server::serve_uds_with_shutdown;
 pub use server::{serve, serve_with_shutdown};
 pub use state::DaemonState;
 
-/// Owned, sendable future returned by adapter seams.
 pub type Io<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Registers the generated servers for all eight `akort.v1` services on one router.
 pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
     use v1::environment_service_server::EnvironmentServiceServer;
     use v1::event_stream_service_server::EventStreamServiceServer;

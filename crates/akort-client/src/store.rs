@@ -2244,6 +2244,8 @@ impl AkortStore {
             stages_ref: None,
             route_ref,
             wave_id: None,
+            expected_wave_generation: None,
+            stages: Vec::new(),
         };
         self.submit(Command::Spawn(request))
     }
@@ -2610,7 +2612,18 @@ impl Inner {
 
     async fn open_stream(self: &Arc<Self>) -> Result<(u64, Inbound), ClientError> {
         let (tx, rx) = mpsc::channel(OUTBOUND_CAPACITY);
-        let inbound = self.client.sync_events(ReceiverStream::new(rx)).await?;
+        let (tx, inbound) = match self.client.sync_events(ReceiverStream::new(rx)).await {
+            Ok(inbound) => (tx, inbound),
+            Err(ClientError::Unauthorized(_)) => {
+                let (retry_tx, retry_rx) = mpsc::channel(OUTBOUND_CAPACITY);
+                let inbound = self
+                    .client
+                    .sync_events(ReceiverStream::new(retry_rx))
+                    .await?;
+                (retry_tx, inbound)
+            }
+            Err(error) => return Err(error),
+        };
         let session = {
             let mut link = self.link.lock();
             if link.closed {
@@ -2634,7 +2647,14 @@ impl Inner {
     }
 
     async fn handle_frame(self: &Arc<Self>, frame: v1::ServerFrame) {
-        let actions = self.state.lock().table.on_frame(frame);
+        let actions = {
+            let mut state = self.state.lock();
+            let actions = state.table.on_frame(frame);
+            if actions.is_empty() {
+                self.publish(&mut state);
+            }
+            actions
+        };
         for action in actions {
             self.run_action(action).await;
         }
@@ -3190,6 +3210,15 @@ mod tests {
             cached_tokens: cached,
             cost_micros: Some(cost_micros),
             occurred_at: None,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            reasoning_tokens: 0,
+            context_window_tokens: None,
+            long_context_tier_hit: false,
+            compaction_occurred: false,
+            role_key: String::new(),
+            is_coordinator: false,
+            root_model_cost_micros: None,
         }
     }
 

@@ -17,7 +17,7 @@ mod transport;
 pub use client::{AkortClient, Inbound, Rpc};
 pub use command::Command;
 pub use error::ClientError;
-pub use grpc::{GrpcTransport, http_uri};
+pub use grpc::{GrpcAuth, GrpcTransport, http_uri};
 pub use outbox::{
     AppliedCursor, DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage,
     PendingIntent,
@@ -32,4 +32,4 @@ pub use store::{
 pub use sync::{
     Collection, InterestPhase, InterestSpec, InterestStatus, InterestTable, SyncAction,
 };
-pub use transport::{BackendMode, ConnectedClient, connect};
+pub use transport::{BackendMode, ConnectedClient, connect, connect_with_auth};

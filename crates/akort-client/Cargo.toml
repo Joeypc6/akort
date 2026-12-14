@@ -15,12 +15,15 @@ akort-proto.workspace = true
 tonic.workspace = true
 prost.workspace = true
 prost-types.workspace = true
-tokio.workspace = true
+tokio = { workspace = true }
 tokio-stream.workspace = true
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+tower = { version = "0.5.3", features = ["util"] }
 parking_lot.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 akort-daemon.workspace = true

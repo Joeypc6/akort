@@ -706,7 +706,7 @@ mod tests {
             DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-watcher-roundtrip-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             },
         );
         crate::session::bootstrap_store(&store)
@@ -819,7 +819,7 @@ mod tests {
             DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-route-view-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             },
         );
         crate::session::bootstrap_store(&store)

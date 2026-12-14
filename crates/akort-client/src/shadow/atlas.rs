@@ -197,6 +197,8 @@ fn seed_environments(world: &mut World) {
                 load_ref: Some(rref("load", &format!("load-{id}"), 1, id)),
                 active_roots: roots,
                 stale_since: stale.and_then(ts),
+                ram_high_watermark_pct: None,
+                idle_hibernate_secs: None,
             },
         );
     }
@@ -265,6 +267,10 @@ fn seed_environments(world: &mut World) {
                 } else {
                     epoch_time()
                 }),
+                tls_spki_sha256: None,
+                next_spki_sha256: None,
+                public_risk_acknowledged: false,
+                coordination_url: None,
             },
         );
     }
@@ -725,6 +731,10 @@ fn seed_mission_records(world: &mut World) {
                     name: format!("{name} check {}", check + 1),
                     satisfied: check < satisfied,
                     evidence_ref: None,
+                    expected_kind: String::new(),
+                    required: false,
+                    verified_by: None,
+                    waiver: None,
                 },
             );
         }
@@ -754,6 +764,8 @@ fn seed_coordinator(world: &mut World) {
                     revision: 1,
                     ..Default::default()
                 }),
+                sealed: false,
+                failure_policy: None,
             },
         );
     }
@@ -955,6 +967,7 @@ fn seed_coordinator(world: &mut World) {
                 to_account_key: ACCOUNT_NORTH.to_owned(),
                 context_policy: Some(v1::ContextPolicy::Keep as i32),
                 pin_generation: 2,
+                artifact_ref: None,
             }),
         ),
     ];
@@ -1136,6 +1149,15 @@ fn seed_coordinator(world: &mut World) {
                 cached_tokens: cached,
                 cost_micros: Some(cost),
                 occurred_at: ts(when),
+                cache_write_5m_tokens: 0,
+                cache_write_1h_tokens: 0,
+                reasoning_tokens: 0,
+                context_window_tokens: None,
+                long_context_tier_hit: false,
+                compaction_occurred: false,
+                role_key: String::new(),
+                is_coordinator: false,
+                root_model_cost_micros: None,
             },
         );
     }
@@ -1185,6 +1207,7 @@ fn seed_coordinator(world: &mut World) {
             root_id: AGENT_PR_WATCH.to_owned(),
             enabled: true,
             last_run_at: ts(at(10, 30)),
+            generation: 0,
         },
     );
     world.labels.insert(
@@ -1201,6 +1224,8 @@ fn seed_coordinator(world: &mut World) {
                 finished_at: ts(start + Duration::seconds(2)),
                 outcome: Some(v1::WatcherRunOutcome::Quiet as i32),
                 result_ref: None,
+                watcher_generation: 0,
+                trigger_key: String::new(),
             },
         );
     }
@@ -1238,6 +1263,8 @@ fn seed_coordinator(world: &mut World) {
                 ordinal: 0,
                 data: format!("$ {label}\n").into_bytes(),
                 captured_at: ts(at(10, 40)),
+                owner_epoch: 0,
+                dispatch_fence: 0,
             },
         );
     }
@@ -1338,6 +1365,9 @@ fn node(
             review_slot_id: None,
             gate_ref: Some(rref("lane_gate", id, 1, ENV_LOCAL)),
             title: Some(title.to_owned()),
+            evidence_revision: 0,
+            ownership_version: 0,
+            requires_pr: None,
         },
         mission_id: MISSION_LIVE.to_owned(),
         ordinal,
@@ -1534,6 +1564,8 @@ fn seed_plan(world: &mut World) {
                 name: format!("C{} {name}", index + 1),
                 signature_ref: Some(rref("signature", &format!("sig-{name}"), 1, ENV_LOCAL)),
                 publisher_node_id: publisher.to_owned(),
+                version: 0,
+                mission_id: String::new(),
             },
         );
     }
@@ -1604,6 +1636,7 @@ fn seed_plan(world: &mut World) {
                     .then(|| "after launch".to_owned()),
                 revisit_when: None,
                 prerequisite: None,
+                source_lane_id: String::new(),
             },
         );
     }
@@ -2362,6 +2395,7 @@ fn seed_leases(world: &mut World) {
                 holder_id: holder.to_owned(),
                 fence: 1,
                 acquired_at: ts(at(10, 30)),
+                revoking: false,
             },
         );
     }

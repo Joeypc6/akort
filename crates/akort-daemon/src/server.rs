@@ -1,6 +1,3 @@
-//! Thin tonic handlers: authenticate the actor, then call the same `AkortDaemon` service methods that
-//! agents and Root watchers use. No policy lives here.
-
 use std::sync::Arc;
 
 use akort_proto::v1;
@@ -14,7 +11,8 @@ use akort_proto::v1::search_service_server::SearchService;
 use akort_proto::v1::tree_service_server::TreeService;
 use tonic::{Request, Response, Status};
 
-use crate::daemon::{Actor, AkortDaemon, Command};
+use crate::authz::{self, ActorKind, ReadScope};
+use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
 use crate::state::{DaemonState, Entity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
 
@@ -27,34 +25,50 @@ pub struct AkortService {
     daemon: Arc<AkortDaemon>,
 }
 
+fn peer_transport<T>(request: &Request<T>) -> PeerTransport {
+    #[cfg(unix)]
+    if request
+        .extensions()
+        .get::<tonic::transport::server::UdsConnectInfo>()
+        .is_some()
+    {
+        return PeerTransport::UnixSocket;
+    }
+    match request.remote_addr() {
+        Some(addr) if addr.ip().to_canonical().is_loopback() => PeerTransport::LoopbackTcp,
+        Some(_) => PeerTransport::RemoteTcp,
+        None => PeerTransport::InProcess,
+    }
+}
+
 impl AkortService {
     pub fn new(daemon: Arc<AkortDaemon>) -> Self {
         Self { daemon }
     }
 
-    fn authenticate<T>(&self, request: &Request<T>) -> Result<Actor, Status> {
+    async fn authenticate<T>(&self, request: &Request<T>) -> Result<Actor, Status> {
         let header = |name: &str| {
             request
                 .metadata()
                 .get(name)
                 .and_then(|value| value.to_str().ok())
         };
-        let is_loopback = request
-            .remote_addr()
-            .is_none_or(|addr| addr.ip().is_loopback());
-        self.daemon.authenticate(
-            header(ACTOR_HEADER),
-            header(DEVICE_HEADER),
-            header(CREDENTIAL_HEADER),
-            is_loopback,
-        )
+        let peer = peer_transport(request);
+        self.daemon
+            .authenticate_request(
+                header(ACTOR_HEADER),
+                header(DEVICE_HEADER),
+                header(CREDENTIAL_HEADER),
+                peer,
+            )
+            .await
     }
 
     async fn submit<C: Command>(
         &self,
         request: Request<C>,
     ) -> Result<Response<v1::Receipt>, Status> {
-        let actor = self.authenticate(&request)?;
+        let actor = self.authenticate(&request).await?;
         Ok(Response::new(
             self.daemon.submit(&actor, request.into_inner()).await?,
         ))
@@ -94,12 +108,16 @@ fn opt(value: &Option<String>) -> &str {
     value.as_deref().unwrap_or_default()
 }
 
+fn non_empty_owned(value: &str) -> Option<String> {
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 macro_rules! service {
     (
         $trait:ident;
         commands { $($cmd:ident($creq:ident);)* }
-        lists { $($list:ident($lreq:ident) -> $lresp:ident |$ls:ident, $lr:ident| [$lscope:expr] $lrows:expr;)* }
-        owned { $($olist:ident($oreq:ident) -> $oresp:ident |$os:ident, $or:ident, $oenv:ident| [$oscope:expr] $orows:expr;)* }
+        lists { $($list:ident($lreq:ident) -> $lresp:ident |$ls:ident, $lr:ident, $la:ident| ($lauth:expr) [$lscope:expr] $lrows:expr;)* }
+        owned { $($olist:ident($oreq:ident) -> $oresp:ident |$os:ident, $or:ident, $oenv:ident, $oa:ident| ($oauth:expr) [$oscope:expr] $orows:expr;)* }
         custom { $($custom:item)* }
     ) => {
         #[tonic::async_trait]
@@ -111,29 +129,37 @@ macro_rules! service {
             )*
             $(
                 async fn $list(&self, request: Request<v1::$lreq>) -> Result<Response<v1::$lresp>, Status> {
-                    let _actor = self.authenticate(&request)?;
+                    let actor = self.authenticate(&request).await?;
                     let $lr = request.into_inner();
                     let cut = self.daemon.cut();
-                    let (rows, page) = self.daemon.read(|$ls| {
+                    let auth_scope: ReadScope = $lauth;
+                    let cut_for_read = cut.clone();
+                    let actor_for_read = actor.clone();
+                    let (rows, page) = self.daemon.read_authorized(&actor, auth_scope, move |$ls| {
+                        let $la = &actor_for_read;
                         let scope: String = $lscope;
                         let rows = $lrows;
-                        paging::page(&cut, $lr.window.as_ref(), &scope, rows)
-                    })?;
+                        paging::page(&cut_for_read, $lr.window.as_ref(), &scope, rows)
+                    }).await??;
                     Ok(Response::new(v1::$lresp { rows, page: Some(page), at: Some(cut.cursor()) }))
                 }
             )*
             $(
                 async fn $olist(&self, request: Request<v1::$oreq>) -> Result<Response<v1::$oresp>, Status> {
-                    let _actor = self.authenticate(&request)?;
+                    let actor = self.authenticate(&request).await?;
                     let $or = request.into_inner();
                     let cut = self.daemon.cut();
                     let $oenv = cut.env.clone();
-                    let (rows, page) = self.daemon.read(|$os| {
+                    let auth_scope: ReadScope = $oauth;
+                    let cut_for_read = cut.clone();
+                    let actor_for_read = actor.clone();
+                    let (rows, page) = self.daemon.read_authorized(&actor, auth_scope, move |$os| {
+                        let $oa = &actor_for_read;
                         let scope: String = $oscope;
                         let owned = $orows;
                         let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
-                        paging::page(&cut, $or.window.as_ref(), &scope, rows)
-                    })?;
+                        paging::page(&cut_for_read, $or.window.as_ref(), &scope, rows)
+                    }).await??;
                     Ok(Response::new(v1::$oresp { rows, page: Some(page), at: Some(cut.cursor()) }))
                 }
             )*
@@ -170,34 +196,52 @@ service! {
         set_permissions(SetPermissionsRequest);
     }
     lists {
-        list_projects(ListProjectsRequest) -> ListProjectsResponse |s, _r| ["projects".into()] all::<v1::Project>(s);
-        list_missions(ListMissionsRequest) -> ListMissionsResponse |s, _r| ["missions".into()] all::<v1::Mission>(s);
-        list_waves(ListWavesRequest) -> ListWavesResponse |s, r| [format!("waves:{}", opt(&window_target(&r.window).entity_id))] {
+        list_projects(ListProjectsRequest) -> ListProjectsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["projects".into()] all::<v1::Project>(s);
+        list_missions(ListMissionsRequest) -> ListMissionsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["missions".into()] all::<v1::Mission>(s);
+        list_waves(ListWavesRequest) -> ListWavesResponse |s, r, actor| (ReadScope::Waves { parent_id: window_target(&r.window).entity_id, wave_id: None }) [format!("waves:{}", opt(&window_target(&r.window).entity_id))] {
             let parent = window_target(&r.window).entity_id.unwrap_or_default();
-            by::<v1::Wave>(s, |wave| parent.is_empty() || wave.parent_id == parent)
+            by::<v1::Wave>(s, |wave| {
+                (parent.is_empty() || wave.parent_id == parent)
+                    && authz::agent_can_see_agent(s, actor, &wave.parent_id)
+            })
         };
-        list_transcript(ListTranscriptRequest) -> ListTranscriptResponse |s, r| [format!("transcript:{}", opt(&window_target(&r.window).thread_id))] {
+        list_transcript(ListTranscriptRequest) -> ListTranscriptResponse |s, r, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [format!("transcript:{}", opt(&window_target(&r.window).thread_id))] {
             let thread = window_target(&r.window).thread_id.unwrap_or_default();
             sorted(s.rows::<v1::TranscriptItem>().values()
-                .filter(|item| thread.is_empty() || item.thread_id == thread)
+                .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))
                 .map(|item| (format!("{}/{:012}/{}", item.thread_id, item.ordinal, ref_id(&item.r#ref)), item))
                 .collect())
         };
-        list_queue(ListQueueRequest) -> ListQueueResponse |s, r| [format!("queue:{}", opt(&window_target(&r.window).thread_id))] {
+        list_queue(ListQueueRequest) -> ListQueueResponse |s, r, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [format!("queue:{}", opt(&window_target(&r.window).thread_id))] {
             let thread = window_target(&r.window).thread_id.unwrap_or_default();
             sorted(s.rows::<v1::QueueItem>().values()
-                .filter(|item| thread.is_empty() || item.thread_id == thread)
+                .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))
                 .map(|item| (format!("{}/{}/{}", item.thread_id, item.order_key, ref_id(&item.r#ref)), item))
                 .collect())
         };
-        list_todos(ListTodosRequest) -> ListTodosResponse |s, r| [format!("todos:{}", opt(&window_target(&r.window).entity_id))] {
+        list_stages(ListStagesRequest) -> ListStagesResponse |s, r, actor| (ReadScope::AgentScoped { target_agent_id: window_target(&r.window).entity_id }) ["stages".into()] {
+            sorted(s.rows::<v1::Stage>().values()
+                .filter(|stage| authz::agent_can_see_stage(s, actor, stage))
+                .map(|stage| (format!("{:012}/{}", stage.ordinal, ref_id(&stage.r#ref)), stage))
+                .collect())
+        };
+        list_checks(ListChecksRequest) -> ListChecksResponse |s, r, actor| (ReadScope::AgentScoped { target_agent_id: window_target(&r.window).entity_id }) [format!("checks:{}", r.stage_id)] {
+            sorted(s.rows::<v1::StageCheck>().values()
+                .filter(|check| {
+                    (r.stage_id.is_empty() || check.stage_id == r.stage_id)
+                        && authz::agent_can_see_stage_check(s, actor, check)
+                })
+                .map(|check| (format!("{}/{:012}/{}", check.stage_id, check.ordinal, ref_id(&check.r#ref)), check))
+                .collect())
+        };
+        list_todos(ListTodosRequest) -> ListTodosResponse |s, r, actor| (ReadScope::AgentScoped { target_agent_id: window_target(&r.window).entity_id }) [format!("todos:{}", opt(&window_target(&r.window).entity_id))] {
             let agent = window_target(&r.window).entity_id.unwrap_or_default();
             sorted(s.rows::<v1::Todo>().values()
-                .filter(|todo| agent.is_empty() || todo.agent_id == agent)
+                .filter(|todo| (agent.is_empty() || todo.agent_id == agent) && authz::agent_can_see_agent(s, actor, &todo.agent_id))
                 .map(|todo| (format!("{}/{:012}/{}", todo.agent_id, todo.ordinal, ref_id(&todo.r#ref)), todo))
                 .collect())
         };
-        list_requests(ListRequestsRequest) -> ListRequestsResponse |s, _r| ["requests".into()] {
+        list_requests(ListRequestsRequest) -> ListRequestsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["requests".into()] {
             sorted(s.rows::<v1::OwnerRequest>().values()
                 .map(|request| {
                     let created = request.created_at.as_ref().map(|t| t.seconds).unwrap_or_default();
@@ -212,19 +256,32 @@ service! {
                 })
                 .collect())
         };
+        list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse |s, r, actor| (ReadScope::Artifacts { artifact_id: window_target(&r.window).entity_id, mission_id: window_target(&r.window).mission_id }) ["artifacts".into()] {
+            by::<v1::Artifact>(s, |artifact| authz::agent_can_see_artifact(s, actor, artifact))
+        };
+        list_chunks(ListChunksRequest) -> ListChunksResponse |s, r, actor| (ReadScope::Artifacts { artifact_id: r.source.as_ref().map(|src| src.id.clone()), mission_id: window_target(&r.window).mission_id }) [format!("chunks:{}", r.source.as_ref().map(|src| src.id.as_str()).unwrap_or_default())] {
+            let source_id = r.source.as_ref().map(|src| src.id.as_str()).unwrap_or_default();
+            sorted(s.rows::<v1::Chunk>().values()
+                .filter(|chunk| {
+                    let id = ref_id(&chunk.r#ref);
+                    let matches_source = source_id.is_empty()
+                        || id == source_id
+                        || id.starts_with(&format!("{source_id}/"));
+                    matches_source && authz::chunk_readable(s, actor, chunk)
+                })
+                .map(|chunk| (format!("{:012}/{}", chunk.ordinal, ref_id(&chunk.r#ref)), chunk))
+                .collect())
+        };
     }
     owned {
-        list_imports(ListImportsRequest) -> ListImportsResponse |_s, _r, _env| ["imports".into()] empty::<v1::ImportManifest>();
-        list_import_items(ListImportItemsRequest) -> ListImportItemsResponse |_s, _r, _env| ["import_items".into()] empty::<v1::ImportItem>();
-        list_markers(ListMarkersRequest) -> ListMarkersResponse |_s, _r, _env| ["markers".into()] empty::<v1::Marker>();
-        list_stages(ListStagesRequest) -> ListStagesResponse |_s, _r, _env| ["stages".into()] empty::<v1::Stage>();
-        list_checks(ListChecksRequest) -> ListChecksResponse |_s, _r, _env| ["checks".into()] empty::<v1::StageCheck>();
-        list_artifacts(ListArtifactsRequest) -> ListArtifactsResponse |_s, _r, _env| ["artifacts".into()] empty::<v1::Artifact>();
-        list_chunks(ListChunksRequest) -> ListChunksResponse |_s, _r, _env| ["chunks".into()] empty::<v1::Chunk>();
-        list_blockers(ListBlockersRequest) -> ListBlockersResponse |s, r, env| [format!("blockers:{:?}", r.blockers.as_ref().map(|b| (&b.kind, &b.id)))] {
+        list_imports(ListImportsRequest) -> ListImportsResponse |_s, _r, _env, _actor| (ReadScope::HostAdmin) ["imports".into()] empty::<v1::ImportManifest>();
+        list_import_items(ListImportItemsRequest) -> ListImportItemsResponse |_s, _r, _env, _actor| (ReadScope::HostAdmin) ["import_items".into()] empty::<v1::ImportItem>();
+        list_markers(ListMarkersRequest) -> ListMarkersResponse |_s, r, _env, _actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) ["markers".into()] empty::<v1::Marker>();
+        list_blockers(ListBlockersRequest) -> ListBlockersResponse |s, r, env, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: r.blockers.as_ref().map(|b| b.id.clone()) }) [format!("blockers:{:?}", r.blockers.as_ref().map(|b| (&b.kind, &b.id)))] {
             let mut rows: Vec<(String, v1::Blocker)> = r
                 .blockers
                 .as_ref()
+                .filter(|reference| authz::agent_can_see_node(s, actor, &reference.id))
                 .map(|reference| plan_engine::blockers_for(s, &env, reference))
                 .unwrap_or_default()
                 .into_iter()
@@ -236,7 +293,7 @@ service! {
     }
     custom {
         async fn get_receipt(&self, request: Request<v1::ReceiptQuery>) -> Result<Response<v1::ReceiptLookup>, Status> {
-            let actor = self.authenticate(&request)?;
+            let actor = self.authenticate(&request).await?;
             Ok(Response::new(self.daemon.get_receipt(&actor, request.into_inner()).await?))
         }
     }
@@ -257,17 +314,18 @@ service! {
         kill_process(KillProcessRequest);
     }
     lists {
-        list_subtree(ListSubtreeRequest) -> ListSubtreeResponse |s, r| [format!("subtree:{}:{}:{}", r.root_id, r.min_depth, r.max_depth)] {
+        list_subtree(ListSubtreeRequest) -> ListSubtreeResponse |s, r, actor| (ReadScope::Subtree { root_id: r.root_id.clone() }) [format!("subtree:{}:{}:{}", r.root_id, r.min_depth, r.max_depth)] {
             sorted(mission::descendants(s, &r.root_id)
                 .into_iter()
                 .filter(|(_, depth)| *depth >= r.min_depth && (r.max_depth == 0 || *depth <= r.max_depth))
+                .filter(|(id, _)| authz::agent_can_see_agent(s, actor, id))
                 .filter_map(|(id, depth)| {
                     let ordinal = s.internal.agents.get(&id).map(|meta| meta.ordinal).unwrap_or_default();
                     s.get::<v1::Agent>(&id).map(|agent| (format!("{depth:04}/{ordinal:012}/{id}"), agent))
                 })
                 .collect::<Vec<_>>())
         };
-        list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse |s, r| [format!("ancestors:{}", r.agent_id)] {
+        list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse |s, r, _actor| (ReadScope::Ancestors { agent_id: r.agent_id.clone() }) [format!("ancestors:{}", r.agent_id)] {
             let mut rows = Vec::new();
             let mut cursor = s.get::<v1::Agent>(&r.agent_id).and_then(|agent| agent.parent_id.clone());
             let mut depth = 0u32;
@@ -280,17 +338,34 @@ service! {
             }
             rows
         };
-        list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse |s, r| [format!("folded:{}", r.root_id)] {
-            by::<v1::Milestone>(s, |milestone| r.root_id.is_empty() || milestone.root_agent_id == r.root_id)
+        list_folded_milestones(ListFoldedMilestonesRequest) -> ListFoldedMilestonesResponse |s, r, actor| (ReadScope::Subtree { root_id: r.root_id.clone() }) [format!("folded:{}", r.root_id)] {
+            by::<v1::Milestone>(s, |milestone| {
+                (r.root_id.is_empty() || milestone.root_agent_id == r.root_id)
+                    && authz::agent_can_see_agent(s, actor, &milestone.root_agent_id)
+            })
         };
-        list_watchers(ListWatchersRequest) -> ListWatchersResponse |s, _r| ["watchers".into()] all::<v1::Watcher>(s);
-        list_processes(ListProcessesRequest) -> ListProcessesResponse |s, _r| ["processes".into()] all::<v1::OwnedProcess>(s);
-        list_recovery_batches(ListRecoveryBatchesRequest) -> ListRecoveryBatchesResponse |s, _r| ["recovery_batches".into()] all::<v1::RecoveryBatch>(s);
+        list_watchers(ListWatchersRequest) -> ListWatchersResponse |s, _r, actor| (ReadScope::Watchers { watcher_id: None }) ["watchers".into()] {
+            by::<v1::Watcher>(s, |watcher| authz::agent_can_see_watcher(s, actor, watcher))
+        };
+        list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse |s, r, actor| (ReadScope::Watchers { watcher_id: non_empty_owned(&r.watcher_id) }) [format!("watcher_runs:{}", r.watcher_id)] {
+            by::<v1::WatcherRun>(s, |run| {
+                (r.watcher_id.is_empty() || run.watcher_id == r.watcher_id)
+                    && authz::agent_can_see_watcher_run(s, actor, run)
+            })
+        };
+        list_processes(ListProcessesRequest) -> ListProcessesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["processes".into()] all::<v1::OwnedProcess>(s);
+        list_logs(ListLogsRequest) -> ListLogsResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("logs:{}", r.process_id)] {
+            sorted(s.rows::<v1::LogChunk>().values()
+                .filter(|chunk| r.process_id.is_empty() || chunk.process_id == r.process_id)
+                .map(|chunk| (format!("{}/{:012}/{}", chunk.process_id, chunk.ordinal, ref_id(&chunk.r#ref)), chunk))
+                .collect())
+        };
+        list_recovery_batches(ListRecoveryBatchesRequest) -> ListRecoveryBatchesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["recovery_batches".into()] all::<v1::RecoveryBatch>(s);
     }
     owned {
-        list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse |s, r, env| [format!("wave_members:{}", r.wave_id)] {
+        list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse |s, r, env, actor| (ReadScope::Waves { parent_id: None, wave_id: non_empty_owned(&r.wave_id) }) [format!("wave_members:{}", r.wave_id)] {
             s.tables.agents.iter()
-                .filter(|(_, agent)| agent.wave_id.as_deref() == Some(r.wave_id.as_str()))
+                .filter(|(id, agent)| agent.wave_id.as_deref() == Some(r.wave_id.as_str()) && authz::agent_can_see_agent(s, actor, id))
                 .map(|(id, agent)| {
                     let finished = matches!(crate::state::agent_state(agent), Some(v1::AgentState::Done));
                     (id.clone(), v1::Member {
@@ -304,35 +379,49 @@ service! {
                 })
                 .collect::<Vec<_>>()
         };
-        list_watcher_runs(ListWatcherRunsRequest) -> ListWatcherRunsResponse |_s, r, _env| [format!("watcher_runs:{}", r.watcher_id)] empty::<v1::WatcherRun>();
-        list_logs(ListLogsRequest) -> ListLogsResponse |_s, r, _env| [format!("logs:{}", r.process_id)] empty::<v1::LogChunk>();
     }
     custom {
+        async fn open_wave(&self, request: Request<v1::OpenWaveRequest>) -> Result<Response<v1::Receipt>, Status> {
+            let _ = self.authenticate(&request).await?;
+            Err(Status::unimplemented("OpenWave not yet implemented"))
+        }
+
+        async fn seal_wave(&self, request: Request<v1::SealWaveRequest>) -> Result<Response<v1::Receipt>, Status> {
+            let _ = self.authenticate(&request).await?;
+            Err(Status::unimplemented("SealWave not yet implemented"))
+        }
+
+        async fn notify_watcher_parent(&self, request: Request<v1::NotifyWatcherParentRequest>) -> Result<Response<v1::Receipt>, Status> {
+            let _ = self.authenticate(&request).await?;
+            Err(Status::unimplemented("NotifyWatcherParent not yet implemented"))
+        }
+
         async fn list_recovery_leads(&self, request: Request<v1::ListRecoveryLeadsRequest>) -> Result<Response<v1::ListRecoveryLeadsResponse>, Status> {
-            let _actor = self.authenticate(&request)?;
+            let actor = self.authenticate(&request).await?;
             let request = request.into_inner();
             let cut = self.daemon.cut();
             let prefix = format!("{}/", request.recovery_id);
-            let (leads, page_info) = self.daemon.read(|s| {
+            let cut_for_read = cut.clone();
+            let (leads, page_info) = self.daemon.read_authorized(&actor, ReadScope::HostAdmin, move |s| {
                 let rows: Vec<(String, &v1::RecoveryLeadEntry)> = s
                     .rows::<v1::RecoveryLeadEntry>()
                     .range(prefix.clone()..)
                     .take_while(|(key, _)| key.starts_with(&prefix))
                     .map(|(key, lead)| (key.clone(), lead))
                     .collect();
-                paging::page_plain(&cut, request.page.as_ref(), &format!("recovery_leads:{}", request.recovery_id), rows)
-            })?;
+                paging::page_plain(&cut_for_read, request.page.as_ref(), &format!("recovery_leads:{}", request.recovery_id), rows)
+            }).await??;
             Ok(Response::new(v1::ListRecoveryLeadsResponse { leads, page_info: Some(page_info) }))
         }
 
         async fn resume_all(&self, request: Request<v1::ResumeAllRequest>) -> Result<Response<v1::ResumeAllResponse>, Status> {
-            let actor = self.authenticate(&request)?;
+            let actor = self.authenticate(&request).await?;
             Ok(Response::new(self.daemon.resume_all(&actor, request.into_inner()).await?))
         }
 
         async fn list_recovery_outcomes(&self, request: Request<v1::ListRecoveryOutcomesRequest>) -> Result<Response<v1::ResumeAllResponse>, Status> {
-            let _actor = self.authenticate(&request)?;
-            Ok(Response::new(self.daemon.list_recovery_outcomes(request.into_inner()).await?))
+            let actor = self.authenticate(&request).await?;
+            Ok(Response::new(self.daemon.list_recovery_outcomes(&actor, request.into_inner()).await?))
         }
     }
 }
@@ -356,38 +445,73 @@ service! {
         compact_plan(CompactPlanRequest);
     }
     lists {
-        list_nodes(ListNodesRequest) -> ListNodesResponse |s, r| [format!("nodes:{}", opt(&window_target(&r.window).mission_id))] {
+        list_nodes(ListNodesRequest) -> ListNodesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [format!("nodes:{}", opt(&window_target(&r.window).mission_id))] {
             let mission = window_target(&r.window).mission_id.unwrap_or_default();
             by::<v1::PlanNode>(s, |node| {
-                mission.is_empty() || s.internal.nodes.get(&node.id).is_some_and(|meta| meta.mission_id == mission)
+                (mission.is_empty() || s.internal.nodes.get(&node.id).is_some_and(|meta| meta.mission_id == mission))
+                    && authz::agent_can_see_node(s, actor, &node.id)
             })
         };
-        list_edges(ListEdgesRequest) -> ListEdgesResponse |s, _r| ["edges".into()] all::<v1::Edge>(s);
-        list_delta(ListDeltaRequest) -> ListDeltaResponse |s, r| [format!("delta:{}:{}", r.from_structural_revision, r.to_structural_revision)] {
+        list_edges(ListEdgesRequest) -> ListEdgesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) ["edges".into()] {
+            by::<v1::Edge>(s, |edge| authz::agent_can_see_edge(s, actor, edge))
+        };
+        list_delta(ListDeltaRequest) -> ListDeltaResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [format!("delta:{}:{}", r.from_structural_revision, r.to_structural_revision)] {
             by::<v1::StructuralChange>(s, |change| {
                 change.structural_revision > r.from_structural_revision
                     && (r.to_structural_revision == 0 || change.structural_revision <= r.to_structural_revision)
+                    && authz::agent_can_see_structural_change(s, actor, change)
             })
         };
-        list_findings(ListFindingsRequest) -> ListFindingsResponse |s, r| [format!("findings:{}", opt(&window_target(&r.window).node_id))] {
+        list_findings(ListFindingsRequest) -> ListFindingsResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [format!("findings:{}", opt(&window_target(&r.window).node_id))] {
             let lane = window_target(&r.window).node_id.unwrap_or_default();
-            by::<v1::Finding>(s, |finding| lane.is_empty() || finding.lane_id == lane)
+            by::<v1::Finding>(s, |finding| {
+                (lane.is_empty() || finding.lane_id == lane || finding.source_lane_id == lane)
+                    && authz::agent_can_see_node(s, actor, &finding.lane_id)
+            })
         };
-        list_milestones(ListMilestonesRequest) -> ListMilestonesResponse |s, _r| ["milestones".into()] all::<v1::MilestoneSummary>(s);
-        list_file_locks(ListFileLocksRequest) -> ListFileLocksResponse |s, r| [format!("file_locks:{}", r.repo_id)] {
-            by::<v1::FileLock>(s, |lock| r.repo_id.is_empty() || lock.repo_id == r.repo_id)
+        list_milestones(ListMilestonesRequest) -> ListMilestonesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) ["milestones".into()] {
+            by::<v1::MilestoneSummary>(s, |summary| authz::agent_can_see_node(s, actor, &summary.boundary_node_id))
         };
-        list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse |s, r| [format!("landing:{}", r.lane_id)] {
-            by::<v1::LandingStage>(s, |stage| r.lane_id.is_empty() || stage.lane_id == r.lane_id)
+        list_file_locks(ListFileLocksRequest) -> ListFileLocksResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: None }) [format!("file_locks:{}", r.repo_id)] {
+            by::<v1::FileLock>(s, |lock| {
+                (r.repo_id.is_empty() || lock.repo_id == r.repo_id)
+                    && authz::agent_can_see_node(s, actor, &lock.holder_lane_id)
+            })
+        };
+        list_contracts(ListContractsRequest) -> ListContractsResponse |s, r, actor| (ReadScope::Contracts { mission_id: window_target(&r.window).mission_id }) ["contracts".into()] {
+            by::<v1::Contract>(s, |contract| authz::contract_in_mission(actor, contract))
+        };
+        list_landing_stages(ListLandingStagesRequest) -> ListLandingStagesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: non_empty_owned(&r.lane_id) }) [format!("landing:{}", r.lane_id)] {
+            by::<v1::LandingStage>(s, |stage| {
+                (r.lane_id.is_empty() || stage.lane_id == r.lane_id)
+                    && authz::agent_can_see_node(s, actor, &stage.lane_id)
+            })
         };
     }
-    owned {
-        list_contracts(ListContractsRequest) -> ListContractsResponse |_s, _r, _env| ["contracts".into()] empty::<v1::Contract>();
-    }
+    owned {}
     custom {
         async fn list_milestone_range(&self, request: Request<v1::ListMilestoneRangeRequest>) -> Result<Response<v1::ListMilestoneRangeResponse>, Status> {
-            let _actor = self.authenticate(&request)?;
+            let actor = self.authenticate(&request).await?;
             let request = request.into_inner();
+            let scope = ReadScope::Plan {
+                mission_id: window_target(&request.window).mission_id,
+                node_id: None,
+            };
+            let milestone_id = request.milestone_id.clone();
+            let actor_check = actor.clone();
+            let allowed = self
+                .daemon
+                .read_authorized(&actor, scope, move |s| {
+                    if authz::agent_mission(&actor_check).is_none() {
+                        return true;
+                    }
+                    s.get::<v1::MilestoneSummary>(&milestone_id)
+                        .is_some_and(|ms| authz::agent_can_see_node(s, &actor_check, &ms.boundary_node_id))
+                })
+                .await?;
+            if !allowed {
+                return Err(Status::permission_denied("milestone outside agent mission scope"));
+            }
             let cut = self.daemon.cut();
             let milestone = request.milestone_id.clone();
             let (from, to) = (request.from_ordinal, request.to_ordinal);
@@ -405,14 +529,19 @@ service! {
         }
 
         async fn get_lane_gate(&self, request: Request<v1::Target>) -> Result<Response<v1::LaneGate>, Status> {
-            let _actor = self.authenticate(&request)?;
+            let actor = self.authenticate(&request).await?;
             let target = request.into_inner();
             if target.environment_id != self.daemon.environment_id() {
                 return Err(Status::not_found("environment is not served by this host"));
             }
+            let scope = ReadScope::Plan {
+                mission_id: target.mission_id.clone(),
+                node_id: target.node_id.clone(),
+            };
             let env = self.daemon.environment_id().to_owned();
             self.daemon
-                .read(|s| plan_engine::lane_gate(s, &env, &target))
+                .read_authorized(&actor, scope, move |s| plan_engine::lane_gate(s, &env, &target))
+                .await?
                 .map(Response::new)
                 .ok_or_else(|| Status::not_found("lane"))
         }
@@ -432,18 +561,26 @@ service! {
         withdraw_merge(WithdrawMergeRequest);
     }
     lists {
-        list_prs(ListPrsRequest) -> ListPrsResponse |s, _r| ["prs".into()] all::<v1::PullRequest>(s);
-        list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse |s, r| [format!("pr_checks:{}", r.pr_id)] {
-            by::<v1::PrCheck>(s, |check| r.pr_id.is_empty() || check.pr_id == r.pr_id)
+        list_prs(ListPrsRequest) -> ListPrsResponse |s, _r, actor| (ReadScope::PullRequests { pr_id: None }) ["prs".into()] {
+            by::<v1::PullRequest>(s, |pr| authz::agent_can_see_pr(s, actor, pr))
         };
-        list_threads(ListThreadsRequest) -> ListThreadsResponse |s, r| [format!("threads:{}", r.pr_id)] {
-            by::<v1::ReviewThread>(s, |thread| r.pr_id.is_empty() || thread.pr_id == r.pr_id)
+        list_pr_checks(ListPrChecksRequest) -> ListPrChecksResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("pr_checks:{}", r.pr_id)] {
+            by::<v1::PrCheck>(s, |check| {
+                (r.pr_id.is_empty() || check.pr_id == r.pr_id)
+                    && authz::agent_can_see_pr_id(s, actor, &check.pr_id)
+            })
+        };
+        list_threads(ListThreadsRequest) -> ListThreadsResponse |s, r, actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("threads:{}", r.pr_id)] {
+            by::<v1::ReviewThread>(s, |thread| {
+                (r.pr_id.is_empty() || thread.pr_id == r.pr_id)
+                    && authz::agent_can_see_pr_id(s, actor, &thread.pr_id)
+            })
         };
     }
     owned {
-        list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse |_s, r, _env| [format!("guide:{}", r.pr_id)] empty::<v1::GuideEntry>();
-        list_changes(ListChangesRequest) -> ListChangesResponse |_s, r, _env| [format!("changes:{}", r.pr_id)] empty::<v1::ChangedFile>();
-        list_hunks(ListHunksRequest) -> ListHunksResponse |_s, r, _env| [format!("hunks:{}", r.file_id)] empty::<v1::Hunk>();
+        list_review_guide(ListReviewGuideRequest) -> ListReviewGuideResponse |_s, r, _env, _actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("guide:{}", r.pr_id)] empty::<v1::GuideEntry>();
+        list_changes(ListChangesRequest) -> ListChangesResponse |_s, r, _env, _actor| (ReadScope::PullRequests { pr_id: non_empty_owned(&r.pr_id) }) [format!("changes:{}", r.pr_id)] empty::<v1::ChangedFile>();
+        list_hunks(ListHunksRequest) -> ListHunksResponse |_s, r, _env, _actor| (ReadScope::PullRequests { pr_id: None }) [format!("hunks:{}", r.file_id)] empty::<v1::Hunk>();
     }
     custom {}
 }
@@ -462,7 +599,7 @@ service! {
         set_agent_route(SetAgentRouteRequest);
     }
     lists {
-        list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse |s, _r| ["harnesses".into()] {
+        list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["harnesses".into()] {
             sorted(s.rows::<v1::Harness>().iter()
                 .map(|(key, harness)| {
                     let rank = harness.connection.unwrap_or(i32::MAX);
@@ -470,33 +607,33 @@ service! {
                 })
                 .collect())
         };
-        list_models(ListModelsRequest) -> ListModelsResponse |s, r| [format!("models:{}", opt(&r.harness_key))] {
+        list_models(ListModelsRequest) -> ListModelsResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("models:{}", opt(&r.harness_key))] {
             by::<v1::Model>(s, |model| r.harness_key.as_ref().is_none_or(|key| &model.harness_key == key))
         };
-        list_pools(ListPoolsRequest) -> ListPoolsResponse |s, r| [format!("pools:{}", opt(&r.harness_key))] {
+        list_pools(ListPoolsRequest) -> ListPoolsResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("pools:{}", opt(&r.harness_key))] {
             by::<v1::Pool>(s, |pool| r.harness_key.as_ref().is_none_or(|key| &pool.harness_key == key))
         };
-        list_accounts(ListAccountsRequest) -> ListAccountsResponse |s, r| [format!("accounts:{}:{}", opt(&r.harness_key), opt(&r.pool_key))] {
+        list_accounts(ListAccountsRequest) -> ListAccountsResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("accounts:{}:{}", opt(&r.harness_key), opt(&r.pool_key))] {
             s.rows::<v1::Account>().iter()
                 .filter(|(_, account)| r.harness_key.as_ref().is_none_or(|key| &account.harness_key == key))
                 .filter(|(key, _)| r.pool_key.as_ref().is_none_or(|pool| s.internal.accounts.get(*key).is_some_and(|meta| &meta.pool_key == pool)))
                 .map(|(key, account)| (key.clone(), account))
                 .collect::<Vec<_>>()
         };
-        list_pins(ListPinsRequest) -> ListPinsResponse |s, r| [format!("pins:{}:{}", opt(&r.account_key), opt(&r.agent_id))] {
+        list_pins(ListPinsRequest) -> ListPinsResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("pins:{}:{}", opt(&r.account_key), opt(&r.agent_id))] {
             by::<v1::Pin>(s, |pin| {
                 r.agent_id.as_ref().is_none_or(|agent| &pin.agent_id == agent)
                     && r.account_key.as_ref().is_none_or(|account| &pin.account_key == account)
             })
         };
-        list_quotas(ListQuotasRequest) -> ListQuotasResponse |s, r| [format!("quotas:{}", r.account_key)] {
+        list_quotas(ListQuotasRequest) -> ListQuotasResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("quotas:{}", r.account_key)] {
             by::<v1::QuotaWindow>(s, |quota| r.account_key.is_empty() || quota.account_key == r.account_key)
         };
-        list_usage(ListUsageRequest) -> ListUsageResponse |s, r| [format!("usage:{}", opt(&r.account_key))] {
+        list_usage(ListUsageRequest) -> ListUsageResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("usage:{}", opt(&r.account_key))] {
             by::<v1::UsageSample>(s, |sample| r.account_key.as_ref().is_none_or(|key| &sample.account_key == key))
         };
-        list_policies(ListPoliciesRequest) -> ListPoliciesResponse |s, _r| ["policies".into()] all::<v1::FallbackPolicy>(s);
-        list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse |s, r| [format!("fallback_entries:{}", r.chain_id)] {
+        list_policies(ListPoliciesRequest) -> ListPoliciesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["policies".into()] all::<v1::FallbackPolicy>(s);
+        list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("fallback_entries:{}", r.chain_id)] {
             let prefix = format!("{}/", r.chain_id);
             s.rows::<v1::FallbackEntry>()
                 .range(prefix.clone()..)
@@ -504,21 +641,27 @@ service! {
                 .map(|(key, entry)| (key.clone(), entry))
                 .collect::<Vec<_>>()
         };
-        list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse |s, r| [format!("route_history:{}", opt(&r.agent_id))] {
+        list_route_history(ListRouteHistoryRequest) -> ListRouteHistoryResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("route_history:{}", opt(&r.agent_id))] {
             by::<v1::RouteEvent>(s, |event| r.agent_id.as_ref().is_none_or(|agent| &event.agent_id == agent))
         };
-        list_roles(ListRolesRequest) -> ListRolesResponse |s, _r| ["roles".into()] all::<v1::Role>(s);
-        list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse |s, _r| ["mcp_servers".into()] all::<v1::McpServer>(s);
+        list_roles(ListRolesRequest) -> ListRolesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["roles".into()] all::<v1::Role>(s);
+        list_mcp_servers(ListMcpServersRequest) -> ListMcpServersResponse |s, _r, _actor| (ReadScope::HostAdmin) ["mcp_servers".into()] all::<v1::McpServer>(s);
     }
     owned {
-        list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse |s, r, _env| [format!("capabilities:{}:{}", r.harness_key, opt(&r.model_key))] {
+        list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse |s, r, _env, _actor| (ReadScope::HostAdmin) [format!("capabilities:{}:{}", r.harness_key, opt(&r.model_key))] {
             crate::harness::effective_capabilities(s, &r.harness_key, opt(&r.model_key))
                 .into_iter()
                 .map(|capability| (capability.key.clone(), capability))
                 .collect::<Vec<_>>()
         };
     }
-    custom {}
+    custom {
+        async fn get_mission_roi_summary(&self, request: Request<v1::Target>) -> Result<Response<v1::MissionRoiSummary>, Status> {
+            let actor = self.authenticate(&request).await?;
+            self.daemon.read_authorized(&actor, ReadScope::HostAdmin, |_| ()).await?;
+            Err(Status::unimplemented("GetMissionRoiSummary not yet implemented"))
+        }
+    }
 }
 
 service! {
@@ -539,25 +682,36 @@ service! {
         force_release(ForceReleaseRequest);
     }
     lists {
-        list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse |s, _r| ["environments".into()] all::<v1::Environment>(s);
-        list_routes(ListRoutesRequest) -> ListRoutesResponse |s, _r| ["routes".into()] all::<v1::ConnectionRoute>(s);
-        list_devices(ListDevicesRequest) -> ListDevicesResponse |s, _r| ["devices".into()] all::<v1::Device>(s);
-        list_leases(ListLeasesRequest) -> ListLeasesResponse |s, r| [format!("leases:{}", opt(&r.resource_key))] {
-            by::<v1::Lease>(s, |lease| r.resource_key.as_ref().is_none_or(|key| &lease.resource_key == key))
+        list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["environments".into()] all::<v1::Environment>(s);
+        list_routes(ListRoutesRequest) -> ListRoutesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["routes".into()] all::<v1::ConnectionRoute>(s);
+        list_devices(ListDevicesRequest) -> ListDevicesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["devices".into()] all::<v1::Device>(s);
+        list_leases(ListLeasesRequest) -> ListLeasesResponse |s, r, actor| (ReadScope::Leases { resource_key: r.resource_key.clone() }) [format!("leases:{}", opt(&r.resource_key))] {
+            by::<v1::Lease>(s, |lease| {
+                r.resource_key.as_ref().is_none_or(|key| &lease.resource_key == key)
+                    && authz::agent_can_see_lease_holder(s, actor, &lease.holder_id)
+            })
         };
-        list_waiters(ListWaitersRequest) -> ListWaitersResponse |s, r| [format!("waiters:{}", opt(&r.resource_key))] {
+        list_waiters(ListWaitersRequest) -> ListWaitersResponse |s, r, actor| (ReadScope::Leases { resource_key: r.resource_key.clone() }) [format!("waiters:{}", opt(&r.resource_key))] {
             sorted(s.rows::<v1::Waiter>().values()
-                .filter(|waiter| r.resource_key.as_ref().is_none_or(|key| &waiter.resource_key == key))
+                .filter(|waiter| {
+                    r.resource_key.as_ref().is_none_or(|key| &waiter.resource_key == key)
+                        && authz::agent_can_see_lease_holder(s, actor, &waiter.holder_id)
+                })
                 .map(|waiter| (format!("{}/{:012}", waiter.resource_key, waiter.position), waiter))
                 .collect())
         };
-        list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse |s, r| [format!("host_receipts:{}", opt(&r.origin_environment_id))] {
+        list_host_receipts(ListHostReceiptsRequest) -> ListHostReceiptsResponse |s, r, _actor| (ReadScope::HostAdmin) [format!("host_receipts:{}", opt(&r.origin_environment_id))] {
             by::<v1::HostReceipt>(s, |receipt| r.origin_environment_id.as_ref().is_none_or(|origin| &receipt.origin_environment_id == origin))
         };
-        list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse |s, _r| ["handoffs".into()] all::<v1::Handoff>(s);
+        list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["handoffs".into()] all::<v1::Handoff>(s);
     }
     owned {}
-    custom {}
+    custom {
+        async fn declare_resource(&self, request: Request<v1::DeclareResourceRequest>) -> Result<Response<v1::Receipt>, Status> {
+            let _ = self.authenticate(&request).await?;
+            Err(Status::unimplemented("DeclareResource not yet implemented"))
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -566,7 +720,7 @@ impl SearchService for AkortService {
         &self,
         request: Request<v1::SearchRequest>,
     ) -> Result<Response<v1::SearchResponse>, Status> {
-        let _actor = self.authenticate(&request)?;
+        let actor = self.authenticate(&request).await?;
         let request = request.into_inner();
         let kinds = request
             .kinds
@@ -578,16 +732,28 @@ impl SearchService for AkortService {
             .collect::<Result<Vec<_>, _>>()?;
         let cut = self.daemon.cut();
         let env = cut.env.clone();
-        let (rows, page) = self.daemon.read(|s| {
-            let hits = mission::search(s, &env, &request.query, &kinds);
-            let rows = hits.iter().map(|(key, hit)| (key.clone(), hit)).collect();
-            paging::page(
-                &cut,
-                request.window.as_ref(),
-                &format!("search:{}:{:?}", request.query, request.kinds),
-                rows,
-            )
-        })?;
+        let scope = ReadScope::Search {
+            mission_id: window_target(&request.window).mission_id,
+        };
+        let cut_for_read = cut.clone();
+        let actor_for_read = actor.clone();
+        let (rows, page) = self
+            .daemon
+            .read_authorized(&actor, scope, move |s| {
+                let hits = mission::search(s, &env, &request.query, &kinds);
+                let rows = hits
+                    .iter()
+                    .filter(|(_, hit)| authz::agent_can_see_search_hit(s, &actor_for_read, hit))
+                    .map(|(key, hit)| (key.clone(), hit))
+                    .collect();
+                paging::page(
+                    &cut_for_read,
+                    request.window.as_ref(),
+                    &format!("search:{}:{:?}", request.query, request.kinds),
+                    rows,
+                )
+            })
+            .await??;
         Ok(Response::new(v1::SearchResponse {
             rows,
             page: Some(page),
@@ -604,7 +770,12 @@ impl EventStreamService for AkortService {
         &self,
         request: Request<tonic::Streaming<v1::ClientFrame>>,
     ) -> Result<Response<Self::SyncEventsStream>, Status> {
-        let actor = self.authenticate(&request)?;
+        let actor = self.authenticate(&request).await?;
+        if matches!(actor.kind, ActorKind::Agent { .. }) {
+            return Err(Status::permission_denied(
+                "agents may not subscribe to raw SyncEvents",
+            ));
+        }
         let mut response = Response::new(stream::sync_events(
             self.daemon.clone(),
             actor,
@@ -622,13 +793,16 @@ impl EventStreamService for AkortService {
 }
 
 impl AkortDaemon {
-    /// `TreeService.ResumeAll`: durable attempt keyed by `(recovery_id, idempotency_key)`; returns the
-    /// first page of its immutable outcomes.
     pub async fn resume_all(
         &self,
         actor: &Actor,
         request: v1::ResumeAllRequest,
     ) -> Result<v1::ResumeAllResponse, Status> {
+        if matches!(actor.kind, ActorKind::Agent { .. }) {
+            return Err(Status::permission_denied(
+                "agent actors may not invoke ResumeAll",
+            ));
+        }
         if self.is_device_revoked(&actor.device) {
             return Err(Status::permission_denied("device revoked"));
         }
@@ -648,18 +822,24 @@ impl AkortDaemon {
                 }
             })?;
         drop(outcomes);
-        self.list_recovery_outcomes(v1::ListRecoveryOutcomesRequest {
-            recovery_id: request.recovery_id,
-            idempotency_key: request.idempotency_key,
-            page: None,
-        })
+        self.list_recovery_outcomes(
+            actor,
+            v1::ListRecoveryOutcomesRequest {
+                recovery_id: request.recovery_id,
+                idempotency_key: request.idempotency_key,
+                page: None,
+            },
+        )
         .await
     }
 
     pub async fn list_recovery_outcomes(
         &self,
+        actor: &Actor,
         request: v1::ListRecoveryOutcomesRequest,
     ) -> Result<v1::ResumeAllResponse, Status> {
+        self.read_authorized(actor, ReadScope::HostAdmin, |_| ())
+            .await?;
         let recovery_id = request.recovery_id.clone();
         let key = request.idempotency_key.clone();
         let (outcomes, remaining) = self
@@ -714,4 +894,231 @@ pub async fn serve_with_shutdown(
     }
     served?;
     Ok(())
+}
+
+#[cfg(unix)]
+pub async fn bind_uds(
+    socket_path: &std::path::Path,
+) -> Result<tokio::net::UnixListener, crate::DaemonError> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    if let Some(parent) = socket_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_socket() {
+                match std::os::unix::net::UnixStream::connect(socket_path) {
+                    Ok(_) => {
+                        return Err(crate::DaemonError::Invalid(format!(
+                            "unix socket {} is already active",
+                            socket_path.display()
+                        )));
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        std::fs::remove_file(socket_path)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            } else {
+                return Err(crate::DaemonError::Invalid(format!(
+                    "refusing to unlink non-socket path {}",
+                    socket_path.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let listener = tokio::net::UnixListener::bind(socket_path)?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+#[cfg(unix)]
+pub async fn serve_unix_listener_with_shutdown(
+    listener: tokio::net::UnixListener,
+    daemon: Arc<AkortDaemon>,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<(), crate::DaemonError> {
+    let scoped_worker = daemon.try_spawn_configured_outbox_worker();
+    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    let served = crate::router(daemon)
+        .serve_with_incoming_shutdown(incoming, shutdown)
+        .await;
+    if let Some((stop_tx, handle)) = scoped_worker {
+        stop_tx.send_replace(true);
+        let _ = handle.await;
+    }
+    served?;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub async fn serve_uds_with_shutdown(
+    socket_path: impl AsRef<std::path::Path>,
+    daemon: Arc<AkortDaemon>,
+    shutdown: impl std::future::Future<Output = ()> + Send,
+) -> Result<(), crate::DaemonError> {
+    let socket_path = socket_path.as_ref().to_path_buf();
+    let listener = bind_uds(&socket_path).await?;
+    let served = serve_unix_listener_with_shutdown(listener, daemon, shutdown).await;
+    let _ = std::fs::remove_file(&socket_path);
+    served
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+
+    use hyper_util::rt::TokioIo;
+    use tonic::metadata::MetadataValue;
+
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::daemon::{DaemonConfig, UNIX_SOCKET_FILE};
+    use crate::fixture::{at, ids};
+
+    #[tokio::test]
+    async fn uds_channel_enforces_0600_session_token_and_agent_scoping() {
+        let base = if std::env::temp_dir().as_os_str().len() > 50 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let suffix = &uuid::Uuid::now_v7().simple().to_string()[..12];
+        let dir = base.join(format!("akort-uds-{suffix}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open daemon");
+        let socket_path: PathBuf = dir.join(UNIX_SOCKET_FILE);
+        let listener = bind_uds(&socket_path).await.expect("bind uds");
+        let mode = std::fs::metadata(&socket_path)
+            .expect("sock metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_daemon = daemon.clone();
+        let server_task = tokio::spawn(async move {
+            serve_unix_listener_with_shutdown(listener, server_daemon, async move {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+
+        let connect_path = socket_path.clone();
+        let channel = tonic::transport::Endpoint::try_from("http://[::]:50051")
+            .expect("endpoint")
+            .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+                let path = connect_path.clone();
+                async move {
+                    let stream = tokio::net::UnixStream::connect(path).await?;
+                    Ok::<_, std::io::Error>(TokioIo::new(stream))
+                }
+            }))
+            .await
+            .expect("connect uds");
+
+        let mut missions = v1::mission_service_client::MissionServiceClient::new(channel.clone());
+        let mut plan = v1::plan_service_client::PlanServiceClient::new(channel.clone());
+        let mut events =
+            v1::event_stream_service_client::EventStreamServiceClient::new(channel.clone());
+
+        let unauth = missions
+            .list_missions(v1::ListMissionsRequest::default())
+            .await
+            .expect_err("unauthenticated UDS call must fail");
+        assert_eq!(unauth.code(), tonic::Code::Unauthenticated);
+
+        let mut authed_req = tonic::Request::new(v1::ListMissionsRequest::default());
+        authed_req.metadata_mut().insert(
+            CREDENTIAL_HEADER,
+            MetadataValue::try_from(daemon.owner_session_token()).expect("metadata"),
+        );
+        let list = missions
+            .list_missions(authed_req)
+            .await
+            .expect("authenticated owner UDS call succeeds")
+            .into_inner();
+        assert!(!list.rows.is_empty());
+
+        let bearer = "akort-agent:tok-uds-w1:0123456789abcdef0123456789abcdef";
+        let digest = authz::token_digest_hex(bearer);
+        daemon
+            .host(move |tx| {
+                tx.sql
+                    .execute(
+                        "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked)
+                         VALUES ('tok-uds-w1', 'agent-w001', 'implementer', ?1, 1, 1, ?2, 0)",
+                        rusqlite::params![ids::MISSION_LIVE, digest],
+                    )
+                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("insert");
+
+        let mut agent_missions_req = tonic::Request::new(v1::ListMissionsRequest::default());
+        agent_missions_req.metadata_mut().insert(
+            CREDENTIAL_HEADER,
+            MetadataValue::try_from(bearer).expect("metadata"),
+        );
+        assert_eq!(
+            missions
+                .list_missions(agent_missions_req)
+                .await
+                .expect_err("agent denied HostAdmin ListMissions over UDS")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let mut agent_nodes_req = tonic::Request::new(v1::ListNodesRequest::default());
+        agent_nodes_req.metadata_mut().insert(
+            CREDENTIAL_HEADER,
+            MetadataValue::try_from(bearer).expect("metadata"),
+        );
+        let nodes = plan
+            .list_nodes(agent_nodes_req)
+            .await
+            .expect("agent allowed Plan ListNodes over UDS")
+            .into_inner();
+        assert!(!nodes.rows.is_empty());
+
+        let (_tx, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
+        let mut agent_stream_req =
+            tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(rx));
+        agent_stream_req.metadata_mut().insert(
+            CREDENTIAL_HEADER,
+            MetadataValue::try_from(bearer).expect("metadata"),
+        );
+        assert_eq!(
+            events
+                .sync_events(agent_stream_req)
+                .await
+                .expect_err("agent denied raw SyncEvents")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let _ = stop_tx.send(());
+        server_task
+            .await
+            .expect("join server")
+            .expect("server exit ok");
+        let _ = std::fs::remove_file(&socket_path);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

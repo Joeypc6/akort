@@ -42,6 +42,20 @@ chrono = { version = "0.4", features = ["serde"] }
 parking_lot = "0.12"
 smallvec = "1.16"
 
+sha2 = "0.11"
+subtle = "2.6"
+rand = "0.9"
+hex = "0.4"
+base64 = "0.22"
+axum = "0.8"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "http1", "http2"] }
+http = "1"
+http-body-util = "0.1"
+tower = "0.5"
+bytes = "1"
+zeroize = { version = "1.9", features = ["derive"] }
+
 uniffi = "0.33.0"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland", "x11"] }

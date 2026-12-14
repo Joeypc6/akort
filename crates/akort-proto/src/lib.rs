@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use prost_types::Timestamp;
 use uuid::Uuid;
 
-/// Encoded `google.protobuf.FileDescriptorSet` covering all nine `akort/v1` files.
+/// Encoded `google.protobuf.FileDescriptorSet` covering all ten `akort/v1` files.
 pub const FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/akort_v1_descriptor.bin"));
 

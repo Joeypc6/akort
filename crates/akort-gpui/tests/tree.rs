@@ -1061,7 +1061,7 @@ async fn mission_switch_syncs_tree_queue_and_transcript_interests() {
         DeviceScope {
             environment_id: ENV_LOCAL.to_owned(),
             principal_id: "owner-test".to_owned(),
-            device_id: "device-tree-test".to_owned(),
+            device_id: "desktop-local".to_owned(),
         },
     );
     let initial = bootstrap_store(&store).await.expect("store bootstraps");

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use akort_client::shadow::atlas::*;
 use akort_client::{
-    AppliedCursor, BackendMode, DeviceScope, DeviceStorage, LocalBatch, PendingIntent,
-    ScenarioInput, connect,
+    AppliedCursor, BackendMode, DeviceScope, DeviceStorage, GrpcAuth, LocalBatch, PendingIntent,
+    ScenarioInput, connect_with_auth,
 };
 use akort_mobile_ffi::{
     MobileAccountDrainPolicy, MobileAccountLifecycleStatus, MobileApprovalDecision,
@@ -51,7 +51,12 @@ fn scope() -> DeviceScope {
 fn offline_queue_persists_across_session_recreation_with_single_idempotent_delivery() {
     let dir = TempDir::new();
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let connected = rt.block_on(connect(BackendMode::Shadow)).unwrap();
+    let connected = rt
+        .block_on(connect_with_auth(
+            BackendMode::Shadow,
+            Some(GrpcAuth::new("principal-mobile", "device-outbox-test", "")),
+        ))
+        .unwrap();
     let controls = connected.shadow.clone().unwrap();
 
     let storage1 = Arc::new(MobileDeviceStorage::file_backed(dir.path()).unwrap());
@@ -130,7 +135,12 @@ fn offline_queue_persists_across_session_recreation_with_single_idempotent_deliv
 #[test]
 fn offline_approvals_steers_and_unsafe_mutations_are_explicitly_rejected() {
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let connected = rt.block_on(connect(BackendMode::Shadow)).unwrap();
+    let connected = rt
+        .block_on(connect_with_auth(
+            BackendMode::Shadow,
+            Some(GrpcAuth::new("principal-mobile", "device-outbox-test", "")),
+        ))
+        .unwrap();
     let session = MobileSession::from_connected(
         connected,
         scope(),

@@ -21,6 +21,7 @@ service RoutingService {
   rpc ListRouteHistory(ListRouteHistoryRequest) returns (ListRouteHistoryResponse);
   rpc ListRoles(ListRolesRequest) returns (ListRolesResponse);
   rpc ListMcpServers(ListMcpServersRequest) returns (ListMcpServersResponse);
+  rpc GetMissionRoiSummary(Target) returns (MissionRoiSummary);
 
   rpc RegisterHarness(RegisterHarnessRequest) returns (Receipt);
   rpc DiscoverModels(DiscoverModelsRequest) returns (Receipt);
@@ -184,6 +185,42 @@ message UsageSample {
   uint64 cached_tokens = 8;
   optional uint64 cost_micros = 9;
   google.protobuf.Timestamp occurred_at = 10;
+  uint64 cache_write_5m_tokens = 11;
+  uint64 cache_write_1h_tokens = 12;
+  uint64 reasoning_tokens = 13;
+  optional uint64 context_window_tokens = 14;
+  bool long_context_tier_hit = 15;
+  bool compaction_occurred = 16;
+  string role_key = 17;
+  bool is_coordinator = 18;
+  optional uint64 root_model_cost_micros = 19;
+}
+
+message StratifiedApprovalBucket {
+  string bucket_key = 1;
+  uint64 planned_sample_count = 2;
+  uint64 planned_first_pass_approves = 3;
+  uint64 adhoc_sample_count = 4;
+  uint64 adhoc_first_pass_approves = 5;
+}
+
+message MissionRoiSummary {
+  Target target = 1;
+  uint64 observed_cost_micros = 2;
+  uint64 coordinator_cost_micros = 3;
+  int64 routing_savings_micros = 4;
+  int64 context_counterfactual_low_micros = 5;
+  int64 context_counterfactual_mid_micros = 6;
+  int64 context_counterfactual_high_micros = 7;
+  uint64 compactions_observed = 8;
+  uint64 compactions_avoided_200k = 9;
+  uint64 spec_catches = 10;
+  uint64 spec_spend_micros = 11;
+  optional uint64 repo_median_fix_round_micros = 12;
+  uint64 repo_fix_round_sample_count = 13;
+  optional double paired_delta_review_savings_pct = 14;
+  uint64 file_lock_conflicts_prevented = 15;
+  repeated StratifiedApprovalBucket stratified_first_pass_approve = 16;
 }
 
 message Capability {

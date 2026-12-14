@@ -55,6 +55,7 @@ fn grant(tx: &mut Tx, key: &str, holder: &str, slots: u32) -> v1::Lease {
         holder_id: holder.to_owned(),
         fence,
         acquired_at: Some(ts(tx.now)),
+        revoking: false,
     };
     tx.put(lease.clone());
     lease

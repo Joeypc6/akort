@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use akort_client::{
-    AkortStore, BackendMode, Collection, ConnectedClient, ConnectionState, DeviceScope,
-    InterestSpec, ShadowControls, connect as connect_client, v1,
+    AkortStore, BackendMode, Collection, ConnectedClient, ConnectionState, DeviceScope, GrpcAuth,
+    InterestSpec, ShadowControls, connect as connect_client, connect_with_auth, v1,
 };
 use parking_lot::Mutex;
 use tokio::runtime::{Builder, Runtime};
@@ -83,9 +83,17 @@ impl MobileSession {
         };
         let runtime = build_runtime()?;
         let backend_mode: BackendMode = mode.into();
-        let connected = runtime
-            .block_on(connect_client(backend_mode))
-            .map_err(MobileError::from)?;
+        let connected = match &backend_mode {
+            BackendMode::Shadow => runtime
+                .block_on(connect_with_auth(
+                    backend_mode,
+                    Some(GrpcAuth::new(&scope.principal_id, &scope.device_id, "")),
+                ))
+                .map_err(MobileError::from)?,
+            _ => runtime
+                .block_on(connect_client(backend_mode))
+                .map_err(MobileError::from)?,
+        };
         Self::init_with_runtime(runtime, connected, scope, storage, DEFAULT_MAX_ROWS)
     }
 

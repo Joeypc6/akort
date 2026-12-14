@@ -123,6 +123,13 @@ tables! {
     processes: v1::OwnedProcess => "processes", |v| ref_id(&v.r#ref);
     recovery_batches: v1::RecoveryBatch => "recovery_batches", |v| v.recovery_id.clone(), change RecoveryBatch;
     recovery_leads: v1::RecoveryLeadEntry => "recovery_leads", |v| format!("{}/{}", v.recovery_id, v.lead_id), change RecoveryLead;
+    stages: v1::Stage => "stages", |v| ref_id(&v.r#ref);
+    stage_checks: v1::StageCheck => "stage_checks", |v| ref_id(&v.r#ref);
+    artifacts: v1::Artifact => "artifacts", |v| ref_id(&v.r#ref);
+    chunks: v1::Chunk => "chunks", |v| ref_id(&v.r#ref);
+    watcher_runs: v1::WatcherRun => "watcher_runs", |v| ref_id(&v.r#ref);
+    contracts: v1::Contract => "contracts", |v| ref_id(&v.r#ref);
+    log_chunks: v1::LogChunk => "log_chunks", |v| ref_id(&v.r#ref);
 }
 
 fn default_turn_generation() -> u64 {
@@ -139,6 +146,8 @@ pub struct PendingRouteSwitch {
     pub command_id: String,
     #[serde(default)]
     pub actor: String,
+    #[serde(default)]
+    pub device_id: String,
     #[serde(default)]
     pub target_bytes: Vec<u8>,
 }
@@ -188,6 +197,24 @@ pub struct Attestation {
     pub head_sha: String,
     pub baseline_id: String,
     pub passed: Option<bool>,
+    #[serde(default)]
+    pub attempt_id: String,
+    #[serde(default)]
+    pub repo_id: String,
+    #[serde(default)]
+    pub evidence_revision: u64,
+    #[serde(default)]
+    pub scope_grant_version: u64,
+    #[serde(default)]
+    pub policy_hash: String,
+    #[serde(default)]
+    pub commands_hash: String,
+    #[serde(default)]
+    pub owner_epoch: u64,
+    #[serde(default)]
+    pub claim_generation: u64,
+    #[serde(default)]
+    pub artifact_ref: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +224,8 @@ pub struct NodeMeta {
     #[serde(default)]
     pub running: bool,
     pub repo_id: String,
+    #[serde(default)]
+    pub ownership_version: u64,
     pub attestation: Option<Attestation>,
 }
 
@@ -268,6 +297,17 @@ pub struct InternalState {
     /// Claimed agent outbox intents fenced as uncertain after recovery reconciliation.
     #[serde(default)]
     pub uncertain_outbox_intents: BTreeMap<String, String>,
+    #[serde(default)]
+    pub removed_watcher_missions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub removed_watcher_targets: BTreeMap<String, RemovedWatcherTarget>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovedWatcherTarget {
+    pub root_id: String,
+    #[serde(default)]
+    pub rule_id: String,
 }
 
 /// A destination's acceptance of one preparation of a handoff; a re-prepare needs a fresh one.

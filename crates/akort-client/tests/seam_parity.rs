@@ -10,8 +10,8 @@ use std::sync::Arc;
 use akort_client::shadow::atlas::*;
 use akort_client::{
     AkortClient, AkortStore, BackendMode, ClientError, Collection, Command, ConnectionState,
-    DelegationEfficiency, InterestPhase, InterestSpec, QueueEdit, ScenarioInput, ShadowControls,
-    StoreSnapshot, connect, v1,
+    DelegationEfficiency, GrpcAuth, InterestPhase, InterestSpec, QueueEdit, ScenarioInput,
+    ShadowControls, StoreSnapshot, connect, connect_with_auth, v1,
 };
 use akort_daemon::clock::{Clock, ManualClock};
 use akort_daemon::{AkortDaemon, DaemonConfig, DaemonError};
@@ -177,7 +177,14 @@ async fn backend(kind: Kind) -> Backend {
         None => BackendMode::Shadow,
         Some(live) => BackendMode::parse(&live.endpoint).expect("grpc flag"),
     };
-    let connected = connect(mode).await.expect("connect");
+    let auth = match &live_daemon {
+        None => Some(GrpcAuth::owner(common::DEVICE, "")),
+        Some(live) => Some(GrpcAuth::owner(
+            common::DEVICE,
+            live.daemon.owner_session_token(),
+        )),
+    };
+    let connected = connect_with_auth(mode, auth).await.expect("connect");
     let driver = match live_daemon {
         None => Driver::Shadow(connected.shadow.clone().expect("shadow controls")),
         Some(live) => {
@@ -869,6 +876,7 @@ async fn queue_and_replay(b: Backend) -> QueueReplay {
                 filter: String::new(),
                 after_cursor: None,
                 stream_epoch: None,
+                read_proof: None,
             })),
         })
         .await
@@ -1556,6 +1564,7 @@ async fn store_compact_plan_stages_selections_over_the_inline_limit() {
                         running: false,
                         repo_id: "atlas-app".into(),
                         attestation: None,
+                        ownership_version: 0,
                     },
                 );
                 tx.put(v1::PlanNode {
@@ -3986,7 +3995,7 @@ async fn lookup_receipt_by_id(b: &Backend, id: &str) -> v1::Receipt {
         .client
         .get_receipt(v1::ReceiptQuery {
             environment_id: ENV_LOCAL.into(),
-            device_id: String::new(),
+            device_id: common::DEVICE.into(),
             client_request_id: id.into(),
         })
         .await
@@ -5245,4 +5254,131 @@ async fn connect_account_unverified_health_and_admission_parity() {
         seen.explicit_route,
         (v1::ReceiptPhase::Completed, "codex-unverified".to_owned())
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn grpc_transport_and_store_reload_rotated_session_token_after_daemon_restart() {
+    let short_id = &uuid::Uuid::now_v7().simple().to_string()[..12];
+    let dir = std::path::PathBuf::from("/tmp").join(format!("akort-tr-{short_id}"));
+    std::fs::create_dir_all(&dir).expect("create state dir");
+    let socket_path = dir.join("akortd.sock");
+    let clock = Arc::new(ManualClock::new(epoch_time()));
+
+    // Boot #1: run daemon + UDS server on its own runtime so dropping it simulates an actual
+    // akortd process exit (closing all accepted UDS HTTP/2 connections cleanly).
+    let rt1 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("build rt1");
+    let daemon1 = AkortDaemon::open(
+        DaemonConfig::new(&dir)
+            .with_clock(clock.clone())
+            .with_atlas_seed()
+            .with_trusted_local_device(Some("desktop-local".to_owned()))
+            .with_agent_runner(Arc::new(TestExecutionAdapter::default())),
+    )
+    .expect("open daemon 1");
+    let token1 = daemon1.owner_session_token().to_owned();
+    let (ready1_tx, ready1_rx) = oneshot::channel::<()>();
+    let (stop1, stopped1) = oneshot::channel::<()>();
+    let sock1 = socket_path.clone();
+    let d1 = daemon1.clone();
+    let _server1 = rt1.spawn(async move {
+        let listener1 = akort_daemon::server::bind_uds(&sock1)
+            .await
+            .expect("bind uds 1");
+        let _ = ready1_tx.send(());
+        let _ = akort_daemon::server::serve_unix_listener_with_shutdown(listener1, d1, async {
+            let _ = stopped1.await;
+        })
+        .await;
+    });
+    within(ready1_rx).await.expect("boot 1 ready");
+
+    let connected = connect(BackendMode::local_unix(&dir))
+        .await
+        .expect("connect over UDS with sibling session.token");
+    let envs1 = connected
+        .client
+        .list_environments(v1::ListEnvironmentsRequest::default())
+        .await
+        .expect("initial unary RPC succeeds");
+    assert!(!envs1.rows.is_empty());
+
+    let store = AkortStore::new(
+        connected.client.clone(),
+        akort_client::DeviceScope {
+            environment_id: ENV_LOCAL.to_owned(),
+            principal_id: "owner".to_owned(),
+            device_id: "desktop-local".to_owned(),
+        },
+    );
+    store.open_environment_interest();
+    store.start();
+    until(&store, |s| {
+        s.connection == ConnectionState::Live && live(s, "environment")
+    })
+    .await;
+
+    // Stop boot #1 (shut down its runtime on a blocking thread to close all UDS sockets immediately).
+    let _ = stop1.send(());
+    tokio::task::spawn_blocking(move || {
+        rt1.shutdown_timeout(std::time::Duration::from_millis(50));
+        daemon1.shutdown();
+    })
+    .await
+    .expect("shutdown boot 1");
+    let _ = std::fs::remove_file(&socket_path);
+    until(&store, |s| s.connection != ConnectionState::Live).await;
+
+    // Boot #2 on the SAME $STATE_DIR: rotates $STATE_DIR/session.token.
+    let daemon2 = AkortDaemon::open(
+        DaemonConfig::new(&dir)
+            .with_clock(clock)
+            .with_atlas_seed()
+            .with_trusted_local_device(Some("desktop-local".to_owned()))
+            .with_agent_runner(Arc::new(TestExecutionAdapter::default())),
+    )
+    .expect("open daemon 2");
+    let token2 = daemon2.owner_session_token().to_owned();
+    assert_ne!(token1, token2, "restart must rotate session.token");
+
+    let listener2 = akort_daemon::server::bind_uds(&socket_path)
+        .await
+        .expect("bind uds 2");
+    let (stop2, stopped2) = oneshot::channel::<()>();
+    let d2 = daemon2.clone();
+    let server2 = tokio::spawn(akort_daemon::server::serve_unix_listener_with_shutdown(
+        listener2,
+        d2,
+        async {
+            let _ = stopped2.await;
+        },
+    ));
+
+    // 1. Unary RPC on the existing GrpcTransport reloads the rotated token on Unauthenticated and succeeds.
+    let envs2 = connected
+        .client
+        .list_environments(v1::ListEnvironmentsRequest::default())
+        .await
+        .expect("unary RPC after daemon restart reloads rotated session.token");
+    assert!(!envs2.rows.is_empty());
+
+    // 2. AkortStore reconnects its SyncEvents stream with the rotated token and returns to Live.
+    store.reconnect_now();
+    until(&store, |s| {
+        s.connection == ConnectionState::Live && live(s, "environment")
+    })
+    .await;
+
+    store.close();
+    let _ = stop2.send(());
+    daemon2.shutdown();
+    within(server2)
+        .await
+        .expect("server 2 join")
+        .expect("server 2 clean shutdown");
+    let _ = std::fs::remove_dir_all(&dir);
 }

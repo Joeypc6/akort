@@ -3,21 +3,55 @@ use std::path::PathBuf;
 use akort_client::BackendMode;
 use akort_gpui::session::VIEW_STEMS;
 
-pub const USAGE: &str = "usage: akort-desktop [--backend shadow|grpc://host:port] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
+pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://host:port] [--token-file <path>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub backend: BackendMode,
+    pub token_file: Option<PathBuf>,
     pub dev: bool,
     pub size: (u32, u32),
     pub view: Option<String>,
     pub screenshot: Option<PathBuf>,
 }
 
+/// Resolves the default local daemon state directory: `$AKORT_STATE_DIR`, else `$XDG_STATE_HOME/akort`, else `$HOME/.local/state/akort`.
+pub fn default_state_dir() -> PathBuf {
+    resolve_state_dir(|key| std::env::var(key).ok())
+}
+
+fn resolve_state_dir(get_env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(dir) = get_env("AKORT_STATE_DIR").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = get_env("XDG_STATE_HOME").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(xdg).join("akort");
+    }
+    if let Some(home) = get_env("HOME").filter(|s| !s.trim().is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("akort");
+    }
+    std::env::temp_dir().join("akort")
+}
+
+fn default_backend() -> BackendMode {
+    #[cfg(unix)]
+    {
+        BackendMode::local_unix(&default_state_dir())
+    }
+    #[cfg(not(unix))]
+    {
+        BackendMode::Shadow
+    }
+}
+
 /// Rejects malformed endpoints, unknown names and incompatible capture inputs.
 pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
-        backend: BackendMode::Shadow,
+        backend: default_backend(),
+        token_file: None,
         dev: false,
         size: (1440, 900),
         view: None,
@@ -30,6 +64,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 parsed.backend =
                     BackendMode::parse(&value("--backend")?).map_err(|e| e.to_string())?;
             }
+            "--token-file" => parsed.token_file = Some(PathBuf::from(value("--token-file")?)),
             "--dev" => parsed.dev = true,
             "--size" => parsed.size = parse_size(&value("--size")?)?,
             "--view" => {
@@ -75,11 +110,66 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_shadow_prod_1440x900() {
+    fn defaults_are_local_unix_prod_1440x900() {
         let a = args(&[]).unwrap();
+        #[cfg(unix)]
+        assert_eq!(a.backend, BackendMode::local_unix(&default_state_dir()));
+        #[cfg(not(unix))]
         assert_eq!(a.backend, BackendMode::Shadow);
+        assert_eq!(a.token_file, None);
         assert!(!a.dev);
         assert_eq!(a.size, (1440, 900));
+    }
+
+    #[test]
+    fn explicit_shadow_backend_is_opt_in() {
+        let a = args(&["--backend", "shadow"]).unwrap();
+        assert_eq!(a.backend, BackendMode::Shadow);
+    }
+
+    #[test]
+    fn state_dir_precedence_prefers_akort_then_xdg_then_home() {
+        let from_akort = resolve_state_dir(|k| match k {
+            "AKORT_STATE_DIR" => Some("/custom/akort".to_owned()),
+            "XDG_STATE_HOME" => Some("/xdg/state".to_owned()),
+            "HOME" => Some("/home/alice".to_owned()),
+            _ => None,
+        });
+        assert_eq!(from_akort, PathBuf::from("/custom/akort"));
+
+        let from_xdg = resolve_state_dir(|k| match k {
+            "XDG_STATE_HOME" => Some("/xdg/state".to_owned()),
+            "HOME" => Some("/home/alice".to_owned()),
+            _ => None,
+        });
+        assert_eq!(from_xdg, PathBuf::from("/xdg/state/akort"));
+
+        let from_home = resolve_state_dir(|k| match k {
+            "HOME" => Some("/home/alice".to_owned()),
+            _ => None,
+        });
+        assert_eq!(from_home, PathBuf::from("/home/alice/.local/state/akort"));
+    }
+
+    #[test]
+    fn unix_backend_and_token_file_parse() {
+        let a = args(&[
+            "--backend",
+            "unix:///var/run/akort/akortd.sock",
+            "--token-file",
+            "/var/run/akort/session.token",
+        ])
+        .unwrap();
+        assert_eq!(
+            a.backend,
+            BackendMode::Unix {
+                path: PathBuf::from("/var/run/akort/akortd.sock"),
+            }
+        );
+        assert_eq!(
+            a.token_file,
+            Some(PathBuf::from("/var/run/akort/session.token"))
+        );
     }
 
     #[test]
@@ -127,6 +217,8 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         assert!(args(&["--backend", "http://x"]).is_err());
+        assert!(args(&["--backend", "unix://"]).is_err());
+        assert!(args(&["--backend", "unix://@abstract"]).is_err());
         assert!(args(&["--mode", "guided"]).is_err());
         assert!(args(&["--mode", "dense"]).is_err());
         assert!(args(&["--size", "1440"]).is_err());

@@ -1,6 +1,4 @@
-//! `AkortDaemon`: the single service object every transport handler, agent and Root watcher calls.
-
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
@@ -8,13 +6,22 @@ use akort_proto::v1;
 use prost::Message;
 use tokio::sync::{Notify, watch};
 use tonic::Status;
+use zeroize::Zeroizing;
 
+use crate::authz::{self, ActorKind, CommandAction, ReadScope};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{DaemonError, unsupported};
 use crate::paging::ReadCut;
 use crate::state::DaemonState;
 use crate::storage::{self, CommandEnvelope, Decision, OpenOptions, Store, Tx};
 use crate::{fixture, harness, mission, plan_engine, process, remote, scheduler, staging};
+
+pub const SESSION_TOKEN_FILE: &str = "session.token";
+pub const LOCK_FILE: &str = "akortd.lock";
+pub const UNIX_SOCKET_FILE: &str = "akortd.sock";
+pub const DEFAULT_RAM_HIGH_WATERMARK_PCT: u32 = 75;
+pub const DEFAULT_RAM_LOW_WATERMARK_PCT: u32 = 65;
+pub const DEFAULT_IDLE_HIBERNATE_SECS: u64 = 600;
 
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
@@ -23,9 +30,13 @@ pub struct DaemonConfig {
     pub seed_atlas: bool,
     pub clock: Arc<dyn Clock>,
     pub trusted_local_device: Option<String>,
-    /// Explicit opt-in to serve plaintext gRPC on a non-loopback address (credentials cross the wire unencrypted).
+    pub owner_session_token: Option<String>,
+    pub allow_uncontained_local_workers: bool,
+    pub ram_high_watermark_pct: u32,
+    pub ram_low_watermark_pct: u32,
+    pub idle_hibernate_secs: u64,
+    #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     pub allow_insecure_plaintext_remote: bool,
-    /// Optional runtime runner wired to drain agent outbox intents (`Steer`, `RestartAgent`).
     pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
 }
 
@@ -38,6 +49,12 @@ impl DaemonConfig {
             seed_atlas: false,
             clock: Arc::new(SystemClock),
             trusted_local_device: Some("desktop-local".to_owned()),
+            owner_session_token: None,
+            allow_uncontained_local_workers: false,
+            ram_high_watermark_pct: DEFAULT_RAM_HIGH_WATERMARK_PCT,
+            ram_low_watermark_pct: DEFAULT_RAM_LOW_WATERMARK_PCT,
+            idle_hibernate_secs: DEFAULT_IDLE_HIBERNATE_SECS,
+            #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: false,
             agent_runner: None,
         }
@@ -53,6 +70,28 @@ impl DaemonConfig {
         self
     }
 
+    pub fn with_owner_session_token(mut self, token: impl Into<String>) -> Self {
+        self.owner_session_token = Some(token.into());
+        self
+    }
+
+    pub fn with_allow_uncontained_local_workers(mut self, allow: bool) -> Self {
+        self.allow_uncontained_local_workers = allow;
+        self
+    }
+
+    pub fn with_ram_watermarks(mut self, high_pct: u32, low_pct: u32) -> Self {
+        self.ram_high_watermark_pct = high_pct;
+        self.ram_low_watermark_pct = low_pct;
+        self
+    }
+
+    pub fn with_idle_hibernate_secs(mut self, secs: u64) -> Self {
+        self.idle_hibernate_secs = secs;
+        self
+    }
+
+    #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     pub fn with_insecure_plaintext_remote(mut self, allow: bool) -> Self {
         self.allow_insecure_plaintext_remote = allow;
         self
@@ -69,7 +108,6 @@ impl DaemonConfig {
         self
     }
 
-    /// Seeds the deterministic Atlas fixture once; defaults identity to the fixture's Local host.
     pub fn with_atlas_seed(mut self) -> Self {
         self.seed_atlas = true;
         if self.environment_id.is_none() {
@@ -79,23 +117,80 @@ impl DaemonConfig {
     }
 }
 
-/// Authenticated principal and device for one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerTransport {
+    UnixSocket,
+    LoopbackTcp,
+    RemoteTcp,
+    InProcess,
+}
+
+impl PeerTransport {
+    pub const fn is_local(self) -> bool {
+        matches!(self, Self::UnixSocket | Self::LoopbackTcp | Self::InProcess)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Actor {
     pub principal: String,
     pub device: String,
+    pub kind: ActorKind,
+}
+
+impl Default for Actor {
+    fn default() -> Self {
+        Self::owner()
+    }
 }
 
 impl Actor {
     pub fn new(principal: impl Into<String>, device: impl Into<String>) -> Self {
-        Self {
-            principal: principal.into(),
-            device: device.into(),
-        }
+        Self::owner_with(principal, device)
     }
 
     pub fn owner() -> Self {
-        Self::new("owner", "desktop-local")
+        Self::owner_with("owner", "desktop-local")
+    }
+
+    pub fn owner_with(principal: impl Into<String>, device: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            device: device.into(),
+            kind: ActorKind::Owner,
+        }
+    }
+
+    pub fn device(principal: impl Into<String>, device: impl Into<String>) -> Self {
+        Self {
+            principal: principal.into(),
+            device: device.into(),
+            kind: ActorKind::Device,
+        }
+    }
+
+    pub fn agent(
+        token_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        role_key: impl Into<String>,
+        mission_id: impl Into<String>,
+        owner_epoch: u64,
+        pin_generation: u64,
+    ) -> Self {
+        let agent_id = agent_id.into();
+        let device = authz::agent_device_id(&agent_id);
+        Self {
+            principal: agent_id.clone(),
+            device,
+            kind: ActorKind::Agent {
+                token_id: token_id.into(),
+                agent_id,
+                role_key: role_key.into(),
+                mission_id: mission_id.into(),
+                owner_epoch,
+                pin_generation,
+            },
+        }
     }
 }
 
@@ -105,18 +200,18 @@ pub struct CommandIdentity {
     pub device: Option<String>,
 }
 
-/// A receipt-returning write: its canonical bytes, identity and pure decision.
 pub trait Command: Message + Clone + Send + Sync + 'static {
     const METHOD: &'static str;
     fn identity(&self, env: &str) -> Result<CommandIdentity, Status>;
     fn decide(tx: &mut Tx, request: &Self) -> Decision;
-    /// Canonical bytes persisted in the receipt ledger and compared on idempotent replay.
+    fn auth_action(&self, _identity: &CommandIdentity) -> CommandAction {
+        CommandAction::OwnerOrDeviceOnly(Self::METHOD)
+    }
     fn ledger_bytes(&self) -> Vec<u8> {
         self.encode_to_vec()
     }
 }
 
-/// Swaps a device's secret key for its verifier fingerprint so the ledger never holds the secret.
 fn redact_identity(identity: &mut Option<v1::DeviceIdentity>) {
     if let Some(identity) = identity.as_mut().filter(|i| !i.public_key.is_empty()) {
         identity.public_key = format!(
@@ -130,6 +225,9 @@ fn meta_identity(meta: Option<&v1::CommandMeta>, env: &str) -> Result<CommandIde
     let meta = meta.ok_or_else(|| Status::invalid_argument("meta is required"))?;
     akort_proto::parse_request_id("meta.client_request_id", &meta.client_request_id)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    if meta.device_id.is_empty() {
+        return Err(Status::invalid_argument("meta.device_id is required"));
+    }
     let target = meta
         .target
         .clone()
@@ -143,7 +241,7 @@ fn meta_identity(meta: Option<&v1::CommandMeta>, env: &str) -> Result<CommandIde
     Ok(CommandIdentity {
         request_id: meta.client_request_id.clone(),
         target,
-        device: (!meta.device_id.is_empty()).then(|| meta.device_id.clone()),
+        device: Some(meta.device_id.clone()),
     })
 }
 
@@ -152,7 +250,7 @@ fn not_served<R>(_tx: &mut Tx, _request: &R) -> Decision {
 }
 
 macro_rules! commands {
-    ($($ty:ident => $decide:path $(, redact $secret:ident)?;)*) => {
+    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, redact $secret:ident)?;)*) => {
         $(
             impl Command for v1::$ty {
                 const METHOD: &'static str = stringify!($ty);
@@ -162,6 +260,10 @@ macro_rules! commands {
                 fn decide(tx: &mut Tx, request: &Self) -> Decision {
                     $decide(tx, request)
                 }
+                $(fn auth_action(&self, $id: &CommandIdentity) -> CommandAction {
+                    let $req = self;
+                    $auth
+                })?
                 $(fn ledger_bytes(&self) -> Vec<u8> {
                     let mut redacted = self.clone();
                     redact_identity(&mut redacted.$secret);
@@ -173,7 +275,7 @@ macro_rules! commands {
 }
 
 commands! {
-    StageBatchRequest => staging::stage_batch;
+    StageBatchRequest => staging::stage_batch, auth |_r, _id| CommandAction::StageBatch;
     CreateProjectRequest => mission::create_project;
     PreviewImportRequest => not_served;
     StageImportRequest => not_served;
@@ -182,49 +284,114 @@ commands! {
     RemoveImportRequest => not_served;
     CreateMissionRequest => mission::create_mission;
     ArchiveMissionRequest => mission::archive_mission;
-    SendRequest => mission::send;
-    QueueRequest => mission::queue;
-    EditQueueRequest => mission::edit_queue;
-    SteerRequest => mission::steer;
+    SendRequest => mission::send, auth |_r, _id| CommandAction::AgentControl {
+        queue_item_id: None,
+        allow_thread_fallback: true,
+    };
+    QueueRequest => mission::queue, auth |_r, _id| CommandAction::AgentControl {
+        queue_item_id: None,
+        allow_thread_fallback: true,
+    };
+    EditQueueRequest => mission::edit_queue, auth |r, _id| CommandAction::AgentControl {
+        queue_item_id: Some(r.item_id.clone()),
+        allow_thread_fallback: false,
+    };
+    SteerRequest => mission::steer, auth |_r, _id| CommandAction::AgentControl {
+        queue_item_id: None,
+        allow_thread_fallback: true,
+    };
     AnswerRequestRequest => mission::answer_request;
-    UpdateStageRequest => not_served;
-    UpdateTodoRequest => mission::update_todo;
-    AskParentRequest => not_served;
-    EscalateRequest => not_served;
+    UpdateStageRequest => not_served, auth |r, _id| CommandAction::UpdateStage {
+        check_id: r.check_id.clone(),
+        waive: r.waive_reason.as_deref().is_some_and(|reason| !reason.trim().is_empty()),
+        evidence_ref: r.evidence_ref.clone(),
+    };
+    UpdateTodoRequest => mission::update_todo, auth |r, _id| CommandAction::UpdateTodo { todo_id: r.todo_id.clone() };
+    AskParentRequest => not_served, auth |r, _id| CommandAction::AskParent {
+        context_ref: r.context_ref.clone(),
+    };
+    EscalateRequest => not_served, auth |_r, _id| CommandAction::Escalate;
     SetPermissionsRequest => not_served;
 
-    SpawnRequest => scheduler::spawn;
-    StopAgentRequest => mission::stop_agent;
-    StopSubtreeRequest => mission::stop_subtree;
-    StopAllRequest => mission::stop_all;
-    ResumeAgentRequest => mission::resume_agent;
-    RestartAgentRequest => mission::restart_agent;
-    PauseTreeRequest => mission::pause_tree;
-    ResumeTreeRequest => mission::resume_tree;
-    SetWatcherRequest => mission::set_watcher;
+    SpawnRequest => scheduler::spawn, auth |r, _id| CommandAction::Spawn {
+        parent_id: r.parent_id.clone(),
+        child_role_key: r.role_key.clone(),
+        wave_id: r.wave_id.clone(),
+    };
+    StopAgentRequest => mission::stop_agent, auth |_r, _id| CommandAction::AgentControl {
+        queue_item_id: None,
+        allow_thread_fallback: false,
+    };
+    StopSubtreeRequest => mission::stop_subtree, auth |r, _id| CommandAction::StopSubtree {
+        scope_ref: r.scope_ref.clone(),
+    };
+    StopAllRequest => mission::stop_all, auth |r, _id| CommandAction::StopAll {
+        scope_ref: r.scope_ref.clone(),
+    };
+    ResumeAgentRequest => mission::resume_agent, auth |_r, _id| CommandAction::AgentControl {
+        queue_item_id: None,
+        allow_thread_fallback: false,
+    };
+    RestartAgentRequest => mission::restart_agent, auth |_r, _id| CommandAction::AgentControl {
+        queue_item_id: None,
+        allow_thread_fallback: false,
+    };
+    PauseTreeRequest => mission::pause_tree, auth |_r, _id| CommandAction::RootTreeControl;
+    ResumeTreeRequest => mission::resume_tree, auth |_r, _id| CommandAction::RootTreeControl;
+    SetWatcherRequest => mission::set_watcher, auth |r, _id| CommandAction::SetWatcher {
+        rule_ref: r.rule_ref.clone(),
+        action: r.action,
+    };
     KillProcessRequest => process::kill_process;
 
-    EditNodeRequest => plan_engine::edit_node;
-    ReviewDeltaRequest => not_served;
-    RunReadyRequest => plan_engine::run_ready;
-    GrantFilesRequest => plan_engine::grant_files;
-    ReleaseFilesRequest => plan_engine::release_files;
-    PublishContractRequest => not_served;
-    PlanVerifyLaneRequest => plan_engine::plan_verify_lane;
-    ReviewSubmitRequest => plan_engine::review_submit;
-    TriageFindingRequest => plan_engine::triage_finding;
-    UpdateFindingRequest => plan_engine::update_finding;
-    MarkDoneRequest => plan_engine::mark_done;
-    LandLaneRequest => plan_engine::land_lane;
-    RetryLandingRequest => plan_engine::retry_landing;
-    CompactPlanRequest => plan_engine::compact_plan;
+    EditNodeRequest => plan_engine::edit_node, auth |r, _id| CommandAction::PlanEdit {
+        patch_ref: r.patch_ref.clone(),
+    };
+    ReviewDeltaRequest => not_served, auth |_r, _id| CommandAction::ReviewDelta;
+    RunReadyRequest => plan_engine::run_ready, auth |r, _id| CommandAction::RunReady {
+        selection_ref: r.selection_ref.clone(),
+    };
+    GrantFilesRequest => plan_engine::grant_files, auth |_r, _id| CommandAction::GrantFiles;
+    ReleaseFilesRequest => plan_engine::release_files, auth |r, _id| CommandAction::ReleaseFiles {
+        grant_id: r.grant_ref.as_ref().map(|g| g.id.clone()),
+    };
+    PublishContractRequest => not_served, auth |r, _id| CommandAction::PublishContract {
+        signature_ref: r.signature_ref.clone(),
+    };
+    PlanVerifyLaneRequest => plan_engine::plan_verify_lane, auth |_r, _id| CommandAction::PlanVerifyLane;
+    ReviewSubmitRequest => plan_engine::review_submit, auth |r, _id| CommandAction::ReviewSubmit {
+        verdict: r.verdict.clone(),
+    };
+    TriageFindingRequest => plan_engine::triage_finding, auth |r, _id| CommandAction::TriageFinding {
+        disposition: r.disposition,
+        assignee: r.assignee.clone(),
+        prerequisite: r.prerequisite.clone(),
+    };
+    UpdateFindingRequest => plan_engine::update_finding, auth |r, _id| CommandAction::UpdateFinding {
+        evidence_ref: r.evidence_ref.clone(),
+    };
+    MarkDoneRequest => plan_engine::mark_done, auth |_r, _id| CommandAction::LaneComplete;
+    LandLaneRequest => plan_engine::land_lane, auth |_r, _id| CommandAction::LaneComplete;
+    RetryLandingRequest => plan_engine::retry_landing, auth |r, _id| CommandAction::RetryLanding {
+        stage_receipt: r.stage_receipt.clone(),
+    };
+    CompactPlanRequest => plan_engine::compact_plan, auth |r, _id| CommandAction::PlanCompact {
+        selection: r.selection.clone(),
+        selection_ref: r.selection_ref.clone(),
+    };
 
     LinkPrRequest => plan_engine::link_pr;
     UnlinkPrRequest => not_served;
     WatchPrRequest => plan_engine::watch_pr;
     GenerateGuideRequest => not_served;
-    ReplyRequest => plan_engine::reply;
-    ResolveThreadRequest => plan_engine::resolve_thread;
+    ReplyRequest => plan_engine::reply, auth |r, _id| CommandAction::PrMutate {
+        pr_id: None,
+        thread_id: Some(r.thread_id.clone()),
+    };
+    ResolveThreadRequest => plan_engine::resolve_thread, auth |r, _id| CommandAction::PrMutate {
+        pr_id: None,
+        thread_id: Some(r.thread_id.clone()),
+    };
     ApprovePrRequest => plan_engine::approve_pr;
     WithdrawMergeRequest => not_served;
 
@@ -237,25 +404,30 @@ commands! {
     SetMcpServerRequest => harness::set_mcp_server;
     SetAgentRouteRequest => scheduler::set_agent_route;
 
-    BeginPairingRequest => remote::begin_pairing, redact identity;
-    PairDeviceRequest => remote::pair_device, redact identity;
-    RevokeDeviceRequest => remote::revoke_device;
+    BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), redact identity;
+    PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), redact identity;
+    RevokeDeviceRequest => remote::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
     DispatchBranchRequest => not_served;
     HandoffMissionRequest => remote::handoff_mission;
     PrepareTransferRequest => remote::prepare_transfer;
     DeliverPeerMessageRequest => remote::deliver_peer_message;
-    AcquireLeaseRequest => process::acquire_lease;
-    ReleaseLeaseRequest => process::release_lease;
-    CancelWaitRequest => process::cancel_wait;
+    AcquireLeaseRequest => process::acquire_lease, auth |r, _id| CommandAction::LeaseAcquire {
+        holder_id: r.holder_id.clone(),
+    };
+    ReleaseLeaseRequest => process::release_lease, auth |r, _id| CommandAction::LeaseRelease {
+        lease_id: r.lease_id.clone(),
+    };
+    CancelWaitRequest => process::cancel_wait, auth |r, _id| CommandAction::LeaseCancelWait {
+        waiter_id: r.waiter_id.clone(),
+    };
     ForceReleaseRequest => process::force_release;
 }
 
 impl Command for v1::SetAccountStatusRequest {
     const METHOD: &'static str = "SetAccountStatusRequest";
 
-    /// The explicit envelope's idempotency key doubles as the client request ID.
     fn identity(&self, env: &str) -> Result<CommandIdentity, Status> {
         akort_proto::parse_request_id("idempotency_key", &self.idempotency_key)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
@@ -282,11 +454,18 @@ pub struct AkortDaemon {
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) active_outbox_workers: Arc<AtomicUsize>,
     pub(crate) agent_runner: Option<Arc<dyn mission::AgentRunner>>,
+    state_dir: PathBuf,
+    state_lock: parking_lot::Mutex<Option<std::fs::File>>,
     trusted_local_device: Option<String>,
+    owner_session_token: Zeroizing<String>,
+    allow_uncontained_local_workers: bool,
+    ram_high_watermark_pct: u32,
+    ram_low_watermark_pct: u32,
+    idle_hibernate_secs: u64,
+    #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
 }
 
-/// Verifier stored for a paired device: hex `SHA-256("akort-auth-v1:" || device_id || ":" || credential)`.
 pub fn credential_digest(device_id: &str, credential: &str) -> String {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -294,31 +473,112 @@ pub fn credential_digest(device_id: &str, credential: &str) -> String {
     hasher.update(device_id.as_bytes());
     hasher.update(b":");
     hasher.update(credential.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(hasher.finalize())
 }
 
 fn credential_matches(stored_digest: &str, device_id: &str, presented: &str) -> bool {
-    use subtle::ConstantTimeEq;
     let presented = credential_digest(device_id, presented);
-    stored_digest.len() == presented.len()
-        && bool::from(stored_digest.as_bytes().ct_eq(presented.as_bytes()))
+    authz::constant_time_str_eq(stored_digest, &presented)
+}
+
+fn mint_session_token() -> Result<Zeroizing<String>, DaemonError> {
+    use rand::TryRngCore;
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng
+        .try_fill_bytes(bytes.as_mut())
+        .map_err(|error| DaemonError::Invalid(format!("os csprng failed: {error}")))?;
+    Ok(Zeroizing::new(hex::encode(*bytes)))
+}
+
+fn acquire_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
+    let lock_path = state_dir.join(LOCK_FILE);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&lock_path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(DaemonError::Invalid(format!(
+                "state directory {} is already locked by another akortd instance",
+                state_dir.display()
+            )));
+        }
+        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+fn write_session_token_file(state_dir: &Path, token: &str) -> Result<(), DaemonError> {
+    use std::io::Write;
+    let target = state_dir.join(SESSION_TOKEN_FILE);
+    let tmp = state_dir.join(format!(
+        ".{SESSION_TOKEN_FILE}.tmp.{}",
+        uuid::Uuid::now_v7()
+    ));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&tmp, &target)?;
+    Ok(())
 }
 
 impl AkortDaemon {
-    /// Opens the state directory: migrations, machine identity, projection load, self-registration
-    /// and (when configured) the one-time Atlas seed, all before any listener is served.
     pub fn open(config: DaemonConfig) -> Result<Arc<Self>, DaemonError> {
+        let owner_session_token = match config.owner_session_token {
+            Some(token) => {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    return Err(DaemonError::Invalid(
+                        "owner_session_token cannot be empty".into(),
+                    ));
+                }
+                Zeroizing::new(trimmed.to_owned())
+            }
+            None => mint_session_token()?,
+        };
+        let state_dir = config.state_dir.clone();
         let name = config.environment_name.clone();
         let seed = config.seed_atlas;
+        let allow_uncontained = config.allow_uncontained_local_workers;
         let outbox_notify = Arc::new(Notify::new());
         let (shutdown_tx, _) = watch::channel(false);
+        let state_lock = if !state_dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(&state_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Some(acquire_state_lock(&state_dir)?)
+        } else {
+            None
+        };
         let store = Store::open(
             OpenOptions {
-                state_dir: &config.state_dir,
+                state_dir: &state_dir,
                 environment_id: config.environment_id.as_deref(),
                 clock: config.clock.clone(),
                 outbox_notify: outbox_notify.clone(),
@@ -330,6 +590,14 @@ impl AkortDaemon {
                         storage::scrub_legacy_pairing_credentials(tx)?;
                         plan_engine::backfill_outbox_targets(tx)?;
                         remote::backfill_reservations(tx)?;
+                        if allow_uncontained {
+                            storage::set_meta(
+                                tx.sql,
+                                "audit.uncontained_local_workers_enabled_at",
+                                &tx.now.to_rfc3339(),
+                            )
+                            .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                        }
                         Ok(())
                     })?
                     .map_err(|issue| DaemonError::Invalid(format!("boot rejected: {issue:?}")))?;
@@ -344,6 +612,16 @@ impl AkortDaemon {
                 Ok(())
             },
         )?;
+        if !state_dir.as_os_str().is_empty() {
+            write_session_token_file(&state_dir, owner_session_token.as_str())?;
+        }
+        if allow_uncontained {
+            tracing::warn!(
+                audit = true,
+                environment = %store.env,
+                "allow_uncontained_local_workers is enabled; local harness and MCP child processes bypass OS containment"
+            );
+        }
         tracing::info!(environment = %store.env, path = %store.path.display(), "akortd state opened");
         Ok(Arc::new(Self {
             store,
@@ -352,18 +630,53 @@ impl AkortDaemon {
             shutdown_tx,
             active_outbox_workers: Arc::new(AtomicUsize::new(0)),
             agent_runner: config.agent_runner,
+            state_dir,
+            state_lock: parking_lot::Mutex::new(state_lock),
             trusted_local_device: config.trusted_local_device,
+            owner_session_token,
+            allow_uncontained_local_workers: allow_uncontained,
+            ram_high_watermark_pct: config.ram_high_watermark_pct,
+            ram_low_watermark_pct: config.ram_low_watermark_pct,
+            idle_hibernate_secs: config.idle_hibernate_secs,
+            #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
         }))
+    }
+
+    pub fn owner_session_token(&self) -> &str {
+        self.owner_session_token.as_str()
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     pub fn trusted_local_device(&self) -> Option<&str> {
         self.trusted_local_device.as_deref()
     }
 
-    /// Plaintext listeners stay on loopback unless the operator explicitly opted in.
+    pub fn allow_uncontained_local_workers(&self) -> bool {
+        self.allow_uncontained_local_workers
+    }
+
+    pub fn ram_high_watermark_pct(&self) -> u32 {
+        self.ram_high_watermark_pct
+    }
+
+    pub fn ram_low_watermark_pct(&self) -> u32 {
+        self.ram_low_watermark_pct
+    }
+
+    pub fn idle_hibernate_secs(&self) -> u64 {
+        self.idle_hibernate_secs
+    }
+
     pub fn check_plaintext_listener(&self, addr: std::net::SocketAddr) -> Result<(), DaemonError> {
-        if addr.ip().to_canonical().is_loopback() || self.allow_insecure_plaintext_remote {
+        if addr.ip().to_canonical().is_loopback() {
+            return Ok(());
+        }
+        #[cfg(any(test, feature = "dev-insecure-plaintext"))]
+        if self.allow_insecure_plaintext_remote {
             return Ok(());
         }
         Err(DaemonError::InsecureListener(addr))
@@ -377,7 +690,6 @@ impl AkortDaemon {
         })
     }
 
-    /// Trusted local needs loopback plus the configured device; every other device presents its paired credential.
     pub fn authenticate(
         &self,
         actor_header: Option<&str>,
@@ -386,25 +698,42 @@ impl AkortDaemon {
         is_loopback: bool,
     ) -> Result<Actor, Status> {
         let actor_header = actor_header.filter(|v| !v.is_empty());
-        let credential_header = credential_header.filter(|v| !v.is_empty());
+        let device_header = device_header.filter(|v| !v.is_empty());
+        let presented = credential_header
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Status::unauthenticated("credentials required"))?;
+        if presented.starts_with(authz::AGENT_TOKEN_PREFIX) {
+            return Err(Status::unauthenticated(
+                "agent bearer tokens require authenticate_request",
+            ));
+        }
         let local_device = self.trusted_local_device.as_deref();
-        let device_id = match device_header.filter(|v| !v.is_empty()) {
-            Some(device_id) => device_id,
-            None if is_loopback => local_device
-                .ok_or_else(|| Status::unauthenticated("device credentials required"))?,
-            None => return Err(Status::unauthenticated("device credentials required")),
-        };
-        if is_loopback && local_device == Some(device_id) && credential_header.is_none() {
+        if is_loopback && authz::constant_time_str_eq(presented, self.owner_session_token.as_str())
+        {
+            let device_id = match (device_header, local_device) {
+                (Some(claimed), Some(configured)) if claimed == configured => configured,
+                (None, Some(configured)) => configured,
+                (Some(_), Some(_)) => {
+                    return Err(Status::unauthenticated(
+                        "device header does not match local owner device",
+                    ));
+                }
+                (_, None) => {
+                    return Err(Status::unauthenticated("local owner device disabled"));
+                }
+            };
             if self.is_device_revoked(device_id) {
                 return Err(Status::permission_denied("device revoked"));
             }
             if actor_header.is_some_and(|claimed| claimed != "owner") {
                 return Err(Status::unauthenticated(
-                    "actor does not match trusted local principal",
+                    "actor does not match local owner principal",
                 ));
             }
-            return Ok(Actor::new("owner", device_id));
+            return Ok(Actor::owner_with("owner", device_id));
         }
+        let device_id =
+            device_header.ok_or_else(|| Status::unauthenticated("device credentials required"))?;
         let (device, stored, requires_repair) = self.read(|s| {
             (
                 s.get::<v1::Device>(device_id).cloned(),
@@ -423,8 +752,6 @@ impl AkortDaemon {
             }
             return Err(Status::unauthenticated("unknown device"));
         };
-        let presented = credential_header
-            .ok_or_else(|| Status::unauthenticated("device credential required"))?;
         if !credential_matches(&stored, device_id, presented) {
             return Err(Status::unauthenticated("device credential rejected"));
         }
@@ -441,7 +768,169 @@ impl AkortDaemon {
                 "actor does not match registered device principal",
             ));
         }
-        Ok(Actor::new(principal, device_id))
+        Ok(Actor::device(principal, device_id))
+    }
+
+    pub async fn authenticate_request(
+        &self,
+        actor_header: Option<&str>,
+        device_header: Option<&str>,
+        credential_header: Option<&str>,
+        peer: PeerTransport,
+    ) -> Result<Actor, Status> {
+        let actor_header = actor_header.filter(|v| !v.is_empty());
+        let device_header = device_header.filter(|v| !v.is_empty());
+        let presented = credential_header
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| Status::unauthenticated("credentials required"))?;
+        if presented.starts_with(authz::AGENT_TOKEN_PREFIX) {
+            if !peer.is_local() {
+                return Err(Status::unauthenticated(
+                    "agent bearer tokens are accepted only on local transport",
+                ));
+            }
+            return self
+                .authenticate_agent_token(actor_header, device_header, presented)
+                .await;
+        }
+        self.authenticate(
+            actor_header,
+            device_header,
+            Some(presented),
+            peer.is_local(),
+        )
+    }
+
+    async fn authenticate_agent_token(
+        &self,
+        actor_header: Option<&str>,
+        device_header: Option<&str>,
+        bearer_token: &str,
+    ) -> Result<Actor, Status> {
+        let (token_id, _mac_hex) = authz::parse_agent_bearer(bearer_token)
+            .ok_or_else(|| Status::unauthenticated("malformed agent bearer token"))?;
+        let token_id = token_id.to_owned();
+        let query_token_id = token_id.clone();
+        let presented_digest = authz::token_digest_hex(bearer_token);
+        let row: Option<(String, String, String, i64, i64, String, i64)> = self
+            .store
+            .read_sql(move |conn| {
+                use rusqlite::{OptionalExtension, params};
+                conn.query_row(
+                    "SELECT agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked
+                     FROM agent_tokens
+                     WHERE token_id = ?1",
+                    params![query_token_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(DaemonError::from)
+            })
+            .await?;
+        let Some((
+            agent_id,
+            role_key,
+            mission_id,
+            owner_epoch,
+            pin_generation,
+            secret_digest,
+            revoked,
+        )) = row
+        else {
+            return Err(Status::unauthenticated("unknown agent token"));
+        };
+        if !authz::constant_time_str_eq(&secret_digest, &presented_digest) {
+            return Err(Status::unauthenticated("agent token rejected"));
+        }
+        if revoked != 0 {
+            return Err(Status::permission_denied("agent token revoked"));
+        }
+        if owner_epoch < 0 || pin_generation < 0 {
+            return Err(Status::permission_denied("invalid agent token fences"));
+        }
+        let owner_epoch = owner_epoch as u64;
+        let pin_generation = pin_generation as u64;
+        let expected_device = authz::agent_device_id(&agent_id);
+        if actor_header.is_some_and(|claimed| claimed != agent_id) {
+            return Err(Status::unauthenticated(
+                "actor header does not match agent token",
+            ));
+        }
+        if device_header.is_some_and(|claimed| claimed != expected_device) {
+            return Err(Status::unauthenticated(
+                "device header does not match agent token",
+            ));
+        }
+        self.read(|state| {
+            authz::verify_agent_state_fences(
+                state,
+                &agent_id,
+                &role_key,
+                &mission_id,
+                owner_epoch,
+                pin_generation,
+            )
+        })?;
+        Ok(Actor::agent(
+            token_id,
+            agent_id,
+            role_key,
+            mission_id,
+            owner_epoch,
+            pin_generation,
+        ))
+    }
+
+    async fn verify_actor_active(&self, actor: &Actor) -> Result<(), Status> {
+        if self.is_device_revoked(&actor.device) {
+            return Err(Status::permission_denied("device revoked"));
+        }
+        if let ActorKind::Agent {
+            token_id,
+            agent_id,
+            role_key,
+            mission_id,
+            owner_epoch,
+            pin_generation,
+        } = &actor.kind
+        {
+            let tid = token_id.clone();
+            let aid = agent_id.clone();
+            let rk = role_key.clone();
+            let mid = mission_id.clone();
+            let oe = *owner_epoch;
+            let pg = *pin_generation;
+            let active = self
+                .store
+                .read_sql(move |conn| {
+                    authz::check_agent_token_unrevoked_sql(conn, &tid, &aid, &rk, &mid, oe, pg)
+                })
+                .await?;
+            if !active {
+                return Err(Status::permission_denied("agent token revoked or inactive"));
+            }
+            self.read(|state| {
+                authz::verify_agent_state_fences(
+                    state,
+                    agent_id,
+                    role_key,
+                    mission_id,
+                    *owner_epoch,
+                    *pin_generation,
+                )
+            })?;
+        }
+        Ok(())
     }
 
     pub fn environment_id(&self) -> &str {
@@ -452,7 +941,7 @@ impl AkortDaemon {
         &self.store.epoch
     }
 
-    pub fn database_path(&self) -> &std::path::Path {
+    pub fn database_path(&self) -> &Path {
         &self.store.path
     }
 
@@ -472,9 +961,21 @@ impl AkortDaemon {
         }
     }
 
-    /// Runs a short read against the live projection. Never await inside `read`.
+    /// Runs a short host-internal read against the live projection. Never await inside `read`.
     pub fn read<R>(&self, read: impl FnOnce(&DaemonState) -> R) -> R {
         read(&self.store.state.read())
+    }
+
+    pub async fn read_authorized<R: Send + 'static>(
+        &self,
+        actor: &Actor,
+        scope: ReadScope,
+        read: impl FnOnce(&DaemonState) -> R + Send + 'static,
+    ) -> Result<R, Status> {
+        self.verify_actor_active(actor).await?;
+        let state = self.store.state.read();
+        authz::authorize_read(&state, actor, &scope)?;
+        Ok(read(&state))
     }
 
     pub async fn submit<C: Command>(
@@ -482,9 +983,12 @@ impl AkortDaemon {
         actor: &Actor,
         request: C,
     ) -> Result<v1::Receipt, Status> {
-        if self.is_device_revoked(&actor.device) {
-            return Err(Status::permission_denied("device revoked"));
+        if actor.device.is_empty() {
+            return Err(Status::unauthenticated(
+                "authenticated device_id is required",
+            ));
         }
+        self.verify_actor_active(actor).await?;
         let identity = request.identity(&self.store.env)?;
         if identity
             .device
@@ -495,6 +999,9 @@ impl AkortDaemon {
                 "meta.device_id does not match the authenticated device",
             ));
         }
+        let action = request.auth_action(&identity);
+        let actor_for_guard = actor.clone();
+        let target_for_guard = identity.target.clone();
         let envelope = CommandEnvelope {
             method: C::METHOD,
             actor: actor.principal.clone(),
@@ -503,14 +1010,25 @@ impl AkortDaemon {
             target: Some(identity.target),
             request: request.ledger_bytes(),
         };
+        let guard: storage::PreReplayGuard = Box::new(move |sql, state| {
+            authz::verify_actor_active_in_tx(sql, state, &actor_for_guard)?;
+            authz::authorize_command_with_sql(
+                Some(sql),
+                state,
+                &actor_for_guard,
+                &action,
+                &target_for_guard,
+            )
+        });
         let receipt = self
             .store
-            .run(move |writer| writer.command(&envelope, |tx| C::decide(tx, &request)))
-            .await??;
+            .run(move |writer| {
+                writer.command_with_guard(&envelope, Some(guard), |tx| C::decide(tx, &request))
+            })
+            .await???;
         Ok(receipt)
     }
 
-    /// Host-internal transition (observation, supervisor edge, adapter result) through the same writer.
     pub async fn host<R: Send + 'static>(
         &self,
         decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
@@ -526,9 +1044,21 @@ impl AkortDaemon {
         actor: &Actor,
         query: v1::ReceiptQuery,
     ) -> Result<v1::ReceiptLookup, Status> {
-        if self.is_device_revoked(&actor.device)
-            || (!query.device_id.is_empty() && self.is_device_revoked(&query.device_id))
-        {
+        if actor.device.is_empty() {
+            return Err(Status::unauthenticated(
+                "authenticated device_id is required",
+            ));
+        }
+        self.verify_actor_active(actor).await?;
+        if query.device_id.is_empty() {
+            return Err(Status::invalid_argument("device_id is required"));
+        }
+        if query.device_id != actor.device {
+            return Err(Status::permission_denied(
+                "cross-device receipt access denied",
+            ));
+        }
+        if self.is_device_revoked(&query.device_id) {
             return Err(Status::permission_denied("device revoked"));
         }
         if query.environment_id != self.store.env {
@@ -536,11 +1066,66 @@ impl AkortDaemon {
         }
         let env = self.store.env.clone();
         let principal = actor.principal.clone();
+        let device = actor.device.clone();
         let request_id = query.client_request_id.clone();
+        let actor_for_sql = actor.clone();
         let found = self
             .store
-            .read_sql(move |conn| storage::lookup_receipt(conn, &principal, &env, &request_id))
-            .await?;
+            .read_sql(move |conn| {
+                if let ActorKind::Agent {
+                    token_id,
+                    agent_id,
+                    role_key,
+                    mission_id,
+                    owner_epoch,
+                    pin_generation,
+                } = &actor_for_sql.kind
+                {
+                    let active = authz::check_agent_token_unrevoked_sql(
+                        conn,
+                        token_id,
+                        agent_id,
+                        role_key,
+                        mission_id,
+                        *owner_epoch,
+                        *pin_generation,
+                    )?;
+                    if !active {
+                        return Ok(Err(Status::permission_denied(
+                            "agent token revoked or inactive",
+                        )));
+                    }
+                }
+                Ok(Ok(storage::lookup_receipt(
+                    conn,
+                    &principal,
+                    &device,
+                    &env,
+                    &request_id,
+                )?))
+            })
+            .await??;
+        self.read(|state| {
+            if let ActorKind::Agent {
+                agent_id,
+                role_key,
+                mission_id,
+                owner_epoch,
+                pin_generation,
+                ..
+            } = &actor.kind
+            {
+                authz::verify_agent_state_fences(
+                    state,
+                    agent_id,
+                    role_key,
+                    mission_id,
+                    *owner_epoch,
+                    *pin_generation,
+                )?;
+            }
+            Ok::<_, Status>(())
+        })?;
         Ok(v1::ReceiptLookup {
             lookup: Some(match found {
                 Some(receipt) => v1::receipt_lookup::Lookup::Receipt(receipt),
@@ -551,7 +1136,6 @@ impl AkortDaemon {
         })
     }
 
-    /// Read-only SQL against the durable ledger on a separate connection, off the async executor.
     pub async fn query_ledger<R: Send + 'static>(
         &self,
         read: impl FnOnce(&rusqlite::Connection) -> Result<R, DaemonError> + Send + 'static,
@@ -559,10 +1143,2937 @@ impl AkortDaemon {
         Ok(self.store.read_sql(read).await?)
     }
 
-    /// Stops the writer after draining queued commits; further submissions fail.
     pub fn shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         self.outbox_notify.notify_waiters();
         self.store.shutdown();
+        self.state_lock.lock().take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::fixture::{at, ids};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("akort-daemon-{label}-{}", uuid::Uuid::now_v7()));
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
+        AkortDaemon::open(
+            DaemonConfig::new(&dir.0)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon")
+    }
+
+    async fn insert_agent_token(
+        daemon: &AkortDaemon,
+        token_id: &str,
+        agent_id: &str,
+        role_key: &str,
+        mission_id: &str,
+        owner_epoch: u64,
+        pin_generation: u64,
+    ) -> String {
+        let bearer = format!("akort-agent:{token_id}:a1b2c3d4e5f60718293a4b5c6d7e8f90");
+        let digest = authz::token_digest_hex(&bearer);
+        let token_id = token_id.to_owned();
+        let agent_id = agent_id.to_owned();
+        let role_key = role_key.to_owned();
+        let mission_id = mission_id.to_owned();
+        daemon
+            .host(move |tx| {
+                tx.sql
+                    .execute(
+                        "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                        rusqlite::params![
+                            token_id,
+                            agent_id,
+                            role_key,
+                            mission_id,
+                            owner_epoch as i64,
+                            pin_generation as i64,
+                            digest
+                        ],
+                    )
+                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("insert token");
+        bearer
+    }
+
+    #[tokio::test]
+    async fn session_token_persists_0600_and_removes_loopback_owner_bypass() {
+        let dir = TempDir::new("session-token");
+        let daemon = open_seeded(&dir);
+        let token = daemon.owner_session_token().to_owned();
+        assert_eq!(token.len(), 64);
+        assert!(
+            token
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+
+        let token_path = dir.0.join(SESSION_TOKEN_FILE);
+        let on_disk = std::fs::read_to_string(&token_path).expect("read session.token");
+        assert_eq!(on_disk, token);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&token_path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        assert_eq!(
+            daemon
+                .authenticate(None, None, None, true)
+                .expect_err("loopback without credential must fail")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            daemon
+                .authenticate(Some("owner"), Some("desktop-local"), None, true)
+                .expect_err("loopback with device only must fail")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            daemon
+                .authenticate(Some("owner"), Some("desktop-local"), Some(&token), false)
+                .expect_err("remote TCP cannot use local session token")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            daemon
+                .authenticate(None, Some(ids::DEVICE_PHONE), Some(&token), true)
+                .expect_err("paired device cannot use owner session token")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        let owner_actor = daemon
+            .authenticate(Some("owner"), Some("desktop-local"), Some(&token), true)
+            .expect("owner session token authenticates on loopback");
+        assert_eq!(owner_actor.kind, ActorKind::Owner);
+        assert_eq!(owner_actor.principal, "owner");
+        assert_eq!(owner_actor.device, "desktop-local");
+
+        let device_actor = daemon
+            .authenticate(
+                None,
+                Some(ids::DEVICE_PHONE),
+                Some(ids::DEVICE_PHONE_CREDENTIAL),
+                false,
+            )
+            .expect("paired device authenticates remotely");
+        assert_eq!(device_actor.kind, ActorKind::Device);
+        assert_eq!(device_actor.device, ids::DEVICE_PHONE);
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn agent_token_auth_scoping_and_revocation() {
+        let dir = TempDir::new("agent-authz");
+        let daemon = open_seeded(&dir);
+
+        let worker_bearer = insert_agent_token(
+            &daemon,
+            "tok-w001",
+            "agent-w001",
+            "implementer",
+            ids::MISSION_LIVE,
+            1,
+            1,
+        )
+        .await;
+        let lead_bearer = insert_agent_token(
+            &daemon,
+            "tok-map-view",
+            ids::AGENT_MAP_VIEW,
+            "lead",
+            ids::MISSION_LIVE,
+            1,
+            2,
+        )
+        .await;
+
+        assert_eq!(
+            daemon
+                .authenticate_request(None, None, Some(&worker_bearer), PeerTransport::RemoteTcp)
+                .await
+                .expect_err("agent token rejected on remote TCP")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            daemon
+                .authenticate_request(
+                    None,
+                    None,
+                    Some("akort-agent:tok-w001:0000000000000000"),
+                    PeerTransport::UnixSocket,
+                )
+                .await
+                .expect_err("wrong mac rejected")
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+
+        let worker = daemon
+            .authenticate_request(None, None, Some(&worker_bearer), PeerTransport::UnixSocket)
+            .await
+            .expect("worker agent authenticates");
+        assert!(matches!(
+            worker.kind,
+            ActorKind::Agent { ref agent_id, .. } if agent_id == "agent-w001"
+        ));
+
+        let lead = daemon
+            .authenticate_request(None, None, Some(&lead_bearer), PeerTransport::UnixSocket)
+            .await
+            .expect("lead agent authenticates");
+
+        assert_eq!(
+            daemon
+                .read_authorized(&worker, ReadScope::HostAdmin, |_| ())
+                .await
+                .expect_err("worker cannot read HostAdmin")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .read_authorized(
+                    &worker,
+                    ReadScope::Subtree {
+                        root_id: ids::AGENT_COORDINATOR.into(),
+                    },
+                    |_| ()
+                )
+                .await
+                .expect_err("implementer lacks subtree_read")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .read_authorized(
+                    &worker,
+                    ReadScope::Plan {
+                        mission_id: Some(ids::MISSION_SEARCH.into()),
+                        node_id: None,
+                    },
+                    |_| ()
+                )
+                .await
+                .expect_err("cross-mission plan read denied")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        daemon
+            .read_authorized(
+                &worker,
+                ReadScope::Plan {
+                    mission_id: Some(ids::MISSION_LIVE.into()),
+                    node_id: None,
+                },
+                |s| s.tables.plan_nodes.len(),
+            )
+            .await
+            .expect("same-mission plan read allowed");
+
+        daemon
+            .read_authorized(
+                &lead,
+                ReadScope::Subtree {
+                    root_id: ids::AGENT_ROUTE_REPLAY.into(),
+                },
+                |_| (),
+            )
+            .await
+            .expect("lead can read own descendant subtree");
+        assert_eq!(
+            daemon
+                .read_authorized(
+                    &lead,
+                    ReadScope::Subtree {
+                        root_id: ids::AGENT_EVENTS.into(),
+                    },
+                    |_| ()
+                )
+                .await
+                .expect_err("lead cannot read sibling subtree")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let meta_for = |actor: &Actor| {
+            Some(v1::CommandMeta {
+                client_request_id: akort_proto::new_request_id(),
+                target: Some(v1::Target {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    mission_id: Some(ids::MISSION_LIVE.into()),
+                    ..Default::default()
+                }),
+                expected_revision: 0,
+                device_id: actor.device.clone(),
+            })
+        };
+
+        assert_eq!(
+            daemon
+                .submit(
+                    &worker,
+                    v1::StopAllRequest {
+                        meta: meta_for(&worker),
+                        scope_ref: None,
+                    },
+                )
+                .await
+                .expect_err("worker cannot StopAll")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &lead,
+                    v1::SetWatcherRequest {
+                        meta: meta_for(&lead),
+                        rule_ref: None,
+                        action: Some(v1::WatcherAction::Disable as i32),
+                    },
+                )
+                .await
+                .expect_err("lead cannot SetWatcher")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &worker,
+                    v1::AcquireLeaseRequest {
+                        meta: meta_for(&worker),
+                        resource_key: "compile".into(),
+                        holder_id: ids::AGENT_COORDINATOR.into(),
+                        slots: 1,
+                    },
+                )
+                .await
+                .expect_err("worker cannot acquire lease for another holder")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        let lease_receipt = daemon
+            .submit(
+                &worker,
+                v1::AcquireLeaseRequest {
+                    meta: meta_for(&worker),
+                    resource_key: "compile".into(),
+                    holder_id: "agent-w001".into(),
+                    slots: 1,
+                },
+            )
+            .await
+            .expect("worker can acquire lease for itself");
+        assert_eq!(
+            lease_receipt.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+
+        daemon
+            .host(|tx| {
+                tx.sql
+                    .execute(
+                        "UPDATE agent_tokens SET revoked = 1 WHERE token_id = 'tok-w001'",
+                        [],
+                    )
+                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("revoke");
+
+        assert_eq!(
+            daemon
+                .authenticate_request(None, None, Some(&worker_bearer), PeerTransport::UnixSocket)
+                .await
+                .expect_err("revoked token rejected on auth")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .read_authorized(
+                    &worker,
+                    ReadScope::Plan {
+                        mission_id: Some(ids::MISSION_LIVE.into()),
+                        node_id: None,
+                    },
+                    |_| ()
+                )
+                .await
+                .expect_err("revoked token rejected on read_authorized")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &worker,
+                    v1::AcquireLeaseRequest {
+                        meta: meta_for(&worker),
+                        resource_key: "compile".into(),
+                        holder_id: "agent-w001".into(),
+                        slots: 1,
+                    },
+                )
+                .await
+                .expect_err("revoked token rejected on submit")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn get_receipt_rejects_cross_device_access() {
+        let dir = TempDir::new("receipt-cross-device");
+        let daemon = open_seeded(&dir);
+
+        let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+        let pixel = Actor::device("principal-owner", "device-pixel");
+        let req_id = akort_proto::new_request_id();
+        let receipt = daemon
+            .submit(
+                &phone,
+                v1::AcquireLeaseRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: req_id.clone(),
+                        target: Some(v1::Target {
+                            environment_id: ids::ENV_LOCAL.into(),
+                            ..Default::default()
+                        }),
+                        expected_revision: 0,
+                        device_id: ids::DEVICE_PHONE.into(),
+                    }),
+                    resource_key: "compile".into(),
+                    holder_id: "holder-phone".into(),
+                    slots: 1,
+                },
+            )
+            .await
+            .expect("phone submit");
+        assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+        let own = daemon
+            .get_receipt(
+                &phone,
+                v1::ReceiptQuery {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    device_id: ids::DEVICE_PHONE.into(),
+                    client_request_id: req_id.clone(),
+                },
+            )
+            .await
+            .expect("phone reads own receipt");
+        assert!(matches!(
+            own.lookup,
+            Some(v1::receipt_lookup::Lookup::Receipt(_))
+        ));
+
+        let cross = daemon
+            .get_receipt(
+                &pixel,
+                v1::ReceiptQuery {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    device_id: ids::DEVICE_PHONE.into(),
+                    client_request_id: req_id.clone(),
+                },
+            )
+            .await
+            .expect_err("pixel cannot query phone device_id");
+        assert_eq!(cross.code(), tonic::Code::PermissionDenied);
+
+        let absent = daemon
+            .get_receipt(
+                &pixel,
+                v1::ReceiptQuery {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    device_id: "device-pixel".into(),
+                    client_request_id: req_id,
+                },
+            )
+            .await
+            .expect("pixel gets absent for phone's request_id");
+        assert!(matches!(
+            absent.lookup,
+            Some(v1::receipt_lookup::Lookup::Absent(_))
+        ));
+
+        daemon.shutdown();
+    }
+
+    async fn auth_agent(
+        daemon: &AkortDaemon,
+        token_id: &str,
+        agent_id: &str,
+        role_key: &str,
+        mission_id: &str,
+    ) -> (Actor, String) {
+        let (owner_epoch, pin_generation) = daemon.read(|s| {
+            let oe = s
+                .internal
+                .missions
+                .get(mission_id)
+                .map(|m| m.owner_epoch)
+                .unwrap_or(1);
+            let pg = s
+                .get::<v1::Pin>(agent_id)
+                .map(|p| p.generation)
+                .unwrap_or(0);
+            (oe, pg)
+        });
+        let bearer = insert_agent_token(
+            daemon,
+            token_id,
+            agent_id,
+            role_key,
+            mission_id,
+            owner_epoch,
+            pin_generation,
+        )
+        .await;
+        let actor = daemon
+            .authenticate_request(None, None, Some(&bearer), PeerTransport::UnixSocket)
+            .await
+            .expect("authenticate agent");
+        (actor, bearer)
+    }
+
+    fn cmd_meta(
+        actor: &Actor,
+        target: v1::Target,
+        expected_revision: u64,
+    ) -> Option<v1::CommandMeta> {
+        Some(v1::CommandMeta {
+            client_request_id: akort_proto::new_request_id(),
+            target: Some(target),
+            expected_revision,
+            device_id: actor.device.clone(),
+        })
+    }
+
+    fn live_target() -> v1::Target {
+        v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            mission_id: Some(ids::MISSION_LIVE.into()),
+            ..Default::default()
+        }
+    }
+
+    async fn stage_for_actor(
+        daemon: &AkortDaemon,
+        actor: &Actor,
+        target: v1::Target,
+        purpose: v1::StagePurpose,
+        bytes: Vec<u8>,
+    ) -> v1::Ref {
+        let receipt = daemon
+            .submit(
+                actor,
+                v1::StageBatchRequest {
+                    meta: cmd_meta(actor, target, 0),
+                    batch_id: akort_proto::new_request_id(),
+                    purpose: Some(purpose as i32),
+                    ordinal: 0,
+                    digest: crate::staging::digest(&bytes),
+                    chunk: bytes,
+                    final_chunk: true,
+                },
+            )
+            .await
+            .expect("stage batch submit");
+        assert_eq!(
+            receipt.phase,
+            Some(v1::ReceiptPhase::Completed as i32),
+            "stage batch completed: {receipt:?}"
+        );
+        receipt.result.expect("staged ref")
+    }
+
+    #[tokio::test]
+    async fn canonical_target_resolution_blocks_mismatches_and_cross_scope() {
+        let dir = TempDir::new("canonical-targets");
+        let daemon = open_seeded(&dir);
+
+        let (root_live, _) = auth_agent(
+            &daemon,
+            "tok-coord",
+            ids::AGENT_COORDINATOR,
+            "coordinator",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let (lead_map, _) = auth_agent(
+            &daemon,
+            "tok-lead-map",
+            ids::AGENT_MAP_VIEW,
+            "lead",
+            ids::MISSION_LIVE,
+        )
+        .await;
+
+        daemon
+            .host(|tx| {
+                tx.put(v1::Watcher {
+                    r#ref: Some(tx.make_ref("watchers", "watcher-search", 1)),
+                    rule_ref: Some(tx.make_ref("watch_rules", "rule-search-watcher", 1)),
+                    root_id: "agent-sr-1".into(),
+                    enabled: true,
+                    last_run_at: None,
+                    generation: 1,
+                });
+                tx.put(v1::ReviewThread {
+                    r#ref: Some(tx.make_ref("review_threads", "thread-92-1", 1)),
+                    pr_id: ids::PR_92.into(),
+                    quote: None,
+                    resolved: false,
+                    comment_count: 1,
+                    comments_ref: None,
+                });
+                tx.put(v1::LandingStage {
+                    r#ref: Some(tx.make_ref("landing_stages", "land-loc-0", 1)),
+                    lane_id: ids::NODE_LOCATION_STREAM.into(),
+                    repo_id: "atlas-app".into(),
+                    kind: Some(v1::LandingStageKind::Verify as i32),
+                    state: Some(v1::LandingStageState::Failed as i32),
+                    head_sha: "4e7a913".into(),
+                    receipt_ref: None,
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed extra records");
+
+        let bad_stop_subtree = daemon
+            .submit(
+                &lead_map,
+                v1::StopSubtreeRequest {
+                    meta: cmd_meta(
+                        &lead_map,
+                        v1::Target {
+                            entity_id: Some(ids::AGENT_ROUTE_REPLAY.into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    scope_ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: ids::AGENT_EVENTS.into(),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect_err("lead cannot smuggle sibling scope_ref on StopSubtree");
+        assert_eq!(bad_stop_subtree.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            daemon.read(|s| s.get::<v1::Agent>(ids::AGENT_EVENTS).and_then(|a| a.state)),
+            Some(v1::AgentState::Running as i32)
+        );
+
+        let cross_mission_stop_subtree = daemon
+            .submit(
+                &lead_map,
+                v1::StopSubtreeRequest {
+                    meta: cmd_meta(&lead_map, live_target(), 0),
+                    scope_ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: "agent-sr-root".into(),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect_err("lead cannot StopSubtree across missions");
+        assert_eq!(
+            cross_mission_stop_subtree.code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let ok_stop_subtree = daemon
+            .submit(
+                &lead_map,
+                v1::StopSubtreeRequest {
+                    meta: cmd_meta(
+                        &lead_map,
+                        v1::Target {
+                            entity_id: Some(ids::AGENT_ROUTE_REPLAY.into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    scope_ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: ids::AGENT_ROUTE_REPLAY.into(),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("lead may StopSubtree on own descendant");
+        assert_eq!(
+            ok_stop_subtree.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+
+        let cross_mission_stop_all = daemon
+            .submit(
+                &root_live,
+                v1::StopAllRequest {
+                    meta: cmd_meta(&root_live, live_target(), 0),
+                    scope_ref: Some(v1::Ref {
+                        kind: "mission".into(),
+                        id: ids::MISSION_SEARCH.into(),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect_err("root cannot StopAll another mission via scope_ref");
+        assert_eq!(cross_mission_stop_all.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            daemon.read(|s| s.get::<v1::Agent>("agent-sr-1").and_then(|a| a.state)),
+            Some(v1::AgentState::Running as i32)
+        );
+
+        let smuggled_pr_resolve = daemon
+            .submit(
+                &lead_map,
+                v1::ResolveThreadRequest {
+                    meta: cmd_meta(
+                        &lead_map,
+                        v1::Target {
+                            entity_id: Some(ids::PR_248.into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    thread_id: "thread-193-1".into(),
+                    resolved: true,
+                },
+            )
+            .await
+            .expect_err("lead cannot authorize own PR while resolving sibling thread_id");
+        assert_eq!(smuggled_pr_resolve.code(), tonic::Code::PermissionDenied);
+
+        let direct_sibling_thread = daemon
+            .submit(
+                &lead_map,
+                v1::ResolveThreadRequest {
+                    meta: cmd_meta(
+                        &lead_map,
+                        v1::Target {
+                            entity_id: Some("thread-193-1".into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    thread_id: "thread-193-1".into(),
+                    resolved: true,
+                },
+            )
+            .await
+            .expect_err("lead cannot resolve sibling PR thread addressed by thread_id");
+        assert_eq!(direct_sibling_thread.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            daemon.read(|s| s
+                .get::<v1::ReviewThread>("thread-193-1")
+                .map(|t| t.resolved)),
+            Some(false)
+        );
+
+        let unlinked_pr_thread = daemon
+            .submit(
+                &root_live,
+                v1::ResolveThreadRequest {
+                    meta: cmd_meta(
+                        &root_live,
+                        v1::Target {
+                            entity_id: Some("thread-92-1".into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    thread_id: "thread-92-1".into(),
+                    resolved: true,
+                },
+            )
+            .await
+            .expect_err("root cannot mutate unlinked PR thread without mission scope");
+        assert_eq!(unlinked_pr_thread.code(), tonic::Code::PermissionDenied);
+
+        let own_thread_resolve = daemon
+            .submit(
+                &lead_map,
+                v1::ResolveThreadRequest {
+                    meta: cmd_meta(
+                        &lead_map,
+                        v1::Target {
+                            entity_id: Some("thread-248-1".into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    thread_id: "thread-248-1".into(),
+                    resolved: false,
+                },
+            )
+            .await
+            .expect("lead resolves thread on own subtree PR");
+        assert_eq!(
+            own_thread_resolve.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+
+        let watcher_by_root = daemon
+            .submit(
+                &root_live,
+                v1::SetWatcherRequest {
+                    meta: cmd_meta(
+                        &root_live,
+                        v1::Target {
+                            entity_id: Some("agent-sr-1".into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    rule_ref: None,
+                    action: Some(v1::WatcherAction::Disable as i32),
+                },
+            )
+            .await
+            .expect_err("root cannot SetWatcher on another mission via root_id");
+        assert_eq!(watcher_by_root.code(), tonic::Code::PermissionDenied);
+
+        let watcher_by_rule = daemon
+            .submit(
+                &root_live,
+                v1::SetWatcherRequest {
+                    meta: cmd_meta(&root_live, live_target(), 0),
+                    rule_ref: Some(v1::Ref {
+                        kind: "watch_rules".into(),
+                        id: "rule-search-watcher".into(),
+                        ..Default::default()
+                    }),
+                    action: Some(v1::WatcherAction::Disable as i32),
+                },
+            )
+            .await
+            .expect_err("root cannot SetWatcher on another mission via rule_ref");
+        assert_eq!(watcher_by_rule.code(), tonic::Code::PermissionDenied);
+
+        let watcher_conflict = daemon
+            .submit(
+                &root_live,
+                v1::SetWatcherRequest {
+                    meta: cmd_meta(
+                        &root_live,
+                        v1::Target {
+                            entity_id: Some(ids::WATCHER_PRS.into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    rule_ref: Some(v1::Ref {
+                        kind: "watch_rules".into(),
+                        id: "rule-search-watcher".into(),
+                        ..Default::default()
+                    }),
+                    action: Some(v1::WatcherAction::Disable as i32),
+                },
+            )
+            .await
+            .expect_err("root cannot SetWatcher with conflicting entity_id and rule_ref");
+        assert_eq!(watcher_conflict.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            daemon.read(|s| s.get::<v1::Watcher>("watcher-search").map(|w| w.enabled)),
+            Some(true)
+        );
+
+        let own_watcher_ok = daemon
+            .submit(
+                &root_live,
+                v1::SetWatcherRequest {
+                    meta: cmd_meta(&root_live, live_target(), 0),
+                    rule_ref: Some(v1::Ref {
+                        kind: "watch_rules".into(),
+                        id: "rule-3-prs-every-30m".into(),
+                        ..Default::default()
+                    }),
+                    action: Some(v1::WatcherAction::Disable as i32),
+                },
+            )
+            .await
+            .expect("root can SetWatcher in own mission via rule_ref");
+        assert_eq!(
+            own_watcher_ok.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+
+        let bad_retry_landing = daemon
+            .submit(
+                &lead_map,
+                v1::RetryLandingRequest {
+                    meta: cmd_meta(
+                        &lead_map,
+                        v1::Target {
+                            node_id: Some(ids::NODE_MAP_VIEW.into()),
+                            ..live_target()
+                        },
+                        0,
+                    ),
+                    stage_receipt: Some(v1::Ref {
+                        kind: "landing_stages".into(),
+                        id: "land-loc-0".into(),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect_err("lead cannot RetryLanding on sibling lane via stage_receipt");
+        assert_eq!(bad_retry_landing.code(), tonic::Code::PermissionDenied);
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn plan_writes_authorize_all_secondary_entities_inline_and_staged() {
+        let dir = TempDir::new("plan-secondary-authz");
+        let daemon = open_seeded(&dir);
+
+        daemon
+            .host(|tx| {
+                plan_engine::add_node(
+                    tx,
+                    ids::MISSION_SEARCH,
+                    "atlas-api",
+                    v1::PlanNode {
+                        id: "node-search-1".into(),
+                        kind: Some(v1::PlanNodeKind::Lane as i32),
+                        owner: "agent-sr-1".into(),
+                        ..Default::default()
+                    },
+                )?;
+                tx.internal()
+                    .nodes
+                    .entry("node-search-1".into())
+                    .or_default()
+                    .done = true;
+
+                plan_engine::add_node(
+                    tx,
+                    ids::MISSION_LIVE,
+                    "atlas-app",
+                    v1::PlanNode {
+                        id: "node-own-ready".into(),
+                        kind: Some(v1::PlanNodeKind::Lane as i32),
+                        owner: ids::AGENT_ROUTE_REPLAY.into(),
+                        ..Default::default()
+                    },
+                )?;
+                plan_engine::add_node(
+                    tx,
+                    ids::MISSION_LIVE,
+                    "atlas-app",
+                    v1::PlanNode {
+                        id: "node-sibling-ready".into(),
+                        kind: Some(v1::PlanNodeKind::Lane as i32),
+                        owner: ids::AGENT_EVENTS.into(),
+                        ..Default::default()
+                    },
+                )?;
+                plan_engine::add_node(
+                    tx,
+                    ids::MISSION_LIVE,
+                    "atlas-app",
+                    v1::PlanNode {
+                        id: "node-live-done".into(),
+                        kind: Some(v1::PlanNodeKind::Lane as i32),
+                        owner: ids::AGENT_MAP_VIEW.into(),
+                        ..Default::default()
+                    },
+                )?;
+                tx.internal()
+                    .nodes
+                    .entry("node-live-done".into())
+                    .or_default()
+                    .done = true;
+
+                tx.put(v1::Finding {
+                    r#ref: Some(tx.make_ref("findings", "finding-cross-source", 1)),
+                    lane_id: ids::NODE_MAP_VIEW.into(),
+                    source_lane_id: ids::NODE_LOCATION_STREAM.into(),
+                    review_id: "review-cross".into(),
+                    reviewed_sha: ids::HEAD_248.into(),
+                    kind: Some(v1::FollowUpKind::Invariant as i32),
+                    summary: "Cross-subtree source lane".into(),
+                    state: Some(v1::FindingState::Open as i32),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed plan nodes");
+
+        let (root_live, _) = auth_agent(
+            &daemon,
+            "tok-root-plan",
+            ids::AGENT_COORDINATOR,
+            "coordinator",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let (lead_map, _) = auth_agent(
+            &daemon,
+            "tok-lead-plan",
+            ids::AGENT_MAP_VIEW,
+            "lead",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let (reviewer, _) = auth_agent(
+            &daemon,
+            "tok-rev-plan",
+            ids::AGENT_ROUTE_REPLAY,
+            "reviewer",
+            ids::MISSION_LIVE,
+        )
+        .await;
+
+        assert_eq!(
+            daemon
+                .submit(
+                    &lead_map,
+                    v1::RunReadyRequest {
+                        meta: cmd_meta(&lead_map, live_target(), 0),
+                        selection_ref: None,
+                    },
+                )
+                .await
+                .expect_err("lead cannot run unfiltered mission-wide RunReady")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &lead_map,
+                    v1::RunReadyRequest {
+                        meta: cmd_meta(&lead_map, live_target(), 0),
+                        selection_ref: Some(v1::Ref {
+                            kind: "plan_nodes".into(),
+                            id: "node-sibling-ready".into(),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .expect_err("lead cannot RunReady sibling lane inline")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let mixed_run_batch = stage_for_actor(
+            &daemon,
+            &lead_map,
+            live_target(),
+            v1::StagePurpose::RunSelection,
+            b"node-own-ready\nnode-sibling-ready\n".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            daemon
+                .submit(
+                    &lead_map,
+                    v1::RunReadyRequest {
+                        meta: cmd_meta(&lead_map, live_target(), 0),
+                        selection_ref: Some(mixed_run_batch),
+                    },
+                )
+                .await
+                .expect_err("lead cannot RunReady staged batch containing sibling lane")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert!(!daemon.read(|s| s.internal.nodes["node-own-ready"].running));
+        assert!(!daemon.read(|s| s.internal.nodes["node-sibling-ready"].running));
+
+        let own_run_batch = stage_for_actor(
+            &daemon,
+            &lead_map,
+            live_target(),
+            v1::StagePurpose::RunSelection,
+            b"node-own-ready\n".to_vec(),
+        )
+        .await;
+        let ran_own = daemon
+            .submit(
+                &lead_map,
+                v1::RunReadyRequest {
+                    meta: cmd_meta(&lead_map, live_target(), 0),
+                    selection_ref: Some(own_run_batch),
+                },
+            )
+            .await
+            .expect("lead RunReady own subtree staged batch succeeds");
+        assert_eq!(ran_own.revision, 1);
+
+        let search_rev = daemon.read(|s| s.get::<v1::PlanNode>("node-search-1").unwrap().revision);
+        assert_eq!(
+            daemon
+                .submit(
+                    &root_live,
+                    v1::CompactPlanRequest {
+                        meta: cmd_meta(
+                            &root_live,
+                            v1::Target {
+                                environment_id: ids::ENV_LOCAL.into(),
+                                ..Default::default()
+                            },
+                            0,
+                        ),
+                        milestone_id: "ms-cross-inline".into(),
+                        selection: vec![v1::NodeRevisionPrecondition {
+                            node_id: "node-search-1".into(),
+                            expected_revision: search_rev,
+                        }],
+                        selection_ref: None,
+                    },
+                )
+                .await
+                .expect_err("root cannot CompactPlan cross-mission node inline")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let mut cross_compact_bytes = Vec::new();
+        v1::NodeRevisionPrecondition {
+            node_id: "node-search-1".into(),
+            expected_revision: search_rev,
+        }
+        .encode_length_delimited(&mut cross_compact_bytes)
+        .expect("encode precondition");
+        let compact_target = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            mission_id: Some(ids::MISSION_LIVE.into()),
+            entity_id: Some("ms-cross-staged".into()),
+            ..Default::default()
+        };
+        let cross_compact_ref = stage_for_actor(
+            &daemon,
+            &root_live,
+            compact_target.clone(),
+            v1::StagePurpose::PlanCompactSelection,
+            cross_compact_bytes,
+        )
+        .await;
+        assert_eq!(
+            daemon
+                .submit(
+                    &root_live,
+                    v1::CompactPlanRequest {
+                        meta: cmd_meta(&root_live, compact_target, 0),
+                        milestone_id: "ms-cross-staged".into(),
+                        selection: vec![],
+                        selection_ref: Some(cross_compact_ref),
+                    },
+                )
+                .await
+                .expect_err("root cannot CompactPlan cross-mission node via staged batch")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let live_done_rev =
+            daemon.read(|s| s.get::<v1::PlanNode>("node-live-done").unwrap().revision);
+        let compact_own_req = v1::CompactPlanRequest {
+            meta: cmd_meta(&root_live, live_target(), 0),
+            milestone_id: "ms-live-own".into(),
+            selection: vec![v1::NodeRevisionPrecondition {
+                node_id: "node-live-done".into(),
+                expected_revision: live_done_rev,
+            }],
+            selection_ref: None,
+        };
+        let compacted = daemon
+            .submit(&root_live, compact_own_req.clone())
+            .await
+            .expect("root compacts own-mission node");
+        assert_eq!(compacted.phase, Some(v1::ReceiptPhase::Completed as i32));
+        let replayed_compact = daemon
+            .submit(&root_live, compact_own_req)
+            .await
+            .expect("valid root replays own-mission compact receipt");
+        assert_eq!(replayed_compact, compacted);
+
+        let map_rev = daemon.read(|s| s.get::<v1::PlanNode>(ids::NODE_MAP_VIEW).unwrap().revision);
+        let map_target = v1::Target {
+            node_id: Some(ids::NODE_MAP_VIEW.into()),
+            ..live_target()
+        };
+        assert_eq!(
+            daemon
+                .submit(
+                    &reviewer,
+                    v1::ReviewSubmitRequest {
+                        meta: cmd_meta(&reviewer, map_target.clone(), map_rev),
+                        reviewed_sha: ids::HEAD_248.into(),
+                        review_slot_id: "slot-rev-inline".into(),
+                        review_generation: 2,
+                        verdict: Some(v1::ReviewVerdict {
+                            verdict: Some(v1::Verdict::RequestChanges as i32),
+                            blocking_findings: vec![v1::FindingInput {
+                                severity: Some(v1::Severity::P1 as i32),
+                                summary: "Cross-mission finding".into(),
+                                affected_node_id: "node-search-1".into(),
+                                evidence_ref: None,
+                            }],
+                            follow_ups: vec![],
+                            batch_ref: None,
+                        }),
+                    },
+                )
+                .await
+                .expect_err("reviewer cannot attach inline finding on cross-mission affected_node")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let staged_bad_verdict = v1::ReviewVerdict {
+            verdict: Some(v1::Verdict::RequestChanges as i32),
+            blocking_findings: vec![],
+            follow_ups: vec![v1::FollowUp {
+                kind: Some(v1::FollowUpKind::Invariant as i32),
+                summary: "Staged cross-mission follow-up".into(),
+                affected_node_id: "node-search-1".into(),
+                evidence_ref: None,
+            }],
+            batch_ref: None,
+        }
+        .encode_to_vec();
+        let bad_verdict_ref = stage_for_actor(
+            &daemon,
+            &reviewer,
+            map_target.clone(),
+            v1::StagePurpose::ReviewVerdict,
+            staged_bad_verdict,
+        )
+        .await;
+        assert_eq!(
+            daemon
+                .submit(
+                    &reviewer,
+                    v1::ReviewSubmitRequest {
+                        meta: cmd_meta(&reviewer, map_target.clone(), map_rev),
+                        reviewed_sha: ids::HEAD_248.into(),
+                        review_slot_id: "slot-rev-staged".into(),
+                        review_generation: 2,
+                        verdict: Some(v1::ReviewVerdict {
+                            verdict: Some(v1::Verdict::RequestChanges as i32),
+                            blocking_findings: vec![],
+                            follow_ups: vec![],
+                            batch_ref: Some(bad_verdict_ref),
+                        }),
+                    },
+                )
+                .await
+                .expect_err("reviewer cannot attach cross-mission finding via staged verdict batch")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let staged_ok_verdict = v1::ReviewVerdict {
+            verdict: Some(v1::Verdict::RequestChanges as i32),
+            blocking_findings: vec![],
+            follow_ups: vec![v1::FollowUp {
+                kind: Some(v1::FollowUpKind::Invariant as i32),
+                summary: "Staged same-mission follow-up".into(),
+                affected_node_id: ids::NODE_MAP_VIEW.into(),
+                evidence_ref: None,
+            }],
+            batch_ref: None,
+        }
+        .encode_to_vec();
+        let ok_verdict_ref = stage_for_actor(
+            &daemon,
+            &reviewer,
+            map_target.clone(),
+            v1::StagePurpose::ReviewVerdict,
+            staged_ok_verdict,
+        )
+        .await;
+        let ok_staged_review = daemon
+            .submit(
+                &reviewer,
+                v1::ReviewSubmitRequest {
+                    meta: cmd_meta(&reviewer, map_target, map_rev),
+                    reviewed_sha: ids::HEAD_248.into(),
+                    review_slot_id: "slot-rev-staged-ok".into(),
+                    review_generation: 2,
+                    verdict: Some(v1::ReviewVerdict {
+                        verdict: Some(v1::Verdict::RequestChanges as i32),
+                        blocking_findings: vec![],
+                        follow_ups: vec![],
+                        batch_ref: Some(ok_verdict_ref),
+                    }),
+                },
+            )
+            .await
+            .expect("reviewer submits same-mission staged verdict batch");
+        assert_eq!(
+            ok_staged_review.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+
+        let fu_rev = daemon.read(|s| {
+            s.get::<v1::Finding>(ids::FOLLOW_UP_RECONNECT_TIMER)
+                .and_then(|f| f.r#ref.as_ref().map(|r| r.revision))
+                .unwrap()
+        });
+        let fu_target = v1::Target {
+            entity_id: Some(ids::FOLLOW_UP_RECONNECT_TIMER.into()),
+            ..live_target()
+        };
+        assert_eq!(
+            daemon
+                .submit(
+                    &lead_map,
+                    v1::TriageFindingRequest {
+                        meta: cmd_meta(&lead_map, fu_target.clone(), fu_rev),
+                        disposition: Some(v1::TriageDisposition::BoundLane as i32),
+                        reason: None,
+                        revisit_when: None,
+                        assignee: None,
+                        prerequisite: Some(v1::Ref {
+                            kind: "plan_nodes".into(),
+                            id: "node-sibling-ready".into(),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .expect_err("lead cannot bind prerequisite outside own subtree")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &lead_map,
+                    v1::TriageFindingRequest {
+                        meta: cmd_meta(&lead_map, fu_target.clone(), fu_rev),
+                        disposition: Some(v1::TriageDisposition::FixNow as i32),
+                        reason: None,
+                        revisit_when: None,
+                        assignee: Some(ids::AGENT_EVENTS.into()),
+                        prerequisite: None,
+                    },
+                )
+                .await
+                .expect_err("lead cannot assign finding outside own subtree")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &lead_map,
+                    v1::TriageFindingRequest {
+                        meta: cmd_meta(&lead_map, fu_target.clone(), fu_rev),
+                        disposition: Some(v1::TriageDisposition::HotfixSpawned as i32),
+                        reason: None,
+                        revisit_when: None,
+                        assignee: Some("agent-sr-1".into()),
+                        prerequisite: None,
+                    },
+                )
+                .await
+                .expect_err("lead cannot spawn hotfix assigned to cross-mission agent")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &lead_map,
+                    v1::TriageFindingRequest {
+                        meta: cmd_meta(
+                            &lead_map,
+                            v1::Target {
+                                entity_id: Some("finding-cross-source".into()),
+                                ..live_target()
+                            },
+                            1,
+                        ),
+                        disposition: Some(v1::TriageDisposition::Deferred as i32),
+                        reason: Some("later".into()),
+                        revisit_when: Some("v2".into()),
+                        assignee: None,
+                        prerequisite: None,
+                    },
+                )
+                .await
+                .expect_err("lead cannot triage finding whose source_lane is outside own subtree")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        let ok_triage = daemon
+            .submit(
+                &lead_map,
+                v1::TriageFindingRequest {
+                    meta: cmd_meta(&lead_map, fu_target, fu_rev),
+                    disposition: Some(v1::TriageDisposition::FixNow as i32),
+                    reason: None,
+                    revisit_when: None,
+                    assignee: Some(ids::AGENT_ROUTE_REPLAY.into()),
+                    prerequisite: None,
+                },
+            )
+            .await
+            .expect("lead triages own subtree finding to own descendant");
+        assert_eq!(ok_triage.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fail_closed_reads_filter_leases_waiters_artifacts_and_chunks() {
+        use akort_proto::v1::environment_service_server::EnvironmentService;
+        use akort_proto::v1::mission_service_server::MissionService;
+        use tonic::metadata::MetadataValue;
+
+        let dir = TempDir::new("fail-closed-reads");
+        let daemon = open_seeded(&dir);
+
+        let (_worker, worker_bearer) = auth_agent(
+            &daemon,
+            "tok-read-w1",
+            "agent-w001",
+            "implementer",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let (_lead, lead_bearer) = auth_agent(
+            &daemon,
+            "tok-read-lead",
+            ids::AGENT_MAP_VIEW,
+            "lead",
+            ids::MISSION_LIVE,
+        )
+        .await;
+
+        let owner = Actor::owner();
+        for (resource, holder) in [
+            ("compile", "agent-w001"),
+            ("compile", ids::AGENT_MAP_VIEW),
+            ("compile", ids::AGENT_EVENTS),
+            ("compile", "agent-sr-1"),
+            ("compile", "holder-unresolvable"),
+            ("gpu", ids::AGENT_ROUTE_REPLAY),
+            ("gpu", "holder-unresolvable-waiter"),
+            ("gpu", "agent-w001"),
+        ] {
+            let r = daemon
+                .submit(
+                    &owner,
+                    v1::AcquireLeaseRequest {
+                        meta: cmd_meta(&owner, live_target(), 0),
+                        resource_key: resource.into(),
+                        holder_id: holder.into(),
+                        slots: 1,
+                    },
+                )
+                .await
+                .expect("acquire lease/waiter");
+            assert!(matches!(
+                r.phase.and_then(|p| v1::ReceiptPhase::try_from(p).ok()),
+                Some(v1::ReceiptPhase::Completed | v1::ReceiptPhase::Accepted)
+            ));
+        }
+
+        daemon
+            .host(|tx| {
+                let put_art = |tx: &mut Tx, id: &str, author: &str| {
+                    tx.put(v1::Artifact {
+                        r#ref: Some(tx.make_ref("artifacts", id, 1)),
+                        author_id: author.into(),
+                        media_type: "text/plain".into(),
+                        ..Default::default()
+                    });
+                    tx.put(v1::Chunk {
+                        r#ref: Some(tx.make_ref("chunks", &format!("{id}/0"), 1)),
+                        ordinal: 0,
+                        data: format!("body:{id}").into_bytes(),
+                        digest: format!("digest:{id}"),
+                    });
+                };
+                put_art(tx, "art-empty", "");
+                put_art(tx, "art-owner-unscoped", "owner");
+                put_art(tx, "art-host-unscoped", "host");
+                put_art(tx, "art-owner-live-linked", "owner");
+                put_art(tx, "art-owner-finding-only", "owner");
+                put_art(tx, "art-host-contract-only", "host");
+                put_art(tx, "art-host-check-only", "host");
+                put_art(tx, "art-host-search-linked", "host");
+                put_art(tx, "art-live-agent", "agent-w001");
+                put_art(tx, "art-search-agent", "agent-sr-1");
+
+                if let Some(meta) = tx.internal().nodes.get_mut(ids::NODE_MAP_VIEW) {
+                    meta.attestation = Some(crate::state::Attestation {
+                        artifact_ref: Some("art-owner-live-linked".into()),
+                        ..meta.attestation.clone().unwrap_or_default()
+                    });
+                }
+                if let Some(mut finding) =
+                    tx.get::<v1::Finding>(ids::FOLLOW_UP_REPLAY_TEST).cloned()
+                {
+                    finding.evidence_ref =
+                        Some(tx.make_ref("artifacts", "art-owner-finding-only", 1));
+                    tx.put(finding);
+                }
+                tx.put(v1::Contract {
+                    r#ref: Some(tx.make_ref("contracts", "contract-live-1", 1)),
+                    mission_id: ids::MISSION_LIVE.into(),
+                    name: "LiveContract".into(),
+                    version: 1,
+                    signature_ref: Some(tx.make_ref("artifacts", "art-host-contract-only", 1)),
+                    ..Default::default()
+                });
+                tx.put(v1::Stage {
+                    r#ref: Some(tx.make_ref("stages", "stage-live-art-test", 1)),
+                    owner: Some(tx.make_ref("missions", ids::MISSION_LIVE, 1)),
+                    ordinal: 99,
+                    name: "LiveStage".into(),
+                    ..Default::default()
+                });
+                tx.put(v1::StageCheck {
+                    r#ref: Some(tx.make_ref("stage_checks", "check-live-art-test", 1)),
+                    stage_id: "stage-live-art-test".into(),
+                    ordinal: 1,
+                    name: "Check".into(),
+                    evidence_ref: Some(tx.make_ref("artifacts", "art-host-check-only", 1)),
+                    ..Default::default()
+                });
+                tx.put(v1::Handoff {
+                    r#ref: Some(tx.make_ref("handoffs", "handoff-search-1", 1)),
+                    mission_id: ids::MISSION_SEARCH.into(),
+                    checkpoint_ref: Some(tx.make_ref("artifacts", "art-host-search-linked", 1)),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed artifacts");
+
+        let svc = crate::server::AkortService::new(daemon.clone());
+        fn with_bearer<T>(req_body: T, bearer: &str) -> tonic::Request<T> {
+            let mut req = tonic::Request::new(req_body);
+            req.metadata_mut().insert(
+                crate::server::CREDENTIAL_HEADER,
+                MetadataValue::try_from(bearer).expect("meta"),
+            );
+            req
+        }
+
+        let worker_leases = svc
+            .list_leases(with_bearer(
+                v1::ListLeasesRequest::default(),
+                &worker_bearer,
+            ))
+            .await
+            .expect("worker list_leases")
+            .into_inner()
+            .rows;
+        let worker_lease_holders: Vec<&str> =
+            worker_leases.iter().map(|l| l.holder_id.as_str()).collect();
+        assert_eq!(worker_lease_holders, vec!["agent-w001"]);
+
+        let worker_waiters = svc
+            .list_waiters(with_bearer(
+                v1::ListWaitersRequest::default(),
+                &worker_bearer,
+            ))
+            .await
+            .expect("worker list_waiters")
+            .into_inner()
+            .rows;
+        let worker_waiter_holders: Vec<&str> = worker_waiters
+            .iter()
+            .map(|w| w.holder_id.as_str())
+            .collect();
+        assert_eq!(worker_waiter_holders, vec!["agent-w001"]);
+
+        let lead_leases = svc
+            .list_leases(with_bearer(v1::ListLeasesRequest::default(), &lead_bearer))
+            .await
+            .expect("lead list_leases")
+            .into_inner()
+            .rows;
+        let mut lead_lease_holders: Vec<&str> =
+            lead_leases.iter().map(|l| l.holder_id.as_str()).collect();
+        lead_lease_holders.sort();
+        assert_eq!(
+            lead_lease_holders,
+            vec![ids::AGENT_MAP_VIEW, ids::AGENT_ROUTE_REPLAY]
+        );
+
+        let lead_waiters = svc
+            .list_waiters(with_bearer(v1::ListWaitersRequest::default(), &lead_bearer))
+            .await
+            .expect("lead list_waiters")
+            .into_inner()
+            .rows;
+        assert!(
+            lead_waiters.is_empty(),
+            "lead must not see sibling, cross-mission, or unresolvable waiters: {lead_waiters:?}"
+        );
+
+        let worker_artifacts = svc
+            .list_artifacts(with_bearer(
+                v1::ListArtifactsRequest::default(),
+                &worker_bearer,
+            ))
+            .await
+            .expect("worker list_artifacts")
+            .into_inner()
+            .rows;
+        let mut art_ids: Vec<String> = worker_artifacts
+            .iter()
+            .map(|a| crate::state::ref_id(&a.r#ref))
+            .collect();
+        art_ids.sort();
+        assert_eq!(art_ids, vec!["art-live-agent", "art-owner-live-linked"]);
+
+        let worker_chunks = svc
+            .list_chunks(with_bearer(
+                v1::ListChunksRequest::default(),
+                &worker_bearer,
+            ))
+            .await
+            .expect("worker list_chunks")
+            .into_inner()
+            .rows;
+        let mut chunk_ids: Vec<String> = worker_chunks
+            .iter()
+            .map(|c| crate::state::ref_id(&c.r#ref))
+            .collect();
+        chunk_ids.sort();
+        assert_eq!(
+            chunk_ids,
+            vec!["art-live-agent/0", "art-owner-live-linked/0"]
+        );
+
+        assert_eq!(
+            svc.list_chunks(with_bearer(
+                v1::ListChunksRequest {
+                    window: None,
+                    source: Some(v1::Ref {
+                        kind: "artifacts".into(),
+                        id: "art-owner-unscoped".into(),
+                        ..Default::default()
+                    }),
+                },
+                &worker_bearer,
+            ))
+            .await
+            .expect_err("direct chunk read on unscoped owner artifact denied")
+            .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn exact_token_id_revalidated_before_replay_and_on_get_receipt() {
+        let dir = TempDir::new("exact-token-replay");
+        let daemon = open_seeded(&dir);
+
+        let (worker_a, _) = auth_agent(
+            &daemon,
+            "tok-same-a",
+            "agent-w001",
+            "implementer",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let (worker_b, _) = auth_agent(
+            &daemon,
+            "tok-same-b",
+            "agent-w001",
+            "implementer",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        assert!(matches!(
+            worker_a.kind,
+            ActorKind::Agent { ref token_id, .. } if token_id == "tok-same-a"
+        ));
+
+        let req_a = v1::AcquireLeaseRequest {
+            meta: cmd_meta(&worker_a, live_target(), 0),
+            resource_key: "compile".into(),
+            holder_id: "agent-w001".into(),
+            slots: 1,
+        };
+        let rid_a = req_a.meta.as_ref().unwrap().client_request_id.clone();
+        let receipt_a = daemon
+            .submit(&worker_a, req_a.clone())
+            .await
+            .expect("worker_a initial submit");
+        assert_eq!(receipt_a.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+        let replayed_while_active = daemon
+            .submit(&worker_a, req_a.clone())
+            .await
+            .expect("active worker_a replays own receipt");
+        assert_eq!(replayed_while_active, receipt_a);
+
+        daemon
+            .host(|tx| {
+                tx.sql
+                    .execute(
+                        "UPDATE agent_tokens SET revoked = 1 WHERE token_id = 'tok-same-a'",
+                        [],
+                    )
+                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("revoke tok-same-a only");
+
+        assert_eq!(
+            daemon
+                .submit(&worker_a, req_a)
+                .await
+                .expect_err("revoked tok-same-a blocked BEFORE receipt replay even with active sibling tok-same-b")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .get_receipt(
+                    &worker_a,
+                    v1::ReceiptQuery {
+                        environment_id: ids::ENV_LOCAL.into(),
+                        device_id: worker_a.device.clone(),
+                        client_request_id: rid_a.clone(),
+                    },
+                )
+                .await
+                .expect_err("revoked tok-same-a blocked on get_receipt")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .read_authorized(
+                    &worker_a,
+                    ReadScope::Plan {
+                        mission_id: Some(ids::MISSION_LIVE.into()),
+                        node_id: None,
+                    },
+                    |_| (),
+                )
+                .await
+                .expect_err("revoked tok-same-a blocked on read_authorized")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let req_b = v1::AcquireLeaseRequest {
+            meta: cmd_meta(&worker_b, live_target(), 0),
+            resource_key: "compile".into(),
+            holder_id: "agent-w001".into(),
+            slots: 1,
+        };
+        let rid_b = req_b.meta.as_ref().unwrap().client_request_id.clone();
+        daemon
+            .submit(&worker_b, req_b.clone())
+            .await
+            .expect("active sibling tok-same-b still works");
+        daemon
+            .get_receipt(
+                &worker_b,
+                v1::ReceiptQuery {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    device_id: worker_b.device.clone(),
+                    client_request_id: rid_b.clone(),
+                },
+            )
+            .await
+            .expect("active sibling tok-same-b reads receipt");
+
+        daemon
+            .host(|tx| {
+                tx.internal()
+                    .missions
+                    .get_mut(ids::MISSION_LIVE)
+                    .expect("mission")
+                    .owner_epoch = 2;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("bump owner_epoch");
+
+        assert_eq!(
+            daemon
+                .get_receipt(
+                    &worker_b,
+                    v1::ReceiptQuery {
+                        environment_id: ids::ENV_LOCAL.into(),
+                        device_id: worker_b.device.clone(),
+                        client_request_id: rid_b.clone(),
+                    },
+                )
+                .await
+                .expect_err("stale owner_epoch blocked on get_receipt")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(&worker_b, req_b.clone())
+                .await
+                .expect_err("stale owner_epoch blocked before receipt replay")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        daemon
+            .host(|tx| {
+                tx.internal()
+                    .missions
+                    .get_mut(ids::MISSION_LIVE)
+                    .expect("mission")
+                    .owner_epoch = 1;
+                let mut pin = tx.get::<v1::Pin>("agent-w001").cloned().expect("pin");
+                pin.generation += 1;
+                tx.put(pin);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("bump pin_generation");
+
+        assert_eq!(
+            daemon
+                .get_receipt(
+                    &worker_b,
+                    v1::ReceiptQuery {
+                        environment_id: ids::ENV_LOCAL.into(),
+                        device_id: worker_b.device.clone(),
+                        client_request_id: rid_b,
+                    },
+                )
+                .await
+                .expect_err("stale pin_generation blocked on get_receipt")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(&worker_b, req_b)
+                .await
+                .expect_err("stale pin_generation blocked before receipt replay")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn pairing_requires_owner_protects_active_devices_and_rejects_reserved_ids() {
+        let dir = TempDir::new("pairing-authz");
+        let daemon = open_seeded(&dir);
+
+        let owner = Actor::owner();
+        let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+        let env_target = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            ..Default::default()
+        };
+        let identity = |device_id: &str, secret: &str| {
+            Some(v1::DeviceIdentity {
+                device_id: device_id.into(),
+                label: "Test Device".into(),
+                public_key: secret.into(),
+                platform_key: "ios".into(),
+                ..Default::default()
+            })
+        };
+
+        assert_eq!(
+            daemon
+                .submit(
+                    &phone,
+                    v1::BeginPairingRequest {
+                        meta: cmd_meta(&phone, env_target.clone(), 0),
+                        identity: identity("device-new", "sec-1"),
+                    },
+                )
+                .await
+                .expect_err("paired device cannot BeginPairing")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &phone,
+                    v1::PairDeviceRequest {
+                        meta: cmd_meta(&phone, env_target.clone(), 0),
+                        code_ref: Some(v1::Ref {
+                            kind: "pairing_codes".into(),
+                            id: "pair-000001".into(),
+                            ..Default::default()
+                        }),
+                        identity: identity("device-new", "sec-1"),
+                    },
+                )
+                .await
+                .expect_err("paired device cannot PairDevice")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &phone,
+                    v1::RevokeDeviceRequest {
+                        meta: cmd_meta(&phone, env_target.clone(), 0),
+                        device_id: "device-pixel".into(),
+                    },
+                )
+                .await
+                .expect_err("paired device cannot RevokeDevice")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        for reserved in [
+            "",
+            "   ",
+            "desktop-local",
+            "local",
+            "owner",
+            "host",
+            "agent-w001",
+            "agent:agent-w001",
+        ] {
+            let receipt = daemon
+                .submit(
+                    &owner,
+                    v1::BeginPairingRequest {
+                        meta: cmd_meta(&owner, env_target.clone(), 0),
+                        identity: identity(reserved, "sec-1"),
+                    },
+                )
+                .await
+                .expect("owner submit reserved device_id");
+            assert_eq!(
+                receipt.phase,
+                Some(v1::ReceiptPhase::Rejected as i32),
+                "reserved device_id {reserved:?} must be rejected"
+            );
+            assert_eq!(
+                receipt.issue.and_then(|i| i.code),
+                Some(v1::IssueCode::InvalidArgument as i32)
+            );
+        }
+
+        let overwrite_active = daemon
+            .submit(
+                &owner,
+                v1::BeginPairingRequest {
+                    meta: cmd_meta(&owner, env_target.clone(), 0),
+                    identity: identity(ids::DEVICE_PHONE, "hijack-secret"),
+                },
+            )
+            .await
+            .expect("owner overwrite attempt");
+        assert_eq!(
+            overwrite_active.phase,
+            Some(v1::ReceiptPhase::Rejected as i32)
+        );
+        assert_eq!(
+            overwrite_active.issue.and_then(|i| i.code),
+            Some(v1::IssueCode::RevisionConflict as i32)
+        );
+        daemon
+            .authenticate(
+                None,
+                Some(ids::DEVICE_PHONE),
+                Some(ids::DEVICE_PHONE_CREDENTIAL),
+                false,
+            )
+            .expect("original active device credential stays intact");
+
+        let revoked = daemon
+            .submit(
+                &owner,
+                v1::RevokeDeviceRequest {
+                    meta: cmd_meta(&owner, env_target.clone(), 0),
+                    device_id: ids::DEVICE_PHONE.into(),
+                },
+            )
+            .await
+            .expect("owner revokes device");
+        assert_eq!(revoked.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+        let begun = daemon
+            .submit(
+                &owner,
+                v1::BeginPairingRequest {
+                    meta: cmd_meta(&owner, env_target.clone(), 0),
+                    identity: identity(ids::DEVICE_PHONE, "clean-repaired-secret"),
+                },
+            )
+            .await
+            .expect("owner begins clean re-pair after revoke");
+        assert_eq!(begun.phase, Some(v1::ReceiptPhase::Completed as i32));
+        let repaired = daemon
+            .submit(
+                &owner,
+                v1::PairDeviceRequest {
+                    meta: cmd_meta(&owner, env_target, 0),
+                    code_ref: begun.result,
+                    identity: identity(ids::DEVICE_PHONE, "clean-repaired-secret"),
+                },
+            )
+            .await
+            .expect("owner completes clean re-pair");
+        assert_eq!(repaired.phase, Some(v1::ReceiptPhase::Completed as i32));
+        daemon
+            .authenticate(
+                None,
+                Some(ids::DEVICE_PHONE),
+                Some("clean-repaired-secret"),
+                false,
+            )
+            .expect("re-paired credential authenticates");
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn empty_device_id_rejected_on_submit_and_get_receipt() {
+        let dir = TempDir::new("empty-device-id");
+        let daemon = open_seeded(&dir);
+
+        let owner = Actor::owner();
+        let phone = Actor::device("principal-owner", ids::DEVICE_PHONE);
+        let (worker, _) = auth_agent(
+            &daemon,
+            "tok-empty-dev",
+            "agent-w001",
+            "implementer",
+            ids::MISSION_LIVE,
+        )
+        .await;
+
+        for actor in [&owner, &phone, &worker] {
+            let submit_err = daemon
+                .submit(
+                    actor,
+                    v1::AcquireLeaseRequest {
+                        meta: Some(v1::CommandMeta {
+                            client_request_id: akort_proto::new_request_id(),
+                            target: Some(live_target()),
+                            expected_revision: 0,
+                            device_id: String::new(),
+                        }),
+                        resource_key: "compile".into(),
+                        holder_id: "agent-w001".into(),
+                        slots: 1,
+                    },
+                )
+                .await
+                .expect_err("empty meta.device_id rejected on submit");
+            assert_eq!(submit_err.code(), tonic::Code::InvalidArgument);
+
+            let receipt_err = daemon
+                .get_receipt(
+                    actor,
+                    v1::ReceiptQuery {
+                        environment_id: ids::ENV_LOCAL.into(),
+                        device_id: String::new(),
+                        client_request_id: akort_proto::new_request_id(),
+                    },
+                )
+                .await
+                .expect_err("empty query.device_id rejected on get_receipt");
+            assert_eq!(receipt_err.code(), tonic::Code::InvalidArgument);
+        }
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn state_dir_0700_and_exclusive_lock_blocks_second_daemon() {
+        let base = if std::env::temp_dir().as_os_str().len() > 50 {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let suffix = &uuid::Uuid::now_v7().simple().to_string()[..12];
+        let path = base.join(format!("akort-lock-{suffix}"));
+        std::fs::create_dir_all(&path).expect("create short temp dir");
+        let dir = TempDir(path);
+        let daemon1 = open_seeded(&dir);
+        let token1 = daemon1.owner_session_token().to_owned();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&dir.0)
+                .expect("dir metadata")
+                .permissions()
+                .mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
+            let lock_mode = std::fs::metadata(dir.0.join(LOCK_FILE))
+                .expect("lock metadata")
+                .permissions()
+                .mode();
+            assert_eq!(lock_mode & 0o777, 0o600);
+        }
+
+        let err = AkortDaemon::open(
+            DaemonConfig::new(&dir.0)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .err()
+        .expect("second daemon in same state_dir must fail fast");
+        assert!(
+            err.to_string().contains("already locked"),
+            "unexpected lock error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.0.join(SESSION_TOKEN_FILE)).expect("session token"),
+            token1,
+            "failed second daemon must not overwrite active session.token"
+        );
+
+        #[cfg(unix)]
+        {
+            let sock_path = dir.0.join(UNIX_SOCKET_FILE);
+            let listener = crate::server::bind_uds(&sock_path)
+                .await
+                .expect("first bind_uds");
+            let second_bind = crate::server::bind_uds(&sock_path)
+                .await
+                .expect_err("second bind_uds must refuse active socket");
+            assert!(
+                second_bind.to_string().contains("already active"),
+                "unexpected bind_uds error: {second_bind}"
+            );
+            drop(listener);
+            let _ = std::fs::remove_file(&sock_path);
+        }
+
+        daemon1.shutdown();
+        let daemon3 = open_seeded(&dir);
+        daemon3.shutdown();
+    }
+
+    #[tokio::test]
+    async fn finding_evidence_ref_cannot_smuggle_or_grant_foreign_artifact_access() {
+        use akort_proto::v1::mission_service_server::MissionService;
+        use tonic::metadata::MetadataValue;
+
+        let dir = TempDir::new("artifact-ref-smuggling");
+        let daemon = open_seeded(&dir);
+
+        let (reviewer, reviewer_bearer) = auth_agent(
+            &daemon,
+            "tok-art-reviewer",
+            ids::AGENT_ROUTE_REPLAY,
+            "reviewer",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let (root_live, _) = auth_agent(
+            &daemon,
+            "tok-art-root-live",
+            ids::AGENT_COORDINATOR,
+            "coordinator",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let (worker, _) = auth_agent(
+            &daemon,
+            "tok-art-worker",
+            "agent-w001",
+            "implementer",
+            ids::MISSION_LIVE,
+        )
+        .await;
+
+        daemon
+            .host(|tx| {
+                let put_art = |tx: &mut Tx, id: &str, author: &str| {
+                    tx.put(v1::Artifact {
+                        r#ref: Some(tx.make_ref("artifacts", id, 1)),
+                        author_id: author.into(),
+                        media_type: "text/plain".into(),
+                        ..Default::default()
+                    });
+                    tx.put(v1::Chunk {
+                        r#ref: Some(tx.make_ref("chunks", &format!("{id}/0"), 1)),
+                        ordinal: 0,
+                        data: format!("secret:{id}").into_bytes(),
+                        digest: format!("digest:{id}"),
+                    });
+                };
+                put_art(tx, "art-search-secret", "agent-sr-1");
+                put_art(tx, "art-owner-unscoped", "owner");
+                put_art(tx, "art-host-search-att", "host");
+                put_art(tx, "art-live-agent", "agent-w001");
+                put_art(tx, "art-owner-live-att", "owner");
+
+                tx.internal().nodes.insert(
+                    "node-search-att".into(),
+                    crate::state::NodeMeta {
+                        mission_id: ids::MISSION_SEARCH.into(),
+                        repo_id: "atlas-search".into(),
+                        attestation: Some(crate::state::Attestation {
+                            artifact_ref: Some("art-host-search-att".into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                );
+                if let Some(meta) = tx.internal().nodes.get_mut(ids::NODE_MAP_VIEW) {
+                    meta.attestation = Some(crate::state::Attestation {
+                        artifact_ref: Some("art-owner-live-att".into()),
+                        ..meta.attestation.clone().unwrap_or_default()
+                    });
+                }
+                tx.put(v1::Stage {
+                    r#ref: Some(tx.make_ref("stages", "stage-live-check", 1)),
+                    owner: Some(tx.make_ref("missions", ids::MISSION_LIVE, 1)),
+                    ordinal: 1,
+                    name: "LiveCheckStage".into(),
+                    ..Default::default()
+                });
+                tx.put(v1::StageCheck {
+                    r#ref: Some(tx.make_ref("stage_checks", "check-live-1", 1)),
+                    stage_id: "stage-live-check".into(),
+                    ordinal: 1,
+                    name: "Tests".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed artifacts");
+
+        let map_rev = daemon.read(|s| s.get::<v1::PlanNode>(ids::NODE_MAP_VIEW).unwrap().revision);
+        let map_target = v1::Target {
+            node_id: Some(ids::NODE_MAP_VIEW.into()),
+            ..live_target()
+        };
+
+        for bad_ref in [
+            v1::Ref {
+                kind: "artifacts".into(),
+                id: "art-search-secret".into(),
+                ..Default::default()
+            },
+            v1::Ref {
+                kind: "evidence".into(),
+                id: "art-search-secret".into(),
+                ..Default::default()
+            },
+            v1::Ref {
+                kind: "chunks".into(),
+                id: "art-search-secret/0".into(),
+                ..Default::default()
+            },
+            v1::Ref {
+                kind: "artifacts".into(),
+                id: "art-owner-unscoped".into(),
+                ..Default::default()
+            },
+            v1::Ref {
+                kind: "artifacts".into(),
+                id: "art-host-search-att".into(),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                daemon
+                    .submit(
+                        &reviewer,
+                        v1::ReviewSubmitRequest {
+                            meta: cmd_meta(&reviewer, map_target.clone(), map_rev),
+                            reviewed_sha: ids::HEAD_248.into(),
+                            review_slot_id: "slot-smuggle-inline".into(),
+                            review_generation: 2,
+                            verdict: Some(v1::ReviewVerdict {
+                                verdict: Some(v1::Verdict::RequestChanges as i32),
+                                blocking_findings: vec![v1::FindingInput {
+                                    severity: Some(v1::Severity::P1 as i32),
+                                    summary: "Smuggled evidence".into(),
+                                    affected_node_id: ids::NODE_MAP_VIEW.into(),
+                                    evidence_ref: Some(bad_ref.clone()),
+                                }],
+                                follow_ups: vec![],
+                                batch_ref: None,
+                            }),
+                        },
+                    )
+                    .await
+                    .expect_err("ReviewSubmit inline foreign evidence_ref must be denied")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+
+            let finding_rev = daemon.read(|s| {
+                s.get::<v1::Finding>(ids::FOLLOW_UP_REPLAY_TEST)
+                    .and_then(|f| f.r#ref.as_ref())
+                    .map(|r| r.revision)
+                    .unwrap()
+            });
+            assert_eq!(
+                daemon
+                    .submit(
+                        &reviewer,
+                        v1::UpdateFindingRequest {
+                            meta: cmd_meta(
+                                &reviewer,
+                                v1::Target {
+                                    entity_id: Some(ids::FOLLOW_UP_REPLAY_TEST.into()),
+                                    ..live_target()
+                                },
+                                finding_rev,
+                            ),
+                            state: Some(v1::FindingState::Open as i32),
+                            evidence_ref: Some(bad_ref.clone()),
+                        },
+                    )
+                    .await
+                    .expect_err("UpdateFinding foreign evidence_ref must be denied")
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+
+        let staged_smuggle = v1::ReviewVerdict {
+            verdict: Some(v1::Verdict::RequestChanges as i32),
+            blocking_findings: vec![],
+            follow_ups: vec![v1::FollowUp {
+                kind: Some(v1::FollowUpKind::Invariant as i32),
+                summary: "Staged foreign artifact ref".into(),
+                affected_node_id: ids::NODE_MAP_VIEW.into(),
+                evidence_ref: Some(v1::Ref {
+                    kind: "artifacts".into(),
+                    id: "art-search-secret".into(),
+                    ..Default::default()
+                }),
+            }],
+            batch_ref: None,
+        }
+        .encode_to_vec();
+        let smuggle_batch_ref = stage_for_actor(
+            &daemon,
+            &reviewer,
+            map_target.clone(),
+            v1::StagePurpose::ReviewVerdict,
+            staged_smuggle,
+        )
+        .await;
+        assert_eq!(
+            daemon
+                .submit(
+                    &reviewer,
+                    v1::ReviewSubmitRequest {
+                        meta: cmd_meta(&reviewer, map_target.clone(), map_rev),
+                        reviewed_sha: ids::HEAD_248.into(),
+                        review_slot_id: "slot-smuggle-staged".into(),
+                        review_generation: 2,
+                        verdict: Some(v1::ReviewVerdict {
+                            verdict: Some(v1::Verdict::RequestChanges as i32),
+                            blocking_findings: vec![],
+                            follow_ups: vec![],
+                            batch_ref: Some(smuggle_batch_ref),
+                        }),
+                    },
+                )
+                .await
+                .expect_err("ReviewSubmit staged foreign evidence_ref must be denied")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let foreign_ref = v1::Ref {
+            kind: "artifacts".into(),
+            id: "art-search-secret".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            daemon
+                .submit(
+                    &root_live,
+                    v1::PublishContractRequest {
+                        meta: cmd_meta(&root_live, map_target.clone(), 0),
+                        signature_ref: Some(foreign_ref.clone()),
+                        name: "LeakedContract".into(),
+                        expected_version: 0,
+                    },
+                )
+                .await
+                .expect_err("PublishContract foreign signature_ref must be denied")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &worker,
+                    v1::UpdateStageRequest {
+                        meta: cmd_meta(&worker, live_target(), 0),
+                        check_id: "check-live-1".into(),
+                        evidence_ref: Some(foreign_ref.clone()),
+                        waive_reason: None,
+                    },
+                )
+                .await
+                .expect_err("UpdateStage foreign evidence_ref must be denied")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &worker,
+                    v1::AskParentRequest {
+                        meta: cmd_meta(
+                            &worker,
+                            v1::Target {
+                                entity_id: Some("agent-w001".into()),
+                                ..live_target()
+                            },
+                            0,
+                        ),
+                        context_ref: Some(foreign_ref),
+                    },
+                )
+                .await
+                .expect_err("AskParent foreign context_ref must be denied")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let ok_review = daemon
+            .submit(
+                &reviewer,
+                v1::ReviewSubmitRequest {
+                    meta: cmd_meta(&reviewer, map_target, map_rev),
+                    reviewed_sha: ids::HEAD_248.into(),
+                    review_slot_id: "slot-legit-art".into(),
+                    review_generation: 2,
+                    verdict: Some(v1::ReviewVerdict {
+                        verdict: Some(v1::Verdict::RequestChanges as i32),
+                        blocking_findings: vec![v1::FindingInput {
+                            severity: Some(v1::Severity::P1 as i32),
+                            summary: "Legit own-mission evidence".into(),
+                            affected_node_id: ids::NODE_MAP_VIEW.into(),
+                            evidence_ref: Some(v1::Ref {
+                                kind: "artifacts".into(),
+                                id: "art-live-agent".into(),
+                                ..Default::default()
+                            }),
+                        }],
+                        follow_ups: vec![],
+                        batch_ref: None,
+                    }),
+                },
+            )
+            .await
+            .expect("ReviewSubmit with own-mission artifact succeeds");
+        assert_eq!(ok_review.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+        let finding_rev = daemon.read(|s| {
+            s.get::<v1::Finding>(ids::FOLLOW_UP_REPLAY_TEST)
+                .and_then(|f| f.r#ref.as_ref())
+                .map(|r| r.revision)
+                .unwrap()
+        });
+        let ok_update = daemon
+            .submit(
+                &reviewer,
+                v1::UpdateFindingRequest {
+                    meta: cmd_meta(
+                        &reviewer,
+                        v1::Target {
+                            entity_id: Some(ids::FOLLOW_UP_REPLAY_TEST.into()),
+                            ..live_target()
+                        },
+                        finding_rev,
+                    ),
+                    state: Some(v1::FindingState::Open as i32),
+                    evidence_ref: Some(v1::Ref {
+                        kind: "artifacts".into(),
+                        id: "art-owner-live-att".into(),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("UpdateFinding with trusted mission-linked artifact succeeds");
+        assert_eq!(ok_update.phase, Some(v1::ReceiptPhase::Completed as i32));
+
+        // Even if a persisted finding already carries a foreign or unscoped evidence_ref, reads still deny it.
+        daemon
+            .host(|tx| {
+                tx.put(v1::Finding {
+                    r#ref: Some(tx.make_ref("findings", "finding-preexisting-foreign", 1)),
+                    lane_id: ids::NODE_MAP_VIEW.into(),
+                    summary: "Preexisting foreign ref".into(),
+                    evidence_ref: Some(tx.make_ref("artifacts", "art-search-secret", 1)),
+                    state: Some(v1::FindingState::Open as i32),
+                    ..Default::default()
+                });
+                tx.put(v1::Finding {
+                    r#ref: Some(tx.make_ref("findings", "finding-preexisting-owner", 1)),
+                    lane_id: ids::NODE_MAP_VIEW.into(),
+                    summary: "Preexisting unscoped owner ref".into(),
+                    evidence_ref: Some(tx.make_ref("artifacts", "art-owner-unscoped", 1)),
+                    state: Some(v1::FindingState::Open as i32),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed findings with foreign evidence_ref");
+
+        let svc = crate::server::AkortService::new(daemon.clone());
+        fn with_bearer<T>(req_body: T, bearer: &str) -> tonic::Request<T> {
+            let mut req = tonic::Request::new(req_body);
+            req.metadata_mut().insert(
+                crate::server::CREDENTIAL_HEADER,
+                MetadataValue::try_from(bearer).expect("meta"),
+            );
+            req
+        }
+
+        let listed = svc
+            .list_artifacts(with_bearer(
+                v1::ListArtifactsRequest::default(),
+                &reviewer_bearer,
+            ))
+            .await
+            .expect("list_artifacts")
+            .into_inner()
+            .rows;
+        let mut art_ids: Vec<String> = listed
+            .iter()
+            .map(|a| crate::state::ref_id(&a.r#ref))
+            .collect();
+        art_ids.sort();
+        assert_eq!(art_ids, vec!["art-live-agent", "art-owner-live-att"]);
+
+        for denied_id in [
+            "art-search-secret",
+            "art-owner-unscoped",
+            "art-host-search-att",
+        ] {
+            assert_eq!(
+                svc.list_artifacts(with_bearer(
+                    v1::ListArtifactsRequest {
+                        window: Some(v1::Window {
+                            target: Some(v1::Target {
+                                entity_id: Some(denied_id.into()),
+                                ..live_target()
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                    &reviewer_bearer,
+                ))
+                .await
+                .expect_err("direct ListArtifacts on foreign/unscoped finding ref denied")
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+            assert_eq!(
+                svc.list_chunks(with_bearer(
+                    v1::ListChunksRequest {
+                        window: None,
+                        source: Some(v1::Ref {
+                            kind: "artifacts".into(),
+                            id: denied_id.into(),
+                            ..Default::default()
+                        }),
+                    },
+                    &reviewer_bearer,
+                ))
+                .await
+                .expect_err("direct ListChunks on foreign/unscoped finding ref denied")
+                .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+
+        let chunks = svc
+            .list_chunks(with_bearer(
+                v1::ListChunksRequest::default(),
+                &reviewer_bearer,
+            ))
+            .await
+            .expect("list_chunks")
+            .into_inner()
+            .rows;
+        let mut chunk_ids: Vec<String> = chunks
+            .iter()
+            .map(|c| crate::state::ref_id(&c.r#ref))
+            .collect();
+        chunk_ids.sort();
+        assert_eq!(chunk_ids, vec!["art-live-agent/0", "art-owner-live-att/0"]);
+
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn completed_set_watcher_remove_remains_replayable_across_restart() {
+        use akort_proto::v1::tree_service_server::TreeService;
+        use tonic::metadata::MetadataValue;
+
+        let dir = TempDir::new("watcher-remove-replay");
+        let daemon = open_seeded(&dir);
+
+        let (root_live, root_live_bearer) = auth_agent(
+            &daemon,
+            "tok-watch-root-live",
+            ids::AGENT_COORDINATOR,
+            "coordinator",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let (root_search, _) = auth_agent(
+            &daemon,
+            "tok-watch-root-search",
+            "agent-sr-root",
+            "coordinator",
+            ids::MISSION_SEARCH,
+        )
+        .await;
+
+        daemon
+            .host(|tx| {
+                tx.put(v1::Watcher {
+                    r#ref: Some(tx.make_ref("watchers", "watcher-live-rule", 1)),
+                    rule_ref: Some(tx.make_ref("watch_rules", "rule-live-custom", 1)),
+                    root_id: "agent-w001".into(),
+                    enabled: true,
+                    last_run_at: None,
+                    generation: 1,
+                });
+                tx.put(v1::Watcher {
+                    r#ref: Some(tx.make_ref("watchers", "watcher-search", 1)),
+                    rule_ref: Some(tx.make_ref("watch_rules", "rule-search-watcher", 1)),
+                    root_id: "agent-sr-1".into(),
+                    enabled: true,
+                    last_run_at: None,
+                    generation: 1,
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed watchers");
+
+        let remove_by_id = v1::SetWatcherRequest {
+            meta: cmd_meta(
+                &root_live,
+                v1::Target {
+                    entity_id: Some(ids::WATCHER_PRS.into()),
+                    ..live_target()
+                },
+                0,
+            ),
+            rule_ref: None,
+            action: Some(v1::WatcherAction::Remove as i32),
+        };
+        let removed_id_receipt = daemon
+            .submit(&root_live, remove_by_id.clone())
+            .await
+            .expect("root removes own watcher by id");
+        assert_eq!(
+            removed_id_receipt.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+        assert!(daemon.read(|s| s.get::<v1::Watcher>(ids::WATCHER_PRS).is_none()));
+        assert_eq!(
+            daemon.read(|s| s
+                .internal
+                .removed_watcher_missions
+                .get(ids::WATCHER_PRS)
+                .cloned()),
+            Some(ids::MISSION_LIVE.to_owned())
+        );
+
+        let remove_by_rule = v1::SetWatcherRequest {
+            meta: cmd_meta(&root_live, live_target(), 0),
+            rule_ref: Some(v1::Ref {
+                kind: "watch_rules".into(),
+                id: "rule-live-custom".into(),
+                ..Default::default()
+            }),
+            action: Some(v1::WatcherAction::Remove as i32),
+        };
+        let removed_rule_receipt = daemon
+            .submit(&root_live, remove_by_rule.clone())
+            .await
+            .expect("root removes own watcher by rule_ref");
+        assert_eq!(
+            removed_rule_receipt.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+        assert!(daemon.read(|s| s.get::<v1::Watcher>("watcher-live-rule").is_none()));
+
+        assert_eq!(
+            daemon
+                .submit(&root_live, remove_by_id.clone())
+                .await
+                .expect("identical SetWatcher(Remove) by id replays before restart"),
+            removed_id_receipt
+        );
+        assert_eq!(
+            daemon
+                .submit(&root_live, remove_by_rule.clone())
+                .await
+                .expect("identical SetWatcher(Remove) by rule_ref replays before restart"),
+            removed_rule_receipt
+        );
+
+        assert_eq!(
+            daemon
+                .submit(
+                    &root_live,
+                    v1::SetWatcherRequest {
+                        meta: cmd_meta(
+                            &root_live,
+                            v1::Target {
+                                entity_id: Some(ids::WATCHER_PRS.into()),
+                                ..live_target()
+                            },
+                            0,
+                        ),
+                        rule_ref: None,
+                        action: Some(v1::WatcherAction::Disable as i32),
+                    },
+                )
+                .await
+                .expect_err("SetWatcher(Disable) on removed watcher stays denied")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let search_target = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            mission_id: Some(ids::MISSION_SEARCH.into()),
+            ..Default::default()
+        };
+        let remove_search = v1::SetWatcherRequest {
+            meta: cmd_meta(
+                &root_search,
+                v1::Target {
+                    entity_id: Some("watcher-search".into()),
+                    ..search_target.clone()
+                },
+                0,
+            ),
+            rule_ref: None,
+            action: Some(v1::WatcherAction::Remove as i32),
+        };
+        let removed_search_receipt = daemon
+            .submit(&root_search, remove_search.clone())
+            .await
+            .expect("search root removes own watcher");
+        assert_eq!(
+            removed_search_receipt.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+
+        assert_eq!(
+            daemon
+                .submit(
+                    &root_live,
+                    v1::SetWatcherRequest {
+                        meta: cmd_meta(
+                            &root_live,
+                            v1::Target {
+                                entity_id: Some("watcher-search".into()),
+                                ..live_target()
+                            },
+                            0,
+                        ),
+                        rule_ref: None,
+                        action: Some(v1::WatcherAction::Remove as i32),
+                    },
+                )
+                .await
+                .expect_err("root cannot remove foreign mission's deleted watcher by id")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &root_live,
+                    v1::SetWatcherRequest {
+                        meta: cmd_meta(&root_live, live_target(), 0),
+                        rule_ref: Some(v1::Ref {
+                            kind: "watch_rules".into(),
+                            id: "rule-search-watcher".into(),
+                            ..Default::default()
+                        }),
+                        action: Some(v1::WatcherAction::Remove as i32),
+                    },
+                )
+                .await
+                .expect_err("root cannot remove foreign mission's deleted watcher by rule_ref")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            daemon
+                .submit(
+                    &root_search,
+                    v1::SetWatcherRequest {
+                        meta: cmd_meta(
+                            &root_search,
+                            v1::Target {
+                                entity_id: Some(ids::WATCHER_PRS.into()),
+                                ..search_target
+                            },
+                            0,
+                        ),
+                        rule_ref: None,
+                        action: Some(v1::WatcherAction::Remove as i32),
+                    },
+                )
+                .await
+                .expect_err("foreign root cannot remove Mission Live's deleted watcher")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        daemon.shutdown();
+        let daemon = open_seeded(&dir);
+
+        assert_eq!(
+            daemon
+                .submit(&root_live, remove_by_id.clone())
+                .await
+                .expect("SetWatcher(Remove) by id replays after restart"),
+            removed_id_receipt
+        );
+        assert_eq!(
+            daemon
+                .submit(&root_live, remove_by_rule.clone())
+                .await
+                .expect("SetWatcher(Remove) by rule_ref replays after restart"),
+            removed_rule_receipt
+        );
+        assert_eq!(
+            daemon
+                .submit(&root_search, remove_search)
+                .await
+                .expect("search root SetWatcher(Remove) replays after restart"),
+            removed_search_receipt
+        );
+
+        daemon
+            .host(|tx| {
+                tx.sql
+                    .execute(
+                        "UPDATE agent_tokens SET revoked = 1 WHERE token_id = 'tok-watch-root-live'",
+                        [],
+                    )
+                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("revoke root_live token");
+
+        assert_eq!(
+            daemon
+                .submit(&root_live, remove_by_id.clone())
+                .await
+                .expect_err("revoked token retry of SetWatcher(Remove) rejected before replay")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let svc = crate::server::AkortService::new(daemon.clone());
+        let mut req = tonic::Request::new(remove_by_id);
+        req.metadata_mut().insert(
+            crate::server::CREDENTIAL_HEADER,
+            MetadataValue::try_from(root_live_bearer.as_str()).expect("meta"),
+        );
+        assert_eq!(
+            svc.set_watcher(req)
+                .await
+                .expect_err("revoked bearer gRPC retry of SetWatcher(Remove) rejected")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        daemon.shutdown();
     }
 }

@@ -71,7 +71,8 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .await
         .expect("connect");
 
-    let mut tree = TreeServiceClient::new(channel.clone());
+    let auth = owner_auth(&daemon);
+    let mut tree = TreeServiceClient::with_interceptor(channel.clone(), auth.clone());
     let subtree = tree
         .list_subtree(v1::ListSubtreeRequest {
             window: window(50, ""),
@@ -100,7 +101,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     assert_eq!(full.rows.len(), 126);
 
     // Many small pages with opaque tokens; a token from another query is rejected.
-    let mut routing = RoutingServiceClient::new(channel.clone());
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), auth.clone());
     let mut token = String::new();
     let mut harnesses = Vec::new();
     loop {
@@ -120,7 +121,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         token = info.next_page_token;
     }
     assert_eq!(harnesses.len(), 17);
-    let wrong = MissionServiceClient::new(channel.clone())
+    let wrong = MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
         .list_missions(v1::ListMissionsRequest {
             window: window(5, &token_for_harness(&mut routing).await),
         })
@@ -213,7 +214,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .into_inner();
     assert_eq!(pins.rows.len(), 8);
 
-    let missions = MissionServiceClient::new(channel.clone())
+    let missions = MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
         .list_missions(v1::ListMissionsRequest {
             window: window(50, ""),
         })
@@ -232,7 +233,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     );
     assert_eq!(live.request_count, 2);
 
-    let hits = SearchServiceClient::new(channel.clone())
+    let hits = SearchServiceClient::with_interceptor(channel.clone(), auth.clone())
         .search(v1::SearchRequest {
             window: window(10, ""),
             query: "map view".into(),
@@ -247,14 +248,14 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         Some("Map view")
     );
 
-    let gate = PlanServiceClient::new(channel.clone())
+    let gate = PlanServiceClient::with_interceptor(channel.clone(), auth.clone())
         .get_lane_gate(node(ids::NODE_MAP_VIEW))
         .await
         .expect("gate")
         .into_inner();
     assert!(!gate.eligible);
     assert_eq!(gate.head_sha, ids::HEAD_248);
-    let blockers = MissionServiceClient::new(channel.clone())
+    let blockers = MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
         .list_blockers(v1::ListBlockersRequest {
             window: window(10, ""),
             blockers: gate.blockers_ref.clone(),
@@ -263,7 +264,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .expect("blockers")
         .into_inner();
     assert_eq!(blockers.rows.len() as u64, gate.blocker_count);
-    let prs = PrServiceClient::new(channel.clone())
+    let prs = PrServiceClient::with_interceptor(channel.clone(), auth.clone())
         .list_prs(v1::ListPrsRequest {
             window: window(10, ""),
         })
@@ -271,7 +272,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
         .expect("prs")
         .into_inner();
     assert_eq!(prs.rows.len(), 4);
-    let environments = EnvironmentServiceClient::new(channel.clone())
+    let environments = EnvironmentServiceClient::with_interceptor(channel.clone(), auth.clone())
         .list_environments(v1::ListEnvironmentsRequest {
             window: window(10, ""),
         })
@@ -282,7 +283,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
 
     // Bidirectional SyncEvents with two independent interests.
     let (outbound, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);
-    let response = EventStreamServiceClient::new(channel.clone())
+    let response = EventStreamServiceClient::with_interceptor(channel.clone(), auth.clone())
         .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .expect("sync");
@@ -304,6 +305,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
                 filter: String::new(),
                 after_cursor: after,
                 stream_epoch: Some(daemon.stream_epoch().into()),
+                read_proof: None,
             })),
         };
     outbound
@@ -321,7 +323,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     assert!(matches!(next(&mut inbound).await, In::CaughtUp(c) if c.cursor == snapshot));
 
     // Unary command over gRPC, its durable receipt replay and lookup.
-    let mut mission_client = MissionServiceClient::new(channel.clone());
+    let mut mission_client = MissionServiceClient::with_interceptor(channel.clone(), auth.clone());
     let request = queue("Check the offline state too.");
     let receipt = mission_client
         .queue(request.clone())
@@ -338,7 +340,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     let lookup = mission_client
         .get_receipt(v1::ReceiptQuery {
             environment_id: ids::ENV_LOCAL.into(),
-            device_id: "desktop".into(),
+            device_id: owner().device,
             client_request_id: receipt.client_request_id.clone(),
         })
         .await
@@ -428,9 +430,10 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
     shutdown(daemon);
 }
 
-async fn token_for_harness(
-    routing: &mut RoutingServiceClient<tonic::transport::Channel>,
-) -> String {
+type AuthedChannel =
+    tonic::service::interceptor::InterceptedService<tonic::transport::Channel, OwnerAuth>;
+
+async fn token_for_harness(routing: &mut RoutingServiceClient<AuthedChannel>) -> String {
     routing
         .list_harnesses(v1::ListHarnessesRequest {
             window: window(5, ""),
@@ -610,9 +613,9 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
     let mut local_spoof = queue("local-spoof");
     local_spoof.meta.as_mut().expect("meta").device_id = phone.into();
     let local_spoofed = missions
-        .queue(local_spoof)
+        .queue(owner_request(&daemon, local_spoof))
         .await
-        .expect_err("trusted local cannot claim a paired device");
+        .expect_err("owner cannot claim a paired device");
     assert_eq!(local_spoofed.code(), tonic::Code::PermissionDenied);
 
     let (phone_tx, phone_request) = phone_stream_request(phone, valid);
@@ -631,6 +634,7 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
                 filter: String::new(),
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
+                read_proof: None,
             })),
         })
         .await
@@ -639,7 +643,7 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
     assert!(matches!(next(&mut phone_stream).await, In::CaughtUp(_)));
 
     // (d) revocation rejects unary calls and terminates the open stream at once.
-    let revoked = EnvironmentServiceClient::new(channel.clone())
+    let revoked = EnvironmentServiceClient::with_interceptor(channel.clone(), owner_auth(&daemon))
         .revoke_device(v1::RevokeDeviceRequest {
             meta: meta(local(), 0),
             device_id: phone.into(),
@@ -707,8 +711,9 @@ async fn sync_events_filters_deltas_by_interest_target() {
         .await
         .expect("connect");
 
+    let auth = owner_auth(&daemon);
     let (outbound, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);
-    let mut inbound = EventStreamServiceClient::new(channel.clone())
+    let mut inbound = EventStreamServiceClient::with_interceptor(channel.clone(), auth.clone())
         .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .expect("sync")
@@ -727,6 +732,7 @@ async fn sync_events_filters_deltas_by_interest_target() {
                 filter: String::new(),
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
+                read_proof: None,
             })),
         })
         .await
@@ -747,6 +753,7 @@ async fn sync_events_filters_deltas_by_interest_target() {
                 filter: String::new(),
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
+                read_proof: None,
             })),
         })
         .await
@@ -754,8 +761,8 @@ async fn sync_events_filters_deltas_by_interest_target() {
     assert!(matches!(next(&mut inbound).await, In::Ready(_)));
     assert!(matches!(next(&mut inbound).await, In::CaughtUp(_)));
 
-    let mut tree = TreeServiceClient::new(channel.clone());
-    let mut mission_client = MissionServiceClient::new(channel.clone());
+    let mut tree = TreeServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut mission_client = MissionServiceClient::with_interceptor(channel.clone(), auth.clone());
 
     let unrelated_stop = tree
         .stop_agent(v1::StopAgentRequest {
@@ -945,6 +952,7 @@ fn open_interest(
             filter: String::new(),
             after_cursor,
             stream_epoch: Some(daemon.stream_epoch().into()),
+            read_proof: None,
         })),
     }))
     .expect("subscribe");
@@ -1074,21 +1082,64 @@ async fn plaintext_listener_refuses_non_loopback_without_explicit_opt_in() {
     );
     shutdown(daemon);
 
-    let opted_dir = TestDir::new("plaintext-remote-opt-in");
-    let opted = akort_daemon::AkortDaemon::open(
-        akort_daemon::DaemonConfig::new(opted_dir.path())
-            .with_clock(clock())
-            .with_atlas_seed()
-            .with_insecure_plaintext_remote(true),
-    )
-    .expect("open opted-in daemon");
-    let exposed = tokio::net::TcpListener::bind("0.0.0.0:0")
+    #[cfg(feature = "dev-insecure-plaintext")]
+    {
+        let opted_dir = TestDir::new("plaintext-remote-opt-in");
+        let opted = akort_daemon::AkortDaemon::open(
+            akort_daemon::DaemonConfig::new(opted_dir.path())
+                .with_clock(clock())
+                .with_atlas_seed()
+                .with_insecure_plaintext_remote(true),
+        )
+        .expect("open opted-in daemon");
+        let exposed = tokio::net::TcpListener::bind("0.0.0.0:0")
+            .await
+            .expect("bind all interfaces");
+        akort_daemon::serve_with_shutdown(exposed, opted.clone(), async {})
+            .await
+            .expect("explicit opt-in serves");
+        shutdown(opted);
+    }
+}
+
+#[tokio::test]
+async fn unauthenticated_loopback_grpc_calls_are_rejected() {
+    let dir = TestDir::new("unauth-loopback");
+    let daemon = open_seeded(&dir, clock());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind all interfaces");
-    akort_daemon::serve_with_shutdown(exposed, opted.clone(), async {})
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
         .await
-        .expect("explicit opt-in serves");
-    shutdown(opted);
+        .expect("connect");
+
+    let unary_err = MissionServiceClient::new(channel.clone())
+        .list_missions(list_missions_request())
+        .await
+        .expect_err("unauthenticated loopback unary call must be rejected");
+    assert_eq!(unary_err.code(), tonic::Code::Unauthenticated);
+
+    let (_tx, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(4);
+    let stream_err = EventStreamServiceClient::new(channel.clone())
+        .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .expect_err("unauthenticated loopback stream must be rejected");
+    assert_eq!(stream_err.code(), tonic::Code::Unauthenticated);
+
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
+    shutdown(daemon);
 }
 
 #[tokio::test]
@@ -1102,6 +1153,7 @@ async fn pairing_persists_only_the_credential_verifier() {
         label: "Tablet".into(),
         public_key: key.into(),
         platform_key: "ipados".into(),
+        ..Default::default()
     };
     let begun = daemon
         .submit(
@@ -1207,6 +1259,7 @@ async fn legacy_pairing_credentials_are_upgraded_and_scrubbed_on_open() {
         label: "Legacy Tablet".into(),
         public_key: key.into(),
         platform_key: "ipados".into(),
+        ..Default::default()
     };
     let begin_req = v1::BeginPairingRequest {
         meta: meta(local(), 0),
@@ -1261,9 +1314,10 @@ async fn legacy_pairing_credentials_are_upgraded_and_scrubbed_on_open() {
         let conn = rusqlite::Connection::open(&db_path).expect("open sqlite for legacy seed");
         let begin_raw = begin_req.encode_to_vec();
         let pair_raw = pair_req.encode_to_vec();
+        let legacy_target = akort_daemon::storage::canonical_legacy_target(Some(&local()));
         conn.execute(
-            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version, owner_epoch, legacy_target_id, is_legacy_pre_0006, legacy_epoch_unset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, ?10, 1, 1)",
             rusqlite::params![
                 owner().principal,
                 ids::ENV_LOCAL,
@@ -1274,12 +1328,13 @@ async fn legacy_pairing_credentials_are_upgraded_and_scrubbed_on_open() {
                 begin_raw,
                 begin_receipt.encode_to_vec(),
                 (head + 1) as i64,
+                legacy_target,
             ],
         )
         .expect("seed legacy begin receipt");
         conn.execute(
-            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version, owner_epoch, legacy_target_id, is_legacy_pre_0006, legacy_epoch_unset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, ?10, 1, 1)",
             rusqlite::params![
                 owner().principal,
                 ids::ENV_LOCAL,
@@ -1290,6 +1345,7 @@ async fn legacy_pairing_credentials_are_upgraded_and_scrubbed_on_open() {
                 pair_raw,
                 pair_receipt.encode_to_vec(),
                 (head + 2) as i64,
+                legacy_target,
             ],
         )
         .expect("seed legacy pair receipt");
@@ -1695,6 +1751,7 @@ fn open_mission_interest(
             filter: String::new(),
             after_cursor,
             stream_epoch: Some(daemon.stream_epoch().into()),
+            read_proof: None,
         })),
     }))
     .expect("subscribe");
@@ -1743,6 +1800,8 @@ async fn spawned_queued_child_reaches_mission_interest_live_and_on_replay() {
                     ..Default::default()
                 }),
                 wave_id: None,
+                expected_wave_generation: None,
+                stages: Vec::new(),
             },
         )
         .await
@@ -1799,6 +1858,7 @@ async fn legacy_sha256_shaped_secret_is_unconditionally_scrubbed_by_format_versi
         label: "Sha256 Shaped".into(),
         public_key: key.into(),
         platform_key: "ipados".into(),
+        ..Default::default()
     };
     let begin_req = v1::BeginPairingRequest {
         meta: meta(local(), 0),
@@ -1853,9 +1913,10 @@ async fn legacy_sha256_shaped_secret_is_unconditionally_scrubbed_by_format_versi
         let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
         let begin_raw = begin_req.encode_to_vec();
         let pair_raw = pair_req.encode_to_vec();
+        let legacy_target = akort_daemon::storage::canonical_legacy_target(Some(&local()));
         conn.execute(
-            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version, owner_epoch, legacy_target_id, is_legacy_pre_0006, legacy_epoch_unset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, ?10, 1, 1)",
             rusqlite::params![
                 owner().principal,
                 ids::ENV_LOCAL,
@@ -1866,12 +1927,13 @@ async fn legacy_sha256_shaped_secret_is_unconditionally_scrubbed_by_format_versi
                 begin_raw,
                 begin_receipt.encode_to_vec(),
                 (head + 1) as i64,
+                legacy_target,
             ],
         )
         .expect("seed format_version=0 begin");
         conn.execute(
-            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+            "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version, owner_epoch, legacy_target_id, is_legacy_pre_0006, legacy_epoch_unset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, 1, ?10, 1, 1)",
             rusqlite::params![
                 owner().principal,
                 ids::ENV_LOCAL,
@@ -1882,6 +1944,7 @@ async fn legacy_sha256_shaped_secret_is_unconditionally_scrubbed_by_format_versi
                 pair_raw,
                 pair_receipt.encode_to_vec(),
                 (head + 2) as i64,
+                legacy_target,
             ],
         )
         .expect("seed format_version=0 pair");
@@ -2045,6 +2108,7 @@ async fn pending_credential_scrub_flag_retries_compaction_when_receipts_are_alre
                     label: "V1".into(),
                     public_key: "v1-secret".into(),
                     platform_key: "ipados".into(),
+                    ..Default::default()
                 }),
             },
         )
@@ -2146,10 +2210,11 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         .await
         .expect("connect");
 
-    let mut missions = MissionServiceClient::new(channel.clone());
-    let mut tree = TreeServiceClient::new(channel.clone());
-    let mut routing = RoutingServiceClient::new(channel.clone());
-    let mut prs = PrServiceClient::new(channel.clone());
+    let auth = owner_auth(&daemon);
+    let mut missions = MissionServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut tree = TreeServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut prs = PrServiceClient::with_interceptor(channel.clone(), auth.clone());
 
     let long_goal = format!("  {}  ", "a".repeat(95));
     let project_target = v1::Target {
@@ -2510,7 +2575,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
 
     // SyncEvents delivers Edge, QuotaWindow, ConnectionRoute, and PullRequest changes.
     let (outbound, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);
-    let mut inbound = EventStreamServiceClient::new(channel.clone())
+    let mut inbound = EventStreamServiceClient::with_interceptor(channel.clone(), auth.clone())
         .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .expect("sync")
@@ -2531,6 +2596,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
                     filter: String::new(),
                     after_cursor: None,
                     stream_epoch: Some(daemon.stream_epoch().into()),
+                    read_proof: None,
                 })),
             })
             .await
@@ -2583,6 +2649,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
                 address: "grpc://10.0.0.99:50051".into(),
                 preferred: false,
                 last_ok: None,
+                ..Default::default()
             });
             Ok(())
         })
@@ -3127,10 +3194,11 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         )
         .await
         .expect("restart for reconcile dedup");
-    let dedup_key = format!(
-        "restart:{}:{}",
+    let dedup_key = akort_daemon::mission::restart_intent_key(
         ids::AGENT_CLIENT,
-        dedup_receipt.client_request_id
+        &owner().principal,
+        &owner().device,
+        &dedup_receipt.client_request_id,
     );
     let dedup_key_sql = dedup_key.clone();
     reopened
@@ -3193,10 +3261,11 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         )
         .await
         .expect("restart for uncertain reconciliation");
-    let uncertain_key = format!(
-        "restart:{}:{}",
+    let uncertain_key = akort_daemon::mission::restart_intent_key(
         ids::AGENT_CLIENT,
-        uncertain_receipt.client_request_id
+        &owner().principal,
+        &owner().device,
+        &uncertain_receipt.client_request_id,
     );
     let uncertain_key_sql = uncertain_key.clone();
     reopened
@@ -3341,7 +3410,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
     }
 
     async fn grpc_get_receipt(
-        missions: &mut MissionServiceClient<tonic::transport::Channel>,
+        missions: &mut MissionServiceClient<AuthedChannel>,
         command_id: &str,
     ) -> v1::Receipt {
         match missions
@@ -3427,10 +3496,11 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         .await
         .expect("connect");
 
-    let mut missions = MissionServiceClient::new(channel.clone());
-    let mut tree = TreeServiceClient::new(channel.clone());
+    let auth = owner_auth(&daemon);
+    let mut missions = MissionServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut tree = TreeServiceClient::with_interceptor(channel.clone(), auth.clone());
     let (outbound, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);
-    let mut inbound = EventStreamServiceClient::new(channel.clone())
+    let mut inbound = EventStreamServiceClient::with_interceptor(channel.clone(), auth.clone())
         .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .expect("sync")
@@ -3445,6 +3515,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
                 filter: String::new(),
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
+                read_proof: None,
             })),
         })
         .await
@@ -3748,10 +3819,11 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         .connect()
         .await
         .expect("connect 2");
-    let mut missions2 = MissionServiceClient::new(channel2.clone());
-    let mut tree2 = TreeServiceClient::new(channel2.clone());
+    let auth2 = owner_auth(&reopened);
+    let mut missions2 = MissionServiceClient::with_interceptor(channel2.clone(), auth2.clone());
+    let mut tree2 = TreeServiceClient::with_interceptor(channel2.clone(), auth2.clone());
     let (outbound2, rx2) = tokio::sync::mpsc::channel::<v1::ClientFrame>(16);
-    let mut inbound2 = EventStreamServiceClient::new(channel2.clone())
+    let mut inbound2 = EventStreamServiceClient::with_interceptor(channel2.clone(), auth2.clone())
         .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx2))
         .await
         .expect("sync 2")
@@ -3766,6 +3838,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
                 filter: String::new(),
                 after_cursor: Some(0),
                 stream_epoch: Some(reopened.stream_epoch().into()),
+                read_proof: None,
             })),
         })
         .await
@@ -3893,4 +3966,543 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
         .await
         .expect("worker spawned after shutdown exits immediately")
         .expect("worker ok");
+}
+
+#[tokio::test]
+async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distinct_outbox_rows() {
+    use akort_daemon::mission::{
+        AgentDispatch, AgentOutboxReport, AgentRunner, DispatchAck, DispatchError,
+        OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER, ReconcileOutcome, restart_intent_key,
+        steer_intent_key,
+    };
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    const PRINCIPAL: &str = "principal-shared";
+    const DEV_A: &str = "device-a";
+    const DEV_B: &str = "device-b";
+
+    let dir = TestDir::new("multi-device-same-rid-outbox");
+    let daemon = open_seeded(&dir, clock());
+    daemon
+        .host(|tx| {
+            for (dev_id, secret) in [(DEV_A, "secret-a"), (DEV_B, "secret-b")] {
+                tx.put(v1::Device {
+                    r#ref: Some(tx.make_ref("devices", dev_id, 1)),
+                    label: dev_id.to_owned(),
+                    principal_id: PRINCIPAL.into(),
+                    platform_key: "ios".into(),
+                    revoked: false,
+                    ..Default::default()
+                });
+                tx.internal().device_credentials.insert(
+                    dev_id.to_owned(),
+                    akort_daemon::daemon::credential_digest(dev_id, secret),
+                );
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("register paired devices");
+
+    let device_a = daemon
+        .authenticate(Some(PRINCIPAL), Some(DEV_A), Some("secret-a"), false)
+        .expect("auth device A");
+    let device_b = daemon
+        .authenticate(Some(PRINCIPAL), Some(DEV_B), Some("secret-b"), false)
+        .expect("auth device B");
+
+    let coord_turn = daemon
+        .active_turn(ids::AGENT_COORDINATOR)
+        .expect("coordinator turn")
+        .0;
+    let coord_target = v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        mission_id: Some(ids::MISSION_LIVE.into()),
+        thread_id: Some(ids::THREAD_COORDINATOR.into()),
+        entity_id: Some(ids::AGENT_COORDINATOR.into()),
+        ..Default::default()
+    };
+
+    let stage_for = |device_id: &str, body: &str| {
+        let bytes = body.as_bytes().to_vec();
+        v1::StageBatchRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: rid(),
+                target: Some(coord_target.clone()),
+                expected_revision: 0,
+                device_id: device_id.to_owned(),
+            }),
+            batch_id: rid(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            chunk: bytes.clone(),
+            final_chunk: true,
+            digest: akort_daemon::staging::digest(&bytes),
+        }
+    };
+
+    let msg_a = daemon
+        .submit(&device_a, stage_for(DEV_A, "steer-same-agent-from-a"))
+        .await
+        .expect("stage a")
+        .result
+        .expect("ref a");
+    let msg_b = daemon
+        .submit(&device_b, stage_for(DEV_B, "steer-same-agent-from-b"))
+        .await
+        .expect("stage b")
+        .result
+        .expect("ref b");
+
+    let shared_steer_rid = rid();
+    let steer_a = daemon
+        .submit(
+            &device_a,
+            v1::SteerRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_steer_rid.clone(),
+                    target: Some(coord_target.clone()),
+                    expected_revision: 0,
+                    device_id: DEV_A.into(),
+                }),
+                turn_id: coord_turn.clone(),
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(msg_a),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("device A steer");
+    assert_eq!(phase(&steer_a), v1::ReceiptPhase::Accepted);
+
+    let steer_b = daemon
+        .submit(
+            &device_b,
+            v1::SteerRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_steer_rid.clone(),
+                    target: Some(coord_target),
+                    expected_revision: 0,
+                    device_id: DEV_B.into(),
+                }),
+                turn_id: coord_turn,
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(msg_b),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("device B steer");
+    assert_eq!(phase(&steer_b), v1::ReceiptPhase::Accepted);
+
+    let key_steer_a = steer_intent_key(ids::AGENT_COORDINATOR, PRINCIPAL, DEV_A, &shared_steer_rid);
+    let key_steer_b = steer_intent_key(ids::AGENT_COORDINATOR, PRINCIPAL, DEV_B, &shared_steer_rid);
+    let steer_keys: BTreeSet<String> = daemon
+        .query_ledger(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'pending'")?;
+            let rows = stmt.query_map([OUTBOX_KIND_STEER], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<BTreeSet<_>, _>>()?)
+        })
+        .await
+        .expect("query steer outbox keys");
+    assert_eq!(
+        steer_keys,
+        BTreeSet::from([key_steer_a.clone(), key_steer_b.clone()]),
+        "two devices sharing client_request_id on the same agent must enqueue distinct steer rows"
+    );
+
+    struct KeyFilterRunner {
+        allow_keys: BTreeSet<String>,
+        dispatched: Arc<Mutex<Vec<String>>>,
+    }
+    impl AgentRunner for KeyFilterRunner {
+        fn dispatch(
+            &self,
+            intent: AgentDispatch,
+        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+            let allowed = self.allow_keys.contains(&intent.intent_key);
+            let key = intent.intent_key;
+            let dispatched = self.dispatched.clone();
+            Box::pin(async move {
+                if allowed {
+                    dispatched.lock().expect("lock").push(key.clone());
+                    Ok(DispatchAck::new(format!("ack-{key}")))
+                } else {
+                    Err(DispatchError::Transient("defer key".into()))
+                }
+            })
+        }
+        fn reconcile(
+            &self,
+            _intent_key: &str,
+        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
+        }
+    }
+
+    async fn receipt_phase(
+        daemon: &akort_daemon::AkortDaemon,
+        actor: &akort_daemon::Actor,
+        request_id: &str,
+    ) -> v1::ReceiptPhase {
+        match daemon
+            .get_receipt(
+                actor,
+                v1::ReceiptQuery {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    device_id: actor.device.clone(),
+                    client_request_id: request_id.to_owned(),
+                },
+            )
+            .await
+            .expect("get_receipt")
+            .lookup
+        {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => phase(&receipt),
+            other => panic!("expected receipt, got {other:?}"),
+        }
+    }
+
+    let dispatched = Arc::new(Mutex::new(Vec::new()));
+    let pass1 = daemon
+        .drain_agent_outbox(&KeyFilterRunner {
+            allow_keys: BTreeSet::from([key_steer_a.clone()]),
+            dispatched: dispatched.clone(),
+        })
+        .await
+        .expect("drain pass 1");
+    assert_eq!(
+        pass1,
+        AgentOutboxReport {
+            claimed: 2,
+            settled: 1,
+            retryable: 1,
+            failed: 0,
+            uncertain: 0,
+        }
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_a, &shared_steer_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_b, &shared_steer_rid).await,
+        v1::ReceiptPhase::Accepted
+    );
+
+    let pass2 = daemon
+        .drain_agent_outbox(&KeyFilterRunner {
+            allow_keys: BTreeSet::from([key_steer_b.clone()]),
+            dispatched: dispatched.clone(),
+        })
+        .await
+        .expect("drain pass 2");
+    assert_eq!(
+        pass2,
+        AgentOutboxReport {
+            claimed: 1,
+            settled: 1,
+            retryable: 0,
+            failed: 0,
+            uncertain: 0,
+        }
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_b, &shared_steer_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+
+    let shared_restart_rid = rid();
+    let restart_a = daemon
+        .submit(
+            &device_a,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_restart_rid.clone(),
+                    target: Some(entity(ids::AGENT_CLIENT)),
+                    expected_revision: 0,
+                    device_id: DEV_A.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("device A restart");
+    assert_eq!(phase(&restart_a), v1::ReceiptPhase::Accepted);
+
+    let restart_b = daemon
+        .submit(
+            &device_b,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_restart_rid.clone(),
+                    target: Some(entity(ids::AGENT_CLIENT)),
+                    expected_revision: 0,
+                    device_id: DEV_B.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+            },
+        )
+        .await
+        .expect("device B restart");
+    assert_eq!(phase(&restart_b), v1::ReceiptPhase::Accepted);
+
+    let key_restart_a =
+        restart_intent_key(ids::AGENT_CLIENT, PRINCIPAL, DEV_A, &shared_restart_rid);
+    let key_restart_b =
+        restart_intent_key(ids::AGENT_CLIENT, PRINCIPAL, DEV_B, &shared_restart_rid);
+    let restart_keys: BTreeSet<String> = daemon
+        .query_ledger(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'pending'")?;
+            let rows = stmt.query_map([OUTBOX_KIND_RESTART_AGENT], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<BTreeSet<_>, _>>()?)
+        })
+        .await
+        .expect("query restart outbox keys");
+    assert_eq!(
+        restart_keys,
+        BTreeSet::from([key_restart_a.clone(), key_restart_b.clone()]),
+        "two devices sharing client_request_id on the same agent must enqueue distinct restart rows"
+    );
+
+    let restart_pass = daemon
+        .drain_agent_outbox(&KeyFilterRunner {
+            allow_keys: BTreeSet::from([key_restart_a, key_restart_b]),
+            dispatched,
+        })
+        .await
+        .expect("drain restarts");
+    assert_eq!(restart_pass.settled, 2);
+    assert_eq!(
+        receipt_phase(&daemon, &device_a, &shared_restart_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_b, &shared_restart_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
+    use akort_daemon::mission::{
+        AgentDispatch, AgentRunner, DispatchAck, DispatchError, OUTBOX_KIND_RESTART_AGENT,
+        OUTBOX_KIND_STEER, restart_intent_key, steer_intent_key,
+    };
+    use std::collections::BTreeSet;
+
+    const ACTOR_A: &str = "a:b";
+    const DEV_A: &str = "c";
+    const ACTOR_B: &str = "a";
+    const DEV_B: &str = "b:c";
+
+    let dir = TestDir::new("colon-outbox-keys");
+    let daemon = open_seeded(&dir, clock());
+    daemon
+        .host(|tx| {
+            for (principal, dev_id, secret) in
+                [(ACTOR_A, DEV_A, "sec-col-a"), (ACTOR_B, DEV_B, "sec-col-b")]
+            {
+                tx.put(v1::Device {
+                    r#ref: Some(tx.make_ref("devices", dev_id, 1)),
+                    label: dev_id.to_owned(),
+                    principal_id: principal.into(),
+                    platform_key: "ios".into(),
+                    revoked: false,
+                    ..Default::default()
+                });
+                tx.internal().device_credentials.insert(
+                    dev_id.to_owned(),
+                    akort_daemon::daemon::credential_digest(dev_id, secret),
+                );
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("register colon devices");
+
+    let dev_a = daemon
+        .authenticate(Some(ACTOR_A), Some(DEV_A), Some("sec-col-a"), false)
+        .expect("auth dev a");
+    let dev_b = daemon
+        .authenticate(Some(ACTOR_B), Some(DEV_B), Some("sec-col-b"), false)
+        .expect("auth dev b");
+
+    let coord_turn = daemon
+        .active_turn(ids::AGENT_COORDINATOR)
+        .expect("coordinator turn")
+        .0;
+    let coord_target = v1::Target {
+        environment_id: ids::ENV_LOCAL.into(),
+        mission_id: Some(ids::MISSION_LIVE.into()),
+        thread_id: Some(ids::THREAD_COORDINATOR.into()),
+        entity_id: Some(ids::AGENT_COORDINATOR.into()),
+        ..Default::default()
+    };
+
+    let stage_msg = |device_id: &str, body: &str| {
+        let bytes = body.as_bytes().to_vec();
+        v1::StageBatchRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: rid(),
+                target: Some(coord_target.clone()),
+                expected_revision: 0,
+                device_id: device_id.to_owned(),
+            }),
+            batch_id: rid(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            chunk: bytes.clone(),
+            final_chunk: true,
+            digest: akort_daemon::staging::digest(&bytes),
+        }
+    };
+
+    let msg_a = daemon
+        .submit(&dev_a, stage_msg(DEV_A, "steer-from-colon-a"))
+        .await
+        .expect("stage a")
+        .result
+        .expect("ref a");
+    let msg_b = daemon
+        .submit(&dev_b, stage_msg(DEV_B, "steer-from-colon-b"))
+        .await
+        .expect("stage b")
+        .result
+        .expect("ref b");
+
+    let shared_steer_rid = rid();
+    for (actor, dev_id, msg) in [(&dev_a, DEV_A, msg_a), (&dev_b, DEV_B, msg_b)] {
+        let receipt = daemon
+            .submit(
+                actor,
+                v1::SteerRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: shared_steer_rid.clone(),
+                        target: Some(coord_target.clone()),
+                        expected_revision: 0,
+                        device_id: dev_id.into(),
+                    }),
+                    turn_id: coord_turn.clone(),
+                    method: Some(v1::SteerMethod::SendNow as i32),
+                    message_ref: Some(msg),
+                    promote_item_id: None,
+                },
+            )
+            .await
+            .expect("submit steer");
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Accepted);
+    }
+
+    let key_steer_a = steer_intent_key(ids::AGENT_COORDINATOR, ACTOR_A, DEV_A, &shared_steer_rid);
+    let key_steer_b = steer_intent_key(ids::AGENT_COORDINATOR, ACTOR_B, DEV_B, &shared_steer_rid);
+    assert_ne!(key_steer_a, key_steer_b);
+    let steer_keys: BTreeSet<String> = daemon
+        .query_ledger(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'pending'")?;
+            let rows = stmt.query_map([OUTBOX_KIND_STEER], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<BTreeSet<_>, _>>()?)
+        })
+        .await
+        .expect("query steer keys");
+    assert_eq!(steer_keys, BTreeSet::from([key_steer_a, key_steer_b]));
+
+    let shared_restart_rid = rid();
+    for (actor, dev_id) in [(&dev_a, DEV_A), (&dev_b, DEV_B)] {
+        let receipt = daemon
+            .submit(
+                actor,
+                v1::RestartAgentRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: shared_restart_rid.clone(),
+                        target: Some(entity(ids::AGENT_CLIENT)),
+                        expected_revision: 0,
+                        device_id: dev_id.into(),
+                    }),
+                    context_policy: Some(v1::ContextPolicy::Keep as i32),
+                },
+            )
+            .await
+            .expect("submit restart");
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Accepted);
+    }
+
+    let key_restart_a = restart_intent_key(ids::AGENT_CLIENT, ACTOR_A, DEV_A, &shared_restart_rid);
+    let key_restart_b = restart_intent_key(ids::AGENT_CLIENT, ACTOR_B, DEV_B, &shared_restart_rid);
+    assert_ne!(key_restart_a, key_restart_b);
+    let restart_keys: BTreeSet<String> = daemon
+        .query_ledger(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'pending'")?;
+            let rows = stmt.query_map([OUTBOX_KIND_RESTART_AGENT], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<BTreeSet<_>, _>>()?)
+        })
+        .await
+        .expect("query restart keys");
+    assert_eq!(restart_keys, BTreeSet::from([key_restart_a, key_restart_b]));
+
+    struct AcceptAllRunner;
+    impl AgentRunner for AcceptAllRunner {
+        fn dispatch(
+            &self,
+            intent: AgentDispatch,
+        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async move { Ok(DispatchAck::new(format!("ack-{}", intent.intent_key))) })
+        }
+    }
+
+    async fn receipt_phase(
+        daemon: &akort_daemon::AkortDaemon,
+        actor: &akort_daemon::Actor,
+        request_id: &str,
+    ) -> v1::ReceiptPhase {
+        match daemon
+            .get_receipt(
+                actor,
+                v1::ReceiptQuery {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    device_id: actor.device.clone(),
+                    client_request_id: request_id.to_owned(),
+                },
+            )
+            .await
+            .expect("get_receipt")
+            .lookup
+        {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => phase(&receipt),
+            other => panic!("expected receipt, got {other:?}"),
+        }
+    }
+
+    let drained = daemon
+        .drain_agent_outbox(&AcceptAllRunner)
+        .await
+        .expect("drain colon outbox");
+    assert_eq!(drained.settled, 4);
+    assert_eq!(
+        receipt_phase(&daemon, &dev_a, &shared_steer_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &dev_b, &shared_steer_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &dev_a, &shared_restart_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &dev_b, &shared_restart_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+
+    shutdown(daemon);
 }

@@ -26,7 +26,7 @@ fn device_scope() -> DeviceScope {
     DeviceScope {
         environment_id: ENV_LOCAL.to_owned(),
         principal_id: "owner-test".to_owned(),
-        device_id: "device-actions-test".to_owned(),
+        device_id: "desktop-local".to_owned(),
     }
 }
 

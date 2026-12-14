@@ -43,7 +43,7 @@ fn open_root(cx: &mut TestAppContext) -> Harness {
         let scope = DeviceScope {
             environment_id: ENV_LOCAL.to_owned(),
             principal_id: "owner-test".to_owned(),
-            device_id: "device-keyboard-test".to_owned(),
+            device_id: "desktop-local".to_owned(),
         };
         let store = AkortStore::new(connected.client.clone(), scope);
         let mission_id = bootstrap_store(&store).await.expect("store bootstraps");

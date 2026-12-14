@@ -547,14 +547,17 @@ impl World {
         if pending.command_id.is_empty() {
             return;
         }
-        self.settle_receipt(v1::Receipt {
-            client_request_id: pending.command_id,
-            target: Some(pending.target),
-            phase: Some(v1::ReceiptPhase::Completed as i32),
-            revision: pin.generation,
-            result: pin.r#ref.clone(),
-            ..Default::default()
-        });
+        self.settle_receipt(
+            &pending.device_id,
+            v1::Receipt {
+                client_request_id: pending.command_id,
+                target: Some(pending.target),
+                phase: Some(v1::ReceiptPhase::Completed as i32),
+                revision: pin.generation,
+                result: pin.r#ref.clone(),
+                ..Default::default()
+            },
+        );
     }
 
     fn settle_pending_route_rejected(
@@ -567,20 +570,23 @@ impl World {
         if pending.command_id.is_empty() {
             return;
         }
-        self.settle_receipt(v1::Receipt {
-            client_request_id: pending.command_id,
-            target: Some(pending.target),
-            phase: Some(v1::ReceiptPhase::Rejected as i32),
-            revision: current_revision,
-            issue: Some(v1::Issue {
-                code: Some(code as i32),
-                current_revision: (code == v1::IssueCode::RevisionConflict)
-                    .then_some(current_revision),
-                winner,
+        self.settle_receipt(
+            &pending.device_id,
+            v1::Receipt {
+                client_request_id: pending.command_id,
+                target: Some(pending.target),
+                phase: Some(v1::ReceiptPhase::Rejected as i32),
+                revision: current_revision,
+                issue: Some(v1::Issue {
+                    code: Some(code as i32),
+                    current_revision: (code == v1::IssueCode::RevisionConflict)
+                        .then_some(current_revision),
+                    winner,
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            },
+        );
     }
 
     pub(crate) fn apply_pending_route(&mut self, agent_id: &str) -> bool {
@@ -1179,6 +1185,7 @@ impl Shared {
                     req.agent_id.clone(),
                     PendingRouteSwitch {
                         command_id: ctx.request_id.clone(),
+                        device_id: ctx.device_id.clone(),
                         target: ctx.target.clone(),
                         route: target_route,
                         account_key: req.target_account_key.clone().filter(|k| !k.is_empty()),

@@ -257,6 +257,8 @@ fn seed_environments(tx: &mut Tx) {
             load_ref: r(tx, "loads", &format!("load-{id}")),
             active_roots: roots,
             stale_since: stale.map(ts),
+            ram_high_watermark_pct: None,
+            idle_hibernate_secs: None,
         });
     }
     use v1::ConnectionRouteKind::{Lan, Local, SelfHostedRelay, Ssh, Tailscale};
@@ -288,6 +290,10 @@ fn seed_environments(tx: &mut Tx) {
             } else {
                 epoch_time()
             })),
+            tls_spki_sha256: None,
+            next_spki_sha256: None,
+            public_risk_acknowledged: false,
+            coordination_url: None,
         });
     }
     for (id, label, platform) in [
@@ -659,6 +665,8 @@ fn seed_coordinator(tx: &mut Tx) {
                 revision: 1,
                 ..Default::default()
             }),
+            sealed: true,
+            failure_policy: Some(v1::WaveFailurePolicy::WaitAllTerminal as i32),
         });
     }
     let members = [
@@ -848,6 +856,7 @@ fn seed_coordinator(tx: &mut Tx) {
                 to_account_key: ACCOUNT_NORTH.to_owned(),
                 context_policy: Some(v1::ContextPolicy::Keep as i32),
                 pin_generation: 2,
+                artifact_ref: None,
             }),
         ),
     ];
@@ -977,6 +986,10 @@ fn seed_coordinator(tx: &mut Tx) {
             at(10, 42),
         ),
     ] {
+        let role_key = tx
+            .get::<v1::Agent>(agent)
+            .map(|record| record.role_key.clone())
+            .unwrap_or_default();
         tx.put(v1::UsageSample {
             r#ref: r(tx, "usage", id),
             event_id: event_id.to_owned(),
@@ -988,6 +1001,15 @@ fn seed_coordinator(tx: &mut Tx) {
             cached_tokens: cached,
             cost_micros: Some(cost),
             occurred_at: Some(ts(when)),
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            reasoning_tokens: 0,
+            context_window_tokens: None,
+            long_context_tier_hit: false,
+            compaction_occurred: false,
+            role_key,
+            is_coordinator: agent == AGENT_COORDINATOR,
+            root_model_cost_micros: None,
         });
     }
     for (id, title, turns, evidence, folded) in [
@@ -1021,6 +1043,7 @@ fn seed_coordinator(tx: &mut Tx) {
         root_id: AGENT_PR_WATCH.to_owned(),
         enabled: true,
         last_run_at: Some(ts(at(10, 30))),
+        generation: 1,
     });
     for (id, agent_id, pid, label) in [
         (
@@ -1118,6 +1141,11 @@ struct NodeSeed<'a> {
 
 fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>) {
     let approved = seed.reviewed_sha.is_some();
+    let ownership_version = if matches!(seed.id, NODE_MAP_VIEW | NODE_LOCATION_STREAM) {
+        3
+    } else {
+        0
+    };
     tx.put(v1::PlanNode {
         id: seed.id.to_owned(),
         revision: seed.revision,
@@ -1134,6 +1162,12 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
         review_slot_id: seed.review_slot.map(str::to_owned),
         gate_ref: Some(tx.make_ref("lane_blockers", seed.id, 0)),
         title: Some(seed.title.to_owned()),
+        evidence_revision: 1,
+        ownership_version,
+        requires_pr: Some(matches!(
+            seed.kind,
+            PlanNodeKind::Lane | PlanNodeKind::Hotfix
+        )),
     });
     tx.internal().nodes.insert(
         seed.id.to_owned(),
@@ -1142,6 +1176,7 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
             done: seed.done,
             running: false,
             repo_id: "atlas-app".to_owned(),
+            ownership_version,
             attestation,
         },
     );
@@ -1218,6 +1253,13 @@ fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             head_sha: HEAD_248.to_owned(),
             baseline_id: "baseline-main".to_owned(),
             passed: Some(true),
+            attempt_id: "attempt-map-view-01".to_owned(),
+            repo_id: "atlas-app".to_owned(),
+            evidence_revision: 1,
+            scope_grant_version: 3,
+            owner_epoch: 1,
+            claim_generation: 1,
+            ..Default::default()
         });
         plan_node(tx, seed, attestation);
     }
@@ -1336,6 +1378,7 @@ fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
                 .then(|| "after launch".to_owned()),
             revisit_when: None,
             prerequisite: None,
+            source_lane_id: lane.to_owned(),
         });
     }
 

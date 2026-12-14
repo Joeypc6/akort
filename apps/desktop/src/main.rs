@@ -4,12 +4,13 @@ mod capture;
 mod cli;
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use akort_client::{AkortStore, BackendMode, DeviceScope, connect, v1};
+use akort_client::{AkortStore, BackendMode, DeviceScope, v1};
 use akort_gpui::session::{DesktopSession, bootstrap_store};
 use akort_gpui::{AkortAssets, RootView, theme};
 use gpui::{
@@ -21,6 +22,8 @@ const EXIT_USAGE: u8 = 2;
 const EXIT_BACKEND: u8 = 3;
 const EXIT_FONTS: u8 = 4;
 const CONNECT_DEADLINE: Duration = Duration::from_secs(15);
+const DEFAULT_OWNER_PRINCIPAL: &str = "owner";
+const DEFAULT_DEVICE_ID: &str = "desktop-local";
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -46,7 +49,11 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_BACKEND);
         }
     };
-    let backend = match rt.block_on(open_backend(args.backend.clone(), args.dev)) {
+    let backend = match rt.block_on(open_backend(
+        args.backend.clone(),
+        args.token_file.clone(),
+        args.dev,
+    )) {
         Ok(backend) => backend,
         Err(message) => {
             eprintln!("backend unavailable: {message}");
@@ -68,10 +75,11 @@ fn backend_label(mode: &BackendMode, dev: bool) -> String {
         return match mode {
             BackendMode::Shadow => "Shadow".to_owned(),
             BackendMode::Grpc { endpoint } => format!("gRPC · {endpoint}"),
+            BackendMode::Unix { path } => format!("Unix · {}", path.display()),
         };
     }
     match mode {
-        BackendMode::Shadow => "Local".to_owned(),
+        BackendMode::Shadow | BackendMode::Unix { .. } => "Local".to_owned(),
         BackendMode::Grpc { endpoint } => {
             let trimmed = endpoint
                 .strip_prefix("grpc://")
@@ -93,9 +101,20 @@ fn backend_label(mode: &BackendMode, dev: bool) -> String {
 }
 
 /// Connects the chosen backend and bootstraps the store; an unreachable endpoint never falls back to Shadow.
-async fn open_backend(mode: BackendMode, dev: bool) -> Result<Backend, String> {
+async fn open_backend(
+    mode: BackendMode,
+    token_file: Option<PathBuf>,
+    dev: bool,
+) -> Result<Backend, String> {
     let label = backend_label(&mode, dev);
-    let connected = connect(mode).await.map_err(|e| e.to_string())?;
+    let connected = mode
+        .connect_with_token_file(
+            token_file.as_deref(),
+            DEFAULT_OWNER_PRINCIPAL,
+            DEFAULT_DEVICE_ID,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
     let probe = connected
         .client
         .list_environments(v1::ListEnvironmentsRequest::default());
@@ -107,8 +126,8 @@ async fn open_backend(mode: BackendMode, dev: bool) -> Result<Backend, String> {
         .ok_or_else(|| "daemon reported no serving environment".to_owned())?;
     let scope = DeviceScope {
         environment_id,
-        principal_id: "principal-owner".to_owned(),
-        device_id: "desktop-local".to_owned(),
+        principal_id: DEFAULT_OWNER_PRINCIPAL.to_owned(),
+        device_id: DEFAULT_DEVICE_ID.to_owned(),
     };
     let store = AkortStore::new(connected.client.clone(), scope);
     let mission_id = tokio::time::timeout(CONNECT_DEADLINE, bootstrap_store(&store))
@@ -280,6 +299,24 @@ mod tests {
                 true
             ),
             "gRPC · grpc://127.0.0.1:50051"
+        );
+        assert_eq!(
+            backend_label(
+                &BackendMode::Unix {
+                    path: PathBuf::from("/tmp/akort/akortd.sock"),
+                },
+                false
+            ),
+            "Local"
+        );
+        assert_eq!(
+            backend_label(
+                &BackendMode::Unix {
+                    path: PathBuf::from("/tmp/akort/akortd.sock"),
+                },
+                true
+            ),
+            "Unix · /tmp/akort/akortd.sock"
         );
     }
 

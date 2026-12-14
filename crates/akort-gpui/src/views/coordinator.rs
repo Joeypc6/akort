@@ -1439,6 +1439,7 @@ fn latest_fallback_route_event_entry(
             v1::ContextPolicy::Compact as i32
         }),
         pin_generation: event.pin_generation,
+        artifact_ref: None,
     };
     let occurred_at = event.occurred_at.as_ref().map(|t| (t.seconds, t.nanos));
     let agent_id = if event.agent_id.is_empty() {
@@ -2617,7 +2618,7 @@ mod tests {
             let scope = DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-coord-speaker-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             };
             let store = AkortStore::new(connected.client.clone(), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");

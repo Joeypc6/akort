@@ -28,6 +28,7 @@ service EnvironmentService {
   rpc ReleaseLease(ReleaseLeaseRequest) returns (Receipt);
   rpc CancelWait(CancelWaitRequest) returns (Receipt);
   rpc ForceRelease(ForceReleaseRequest) returns (Receipt);
+  rpc DeclareResource(DeclareResourceRequest) returns (Receipt);
 }
 
 enum ConnectionRouteKind {
@@ -36,6 +37,7 @@ enum ConnectionRouteKind {
   CONNECTION_ROUTE_KIND_TAILSCALE = 2;
   CONNECTION_ROUTE_KIND_SSH = 3;
   CONNECTION_ROUTE_KIND_SELF_HOSTED_RELAY = 4;
+  CONNECTION_ROUTE_KIND_DIRECT_PUBLIC = 5;
 }
 
 enum HandoffState {
@@ -55,6 +57,8 @@ message Environment {
   Ref load_ref = 6;
   uint64 active_roots = 7;
   google.protobuf.Timestamp stale_since = 8;
+  optional uint32 ram_high_watermark_pct = 9;
+  optional uint64 idle_hibernate_secs = 10;
 }
 
 message ConnectionRoute {
@@ -64,6 +68,10 @@ message ConnectionRoute {
   string address = 4;
   bool preferred = 5;
   google.protobuf.Timestamp last_ok = 6;
+  optional string tls_spki_sha256 = 7;
+  optional string next_spki_sha256 = 8;
+  bool public_risk_acknowledged = 9;
+  optional string coordination_url = 10;
 }
 
 message DeviceIdentity {
@@ -71,6 +79,8 @@ message DeviceIdentity {
   string label = 2;
   string public_key = 3;
   string platform_key = 4;
+  bytes ed25519_pub = 5;
+  bytes x25519_pub = 6;
 }
 
 message Device {
@@ -91,6 +101,7 @@ message Lease {
   string holder_id = 5;
   uint64 fence = 6;
   google.protobuf.Timestamp acquired_at = 7;
+  bool revoking = 8;
 }
 
 message Waiter {
@@ -260,4 +271,10 @@ message ForceReleaseRequest {
   string lease_id = 2;
   uint64 fence = 3;
   Ref confirmation_ref = 4;
+}
+
+message DeclareResourceRequest {
+  CommandMeta meta = 1;
+  string resource_key = 2;
+  uint32 capacity = 3;
 }

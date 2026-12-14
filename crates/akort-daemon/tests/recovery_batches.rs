@@ -184,14 +184,17 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
     let mut paged = Vec::new();
     loop {
         let page = daemon
-            .list_recovery_outcomes(v1::ListRecoveryOutcomesRequest {
-                recovery_id: "rec-1".into(),
-                idempotency_key: key1.clone(),
-                page: Some(v1::PageRequest {
-                    page_size: 1,
-                    page_token: token.clone(),
-                }),
-            })
+            .list_recovery_outcomes(
+                &owner(),
+                v1::ListRecoveryOutcomesRequest {
+                    recovery_id: "rec-1".into(),
+                    idempotency_key: key1.clone(),
+                    page: Some(v1::PageRequest {
+                        page_size: 1,
+                        page_token: token.clone(),
+                    }),
+                },
+            )
             .await
             .expect("page");
         paged.extend(page.outcomes.iter().map(|o| o.lead_id.clone()));
@@ -216,13 +219,16 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
 
     let service = AkortService::new(daemon.clone());
     let membership = service
-        .list_recovery_leads(tonic::Request::new(v1::ListRecoveryLeadsRequest {
-            recovery_id: "rec-1".into(),
-            page: Some(v1::PageRequest {
-                page_size: 2,
-                page_token: String::new(),
-            }),
-        }))
+        .list_recovery_leads(owner_request(
+            &daemon,
+            v1::ListRecoveryLeadsRequest {
+                recovery_id: "rec-1".into(),
+                page: Some(v1::PageRequest {
+                    page_size: 2,
+                    page_token: String::new(),
+                }),
+            },
+        ))
         .await
         .expect("leads")
         .into_inner();
@@ -269,11 +275,14 @@ async fn partial_resume_is_durable_idempotent_and_monotonic() {
 
     // The earlier attempt page is an immutable snapshot and never reopens the cleared batch.
     let stale_page = daemon
-        .list_recovery_outcomes(v1::ListRecoveryOutcomesRequest {
-            recovery_id: "rec-1".into(),
-            idempotency_key: key1,
-            page: None,
-        })
+        .list_recovery_outcomes(
+            &owner(),
+            v1::ListRecoveryOutcomesRequest {
+                recovery_id: "rec-1".into(),
+                idempotency_key: key1,
+                page: None,
+            },
+        )
         .await
         .expect("stale page");
     assert_eq!(stale_page.remaining_unresolved, 2);

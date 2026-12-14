@@ -258,6 +258,7 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
         head_sha: request.head_sha.clone(),
         baseline_id: baseline.id,
         passed: None,
+        ..Default::default()
     });
     tx.enqueue(
         format!("verify:{lane_id}:{}", request.head_sha),
@@ -297,9 +298,59 @@ pub(crate) fn record_verification(
     }
 }
 
+fn check_evidence_ref(tx: &Tx, evidence: Option<&v1::Ref>) -> Result<(), crate::error::Rejection> {
+    let Some(ev) = evidence else {
+        return Ok(());
+    };
+    if !ev.environment_id.is_empty() && ev.environment_id != tx.env {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    if ev.id.is_empty() {
+        return Ok(());
+    }
+    let Some(agent_mission) = crate::authz::canonical_agent_mission(tx.state(), tx.actor) else {
+        return Ok(());
+    };
+    if ev.kind == STAGED_BATCH_KIND {
+        let authorized = tx
+            .internal_ref()
+            .staged_bindings
+            .get(&ev.id)
+            .is_some_and(|b| b.principal_id == tx.actor && b.environment_id == tx.env);
+        if !authorized {
+            return Err(issue(IssueCode::PermissionDenied));
+        }
+        return Ok(());
+    }
+    let base_id = ev.id.split('/').next().unwrap_or(&ev.id);
+    if let Some(artifact) = tx
+        .get::<v1::Artifact>(&ev.id)
+        .or_else(|| tx.get::<v1::Artifact>(base_id))
+    {
+        if !crate::authz::artifact_readable_by_mission(
+            tx.state(),
+            agent_mission,
+            tx.actor,
+            artifact,
+        ) {
+            return Err(issue(IssueCode::PermissionDenied));
+        }
+    } else if tx.get::<v1::Chunk>(&ev.id).is_some() {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    Ok(())
+}
+
 pub(crate) fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> Decision {
+    let consumer = target(&request.meta)?.clone();
     let lane_id = node_target(&request.meta)?;
     let mut node = live_node(tx, &lane_id)?;
+    let lane_mission = tx
+        .internal_ref()
+        .nodes
+        .get(&lane_id)
+        .map(|meta| meta.mission_id.clone())
+        .filter(|m| !m.is_empty());
     expect_revision(&request.meta, node.revision)?;
     if request.review_generation != node.review_generation {
         return Err(revision_conflict(node.review_generation));
@@ -308,26 +359,50 @@ pub(crate) fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> D
         return Err(invalid());
     }
     let verdict = request.verdict.clone().ok_or_else(invalid)?;
-    if verdict.batch_ref.is_some() {
-        return Err(unsupported());
-    }
     let decision: Verdict = enum_field("verdict.verdict", verdict.verdict)?;
-    if decision == Verdict::Approve && !verdict.blocking_findings.is_empty() {
+    let mut blocking_findings = verdict.blocking_findings;
+    let mut follow_ups = verdict.follow_ups;
+    if let Some(batch_ref) = &verdict.batch_ref {
+        let bytes = read_sealed(tx, batch_ref, v1::StagePurpose::ReviewVerdict, &consumer)?;
+        let sealed = v1::ReviewVerdict::decode(bytes.as_slice()).map_err(|_| invalid())?;
+        if sealed.batch_ref.is_some() {
+            return Err(invalid());
+        }
+        blocking_findings.extend(sealed.blocking_findings);
+        follow_ups.extend(sealed.follow_ups);
+    }
+    if decision == Verdict::Approve && !blocking_findings.is_empty() {
         return Err(invalid());
     }
-    for finding in &verdict.blocking_findings {
+    let check_affected_mission =
+        |tx: &Tx, affected_id: &str| -> Result<(), crate::error::Rejection> {
+            live_node(tx, affected_id)?;
+            let affected_mission = tx
+                .internal_ref()
+                .nodes
+                .get(affected_id)
+                .map(|meta| meta.mission_id.as_str())
+                .filter(|m| !m.is_empty());
+            if lane_mission.as_deref().is_some() && affected_mission != lane_mission.as_deref() {
+                return Err(issue(IssueCode::PermissionDenied));
+            }
+            Ok(())
+        };
+    for finding in &blocking_findings {
         let _: v1::Severity = enum_field("blocking_findings.severity", finding.severity)?;
-        if finding.summary.trim().is_empty() || live_node(tx, &finding.affected_node_id).is_err() {
+        if finding.summary.trim().is_empty() {
             return Err(invalid());
         }
+        check_affected_mission(tx, &finding.affected_node_id)?;
+        check_evidence_ref(tx, finding.evidence_ref.as_ref())?;
     }
-    for follow_up in &verdict.follow_ups {
+    for follow_up in &follow_ups {
         let _: v1::FollowUpKind = enum_field("follow_ups.kind", follow_up.kind)?;
-        if follow_up.summary.trim().is_empty()
-            || live_node(tx, &follow_up.affected_node_id).is_err()
-        {
+        if follow_up.summary.trim().is_empty() {
             return Err(invalid());
         }
+        check_affected_mission(tx, &follow_up.affected_node_id)?;
+        check_evidence_ref(tx, follow_up.evidence_ref.as_ref())?;
     }
     let slot_uses = tx
         .internal_ref()
@@ -369,11 +444,12 @@ pub(crate) fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> D
             severity,
             state: Some(v1::FindingState::Open as i32),
             disposition: None,
+            source_lane_id: lane_id.clone(),
             ..Default::default()
         };
         tx.put(finding);
     };
-    for finding in &verdict.blocking_findings {
+    for finding in &blocking_findings {
         materialize(
             tx,
             &finding.affected_node_id,
@@ -383,7 +459,7 @@ pub(crate) fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> D
             finding.evidence_ref.clone(),
         );
     }
-    for follow_up in &verdict.follow_ups {
+    for follow_up in &follow_ups {
         materialize(
             tx,
             &follow_up.affected_node_id,
@@ -410,11 +486,19 @@ fn finding_state(finding: &v1::Finding) -> Option<v1::FindingState> {
 }
 
 pub(crate) fn triage_finding(tx: &mut Tx, request: &v1::TriageFindingRequest) -> Decision {
-    let finding_id = required(target(&request.meta)?.entity_id.as_ref())?;
+    let tgt = target(&request.meta)?;
+    let finding_id = required(tgt.entity_id.as_ref())?;
     let mut finding = tx
         .get::<v1::Finding>(&finding_id)
         .cloned()
         .ok_or_else(not_found)?;
+    if tgt
+        .node_id
+        .as_deref()
+        .is_some_and(|nid| !nid.is_empty() && nid != finding.lane_id)
+    {
+        return Err(invalid());
+    }
     expect_revision(&request.meta, revision(&finding.r#ref))?;
     let chosen: TriageDisposition = enum_field("disposition", request.disposition)?;
     finding.prerequisite = None;
@@ -426,6 +510,21 @@ pub(crate) fn triage_finding(tx: &mut Tx, request: &v1::TriageFindingRequest) ->
         }
         TriageDisposition::BoundLane => {
             let prerequisite = request.prerequisite.clone().ok_or_else(invalid)?;
+            let lane_mission = tx
+                .internal_ref()
+                .nodes
+                .get(&finding.lane_id)
+                .map(|m| m.mission_id.as_str())
+                .filter(|m| !m.is_empty());
+            let prereq_mission = tx
+                .internal_ref()
+                .nodes
+                .get(&prerequisite.id)
+                .map(|m| m.mission_id.as_str())
+                .filter(|m| !m.is_empty());
+            if lane_mission.is_some() && prereq_mission != lane_mission {
+                return Err(issue(IssueCode::PermissionDenied));
+            }
             add_edge(tx, &prerequisite.id, &finding.lane_id, "bound_lane")?;
             finding.prerequisite = Some(prerequisite);
         }
@@ -481,6 +580,7 @@ pub(crate) fn update_finding(tx: &mut Tx, request: &v1::UpdateFindingRequest) ->
         .ok_or_else(not_found)?;
     expect_revision(&request.meta, revision(&finding.r#ref))?;
     let state: v1::FindingState = enum_field("state", request.state)?;
+    check_evidence_ref(tx, request.evidence_ref.as_ref())?;
     finding.state = Some(state as i32);
     if let Some(evidence) = request.evidence_ref.clone() {
         finding.evidence_ref = Some(evidence);
@@ -751,15 +851,47 @@ fn try_decode_preconditions(bytes: &[u8]) -> Option<Vec<v1::NodeRevisionPrecondi
     (!rows.is_empty()).then_some(rows)
 }
 
+pub(crate) fn decode_run_selection_bytes(
+    bytes: &[u8],
+) -> Result<(BTreeSet<String>, Option<Vec<v1::NodeRevisionPrecondition>>), crate::error::Rejection>
+{
+    if let Some(preconditions) = try_decode_preconditions(bytes) {
+        let ids = preconditions
+            .iter()
+            .map(|item| item.node_id.clone())
+            .collect();
+        return Ok((ids, Some(preconditions)));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid())?;
+    let ids = text
+        .lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+    Ok((ids, None))
+}
+
 fn decode_run_selection(
     tx: &Tx,
+    mission_id: &str,
     selection_ref: &v1::Ref,
     consumer: &v1::Target,
 ) -> Result<BTreeSet<String>, crate::error::Rejection> {
     if selection_ref.kind == STAGED_BATCH_KIND {
         let bytes = read_sealed(tx, selection_ref, v1::StagePurpose::RunSelection, consumer)?;
-        if let Some(preconditions) = try_decode_preconditions(&bytes) {
-            let mut ids = BTreeSet::new();
+        let (ids, preconditions) = decode_run_selection_bytes(&bytes)?;
+        for id in &ids {
+            if tx
+                .internal_ref()
+                .nodes
+                .get(id)
+                .is_some_and(|meta| !meta.mission_id.is_empty() && meta.mission_id != mission_id)
+            {
+                return Err(issue(IssueCode::PermissionDenied));
+            }
+        }
+        if let Some(preconditions) = preconditions {
             for item in preconditions {
                 if item.expected_revision != 0
                     && let Some(node) = tx.get::<v1::PlanNode>(&item.node_id)
@@ -771,20 +903,20 @@ fn decode_run_selection(
                         node.revision,
                     )));
                 }
-                ids.insert(item.node_id);
             }
-            return Ok(ids);
         }
-        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
-        return Ok(text
-            .lines()
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-            .collect());
+        return Ok(ids);
     }
     if selection_ref.id.is_empty() {
         return Err(invalid());
+    }
+    if tx
+        .internal_ref()
+        .nodes
+        .get(&selection_ref.id)
+        .is_some_and(|meta| !meta.mission_id.is_empty() && meta.mission_id != mission_id)
+    {
+        return Err(issue(IssueCode::PermissionDenied));
     }
     Ok(BTreeSet::from([selection_ref.id.clone()]))
 }
@@ -803,7 +935,12 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
         ));
     }
     let filter_ids = match &request.selection_ref {
-        Some(selection_ref) => Some(decode_run_selection(tx, selection_ref, &consumer)?),
+        Some(selection_ref) => Some(decode_run_selection(
+            tx,
+            &mission_id,
+            selection_ref,
+            &consumer,
+        )?),
         None => None,
     };
     let ready: Vec<v1::PlanNode> = tx
@@ -927,11 +1064,26 @@ pub(crate) fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision 
 }
 
 pub(crate) fn retry_landing(tx: &mut Tx, request: &v1::RetryLandingRequest) -> Decision {
+    let tgt = target(&request.meta)?;
     let stage_ref = request.stage_receipt.clone().ok_or_else(invalid)?;
     let mut stage = tx
         .get::<v1::LandingStage>(&stage_ref.id)
         .cloned()
         .ok_or_else(not_found)?;
+    if tgt
+        .node_id
+        .as_deref()
+        .is_some_and(|nid| !nid.is_empty() && nid != stage.lane_id)
+    {
+        return Err(invalid());
+    }
+    if tgt
+        .entity_id
+        .as_deref()
+        .is_some_and(|eid| !eid.is_empty() && eid != stage_ref.id && eid != stage.lane_id)
+    {
+        return Err(invalid());
+    }
     let state = stage
         .state
         .and_then(|raw| v1::LandingStageState::try_from(raw).ok());
@@ -989,11 +1141,19 @@ pub(crate) fn link_pr(tx: &mut Tx, request: &v1::LinkPrRequest) -> Decision {
 }
 
 pub(crate) fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
-    let pr_id = required(target(&request.meta)?.entity_id.as_ref())?;
+    let tgt = target(&request.meta)?;
+    let pr_id = required(tgt.entity_id.as_ref())?;
     let mut pr = tx
         .get::<v1::PullRequest>(&pr_id)
         .cloned()
         .ok_or_else(not_found)?;
+    if tgt
+        .node_id
+        .as_deref()
+        .is_some_and(|nid| !nid.is_empty() && nid != pr.lane_id)
+    {
+        return Err(invalid());
+    }
     pr.watched = request.enabled;
     let rev = bump(&mut pr.r#ref);
     let result = pr.r#ref.clone();
@@ -1002,6 +1162,9 @@ pub(crate) fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
     if let Some(mut watcher) = tx.get::<v1::Watcher>("watcher-prs").cloned()
         && watcher.enabled != any_watched
     {
+        let internal = tx.internal();
+        internal.removed_watcher_missions.remove("watcher-prs");
+        internal.removed_watcher_targets.remove("watcher-prs");
         watcher.enabled = any_watched;
         let agent_id = watcher.root_id.clone();
         bump(&mut watcher.r#ref);
@@ -1020,11 +1183,19 @@ pub(crate) fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
 }
 
 pub(crate) fn approve_pr(tx: &mut Tx, request: &v1::ApprovePrRequest) -> Decision {
-    let pr_id = required(target(&request.meta)?.entity_id.as_ref())?;
+    let tgt = target(&request.meta)?;
+    let pr_id = required(tgt.entity_id.as_ref())?;
     let mut pr = tx
         .get::<v1::PullRequest>(&pr_id)
         .cloned()
         .ok_or_else(not_found)?;
+    if tgt
+        .node_id
+        .as_deref()
+        .is_some_and(|nid| !nid.is_empty() && nid != pr.lane_id)
+    {
+        return Err(invalid());
+    }
     if request.head_sha.is_empty() {
         return Err(invalid());
     }
@@ -1039,6 +1210,50 @@ pub(crate) fn approve_pr(tx: &mut Tx, request: &v1::ApprovePrRequest) -> Decisio
     Ok(Accepted::completed(rev, result))
 }
 
+fn resolve_review_thread_and_pr(
+    tx: &Tx,
+    thread_id: &str,
+    tgt: &v1::Target,
+) -> Result<(v1::ReviewThread, v1::PullRequest), crate::error::Rejection> {
+    if thread_id.is_empty() {
+        return Err(invalid());
+    }
+    let thread = tx
+        .get::<v1::ReviewThread>(thread_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let pr = tx
+        .get::<v1::PullRequest>(&thread.pr_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if tgt
+        .entity_id
+        .as_deref()
+        .is_some_and(|eid| !eid.is_empty() && eid != thread_id && eid != thread.pr_id)
+    {
+        return Err(invalid());
+    }
+    if tgt
+        .node_id
+        .as_deref()
+        .is_some_and(|nid| !nid.is_empty() && nid != pr.lane_id)
+    {
+        return Err(invalid());
+    }
+    if let Some(target_mission) = tgt.mission_id.as_deref().filter(|m| !m.is_empty()) {
+        let pr_mission = tx
+            .internal_ref()
+            .nodes
+            .get(&pr.lane_id)
+            .map(|m| m.mission_id.as_str())
+            .filter(|m| !m.is_empty());
+        if pr_mission != Some(target_mission) {
+            return Err(invalid());
+        }
+    }
+    Ok((thread, pr))
+}
+
 pub(crate) fn reply(tx: &mut Tx, request: &v1::ReplyRequest) -> Decision {
     let consumer = target(&request.meta)?.clone();
     let msg_ref = request.message_ref.as_ref().ok_or_else(invalid)?;
@@ -1048,18 +1263,8 @@ pub(crate) fn reply(tx: &mut Tx, request: &v1::ReplyRequest) -> Decision {
     if msg_ref.kind == STAGED_BATCH_KIND {
         read_sealed(tx, msg_ref, v1::StagePurpose::MessageBody, &consumer)?;
     }
-    if request.thread_id.is_empty() {
-        return Err(invalid());
-    }
-    let mut thread = tx
-        .get::<v1::ReviewThread>(&request.thread_id)
-        .cloned()
-        .ok_or_else(not_found)?;
-    let pr_head = tx
-        .get::<v1::PullRequest>(&thread.pr_id)
-        .map(|pr| pr.head_sha.clone())
-        .ok_or_else(not_found)?;
-    if request.head_sha != pr_head {
+    let (mut thread, pr) = resolve_review_thread_and_pr(tx, &request.thread_id, &consumer)?;
+    if request.head_sha != pr.head_sha {
         return Err(issue(IssueCode::StaleTurn));
     }
     thread.comment_count += 1;
@@ -1070,22 +1275,14 @@ pub(crate) fn reply(tx: &mut Tx, request: &v1::ReplyRequest) -> Decision {
 }
 
 pub(crate) fn resolve_thread(tx: &mut Tx, request: &v1::ResolveThreadRequest) -> Decision {
-    if request.thread_id.is_empty() {
-        return Err(invalid());
-    }
-    let mut thread = tx
-        .get::<v1::ReviewThread>(&request.thread_id)
-        .cloned()
-        .ok_or_else(not_found)?;
+    let consumer = target(&request.meta)?;
+    let (mut thread, mut pr) = resolve_review_thread_and_pr(tx, &request.thread_id, consumer)?;
     let was_resolved = thread.resolved;
-    let pr_id = thread.pr_id.clone();
     thread.resolved = request.resolved;
     let rev = bump(&mut thread.r#ref);
     let result = thread.r#ref.clone();
     tx.put(thread);
-    if was_resolved != request.resolved
-        && let Some(mut pr) = tx.get::<v1::PullRequest>(&pr_id).cloned()
-    {
+    if was_resolved != request.resolved {
         pr.unresolved_count = if request.resolved {
             pr.unresolved_count.saturating_sub(1)
         } else {
@@ -1422,6 +1619,18 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
                 tx.make_ref("attestations", &node.id, node.revision),
                 1,
             ));
+        }
+        if node_meta.mission_id.is_empty() {
+            return Err(invalid());
+        }
+        if let Some(target_mission) = meta
+            .target
+            .as_ref()
+            .and_then(|t| t.mission_id.as_deref())
+            .filter(|m| !m.is_empty())
+            && target_mission != node_meta.mission_id
+        {
+            return Err(invalid());
         }
         match &mission_id {
             None => mission_id = Some(node_meta.mission_id.clone()),

@@ -309,6 +309,8 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
                 v1::ReleaseFilesRequest {
                     meta: meta(node(ids::NODE_MAP_VIEW), 0),
                     grant_ref: Some(grant),
+                    repo_id: String::new(),
+                    ownership_version: 0,
                 },
             )
             .await

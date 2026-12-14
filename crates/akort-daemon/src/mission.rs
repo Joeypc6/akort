@@ -23,6 +23,39 @@ use crate::storage::{Accepted, Decision, Tx};
 pub const OUTBOX_KIND_STEER: &str = "steer_agent";
 pub const OUTBOX_KIND_RESTART_AGENT: &str = "restart_agent";
 
+fn format_agent_intent_key(
+    prefix: &str,
+    agent_id: &str,
+    actor: &str,
+    device_id: &str,
+    command_id: &str,
+) -> String {
+    format!(
+        "{prefix}:{}:{}:{}:{}:{}:{}:{}:{}",
+        agent_id.len(),
+        agent_id,
+        actor.len(),
+        actor,
+        device_id.len(),
+        device_id,
+        command_id.len(),
+        command_id,
+    )
+}
+
+pub fn steer_intent_key(agent_id: &str, actor: &str, device_id: &str, command_id: &str) -> String {
+    format_agent_intent_key("steer", agent_id, actor, device_id, command_id)
+}
+
+pub fn restart_intent_key(
+    agent_id: &str,
+    actor: &str,
+    device_id: &str,
+    command_id: &str,
+) -> String {
+    format_agent_intent_key("restart", agent_id, actor, device_id, command_id)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AgentOutboxPayload {
@@ -36,6 +69,8 @@ pub enum AgentOutboxPayload {
         promoted_item_id: Option<String>,
         command_id: String,
         actor: String,
+        #[serde(default)]
+        device_id: String,
         target_bytes: Vec<u8>,
         result_ref_bytes: Vec<u8>,
         revision: u64,
@@ -48,6 +83,8 @@ pub enum AgentOutboxPayload {
         context_policy: i32,
         command_id: String,
         actor: String,
+        #[serde(default)]
+        device_id: String,
         target_bytes: Vec<u8>,
         result_ref_bytes: Vec<u8>,
         revision: u64,
@@ -173,6 +210,7 @@ pub struct AgentOutboxReport {
 struct ClaimedAgentIntent {
     dispatch: AgentDispatch,
     actor: String,
+    device_id: String,
     target: Option<v1::Target>,
     result_ref: Option<v1::Ref>,
     revision: u64,
@@ -792,6 +830,12 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         .as_ref()
         .map(Message::encode_to_vec)
         .unwrap_or_default();
+    let actor = tx.actor.to_owned();
+    let device_id = (!tx.device.is_empty())
+        .then(|| tx.device.to_owned())
+        .or_else(|| request.meta.as_ref().map(|m| m.device_id.clone()))
+        .unwrap_or_default();
+    let intent_key = steer_intent_key(&agent_id, &actor, &device_id, &command_id);
     let payload = AgentOutboxPayload::Steer {
         agent_id: agent_id.clone(),
         thread_id: agent.thread_id,
@@ -801,7 +845,8 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         payload_text: full_text,
         promoted_item_id: promoted_item_id.clone(),
         command_id: command_id.clone(),
-        actor: tx.actor.to_owned(),
+        actor,
+        device_id,
         target_bytes,
         result_ref_bytes,
         revision: turn_generation,
@@ -809,7 +854,7 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
     let payload_bytes = serde_json::to_vec(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
     // Persist the promoted payload in the durable outbox and claim the queue item until runtime ack.
     tx.enqueue(
-        format!("steer:{agent_id}:{command_id}"),
+        intent_key,
         OUTBOX_KIND_STEER,
         ("agents", &agent_id),
         payload_bytes,
@@ -917,15 +962,15 @@ pub(crate) fn update_todo(tx: &mut Tx, request: &v1::UpdateTodoRequest) -> Decis
     Ok(Accepted::completed(rev, result))
 }
 
-fn stop_one(tx: &mut Tx, agent_id: &str) -> bool {
+fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
-        return false;
+        return Ok(false);
     };
     if matches!(
         agent_state(&agent),
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
     ) {
-        return false;
+        return Ok(false);
     }
     set_agent_state(tx, agent_id, AgentState::Stopped);
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
@@ -942,8 +987,8 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> bool {
         bump(&mut item.r#ref);
         tx.put(item);
     }
-    scheduler::release_pin(tx, agent_id, v1::RouteEventKind::Stopped, "explicit_stop");
-    true
+    scheduler::release_pin(tx, agent_id, v1::RouteEventKind::Stopped, "explicit_stop")?;
+    Ok(true)
 }
 
 pub(crate) fn descendants(state: &DaemonState, root_id: &str) -> Vec<(String, u32)> {
@@ -982,7 +1027,7 @@ pub(crate) fn stop_agent(tx: &mut Tx, request: &v1::StopAgentRequest) -> Decisio
     if !request.turn_id.is_empty() && !current_turn.is_empty() && request.turn_id != current_turn {
         return Err(issue(IssueCode::StaleTurn));
     }
-    stop_one(tx, &agent_id);
+    stop_one(tx, &agent_id)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
         refresh_mission(tx, &mission_id);
     }
@@ -999,7 +1044,12 @@ pub(crate) fn stop_subtree(tx: &mut Tx, request: &v1::StopSubtreeRequest) -> Dec
         return Err(not_found());
     }
     let members = descendants(tx.state(), &scope.id);
-    let stopped = members.iter().filter(|(id, _)| stop_one(tx, id)).count() as u64;
+    let mut stopped = 0u64;
+    for (id, _) in &members {
+        if stop_one(tx, id)? {
+            stopped += 1;
+        }
+    }
     if let Some(mission_id) = mission_of_agent(tx.state(), &scope.id) {
         refresh_mission(tx, &mission_id);
     }
@@ -1020,7 +1070,12 @@ pub(crate) fn stop_all(tx: &mut Tx, request: &v1::StopAllRequest) -> Decision {
         .filter(|(_, meta)| meta.mission_id == scope.id)
         .map(|(id, _)| id.clone())
         .collect();
-    let stopped = members.iter().filter(|id| stop_one(tx, id)).count() as u64;
+    let mut stopped = 0u64;
+    for id in &members {
+        if stop_one(tx, id)? {
+            stopped += 1;
+        }
+    }
     refresh_mission(tx, &scope.id);
     Ok(Accepted::completed(stopped, Some(scope)))
 }
@@ -1122,6 +1177,12 @@ pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> D
         .as_ref()
         .map(Message::encode_to_vec)
         .unwrap_or_default();
+    let actor = tx.actor.to_owned();
+    let device_id = (!tx.device.is_empty())
+        .then(|| tx.device.to_owned())
+        .or_else(|| request.meta.as_ref().map(|m| m.device_id.clone()))
+        .unwrap_or_default();
+    let intent_key = restart_intent_key(&agent_id, &actor, &device_id, &command_id);
     let payload = AgentOutboxPayload::RestartAgent {
         agent_id: agent_id.clone(),
         thread_id,
@@ -1129,14 +1190,15 @@ pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> D
         turn_generation,
         context_policy: policy as i32,
         command_id: command_id.clone(),
-        actor: tx.actor.to_owned(),
+        actor,
+        device_id,
         target_bytes,
         result_ref_bytes,
         revision: rev,
     };
     let payload_bytes = serde_json::to_vec(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
     tx.enqueue(
-        format!("restart:{agent_id}:{command_id}"),
+        intent_key,
         OUTBOX_KIND_RESTART_AGENT,
         ("agents", &agent_id),
         payload_bytes,
@@ -1206,6 +1268,7 @@ fn decode_claimed_intent(
             promoted_item_id,
             command_id,
             actor,
+            device_id,
             target_bytes,
             result_ref_bytes,
             revision,
@@ -1227,6 +1290,7 @@ fn decode_claimed_intent(
                     },
                 },
                 actor,
+                device_id,
                 target: decode_target(&target_bytes),
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
@@ -1240,6 +1304,7 @@ fn decode_claimed_intent(
             context_policy,
             command_id,
             actor,
+            device_id,
             target_bytes,
             result_ref_bytes,
             revision,
@@ -1258,6 +1323,7 @@ fn decode_claimed_intent(
                     action: AgentDispatchAction::RestartAgent { context_policy },
                 },
                 actor,
+                device_id,
                 target: decode_target(&target_bytes),
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
@@ -1307,6 +1373,30 @@ fn claim_pending_agent_outbox(
     Ok(claimed)
 }
 
+fn settle_outbox_receipt(
+    tx: &mut Tx,
+    actor: String,
+    device_id: String,
+    receipt: v1::Receipt,
+) -> Result<(), crate::error::Rejection> {
+    if receipt.client_request_id.is_empty() || actor.is_empty() {
+        return Ok(());
+    }
+    let resolved_device = if device_id.is_empty() {
+        let Some(legacy) = tx
+            .resolve_legacy_receipt_device(&actor, &receipt.client_request_id)
+            .map_err(|_| issue(IssueCode::Unsupported))?
+        else {
+            return Ok(());
+        };
+        legacy
+    } else {
+        device_id
+    };
+    tx.settle_receipt(actor, resolved_device, receipt);
+    Ok(())
+}
+
 impl AkortDaemon {
     /// Claimed agent outbox intents durably fenced as uncertain during recovery reconciliation.
     pub fn uncertain_outbox_intents(&self) -> BTreeMap<String, String> {
@@ -1353,6 +1443,7 @@ impl AkortDaemon {
                 AgentDispatchAction::RestartAgent { .. } => None,
             };
             let actor = item.actor;
+            let device_id = item.device_id;
             let target = item.target;
             let result_ref = item.result_ref;
             let revision = item.revision;
@@ -1376,19 +1467,19 @@ impl AkortDaemon {
                                 {
                                     tx.remove::<v1::QueueItem>(&qid);
                                 }
-                                if !command_id.is_empty() {
-                                    tx.settle_receipt(
-                                        actor,
-                                        v1::Receipt {
-                                            client_request_id: command_id,
-                                            target,
-                                            phase: Some(v1::ReceiptPhase::Completed as i32),
-                                            revision,
-                                            result: result_ref,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
+                                settle_outbox_receipt(
+                                    tx,
+                                    actor,
+                                    device_id,
+                                    v1::Receipt {
+                                        client_request_id: command_id,
+                                        target,
+                                        phase: Some(v1::ReceiptPhase::Completed as i32),
+                                        revision,
+                                        result: result_ref,
+                                        ..Default::default()
+                                    },
+                                )?;
                             }
                             Ok(updated == 1)
                         })
@@ -1484,6 +1575,7 @@ impl AkortDaemon {
                 AgentDispatchAction::RestartAgent { .. } => None,
             };
             let actor = item.actor;
+            let device_id = item.device_id;
             let target = item.target;
             let result_ref = item.result_ref;
             let revision = item.revision;
@@ -1514,19 +1606,19 @@ impl AkortDaemon {
                                 {
                                     tx.remove::<v1::QueueItem>(&qid);
                                 }
-                                if !command_id.is_empty() {
-                                    tx.settle_receipt(
-                                        actor,
-                                        v1::Receipt {
-                                            client_request_id: command_id,
-                                            target,
-                                            phase: Some(v1::ReceiptPhase::Completed as i32),
-                                            revision,
-                                            result: result_ref,
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
+                                settle_outbox_receipt(
+                                    tx,
+                                    actor,
+                                    device_id,
+                                    v1::Receipt {
+                                        client_request_id: command_id,
+                                        target,
+                                        phase: Some(v1::ReceiptPhase::Completed as i32),
+                                        revision,
+                                        result: result_ref,
+                                        ..Default::default()
+                                    },
+                                )?;
                             }
                             Ok(updated == 1)
                         })
@@ -1573,22 +1665,20 @@ impl AkortDaemon {
                                     q.claim_id = None;
                                     tx.put(q);
                                 }
-                                if !command_id.is_empty() {
-                                    tx.settle_receipt(
-                                        actor,
-                                        v1::Receipt {
-                                            client_request_id: command_id,
-                                            target,
-                                            phase: Some(v1::ReceiptPhase::Failed as i32),
-                                            revision: 0,
-                                            result: None,
-                                            issue: Some(
-                                                issue(IssueCode::ProviderFailure).into_issue(),
-                                            ),
-                                            ..Default::default()
-                                        },
-                                    );
-                                }
+                                settle_outbox_receipt(
+                                    tx,
+                                    actor,
+                                    device_id,
+                                    v1::Receipt {
+                                        client_request_id: command_id,
+                                        target,
+                                        phase: Some(v1::ReceiptPhase::Failed as i32),
+                                        revision: 0,
+                                        result: None,
+                                        issue: Some(issue(IssueCode::ProviderFailure).into_issue()),
+                                        ..Default::default()
+                                    },
+                                )?;
                             }
                             Ok(updated == 1)
                         })
@@ -1745,6 +1835,21 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
     };
     let (rev, result) = if action == v1::WatcherAction::Remove {
         tx.remove::<v1::Watcher>(&watcher_id);
+        if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty())
+        {
+            let rule_id = ref_id(&watcher.rule_ref);
+            let internal = tx.internal();
+            internal
+                .removed_watcher_missions
+                .insert(watcher_id.clone(), mission_id);
+            internal.removed_watcher_targets.insert(
+                watcher_id.clone(),
+                crate::state::RemovedWatcherTarget {
+                    root_id: agent_id.clone(),
+                    rule_id,
+                },
+            );
+        }
         let rev = revision(&watcher.r#ref) + 1;
         tx.emit(v1::event::Change::Invalidated(tx.make_ref(
             "watchers",
@@ -1753,6 +1858,9 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
         )));
         (rev, watcher.r#ref)
     } else {
+        let internal = tx.internal();
+        internal.removed_watcher_missions.remove(&watcher_id);
+        internal.removed_watcher_targets.remove(&watcher_id);
         watcher.enabled = action == v1::WatcherAction::Enable;
         let rev = bump(&mut watcher.r#ref);
         let result = watcher.r#ref.clone();
@@ -2001,4 +2109,37 @@ pub(crate) fn search(
         .collect();
     ranked.sort_by(|a, b| a.0.cmp(&b.0));
     ranked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{restart_intent_key, steer_intent_key};
+
+    #[test]
+    fn intent_keys_are_unambiguous_with_colons() {
+        assert_ne!(
+            steer_intent_key("agent-1", "a:b", "c", "cmd-1"),
+            steer_intent_key("agent-1", "a", "b:c", "cmd-1"),
+        );
+        assert_ne!(
+            restart_intent_key("agent-1", "a:b", "c", "cmd-1"),
+            restart_intent_key("agent-1", "a", "b:c", "cmd-1"),
+        );
+        assert_ne!(
+            steer_intent_key("a:b", "c", "dev-1", "cmd-1"),
+            steer_intent_key("a", "b:c", "dev-1", "cmd-1"),
+        );
+        assert_ne!(
+            restart_intent_key("agent-1", "actor", "a:b", "c"),
+            restart_intent_key("agent-1", "actor", "a", "b:c"),
+        );
+        assert_ne!(
+            steer_intent_key("1:a", "b", "", ""),
+            steer_intent_key("", "1:a", "b", ""),
+        );
+        assert_ne!(
+            steer_intent_key("agent-1", "a:b", "c", "cmd-1"),
+            restart_intent_key("agent-1", "a:b", "c", "cmd-1"),
+        );
+    }
 }

@@ -2975,7 +2975,7 @@ mod tests {
             DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-session-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             },
         );
         let live_mission = bootstrap_store(&store).await.expect("store bootstraps");
@@ -3081,7 +3081,7 @@ mod tests {
             DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-inline-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             },
         );
         let live_mission = bootstrap_store(&store).await.expect("store bootstraps");
@@ -3188,7 +3188,7 @@ mod tests {
             DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-receipt-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             },
         );
         bootstrap_store(&store).await.expect("store bootstraps");
@@ -3380,7 +3380,7 @@ mod tests {
             DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-ops-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             },
         );
         bootstrap_store(&store).await.expect("store bootstraps");
@@ -3619,7 +3619,7 @@ mod tests {
                 DeviceScope {
                     environment_id: ENV_LOCAL.to_owned(),
                     principal_id: "owner-test".to_owned(),
-                    device_id: "device-w2-session-test".to_owned(),
+                    device_id: "desktop-local".to_owned(),
                 },
             );
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -3734,7 +3734,7 @@ mod tests {
                 DeviceScope {
                     environment_id: ENV_LOCAL.to_owned(),
                     principal_id: "owner-test".to_owned(),
-                    device_id: "device-w2-mutations-test".to_owned(),
+                    device_id: "desktop-local".to_owned(),
                 },
             );
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -3861,7 +3861,7 @@ mod tests {
                 DeviceScope {
                     environment_id: ENV_LOCAL.to_owned(),
                     principal_id: "owner-test".to_owned(),
-                    device_id: "device-w2-deferred-handoff-test".to_owned(),
+                    device_id: "desktop-local".to_owned(),
                 },
             );
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -4078,7 +4078,7 @@ mod tests {
                 DeviceScope {
                     environment_id: ENV_LOCAL.to_owned(),
                     principal_id: "owner-test".to_owned(),
-                    device_id: "device-w2-new-thread-fence-test".to_owned(),
+                    device_id: "desktop-local".to_owned(),
                 },
             );
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -4231,7 +4231,7 @@ mod tests {
                     DeviceScope {
                         environment_id: ENV_LOCAL.to_owned(),
                         principal_id: "owner-test".to_owned(),
-                        device_id: "device-w2-rejected-unchanged-pin".to_owned(),
+                        device_id: "desktop-local".to_owned(),
                     },
                 );
                 let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -4347,7 +4347,7 @@ mod tests {
                     DeviceScope {
                         environment_id: ENV_LOCAL.to_owned(),
                         principal_id: "owner-test".to_owned(),
-                        device_id: "device-w2-rollover-while-accepted".to_owned(),
+                        device_id: "desktop-local".to_owned(),
                     },
                 );
                 let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -4488,7 +4488,7 @@ mod tests {
                     DeviceScope {
                         environment_id: ENV_LOCAL.to_owned(),
                         principal_id: "owner-test".to_owned(),
-                        device_id: "device-w2-deferred-completed".to_owned(),
+                        device_id: "desktop-local".to_owned(),
                     },
                 );
                 let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -4576,7 +4576,7 @@ mod tests {
                     DeviceScope {
                         environment_id: ENV_LOCAL.to_owned(),
                         principal_id: "owner-test".to_owned(),
-                        device_id: "device-w2-deferred-second-rejected".to_owned(),
+                        device_id: "desktop-local".to_owned(),
                     },
                 );
                 let mission_id = bootstrap_store(&store).await.expect("store bootstraps");

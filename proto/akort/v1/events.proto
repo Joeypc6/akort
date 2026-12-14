@@ -4,6 +4,7 @@ package akort.v1;
 
 import "akort/v1/common.proto";
 import "akort/v1/environment.proto";
+import "akort/v1/mesh.proto";
 import "akort/v1/mission.proto";
 import "akort/v1/plan.proto";
 import "akort/v1/pr.proto";
@@ -36,6 +37,7 @@ message SubscribeRequest {
   string filter = 5;
   optional uint64 after_cursor = 6;
   optional string stream_epoch = 7;
+  optional DeviceReadProof read_proof = 10;
 }
 
 message ServerFrame {

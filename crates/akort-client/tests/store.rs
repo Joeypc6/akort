@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use akort_client::shadow::atlas::*;
 use akort_client::{
-    AkortStore, BackendMode, Collection, ConnectionState, InterestPhase, InterestSpec,
-    MemoryDeviceStorage, QueueEdit, ScenarioInput, StoreSnapshot, connect, v1,
+    AkortStore, BackendMode, Collection, ConnectionState, GrpcAuth, InterestPhase, InterestSpec,
+    MemoryDeviceStorage, QueueEdit, ScenarioInput, StoreSnapshot, connect, connect_with_auth, v1,
 };
 use common::*;
 
@@ -34,7 +34,9 @@ async fn started() -> (
     akort_client::ShadowControls,
     AkortStore,
 ) {
-    let connected = connect(BackendMode::Shadow).await.unwrap();
+    let connected = connect_with_auth(BackendMode::Shadow, Some(GrpcAuth::owner(DEVICE, "")))
+        .await
+        .unwrap();
     let controls = connected.shadow.clone().expect("shadow controls");
     let store = AkortStore::new(connected.client.clone(), scope());
     store.open_environment_interest();
@@ -590,7 +592,9 @@ async fn pause_and_resume_tree_use_current_mission_revision() {
         }
     }
 
-    let connected = connect(BackendMode::Shadow).await.unwrap();
+    let connected = connect_with_auth(BackendMode::Shadow, Some(GrpcAuth::owner(DEVICE, "")))
+        .await
+        .unwrap();
     let storage = RecordingStorage::default();
     let store = AkortStore::with_storage(connected.client, scope(), Arc::new(storage.clone()));
     store.open_environment_interest();

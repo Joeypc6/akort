@@ -2146,6 +2146,7 @@ fn route_kind_label(session: &DesktopSession, env_id: &str) -> &'static str {
         Some(v1::ConnectionRouteKind::Tailscale) => "Tailscale",
         Some(v1::ConnectionRouteKind::Ssh) => "SSH",
         Some(v1::ConnectionRouteKind::SelfHostedRelay) => "Sync",
+        Some(v1::ConnectionRouteKind::DirectPublic) => "Direct",
         None if env_id == ENV_LOCAL => "Local",
         None => "Sync",
     }

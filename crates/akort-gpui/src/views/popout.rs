@@ -553,7 +553,7 @@ mod tests {
             DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-popout-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             },
         );
         bootstrap_store(&store).await.expect("store bootstraps");
@@ -639,7 +639,7 @@ mod tests {
             DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-popout-target-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             },
         );
         bootstrap_store(&store).await.expect("store bootstraps");
@@ -682,7 +682,7 @@ mod tests {
             let scope = DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-popout-menu-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             };
             let store = AkortStore::new(connected.client.clone(), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -795,7 +795,7 @@ mod tests {
             let scope = DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-popout-isolation-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             };
             let store = AkortStore::new(connected.client.clone(), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -971,7 +971,7 @@ mod tests {
             let scope = DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-popout-return-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             };
             let store = AkortStore::new(connected.client.clone(), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");

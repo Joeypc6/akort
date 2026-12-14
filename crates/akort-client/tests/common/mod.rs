@@ -19,7 +19,7 @@ pub fn scope() -> DeviceScope {
 
 pub fn shadow() -> (Arc<dyn AkortClient>, ShadowControls) {
     let (backend, controls) = ShadowBackend::atlas();
-    (Arc::new(backend), controls)
+    (Arc::new(backend.with_device_id(DEVICE)), controls)
 }
 
 pub fn target() -> v1::Target {

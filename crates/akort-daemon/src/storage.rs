@@ -37,6 +37,18 @@ const MIGRATIONS: &[(i64, &str)] = &[
         4,
         include_str!("../migrations/0004_receipt_format_and_scrub.sql"),
     ),
+    (
+        5,
+        include_str!("../migrations/0005_mcp_gateway_and_handoff.sql"),
+    ),
+    (
+        6,
+        include_str!("../migrations/0006_mesh_dispatch_and_creds.sql"),
+    ),
+    (
+        7,
+        include_str!("../migrations/0007_usage_and_roi_telemetry.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -113,7 +125,7 @@ pub struct Tx<'a> {
     undo: Vec<Undo>,
     writes: Vec<RowWrite>,
     events: Vec<(Change, EventScope)>,
-    settled_receipts: Vec<(String, v1::Receipt)>,
+    settled_receipts: Vec<(String, String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
     internal_backup: Option<InternalState>,
 }
@@ -205,11 +217,43 @@ impl<'a> Tx<'a> {
         self.events.push((change, scope));
     }
 
-    pub fn settle_receipt(&mut self, actor: impl Into<String>, receipt: v1::Receipt) {
-        if receipt.client_request_id.is_empty() {
+    pub fn settle_receipt(
+        &mut self,
+        actor: impl Into<String>,
+        device_id: impl Into<String>,
+        receipt: v1::Receipt,
+    ) {
+        let actor = actor.into();
+        let device_id = device_id.into();
+        if receipt.client_request_id.is_empty() || actor.is_empty() || device_id.is_empty() {
             return;
         }
-        self.settled_receipts.push((actor.into(), receipt));
+        self.settled_receipts.push((actor, device_id, receipt));
+    }
+
+    pub fn resolve_legacy_receipt_device(
+        &self,
+        actor: &str,
+        client_request_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        if actor.is_empty() || client_request_id.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.sql.prepare(
+            "SELECT device_id FROM receipts
+             WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3
+               AND is_legacy_pre_0006 = 1 AND provenance_unknown = 0
+             LIMIT 2",
+        )?;
+        let rows = stmt
+            .query_map(params![actor, self.env, client_request_id], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        match rows.as_slice() {
+            [device_id] if !device_id.is_empty() => Ok(Some(device_id.clone())),
+            _ => Ok(None),
+        }
     }
 
     /// Records an idempotent effect intent against its target entity; a repeated key keeps the first.
@@ -261,7 +305,7 @@ struct Staged {
     undo: Vec<Undo>,
     writes: Vec<RowWrite>,
     events: Vec<(Change, EventScope)>,
-    settled_receipts: Vec<(String, v1::Receipt)>,
+    settled_receipts: Vec<(String, String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
     internal_backup: Option<InternalState>,
 }
@@ -318,23 +362,57 @@ pub(crate) struct Writer {
 
 type Job = Box<dyn FnOnce(&mut Writer) + Send>;
 
+pub(crate) type PreReplayGuard =
+    Box<dyn FnOnce(&Connection, &DaemonState) -> Result<(), tonic::Status> + Send>;
+
 impl Writer {
+    #[cfg(test)]
     pub(crate) fn command(
         &mut self,
         envelope: &CommandEnvelope,
         decide: impl FnOnce(&mut Tx) -> Decision,
     ) -> Result<v1::Receipt, DaemonError> {
-        if let Some(receipt) = replay_receipt(&self.conn, &self.env, envelope)? {
-            return Ok(receipt);
+        match self.command_with_guard(envelope, None, decide)? {
+            Ok(receipt) => Ok(receipt),
+            Err(status) => Err(DaemonError::Invalid(format!(
+                "unexpected pre-replay guard failure without guard: {status}"
+            ))),
         }
-        let now = self.clock.now();
+    }
+
+    pub(crate) fn command_with_guard(
+        &mut self,
+        envelope: &CommandEnvelope,
+        guard: Option<PreReplayGuard>,
+        decide: impl FnOnce(&mut Tx) -> Decision,
+    ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
+        if envelope.device.is_empty() {
+            return Err(DaemonError::Invalid("device_id is required".into()));
+        }
         let sql = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut guard = self.state.write();
+        if let Some(check) = guard {
+            let state = self.state.read();
+            let check_result = check(&sql, &state);
+            drop(state);
+            if let Err(status) = check_result {
+                drop(sql);
+                return Ok(Err(status));
+            }
+        }
+        if let Some(receipt) = replay_receipt(&sql, &self.env, envelope)? {
+            drop(sql);
+            return Ok(Ok(receipt));
+        }
+        let raw_owner_epoch = request_owner_epoch(envelope.target.as_ref());
+        let (owner_epoch, owner_epoch_raw) = encode_owner_epoch_columns(raw_owner_epoch);
+        let cmd_digest = command_digest(envelope.method, &envelope.request);
+        let now = self.clock.now();
+        let mut state_guard = self.state.write();
         sql.execute_batch("SAVEPOINT decide")?;
         let mut tx = Tx {
-            state: &mut guard,
+            state: &mut state_guard,
             sql: &sql,
             now,
             env: &self.env,
@@ -357,7 +435,7 @@ impl Writer {
                 Ok(accepted)
             }
             Err(rejection) => {
-                staged.rollback(&mut guard);
+                staged.rollback(&mut state_guard);
                 sql.execute_batch("ROLLBACK TO decide; RELEASE decide")?;
                 staged = Staged::default();
                 Err(rejection)
@@ -392,14 +470,18 @@ impl Writer {
             &self.epoch,
             self.head,
             &mut staged,
-            &guard.internal,
+            &state_guard.internal,
             Some(&mut receipt),
             Some(&envelope.request_id),
         )
         .and_then(|batch| {
             sql.execute(
-                "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO receipts (
+                    actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
+                    committed_cursor, format_version, owner_epoch, owner_epoch_raw, command_digest, legacy_target_id,
+                    is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, 0, 0, 0)",
                 params![
                     envelope.actor,
                     self.env,
@@ -411,6 +493,9 @@ impl Writer {
                     receipt.encode_to_vec(),
                     batch.head as i64,
                     RECEIPT_FORMAT_VERSION,
+                    owner_epoch,
+                    owner_epoch_raw,
+                    cmd_digest,
                 ],
             )?;
             Ok(batch)
@@ -421,15 +506,15 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
-                drop(guard);
+                drop(state_guard);
                 self.publish(batch);
                 if notify_agent_outbox {
                     self.outbox_notify.notify_one();
                 }
-                Ok(receipt)
+                Ok(Ok(receipt))
             }
             Err(error) => {
-                staged.rollback(&mut guard);
+                staged.rollback(&mut state_guard);
                 Err(error)
             }
         }
@@ -539,8 +624,8 @@ fn flush(
     let mut cursor = head;
     let mut events = Vec::with_capacity(staged.events.len() + staged.settled_receipts.len() + 1);
     let mut changes = std::mem::take(&mut staged.events);
-    let mut settled_updates: Vec<(String, String, Vec<u8>, u64)> = Vec::new();
-    for (actor, mut settled) in staged.settled_receipts.drain(..) {
+    let mut settled_updates: Vec<(String, String, String, Vec<u8>, u64)> = Vec::new();
+    for (actor, device_id, mut settled) in staged.settled_receipts.drain(..) {
         let settled_cursor = head + changes.len() as u64 + 1;
         settled.committed_at = Some(v1::Cursor {
             environment_id: env.to_owned(),
@@ -551,7 +636,7 @@ fn flush(
         let body = settled.encode_to_vec();
         let scope = receipt_scope(&settled);
         changes.push((Change::Receipt(settled), scope));
-        settled_updates.push((actor, cid, body, settled_cursor));
+        settled_updates.push((actor, device_id, cid, body, settled_cursor));
     }
     if let Some(receipt) = receipt {
         let receipt_cursor = head + changes.len() as u64 + 1;
@@ -593,20 +678,12 @@ fn flush(
         )?;
         events.push((cursor, event, scope));
     }
-    for (actor, cid, body, settled_cursor) in settled_updates {
-        if actor.is_empty() {
-            sql.execute(
-                "UPDATE receipts SET receipt = ?1, committed_cursor = ?2
-                 WHERE environment_id = ?3 AND client_request_id = ?4",
-                params![body, settled_cursor as i64, env, cid],
-            )?;
-        } else {
-            sql.execute(
-                "UPDATE receipts SET receipt = ?1, committed_cursor = ?2
-                 WHERE actor = ?3 AND environment_id = ?4 AND client_request_id = ?5",
-                params![body, settled_cursor as i64, actor, env, cid],
-            )?;
-        }
+    for (actor, device_id, cid, body, settled_cursor) in settled_updates {
+        sql.execute(
+            "UPDATE receipts SET receipt = ?1, committed_cursor = ?2
+             WHERE actor = ?3 AND device_id = ?4 AND environment_id = ?5 AND client_request_id = ?6 AND provenance_unknown = 0",
+            params![body, settled_cursor as i64, actor, device_id, env, cid],
+        )?;
     }
     for write in staged.writes.drain(..) {
         persist_row(sql, &write, cursor)?;
@@ -681,31 +758,180 @@ fn persist_row(sql: &Connection, write: &RowWrite, cursor: u64) -> Result<(), Da
     Ok(())
 }
 
+pub fn command_digest(method: &str, request: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(method.as_bytes());
+    hasher.update([0x00]);
+    hasher.update(request);
+    hasher.finalize().to_vec()
+}
+
+fn request_owner_epoch(target: Option<&v1::Target>) -> u64 {
+    target.map(|t| t.owner_epoch).unwrap_or(0)
+}
+
+fn encode_owner_epoch_columns(raw: u64) -> (i64, String) {
+    (raw.clamp(1, i64::MAX as u64) as i64, raw.to_string())
+}
+
+fn stored_owner_epoch(
+    owner_epoch: i64,
+    owner_epoch_raw: Option<&str>,
+    legacy_epoch_unset: i64,
+) -> Result<u64, DaemonError> {
+    if let Some(raw) = owner_epoch_raw {
+        return raw
+            .parse::<u64>()
+            .map_err(|_| DaemonError::Invalid(format!("invalid owner_epoch_raw: {raw:?}")));
+    }
+    if legacy_epoch_unset != 0 {
+        return Ok(0);
+    }
+    u64::try_from(owner_epoch)
+        .map_err(|_| DaemonError::Invalid(format!("invalid owner_epoch: {owner_epoch}")))
+}
+
+pub fn canonical_legacy_target(target: Option<&v1::Target>) -> String {
+    match target {
+        None => "none".to_owned(),
+        Some(target) => {
+            let mut normalized = target.clone();
+            normalized.owner_epoch = 0;
+            format!("proto:{}", hex::encode(normalized.encode_to_vec()))
+        }
+    }
+}
+
+fn rejected_receipt(envelope: &CommandEnvelope, rejection: crate::error::Rejection) -> v1::Receipt {
+    let revision = rejection.issue().current_revision.unwrap_or_default();
+    v1::Receipt {
+        client_request_id: envelope.request_id.clone(),
+        target: envelope.target.clone(),
+        phase: Some(v1::ReceiptPhase::Rejected as i32),
+        revision,
+        issue: Some(rejection.into_issue()),
+        ..Default::default()
+    }
+}
+
 fn replay_receipt(
     conn: &Connection,
     env: &str,
     envelope: &CommandEnvelope,
 ) -> Result<Option<v1::Receipt>, DaemonError> {
-    let row: Option<(String, Vec<u8>, Vec<u8>)> = conn
+    let unknown_prov: Option<i64> = conn
         .query_row(
-            "SELECT method, request, receipt FROM receipts WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3",
+            "SELECT 1 FROM receipts
+             WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3 AND provenance_unknown = 1
+             LIMIT 1",
             params![envelope.actor, env, envelope.request_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| row.get(0),
         )
         .optional()?;
-    let Some((method, request, receipt)) = row else {
+    if unknown_prov.is_some() {
+        return Ok(Some(rejected_receipt(
+            envelope,
+            issue(v1::IssueCode::OwnershipUncertain),
+        )));
+    }
+
+    struct ReceiptRow {
+        method: String,
+        digest: String,
+        receipt: Vec<u8>,
+        owner_epoch: i64,
+        owner_epoch_raw: Option<String>,
+        command_digest: Option<Vec<u8>>,
+        legacy_target_id: Option<String>,
+        is_legacy_pre_0006: i64,
+        legacy_epoch_unset: i64,
+        provenance_unknown: i64,
+    }
+
+    let row = conn
+        .query_row(
+            "SELECT method, digest, receipt, owner_epoch, owner_epoch_raw, command_digest, legacy_target_id, is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+             FROM receipts
+             WHERE actor = ?1 AND device_id = ?2 AND environment_id = ?3 AND client_request_id = ?4",
+            params![envelope.actor, envelope.device, env, envelope.request_id],
+            |row| {
+                Ok(ReceiptRow {
+                    method: row.get(0)?,
+                    digest: row.get(1)?,
+                    receipt: row.get(2)?,
+                    owner_epoch: row.get(3)?,
+                    owner_epoch_raw: row.get(4)?,
+                    command_digest: row.get(5)?,
+                    legacy_target_id: row.get(6)?,
+                    is_legacy_pre_0006: row.get(7)?,
+                    legacy_epoch_unset: row.get(8)?,
+                    provenance_unknown: row.get(9)?,
+                })
+            },
+        )
+        .optional()?;
+    let Some(row) = row else {
         return Ok(None);
     };
-    if method == envelope.method && request == envelope.request {
-        return Ok(Some(v1::Receipt::decode(receipt.as_slice())?));
+    if row.provenance_unknown != 0 {
+        return Ok(Some(rejected_receipt(
+            envelope,
+            issue(v1::IssueCode::OwnershipUncertain),
+        )));
     }
-    Ok(Some(v1::Receipt {
-        client_request_id: envelope.request_id.clone(),
-        target: envelope.target.clone(),
-        phase: Some(v1::ReceiptPhase::Rejected as i32),
-        issue: Some(issue(v1::IssueCode::IdempotencyConflict).into_issue()),
-        ..Default::default()
-    }))
+
+    let stored_epoch = stored_owner_epoch(
+        row.owner_epoch,
+        row.owner_epoch_raw.as_deref(),
+        row.legacy_epoch_unset,
+    )?;
+    let raw_req_epoch = request_owner_epoch(envelope.target.as_ref());
+
+    if row.is_legacy_pre_0006 == 0 {
+        if raw_req_epoch != stored_epoch {
+            return Ok(Some(rejected_receipt(
+                envelope,
+                crate::error::revision_conflict(stored_epoch),
+            )));
+        }
+        let expected = command_digest(envelope.method, &envelope.request);
+        if row.command_digest.as_deref() != Some(expected.as_slice()) {
+            return Ok(Some(rejected_receipt(
+                envelope,
+                issue(v1::IssueCode::IdempotencyConflict),
+            )));
+        }
+        return Ok(Some(v1::Receipt::decode(row.receipt.as_slice())?));
+    }
+
+    let epoch_ok = raw_req_epoch == stored_epoch
+        || (row.legacy_epoch_unset == 1 && (raw_req_epoch == 0 || raw_req_epoch == 1));
+    if !epoch_ok {
+        let conflict_epoch = if row.legacy_epoch_unset == 1 {
+            1
+        } else {
+            stored_epoch
+        };
+        return Ok(Some(rejected_receipt(
+            envelope,
+            crate::error::revision_conflict(conflict_epoch),
+        )));
+    }
+    let current_target = canonical_legacy_target(envelope.target.as_ref());
+    let legacy_digest = crate::clock::digest_hex(&[envelope.method.as_bytes(), &envelope.request]);
+    let digest_mismatch =
+        !(row.legacy_epoch_unset == 1 && raw_req_epoch == 1) && row.digest != legacy_digest;
+    if row.legacy_target_id.as_deref() != Some(current_target.as_str())
+        || row.method != envelope.method
+        || digest_mismatch
+    {
+        return Ok(Some(rejected_receipt(
+            envelope,
+            issue(v1::IssueCode::IdempotencyConflict),
+        )));
+    }
+    Ok(Some(v1::Receipt::decode(row.receipt.as_slice())?))
 }
 
 pub const CREDENTIAL_VERIFIER_VERSION: u32 = 1;
@@ -775,19 +1001,21 @@ pub(crate) fn scrub_legacy_pairing_credentials(
 
     struct PairingReceiptRow {
         actor: String,
+        row_device_id: String,
         env: String,
         request_id: String,
         method: String,
         request_bytes: Vec<u8>,
         receipt_bytes: Vec<u8>,
         format_version: i64,
+        is_legacy_pre_0006: i64,
     }
 
     let rows: Vec<PairingReceiptRow> = {
         let mut stmt = tx
             .sql
             .prepare(
-                "SELECT actor, environment_id, client_request_id, method, request, receipt, format_version
+                "SELECT actor, device_id, environment_id, client_request_id, method, request, receipt, format_version, is_legacy_pre_0006
                  FROM receipts
                  WHERE method IN ('PairDeviceRequest', 'BeginPairingRequest')
                  ORDER BY committed_cursor ASC",
@@ -797,12 +1025,14 @@ pub(crate) fn scrub_legacy_pairing_credentials(
             .query_map([], |row| {
                 Ok(PairingReceiptRow {
                     actor: row.get(0)?,
-                    env: row.get(1)?,
-                    request_id: row.get(2)?,
-                    method: row.get(3)?,
-                    request_bytes: row.get(4)?,
-                    receipt_bytes: row.get(5)?,
-                    format_version: row.get(6)?,
+                    row_device_id: row.get(1)?,
+                    env: row.get(2)?,
+                    request_id: row.get(3)?,
+                    method: row.get(4)?,
+                    request_bytes: row.get(5)?,
+                    receipt_bytes: row.get(6)?,
+                    format_version: row.get(7)?,
+                    is_legacy_pre_0006: row.get(8)?,
                 })
             })
             .map_err(|_| issue(v1::IssueCode::Unsupported))?;
@@ -817,12 +1047,14 @@ pub(crate) fn scrub_legacy_pairing_credentials(
 
     for PairingReceiptRow {
         actor,
+        row_device_id,
         env,
         request_id,
         method,
         request_bytes,
         receipt_bytes,
         format_version,
+        is_legacy_pre_0006,
     } in rows
     {
         let accepted = v1::Receipt::decode(receipt_bytes.as_slice())
@@ -848,8 +1080,14 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                     tx.sql
                         .execute(
                             "UPDATE receipts SET format_version = ?1
-                             WHERE actor = ?2 AND environment_id = ?3 AND client_request_id = ?4",
-                            params![RECEIPT_FORMAT_VERSION, actor, env, request_id],
+                             WHERE actor = ?2 AND device_id = ?3 AND environment_id = ?4 AND client_request_id = ?5",
+                            params![
+                                RECEIPT_FORMAT_VERSION,
+                                actor,
+                                row_device_id,
+                                env,
+                                request_id
+                            ],
                         )
                         .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                     continue;
@@ -867,8 +1105,14 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                     tx.sql
                         .execute(
                             "UPDATE receipts SET format_version = ?1
-                             WHERE actor = ?2 AND environment_id = ?3 AND client_request_id = ?4",
-                            params![RECEIPT_FORMAT_VERSION, actor, env, request_id],
+                             WHERE actor = ?2 AND device_id = ?3 AND environment_id = ?4 AND client_request_id = ?5",
+                            params![
+                                RECEIPT_FORMAT_VERSION,
+                                actor,
+                                row_device_id,
+                                env,
+                                request_id
+                            ],
                         )
                         .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                     if accepted {
@@ -880,15 +1124,19 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                 identity.public_key = format!("sha256:{canonical}");
                 let redacted_bytes = req.encode_to_vec();
                 let digest = digest_hex(&[method.as_bytes(), &redacted_bytes]);
+                let updated_cmd_digest =
+                    (is_legacy_pre_0006 == 0).then(|| command_digest(&method, &redacted_bytes));
                 tx.sql
                     .execute(
-                        "UPDATE receipts SET request = ?1, digest = ?2, format_version = ?3
-                         WHERE actor = ?4 AND environment_id = ?5 AND client_request_id = ?6",
+                        "UPDATE receipts SET request = ?1, digest = ?2, format_version = ?3, command_digest = ?4
+                         WHERE actor = ?5 AND device_id = ?6 AND environment_id = ?7 AND client_request_id = ?8",
                         params![
                             redacted_bytes,
                             digest,
                             RECEIPT_FORMAT_VERSION,
+                            updated_cmd_digest,
                             actor,
+                            row_device_id,
                             env,
                             request_id
                         ],
@@ -907,8 +1155,14 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                     tx.sql
                         .execute(
                             "UPDATE receipts SET format_version = ?1
-                             WHERE actor = ?2 AND environment_id = ?3 AND client_request_id = ?4",
-                            params![RECEIPT_FORMAT_VERSION, actor, env, request_id],
+                             WHERE actor = ?2 AND device_id = ?3 AND environment_id = ?4 AND client_request_id = ?5",
+                            params![
+                                RECEIPT_FORMAT_VERSION,
+                                actor,
+                                row_device_id,
+                                env,
+                                request_id
+                            ],
                         )
                         .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                     continue;
@@ -924,8 +1178,14 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                     tx.sql
                         .execute(
                             "UPDATE receipts SET format_version = ?1
-                             WHERE actor = ?2 AND environment_id = ?3 AND client_request_id = ?4",
-                            params![RECEIPT_FORMAT_VERSION, actor, env, request_id],
+                             WHERE actor = ?2 AND device_id = ?3 AND environment_id = ?4 AND client_request_id = ?5",
+                            params![
+                                RECEIPT_FORMAT_VERSION,
+                                actor,
+                                row_device_id,
+                                env,
+                                request_id
+                            ],
                         )
                         .map_err(|_| issue(v1::IssueCode::Unsupported))?;
                     continue;
@@ -935,15 +1195,19 @@ pub(crate) fn scrub_legacy_pairing_credentials(
                 identity.public_key = format!("sha256:{canonical}");
                 let redacted_bytes = req.encode_to_vec();
                 let digest = digest_hex(&[method.as_bytes(), &redacted_bytes]);
+                let updated_cmd_digest =
+                    (is_legacy_pre_0006 == 0).then(|| command_digest(&method, &redacted_bytes));
                 tx.sql
                     .execute(
-                        "UPDATE receipts SET request = ?1, digest = ?2, format_version = ?3
-                         WHERE actor = ?4 AND environment_id = ?5 AND client_request_id = ?6",
+                        "UPDATE receipts SET request = ?1, digest = ?2, format_version = ?3, command_digest = ?4
+                         WHERE actor = ?5 AND device_id = ?6 AND environment_id = ?7 AND client_request_id = ?8",
                         params![
                             redacted_bytes,
                             digest,
                             RECEIPT_FORMAT_VERSION,
+                            updated_cmd_digest,
                             actor,
+                            row_device_id,
                             env,
                             request_id
                         ],
@@ -1066,6 +1330,72 @@ fn configure(conn: &Connection) -> Result<(), DaemonError> {
     Ok(())
 }
 
+fn migrate_receipts_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), DaemonError> {
+    {
+        let mut select = tx.prepare(
+            "SELECT actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version
+             FROM receipts
+             ORDER BY rowid ASC",
+        )?;
+        let mut insert = tx.prepare(
+            "INSERT INTO receipts_v6 (
+                actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
+                committed_cursor, format_version, owner_epoch, owner_epoch_raw, command_digest, legacy_target_id,
+                is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, 1, ?14, ?15)",
+        )?;
+        let mut rows = select.query([])?;
+        while let Some(row) = rows.next()? {
+            let actor: String = row.get(0)?;
+            let environment_id: String = row.get(1)?;
+            let client_request_id: String = row.get(2)?;
+            let raw_device_id: String = row.get(3)?;
+            let method: String = row.get(4)?;
+            let digest: String = row.get(5)?;
+            let request: Vec<u8> = row.get(6)?;
+            let receipt: Vec<u8> = row.get(7)?;
+            let committed_cursor: i64 = row.get(8)?;
+            let format_version: i64 = row.get(9)?;
+
+            let decoded = v1::Receipt::decode(receipt.as_slice())?;
+            let (device_id, provenance_unknown): (String, i64) = if raw_device_id.is_empty() {
+                (String::new(), 1)
+            } else {
+                (raw_device_id, 0)
+            };
+            let stored_epoch = request_owner_epoch(decoded.target.as_ref());
+            let (owner_epoch, owner_epoch_raw) = encode_owner_epoch_columns(stored_epoch);
+            let legacy_epoch_unset = i64::from(stored_epoch == 0);
+            let legacy_target_id = canonical_legacy_target(decoded.target.as_ref());
+            insert.execute(params![
+                actor,
+                environment_id,
+                client_request_id,
+                device_id,
+                method,
+                digest,
+                request,
+                receipt,
+                committed_cursor,
+                format_version,
+                owner_epoch,
+                owner_epoch_raw,
+                legacy_target_id,
+                legacy_epoch_unset,
+                provenance_unknown,
+            ])?;
+        }
+    }
+
+    tx.execute_batch(
+        "DROP TABLE receipts;
+         ALTER TABLE receipts_v6 RENAME TO receipts;
+         CREATE INDEX receipts_unknown_prov_idx ON receipts (actor, environment_id, client_request_id) WHERE provenance_unknown = 1;",
+    )?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)",
@@ -1091,6 +1421,9 @@ fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
             None => {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 tx.execute_batch(sql)?;
+                if *version == 6 {
+                    migrate_receipts_v6(&tx)?;
+                }
                 tx.execute(
                     "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
                     params![version, shipped, Utc::now().to_rfc3339()],
@@ -1393,13 +1726,14 @@ pub(crate) fn run_detached<R>(
 pub fn lookup_receipt(
     conn: &Connection,
     actor: &str,
+    device_id: &str,
     env: &str,
     request_id: &str,
 ) -> Result<Option<v1::Receipt>, DaemonError> {
     let body: Option<Vec<u8>> = conn
         .query_row(
-            "SELECT receipt FROM receipts WHERE actor = ?1 AND environment_id = ?2 AND client_request_id = ?3",
-            params![actor, env, request_id],
+            "SELECT receipt FROM receipts WHERE actor = ?1 AND device_id = ?2 AND environment_id = ?3 AND client_request_id = ?4 AND provenance_unknown = 0",
+            params![actor, device_id, env, request_id],
             |row| row.get(0),
         )
         .optional()?;
@@ -1580,6 +1914,686 @@ mod tests {
         let rejected = store.run(|_| Ok::<_, DaemonError>(())).await;
         assert!(matches!(rejected, Err(DaemonError::WriterStopped)));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_digest_matches_sha256_method_nul_request() {
+        use sha2::Digest;
+
+        let got = command_digest("QueueRequest", b"payload-bytes");
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(b"QueueRequest\x00payload-bytes");
+        assert_eq!(got, hasher.finalize().to_vec());
+        assert_ne!(got, command_digest("QueueReques", b"tpayload-bytes"));
+    }
+
+    #[test]
+    fn receipts_v6_constraints_and_unknown_prov_index_plan() {
+        let mut conn = Connection::open_in_memory().expect("open memory db");
+        migrate(&mut conn).expect("apply migrations 1..=7");
+
+        let plan: Vec<String> = {
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT 1 FROM receipts
+                     WHERE actor = 'principal-a' AND environment_id = 'env-1' AND client_request_id = 'req-1' AND provenance_unknown = 1
+                     LIMIT 1",
+                )
+                .expect("prepare explain");
+            stmt.query_map([], |row| row.get::<_, String>(3))
+                .expect("query explain")
+                .collect::<Result<_, _>>()
+                .expect("collect explain")
+        };
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("receipts_unknown_prov_idx")),
+            "expected query plan to use receipts_unknown_prov_idx, got: {plan:?}"
+        );
+
+        let zero_epoch = conn.execute(
+            "INSERT INTO receipts (
+                actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
+                committed_cursor, format_version, owner_epoch, command_digest, legacy_target_id,
+                is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+             ) VALUES ('a', 'e', 'r1', 'd1', 'M', '0', X'', X'', 1, 1, 0, X'01', NULL, 0, 0, 0)",
+            [],
+        );
+        assert!(zero_epoch.is_err(), "owner_epoch = 0 must violate CHECK");
+
+        let null_digest_new = conn.execute(
+            "INSERT INTO receipts (
+                actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
+                committed_cursor, format_version, owner_epoch, command_digest, legacy_target_id,
+                is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+             ) VALUES ('a', 'e', 'r2', 'd1', 'M', '0', X'', X'', 1, 1, 1, NULL, NULL, 0, 0, 0)",
+            [],
+        );
+        assert!(
+            null_digest_new.is_err(),
+            "is_legacy_pre_0006 = 0 with NULL command_digest must violate CHECK"
+        );
+
+        let bad_raw_epoch = conn.execute(
+            "INSERT INTO receipts (
+                actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
+                committed_cursor, format_version, owner_epoch, owner_epoch_raw, command_digest, legacy_target_id,
+                is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+             ) VALUES ('a', 'e', 'r3', 'd1', 'M', '0', X'', X'', 1, 1, 1, 'not-a-u64', X'01', NULL, 0, 0, 0)",
+            [],
+        );
+        assert!(
+            bad_raw_epoch.is_err(),
+            "non-decimal owner_epoch_raw must violate CHECK"
+        );
+    }
+
+    #[test]
+    fn canonical_legacy_target_distinguishes_target_key_collisions() {
+        let injected = v1::Target {
+            environment_id: "env-1".into(),
+            mission_id: Some("m1;entity=a1".into()),
+            entity_id: None,
+            owner_epoch: 1,
+            ..Default::default()
+        };
+        let separate = v1::Target {
+            environment_id: "env-1".into(),
+            mission_id: Some("m1".into()),
+            entity_id: Some("a1".into()),
+            owner_epoch: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::staging::target_key(&injected),
+            crate::staging::target_key(&separate),
+            "target_key collides delimiter-injected mission_id with separate fields"
+        );
+        assert_ne!(
+            canonical_legacy_target(Some(&injected)),
+            canonical_legacy_target(Some(&separate))
+        );
+
+        let empty_mission = v1::Target {
+            environment_id: "env-1".into(),
+            mission_id: Some(String::new()),
+            entity_id: Some("a1".into()),
+            owner_epoch: 0,
+            ..Default::default()
+        };
+        let unset_mission = v1::Target {
+            environment_id: "env-1".into(),
+            mission_id: None,
+            entity_id: Some("a1".into()),
+            owner_epoch: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::staging::target_key(&empty_mission),
+            crate::staging::target_key(&unset_mission)
+        );
+        assert_ne!(
+            canonical_legacy_target(Some(&empty_mission)),
+            canonical_legacy_target(Some(&unset_mission))
+        );
+
+        let other_env = v1::Target {
+            environment_id: "env-2".into(),
+            entity_id: Some("a1".into()),
+            owner_epoch: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::staging::target_key(&unset_mission),
+            crate::staging::target_key(&other_env)
+        );
+        assert_ne!(
+            canonical_legacy_target(Some(&unset_mission)),
+            canonical_legacy_target(Some(&other_env))
+        );
+
+        assert_ne!(
+            canonical_legacy_target(None),
+            canonical_legacy_target(Some(&v1::Target::default()))
+        );
+
+        let epoch_max = v1::Target {
+            owner_epoch: u64::MAX,
+            ..separate.clone()
+        };
+        assert_eq!(
+            canonical_legacy_target(Some(&separate)),
+            canonical_legacy_target(Some(&epoch_max)),
+            "canonical_legacy_target zeroes owner_epoch before encoding"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_0006_replay_enforces_exact_raw_epoch_without_zero_to_one_normalization() {
+        let dir = std::env::temp_dir().join(format!("akort-epoch-exact-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir,
+                environment_id: Some("env-epoch"),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: Arc::new(Notify::new()),
+            },
+            |_| Ok(()),
+        )
+        .expect("open store");
+
+        let rid_one = akort_proto::new_request_id();
+        let target_one = v1::Target {
+            environment_id: "env-epoch".into(),
+            entity_id: Some("agent-1".into()),
+            owner_epoch: 1,
+            ..Default::default()
+        };
+        let env_one = CommandEnvelope {
+            method: "QueueRequest",
+            actor: "principal-a".into(),
+            device: "device-a".into(),
+            request_id: rid_one.clone(),
+            target: Some(target_one.clone()),
+            request: b"payload-epoch-1".to_vec(),
+        };
+        let committed_one = store
+            .run({
+                let env = env_one.clone();
+                move |w| w.command(&env, |_| Ok(Accepted::completed(1, None)))
+            })
+            .await
+            .expect("run")
+            .expect("commit epoch 1");
+        let replay_one = store
+            .run({
+                let env = env_one.clone();
+                move |w| w.command(&env, |_| panic!("must replay"))
+            })
+            .await
+            .expect("run")
+            .expect("replay epoch 1");
+        assert_eq!(replay_one, committed_one);
+
+        let retry_zero_on_one = CommandEnvelope {
+            target: Some(v1::Target {
+                owner_epoch: 0,
+                ..target_one.clone()
+            }),
+            request: b"different-request-bytes-because-target-changed".to_vec(),
+            ..env_one.clone()
+        };
+        let rejected_zero = store
+            .run(move |w| w.command(&retry_zero_on_one, |_| panic!("must reject")))
+            .await
+            .expect("run")
+            .expect("reject epoch 0 on epoch 1 row");
+        assert_eq!(rejected_zero.phase, Some(v1::ReceiptPhase::Rejected as i32));
+        assert_eq!(
+            rejected_zero.issue.as_ref().and_then(|i| i.code),
+            Some(v1::IssueCode::RevisionConflict as i32)
+        );
+        assert_eq!(
+            rejected_zero
+                .issue
+                .as_ref()
+                .and_then(|i| i.current_revision),
+            Some(1)
+        );
+
+        let rid_zero = akort_proto::new_request_id();
+        let target_zero = v1::Target {
+            environment_id: "env-epoch".into(),
+            entity_id: Some("agent-1".into()),
+            owner_epoch: 0,
+            ..Default::default()
+        };
+        let env_zero = CommandEnvelope {
+            method: "QueueRequest",
+            actor: "principal-a".into(),
+            device: "device-a".into(),
+            request_id: rid_zero.clone(),
+            target: Some(target_zero.clone()),
+            request: b"payload-epoch-0".to_vec(),
+        };
+        let committed_zero = store
+            .run({
+                let env = env_zero.clone();
+                move |w| w.command(&env, |_| Ok(Accepted::completed(1, None)))
+            })
+            .await
+            .expect("run")
+            .expect("commit epoch 0");
+        let replay_zero = store
+            .run({
+                let env = env_zero.clone();
+                move |w| w.command(&env, |_| panic!("must replay"))
+            })
+            .await
+            .expect("run")
+            .expect("replay epoch 0");
+        assert_eq!(replay_zero, committed_zero);
+
+        let retry_one_on_zero = CommandEnvelope {
+            target: Some(v1::Target {
+                owner_epoch: 1,
+                ..target_zero.clone()
+            }),
+            ..env_zero.clone()
+        };
+        let rejected_one = store
+            .run(move |w| w.command(&retry_one_on_zero, |_| panic!("must reject")))
+            .await
+            .expect("run")
+            .expect("reject epoch 1 on epoch 0 row");
+        assert_eq!(rejected_one.phase, Some(v1::ReceiptPhase::Rejected as i32));
+        assert_eq!(
+            rejected_one.issue.as_ref().and_then(|i| i.code),
+            Some(v1::IssueCode::RevisionConflict as i32)
+        );
+        assert_eq!(
+            rejected_one.issue.as_ref().and_then(|i| i.current_revision),
+            Some(0)
+        );
+
+        let rid_max = akort_proto::new_request_id();
+        let target_max = v1::Target {
+            environment_id: "env-epoch".into(),
+            entity_id: Some("agent-1".into()),
+            owner_epoch: u64::MAX,
+            ..Default::default()
+        };
+        let env_max = CommandEnvelope {
+            method: "QueueRequest",
+            actor: "principal-a".into(),
+            device: "device-a".into(),
+            request_id: rid_max,
+            target: Some(target_max.clone()),
+            request: b"payload-epoch-max".to_vec(),
+        };
+        let committed_max = store
+            .run({
+                let env = env_max.clone();
+                move |w| w.command(&env, |_| Ok(Accepted::completed(1, None)))
+            })
+            .await
+            .expect("run")
+            .expect("commit u64::MAX");
+        let replay_max = store
+            .run({
+                let env = env_max.clone();
+                move |w| w.command(&env, |_| panic!("must replay"))
+            })
+            .await
+            .expect("run")
+            .expect("replay u64::MAX");
+        assert_eq!(replay_max, committed_max);
+
+        let retry_clamped = CommandEnvelope {
+            target: Some(v1::Target {
+                owner_epoch: i64::MAX as u64,
+                ..target_max
+            }),
+            ..env_max
+        };
+        let rejected_clamped = store
+            .run(move |w| w.command(&retry_clamped, |_| panic!("must reject")))
+            .await
+            .expect("run")
+            .expect("reject i64::MAX on u64::MAX row");
+        assert_eq!(
+            rejected_clamped.phase,
+            Some(v1::ReceiptPhase::Rejected as i32)
+        );
+        assert_eq!(
+            rejected_clamped.issue.as_ref().and_then(|i| i.code),
+            Some(v1::IssueCode::RevisionConflict as i32)
+        );
+        assert_eq!(
+            rejected_clamped
+                .issue
+                .as_ref()
+                .and_then(|i| i.current_revision),
+            Some(u64::MAX)
+        );
+
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn settle_receipt_scopes_updates_to_device_pk() {
+        let dir =
+            std::env::temp_dir().join(format!("akort-settle-device-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir,
+                environment_id: Some("env-settle"),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: Arc::new(Notify::new()),
+            },
+            |_| Ok(()),
+        )
+        .expect("open store");
+
+        let req_id = akort_proto::new_request_id();
+        let target = v1::Target {
+            environment_id: "env-settle".into(),
+            owner_epoch: 1,
+            ..Default::default()
+        };
+        for dev in ["device-a", "device-b"] {
+            let env = CommandEnvelope {
+                method: "QueueRequest",
+                actor: "principal-shared".into(),
+                device: dev.into(),
+                request_id: req_id.clone(),
+                target: Some(target.clone()),
+                request: format!("payload-{dev}").into_bytes(),
+            };
+            let receipt = store
+                .run(move |w| w.command(&env, |_| Ok(Accepted::intent(1, None))))
+                .await
+                .expect("run")
+                .expect("command");
+            assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Accepted as i32));
+        }
+
+        let settle_rid = req_id.clone();
+        let settle_target = target.clone();
+        store
+            .run(move |w| {
+                w.internal(move |tx| {
+                    tx.settle_receipt(
+                        "principal-shared",
+                        "",
+                        v1::Receipt {
+                            client_request_id: settle_rid.clone(),
+                            target: Some(settle_target.clone()),
+                            phase: Some(v1::ReceiptPhase::Failed as i32),
+                            ..Default::default()
+                        },
+                    );
+                    tx.settle_receipt(
+                        "",
+                        "device-b",
+                        v1::Receipt {
+                            client_request_id: settle_rid.clone(),
+                            target: Some(settle_target.clone()),
+                            phase: Some(v1::ReceiptPhase::Failed as i32),
+                            ..Default::default()
+                        },
+                    );
+                    tx.settle_receipt(
+                        "principal-shared",
+                        "device-a",
+                        v1::Receipt {
+                            client_request_id: settle_rid,
+                            target: Some(settle_target),
+                            phase: Some(v1::ReceiptPhase::Completed as i32),
+                            revision: 2,
+                            ..Default::default()
+                        },
+                    );
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("internal")
+            .expect("ok");
+
+        let rid_a = req_id.clone();
+        let rec_a = store
+            .read_sql(move |c| {
+                lookup_receipt(c, "principal-shared", "device-a", "env-settle", &rid_a)
+            })
+            .await
+            .expect("lookup a")
+            .expect("present a");
+        let rid_b = req_id.clone();
+        let rec_b = store
+            .read_sql(move |c| {
+                lookup_receipt(c, "principal-shared", "device-b", "env-settle", &rid_b)
+            })
+            .await
+            .expect("lookup b")
+            .expect("present b");
+        assert_eq!(rec_a.phase, Some(v1::ReceiptPhase::Completed as i32));
+        assert_eq!(rec_b.phase, Some(v1::ReceiptPhase::Accepted as i32));
+
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_legacy_receipt_device_enforces_unique_known_legacy_row() {
+        let dir =
+            std::env::temp_dir().join(format!("akort-resolve-legacy-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir,
+                environment_id: Some("env-legacy"),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: Arc::new(Notify::new()),
+            },
+            |_| Ok(()),
+        )
+        .expect("open store");
+
+        let insert_row = |tx: &Tx,
+                          actor: &str,
+                          device_id: &str,
+                          req_id: &str,
+                          is_legacy: i64,
+                          prov_unknown: i64| {
+            let cmd_digest = (is_legacy == 0).then(|| vec![1u8; 32]);
+            tx.sql
+                .execute(
+                    "INSERT INTO receipts (
+                        actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
+                        committed_cursor, format_version, owner_epoch, owner_epoch_raw, command_digest,
+                        legacy_target_id, is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+                     ) VALUES (?1, 'env-legacy', ?2, ?3, 'SteerRequest', 'd', X'', X'', 1, 1, 1, '1', ?4, 'none', ?5, 0, ?6)",
+                    params![actor, req_id, device_id, cmd_digest, is_legacy, prov_unknown],
+                )
+                .expect("insert receipt row");
+        };
+
+        store
+            .run(move |w| {
+                w.internal(move |tx| {
+                    insert_row(tx, "principal-a", "device-legacy", "rid-unique", 1, 0);
+                    insert_row(tx, "principal-a", "device-post", "rid-unique", 0, 0);
+                    insert_row(tx, "principal-a", "device-post-only", "rid-post-only", 0, 0);
+                    insert_row(tx, "principal-a", "", "rid-unknown", 1, 1);
+                    insert_row(
+                        tx,
+                        "principal-a",
+                        "device-marked-unknown",
+                        "rid-unknown-nonempty",
+                        1,
+                        1,
+                    );
+                    insert_row(tx, "principal-a", "device-1", "rid-ambiguous", 1, 0);
+                    insert_row(tx, "principal-a", "device-2", "rid-ambiguous", 1, 0);
+
+                    assert_eq!(
+                        tx.resolve_legacy_receipt_device("principal-a", "rid-unique")
+                            .expect("resolve unique"),
+                        Some("device-legacy".to_owned())
+                    );
+                    assert_eq!(
+                        tx.resolve_legacy_receipt_device("principal-a", "rid-post-only")
+                            .expect("post-0006 must not match"),
+                        None
+                    );
+                    assert_eq!(
+                        tx.resolve_legacy_receipt_device("principal-a", "rid-unknown")
+                            .expect("unknown provenance empty must not match"),
+                        None
+                    );
+                    assert_eq!(
+                        tx.resolve_legacy_receipt_device("principal-a", "rid-unknown-nonempty")
+                            .expect("unknown provenance non-empty must not match"),
+                        None
+                    );
+                    assert_eq!(
+                        tx.resolve_legacy_receipt_device("principal-a", "rid-ambiguous")
+                            .expect("ambiguous multi-row must not match"),
+                        None
+                    );
+                    assert_eq!(
+                        tx.resolve_legacy_receipt_device("", "rid-unique")
+                            .expect("empty actor"),
+                        None
+                    );
+                    assert_eq!(
+                        tx.resolve_legacy_receipt_device("principal-a", "")
+                            .expect("empty request id"),
+                        None
+                    );
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("internal")
+            .expect("ok");
+
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn command_with_guard_runs_before_replay_and_rolls_back_on_error() {
+        let dir = std::env::temp_dir().join(format!("akort-pre-replay-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir,
+                environment_id: Some("env-guard"),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: Arc::new(Notify::new()),
+            },
+            |_| Ok(()),
+        )
+        .expect("open store");
+
+        let req_id = akort_proto::new_request_id();
+        let env = CommandEnvelope {
+            method: "QueueRequest",
+            actor: "agent-1".into(),
+            device: "agent:agent-1".into(),
+            request_id: req_id.clone(),
+            target: Some(v1::Target {
+                environment_id: "env-guard".into(),
+                owner_epoch: 1,
+                ..Default::default()
+            }),
+            request: b"guarded-payload".to_vec(),
+        };
+        let committed = store
+            .run({
+                let env = env.clone();
+                move |w| w.command(&env, |_| Ok(Accepted::completed(1, None)))
+            })
+            .await
+            .expect("run")
+            .expect("commit");
+        let head_after_commit = store.head();
+
+        let denied_replay = store
+            .run({
+                let env = env.clone();
+                move |w| {
+                    w.command_with_guard(
+                        &env,
+                        Some(Box::new(|_conn, _state| {
+                            Err(tonic::Status::permission_denied("token revoked"))
+                        })),
+                        |_| panic!("decide must not run when guard fails"),
+                    )
+                }
+            })
+            .await
+            .expect("run")
+            .expect("storage ok");
+        assert_eq!(
+            denied_replay
+                .expect_err("guard must block replay of existing receipt")
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(store.head(), head_after_commit);
+
+        let allowed_replay = store
+            .run({
+                let env = env.clone();
+                let rid_check = req_id.clone();
+                move |w| {
+                    w.command_with_guard(
+                        &env,
+                        Some(Box::new(move |conn, state| {
+                            let seen: i64 = conn
+                                .query_row(
+                                    "SELECT COUNT(*) FROM receipts WHERE client_request_id = ?1",
+                                    params![rid_check],
+                                    |row| row.get(0),
+                                )
+                                .expect("query inside immediate tx");
+                            assert_eq!(seen, 1);
+                            assert_eq!(state.tables.agents.len(), 0);
+                            Ok(())
+                        })),
+                        |_| panic!("decide must not run on replay"),
+                    )
+                }
+            })
+            .await
+            .expect("run")
+            .expect("storage ok")
+            .expect("guard ok");
+        assert_eq!(allowed_replay, committed);
+        assert_eq!(store.head(), head_after_commit);
+
+        let fresh_rid = akort_proto::new_request_id();
+        let fresh_env = CommandEnvelope {
+            request_id: fresh_rid.clone(),
+            ..env
+        };
+        let denied_fresh = store
+            .run(move |w| {
+                w.command_with_guard(
+                    &fresh_env,
+                    Some(Box::new(|_conn, _state| {
+                        Err(tonic::Status::permission_denied("fence stale"))
+                    })),
+                    |_| panic!("decide must not run on fresh denied command"),
+                )
+            })
+            .await
+            .expect("run")
+            .expect("storage ok");
+        assert_eq!(
+            denied_fresh.expect_err("fresh command denied").code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(store.head(), head_after_commit);
+        let absent = store
+            .read_sql(move |c| {
+                lookup_receipt(c, "agent-1", "agent:agent-1", "env-guard", &fresh_rid)
+            })
+            .await
+            .expect("lookup");
+        assert_eq!(absent, None);
+
+        store.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

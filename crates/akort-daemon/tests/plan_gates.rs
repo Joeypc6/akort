@@ -193,6 +193,8 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
             v1::ReleaseFilesRequest {
                 meta: meta(node("fold-a"), 0),
                 grant_ref: grant.result.clone(),
+                repo_id: String::new(),
+                ownership_version: 0,
             },
         )
         .await
@@ -753,6 +755,7 @@ async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
                         running: false,
                         repo_id: "atlas-app".into(),
                         attestation: None,
+                        ownership_version: 0,
                     },
                 );
                 tx.put(v1::PlanNode {

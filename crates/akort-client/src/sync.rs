@@ -302,6 +302,7 @@ impl InterestTable {
                 filter: interest.spec.filter.clone(),
                 after_cursor: after,
                 stream_epoch: after.and(self.epoch.clone()),
+                read_proof: None,
             })),
         }
     }

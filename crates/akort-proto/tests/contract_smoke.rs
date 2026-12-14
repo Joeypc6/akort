@@ -8,7 +8,7 @@ use prost_types::{
     FileDescriptorSet,
 };
 
-const FILES: [&str; 9] = [
+const FILES: [&str; 10] = [
     "akort/v1/common.proto",
     "akort/v1/mission.proto",
     "akort/v1/tree.proto",
@@ -18,9 +18,10 @@ const FILES: [&str; 9] = [
     "akort/v1/environment.proto",
     "akort/v1/search.proto",
     "akort/v1/events.proto",
+    "akort/v1/mesh.proto",
 ];
 
-const SERVICES: [&str; 8] = [
+const SERVICES: [&str; 9] = [
     "MissionService",
     "TreeService",
     "PlanService",
@@ -29,6 +30,7 @@ const SERVICES: [&str; 8] = [
     "EnvironmentService",
     "SearchService",
     "EventStreamService",
+    "PeerMeshService",
 ];
 
 fn akort_files() -> Vec<FileDescriptorProto> {
@@ -107,7 +109,7 @@ fn assert_field(
 }
 
 #[test]
-fn descriptor_set_contains_exactly_the_nine_akort_files() {
+fn descriptor_set_contains_exactly_the_ten_akort_files() {
     let files = akort_files();
     let names: BTreeSet<&str> = files.iter().map(|file| file.name()).collect();
     assert_eq!(names, FILES.into_iter().collect());
@@ -137,31 +139,62 @@ fn descriptor_set_contains_exactly_the_nine_akort_files() {
 }
 
 #[test]
-fn exactly_eight_services_and_only_sync_events_streams() {
+fn exactly_nine_services_and_only_allowlisted_rpcs_stream() {
     let services: Vec<_> = akort_files()
         .into_iter()
         .flat_map(|file| file.service)
         .collect();
     let names: BTreeSet<&str> = services.iter().map(|service| service.name()).collect();
     assert_eq!(names, SERVICES.into_iter().collect());
+    let mut streaming_seen = BTreeSet::new();
     for service in &services {
         for method in &service.method {
             let streaming = method.client_streaming() || method.server_streaming();
-            if method.name() == "SyncEvents" {
-                assert_eq!(service.name(), "EventStreamService");
-                assert!(method.client_streaming() && method.server_streaming());
-                assert_eq!(method.input_type(), ".akort.v1.ClientFrame");
-                assert_eq!(method.output_type(), ".akort.v1.ServerFrame");
-            } else {
-                assert!(
-                    !streaming,
-                    "{}.{} must be unary",
-                    service.name(),
-                    method.name()
-                );
+            match (service.name(), method.name()) {
+                ("EventStreamService", "SyncEvents") => {
+                    assert!(method.client_streaming() && method.server_streaming());
+                    assert_eq!(method.input_type(), ".akort.v1.ClientFrame");
+                    assert_eq!(method.output_type(), ".akort.v1.ServerFrame");
+                    streaming_seen.insert("SyncEvents");
+                }
+                ("PeerMeshService", "StreamGitBundle") => {
+                    assert!(method.client_streaming() && !method.server_streaming());
+                    assert_eq!(method.input_type(), ".akort.v1.BundleChunk");
+                    assert_eq!(method.output_type(), ".akort.v1.BundleReceipt");
+                    streaming_seen.insert("StreamGitBundle");
+                }
+                ("PeerMeshService", "ReturnLaneBundle") => {
+                    assert!(method.client_streaming() && !method.server_streaming());
+                    assert_eq!(method.input_type(), ".akort.v1.BundleChunk");
+                    assert_eq!(method.output_type(), ".akort.v1.BundleReceipt");
+                    streaming_seen.insert("ReturnLaneBundle");
+                }
+                ("PeerMeshService", "StreamRemoteCommandLogs") => {
+                    assert!(!method.client_streaming() && method.server_streaming());
+                    assert_eq!(method.input_type(), ".akort.v1.RemoteCommandLogRequest");
+                    assert_eq!(method.output_type(), ".akort.v1.LogChunk");
+                    streaming_seen.insert("StreamRemoteCommandLogs");
+                }
+                _ => {
+                    assert!(
+                        !streaming,
+                        "{}.{} must be unary",
+                        service.name(),
+                        method.name()
+                    );
+                }
             }
         }
     }
+    assert_eq!(
+        streaming_seen,
+        BTreeSet::from([
+            "SyncEvents",
+            "StreamGitBundle",
+            "ReturnLaneBundle",
+            "StreamRemoteCommandLogs",
+        ])
+    );
 }
 
 #[test]
@@ -204,7 +237,7 @@ fn list_rpcs_follow_the_collection_rule() {
         assert_field(&response, "at", 3, Type::Message, Some(".akort.v1.Cursor"));
         checked += 1;
     }
-    assert_eq!(checked, 60, "windowed collection RPC inventory");
+    assert_eq!(checked, 61, "windowed collection RPC inventory");
 
     let page_request = message("PageRequest");
     assert_field(&page_request, "page_size", 1, Type::Uint32, None);
@@ -612,6 +645,7 @@ mod stubs {
         environment_service_client::EnvironmentServiceClient, environment_service_server::EnvironmentServiceServer::EnvironmentService;
         search_service_client::SearchServiceClient, search_service_server::SearchServiceServer::SearchService;
         event_stream_service_client::EventStreamServiceClient, event_stream_service_server::EventStreamServiceServer::EventStreamService;
+        peer_mesh_service_client::PeerMeshServiceClient, peer_mesh_service_server::PeerMeshServiceServer::PeerMeshService;
     }
 }
 
@@ -931,4 +965,230 @@ fn validate_outage_failover_secs_enforces_floor() {
             max: akort_proto::MAX_OUTAGE_FAILOVER_SECS,
         })
     );
+}
+
+#[test]
+fn wave3_contract_extensions() {
+    assert_enum(
+        "ConnectionRouteKind",
+        &[
+            "CONNECTION_ROUTE_KIND_LOCAL",
+            "CONNECTION_ROUTE_KIND_LAN",
+            "CONNECTION_ROUTE_KIND_TAILSCALE",
+            "CONNECTION_ROUTE_KIND_SSH",
+            "CONNECTION_ROUTE_KIND_SELF_HOSTED_RELAY",
+            "CONNECTION_ROUTE_KIND_DIRECT_PUBLIC",
+        ],
+    );
+    assert_enum(
+        "StagePurpose",
+        &[
+            "STAGE_PURPOSE_MESSAGE_BODY",
+            "STAGE_PURPOSE_PLAN_COMPACT_SELECTION",
+            "STAGE_PURPOSE_REVIEW_VERDICT",
+            "STAGE_PURPOSE_FILE_GRANT_PATHS",
+            "STAGE_PURPOSE_FALLBACK_CHAIN",
+            "STAGE_PURPOSE_RUN_SELECTION",
+            "STAGE_PURPOSE_NODE_PATCH",
+            "STAGE_PURPOSE_CONFIG",
+            "STAGE_PURPOSE_STAGES_MANIFEST",
+        ],
+    );
+    assert_enum(
+        "WaveFailurePolicy",
+        &[
+            "WAVE_FAILURE_POLICY_FAIL_FAST",
+            "WAVE_FAILURE_POLICY_WAIT_ALL_TERMINAL",
+            "WAVE_FAILURE_POLICY_REQUIRE_EXCUSE",
+        ],
+    );
+    assert_enum(
+        "VerificationEntryStatus",
+        &[
+            "VERIFICATION_ENTRY_STATUS_UNSPECIFIED",
+            "VERIFICATION_ENTRY_STATUS_PASSED",
+            "VERIFICATION_ENTRY_STATUS_FAILED",
+            "VERIFICATION_ENTRY_STATUS_DIFF_UNAVAILABLE",
+            "VERIFICATION_ENTRY_STATUS_DIFF_MEMORY_LIMIT_EXCEEDED",
+            "VERIFICATION_ENTRY_STATUS_OUT_OF_SCOPE",
+            "VERIFICATION_ENTRY_STATUS_METADATA_CHANGED",
+        ],
+    );
+    assert_enum(
+        "CredentialGrantKind",
+        &[
+            "CREDENTIAL_GRANT_KIND_STATIC",
+            "CREDENTIAL_GRANT_KIND_OAUTH_LEASE",
+        ],
+    );
+    assert_enum(
+        "CredentialSharingState",
+        &[
+            "CREDENTIAL_SHARING_STATE_ACTIVE",
+            "CREDENTIAL_SHARING_STATE_DRAINING",
+            "CREDENTIAL_SHARING_STATE_PURGED",
+        ],
+    );
+
+    let route = message("ConnectionRoute");
+    assert_field(&route, "tls_spki_sha256", 7, Type::String, None);
+    assert_field(&route, "next_spki_sha256", 8, Type::String, None);
+    assert_field(&route, "public_risk_acknowledged", 9, Type::Bool, None);
+    assert_field(&route, "coordination_url", 10, Type::String, None);
+
+    let dev_id = message("DeviceIdentity");
+    assert_field(&dev_id, "ed25519_pub", 5, Type::Bytes, None);
+    assert_field(&dev_id, "x25519_pub", 6, Type::Bytes, None);
+
+    assert_field(&message("Lease"), "revoking", 8, Type::Bool, None);
+    let env = message("Environment");
+    assert_field(&env, "ram_high_watermark_pct", 9, Type::Uint32, None);
+    assert_field(&env, "idle_hibernate_secs", 10, Type::Uint64, None);
+
+    let declare = message("DeclareResourceRequest");
+    assert_field(
+        &declare,
+        "meta",
+        1,
+        Type::Message,
+        Some(".akort.v1.CommandMeta"),
+    );
+    assert_field(&declare, "resource_key", 2, Type::String, None);
+    assert_field(&declare, "capacity", 3, Type::Uint32, None);
+
+    let sub = message("SubscribeRequest");
+    assert_field(
+        &sub,
+        "read_proof",
+        10,
+        Type::Message,
+        Some(".akort.v1.DeviceReadProof"),
+    );
+    assert!(field(&sub, "read_proof").proto3_optional());
+
+    assert_field(
+        &message("HandoffNotice"),
+        "artifact_ref",
+        10,
+        Type::Message,
+        Some(".akort.v1.Ref"),
+    );
+    let check = message("StageCheck");
+    assert_field(&check, "expected_kind", 7, Type::String, None);
+    assert_field(&check, "required", 8, Type::Bool, None);
+    assert_field(&check, "verified_by", 9, Type::String, None);
+    assert_field(
+        &check,
+        "waiver",
+        10,
+        Type::Message,
+        Some(".akort.v1.StageWaiver"),
+    );
+    assert_field(
+        &message("UpdateStageRequest"),
+        "waive_reason",
+        4,
+        Type::String,
+        None,
+    );
+
+    let wave = message("Wave");
+    assert_field(&wave, "sealed", 9, Type::Bool, None);
+    assert_field(
+        &wave,
+        "failure_policy",
+        10,
+        Type::Enum,
+        Some(".akort.v1.WaveFailurePolicy"),
+    );
+
+    let plan_node = message("PlanNode");
+    assert_field(&plan_node, "evidence_revision", 16, Type::Uint64, None);
+    assert_field(&plan_node, "ownership_version", 17, Type::Uint64, None);
+    assert_field(&plan_node, "requires_pr", 18, Type::Bool, None);
+    assert!(field(&plan_node, "requires_pr").proto3_optional());
+    assert_field(
+        &message("Finding"),
+        "source_lane_id",
+        15,
+        Type::String,
+        None,
+    );
+    let contract = message("Contract");
+    assert_field(&contract, "version", 5, Type::Uint64, None);
+    assert_field(&contract, "mission_id", 6, Type::String, None);
+    let pub_contract = message("PublishContractRequest");
+    assert_field(&pub_contract, "name", 3, Type::String, None);
+    assert_field(&pub_contract, "expected_version", 4, Type::Uint64, None);
+
+    let release_files = message("ReleaseFilesRequest");
+    assert_field(&release_files, "repo_id", 3, Type::String, None);
+    assert_field(&release_files, "ownership_version", 4, Type::Uint64, None);
+
+    let log_chunk = message("LogChunk");
+    assert_field(&log_chunk, "owner_epoch", 6, Type::Uint64, None);
+    assert_field(&log_chunk, "dispatch_fence", 7, Type::Uint64, None);
+
+    let verify_entry = message("VerificationEntry");
+    assert_field(
+        &verify_entry,
+        "status",
+        5,
+        Type::Enum,
+        Some(".akort.v1.VerificationEntryStatus"),
+    );
+    let verify_att = message("VerificationAttestation");
+    assert_field(&verify_att, "attempt_id", 1, Type::String, None);
+    assert_field(&verify_att, "evidence_revision", 5, Type::Uint64, None);
+    assert_field(&verify_att, "claim_generation", 10, Type::Uint64, None);
+
+    let spawn = message("SpawnRequest");
+    assert_field(&spawn, "expected_wave_generation", 7, Type::Uint64, None);
+    assert_field(
+        &spawn,
+        "stages",
+        8,
+        Type::Message,
+        Some(".akort.v1.StageManifestEntry"),
+    );
+    assert_field(&message("Watcher"), "generation", 6, Type::Uint64, None);
+    let watcher_run = message("WatcherRun");
+    assert_field(&watcher_run, "watcher_generation", 7, Type::Uint64, None);
+    assert_field(&watcher_run, "trigger_key", 8, Type::String, None);
+
+    let usage = message("UsageSample");
+    assert_field(&usage, "cache_write_5m_tokens", 11, Type::Uint64, None);
+    assert_field(&usage, "cache_write_1h_tokens", 12, Type::Uint64, None);
+    assert_field(&usage, "reasoning_tokens", 13, Type::Uint64, None);
+    assert_field(&usage, "context_window_tokens", 14, Type::Uint64, None);
+    assert_field(&usage, "long_context_tier_hit", 15, Type::Bool, None);
+    assert_field(&usage, "compaction_occurred", 16, Type::Bool, None);
+    assert_field(&usage, "role_key", 17, Type::String, None);
+    assert_field(&usage, "is_coordinator", 18, Type::Bool, None);
+    assert_field(&usage, "root_model_cost_micros", 19, Type::Uint64, None);
+
+    let roi = message("MissionRoiSummary");
+    assert_field(&roi, "target", 1, Type::Message, Some(".akort.v1.Target"));
+    assert_field(&roi, "observed_cost_micros", 2, Type::Uint64, None);
+    assert_field(&roi, "routing_savings_micros", 4, Type::Int64, None);
+    assert_field(
+        &roi,
+        "stratified_first_pass_approve",
+        16,
+        Type::Message,
+        Some(".akort.v1.StratifiedApprovalBucket"),
+    );
+
+    let _proof = v1::DeviceReadProof::default();
+    let _grant = v1::CacheReadGrant::default();
+    let _offer = v1::PairingOffer::default();
+    let _env = v1::ForwardedCommandEnvelope::default();
+    let _manifest = v1::BundleManifest::default();
+    let _att = v1::LaneReturnAttestation::default();
+    let _secret = v1::SecretEnvelope::default();
+    let _cred = v1::CredentialGrant::default();
+    let _open_wave = v1::OpenWaveRequest::default();
+    let _seal_wave = v1::SealWaveRequest::default();
+    let _notify = v1::NotifyWatcherParentRequest::default();
+    let _roi = v1::MissionRoiSummary::default();
 }

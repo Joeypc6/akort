@@ -55,6 +55,61 @@ pub fn owner() -> Actor {
     Actor::owner()
 }
 
+#[derive(Clone)]
+pub struct OwnerAuth {
+    credential: tonic::metadata::MetadataValue<tonic::metadata::Ascii>,
+}
+
+impl tonic::service::Interceptor for OwnerAuth {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        request.metadata_mut().insert(
+            akort_daemon::server::ACTOR_HEADER,
+            tonic::metadata::MetadataValue::from_static("owner"),
+        );
+        request.metadata_mut().insert(
+            akort_daemon::server::DEVICE_HEADER,
+            tonic::metadata::MetadataValue::from_static("desktop-local"),
+        );
+        request.metadata_mut().insert(
+            akort_daemon::server::CREDENTIAL_HEADER,
+            self.credential.clone(),
+        );
+        Ok(request)
+    }
+}
+
+pub fn owner_auth(daemon: &AkortDaemon) -> OwnerAuth {
+    OwnerAuth {
+        credential: daemon
+            .owner_session_token()
+            .parse()
+            .expect("owner session token header"),
+    }
+}
+
+pub fn owner_request<T>(daemon: &AkortDaemon, value: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(value);
+    request.metadata_mut().insert(
+        akort_daemon::server::ACTOR_HEADER,
+        tonic::metadata::MetadataValue::from_static("owner"),
+    );
+    request.metadata_mut().insert(
+        akort_daemon::server::DEVICE_HEADER,
+        tonic::metadata::MetadataValue::from_static("desktop-local"),
+    );
+    request.metadata_mut().insert(
+        akort_daemon::server::CREDENTIAL_HEADER,
+        daemon
+            .owner_session_token()
+            .parse()
+            .expect("owner session token header"),
+    );
+    request
+}
+
 pub fn rid() -> String {
     akort_proto::new_request_id()
 }

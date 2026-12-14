@@ -120,6 +120,7 @@ fn route_kind_label(kind: Option<i32>) -> &'static str {
         Some(v1::ConnectionRouteKind::Tailscale) => "Tailscale",
         Some(v1::ConnectionRouteKind::Ssh) => "SSH",
         Some(v1::ConnectionRouteKind::SelfHostedRelay) => "Self-hosted relay",
+        Some(v1::ConnectionRouteKind::DirectPublic) => "Direct public",
         None => "Route",
     }
 }
@@ -2144,6 +2145,10 @@ mod tests {
                 address: "100.64.0.12:7443".to_owned(),
                 preferred: true,
                 last_ok: None,
+                tls_spki_sha256: None,
+                next_spki_sha256: None,
+                public_risk_acknowledged: false,
+                coordination_url: None,
             },
         );
         let snap = StoreSnapshot {

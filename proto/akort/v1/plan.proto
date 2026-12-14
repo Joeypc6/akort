@@ -105,6 +105,16 @@ enum LandingStageState {
   LANDING_STAGE_STATE_AMBIGUOUS = 4;
 }
 
+enum VerificationEntryStatus {
+  VERIFICATION_ENTRY_STATUS_UNSPECIFIED = 0;
+  VERIFICATION_ENTRY_STATUS_PASSED = 1;
+  VERIFICATION_ENTRY_STATUS_FAILED = 2;
+  VERIFICATION_ENTRY_STATUS_DIFF_UNAVAILABLE = 3;
+  VERIFICATION_ENTRY_STATUS_DIFF_MEMORY_LIMIT_EXCEEDED = 4;
+  VERIFICATION_ENTRY_STATUS_OUT_OF_SCOPE = 5;
+  VERIFICATION_ENTRY_STATUS_METADATA_CHANGED = 6;
+}
+
 message PlanNode {
   string id = 1;
   uint64 revision = 2;
@@ -121,6 +131,9 @@ message PlanNode {
   optional string review_slot_id = 13;
   Ref gate_ref = 14;
   optional string title = 15;
+  uint64 evidence_revision = 16;
+  uint64 ownership_version = 17;
+  optional bool requires_pr = 18;
 }
 
 message Edge {
@@ -154,6 +167,7 @@ message Finding {
   optional string reason = 12;
   optional string revisit_when = 13;
   Ref prerequisite = 14;
+  string source_lane_id = 15;
 }
 
 message MilestoneSummary {
@@ -192,6 +206,33 @@ message Contract {
   string name = 2;
   Ref signature_ref = 3;
   string publisher_node_id = 4;
+  uint64 version = 5;
+  string mission_id = 6;
+}
+
+message VerificationEntry {
+  string path = 1;
+  string old_mode = 2;
+  string new_mode = 3;
+  string change_kind = 4;
+  optional VerificationEntryStatus status = 5;
+  optional string reason = 6;
+}
+
+message VerificationAttestation {
+  string attempt_id = 1;
+  string repo_id = 2;
+  string base_sha = 3;
+  string head_sha = 4;
+  uint64 evidence_revision = 5;
+  uint64 scope_grant_version = 6;
+  string policy_hash = 7;
+  string commands_hash = 8;
+  uint64 owner_epoch = 9;
+  uint64 claim_generation = 10;
+  bool passed = 11;
+  Ref manifest_ref = 12;
+  google.protobuf.Timestamp verified_at = 13;
 }
 
 message LandingStage {
@@ -355,11 +396,15 @@ message GrantFilesRequest {
 message ReleaseFilesRequest {
   CommandMeta meta = 1;
   Ref grant_ref = 2;
+  string repo_id = 3;
+  uint64 ownership_version = 4;
 }
 
 message PublishContractRequest {
   CommandMeta meta = 1;
   Ref signature_ref = 2;
+  string name = 3;
+  uint64 expected_version = 4;
 }
 
 message PlanVerifyLaneRequest {

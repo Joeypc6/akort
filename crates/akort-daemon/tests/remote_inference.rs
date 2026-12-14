@@ -33,6 +33,8 @@ async fn spawn_researcher(daemon: &AkortDaemon) -> String {
                 }),
                 route_ref: None,
                 wave_id: None,
+                expected_wave_generation: None,
+                stages: Vec::new(),
             },
         )
         .await

@@ -29,6 +29,38 @@ use crate::{ClientError, staging, v1};
 
 const SESSION_CAPACITY: usize = 4096;
 
+fn receipt_key(device_id: &str, client_request_id: &str) -> String {
+    format!("{device_id}\0{client_request_id}")
+}
+
+thread_local! {
+    static CALLER_DEVICE_ID: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+struct CallerDeviceGuard(Option<String>);
+
+impl Drop for CallerDeviceGuard {
+    fn drop(&mut self) {
+        CALLER_DEVICE_ID.with(|cell| {
+            *cell.borrow_mut() = self.0.take();
+        });
+    }
+}
+
+fn with_caller_device<T>(device_id: &str, f: impl FnOnce() -> T) -> T {
+    let prev = CALLER_DEVICE_ID.with(|cell| cell.borrow_mut().replace(device_id.to_owned()));
+    let _guard = CallerDeviceGuard(prev);
+    f()
+}
+
+fn current_caller_device_id() -> String {
+    CALLER_DEVICE_ID.with(|cell| {
+        cell.borrow()
+            .clone()
+            .unwrap_or_else(|| crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned())
+    })
+}
+
 pub(crate) struct Shared {
     pub(crate) world: Mutex<World>,
 }
@@ -96,6 +128,7 @@ pub(crate) fn check_revision(expected: u64, current: u64) -> Result<(), Rejectio
 #[derive(Clone)]
 pub struct ShadowBackend {
     shared: Arc<Shared>,
+    caller_device_id: String,
 }
 
 /// Development-only fault and clock driver for a `ShadowBackend`; never part of production RPCs.
@@ -115,9 +148,20 @@ impl ShadowBackend {
         (
             Self {
                 shared: shared.clone(),
+                caller_device_id: crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
             },
             ShadowControls { shared },
         )
+    }
+
+    /// Rebinds this client handle to a specific authenticated caller device on the same simulated host.
+    pub fn with_device_id(mut self, device_id: impl Into<String>) -> Self {
+        self.caller_device_id = device_id.into();
+        self
+    }
+
+    pub fn caller_device_id(&self) -> &str {
+        &self.caller_device_id
     }
 }
 
@@ -264,6 +308,13 @@ impl Shared {
     ) -> Result<v1::Receipt, ClientError> {
         let meta = meta.ok_or_else(|| ClientError::InvalidArgument("meta is required".into()))?;
         akort_proto::parse_request_id("meta.client_request_id", &meta.client_request_id)?;
+        let caller_device_id = current_caller_device_id();
+        if meta.device_id != caller_device_id {
+            return Err(ClientError::Unauthorized(format!(
+                "meta.device_id `{}` does not match authenticated device `{caller_device_id}`",
+                meta.device_id
+            )));
+        }
         let target = meta
             .target
             .clone()
@@ -272,7 +323,7 @@ impl Shared {
             request_id: meta.client_request_id.clone(),
             target,
             expected_revision: meta.expected_revision,
-            device_id: meta.device_id.clone(),
+            device_id: caller_device_id,
         };
         self.run(method, request, ctx, apply)
     }
@@ -294,7 +345,7 @@ impl Shared {
                 ..Default::default()
             },
             expected_revision: 0,
-            device_id: String::new(),
+            device_id: current_caller_device_id(),
         };
         self.run(method, request, ctx, apply)
     }
@@ -307,9 +358,18 @@ impl Shared {
         apply: impl FnOnce(&mut World, &Ctx) -> Outcome,
     ) -> Result<v1::Receipt, ClientError> {
         let digest = staging::digest(&request.encode_to_vec());
+        let key = receipt_key(&ctx.device_id, &ctx.request_id);
         let mut world = self.world.lock();
-        if let Some(stored) = world.receipts.get(&ctx.request_id) {
-            if stored.method == method && stored.digest == digest {
+        if let Some(stored) = world.receipts.get(&key) {
+            let stored_owner_epoch = stored
+                .receipt
+                .target
+                .as_ref()
+                .map_or(0, |target| target.owner_epoch);
+            if stored.method == method
+                && stored.digest == digest
+                && stored_owner_epoch == ctx.target.owner_epoch
+            {
                 return Ok(stored.receipt.clone());
             }
             let winner = world.r("receipt", &ctx.request_id, stored.receipt.revision);
@@ -364,7 +424,7 @@ impl Shared {
         world.emit(Change::Receipt(receipt.clone()));
         world.request_id = None;
         world.receipts.insert(
-            ctx.request_id.clone(),
+            key,
             StoredReceipt {
                 method,
                 digest,
@@ -382,6 +442,12 @@ impl Shared {
         &self,
         query: v1::ReceiptQuery,
     ) -> Result<v1::ReceiptLookup, ClientError> {
+        let caller_device_id = current_caller_device_id();
+        if query.device_id.is_empty() || query.device_id != caller_device_id {
+            return Err(ClientError::Unauthorized(
+                "cross-device receipt access denied".into(),
+            ));
+        }
         let world = self.world.lock();
         if !query.environment_id.is_empty() && query.environment_id != world.env_id {
             return Err(ClientError::NotFound(format!(
@@ -389,14 +455,11 @@ impl Shared {
                 query.environment_id
             )));
         }
+        let key = receipt_key(&caller_device_id, &query.client_request_id);
         let found = world
             .receipts
-            .get(&query.client_request_id)
-            .filter(|stored| {
-                stored.device_id.is_empty()
-                    || query.device_id.is_empty()
-                    || stored.device_id == query.device_id
-            });
+            .get(&key)
+            .filter(|stored| stored.device_id == caller_device_id);
         Ok(v1::ReceiptLookup {
             lookup: Some(match found {
                 Some(stored) => v1::receipt_lookup::Lookup::Receipt(stored.receipt.clone()),
@@ -451,7 +514,10 @@ macro_rules! impl_shadow_client {
             $($(
                 fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
                     let shared = self.shared.clone();
-                    Box::pin(async move { shared.$method(request) })
+                    let caller_device_id = self.caller_device_id.clone();
+                    Box::pin(async move {
+                        with_caller_device(&caller_device_id, || shared.$method(request))
+                    })
                 }
             )*)*
 
@@ -463,3 +529,319 @@ macro_rules! impl_shadow_client {
     };
 }
 for_each_unary_rpc!(impl_shadow_client);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shadow::atlas::{
+        ACCOUNT_NORTH, AGENT_LOCATION_STREAM, ENV_LOCAL, HARNESS_CODEX, MISSION_LIVE, MODEL_GPT5,
+        POOL_CODEX_ATLAS,
+    };
+
+    fn pause_request(
+        request_id: &str,
+        device_id: &str,
+        owner_epoch: u64,
+        expected_revision: u64,
+    ) -> v1::PauseTreeRequest {
+        v1::PauseTreeRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: request_id.to_owned(),
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    mission_id: Some(MISSION_LIVE.to_owned()),
+                    owner_epoch,
+                    ..Default::default()
+                }),
+                expected_revision,
+                device_id: device_id.to_owned(),
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn receipts_are_keyed_by_device_and_reject_cross_device_or_wildcard_lookup() {
+        let (backend, _) = ShadowBackend::atlas();
+        assert_eq!(
+            backend.caller_device_id(),
+            crate::grpc::DEFAULT_DESKTOP_DEVICE_ID
+        );
+        let backend_a = backend.clone().with_device_id("device-a");
+        let backend_b = backend.clone().with_device_id("device-b");
+        let backend_c = backend.with_device_id("device-c");
+        let req_id = uuid::Uuid::now_v7().to_string();
+
+        // Spoofing another device's meta.device_id on command submission is rejected.
+        let spoofed = backend_a
+            .pause_tree(pause_request(&req_id, "device-b", 1, 1))
+            .await;
+        assert!(matches!(spoofed, Err(ClientError::Unauthorized(_))));
+
+        let dev_a = backend_a
+            .pause_tree(pause_request(&req_id, "device-a", 1, 1))
+            .await
+            .unwrap();
+        let dev_b = backend_b
+            .pause_tree(pause_request(&req_id, "device-b", 1, 2))
+            .await
+            .unwrap();
+        assert_eq!(dev_a.client_request_id, req_id);
+        assert_eq!(dev_b.client_request_id, req_id);
+
+        let same = backend_a
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ENV_LOCAL.to_owned(),
+                device_id: "device-a".to_owned(),
+                client_request_id: req_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            same.lookup,
+            Some(v1::receipt_lookup::Lookup::Receipt(dev_a))
+        );
+
+        // Querying another device's receipts is rejected with Unauthorized.
+        let cross_query = backend_c
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ENV_LOCAL.to_owned(),
+                device_id: "device-a".to_owned(),
+                client_request_id: req_id.clone(),
+            })
+            .await;
+        assert!(matches!(cross_query, Err(ClientError::Unauthorized(_))));
+
+        // Querying own device for a request ID owned only by other devices returns Absent.
+        let own_absent = backend_c
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ENV_LOCAL.to_owned(),
+                device_id: "device-c".to_owned(),
+                client_request_id: req_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            own_absent.lookup,
+            Some(v1::receipt_lookup::Lookup::Absent(_))
+        ));
+
+        // Wildcard empty device_id lookup is rejected.
+        let wildcard = backend_a
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ENV_LOCAL.to_owned(),
+                device_id: String::new(),
+                client_request_id: req_id,
+            })
+            .await;
+        assert!(matches!(wildcard, Err(ClientError::Unauthorized(_))));
+    }
+
+    #[tokio::test]
+    async fn set_account_status_receipt_reconciles_under_caller_device_id() {
+        let (backend, _) = ShadowBackend::atlas();
+        let req_id = uuid::Uuid::now_v7().to_string();
+        let receipt = backend
+            .set_account_status(v1::SetAccountStatusRequest {
+                harness_id: HARNESS_CODEX.to_owned(),
+                account_id: ACCOUNT_NORTH.to_owned(),
+                status: Some(v1::AccountLifecycleStatus::AccountStatusDisconnected as i32),
+                drain_policy: Some(v1::AccountDrainPolicy::AccountDrainKeepPins as i32),
+                idempotency_key: req_id.clone(),
+            })
+            .await
+            .unwrap();
+        let lookup = backend
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ENV_LOCAL.to_owned(),
+                device_id: crate::grpc::DEFAULT_DESKTOP_DEVICE_ID.to_owned(),
+                client_request_id: req_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            lookup.lookup,
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt))
+        );
+
+        let empty_lookup = backend
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ENV_LOCAL.to_owned(),
+                device_id: String::new(),
+                client_request_id: req_id,
+            })
+            .await;
+        assert!(matches!(empty_lookup, Err(ClientError::Unauthorized(_))));
+    }
+
+    #[tokio::test]
+    async fn deferred_route_settlement_updates_only_originating_device_receipt() {
+        let (backend, controls) = ShadowBackend::atlas();
+        let device_a = backend.clone().with_device_id("device-a");
+        let device_b = backend.with_device_id("device-b");
+        let shared_req_id = uuid::Uuid::now_v7().to_string();
+
+        // Device B records a distinct command under the same client_request_id.
+        let dev_b_receipt = device_b
+            .pause_tree(pause_request(&shared_req_id, "device-b", 1, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            dev_b_receipt.phase,
+            Some(v1::ReceiptPhase::Completed as i32)
+        );
+
+        // Ensure AGENT_LOCATION_STREAM is running so NextTurn queues a PendingRouteSwitch.
+        {
+            let mut world = controls.shared.world.lock();
+            if let Some(rec) = world.agents.get_mut(AGENT_LOCATION_STREAM) {
+                rec.agent.state = Some(v1::AgentState::Running as i32);
+            }
+        }
+        let current_gen = controls
+            .shared
+            .world
+            .lock()
+            .pins
+            .get(AGENT_LOCATION_STREAM)
+            .map_or(0, |p| p.generation);
+
+        // Device A submits a deferred NextTurn route switch with the same client_request_id.
+        let dev_a_accepted = device_a
+            .set_agent_route(v1::SetAgentRouteRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_req_id.clone(),
+                    target: Some(v1::Target {
+                        environment_id: ENV_LOCAL.to_owned(),
+                        mission_id: Some(MISSION_LIVE.to_owned()),
+                        entity_id: Some(AGENT_LOCATION_STREAM.to_owned()),
+                        owner_epoch: 1,
+                        ..Default::default()
+                    }),
+                    expected_revision: current_gen,
+                    device_id: "device-a".to_owned(),
+                }),
+                agent_id: AGENT_LOCATION_STREAM.to_owned(),
+                target_route: Some(v1::RouteTarget {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    harness_key: HARNESS_CODEX.to_owned(),
+                    model_key: MODEL_GPT5.to_owned(),
+                    pool_key: POOL_CODEX_ATLAS.to_owned(),
+                    effort_key: Some("high".to_owned()),
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                target_account_key: None,
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: current_gen,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            dev_a_accepted.phase,
+            Some(v1::ReceiptPhase::Accepted as i32)
+        );
+
+        // Settle device A's deferred route switch by superseding it with a second NextTurn request.
+        let supersede_req_id = uuid::Uuid::now_v7().to_string();
+        let _ = device_a
+            .set_agent_route(v1::SetAgentRouteRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: supersede_req_id,
+                    target: Some(v1::Target {
+                        environment_id: ENV_LOCAL.to_owned(),
+                        mission_id: Some(MISSION_LIVE.to_owned()),
+                        entity_id: Some(AGENT_LOCATION_STREAM.to_owned()),
+                        owner_epoch: 1,
+                        ..Default::default()
+                    }),
+                    expected_revision: current_gen,
+                    device_id: "device-a".to_owned(),
+                }),
+                agent_id: AGENT_LOCATION_STREAM.to_owned(),
+                target_route: Some(v1::RouteTarget {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    harness_key: HARNESS_CODEX.to_owned(),
+                    model_key: MODEL_GPT5.to_owned(),
+                    pool_key: POOL_CODEX_ATLAS.to_owned(),
+                    effort_key: Some("medium".to_owned()),
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                target_account_key: None,
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: current_gen,
+            })
+            .await
+            .unwrap();
+
+        // Device A's receipt is now settled as Rejected; Device B's receipt is untouched.
+        let dev_a_after = device_a
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ENV_LOCAL.to_owned(),
+                device_id: "device-a".to_owned(),
+                client_request_id: shared_req_id.clone(),
+            })
+            .await
+            .unwrap();
+        let Some(v1::receipt_lookup::Lookup::Receipt(settled_a)) = dev_a_after.lookup else {
+            panic!("expected device-a receipt");
+        };
+        assert_eq!(settled_a.phase, Some(v1::ReceiptPhase::Rejected as i32));
+
+        let dev_b_after = device_b
+            .get_receipt(v1::ReceiptQuery {
+                environment_id: ENV_LOCAL.to_owned(),
+                device_id: "device-b".to_owned(),
+                client_request_id: shared_req_id,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            dev_b_after.lookup,
+            Some(v1::receipt_lookup::Lookup::Receipt(dev_b_receipt))
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_mismatched_digest_or_owner_epoch() {
+        let (backend, _) = ShadowBackend::atlas();
+        let backend = backend.with_device_id("device-a");
+        let req_id = uuid::Uuid::now_v7().to_string();
+
+        let first = backend
+            .pause_tree(pause_request(&req_id, "device-a", 1, 1))
+            .await
+            .unwrap();
+        let replay = backend
+            .pause_tree(pause_request(&req_id, "device-a", 1, 1))
+            .await
+            .unwrap();
+        assert_eq!(first, replay);
+
+        let epoch_mismatch = backend
+            .pause_tree(pause_request(&req_id, "device-a", 2, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            epoch_mismatch.phase,
+            Some(v1::ReceiptPhase::Rejected as i32)
+        );
+        assert_eq!(
+            epoch_mismatch.issue.and_then(|i| i.code),
+            Some(v1::IssueCode::IdempotencyConflict as i32)
+        );
+
+        let digest_mismatch = backend
+            .pause_tree(pause_request(&req_id, "device-a", 1, 99))
+            .await
+            .unwrap();
+        assert_eq!(
+            digest_mismatch.phase,
+            Some(v1::ReceiptPhase::Rejected as i32)
+        );
+        assert_eq!(
+            digest_mismatch.issue.and_then(|i| i.code),
+            Some(v1::IssueCode::IdempotencyConflict as i32)
+        );
+    }
+}

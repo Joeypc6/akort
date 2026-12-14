@@ -1,0 +1,3242 @@
+mod common;
+
+use akort_daemon::clock::digest_hex;
+use akort_daemon::fixture::ids;
+use akort_daemon::mission::{
+    AgentDispatch, AgentOutboxPayload, AgentOutboxReport, AgentRunner, DispatchAck, DispatchError,
+    OUTBOX_KIND_RESTART_AGENT, OUTBOX_KIND_STEER, ReconcileOutcome, restart_intent_key,
+};
+use akort_daemon::state::{AgentMeta, InternalState, MissionMeta, PendingRouteSwitch};
+use akort_daemon::storage::{
+    CREDENTIAL_VERIFIER_VERSION, DATABASE_FILE, RECEIPT_FORMAT_VERSION, canonical_legacy_target,
+};
+use akort_daemon::v1;
+use akort_daemon::{Actor, AkortDaemon, Command, DaemonConfig, DaemonError, Io};
+use common::*;
+use prost::Message;
+use rusqlite::{Connection, params};
+
+const ENV: &str = "env-upgrade";
+const STUDIO: &str = "env-studio";
+const STREAM_EPOCH: &str = "epoch-0004-fixture";
+const MISSION_ID: &str = "mission-000001";
+const PROJECT_ID: &str = "project-000001";
+const AGENT_ROOT: &str = "agent-000001";
+const AGENT_WORKER: &str = "agent-000002";
+const PRINCIPAL_SHARED: &str = "principal-shared";
+const DEVICE_A: &str = "device-a";
+const DEVICE_B: &str = "device-b";
+
+const MIGRATION_SQLS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_initial.sql")),
+    (2, include_str!("../migrations/0002_staged_chunks.sql")),
+    (
+        3,
+        include_str!("../migrations/0003_outbox_targets_event_scope.sql"),
+    ),
+    (
+        4,
+        include_str!("../migrations/0004_receipt_format_and_scrub.sql"),
+    ),
+    (
+        5,
+        include_str!("../migrations/0005_mcp_gateway_and_handoff.sql"),
+    ),
+    (
+        6,
+        include_str!("../migrations/0006_mesh_dispatch_and_creds.sql"),
+    ),
+    (
+        7,
+        include_str!("../migrations/0007_usage_and_roi_telemetry.sql"),
+    ),
+];
+
+fn queue_request(
+    request_id: &str,
+    device_id: &str,
+    target: v1::Target,
+    message_id: &str,
+) -> v1::QueueRequest {
+    v1::QueueRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: request_id.to_owned(),
+            target: Some(target),
+            expected_revision: 0,
+            device_id: device_id.to_owned(),
+        }),
+        message_ref: Some(v1::Ref {
+            kind: "messages".into(),
+            id: message_id.to_owned(),
+            ..Default::default()
+        }),
+    }
+}
+
+fn make_receipt(request_id: &str, target: v1::Target, queue_id: &str, cursor: u64) -> v1::Receipt {
+    v1::Receipt {
+        client_request_id: request_id.to_owned(),
+        target: Some(target),
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        revision: 1,
+        committed_at: Some(v1::Cursor {
+            environment_id: ENV.into(),
+            stream_epoch: STREAM_EPOCH.into(),
+            cursor,
+        }),
+        result: Some(v1::Ref {
+            kind: "queue".into(),
+            id: queue_id.to_owned(),
+            revision: 1,
+            environment_id: ENV.into(),
+        }),
+        issue: None,
+    }
+}
+
+fn seed_0004_schema(conn: &Connection) {
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .expect("wal");
+    conn.pragma_update(None, "synchronous", "FULL")
+        .expect("synchronous");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign_keys");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)",
+    )
+    .expect("schema_migrations");
+    for (version, sql) in &MIGRATION_SQLS[..4] {
+        conn.execute_batch(sql).expect("apply 0001..=0004");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, checksum, applied_at) VALUES (?1, ?2, ?3)",
+            params![
+                version,
+                digest_hex(&[sql.as_bytes()]),
+                "2026-11-01T00:00:00Z"
+            ],
+        )
+        .expect("record 0001..=0004 checksum");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_0004_receipt(
+    conn: &Connection,
+    actor: &str,
+    device_id: &str,
+    request_id: &str,
+    method: &str,
+    request_bytes: &[u8],
+    receipt_bytes: &[u8],
+    cursor: i64,
+    format_version: i64,
+) {
+    conn.execute(
+        "INSERT INTO receipts (actor, environment_id, client_request_id, device_id, method, digest, request, receipt, committed_cursor, format_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            actor,
+            ENV,
+            request_id,
+            device_id,
+            method,
+            digest_hex(&[method.as_bytes(), request_bytes]),
+            request_bytes,
+            receipt_bytes,
+            cursor,
+            format_version,
+        ],
+    )
+    .expect("insert 0004 receipt");
+}
+
+struct ReceiptMetaRow {
+    device_id: String,
+    receipt: Vec<u8>,
+    owner_epoch: i64,
+    owner_epoch_raw: Option<String>,
+    command_digest: Option<Vec<u8>>,
+    legacy_target_id: Option<String>,
+    is_legacy_pre_0006: i64,
+    legacy_epoch_unset: i64,
+    provenance_unknown: i64,
+}
+
+fn read_receipt_row(
+    daemon: &AkortDaemon,
+    actor: &str,
+    device_id: &str,
+    request_id: &str,
+) -> ReceiptMetaRow {
+    let conn = Connection::open_with_flags(
+        daemon.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open readonly");
+    conn.query_row(
+        "SELECT device_id, receipt, owner_epoch, owner_epoch_raw, command_digest, legacy_target_id, is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
+         FROM receipts
+         WHERE actor = ?1 AND device_id = ?2 AND environment_id = ?3 AND client_request_id = ?4",
+        params![actor, device_id, ENV, request_id],
+        |row| {
+            Ok(ReceiptMetaRow {
+                device_id: row.get(0)?,
+                receipt: row.get(1)?,
+                owner_epoch: row.get(2)?,
+                owner_epoch_raw: row.get(3)?,
+                command_digest: row.get(4)?,
+                legacy_target_id: row.get(5)?,
+                is_legacy_pre_0006: row.get(6)?,
+                legacy_epoch_unset: row.get(7)?,
+                provenance_unknown: row.get(8)?,
+            })
+        },
+    )
+    .expect("receipt row")
+}
+
+#[tokio::test]
+async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_checks() {
+    let dir = TestDir::new("migration-upgrade-0004-0007");
+    let db_path = dir.path().join(DATABASE_FILE);
+
+    let desktop_rid = rid();
+    let epoch1_rid = rid();
+    let device_a_rid = rid();
+    let unknown_prov_rid = rid();
+
+    let desktop_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 0,
+        ..Default::default()
+    };
+    let epoch1_target = v1::Target {
+        environment_id: ENV.into(),
+        mission_id: Some(MISSION_ID.into()),
+        entity_id: Some(AGENT_WORKER.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    let device_a_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    let unknown_prov_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+
+    let desktop_req = queue_request(
+        &desktop_rid,
+        "desktop-local",
+        desktop_target.clone(),
+        "msg-desktop",
+    );
+    let epoch1_req = queue_request(
+        &epoch1_rid,
+        "desktop-local",
+        epoch1_target.clone(),
+        "msg-epoch1",
+    );
+    let device_a_req = queue_request(
+        &device_a_rid,
+        DEVICE_A,
+        device_a_target.clone(),
+        "msg-dev-a",
+    );
+    let unknown_prov_req = queue_request(
+        &unknown_prov_rid,
+        "",
+        unknown_prov_target.clone(),
+        "msg-unknown",
+    );
+
+    let desktop_receipt = make_receipt(&desktop_rid, desktop_target.clone(), "queue-000001", 2);
+    let epoch1_receipt = make_receipt(&epoch1_rid, epoch1_target.clone(), "queue-000002", 3);
+    let device_a_receipt = make_receipt(&device_a_rid, device_a_target.clone(), "queue-000003", 4);
+    let unknown_prov_receipt = make_receipt(
+        &unknown_prov_rid,
+        unknown_prov_target.clone(),
+        "queue-000004",
+        5,
+    );
+
+    let desktop_receipt_bytes = desktop_receipt.encode_to_vec();
+    let epoch1_receipt_bytes = epoch1_receipt.encode_to_vec();
+    let device_a_receipt_bytes = device_a_receipt.encode_to_vec();
+    let unknown_prov_receipt_bytes = unknown_prov_receipt.encode_to_vec();
+
+    {
+        let conn = Connection::open(&db_path).expect("create 0004 db");
+        seed_0004_schema(&conn);
+
+        conn.execute(
+            "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+            params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
+        )
+        .expect("insert environment");
+
+        let entities: Vec<(&str, &str, Vec<u8>)> = vec![
+            (
+                "routes",
+                "route-env-upgrade-local",
+                v1::ConnectionRoute {
+                    r#ref: Some(v1::Ref {
+                        kind: "routes".into(),
+                        id: "route-env-upgrade-local".into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    environment_id: ENV.into(),
+                    kind: Some(v1::ConnectionRouteKind::Local as i32),
+                    address: "loopback".into(),
+                    preferred: true,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "environments",
+                ENV,
+                v1::Environment {
+                    r#ref: Some(v1::Ref {
+                        kind: "environments".into(),
+                        id: ENV.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    name: "Upgrade Local".into(),
+                    route_ref: Some(v1::Ref {
+                        kind: "routes".into(),
+                        id: "route-env-upgrade-local".into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "environments",
+                STUDIO,
+                v1::Environment {
+                    r#ref: Some(v1::Ref {
+                        kind: "environments".into(),
+                        id: STUDIO.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    name: "Studio".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "projects",
+                PROJECT_ID,
+                v1::Project {
+                    r#ref: Some(v1::Ref {
+                        kind: "projects".into(),
+                        id: PROJECT_ID.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    name: "atlas".into(),
+                    workspace_ref: Some(v1::Ref {
+                        kind: "workspaces".into(),
+                        id: "atlas".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "missions",
+                MISSION_ID,
+                v1::Mission {
+                    r#ref: Some(v1::Ref {
+                        kind: "missions".into(),
+                        id: MISSION_ID.into(),
+                        revision: 2,
+                        environment_id: ENV.into(),
+                    }),
+                    project_id: PROJECT_ID.into(),
+                    title: "Pre-upgrade mission".into(),
+                    root_id: AGENT_ROOT.into(),
+                    pause_phase: Some(v1::PausePhase::Live as i32),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "agents",
+                AGENT_ROOT,
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: AGENT_ROOT.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    thread_id: "thread-root".into(),
+                    title: "Coordinator".into(),
+                    role_key: "root".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    execution_environment_id: ENV.into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "agents",
+                AGENT_WORKER,
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: AGENT_WORKER.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    parent_id: Some(AGENT_ROOT.into()),
+                    thread_id: "thread-worker".into(),
+                    title: "Worker".into(),
+                    role_key: "implementer".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    execution_environment_id: ENV.into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "queue",
+                "queue-000001",
+                v1::QueueItem {
+                    r#ref: Some(v1::Ref {
+                        kind: "queue".into(),
+                        id: "queue-000001".into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    thread_id: "thread-root".into(),
+                    order_key: "q000000000001".into(),
+                    origin_device: "desktop-local".into(),
+                    text_preview: "msg-desktop".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "handoffs",
+                "handoff-mission-000001-2",
+                v1::Handoff {
+                    r#ref: Some(v1::Ref {
+                        kind: "handoffs".into(),
+                        id: "handoff-mission-000001-2".into(),
+                        revision: 2,
+                        environment_id: ENV.into(),
+                    }),
+                    mission_id: MISSION_ID.into(),
+                    source_environment_id: ENV.into(),
+                    destination_environment_id: STUDIO.into(),
+                    handoff_fence: 2,
+                    state: Some(v1::HandoffState::Fenced as i32),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "devices",
+                DEVICE_A,
+                v1::Device {
+                    r#ref: Some(v1::Ref {
+                        kind: "devices".into(),
+                        id: DEVICE_A.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    label: "Device A".into(),
+                    principal_id: PRINCIPAL_SHARED.into(),
+                    platform_key: "ios".into(),
+                    revoked: false,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "devices",
+                DEVICE_B,
+                v1::Device {
+                    r#ref: Some(v1::Ref {
+                        kind: "devices".into(),
+                        id: DEVICE_B.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    label: "Device B".into(),
+                    principal_id: PRINCIPAL_SHARED.into(),
+                    platform_key: "android".into(),
+                    revoked: false,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+        ];
+
+        for (kind, id, body) in entities {
+            conn.execute(
+                "INSERT INTO entities (kind, id, body, updated_cursor) VALUES (?1, ?2, ?3, 1)",
+                params![kind, id, body],
+            )
+            .expect("insert entity");
+        }
+
+        let mut internal = InternalState {
+            sequence: 10,
+            credential_verifier_version: CREDENTIAL_VERIFIER_VERSION,
+            ..Default::default()
+        };
+        // Pre-upgrade HandoffMission moved mission owner_epoch 1 -> 2.
+        internal.missions.insert(
+            MISSION_ID.into(),
+            MissionMeta {
+                owner_epoch: 2,
+                owner_environment_id: STUDIO.into(),
+                checkpoint: None,
+            },
+        );
+        internal.agents.insert(
+            AGENT_ROOT.into(),
+            AgentMeta {
+                mission_id: MISSION_ID.into(),
+                turn_id: "turn-root-1".into(),
+                ordinal: 1,
+                ..Default::default()
+            },
+        );
+        internal.agents.insert(
+            AGENT_WORKER.into(),
+            AgentMeta {
+                mission_id: MISSION_ID.into(),
+                turn_id: "turn-worker-1".into(),
+                ordinal: 2,
+                ..Default::default()
+            },
+        );
+        internal.device_credentials.insert(
+            DEVICE_A.into(),
+            akort_daemon::daemon::credential_digest(DEVICE_A, "secret-device-a"),
+        );
+        internal.device_credentials.insert(
+            DEVICE_B.into(),
+            akort_daemon::daemon::credential_digest(DEVICE_B, "secret-device-b"),
+        );
+        conn.execute(
+            "INSERT INTO state_snapshots (key, cursor, body) VALUES ('internal', 5, ?1)",
+            params![serde_json::to_string(&internal).expect("serialize internal")],
+        )
+        .expect("insert state_snapshots");
+
+        for (cursor, receipt) in [
+            (2i64, &desktop_receipt),
+            (3, &epoch1_receipt),
+            (4, &device_a_receipt),
+            (5, &unknown_prov_receipt),
+        ] {
+            let event = v1::Event {
+                event_id: format!("{STREAM_EPOCH}:{cursor}"),
+                client_request_id: Some(receipt.client_request_id.clone()),
+                change: Some(v1::event::Change::Receipt(receipt.clone())),
+            };
+            conn.execute(
+                "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body, scope)
+                 VALUES (?1, ?2, ?3, ?4, 'receipts', ?5, ?5, ?6, NULL)",
+                params![
+                    ENV,
+                    STREAM_EPOCH,
+                    cursor,
+                    event.event_id,
+                    receipt.client_request_id,
+                    event.encode_to_vec(),
+                ],
+            )
+            .expect("insert event_log");
+        }
+
+        insert_0004_receipt(
+            &conn,
+            "owner",
+            "desktop-local",
+            &desktop_rid,
+            v1::QueueRequest::METHOD,
+            &desktop_req.ledger_bytes(),
+            &desktop_receipt_bytes,
+            2,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            "owner",
+            "desktop-local",
+            &epoch1_rid,
+            v1::QueueRequest::METHOD,
+            &epoch1_req.ledger_bytes(),
+            &epoch1_receipt_bytes,
+            3,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            DEVICE_A,
+            &device_a_rid,
+            v1::QueueRequest::METHOD,
+            &device_a_req.ledger_bytes(),
+            &device_a_receipt_bytes,
+            4,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            "",
+            &unknown_prov_rid,
+            v1::QueueRequest::METHOD,
+            &unknown_prov_req.ledger_bytes(),
+            &unknown_prov_receipt_bytes,
+            5,
+            RECEIPT_FORMAT_VERSION,
+        );
+    }
+
+    let daemon = open_plain(&dir, ENV, clock());
+
+    let recorded_migrations: Vec<(i64, String)> = daemon
+        .query_ledger(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .expect("query schema_migrations");
+    let expected_migrations: Vec<(i64, String)> = MIGRATION_SQLS
+        .iter()
+        .map(|(v, sql)| (*v, digest_hex(&[sql.as_bytes()])))
+        .collect();
+    assert_eq!(
+        recorded_migrations, expected_migrations,
+        "strict FNV-64 checksums for migrations 1..=7"
+    );
+
+    let objects: Vec<(String, String)> = daemon
+        .query_ledger(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'index')")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .expect("query sqlite_master");
+    let has = |kind: &str, name: &str| objects.iter().any(|(t, n)| t == kind && n == name);
+    assert!(
+        !has("table", "receipts_v6"),
+        "temp receipts_v6 must be dropped"
+    );
+    for table in [
+        "session_handles",
+        "agent_tokens",
+        "delta_delivery_cursors",
+        "stage_nudges",
+        "watcher_cursors",
+        "watcher_runs",
+        "handoff_packets",
+        "receipts",
+        "peer_snapshot_cache",
+        "read_nonce_seen",
+        "remote_dispatches",
+        "remote_commands",
+        "dispatch_worktrees",
+        "peer_inbox",
+        "peer_outbox",
+        "peer_acks",
+        "credential_grants",
+        "credential_revocations",
+        "usage_calls",
+        "review_telemetry",
+        "guardrail_events",
+    ] {
+        assert!(has("table", table), "missing migrated table {table}");
+    }
+    for index in [
+        "agent_tokens_agent_revoked",
+        "receipts_unknown_prov_idx",
+        "usage_calls_mission_idx",
+        "usage_calls_agent_idx",
+        "usage_calls_node_idx",
+        "review_telemetry_mission_idx",
+        "guardrail_events_mission_idx",
+    ] {
+        assert!(has("index", index), "missing migrated index {index}");
+    }
+
+    assert_eq!(daemon.stream_epoch(), STREAM_EPOCH);
+    assert_eq!(daemon.head(), 5);
+    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM receipts"), 4);
+    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM event_log"), 4);
+    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM entities"), 11);
+    assert_eq!(
+        daemon.read(|s| akort_daemon::remote::mission_owner_epoch(s, MISSION_ID)),
+        Some((2, STUDIO.to_owned())),
+        "pre-upgrade HandoffMission epoch 2 preserved in projection"
+    );
+
+    let desktop_row = read_receipt_row(&daemon, "owner", "desktop-local", &desktop_rid);
+    assert_eq!(desktop_row.device_id, "desktop-local");
+    assert_eq!(desktop_row.receipt, desktop_receipt_bytes);
+    assert_eq!(desktop_row.owner_epoch, 1);
+    assert_eq!(desktop_row.owner_epoch_raw.as_deref(), Some("0"));
+    assert_eq!(desktop_row.command_digest, None);
+    assert_eq!(
+        desktop_row.legacy_target_id.as_deref(),
+        Some(canonical_legacy_target(Some(&desktop_target)).as_str())
+    );
+    assert_eq!(desktop_row.is_legacy_pre_0006, 1);
+    assert_eq!(desktop_row.legacy_epoch_unset, 1);
+    assert_eq!(desktop_row.provenance_unknown, 0);
+
+    let epoch1_row = read_receipt_row(&daemon, "owner", "desktop-local", &epoch1_rid);
+    assert_eq!(epoch1_row.device_id, "desktop-local");
+    assert_eq!(epoch1_row.receipt, epoch1_receipt_bytes);
+    assert_eq!(
+        epoch1_row.owner_epoch, 1,
+        "epoch-1 receipt must never be relabeled from missions.owner_epoch=2"
+    );
+    assert_eq!(epoch1_row.owner_epoch_raw.as_deref(), Some("1"));
+    assert_eq!(epoch1_row.command_digest, None);
+    assert_eq!(
+        epoch1_row.legacy_target_id.as_deref(),
+        Some(canonical_legacy_target(Some(&epoch1_target)).as_str())
+    );
+    assert_eq!(epoch1_row.is_legacy_pre_0006, 1);
+    assert_eq!(epoch1_row.legacy_epoch_unset, 0);
+    assert_eq!(epoch1_row.provenance_unknown, 0);
+
+    let device_a_row = read_receipt_row(&daemon, PRINCIPAL_SHARED, DEVICE_A, &device_a_rid);
+    assert_eq!(device_a_row.device_id, DEVICE_A);
+    assert_eq!(device_a_row.receipt, device_a_receipt_bytes);
+    assert_eq!(device_a_row.owner_epoch, 1);
+    assert_eq!(device_a_row.owner_epoch_raw.as_deref(), Some("1"));
+    assert_eq!(device_a_row.command_digest, None);
+    assert_eq!(device_a_row.is_legacy_pre_0006, 1);
+    assert_eq!(device_a_row.legacy_epoch_unset, 0);
+    assert_eq!(device_a_row.provenance_unknown, 0);
+
+    let unknown_row = read_receipt_row(&daemon, PRINCIPAL_SHARED, "", &unknown_prov_rid);
+    assert_eq!(unknown_row.device_id, "");
+    assert_eq!(unknown_row.receipt, unknown_prov_receipt_bytes);
+    assert_eq!(unknown_row.owner_epoch, 1);
+    assert_eq!(unknown_row.owner_epoch_raw.as_deref(), Some("1"));
+    assert_eq!(unknown_row.command_digest, None);
+    assert_eq!(unknown_row.is_legacy_pre_0006, 1);
+    assert_eq!(unknown_row.legacy_epoch_unset, 0);
+    assert_eq!(unknown_row.provenance_unknown, 1);
+
+    let head_before = daemon.head();
+    let queue_before = daemon.read(|s| s.tables.queue_items.len());
+    assert_eq!(queue_before, 1);
+
+    // (a) desktop-local unset-epoch retry (epoch 0 and epoch 1) returns stored receipt read-only.
+    let replayed_zero = daemon
+        .submit(&owner(), desktop_req.clone())
+        .await
+        .expect("unset-epoch replay");
+    assert_eq!(replayed_zero, desktop_receipt);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    let desktop_epoch1_retry = queue_request(
+        &desktop_rid,
+        "desktop-local",
+        v1::Target {
+            owner_epoch: 1,
+            ..desktop_target.clone()
+        },
+        "msg-desktop",
+    );
+    let replayed_one = daemon
+        .submit(&owner(), desktop_epoch1_retry)
+        .await
+        .expect("epoch-1 legacy_epoch_unset replay");
+    assert_eq!(replayed_one, desktop_receipt);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    let desktop_stale_epoch = queue_request(
+        &desktop_rid,
+        "desktop-local",
+        v1::Target {
+            owner_epoch: 2,
+            ..desktop_target.clone()
+        },
+        "msg-desktop",
+    );
+    let rejected_desktop_epoch = daemon
+        .submit(&owner(), desktop_stale_epoch)
+        .await
+        .expect("stale epoch reject");
+    assert_rejected(&rejected_desktop_epoch, v1::IssueCode::RevisionConflict);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    let desktop_wrong_target = queue_request(
+        &desktop_rid,
+        "desktop-local",
+        v1::Target {
+            environment_id: ENV.into(),
+            entity_id: Some(AGENT_WORKER.into()),
+            owner_epoch: 0,
+            ..Default::default()
+        },
+        "msg-desktop",
+    );
+    let rejected_desktop_target = daemon
+        .submit(&owner(), desktop_wrong_target)
+        .await
+        .expect("mismatched target reject");
+    assert_rejected(&rejected_desktop_target, v1::IssueCode::IdempotencyConflict);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    // (b) Pre-upgrade epoch-1 receipt replays on epoch 1 and rejects epoch 2, epoch 0, and target mismatch.
+    let replayed_epoch1 = daemon
+        .submit(&owner(), epoch1_req.clone())
+        .await
+        .expect("epoch-1 replay");
+    assert_eq!(replayed_epoch1, epoch1_receipt);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    let epoch1_as_epoch2 = queue_request(
+        &epoch1_rid,
+        "desktop-local",
+        v1::Target {
+            owner_epoch: 2,
+            ..epoch1_target.clone()
+        },
+        "msg-epoch1",
+    );
+    let rejected_epoch2 = daemon
+        .submit(&owner(), epoch1_as_epoch2)
+        .await
+        .expect("post-handoff epoch reject");
+    assert_rejected(&rejected_epoch2, v1::IssueCode::RevisionConflict);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    let epoch1_as_zero = queue_request(
+        &epoch1_rid,
+        "desktop-local",
+        v1::Target {
+            owner_epoch: 0,
+            ..epoch1_target.clone()
+        },
+        "msg-epoch1",
+    );
+    let rejected_epoch0 = daemon
+        .submit(&owner(), epoch1_as_zero)
+        .await
+        .expect("unset epoch rejected when legacy_epoch_unset=0");
+    assert_rejected(&rejected_epoch0, v1::IssueCode::RevisionConflict);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    let epoch1_wrong_target = queue_request(
+        &epoch1_rid,
+        "desktop-local",
+        v1::Target {
+            environment_id: ENV.into(),
+            mission_id: Some(MISSION_ID.into()),
+            entity_id: Some(AGENT_ROOT.into()),
+            owner_epoch: 1,
+            ..Default::default()
+        },
+        "msg-epoch1",
+    );
+    let rejected_epoch1_target = daemon
+        .submit(&owner(), epoch1_wrong_target)
+        .await
+        .expect("mismatched target reject");
+    assert_rejected(&rejected_epoch1_target, v1::IssueCode::IdempotencyConflict);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    // (c) Paired devices A & B authenticated as real ActorKind::Device under principal-shared.
+    assert_eq!(
+        daemon
+            .authenticate(
+                Some(PRINCIPAL_SHARED),
+                Some(DEVICE_A),
+                Some("wrong-secret"),
+                false
+            )
+            .expect_err("wrong credential must fail auth")
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let device_a = daemon
+        .authenticate(
+            Some(PRINCIPAL_SHARED),
+            Some(DEVICE_A),
+            Some("secret-device-a"),
+            false,
+        )
+        .expect("authenticate device A");
+    let device_b = daemon
+        .authenticate(
+            Some(PRINCIPAL_SHARED),
+            Some(DEVICE_B),
+            Some("secret-device-b"),
+            false,
+        )
+        .expect("authenticate device B");
+    assert_eq!(device_a, Actor::device(PRINCIPAL_SHARED, DEVICE_A));
+    assert_eq!(device_b, Actor::device(PRINCIPAL_SHARED, DEVICE_B));
+
+    assert_eq!(
+        daemon
+            .submit(&device_b, device_a_req.clone())
+            .await
+            .expect_err("device B cannot submit with device A meta.device_id")
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        daemon
+            .get_receipt(
+                &device_b,
+                v1::ReceiptQuery {
+                    environment_id: ENV.into(),
+                    device_id: DEVICE_A.into(),
+                    client_request_id: device_a_rid.clone(),
+                },
+            )
+            .await
+            .expect_err("device B cannot query device A device_id")
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+
+    let replayed_dev_a = daemon
+        .submit(&device_a, device_a_req.clone())
+        .await
+        .expect("device A recovers provenanced receipt");
+    assert_eq!(replayed_dev_a, device_a_receipt);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    let lookup_a = daemon
+        .get_receipt(
+            &device_a,
+            v1::ReceiptQuery {
+                environment_id: ENV.into(),
+                device_id: DEVICE_A.into(),
+                client_request_id: device_a_rid.clone(),
+            },
+        )
+        .await
+        .expect("device A get_receipt");
+    assert_eq!(
+        lookup_a.lookup,
+        Some(v1::receipt_lookup::Lookup::Receipt(
+            device_a_receipt.clone()
+        ))
+    );
+
+    let lookup_b_on_a = daemon
+        .get_receipt(
+            &device_b,
+            v1::ReceiptQuery {
+                environment_id: ENV.into(),
+                device_id: DEVICE_B.into(),
+                client_request_id: device_a_rid.clone(),
+            },
+        )
+        .await
+        .expect("device B get_receipt for A");
+    assert!(matches!(
+        lookup_b_on_a.lookup,
+        Some(v1::receipt_lookup::Lookup::Absent(_))
+    ));
+
+    let lookup_b_unknown = daemon
+        .get_receipt(
+            &device_b,
+            v1::ReceiptQuery {
+                environment_id: ENV.into(),
+                device_id: DEVICE_B.into(),
+                client_request_id: unknown_prov_rid.clone(),
+            },
+        )
+        .await
+        .expect("device B get_receipt for unknown provenance");
+    assert!(matches!(
+        lookup_b_unknown.lookup,
+        Some(v1::receipt_lookup::Lookup::Absent(_))
+    ));
+
+    let unknown_rid_copy = unknown_prov_rid.clone();
+    let direct_unknown_lookup = daemon
+        .query_ledger(move |conn| {
+            akort_daemon::storage::lookup_receipt(
+                conn,
+                PRINCIPAL_SHARED,
+                "",
+                ENV,
+                &unknown_rid_copy,
+            )
+        })
+        .await
+        .expect("direct lookup_receipt");
+    assert_eq!(
+        direct_unknown_lookup, None,
+        "lookup_receipt must explicitly filter provenance_unknown = 0 even for empty device_id"
+    );
+
+    let retry_b_unknown = queue_request(
+        &unknown_prov_rid,
+        DEVICE_B,
+        unknown_prov_target.clone(),
+        "msg-unknown",
+    );
+    let rejected_b_unknown = daemon
+        .submit(&device_b, retry_b_unknown)
+        .await
+        .expect("device B retry on unknown provenance");
+    assert_rejected(&rejected_b_unknown, v1::IssueCode::OwnershipUncertain);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    let retry_a_unknown = queue_request(
+        &unknown_prov_rid,
+        DEVICE_A,
+        unknown_prov_target.clone(),
+        "msg-unknown",
+    );
+    let rejected_a_unknown = daemon
+        .submit(&device_a, retry_a_unknown)
+        .await
+        .expect("device A retry on unknown provenance");
+    assert_rejected(&rejected_a_unknown, v1::IssueCode::OwnershipUncertain);
+    assert_eq!(daemon.head(), head_before);
+    assert_eq!(daemon.read(|s| s.tables.queue_items.len()), queue_before);
+
+    // (d) Post-0006 command stores command_digest + owner_epoch and enforces exact replay/conflict/epoch rules.
+    let fresh_rid = rid();
+    let fresh_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 2,
+        ..Default::default()
+    };
+    let fresh_req = queue_request(&fresh_rid, DEVICE_A, fresh_target.clone(), "msg-fresh-v6");
+    let fresh_receipt = daemon
+        .submit(&device_a, fresh_req.clone())
+        .await
+        .expect("post-0006 command");
+    assert_accepted(&fresh_receipt);
+    let head_after_fresh = daemon.head();
+    let queue_after_fresh = daemon.read(|s| s.tables.queue_items.len());
+    assert!(head_after_fresh > head_before);
+    assert_eq!(queue_after_fresh, queue_before + 1);
+
+    let fresh_row = read_receipt_row(&daemon, PRINCIPAL_SHARED, DEVICE_A, &fresh_rid);
+    assert_eq!(fresh_row.owner_epoch, 2);
+    assert_eq!(fresh_row.owner_epoch_raw.as_deref(), Some("2"));
+    assert_eq!(fresh_row.is_legacy_pre_0006, 0);
+    assert_eq!(fresh_row.legacy_epoch_unset, 0);
+    assert_eq!(fresh_row.provenance_unknown, 0);
+    assert_eq!(
+        fresh_row.command_digest,
+        Some(akort_daemon::storage::command_digest(
+            v1::QueueRequest::METHOD,
+            &fresh_req.ledger_bytes(),
+        ))
+    );
+
+    let fresh_replay = daemon
+        .submit(&device_a, fresh_req.clone())
+        .await
+        .expect("post-0006 replay");
+    assert_eq!(fresh_replay, fresh_receipt);
+    assert_eq!(daemon.head(), head_after_fresh);
+    assert_eq!(
+        daemon.read(|s| s.tables.queue_items.len()),
+        queue_after_fresh
+    );
+
+    let fresh_conflict = queue_request(
+        &fresh_rid,
+        DEVICE_A,
+        fresh_target.clone(),
+        "msg-fresh-v6-conflicting",
+    );
+    let rejected_conflict = daemon
+        .submit(&device_a, fresh_conflict)
+        .await
+        .expect("command_digest conflict");
+    assert_rejected(&rejected_conflict, v1::IssueCode::IdempotencyConflict);
+    assert_eq!(daemon.head(), head_after_fresh);
+    assert_eq!(
+        daemon.read(|s| s.tables.queue_items.len()),
+        queue_after_fresh
+    );
+
+    let fresh_stale = queue_request(
+        &fresh_rid,
+        DEVICE_A,
+        v1::Target {
+            owner_epoch: 1,
+            ..fresh_target.clone()
+        },
+        "msg-fresh-v6",
+    );
+    let rejected_stale = daemon
+        .submit(&device_a, fresh_stale)
+        .await
+        .expect("stale epoch on post-0006 receipt");
+    assert_rejected(&rejected_stale, v1::IssueCode::RevisionConflict);
+    assert_eq!(daemon.head(), head_after_fresh);
+    assert_eq!(
+        daemon.read(|s| s.tables.queue_items.len()),
+        queue_after_fresh
+    );
+
+    let lookup_b_fresh = daemon
+        .get_receipt(
+            &device_b,
+            v1::ReceiptQuery {
+                environment_id: ENV.into(),
+                device_id: DEVICE_B.into(),
+                client_request_id: fresh_rid.clone(),
+            },
+        )
+        .await
+        .expect("device B get_receipt on post-0006");
+    assert!(matches!(
+        lookup_b_fresh.lookup,
+        Some(v1::receipt_lookup::Lookup::Absent(_))
+    ));
+
+    let epoch1_post_rid = rid();
+    let epoch1_post_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    let epoch1_post_req = queue_request(
+        &epoch1_post_rid,
+        DEVICE_A,
+        epoch1_post_target.clone(),
+        "msg-post-epoch1",
+    );
+    let epoch1_post_receipt = daemon
+        .submit(&device_a, epoch1_post_req.clone())
+        .await
+        .expect("post-0006 epoch-1 command");
+    assert_accepted(&epoch1_post_receipt);
+    let head_after_epoch1_post = daemon.head();
+    let queue_after_epoch1_post = daemon.read(|s| s.tables.queue_items.len());
+    let epoch1_post_retry_zero = queue_request(
+        &epoch1_post_rid,
+        DEVICE_A,
+        v1::Target {
+            owner_epoch: 0,
+            ..epoch1_post_target
+        },
+        "msg-post-epoch1",
+    );
+    let rejected_zero_on_one = daemon
+        .submit(&device_a, epoch1_post_retry_zero)
+        .await
+        .expect("epoch-0 retry on post-0006 epoch-1 row");
+    assert_rejected(&rejected_zero_on_one, v1::IssueCode::RevisionConflict);
+    assert_eq!(
+        rejected_zero_on_one
+            .issue
+            .as_ref()
+            .and_then(|i| i.current_revision),
+        Some(1)
+    );
+    assert_eq!(daemon.head(), head_after_epoch1_post);
+    assert_eq!(
+        daemon.read(|s| s.tables.queue_items.len()),
+        queue_after_epoch1_post
+    );
+
+    let epoch0_post_rid = rid();
+    let epoch0_post_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 0,
+        ..Default::default()
+    };
+    let epoch0_post_req = queue_request(
+        &epoch0_post_rid,
+        DEVICE_A,
+        epoch0_post_target.clone(),
+        "msg-post-epoch0",
+    );
+    let epoch0_post_receipt = daemon
+        .submit(&device_a, epoch0_post_req.clone())
+        .await
+        .expect("post-0006 epoch-0 command");
+    assert_accepted(&epoch0_post_receipt);
+    let head_after_epoch0_post = daemon.head();
+    let epoch0_replay = daemon
+        .submit(&device_a, epoch0_post_req)
+        .await
+        .expect("post-0006 epoch-0 exact replay");
+    assert_eq!(epoch0_replay, epoch0_post_receipt);
+    assert_eq!(daemon.head(), head_after_epoch0_post);
+    let epoch0_retry_one = queue_request(
+        &epoch0_post_rid,
+        DEVICE_A,
+        v1::Target {
+            owner_epoch: 1,
+            ..epoch0_post_target
+        },
+        "msg-post-epoch0",
+    );
+    let rejected_one_on_zero = daemon
+        .submit(&device_a, epoch0_retry_one)
+        .await
+        .expect("epoch-1 retry on post-0006 epoch-0 row");
+    assert_rejected(&rejected_one_on_zero, v1::IssueCode::RevisionConflict);
+    assert_eq!(
+        rejected_one_on_zero
+            .issue
+            .as_ref()
+            .and_then(|i| i.current_revision),
+        Some(0)
+    );
+    assert_eq!(daemon.head(), head_after_epoch0_post);
+
+    shutdown(daemon);
+
+    // Reopen after upgrade is idempotent and preserves state.
+    let reopened = open_plain(&dir, ENV, clock());
+    assert_eq!(reopened.head(), head_after_epoch0_post);
+    assert_eq!(count(&reopened, "SELECT COUNT(*) FROM receipts"), 7);
+    shutdown(reopened);
+}
+
+#[tokio::test]
+async fn upgrade_preserves_whitespace_device_id_and_rejects_tampered_checksum() {
+    let dir = TestDir::new("migration-edge-cases");
+    let db_path = dir.path().join(DATABASE_FILE);
+    let ws_rid = rid();
+    let empty_rid = rid();
+    let ws_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 0,
+        ..Default::default()
+    };
+    let ws_req = queue_request(&ws_rid, "   ", ws_target.clone(), "msg-ws");
+    let ws_receipt = make_receipt(&ws_rid, ws_target.clone(), "queue-000001", 1);
+    let empty_req = queue_request(&empty_rid, "", ws_target.clone(), "msg-empty");
+    let empty_receipt = make_receipt(&empty_rid, ws_target, "queue-000002", 2);
+
+    {
+        let conn = Connection::open(&db_path).expect("open 0004 db");
+        seed_0004_schema(&conn);
+        conn.execute(
+            "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+            params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
+        )
+        .expect("insert env");
+        insert_0004_receipt(
+            &conn,
+            "owner",
+            "   ",
+            &ws_rid,
+            v1::QueueRequest::METHOD,
+            &ws_req.ledger_bytes(),
+            &ws_receipt.encode_to_vec(),
+            1,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            "owner",
+            "",
+            &empty_rid,
+            v1::QueueRequest::METHOD,
+            &empty_req.ledger_bytes(),
+            &empty_receipt.encode_to_vec(),
+            2,
+            RECEIPT_FORMAT_VERSION,
+        );
+    }
+
+    let daemon = open_plain(&dir, ENV, clock());
+    let ws_row = read_receipt_row(&daemon, "owner", "   ", &ws_rid);
+    assert_eq!(ws_row.device_id, "   ");
+    assert_eq!(ws_row.provenance_unknown, 0);
+    assert_eq!(ws_row.owner_epoch, 1);
+    assert_eq!(ws_row.owner_epoch_raw.as_deref(), Some("0"));
+    assert_eq!(ws_row.legacy_epoch_unset, 1);
+
+    let ws_actor = Actor::owner_with("owner", "   ");
+    let ws_replayed = daemon
+        .submit(&ws_actor, ws_req)
+        .await
+        .expect("whitespace device_id replays verbatim");
+    assert_eq!(ws_replayed, ws_receipt);
+    let ws_lookup = daemon
+        .get_receipt(
+            &ws_actor,
+            v1::ReceiptQuery {
+                environment_id: ENV.into(),
+                device_id: "   ".into(),
+                client_request_id: ws_rid.clone(),
+            },
+        )
+        .await
+        .expect("whitespace device_id get_receipt");
+    assert_eq!(
+        ws_lookup.lookup,
+        Some(v1::receipt_lookup::Lookup::Receipt(ws_receipt))
+    );
+
+    let empty_row = read_receipt_row(&daemon, "owner", "", &empty_rid);
+    assert_eq!(empty_row.device_id, "");
+    assert_eq!(empty_row.provenance_unknown, 1);
+    assert_eq!(empty_row.owner_epoch, 1);
+    assert_eq!(empty_row.owner_epoch_raw.as_deref(), Some("0"));
+    assert_eq!(empty_row.legacy_epoch_unset, 1);
+    shutdown(daemon);
+
+    {
+        let conn = Connection::open(&db_path).expect("open db to tamper checksum");
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = '0000000000000000' WHERE version = 6",
+            [],
+        )
+        .expect("tamper checksum");
+    }
+
+    let err = AkortDaemon::open(DaemonConfig::new(dir.path()).with_environment(ENV, ENV));
+    assert!(
+        matches!(err, Err(DaemonError::MigrationChecksum { version: 6, .. })),
+        "tampered migration 6 checksum must fail open"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_0004_preserves_u64_max_owner_epoch_colliding_targets_and_streams_rows() {
+    let dir = TestDir::new("migration-u64-max-stream");
+    let db_path = dir.path().join(DATABASE_FILE);
+    let max_rid = rid();
+    let injected_rid = rid();
+
+    let max_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: u64::MAX,
+        ..Default::default()
+    };
+    let injected_target = v1::Target {
+        environment_id: ENV.into(),
+        mission_id: Some(format!("m1;entity={AGENT_ROOT}")),
+        entity_id: None,
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    let colliding_separate_target = v1::Target {
+        environment_id: ENV.into(),
+        mission_id: Some("m1".into()),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+
+    let max_req = queue_request(&max_rid, DEVICE_A, max_target.clone(), "msg-u64-max");
+    let max_receipt = make_receipt(&max_rid, max_target.clone(), "queue-max", 1);
+    let injected_req = queue_request(
+        &injected_rid,
+        DEVICE_A,
+        injected_target.clone(),
+        "msg-injected",
+    );
+    let injected_receipt = make_receipt(&injected_rid, injected_target.clone(), "queue-inj", 2);
+
+    const EXTRA_STREAM_ROWS: usize = 300;
+    {
+        let conn = Connection::open(&db_path).expect("create 0004 db");
+        seed_0004_schema(&conn);
+        conn.execute(
+            "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+            params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
+        )
+        .expect("insert env");
+        let dev_a = v1::Device {
+            r#ref: Some(v1::Ref {
+                kind: "devices".into(),
+                id: DEVICE_A.into(),
+                revision: 1,
+                environment_id: ENV.into(),
+            }),
+            label: "Device A".into(),
+            principal_id: PRINCIPAL_SHARED.into(),
+            platform_key: "ios".into(),
+            revoked: false,
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('devices', ?1, ?2, 1)",
+            params![DEVICE_A, dev_a.encode_to_vec()],
+        )
+        .expect("insert device");
+        let mut internal = InternalState {
+            sequence: 10,
+            credential_verifier_version: CREDENTIAL_VERIFIER_VERSION,
+            ..Default::default()
+        };
+        internal.device_credentials.insert(
+            DEVICE_A.into(),
+            akort_daemon::daemon::credential_digest(DEVICE_A, "secret-device-a"),
+        );
+        conn.execute(
+            "INSERT INTO state_snapshots (key, cursor, body) VALUES ('internal', 1, ?1)",
+            params![serde_json::to_string(&internal).expect("serialize internal")],
+        )
+        .expect("insert snapshot");
+
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            DEVICE_A,
+            &max_rid,
+            v1::QueueRequest::METHOD,
+            &max_req.ledger_bytes(),
+            &max_receipt.encode_to_vec(),
+            1,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            DEVICE_A,
+            &injected_rid,
+            v1::QueueRequest::METHOD,
+            &injected_req.ledger_bytes(),
+            &injected_receipt.encode_to_vec(),
+            2,
+            RECEIPT_FORMAT_VERSION,
+        );
+        for idx in 0..EXTRA_STREAM_ROWS {
+            let bulk_rid = rid();
+            let bulk_target = v1::Target {
+                environment_id: ENV.into(),
+                entity_id: Some(format!("agent-{idx:04}")),
+                owner_epoch: (idx as u64) + 1,
+                ..Default::default()
+            };
+            let bulk_req = queue_request(&bulk_rid, DEVICE_A, bulk_target.clone(), "msg-bulk");
+            let bulk_receipt = make_receipt(
+                &bulk_rid,
+                bulk_target,
+                &format!("queue-bulk-{idx}"),
+                (idx + 3) as u64,
+            );
+            insert_0004_receipt(
+                &conn,
+                PRINCIPAL_SHARED,
+                DEVICE_A,
+                &bulk_rid,
+                v1::QueueRequest::METHOD,
+                &bulk_req.ledger_bytes(),
+                &bulk_receipt.encode_to_vec(),
+                (idx + 3) as i64,
+                RECEIPT_FORMAT_VERSION,
+            );
+        }
+    }
+
+    let daemon = open_plain(&dir, ENV, clock());
+    assert_eq!(
+        count(&daemon, "SELECT COUNT(*) FROM receipts"),
+        (EXTRA_STREAM_ROWS + 2) as i64
+    );
+
+    let max_row = read_receipt_row(&daemon, PRINCIPAL_SHARED, DEVICE_A, &max_rid);
+    assert_eq!(max_row.owner_epoch, i64::MAX);
+    assert_eq!(
+        max_row.owner_epoch_raw.as_deref(),
+        Some(u64::MAX.to_string().as_str())
+    );
+    assert_eq!(max_row.is_legacy_pre_0006, 1);
+    assert_eq!(max_row.legacy_epoch_unset, 0);
+
+    let device_a = daemon
+        .authenticate(
+            Some(PRINCIPAL_SHARED),
+            Some(DEVICE_A),
+            Some("secret-device-a"),
+            false,
+        )
+        .expect("authenticate device A");
+    assert_eq!(device_a, Actor::device(PRINCIPAL_SHARED, DEVICE_A));
+
+    let replayed_max = daemon
+        .submit(&device_a, max_req)
+        .await
+        .expect("exact u64::MAX replay");
+    assert_eq!(replayed_max, max_receipt);
+
+    for bad_epoch in [i64::MAX as u64, u64::MAX - 1, 1, 0] {
+        let bad_req = queue_request(
+            &max_rid,
+            DEVICE_A,
+            v1::Target {
+                owner_epoch: bad_epoch,
+                ..max_target.clone()
+            },
+            "msg-u64-max",
+        );
+        let rejected = daemon
+            .submit(&device_a, bad_req)
+            .await
+            .expect("mismatched u64::MAX epoch");
+        assert_rejected(&rejected, v1::IssueCode::RevisionConflict);
+        assert_eq!(
+            rejected.issue.as_ref().and_then(|i| i.current_revision),
+            Some(u64::MAX)
+        );
+    }
+
+    let colliding_retry = queue_request(
+        &injected_rid,
+        DEVICE_A,
+        colliding_separate_target,
+        "msg-injected",
+    );
+    let rejected_collision = daemon
+        .submit(&device_a, colliding_retry)
+        .await
+        .expect("colliding legacy target rejected");
+    assert_rejected(&rejected_collision, v1::IssueCode::IdempotencyConflict);
+
+    let replayed_injected = daemon
+        .submit(&device_a, injected_req)
+        .await
+        .expect("exact injected target replays");
+    assert_eq!(replayed_injected, injected_receipt);
+
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
+    let legacy_pending: PendingRouteSwitch = serde_json::from_str(
+        r#"{"route_bytes":[],"account_key":null,"context_policy":0,"requested_generation":1,"command_id":"cid-1","actor":"principal-shared","target_bytes":[]}"#,
+    )
+    .expect("PendingRouteSwitch deserializes without device_id");
+    assert_eq!(legacy_pending.device_id, "");
+
+    let legacy_steer: AgentOutboxPayload = serde_json::from_str(
+        r#"{"kind":"steer","agent_id":"a1","thread_id":"t1","turn_id":"turn-1","turn_generation":1,"method":0,"payload_text":"hi","promoted_item_id":null,"command_id":"cid-1","actor":"principal-shared","target_bytes":[],"result_ref_bytes":[],"revision":1}"#,
+    )
+    .expect("AgentOutboxPayload::Steer deserializes without device_id");
+    assert!(matches!(
+        legacy_steer,
+        AgentOutboxPayload::Steer { ref device_id, .. } if device_id.is_empty()
+    ));
+
+    let legacy_restart: AgentOutboxPayload = serde_json::from_str(
+        r#"{"kind":"restart_agent","agent_id":"a1","thread_id":"t1","turn_id":"turn-1","turn_generation":1,"context_policy":0,"command_id":"cid-1","actor":"principal-shared","target_bytes":[],"result_ref_bytes":[],"revision":1}"#,
+    )
+    .expect("AgentOutboxPayload::RestartAgent deserializes without device_id");
+    assert!(matches!(
+        legacy_restart,
+        AgentOutboxPayload::RestartAgent { ref device_id, .. } if device_id.is_empty()
+    ));
+
+    let dir = TestDir::new("deferred-device-settle");
+    let daemon = open_seeded(&dir, clock());
+
+    daemon
+        .host(|tx| {
+            for (dev_id, secret) in [(DEVICE_A, "secret-a"), (DEVICE_B, "secret-b")] {
+                tx.put(v1::Device {
+                    r#ref: Some(tx.make_ref("devices", dev_id, 1)),
+                    label: dev_id.to_owned(),
+                    principal_id: PRINCIPAL_SHARED.into(),
+                    platform_key: "ios".into(),
+                    revoked: false,
+                    ..Default::default()
+                });
+                tx.internal().device_credentials.insert(
+                    dev_id.to_owned(),
+                    akort_daemon::daemon::credential_digest(dev_id, secret),
+                );
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("register paired devices");
+
+    let device_a = daemon
+        .authenticate(
+            Some(PRINCIPAL_SHARED),
+            Some(DEVICE_A),
+            Some("secret-a"),
+            false,
+        )
+        .expect("auth device A");
+    let device_b = daemon
+        .authenticate(
+            Some(PRINCIPAL_SHARED),
+            Some(DEVICE_B),
+            Some("secret-b"),
+            false,
+        )
+        .expect("auth device B");
+    assert_eq!(device_a, Actor::device(PRINCIPAL_SHARED, DEVICE_A));
+    assert_eq!(device_b, Actor::device(PRINCIPAL_SHARED, DEVICE_B));
+
+    let running_pinned: Vec<String> = daemon.read(|s| {
+        s.tables
+            .agents
+            .iter()
+            .filter(|(id, a)| {
+                a.state == Some(v1::AgentState::Running as i32)
+                    && (a.execution_environment_id.is_empty()
+                        || a.execution_environment_id == ids::ENV_LOCAL)
+                    && s.get::<v1::Pin>(id).is_some()
+                    && s.internal
+                        .agents
+                        .get(*id)
+                        .is_some_and(|m| !m.turn_settled && !m.turn_id.is_empty())
+            })
+            .map(|(id, _)| id.clone())
+            .take(2)
+            .collect()
+    });
+    assert_eq!(running_pinned.len(), 2, "need two running pinned agents");
+    let agent_a = running_pinned[0].clone();
+    let agent_b = running_pinned[1].clone();
+
+    let agent_target = |agent_id: &str| {
+        daemon.read(|s| {
+            let agent = s.get::<v1::Agent>(agent_id).expect("agent");
+            let mission_id = s
+                .internal
+                .agents
+                .get(agent_id)
+                .map(|m| m.mission_id.clone())
+                .filter(|m| !m.is_empty());
+            v1::Target {
+                environment_id: ids::ENV_LOCAL.into(),
+                mission_id,
+                thread_id: Some(agent.thread_id.clone()),
+                entity_id: Some(agent_id.to_owned()),
+                ..Default::default()
+            }
+        })
+    };
+    let target_a = agent_target(&agent_a);
+    let target_b = agent_target(&agent_b);
+
+    let stage_for = |device_id: &str, target: v1::Target, body: &str| {
+        let bytes = body.as_bytes().to_vec();
+        v1::StageBatchRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: rid(),
+                target: Some(target),
+                expected_revision: 0,
+                device_id: device_id.to_owned(),
+            }),
+            batch_id: rid(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            chunk: bytes.clone(),
+            final_chunk: true,
+            digest: akort_daemon::staging::digest(&bytes),
+        }
+    };
+
+    struct SelectiveRunner {
+        settle_agent: String,
+        permanent_fail: bool,
+    }
+    impl AgentRunner for SelectiveRunner {
+        fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            let matches_target = intent.agent_id == self.settle_agent;
+            let permanent_fail = self.permanent_fail;
+            let key = intent.intent_key;
+            Box::pin(async move {
+                if !matches_target {
+                    return Err(DispatchError::Transient("defer device B".into()));
+                }
+                if permanent_fail {
+                    Err(DispatchError::Permanent("fail device A".into()))
+                } else {
+                    Ok(DispatchAck::new(format!("ack-{key}")))
+                }
+            })
+        }
+        fn reconcile(&self, _intent_key: &str) -> Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            Box::pin(async { Ok(ReconcileOutcome::NotExecuted) })
+        }
+    }
+
+    async fn lookup_phase(
+        daemon: &AkortDaemon,
+        actor: &Actor,
+        request_id: &str,
+    ) -> v1::ReceiptPhase {
+        let query = v1::ReceiptQuery {
+            environment_id: ids::ENV_LOCAL.into(),
+            device_id: actor.device.clone(),
+            client_request_id: request_id.to_owned(),
+        };
+        match daemon
+            .get_receipt(actor, query)
+            .await
+            .expect("get_receipt")
+            .lookup
+        {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => phase(&receipt),
+            other => panic!("expected receipt, got {other:?}"),
+        }
+    }
+
+    let turn_a_initial = daemon.active_turn(&agent_a).expect("active turn a").0;
+    let turn_b_initial = daemon.active_turn(&agent_b).expect("active turn b").0;
+    let msg_a_ref = daemon
+        .submit(
+            &device_a,
+            stage_for(DEVICE_A, target_a.clone(), "steer-from-a"),
+        )
+        .await
+        .expect("stage a")
+        .result
+        .expect("staged ref a");
+    let msg_b_ref = daemon
+        .submit(
+            &device_b,
+            stage_for(DEVICE_B, target_b.clone(), "steer-from-b"),
+        )
+        .await
+        .expect("stage b")
+        .result
+        .expect("staged ref b");
+
+    let shared_steer_rid = rid();
+    let steer_a = daemon
+        .submit(
+            &device_a,
+            v1::SteerRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_steer_rid.clone(),
+                    target: Some(target_a.clone()),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                turn_id: turn_a_initial,
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(msg_a_ref),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("device A steer");
+    assert_eq!(phase(&steer_a), v1::ReceiptPhase::Accepted);
+
+    let steer_b = daemon
+        .submit(
+            &device_b,
+            v1::SteerRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_steer_rid.clone(),
+                    target: Some(target_b.clone()),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                turn_id: turn_b_initial.clone(),
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(msg_b_ref),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("device B steer");
+    assert_eq!(phase(&steer_b), v1::ReceiptPhase::Accepted);
+
+    let steer_report = daemon
+        .drain_agent_outbox(&SelectiveRunner {
+            settle_agent: agent_a.clone(),
+            permanent_fail: false,
+        })
+        .await
+        .expect("drain steer");
+    assert_eq!(
+        steer_report,
+        AgentOutboxReport {
+            claimed: 2,
+            settled: 1,
+            retryable: 1,
+            failed: 0,
+            uncertain: 0,
+        }
+    );
+    assert_eq!(
+        lookup_phase(&daemon, &device_a, &shared_steer_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        lookup_phase(&daemon, &device_b, &shared_steer_rid).await,
+        v1::ReceiptPhase::Accepted
+    );
+
+    let shared_restart_rid = rid();
+    let restart_a = daemon
+        .submit(
+            &device_a,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_restart_rid.clone(),
+                    target: Some(entity(&agent_a)),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("device A restart");
+    assert_eq!(phase(&restart_a), v1::ReceiptPhase::Accepted);
+
+    let restart_b = daemon
+        .submit(
+            &device_b,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_restart_rid.clone(),
+                    target: Some(entity(&agent_b)),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("device B restart");
+    assert_eq!(phase(&restart_b), v1::ReceiptPhase::Accepted);
+
+    let restart_report = daemon
+        .drain_agent_outbox(&SelectiveRunner {
+            settle_agent: agent_a.clone(),
+            permanent_fail: true,
+        })
+        .await
+        .expect("drain restart");
+    assert_eq!(restart_report.failed, 1);
+    assert_eq!(
+        lookup_phase(&daemon, &device_a, &shared_restart_rid).await,
+        v1::ReceiptPhase::Failed
+    );
+    assert_eq!(
+        lookup_phase(&daemon, &device_b, &shared_restart_rid).await,
+        v1::ReceiptPhase::Accepted
+    );
+
+    let codex_route = v1::RouteTarget {
+        environment_id: ids::ENV_LOCAL.into(),
+        harness_key: ids::HARNESS_CODEX.into(),
+        model_key: ids::MODEL_GPT5.into(),
+        pool_key: ids::POOL_CODEX_ATLAS.into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+    let gen_a = daemon.read(|s| s.get::<v1::Pin>(&agent_a).expect("pin a").generation);
+    let gen_b = daemon.read(|s| s.get::<v1::Pin>(&agent_b).expect("pin b").generation);
+    let shared_route_rid = rid();
+
+    let route_a = daemon
+        .submit(
+            &device_a,
+            v1::SetAgentRouteRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_route_rid.clone(),
+                    target: Some(entity(&agent_a)),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                agent_id: agent_a.clone(),
+                target_route: Some(codex_route.clone()),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: gen_a,
+                target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+            },
+        )
+        .await
+        .expect("device A next-turn route");
+    assert_eq!(phase(&route_a), v1::ReceiptPhase::Accepted);
+
+    let route_b = daemon
+        .submit(
+            &device_b,
+            v1::SetAgentRouteRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_route_rid.clone(),
+                    target: Some(entity(&agent_b)),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                agent_id: agent_b.clone(),
+                target_route: Some(codex_route.clone()),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: gen_b,
+                target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+            },
+        )
+        .await
+        .expect("device B next-turn route");
+    assert_eq!(phase(&route_b), v1::ReceiptPhase::Accepted);
+
+    let (turn_a, turn_gen_a) = daemon.read(|s| {
+        let meta = s.internal.agents.get(&agent_a).expect("meta a");
+        (meta.turn_id.clone(), meta.turn_generation)
+    });
+    let applied = daemon
+        .turn_boundary(&agent_a, &turn_a, turn_gen_a, gen_a)
+        .await
+        .expect("turn boundary for agent_a");
+    assert!(applied.is_some());
+    assert_eq!(
+        lookup_phase(&daemon, &device_a, &shared_route_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        lookup_phase(&daemon, &device_b, &shared_route_rid).await,
+        v1::ReceiptPhase::Accepted
+    );
+
+    let shared_superseded_rid = rid();
+    let restart_a_for_reject = daemon
+        .submit(
+            &device_a,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(entity(&agent_a)),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("reset turn_settled on agent_a");
+    assert_eq!(phase(&restart_a_for_reject), v1::ReceiptPhase::Accepted);
+    let gen_a_next = daemon.read(|s| s.get::<v1::Pin>(&agent_a).expect("pin a").generation);
+
+    let pending_a_reject = daemon
+        .submit(
+            &device_a,
+            v1::SetAgentRouteRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_superseded_rid.clone(),
+                    target: Some(entity(&agent_a)),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                agent_id: agent_a.clone(),
+                target_route: Some(codex_route.clone()),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: gen_a_next,
+                target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+            },
+        )
+        .await
+        .expect("device A pending route to be superseded");
+    assert_eq!(phase(&pending_a_reject), v1::ReceiptPhase::Accepted);
+
+    let turn_b_current = daemon.active_turn(&agent_b).expect("active turn b").0;
+    let msg_b_keep_ref = daemon
+        .submit(
+            &device_b,
+            stage_for(DEVICE_B, target_b.clone(), "keep-accepted-on-b"),
+        )
+        .await
+        .expect("stage b keep")
+        .result
+        .expect("staged ref b keep");
+    let pending_b_keep = daemon
+        .submit(
+            &device_b,
+            v1::SteerRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_superseded_rid.clone(),
+                    target: Some(target_b.clone()),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                turn_id: turn_b_current,
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(msg_b_keep_ref),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("device B steer sharing superseded rid");
+    assert_eq!(phase(&pending_b_keep), v1::ReceiptPhase::Accepted);
+
+    let superseding_a = daemon
+        .submit(
+            &device_a,
+            v1::SetAgentRouteRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(entity(&agent_a)),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                agent_id: agent_a.clone(),
+                target_route: Some(codex_route),
+                context_policy: Some(v1::ContextPolicy::Fresh as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: gen_a_next,
+                target_account_key: Some(ids::ACCOUNT_NORTH.into()),
+            },
+        )
+        .await
+        .expect("device A supersedes its pending route");
+    assert_eq!(phase(&superseding_a), v1::ReceiptPhase::Accepted);
+    assert_eq!(
+        lookup_phase(&daemon, &device_a, &shared_superseded_rid).await,
+        v1::ReceiptPhase::Rejected
+    );
+    assert_eq!(
+        lookup_phase(&daemon, &device_b, &shared_superseded_rid).await,
+        v1::ReceiptPhase::Accepted
+    );
+
+    let shared_reconcile_rid = rid();
+    let rec_a = daemon
+        .submit(
+            &device_a,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_reconcile_rid.clone(),
+                    target: Some(entity(&agent_a)),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("device A restart for reconcile");
+    assert_eq!(phase(&rec_a), v1::ReceiptPhase::Accepted);
+    let rec_b = daemon
+        .submit(
+            &device_b,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: shared_reconcile_rid.clone(),
+                    target: Some(entity(&agent_b)),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("device B restart for reconcile");
+    assert_eq!(phase(&rec_b), v1::ReceiptPhase::Accepted);
+
+    let reconcile_key_a =
+        restart_intent_key(&agent_a, PRINCIPAL_SHARED, DEVICE_A, &shared_reconcile_rid);
+    let reconcile_key_sql = reconcile_key_a.clone();
+    daemon
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = ?1",
+                    params![reconcile_key_sql],
+                )
+                .expect("mark claimed");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("claimed");
+
+    struct ReconcileConfirmRunner {
+        confirm_key: String,
+    }
+    impl AgentRunner for ReconcileConfirmRunner {
+        fn dispatch(&self, _intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async { Err(DispatchError::Transient("defer pending".into())) })
+        }
+        fn reconcile(&self, intent_key: &str) -> Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            let matched = intent_key == self.confirm_key;
+            let key = intent_key.to_owned();
+            Box::pin(async move {
+                if matched {
+                    Ok(ReconcileOutcome::Confirmed(DispatchAck::new(format!(
+                        "confirmed-{key}"
+                    ))))
+                } else {
+                    Ok(ReconcileOutcome::NotExecuted)
+                }
+            })
+        }
+    }
+
+    let reconcile_report = daemon
+        .drain_agent_outbox(&ReconcileConfirmRunner {
+            confirm_key: reconcile_key_a,
+        })
+        .await
+        .expect("drain reconcile");
+    assert_eq!(reconcile_report.settled, 1);
+    assert_eq!(
+        lookup_phase(&daemon, &device_a, &shared_reconcile_rid).await,
+        v1::ReceiptPhase::Completed
+    );
+    assert_eq!(
+        lookup_phase(&daemon, &device_b, &shared_reconcile_rid).await,
+        v1::ReceiptPhase::Accepted
+    );
+
+    let legacy_empty_dev_key = format!("restart:{agent_a}:legacy-empty-device");
+    let legacy_payload = serde_json::to_vec(&AgentOutboxPayload::RestartAgent {
+        agent_id: agent_a.clone(),
+        thread_id: daemon.read(|s| s.get::<v1::Agent>(&agent_a).expect("a").thread_id.clone()),
+        turn_id: "turn-legacy".into(),
+        turn_generation: 1,
+        context_policy: v1::ContextPolicy::Keep as i32,
+        command_id: shared_reconcile_rid.clone(),
+        actor: PRINCIPAL_SHARED.into(),
+        device_id: String::new(),
+        target_bytes: Vec::new(),
+        result_ref_bytes: Vec::new(),
+        revision: 99,
+    })
+    .expect("serialize legacy empty-device outbox");
+    let legacy_key_sql = legacy_empty_dev_key.clone();
+    daemon
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+                     VALUES (?1, 'restart_agent', 'agents', ?2, ?3, 'claimed', 1, 1)",
+                    params![legacy_key_sql, agent_a, legacy_payload],
+                )
+                .expect("insert legacy claimed row");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("insert legacy");
+    daemon
+        .drain_agent_outbox(&ReconcileConfirmRunner {
+            confirm_key: legacy_empty_dev_key,
+        })
+        .await
+        .expect("drain legacy empty-device");
+    assert_eq!(
+        lookup_phase(&daemon, &device_b, &shared_reconcile_rid).await,
+        v1::ReceiptPhase::Accepted,
+        "legacy outbox payload with empty device_id must never overwrite Device B receipt"
+    );
+
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn upgrade_0004_to_0007_preserves_legacy_pairing_credential_scrub() {
+    use sha2::Digest;
+
+    const SECRET: &str = "legacy-upgrade-secret-7a91c3";
+    const LEGACY_DEV: &str = "device-legacy-0004";
+
+    let dir = TestDir::new("migration-pairing-scrub");
+    let db_path = dir.path().join(DATABASE_FILE);
+    let pair_rid = rid();
+    let pair_target = v1::Target {
+        environment_id: ENV.into(),
+        owner_epoch: 0,
+        ..Default::default()
+    };
+    let pair_req = v1::PairDeviceRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: pair_rid.clone(),
+            target: Some(pair_target.clone()),
+            expected_revision: 0,
+            device_id: "desktop-local".into(),
+        }),
+        code_ref: Some(v1::Ref {
+            kind: "pairing_codes".into(),
+            id: "pair-000001".into(),
+            revision: 1,
+            environment_id: ENV.into(),
+        }),
+        identity: Some(v1::DeviceIdentity {
+            device_id: LEGACY_DEV.into(),
+            label: "Legacy iPad".into(),
+            public_key: SECRET.into(),
+            platform_key: "ipados".into(),
+            ..Default::default()
+        }),
+    };
+    let pair_receipt = v1::Receipt {
+        client_request_id: pair_rid.clone(),
+        target: Some(pair_target),
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        revision: 1,
+        result: Some(v1::Ref {
+            kind: "devices".into(),
+            id: LEGACY_DEV.into(),
+            revision: 1,
+            environment_id: ENV.into(),
+        }),
+        ..Default::default()
+    };
+
+    {
+        let conn = Connection::open(&db_path).expect("open 0004 db");
+        seed_0004_schema(&conn);
+        conn.execute(
+            "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+            params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
+        )
+        .expect("insert env");
+        let dev = v1::Device {
+            r#ref: Some(v1::Ref {
+                kind: "devices".into(),
+                id: LEGACY_DEV.into(),
+                revision: 1,
+                environment_id: ENV.into(),
+            }),
+            label: "Legacy iPad".into(),
+            principal_id: "owner".into(),
+            platform_key: "ipados".into(),
+            revoked: false,
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO entities (kind, id, body, updated_cursor) VALUES ('devices', ?1, ?2, 1)",
+            params![LEGACY_DEV, dev.encode_to_vec()],
+        )
+        .expect("insert device");
+
+        let legacy_sha: String = sha2::Sha256::digest(SECRET.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut internal = InternalState {
+            sequence: 2,
+            credential_verifier_version: 0,
+            ..Default::default()
+        };
+        internal
+            .device_credentials
+            .insert(LEGACY_DEV.into(), legacy_sha);
+        conn.execute(
+            "INSERT INTO state_snapshots (key, cursor, body) VALUES ('internal', 1, ?1)",
+            params![serde_json::to_string(&internal).expect("serialize internal")],
+        )
+        .expect("insert snapshot");
+
+        insert_0004_receipt(
+            &conn,
+            "owner",
+            "desktop-local",
+            &pair_rid,
+            v1::PairDeviceRequest::METHOD,
+            &pair_req.encode_to_vec(),
+            &pair_receipt.encode_to_vec(),
+            1,
+            0,
+        );
+    }
+
+    let daemon = open_plain(&dir, ENV, clock());
+    let row = read_receipt_row(&daemon, "owner", "desktop-local", &pair_rid);
+    assert_eq!(row.is_legacy_pre_0006, 1);
+    assert_eq!(row.command_digest, None);
+    assert_eq!(row.provenance_unknown, 0);
+    assert_eq!(
+        count(
+            &daemon,
+            &format!(
+                "SELECT COUNT(*) FROM receipts WHERE instr(request, CAST('{SECRET}' AS BLOB)) > 0"
+            )
+        ),
+        0,
+        "legacy plaintext secret must be scrubbed after 0004->0007 upgrade"
+    );
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM receipts WHERE method = 'PairDeviceRequest' AND format_version = 1"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM meta WHERE key = 'credential_scrub_pending' AND value = '0'"
+        ),
+        1
+    );
+    let canonical = akort_daemon::daemon::credential_digest(LEGACY_DEV, SECRET);
+    assert_eq!(
+        daemon.read(|s| s.internal.device_credentials.get(LEGACY_DEV).cloned()),
+        Some(canonical)
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn upgrade_0004_to_0007_settles_legacy_deferred_outbox_and_route_switch() {
+    use akort_daemon::state::AccountMeta;
+    use std::collections::BTreeSet;
+
+    let dir = TestDir::new("migration-legacy-deferred-settle");
+    let db_path = dir.path().join(DATABASE_FILE);
+
+    const AGENT_REJECT: &str = "agent-000003";
+
+    let legacy_steer_rid = rid();
+    let legacy_restart_rid = rid();
+    let legacy_fail_rid = rid();
+    let legacy_route_rid = rid();
+    let legacy_route_reject_rid = rid();
+    let unknown_prov_rid = rid();
+
+    let steer_target = v1::Target {
+        environment_id: ENV.into(),
+        mission_id: Some(MISSION_ID.into()),
+        thread_id: Some("thread-root".into()),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    let restart_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    let route_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_WORKER.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    let route_reject_target = v1::Target {
+        environment_id: ENV.into(),
+        entity_id: Some(AGENT_REJECT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+
+    let codex_route = v1::RouteTarget {
+        environment_id: ENV.into(),
+        harness_key: "codex".into(),
+        model_key: "gpt-5".into(),
+        pool_key: "pool-codex".into(),
+        effort_key: None,
+        execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+    };
+
+    let accepted_receipt = |request_id: &str, target: v1::Target, cursor: u64| v1::Receipt {
+        client_request_id: request_id.to_owned(),
+        target: Some(target),
+        phase: Some(v1::ReceiptPhase::Accepted as i32),
+        revision: 1,
+        committed_at: Some(v1::Cursor {
+            environment_id: ENV.into(),
+            stream_epoch: STREAM_EPOCH.into(),
+            cursor,
+        }),
+        ..Default::default()
+    };
+
+    let legacy_steer_key = format!("steer:{AGENT_ROOT}:{legacy_steer_rid}");
+    let legacy_restart_key = format!("restart:{AGENT_ROOT}:{legacy_restart_rid}");
+    let legacy_fail_key = format!("restart:{AGENT_ROOT}:{legacy_fail_rid}");
+    let unknown_outbox_key = format!("restart:{AGENT_ROOT}:{unknown_prov_rid}");
+
+    {
+        let conn = Connection::open(&db_path).expect("create 0004 db");
+        seed_0004_schema(&conn);
+
+        conn.execute(
+            "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+            params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
+        )
+        .expect("insert environment");
+
+        let entities: Vec<(&str, &str, Vec<u8>)> = vec![
+            (
+                "environments",
+                ENV,
+                v1::Environment {
+                    r#ref: Some(v1::Ref {
+                        kind: "environments".into(),
+                        id: ENV.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    name: "Upgrade Local".into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "projects",
+                PROJECT_ID,
+                v1::Project {
+                    r#ref: Some(v1::Ref {
+                        kind: "projects".into(),
+                        id: PROJECT_ID.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    name: "atlas".into(),
+                    workspace_ref: Some(v1::Ref {
+                        kind: "workspaces".into(),
+                        id: "atlas".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "missions",
+                MISSION_ID,
+                v1::Mission {
+                    r#ref: Some(v1::Ref {
+                        kind: "missions".into(),
+                        id: MISSION_ID.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    project_id: PROJECT_ID.into(),
+                    title: "Pre-0006 deferred mission".into(),
+                    root_id: AGENT_ROOT.into(),
+                    pause_phase: Some(v1::PausePhase::Live as i32),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "harnesses",
+                "codex",
+                v1::Harness {
+                    r#ref: Some(v1::Ref {
+                        kind: "harnesses".into(),
+                        id: "codex".into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    harness_key: "codex".into(),
+                    label: "Codex".into(),
+                    account_count: 2,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "pools",
+                "pool-codex",
+                v1::Pool {
+                    r#ref: Some(v1::Ref {
+                        kind: "pools".into(),
+                        id: "pool-codex".into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    pool_key: "pool-codex".into(),
+                    harness_key: "codex".into(),
+                    label: "Codex Pool".into(),
+                    account_count: 2,
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "accounts",
+                "acct-1",
+                v1::Account {
+                    r#ref: Some(v1::Ref {
+                        kind: "accounts".into(),
+                        id: "acct-1".into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    harness_key: "codex".into(),
+                    label: "Account 1".into(),
+                    status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                    health: Some(v1::AccountHealth::Healthy as i32),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "accounts",
+                "acct-2",
+                v1::Account {
+                    r#ref: Some(v1::Ref {
+                        kind: "accounts".into(),
+                        id: "acct-2".into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    harness_key: "codex".into(),
+                    label: "Account 2".into(),
+                    status: Some(v1::AccountLifecycleStatus::AccountStatusActive as i32),
+                    health: Some(v1::AccountHealth::Healthy as i32),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "agents",
+                AGENT_ROOT,
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: AGENT_ROOT.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    thread_id: "thread-root".into(),
+                    title: "Coordinator".into(),
+                    role_key: "root".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    execution_environment_id: ENV.into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "agents",
+                AGENT_WORKER,
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: AGENT_WORKER.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    parent_id: Some(AGENT_ROOT.into()),
+                    thread_id: "thread-worker".into(),
+                    title: "Worker".into(),
+                    role_key: "implementer".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    execution_environment_id: ENV.into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "agents",
+                AGENT_REJECT,
+                v1::Agent {
+                    r#ref: Some(v1::Ref {
+                        kind: "agents".into(),
+                        id: AGENT_REJECT.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    parent_id: Some(AGENT_ROOT.into()),
+                    thread_id: "thread-reject".into(),
+                    title: "Reject Worker".into(),
+                    role_key: "implementer".into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    execution_environment_id: ENV.into(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "pins",
+                AGENT_ROOT,
+                v1::Pin {
+                    r#ref: Some(v1::Ref {
+                        kind: "pins".into(),
+                        id: AGENT_ROOT.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    agent_id: AGENT_ROOT.into(),
+                    route: Some(codex_route.clone()),
+                    account_key: "acct-1".into(),
+                    generation: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "pins",
+                AGENT_WORKER,
+                v1::Pin {
+                    r#ref: Some(v1::Ref {
+                        kind: "pins".into(),
+                        id: AGENT_WORKER.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    agent_id: AGENT_WORKER.into(),
+                    route: Some(codex_route.clone()),
+                    account_key: "acct-1".into(),
+                    generation: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "pins",
+                AGENT_REJECT,
+                v1::Pin {
+                    r#ref: Some(v1::Ref {
+                        kind: "pins".into(),
+                        id: AGENT_REJECT.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    agent_id: AGENT_REJECT.into(),
+                    route: Some(codex_route.clone()),
+                    account_key: "acct-1".into(),
+                    generation: 1,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "devices",
+                DEVICE_A,
+                v1::Device {
+                    r#ref: Some(v1::Ref {
+                        kind: "devices".into(),
+                        id: DEVICE_A.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    label: "Device A".into(),
+                    principal_id: PRINCIPAL_SHARED.into(),
+                    platform_key: "ios".into(),
+                    revoked: false,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+            (
+                "devices",
+                DEVICE_B,
+                v1::Device {
+                    r#ref: Some(v1::Ref {
+                        kind: "devices".into(),
+                        id: DEVICE_B.into(),
+                        revision: 1,
+                        environment_id: ENV.into(),
+                    }),
+                    label: "Device B".into(),
+                    principal_id: PRINCIPAL_SHARED.into(),
+                    platform_key: "android".into(),
+                    revoked: false,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ),
+        ];
+
+        for (kind, id, body) in entities {
+            conn.execute(
+                "INSERT INTO entities (kind, id, body, updated_cursor) VALUES (?1, ?2, ?3, 1)",
+                params![kind, id, body],
+            )
+            .expect("insert entity");
+        }
+
+        let mut internal = InternalState {
+            sequence: 20,
+            credential_verifier_version: CREDENTIAL_VERIFIER_VERSION,
+            ..Default::default()
+        };
+        internal.missions.insert(
+            MISSION_ID.into(),
+            MissionMeta {
+                owner_epoch: 1,
+                owner_environment_id: ENV.into(),
+                checkpoint: None,
+            },
+        );
+        for acct in ["acct-1", "acct-2"] {
+            internal.accounts.insert(
+                acct.into(),
+                AccountMeta {
+                    pool_key: "pool-codex".into(),
+                    aimd_window: 8,
+                    aimd_capacity: 8,
+                    ..Default::default()
+                },
+            );
+        }
+        internal.agents.insert(
+            AGENT_ROOT.into(),
+            AgentMeta {
+                mission_id: MISSION_ID.into(),
+                turn_id: "turn-root-1".into(),
+                turn_generation: 1,
+                ordinal: 1,
+                turn_settled: false,
+                ..Default::default()
+            },
+        );
+        internal.agents.insert(
+            AGENT_WORKER.into(),
+            AgentMeta {
+                mission_id: MISSION_ID.into(),
+                turn_id: "turn-worker-1".into(),
+                turn_generation: 1,
+                ordinal: 2,
+                turn_settled: false,
+                ..Default::default()
+            },
+        );
+        internal.agents.insert(
+            AGENT_REJECT.into(),
+            AgentMeta {
+                mission_id: MISSION_ID.into(),
+                turn_id: "turn-reject-1".into(),
+                turn_generation: 1,
+                ordinal: 3,
+                turn_settled: false,
+                ..Default::default()
+            },
+        );
+        internal.device_credentials.insert(
+            DEVICE_A.into(),
+            akort_daemon::daemon::credential_digest(DEVICE_A, "secret-device-a"),
+        );
+        internal.device_credentials.insert(
+            DEVICE_B.into(),
+            akort_daemon::daemon::credential_digest(DEVICE_B, "secret-device-b"),
+        );
+
+        let mut internal_json = serde_json::to_value(&internal).expect("internal value");
+        internal_json["agents"][AGENT_WORKER]["pending_route"] = serde_json::json!({
+            "route_bytes": codex_route.encode_to_vec(),
+            "account_key": "acct-2",
+            "context_policy": v1::ContextPolicy::Compact as i32,
+            "requested_generation": 1,
+            "command_id": legacy_route_rid,
+            "actor": PRINCIPAL_SHARED,
+            "target_bytes": route_target.encode_to_vec(),
+        });
+        internal_json["agents"][AGENT_REJECT]["pending_route"] = serde_json::json!({
+            "route_bytes": codex_route.encode_to_vec(),
+            "account_key": "acct-2",
+            "context_policy": v1::ContextPolicy::Compact as i32,
+            "requested_generation": 1,
+            "command_id": legacy_route_reject_rid,
+            "actor": PRINCIPAL_SHARED,
+            "target_bytes": route_reject_target.encode_to_vec(),
+        });
+        conn.execute(
+            "INSERT INTO state_snapshots (key, cursor, body) VALUES ('internal', 7, ?1)",
+            params![serde_json::to_string(&internal_json).expect("serialize pre-0006 snapshot")],
+        )
+        .expect("insert snapshot");
+
+        let legacy_steer_payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "steer",
+            "agent_id": AGENT_ROOT,
+            "thread_id": "thread-root",
+            "turn_id": "turn-root-1",
+            "turn_generation": 1,
+            "method": v1::SteerMethod::SendNow as i32,
+            "payload_text": "legacy pre-0006 steer",
+            "promoted_item_id": null,
+            "command_id": legacy_steer_rid,
+            "actor": PRINCIPAL_SHARED,
+            "target_bytes": steer_target.encode_to_vec(),
+            "result_ref_bytes": [],
+            "revision": 1
+        }))
+        .expect("serialize pre-0006 steer payload");
+        let legacy_restart_payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "restart_agent",
+            "agent_id": AGENT_ROOT,
+            "thread_id": "thread-root",
+            "turn_id": "turn-root-1",
+            "turn_generation": 2,
+            "context_policy": v1::ContextPolicy::Keep as i32,
+            "command_id": legacy_restart_rid,
+            "actor": PRINCIPAL_SHARED,
+            "target_bytes": restart_target.encode_to_vec(),
+            "result_ref_bytes": [],
+            "revision": 2
+        }))
+        .expect("serialize pre-0006 restart payload");
+        let legacy_fail_payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "restart_agent",
+            "agent_id": AGENT_ROOT,
+            "thread_id": "thread-root",
+            "turn_id": "turn-root-1",
+            "turn_generation": 2,
+            "context_policy": v1::ContextPolicy::Fresh as i32,
+            "command_id": legacy_fail_rid,
+            "actor": PRINCIPAL_SHARED,
+            "target_bytes": restart_target.encode_to_vec(),
+            "result_ref_bytes": [],
+            "revision": 2
+        }))
+        .expect("serialize pre-0006 permanent-fail payload");
+        let unknown_restart_payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "restart_agent",
+            "agent_id": AGENT_ROOT,
+            "thread_id": "thread-root",
+            "turn_id": "turn-root-1",
+            "turn_generation": 3,
+            "context_policy": v1::ContextPolicy::Keep as i32,
+            "command_id": unknown_prov_rid,
+            "actor": PRINCIPAL_SHARED,
+            "target_bytes": restart_target.encode_to_vec(),
+            "result_ref_bytes": [],
+            "revision": 3
+        }))
+        .expect("serialize unknown-prov payload");
+
+        conn.execute(
+            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+             VALUES (?1, ?2, 'agents', ?3, ?4, 'pending', 0, 2)",
+            params![legacy_steer_key, OUTBOX_KIND_STEER, AGENT_ROOT, legacy_steer_payload],
+        )
+        .expect("insert legacy steer outbox");
+        conn.execute(
+            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+             VALUES (?1, ?2, 'agents', ?3, ?4, 'claimed', 1, 3)",
+            params![legacy_restart_key, OUTBOX_KIND_RESTART_AGENT, AGENT_ROOT, legacy_restart_payload],
+        )
+        .expect("insert legacy restart outbox");
+        conn.execute(
+            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+             VALUES (?1, ?2, 'agents', ?3, ?4, 'pending', 0, 4)",
+            params![legacy_fail_key, OUTBOX_KIND_RESTART_AGENT, AGENT_ROOT, legacy_fail_payload],
+        )
+        .expect("insert legacy permanent-fail outbox");
+        conn.execute(
+            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+             VALUES (?1, ?2, 'agents', ?3, ?4, 'pending', 0, 7)",
+            params![unknown_outbox_key, OUTBOX_KIND_RESTART_AGENT, AGENT_ROOT, unknown_restart_payload],
+        )
+        .expect("insert unknown prov outbox");
+
+        let steer_rec = accepted_receipt(&legacy_steer_rid, steer_target.clone(), 2);
+        let restart_rec = accepted_receipt(&legacy_restart_rid, restart_target.clone(), 3);
+        let fail_rec = accepted_receipt(&legacy_fail_rid, restart_target.clone(), 4);
+        let route_rec = accepted_receipt(&legacy_route_rid, route_target.clone(), 5);
+        let route_reject_rec =
+            accepted_receipt(&legacy_route_reject_rid, route_reject_target.clone(), 6);
+        let unknown_rec = accepted_receipt(&unknown_prov_rid, restart_target.clone(), 7);
+
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            DEVICE_A,
+            &legacy_steer_rid,
+            v1::SteerRequest::METHOD,
+            b"legacy-steer-req",
+            &steer_rec.encode_to_vec(),
+            2,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            DEVICE_A,
+            &legacy_restart_rid,
+            v1::RestartAgentRequest::METHOD,
+            b"legacy-restart-req",
+            &restart_rec.encode_to_vec(),
+            3,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            DEVICE_A,
+            &legacy_fail_rid,
+            v1::RestartAgentRequest::METHOD,
+            b"legacy-fail-req",
+            &fail_rec.encode_to_vec(),
+            4,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            DEVICE_A,
+            &legacy_route_rid,
+            v1::SetAgentRouteRequest::METHOD,
+            b"legacy-route-req",
+            &route_rec.encode_to_vec(),
+            5,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            DEVICE_A,
+            &legacy_route_reject_rid,
+            v1::SetAgentRouteRequest::METHOD,
+            b"legacy-route-reject-req",
+            &route_reject_rec.encode_to_vec(),
+            6,
+            RECEIPT_FORMAT_VERSION,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            "",
+            &unknown_prov_rid,
+            v1::RestartAgentRequest::METHOD,
+            b"legacy-unknown-req",
+            &unknown_rec.encode_to_vec(),
+            7,
+            RECEIPT_FORMAT_VERSION,
+        );
+    }
+
+    let daemon = open_plain(&dir, ENV, clock());
+
+    let loaded_pending = daemon
+        .read(|s| {
+            s.internal
+                .agents
+                .get(AGENT_WORKER)
+                .and_then(|m| m.pending_route.clone())
+        })
+        .expect("legacy PendingRouteSwitch loaded after 0004->0007");
+    assert_eq!(loaded_pending.device_id, "");
+    assert_eq!(loaded_pending.command_id, legacy_route_rid);
+
+    let device_a = daemon
+        .authenticate(
+            Some(PRINCIPAL_SHARED),
+            Some(DEVICE_A),
+            Some("secret-device-a"),
+            false,
+        )
+        .expect("auth device A");
+    let device_b = daemon
+        .authenticate(
+            Some(PRINCIPAL_SHARED),
+            Some(DEVICE_B),
+            Some("secret-device-b"),
+            false,
+        )
+        .expect("auth device B");
+
+    let stage_bytes = b"post-0006-device-b-steer".to_vec();
+    let msg_b_ref = daemon
+        .submit(
+            &device_b,
+            v1::StageBatchRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(steer_target.clone()),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                batch_id: rid(),
+                purpose: Some(v1::StagePurpose::MessageBody as i32),
+                ordinal: 0,
+                chunk: stage_bytes.clone(),
+                final_chunk: true,
+                digest: akort_daemon::staging::digest(&stage_bytes),
+            },
+        )
+        .await
+        .expect("stage device B steer")
+        .result
+        .expect("staged ref");
+
+    let dev_b_steer = daemon
+        .submit(
+            &device_b,
+            v1::SteerRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: legacy_steer_rid.clone(),
+                    target: Some(steer_target),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                turn_id: "turn-root-1".into(),
+                method: Some(v1::SteerMethod::SendNow as i32),
+                message_ref: Some(msg_b_ref),
+                promote_item_id: None,
+            },
+        )
+        .await
+        .expect("device B post-0006 steer sharing legacy rid");
+    assert_eq!(phase(&dev_b_steer), v1::ReceiptPhase::Accepted);
+
+    let dev_b_route = daemon
+        .submit(
+            &device_b,
+            v1::SetAgentRouteRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: legacy_route_rid.clone(),
+                    target: Some(v1::Target {
+                        environment_id: ENV.into(),
+                        entity_id: Some(AGENT_ROOT.into()),
+                        owner_epoch: 1,
+                        ..Default::default()
+                    }),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                agent_id: AGENT_ROOT.into(),
+                target_route: Some(codex_route),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: 1,
+                target_account_key: Some("acct-2".into()),
+            },
+        )
+        .await
+        .expect("device B post-0006 pending route sharing legacy rid");
+    assert_eq!(phase(&dev_b_route), v1::ReceiptPhase::Accepted);
+
+    let dev_b_restart = daemon
+        .submit(
+            &device_b,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: legacy_restart_rid.clone(),
+                    target: Some(restart_target.clone()),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("device B post-0006 restart sharing legacy rid");
+    assert_eq!(phase(&dev_b_restart), v1::ReceiptPhase::Accepted);
+
+    let dev_b_fail = daemon
+        .submit(
+            &device_b,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: legacy_fail_rid.clone(),
+                    target: Some(restart_target.clone()),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Fresh as i32),
+            },
+        )
+        .await
+        .expect("device B post-0006 restart sharing legacy fail rid");
+    assert_eq!(phase(&dev_b_fail), v1::ReceiptPhase::Accepted);
+
+    let dev_b_route_reject = daemon
+        .submit(
+            &device_b,
+            v1::RestartAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: legacy_route_reject_rid.clone(),
+                    target: Some(restart_target),
+                    expected_revision: 0,
+                    device_id: DEVICE_B.into(),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+            },
+        )
+        .await
+        .expect("device B post-0006 restart sharing legacy route-reject rid");
+    assert_eq!(phase(&dev_b_route_reject), v1::ReceiptPhase::Accepted);
+
+    struct LegacyOnlyRunner {
+        dispatch_ok: BTreeSet<String>,
+        dispatch_perm_fail: BTreeSet<String>,
+        reconcile_confirm: BTreeSet<String>,
+    }
+    impl AgentRunner for LegacyOnlyRunner {
+        fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            let ok = self.dispatch_ok.contains(&intent.intent_key);
+            let perm_fail = self.dispatch_perm_fail.contains(&intent.intent_key);
+            let key = intent.intent_key;
+            Box::pin(async move {
+                if ok {
+                    Ok(DispatchAck::new(format!("ack-{key}")))
+                } else if perm_fail {
+                    Err(DispatchError::Permanent("legacy permanent fail".into()))
+                } else {
+                    Err(DispatchError::Transient("defer post-0006 device B".into()))
+                }
+            })
+        }
+        fn reconcile(&self, intent_key: &str) -> Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            let confirmed = self.reconcile_confirm.contains(intent_key);
+            let key = intent_key.to_owned();
+            Box::pin(async move {
+                if confirmed {
+                    Ok(ReconcileOutcome::Confirmed(DispatchAck::new(format!(
+                        "confirmed-{key}"
+                    ))))
+                } else {
+                    Ok(ReconcileOutcome::NotExecuted)
+                }
+            })
+        }
+    }
+
+    let report = daemon
+        .drain_agent_outbox(&LegacyOnlyRunner {
+            dispatch_ok: BTreeSet::from([legacy_steer_key, unknown_outbox_key]),
+            dispatch_perm_fail: BTreeSet::from([legacy_fail_key]),
+            reconcile_confirm: BTreeSet::from([legacy_restart_key]),
+        })
+        .await
+        .expect("drain legacy outbox");
+    assert_eq!(report.settled, 3);
+    assert_eq!(report.failed, 1);
+    assert_eq!(report.retryable, 4);
+
+    let applied_pin = daemon
+        .turn_boundary(AGENT_WORKER, "turn-worker-1", 1, 1)
+        .await
+        .expect("turn boundary for legacy pending route")
+        .expect("legacy pending route applied");
+    assert_eq!(applied_pin.account_key, "acct-2");
+    assert_eq!(applied_pin.generation, 2);
+
+    let stop_reject = daemon
+        .submit(
+            &device_a,
+            v1::StopAgentRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(route_reject_target),
+                    expected_revision: 0,
+                    device_id: DEVICE_A.into(),
+                }),
+                turn_id: "turn-reject-1".into(),
+            },
+        )
+        .await
+        .expect("stop agent to reject legacy pending route");
+    assert_eq!(phase(&stop_reject), v1::ReceiptPhase::Completed);
+
+    async fn receipt_phase(
+        daemon: &AkortDaemon,
+        actor: &Actor,
+        request_id: &str,
+    ) -> v1::ReceiptPhase {
+        match daemon
+            .get_receipt(
+                actor,
+                v1::ReceiptQuery {
+                    environment_id: ENV.into(),
+                    device_id: actor.device.clone(),
+                    client_request_id: request_id.to_owned(),
+                },
+            )
+            .await
+            .expect("get_receipt")
+            .lookup
+        {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => phase(&receipt),
+            other => panic!("expected receipt, got {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        receipt_phase(&daemon, &device_a, &legacy_steer_rid).await,
+        v1::ReceiptPhase::Completed,
+        "pre-0006 Steer receipt must settle to Completed after 0004->0007 upgrade"
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_a, &legacy_restart_rid).await,
+        v1::ReceiptPhase::Completed,
+        "pre-0006 RestartAgent receipt must settle to Completed after 0004->0007 upgrade"
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_a, &legacy_fail_rid).await,
+        v1::ReceiptPhase::Failed,
+        "pre-0006 permanently failed outbox receipt must settle to Failed after 0004->0007 upgrade"
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_a, &legacy_route_rid).await,
+        v1::ReceiptPhase::Completed,
+        "pre-0006 PendingRouteSwitch receipt must settle to Completed after 0004->0007 upgrade"
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_a, &legacy_route_reject_rid).await,
+        v1::ReceiptPhase::Rejected,
+        "pre-0006 stopped PendingRouteSwitch receipt must settle to Rejected after 0004->0007 upgrade"
+    );
+
+    assert_eq!(
+        receipt_phase(&daemon, &device_b, &legacy_steer_rid).await,
+        v1::ReceiptPhase::Accepted,
+        "legacy Steer settlement must never touch Device B's post-0006 receipt"
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_b, &legacy_restart_rid).await,
+        v1::ReceiptPhase::Accepted,
+        "legacy RestartAgent settlement must never touch Device B's post-0006 receipt"
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_b, &legacy_fail_rid).await,
+        v1::ReceiptPhase::Accepted,
+        "legacy Failed outbox settlement must never touch Device B's post-0006 receipt"
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_b, &legacy_route_rid).await,
+        v1::ReceiptPhase::Accepted,
+        "legacy PendingRouteSwitch settlement must never touch Device B's post-0006 receipt"
+    );
+    assert_eq!(
+        receipt_phase(&daemon, &device_b, &legacy_route_reject_rid).await,
+        v1::ReceiptPhase::Accepted,
+        "legacy Rejected PendingRouteSwitch settlement must never touch Device B's post-0006 receipt"
+    );
+
+    let unknown_row = read_receipt_row(&daemon, PRINCIPAL_SHARED, "", &unknown_prov_rid);
+    assert_eq!(unknown_row.provenance_unknown, 1);
+    let unknown_decoded = v1::Receipt::decode(unknown_row.receipt.as_slice()).expect("decode");
+    assert_eq!(
+        phase(&unknown_decoded),
+        v1::ReceiptPhase::Accepted,
+        "provenance_unknown=1 legacy receipt must never be settled"
+    );
+
+    shutdown(daemon);
+}

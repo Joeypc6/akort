@@ -462,6 +462,7 @@ impl World {
                 holder_id: holder.to_owned(),
                 fence,
                 acquired_at: ts(self.now),
+                revoking: false,
             },
         );
         let r = rref("lease", &id, 1, env);
@@ -1642,6 +1643,7 @@ impl Shared {
                         reason: None,
                         revisit_when: None,
                         prerequisite: None,
+                        source_lane_id: String::new(),
                     },
                 );
                 w.emit_finding(&id);
@@ -1670,6 +1672,7 @@ impl Shared {
                         reason: None,
                         revisit_when: None,
                         prerequisite: None,
+                        source_lane_id: String::new(),
                     },
                 );
                 w.emit_finding(&id);

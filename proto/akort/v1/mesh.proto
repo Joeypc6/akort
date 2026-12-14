@@ -1,0 +1,309 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+import "akort/v1/tree.proto";
+import "google/protobuf/timestamp.proto";
+
+service PeerMeshService {
+  rpc NegotiateBundleRefs(NegotiateBundleRefsRequest) returns (NegotiateBundleRefsResponse);
+  rpc RunRemoteCommand(RunRemoteCommandRequest) returns (Receipt);
+  rpc CancelDispatch(CancelDispatchRequest) returns (Receipt);
+  rpc ForceFenceDispatch(ForceFenceDispatchRequest) returns (Receipt);
+  rpc PushCredentialLease(PushCredentialLeaseRequest) returns (Receipt);
+  rpc RequestAccessToken(RequestAccessTokenRequest) returns (RequestAccessTokenResponse);
+  rpc RevokeTokenLease(RevokeTokenLeaseRequest) returns (Receipt);
+  rpc SetCredentialShare(SetCredentialShareRequest) returns (Receipt);
+  rpc TransferCredentialOwner(TransferCredentialOwnerRequest) returns (Receipt);
+  rpc ListCredentialGrants(ListCredentialGrantsRequest) returns (ListCredentialGrantsResponse);
+  rpc ForwardSignedCommand(ForwardedCommandEnvelope) returns (Receipt);
+  rpc ForwardSignedRead(ForwardSignedReadRequest) returns (ForwardSignedReadResponse);
+
+  rpc StreamGitBundle(stream BundleChunk) returns (BundleReceipt);
+  rpc ReturnLaneBundle(stream BundleChunk) returns (BundleReceipt);
+  rpc StreamRemoteCommandLogs(RemoteCommandLogRequest) returns (stream LogChunk);
+}
+
+enum CredentialGrantKind {
+  CREDENTIAL_GRANT_KIND_STATIC = 0;
+  CREDENTIAL_GRANT_KIND_OAUTH_LEASE = 1;
+}
+
+enum CredentialSharingState {
+  CREDENTIAL_SHARING_STATE_ACTIVE = 0;
+  CREDENTIAL_SHARING_STATE_DRAINING = 1;
+  CREDENTIAL_SHARING_STATE_PURGED = 2;
+}
+
+message DeviceReadProof {
+  string device_id = 1;
+  string principal_id = 2;
+  string destination_env_id = 3;
+  optional string subscription_id = 4;
+  bytes interest_scope_digest = 5;
+  bytes channel_binding_hash = 6;
+  bytes read_nonce = 7;
+  google.protobuf.Timestamp issued_at = 8;
+  google.protobuf.Timestamp expires_at = 9;
+  bytes device_ed25519_sig = 10;
+}
+
+message CacheReadGrant {
+  string device_id = 1;
+  string principal_id = 2;
+  string interest_scope = 3;
+  google.protobuf.Timestamp grant_expires_at = 4;
+  uint64 owner_epoch = 5;
+  bytes grant_envelope_blob = 6;
+  bytes grant_signature = 7;
+}
+
+message PairingOffer {
+  string offer_id = 1;
+  string origin_env_id = 2;
+  bytes origin_ed25519_pub = 3;
+  bytes origin_x25519_pub = 4;
+  string tls_spki_sha256 = 5;
+  string audience = 6;
+  repeated string allowed_scopes = 7;
+  google.protobuf.Timestamp expires_at = 8;
+  bytes spake2_salt = 9;
+}
+
+message ForwardedCommandEnvelope {
+  CommandMeta meta = 1;
+  string device_id = 2;
+  string principal_id = 3;
+  string target_env_id = 4;
+  string client_request_id = 5;
+  uint64 owner_epoch = 6;
+  string operation_scope = 7;
+  bytes canonical_command_sha256 = 8;
+  bytes device_ed25519_sig = 9;
+  bytes command_payload = 10;
+}
+
+message ForwardSignedReadRequest {
+  DeviceReadProof read_proof = 1;
+  string service_method = 2;
+  bytes request_payload = 3;
+}
+
+message ForwardSignedReadResponse {
+  bytes response_payload = 1;
+  Cursor at = 2;
+  CacheReadGrant cache_grant = 3;
+}
+
+message NegotiateBundleRefsRequest {
+  string repo_id = 1;
+  repeated string candidate_tips = 2;
+  uint64 owner_epoch = 3;
+  uint64 dispatch_fence = 4;
+}
+
+message MissingPrerequisites {
+  repeated string shas = 1;
+}
+
+message NegotiateBundleRefsResponse {
+  optional string peer_base_sha = 1;
+  bool empty_delta = 2;
+  MissingPrerequisites missing = 3;
+}
+
+message BundleManifest {
+  string dispatch_id = 1;
+  string repo_id = 2;
+  repeated string expected_prerequisites = 3;
+  string advertised_ref = 4;
+  string expected_tip_sha = 5;
+  string bundle_sha256 = 6;
+  uint64 owner_epoch = 7;
+  uint64 dispatch_fence = 8;
+  bytes sender_ed25519_sig = 9;
+}
+
+message EmptyDeltaNotice {
+  string repo_id = 1;
+  string base_sha = 2;
+  string tip_sha = 3;
+  string ref_name = 4;
+  string dispatch_id = 5;
+  uint64 owner_epoch = 6;
+  uint64 dispatch_fence = 7;
+  bytes sender_ed25519_sig = 8;
+}
+
+message NoChangeReturnManifest {
+  string dispatch_id = 1;
+  string lane_id = 2;
+  string repo_id = 3;
+  string dispatched_sha = 4;
+  string clean_tree_digest = 5;
+  repeated Ref test_artifact_refs = 6;
+  uint64 owner_epoch = 7;
+  uint64 dispatch_fence = 8;
+  bytes sender_ed25519_sig = 9;
+}
+
+message LaneReturnAttestation {
+  string dispatch_id = 1;
+  string lane_id = 2;
+  string repo_id = 3;
+  uint64 owner_epoch = 4;
+  uint64 dispatch_fence = 5;
+  string base_sha = 6;
+  string dispatched_sha = 7;
+  string result_head_sha = 8;
+  string bundle_sha256 = 9;
+  repeated Ref test_artifact_refs = 10;
+  bytes sender_ed25519_sig = 11;
+}
+
+message BundleChunk {
+  string dispatch_id = 1;
+  uint64 ordinal = 2;
+  bytes data = 3;
+  bool final_chunk = 4;
+  oneof metadata {
+    BundleManifest manifest = 5;
+    EmptyDeltaNotice empty_delta = 6;
+    NoChangeReturnManifest no_change_return = 7;
+    LaneReturnAttestation return_attestation = 8;
+  }
+}
+
+message BundleReceipt {
+  string dispatch_id = 1;
+  bool accepted = 2;
+  optional string staging_ref = 3;
+  optional string verified_tip_sha = 4;
+  MissingPrerequisites missing = 5;
+  Issue issue = 6;
+}
+
+message RunRemoteCommandRequest {
+  CommandMeta meta = 1;
+  string command_id = 2;
+  string dispatch_id = 3;
+  string lane_id = 4;
+  uint64 dispatch_fence = 5;
+  string lease_id = 6;
+  uint64 lease_fence = 7;
+  string command_label = 8;
+  repeated string argv = 9;
+}
+
+message CancelDispatchRequest {
+  CommandMeta meta = 1;
+  string dispatch_id = 2;
+  uint64 dispatch_fence = 3;
+  optional string reason = 4;
+}
+
+message ForceFenceDispatchRequest {
+  CommandMeta meta = 1;
+  string dispatch_id = 2;
+  uint64 dispatch_fence = 3;
+  bool operator_confirmed = 4;
+  string reason = 5;
+}
+
+message RemoteCommandLogRequest {
+  string command_id = 1;
+  uint64 owner_epoch = 2;
+  uint64 dispatch_fence = 3;
+  uint64 after_ordinal = 4;
+  optional DeviceReadProof read_proof = 5;
+}
+
+message SecretEnvelope {
+  string secret_id = 1;
+  uint64 owner_epoch = 2;
+  uint64 grant_generation = 3;
+  uint64 version = 4;
+  string sender_env_id = 5;
+  string recipient_env_id = 6;
+  bytes nonce = 7;
+  bytes ciphertext = 8;
+}
+
+message CredentialGrant {
+  Ref ref = 1;
+  string account_key = 2;
+  string peer_env_id = 3;
+  optional CredentialGrantKind kind = 4;
+  optional CredentialSharingState sharing_state = 5;
+  string owner_env_id = 6;
+  uint64 owner_epoch = 7;
+  uint64 grant_generation = 8;
+  uint64 token_generation = 9;
+  bool revoked = 10;
+  google.protobuf.Timestamp expires_at = 11;
+}
+
+message PushCredentialLeaseRequest {
+  CommandMeta meta = 1;
+  string account_key = 2;
+  string recipient_peer_id = 3;
+  uint64 owner_epoch = 4;
+  uint64 grant_generation = 5;
+  uint64 token_generation = 6;
+  google.protobuf.Timestamp expires_at = 7;
+  SecretEnvelope envelope = 8;
+}
+
+message RequestAccessTokenRequest {
+  string account_key = 1;
+  string requester_peer_id = 2;
+  uint64 owner_epoch = 3;
+  uint64 grant_generation = 4;
+  uint64 failed_generation = 5;
+}
+
+message RequestAccessTokenResponse {
+  uint64 token_generation = 1;
+  google.protobuf.Timestamp expires_at = 2;
+  SecretEnvelope envelope = 3;
+  Issue issue = 4;
+}
+
+message RevokeTokenLeaseRequest {
+  CommandMeta meta = 1;
+  string account_key = 2;
+  string peer_env_id = 3;
+  uint64 owner_epoch = 4;
+  uint64 grant_generation = 5;
+  optional string reason = 6;
+}
+
+message SetCredentialShareRequest {
+  CommandMeta meta = 1;
+  string account_key = 2;
+  string peer_env_id = 3;
+  optional CredentialGrantKind kind = 4;
+  bool enabled = 5;
+  SecretEnvelope envelope = 6;
+}
+
+message TransferCredentialOwnerRequest {
+  CommandMeta meta = 1;
+  string account_key = 2;
+  string new_owner_env_id = 3;
+  uint64 expected_owner_epoch = 4;
+  bytes old_owner_purge_proof = 5;
+}
+
+message ListCredentialGrantsRequest {
+  Window window = 1;
+  optional string account_key = 2;
+  optional string peer_env_id = 3;
+}
+
+message ListCredentialGrantsResponse {
+  repeated CredentialGrant rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}

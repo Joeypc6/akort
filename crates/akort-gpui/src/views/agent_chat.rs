@@ -2653,7 +2653,7 @@ mod tests {
             let scope = DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-watcher-spec-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             };
             let store = AkortStore::new(connected.client.clone(), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");
@@ -2840,6 +2840,7 @@ mod tests {
             to_account_key: "codex-north".to_owned(),
             context_policy: Some(v1::ContextPolicy::Compact as i32),
             pin_generation: 2,
+            artifact_ref: None,
         };
 
         assert_eq!(
@@ -3075,7 +3076,7 @@ mod tests {
             let scope = DeviceScope {
                 environment_id: ENV_LOCAL.to_owned(),
                 principal_id: "owner-test".to_owned(),
-                device_id: "device-agent-chat-test".to_owned(),
+                device_id: "desktop-local".to_owned(),
             };
             let store = AkortStore::new(connected.client.clone(), scope);
             let mission_id = bootstrap_store(&store).await.expect("store bootstraps");

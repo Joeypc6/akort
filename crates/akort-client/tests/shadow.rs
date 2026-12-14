@@ -3,7 +3,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use akort_client::shadow::atlas::*;
-use akort_client::{ClientError, ScenarioInput, v1};
+use akort_client::{AkortClient, ClientError, ScenarioInput, v1};
 use common::*;
 
 macro_rules! walk {
@@ -1827,7 +1827,7 @@ async fn keep_pins_drain_waits_for_zero_pins_before_disconnect() {
     let replay = c
         .get_receipt(v1::ReceiptQuery {
             environment_id: ENV_LOCAL.into(),
-            device_id: String::new(),
+            device_id: DEVICE.into(),
             client_request_id: receipt.client_request_id.clone(),
         })
         .await
@@ -2483,9 +2483,11 @@ async fn handoff_requires_the_next_fence() {
 
 #[tokio::test]
 async fn answering_races_resolve_to_one_winner() {
-    let (c, _controls) = shadow();
+    let (base, _controls) = akort_client::ShadowBackend::atlas();
+    let c: std::sync::Arc<dyn akort_client::AkortClient> =
+        std::sync::Arc::new(base.clone().with_device_id(DEVICE));
     let answer = |device: &str, key: &str| {
-        let c = c.clone();
+        let client = base.clone().with_device_id(device);
         let (device, key) = (device.to_owned(), key.to_owned());
         async move {
             let mut m = meta(
@@ -2497,15 +2499,16 @@ async fn answering_races_resolve_to_one_winner() {
             )
             .unwrap();
             m.device_id = device;
-            c.answer_request(v1::AnswerRequestRequest {
-                meta: Some(m),
-                request_id: REQUEST_REFRESH.into(),
-                answer: Some(v1::RequestAnswer {
-                    answer: Some(v1::request_answer::Answer::OptionKey(key)),
-                }),
-            })
-            .await
-            .unwrap()
+            client
+                .answer_request(v1::AnswerRequestRequest {
+                    meta: Some(m),
+                    request_id: REQUEST_REFRESH.into(),
+                    answer: Some(v1::RequestAnswer {
+                        answer: Some(v1::request_answer::Answer::OptionKey(key)),
+                    }),
+                })
+                .await
+                .unwrap()
         }
     };
     assert_eq!(

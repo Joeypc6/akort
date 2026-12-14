@@ -113,6 +113,7 @@ pub(crate) struct ResumeAttempt {
 #[derive(Debug, Clone)]
 pub(crate) struct PendingRouteSwitch {
     pub command_id: String,
+    pub device_id: String,
     pub target: v1::Target,
     pub route: v1::RouteTarget,
     pub account_key: Option<String>,
@@ -510,6 +511,7 @@ impl World {
                 to_account_key: to_account_key.to_owned(),
                 context_policy: Some(context_policy as i32),
                 pin_generation,
+                artifact_ref: None,
             })),
         };
         self.transcript.insert(id, item.clone());
@@ -623,13 +625,14 @@ impl World {
         cursor
     }
 
-    pub(crate) fn settle_receipt(&mut self, mut receipt: v1::Receipt) {
+    pub(crate) fn settle_receipt(&mut self, device_id: &str, mut receipt: v1::Receipt) {
         if receipt.client_request_id.is_empty() {
             return;
         }
         let cursor = self.head + 1;
         receipt.committed_at = Some(self.cursor(cursor));
-        if let Some(stored) = self.receipts.get_mut(&receipt.client_request_id) {
+        let key = super::receipt_key(device_id, &receipt.client_request_id);
+        if let Some(stored) = self.receipts.get_mut(&key) {
             stored.receipt = receipt.clone();
         }
         self.emit(Change::Receipt(receipt));

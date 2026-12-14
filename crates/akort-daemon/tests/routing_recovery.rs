@@ -31,6 +31,8 @@ async fn spawn(daemon: &AkortDaemon, role: &str, pool: Option<&str>) -> String {
                     ..Default::default()
                 }),
                 wave_id: None,
+                expected_wave_generation: None,
+                stages: Vec::new(),
             },
         )
         .await
@@ -898,11 +900,14 @@ async fn delayed_turn_boundary_from_an_earlier_turn_or_pin_cannot_settle_the_cur
         .await
         .expect("recovery pause");
     AkortService::new(daemon.clone())
-        .resume_all(tonic::Request::new(v1::ResumeAllRequest {
-            recovery_id: "rec-stale-boundary".into(),
-            lead_ids: vec![agent.clone()],
-            idempotency_key: rid(),
-        }))
+        .resume_all(owner_request(
+            &daemon,
+            v1::ResumeAllRequest {
+                recovery_id: "rec-stale-boundary".into(),
+                lead_ids: vec![agent.clone()],
+                idempotency_key: rid(),
+            },
+        ))
         .await
         .expect("resume all");
     let (resumed_turn, pin_generation) = daemon.active_turn(&agent).expect("resumed turn");

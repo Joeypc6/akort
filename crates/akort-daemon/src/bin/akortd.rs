@@ -1,53 +1,79 @@
-//! `akortd --listen 127.0.0.1:50051 --state-dir <dir> [--seed-atlas]`
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use akort_daemon::{AkortDaemon, DaemonConfig};
 
+#[cfg(feature = "dev-insecure-plaintext")]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
-[--environment-id <id>] [--environment-name <name>] [--allow-insecure-plaintext-remote]";
+[--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
+[--allow-insecure-plaintext-remote]";
+
+#[cfg(not(feature = "dev-insecure-plaintext"))]
+const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
+[--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers]";
 
 struct Args {
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
     state_dir: PathBuf,
     seed_atlas: bool,
     environment_id: Option<String>,
     environment_name: Option<String>,
+    allow_uncontained_local_workers: bool,
+    #[cfg(feature = "dev-insecure-plaintext")]
     allow_insecure_plaintext_remote: bool,
 }
 
 fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
-    let mut listen: SocketAddr = "127.0.0.1:50051".parse().map_err(|e| format!("{e}"))?;
+    let mut listen: Option<SocketAddr> = None;
     let mut state_dir = None;
     let mut seed_atlas = false;
     let mut environment_id = None;
     let mut environment_name = None;
+    let mut allow_uncontained_local_workers = false;
+    #[cfg(feature = "dev-insecure-plaintext")]
     let mut allow_insecure_plaintext_remote = false;
     while let Some(arg) = argv.next() {
         let mut value = |name: &str| argv.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
             "--listen" => {
-                listen = value("--listen")?
-                    .parse()
-                    .map_err(|e| format!("--listen: {e}"))?;
+                listen = Some(
+                    value("--listen")?
+                        .parse()
+                        .map_err(|e| format!("--listen: {e}"))?,
+                );
             }
             "--state-dir" => state_dir = Some(PathBuf::from(value("--state-dir")?)),
             "--seed-atlas" => seed_atlas = true,
+            "--allow-uncontained-local-workers" => allow_uncontained_local_workers = true,
+            #[cfg(feature = "dev-insecure-plaintext")]
             "--allow-insecure-plaintext-remote" => allow_insecure_plaintext_remote = true,
+            #[cfg(not(feature = "dev-insecure-plaintext"))]
+            "--allow-insecure-plaintext-remote" => {
+                return Err(
+                    "--allow-insecure-plaintext-remote is disabled in release builds (requires feature dev-insecure-plaintext)"
+                        .to_owned(),
+                );
+            }
             "--environment-id" => environment_id = Some(value("--environment-id")?),
             "--environment-name" => environment_name = Some(value("--environment-name")?),
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
     }
+    #[cfg(not(unix))]
+    let listen = match listen {
+        Some(addr) => Some(addr),
+        None => Some("127.0.0.1:50051".parse().map_err(|e| format!("{e}"))?),
+    };
     Ok(Args {
         listen,
         state_dir: state_dir.ok_or_else(|| format!("--state-dir is required\n{USAGE}"))?,
         seed_atlas,
         environment_id,
         environment_name,
+        allow_uncontained_local_workers,
+        #[cfg(feature = "dev-insecure-plaintext")]
         allow_insecure_plaintext_remote,
     })
 }
@@ -69,7 +95,11 @@ async fn main() -> ExitCode {
         }
     };
     let mut config = DaemonConfig::new(&args.state_dir)
-        .with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
+        .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers);
+    #[cfg(feature = "dev-insecure-plaintext")]
+    {
+        config = config.with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
+    }
     if let Some(id) = args.environment_id {
         config.environment_id = Some(id);
     }
@@ -79,6 +109,13 @@ async fn main() -> ExitCode {
     if args.seed_atlas {
         config = config.with_atlas_seed();
     }
+    if args.allow_uncontained_local_workers {
+        tracing::warn!(
+            audit = true,
+            state_dir = %args.state_dir.display(),
+            "akortd started with --allow-uncontained-local-workers (unsafe dev override)"
+        );
+    }
     let daemon = match AkortDaemon::open(config) {
         Ok(daemon) => daemon,
         Err(error) => {
@@ -86,38 +123,133 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let listener = match tokio::net::TcpListener::bind(args.listen).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("akortd: cannot listen on {}: {error}", args.listen);
-            return ExitCode::FAILURE;
+    #[cfg(unix)]
+    let (socket_path, uds_listener) = {
+        let path = args.state_dir.join(akort_daemon::daemon::UNIX_SOCKET_FILE);
+        match akort_daemon::server::bind_uds(&path).await {
+            Ok(listener) => (path, listener),
+            Err(error) => {
+                eprintln!(
+                    "akortd: cannot bind unix socket {}: {error}",
+                    path.display()
+                );
+                daemon.shutdown();
+                return ExitCode::FAILURE;
+            }
         }
     };
-    let bound = match listener.local_addr() {
-        Ok(addr) => addr,
-        Err(error) => {
-            eprintln!("akortd: cannot read listener address: {error}");
-            return ExitCode::FAILURE;
+    let tcp_listener = match args.listen {
+        Some(addr) => {
+            let listener = match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => listener,
+                Err(error) => {
+                    eprintln!("akortd: cannot listen on {addr}: {error}");
+                    #[cfg(unix)]
+                    let _ = std::fs::remove_file(&socket_path);
+                    daemon.shutdown();
+                    return ExitCode::FAILURE;
+                }
+            };
+            let bound = match listener.local_addr() {
+                Ok(bound) => bound,
+                Err(error) => {
+                    eprintln!("akortd: cannot read listener address: {error}");
+                    #[cfg(unix)]
+                    let _ = std::fs::remove_file(&socket_path);
+                    daemon.shutdown();
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Err(error) = daemon.check_plaintext_listener(bound) {
+                eprintln!("akortd: {error}");
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(&socket_path);
+                daemon.shutdown();
+                return ExitCode::FAILURE;
+            }
+            Some((listener, bound))
         }
+        None => None,
     };
-    if let Err(error) = daemon.check_plaintext_listener(bound) {
-        eprintln!("akortd: {error}");
-        daemon.shutdown();
-        return ExitCode::FAILURE;
-    }
     tracing::info!(
         "no agent execution adapter configured; Steer and RestartAgent outbox intents remain durably pending until an execution adapter attaches"
     );
-    println!(
-        "akortd ready environment={} epoch={} listen={bound}",
-        daemon.environment_id(),
-        daemon.stream_epoch()
-    );
-    let shutdown = async {
+    #[cfg(unix)]
+    match &tcp_listener {
+        Some((_, bound)) => println!(
+            "akortd ready environment={} epoch={} socket={} listen={bound}",
+            daemon.environment_id(),
+            daemon.stream_epoch(),
+            socket_path.display()
+        ),
+        None => println!(
+            "akortd ready environment={} epoch={} socket={}",
+            daemon.environment_id(),
+            daemon.stream_epoch(),
+            socket_path.display()
+        ),
+    }
+    #[cfg(not(unix))]
+    if let Some((_, bound)) = &tcp_listener {
+        println!(
+            "akortd ready environment={} epoch={} listen={bound}",
+            daemon.environment_id(),
+            daemon.stream_epoch()
+        );
+    }
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let signal_task = tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("shutdown requested");
+        let _ = stop_tx.send(true);
+    });
+
+    #[cfg(unix)]
+    let served = match tcp_listener {
+        Some((tcp, _)) => {
+            let mut rx_uds = stop_rx.clone();
+            let mut rx_tcp = stop_rx;
+            let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
+                uds_listener,
+                daemon.clone(),
+                async move {
+                    let _ = rx_uds.wait_for(|v| *v).await;
+                },
+            );
+            let tcp_fut = akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
+                let _ = rx_tcp.wait_for(|v| *v).await;
+            });
+            tokio::try_join!(uds_fut, tcp_fut).map(|((), ())| ())
+        }
+        None => {
+            let mut rx_uds = stop_rx;
+            akort_daemon::server::serve_unix_listener_with_shutdown(
+                uds_listener,
+                daemon.clone(),
+                async move {
+                    let _ = rx_uds.wait_for(|v| *v).await;
+                },
+            )
+            .await
+        }
     };
-    let served = akort_daemon::serve_with_shutdown(listener, daemon.clone(), shutdown).await;
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&socket_path);
+
+    #[cfg(not(unix))]
+    let served = match tcp_listener {
+        Some((tcp, _)) => {
+            let mut rx_tcp = stop_rx;
+            akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
+                let _ = rx_tcp.wait_for(|v| *v).await;
+            })
+            .await
+        }
+        None => Ok(()),
+    };
+
+    signal_task.abort();
     daemon.shutdown();
     match served {
         Ok(()) => ExitCode::SUCCESS,
