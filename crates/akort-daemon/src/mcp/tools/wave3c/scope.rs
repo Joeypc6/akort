@@ -285,6 +285,7 @@ fn lane_inspection_json(
             .map(|d| json!({ "files": d.files, "added": d.added, "removed": d.removed })),
         "verification": inspection.verification.as_ref().map(|v| json!({
             "attempt_id": v.attempt_id,
+            "head_sha": meta.and_then(|m| m.attestation.as_ref()).map(|a| a.head_sha.as_str()),
             "passed": v.passed,
             "evidence_revision": v.evidence_revision,
             "failed_entries": v.failed_entries.iter().map(verification_entry_json).collect::<Vec<_>>(),
@@ -918,6 +919,10 @@ pub(in crate::mcp::tools) mod tests {
         assert_eq!(entries[0]["path"], "f0.rs");
         assert_eq!(entries[0]["status"], "VERIFICATION_ENTRY_STATUS_FAILED");
         assert_eq!(verification["failed_entries_total"], 31);
+        assert_eq!(
+            verification["head_sha"], "abc",
+            "attested sha, not the gate sha"
+        );
 
         let target = default_target(&daemon, &Actor::owner(), None, Some(node), None, None, None);
         let state = daemon.store.state.clone();

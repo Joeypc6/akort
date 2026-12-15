@@ -787,7 +787,7 @@ fn drop_row(
     row: &IndexedRow,
 ) -> Result<(), rusqlite::Error> {
     remove_doc(sql, &row.doc_id)?;
-    let floor = tombstone(sql, project_id, rel)?.max(row.revision);
+    let floor = tombstone(sql, project_id, rel)?.max(row.revision + 1);
     sql.execute(
         "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         params![tombstone_key(project_id, rel), floor.to_string()],
@@ -924,10 +924,8 @@ pub(crate) fn reindex_isolated(
             let reason = format!("sql: {error}");
             tracing::warn!(project_id, rel = %rel.rel, %reason, "doc reindex failed; marked invalid");
             let _ = sql.execute_batch("ROLLBACK TO docs_one; RELEASE docs_one");
-            let marked = row_by_path(sql, project_id, &rel.rel)
-                .and_then(|row| row.map_or(Ok(()), |row| drop_row(sql, project_id, &rel.rel, &row)))
-                .and_then(|()| mark_invalid(sql, project_id, &rel.rel, "", &reason));
-            if let Err(error) = marked {
+            // The rolled-back row stays (keeping DB-only state like an external verified commit); its sha mismatch retries.
+            if let Err(error) = mark_invalid(sql, project_id, &rel.rel, "", &reason) {
                 tracing::warn!(project_id, rel = %rel.rel, %error, "doc could not be marked invalid");
             }
             Reindexed::Invalid(reason)
@@ -951,6 +949,7 @@ pub(crate) fn walk_all(root: &Path, gc_before: Option<i64>) -> Walk {
     let mut walk = disk::walk(root, DocBase::Local, gc_before);
     walk.docs
         .extend(disk::walk(root, DocBase::External, None).docs);
+    walk.docs.sort();
     walk
 }
 
@@ -1005,10 +1004,25 @@ pub fn upsert(tx: &mut Tx, request: &v1::DocsUpsertRequest) -> Decision {
     let doc = validate_doc(&request.body).map_err(|e| e.rejection())?;
     let on_disk = disk::read_doc(&root, &rel).map_err(|e| e.rejection())?;
     let existing = row_by_path(tx.sql, &project, &rel.rel).map_err(sql_failed)?;
-    let current =
-        current_revision(tx.sql, &project, &rel.rel, existing.as_ref()).map_err(sql_failed)?;
+    // Disk wins: a live row whose file is gone is already a deletion, at the revision reconcile will tombstone.
+    let deleted = match &existing {
+        Some(row) if on_disk.is_none() => Some(row.revision + 1),
+        Some(_) => None,
+        None => Some(tombstone(tx.sql, &project, &rel.rel).map_err(sql_failed)?).filter(|t| *t > 0),
+    };
+    let current = deleted
+        .or(existing.as_ref().map(|row| row.revision))
+        .unwrap_or(0);
     if request.expected_revision != current {
-        return Err(revision_conflict(current));
+        let conflict = revision_conflict(current);
+        return Err(match deleted {
+            Some(_) => conflict.with_blockers(v1::Ref {
+                kind: "next_step".into(),
+                id: "doc was deleted; re-read, then recreate with expected_revision = current_revision".into(),
+                ..Default::default()
+            }),
+            None => conflict,
+        });
     }
     // A file the index does not reflect is an unreconciled disk edit; the new body itself is a retried commit.
     if let Some(bytes) = &on_disk {
@@ -2926,46 +2940,141 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deleted_then_recreated_doc_keeps_revision_lineage() {
+    async fn deletion_fences_stale_writes_with_and_without_reconcile() {
         let dir = TempDir::new("tombstone");
         let daemon = open(&dir);
         let root = repo(&dir, "repo");
         bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
-        let body = doc_text("t", "domain", "src", "# T\none\n");
-        put(&daemon, PROJECT_ATLAS, "t.md", &body, 0)
-            .await
-            .expect("v1");
+
+        for (rel, reconcile_first) in [("t.md", true), ("u.md", false)] {
+            let body = doc_text(rel.trim_end_matches(".md"), "domain", "src", "# T\none\n");
+            let fresh = body.replace("one", "three");
+            put(&daemon, PROJECT_ATLAS, rel, &body, 0)
+                .await
+                .expect("v1");
+            put(&daemon, PROJECT_ATLAS, rel, &body.replace("one", "two"), 1)
+                .await
+                .expect("v2");
+            std::fs::remove_file(docs_dir(&root).join(rel)).expect("delete");
+            if reconcile_first {
+                reconcile(&daemon).await.expect("reconcile");
+                assert!(row(&daemon, PROJECT_ATLAS, rel).await.is_none());
+            }
+            for stale in [0, 1, 2] {
+                let err = put(&daemon, PROJECT_ATLAS, rel, &fresh, stale)
+                    .await
+                    .expect_err("stale write after delete");
+                assert_eq!(
+                    (err.code(), err.issue().current_revision),
+                    (Some(IssueCode::RevisionConflict), Some(3)),
+                    "{rel} @{stale}"
+                );
+                assert_eq!(
+                    err.issue().blockers.as_ref().map(|r| r.kind.as_str()),
+                    Some("next_step")
+                );
+            }
+            assert!(
+                !docs_dir(&root).join(rel).exists(),
+                "a rejected write never recreates the file"
+            );
+            assert_eq!(
+                put(&daemon, PROJECT_ATLAS, rel, &fresh, 3)
+                    .await
+                    .expect("deliberate recreate")
+                    .revision,
+                4
+            );
+            reconcile(&daemon).await.expect("settled");
+            assert_eq!(
+                row(&daemon, PROJECT_ATLAS, rel)
+                    .await
+                    .expect("row")
+                    .revision,
+                4
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn rebuild_counts_each_doc_once_across_bases() {
+        let dir = TempDir::new("rebuild-count");
+        let daemon = open(&dir);
+        let root = repo(&dir, "repo");
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
         put(
             &daemon,
             PROJECT_ATLAS,
-            "t.md",
-            &body.replace("one", "two"),
-            1,
+            "z.md",
+            &doc_text("z", "domain", "src", "# Z\nx\n"),
+            0,
         )
         .await
-        .expect("v2");
-        std::fs::remove_file(docs_dir(&root).join("t.md")).expect("delete");
-        reconcile(&daemon).await.expect("reconcile");
-        assert!(row(&daemon, PROJECT_ATLAS, "t.md").await.is_none());
-        let fresh = body.replace("one", "three");
-        let stale = put(&daemon, PROJECT_ATLAS, "t.md", &fresh, 0)
-            .await
-            .expect_err("revision reset");
-        assert_eq!(
-            (stale.code(), stale.issue().current_revision),
-            (Some(IssueCode::RevisionConflict), Some(2))
-        );
-        assert_eq!(
-            put(&daemon, PROJECT_ATLAS, "t.md", &fresh, 2)
+        .expect("local");
+        std::fs::create_dir_all(root.join("docs/architecture")).expect("arch");
+        std::fs::write(root.join("docs/architecture/a.md"), "# A\n## One\nx\n").expect("external");
+        for _ in 0..2 {
+            let rebuild = v1::DocsRebuildIndexRequest {
+                meta: meta(PROJECT_ATLAS),
+            };
+            let receipt = host(&daemon, move |tx| rebuild_index(tx, &rebuild))
                 .await
-                .expect("recreate")
-                .revision,
-            3
-        );
+                .expect("rebuild");
+            assert_eq!(receipt.revision, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn sql_failure_retry_keeps_external_verified_commit() {
+        let dir = TempDir::new("retry-commit");
+        let daemon = open(&dir);
+        let root = repo(&dir, "repo");
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
+        let arch = root.join("docs/architecture");
+        std::fs::create_dir_all(&arch).expect("arch");
+        std::fs::write(arch.join("a.md"), "# A\n## One\nlynx\n").expect("a");
+        reconcile(&daemon).await.expect("index");
+        let verify = v1::DocsMarkVerifiedRequest {
+            meta: meta(PROJECT_ATLAS),
+            doc_id: "arch.a".into(),
+            commit: "abcdef1".into(),
+        };
+        host(&daemon, move |tx| mark_verified(tx, &verify))
+            .await
+            .expect("verify");
+        std::fs::write(arch.join("a.md"), "# A\n## One\nmink\n").expect("edit");
+        host(&daemon, |tx| {
+            tx.sql
+                .execute_batch(
+                    "CREATE TEMP TRIGGER docs_boom BEFORE INSERT ON project_doc_bodies
+                     WHEN NEW.doc_id = 'proj-atlas:arch.a' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+                )
+                .map_err(sql_failed)
+        })
+        .await
+        .expect("trigger");
+        reconcile(&daemon).await.expect("failing pass");
+        host(&daemon, |tx| {
+            tx.sql
+                .execute_batch("DROP TRIGGER temp.docs_boom")
+                .map_err(sql_failed)
+        })
+        .await
+        .expect("drop trigger");
+        reconcile(&daemon).await.expect("retry");
         assert_eq!(
-            code(put(&daemon, PROJECT_ATLAS, "t.md", &body, 1).await),
-            Some(IssueCode::RevisionConflict)
+            search_ids(&daemon, PROJECT_ATLAS, "mink").await,
+            ["arch.a#one"]
         );
+        let commit = ledger(&daemon, |sql| {
+            Ok(sql.query_row(
+                "SELECT last_verified_commit FROM project_docs WHERE doc_id = 'proj-atlas:arch.a'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )?)
+        })
+        .await;
+        assert_eq!(commit.as_deref(), Some("abcdef1"));
     }
 
     #[test]
