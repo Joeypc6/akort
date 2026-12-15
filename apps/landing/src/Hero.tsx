@@ -2,14 +2,13 @@ import { useState } from "react";
 import { GitHubIcon } from "./components/Icons";
 import { GITHUB_URL, type ShowcaseSlug } from "./content/en";
 import { HERO_COPY } from "./content/hero";
-import { ExpandableShot, type MobileCrop, type ShotRing } from "./ExpandableShot";
+import { ExpandableShot, type MobileCrop } from "./ExpandableShot";
 
 type HeroView = {
   readonly id: ShowcaseSlug;
   readonly label: string;
   readonly caption: string;
   readonly alt: string;
-  readonly ring?: ShotRing;
   readonly mobileCrop?: MobileCrop;
 };
 
@@ -82,9 +81,8 @@ export function Hero() {
             key={activeView.id}
             slug={activeView.id}
             alt={activeView.alt}
-            className={activeView.id === "plan" ? "shot--hero shot--mission" : "shot--hero"}
+            className="shot--hero"
             priority
-            ring={activeView.ring}
             mobileCrop={activeView.mobileCrop}
             mobileHeight={340}
           />

@@ -14,7 +14,6 @@ export const HERO_COPY = {
       caption:
         "Chat with your coordinator on the left, track every parallel agent on the right — step in only when one needs your call.",
       alt: "Akort workspace showing the Coordinator coding thread beside the live branching Agent Tree, with Location stream marked Needs you while sibling leads keep running.",
-      ring: { x: 63.3, y: 31.1, w: 11.9, h: 12.2 },
       mobileCrop: { width: 960, height: 600, x: -460, y: -120 },
     },
     {
@@ -23,7 +22,6 @@ export const HERO_COPY = {
       caption:
         "Slice a mission into dependent seams and parallel lanes — file-lock conflicts are caught before Run, not at merge.",
       alt: "Akort Plan DAG canvas showing dependent seams, parallel lanes, a file-conflict warning, and Run ready.",
-      ring: { x: 68.9, y: 51.4, w: 13.25, h: 11.4 },
       mobileCrop: { width: 864, height: 540, x: -447, y: -168 },
     },
     {
