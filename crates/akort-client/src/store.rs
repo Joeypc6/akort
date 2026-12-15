@@ -433,6 +433,37 @@ impl StoreSnapshot {
             .or_else(|| routes.into_iter().next())
     }
 
+    /// The peer host an agent runs on, named for its badge; `None` when it runs on the connected environment.
+    pub fn host_badge(&self, agent_id: &str) -> Option<&str> {
+        let env_id = self.agents.get(agent_id)?.execution_environment_id.as_str();
+        if env_id.is_empty() || env_id == self.environment_id {
+            return None;
+        }
+        Some(
+            self.environments
+                .get(env_id)
+                .map(|env| env.name.as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(env_id),
+        )
+    }
+
+    /// Agents per peer environment whose host is stale (`stale_since` set), for the reconnecting overlay.
+    pub fn stale_agent_counts(&self) -> BTreeMap<&str, usize> {
+        let mut counts = BTreeMap::new();
+        for agent in self.agents.values() {
+            let env_id = agent.execution_environment_id.as_str();
+            if self
+                .environments
+                .get(env_id)
+                .is_some_and(|env| env.stale_since.is_some())
+            {
+                *counts.entry(env_id).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
     pub fn needs_you_source<'a>(&'a self, req: &'a v1::OwnerRequest) -> NeedsYouSource<'a> {
         let non_empty = |s: Option<&'a str>| s.filter(|v| !v.is_empty());
         let agent = self.agents.get(&req.source_id);
@@ -3187,6 +3218,44 @@ async fn read_stream(weak: Weak<Inner>, session: u64, mut inbound: Inbound) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_badges_and_stale_counts_derive_from_peer_environments() {
+        let agent = |env: &str| v1::Agent {
+            execution_environment_id: env.into(),
+            ..Default::default()
+        };
+        let env = |name: &str, stale: bool| v1::Environment {
+            name: name.into(),
+            stale_since: stale.then(prost_types::Timestamp::default),
+            ..Default::default()
+        };
+        let snap = StoreSnapshot {
+            environment_id: "env-local".into(),
+            agents: Arc::new(BTreeMap::from([
+                ("local".to_owned(), agent("env-local")),
+                ("studio-1".to_owned(), agent("env-studio")),
+                ("studio-2".to_owned(), agent("env-studio")),
+                ("vps".to_owned(), agent("env-vps")),
+                ("unknown".to_owned(), agent("env-ghost")),
+            ])),
+            environments: Arc::new(BTreeMap::from([
+                ("env-local".to_owned(), env("Laptop", false)),
+                ("env-studio".to_owned(), env("Studio", true)),
+                ("env-vps".to_owned(), env("", false)),
+            ])),
+            ..Default::default()
+        };
+        assert_eq!(snap.host_badge("local"), None);
+        assert_eq!(snap.host_badge("studio-1"), Some("Studio"));
+        assert_eq!(snap.host_badge("vps"), Some("env-vps"));
+        assert_eq!(snap.host_badge("unknown"), Some("env-ghost"));
+        assert_eq!(snap.host_badge("missing"), None);
+        assert_eq!(
+            snap.stale_agent_counts(),
+            BTreeMap::from([("env-studio", 2)])
+        );
+    }
 
     fn sample(
         id: &str,

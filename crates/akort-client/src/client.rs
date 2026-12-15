@@ -14,8 +14,9 @@ pub type Inbound = Pin<
     Box<dyn tokio_stream::Stream<Item = Result<v1::ServerFrame, ClientError>> + Send + 'static>,
 >;
 
-/// What a joiner holds when it starts pairing.
-#[derive(Debug, Clone, PartialEq)]
+/// What a joiner holds when it starts pairing. `Debug` redacts the QR secret and typed code, and both
+/// are zeroized on drop.
+#[derive(Clone, PartialEq)]
 pub enum PairingInput {
     Qr(v1::PairingQr),
     /// `LLLLLLLL-SSSSSSSSSS`: a public locator and a secret.
@@ -23,6 +24,67 @@ pub enum PairingInput {
         address: String,
         code: String,
     },
+}
+
+impl std::fmt::Debug for PairingInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Qr(qr) => f
+                .debug_struct("Qr")
+                .field("offer_id", &qr.offer_id)
+                .field("origin_env_id", &qr.origin_env_id)
+                .field("coordination_url", &qr.coordination_url)
+                .field("secret", &"[REDACTED]")
+                .finish_non_exhaustive(),
+            Self::TypedCode { address, .. } => f
+                .debug_struct("TypedCode")
+                .field("address", address)
+                .field("code", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+impl Drop for PairingInput {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Self::Qr(qr) => qr.secret.zeroize(),
+            Self::TypedCode { code, .. } => code.zeroize(),
+        }
+    }
+}
+
+impl PairingInput {
+    /// Parses a scanned `akort-pair-v1:` QR; the Mode 2 locator it carries (iff Mode 2 is on) is kept.
+    pub fn from_qr_text(text: &str) -> Result<Self, ClientError> {
+        let text = text.trim();
+        if text.len() > akort_mesh::pake::MAX_QR_TEXT_LEN {
+            return Err(ClientError::Pairing(crate::PairingFailure::Invalid));
+        }
+        let qr = akort_mesh::pake::parse_qr_payload(text)
+            .map_err(|error| ClientError::InvalidArgument(error.to_string()))?;
+        let (coordination_url, origin_node_pub, locator) = match qr.coordination {
+            Some(c) => (
+                Some(c.coordination_url),
+                Some(c.origin_node_pub),
+                Some(c.locator),
+            ),
+            None => (None, None, None),
+        };
+        Ok(Self::Qr(v1::PairingQr {
+            offer_id: qr.offer_id,
+            origin_env_id: qr.origin_env_id,
+            origin_ed25519_pub: qr.origin_ed25519_pub.to_vec(),
+            origin_noise_x25519_pub: qr.origin_noise_x25519_pub.to_vec(),
+            origin_sealing_x25519_pub: qr.origin_sealing_x25519_pub.to_vec(),
+            tls_spki_sha256: qr.tls_spki_sha256.to_vec(),
+            coordination_url,
+            origin_node_pub,
+            secret: qr.secret.to_vec(),
+            locator,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,6 +276,37 @@ macro_rules! for_each_unary_rpc {
 }
 pub(crate) use for_each_unary_rpc;
 
+fn pascal_case(snake: &str) -> String {
+    snake
+        .split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |first| {
+                first.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        })
+        .collect()
+}
+
+macro_rules! define_grpc_path {
+    ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        /// The full gRPC path (`/akort.v1.<Service>/<Rpc>`) of a snake_case unary RPC, derived from the
+        /// generated clients. Signed envelopes and read proofs carry exactly this string.
+        pub fn grpc_path(rpc: &str) -> Option<String> {
+            match rpc {
+                $($( stringify!($method) => Some(format!(
+                    "/{}.{}/{}",
+                    akort_proto::PACKAGE,
+                    stringify!($client).trim_end_matches("Client"),
+                    pascal_case(stringify!($method)),
+                )), )*)*
+                _ => None,
+            }
+        }
+    };
+}
+for_each_unary_rpc!(define_grpc_path);
+
 macro_rules! define_client_trait {
     ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
         /// One method per generated unary RPC plus `sync_events`; `BackendMode` picks the implementation once.
@@ -233,7 +326,9 @@ macro_rules! define_client_trait {
                 unsupported("create_pairing_offer")
             }
 
-            /// Joiner-side SPAKE2 pairing (`PairStart` then `PairFinish`) from a QR payload or typed code.
+            /// Joiner-side SPAKE2 pairing (`PairStart` then `PairFinish`) from a QR payload or typed code, in one
+            /// shot: it enrols without showing the origin's context. Interactive UIs must use the two-step
+            /// `GrpcTransport::pair_start_at` / `pair_via_coordination_start` and confirm before `finish`.
             fn pair_with_offer(&self, _offer: PairingInput) -> Rpc<v1::PairingResult> {
                 unsupported("pair_with_offer")
             }
@@ -258,7 +353,152 @@ macro_rules! define_client_trait {
             fn set_remote_route(&self, _route: RemoteRoute) -> Rpc<()> {
                 unsupported("set_remote_route")
             }
+
+            /// Tears the connection down for good: live calls and streams fail and nothing redials. Backends
+            /// that hold no network connection keep the no-op.
+            fn shutdown(&self) {}
         }
     };
 }
 for_each_unary_rpc!(define_client_trait);
+
+/// Wraps a client and counts `shutdown` calls; lets hosts' tests prove a closed session reached the transport.
+#[cfg(feature = "test-support")]
+pub struct ShutdownProbe {
+    inner: std::sync::Arc<dyn AkortClient>,
+    shutdowns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    notify: Option<std::sync::mpsc::Sender<()>>,
+}
+
+#[cfg(feature = "test-support")]
+impl ShutdownProbe {
+    pub fn new(
+        inner: std::sync::Arc<dyn AkortClient>,
+        shutdowns: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Self {
+        Self {
+            inner,
+            shutdowns,
+            notify: None,
+        }
+    }
+
+    /// Also sends `()` on `notify` at every `shutdown`, for tests that wait on it instead of polling.
+    pub fn notifying(mut self, notify: std::sync::mpsc::Sender<()>) -> Self {
+        self.notify = Some(notify);
+        self
+    }
+}
+
+#[cfg(feature = "test-support")]
+macro_rules! impl_shutdown_probe {
+    ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+        impl AkortClient for ShutdownProbe {
+            $($(
+                fn $method(&self, request: v1::$req) -> Rpc<v1::$resp> {
+                    self.inner.$method(request)
+                }
+            )*)*
+
+            fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
+                self.inner.sync_events(outbound)
+            }
+
+            fn create_pairing_offer(
+                &self,
+                request: v1::CreatePairingOfferRequest,
+            ) -> Rpc<v1::CreatePairingOfferResponse> {
+                self.inner.create_pairing_offer(request)
+            }
+
+            fn pair_with_offer(&self, offer: PairingInput) -> Rpc<v1::PairingResult> {
+                self.inner.pair_with_offer(offer)
+            }
+
+            fn get_host_pins(&self, request: v1::GetHostPinsRequest) -> Rpc<v1::GetHostPinsResponse> {
+                self.inner.get_host_pins(request)
+            }
+
+            fn forward_signed_command(&self, envelope: v1::ForwardedCommandEnvelope) -> Rpc<v1::Receipt> {
+                self.inner.forward_signed_command(envelope)
+            }
+
+            fn issue_read_challenge(
+                &self,
+                request: v1::IssueReadChallengeRequest,
+            ) -> Rpc<v1::IssueReadChallengeResponse> {
+                self.inner.issue_read_challenge(request)
+            }
+
+            fn set_remote_route(&self, route: RemoteRoute) -> Rpc<()> {
+                self.inner.set_remote_route(route)
+            }
+
+            fn shutdown(&self) {
+                self.shutdowns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(notify) = &self.notify {
+                    let _ = notify.send(());
+                }
+                self.inner.shutdown();
+            }
+        }
+    };
+}
+#[cfg(feature = "test-support")]
+for_each_unary_rpc!(impl_shutdown_probe);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grpc_paths_name_the_generated_services() {
+        for service in [
+            v1::mission_service_server::SERVICE_NAME,
+            v1::tree_service_server::SERVICE_NAME,
+            v1::plan_service_server::SERVICE_NAME,
+            v1::pr_service_server::SERVICE_NAME,
+            v1::routing_service_server::SERVICE_NAME,
+            v1::environment_service_server::SERVICE_NAME,
+            v1::search_service_server::SERVICE_NAME,
+        ] {
+            let rpcs_in_service = {
+                let mut n = 0;
+                macro_rules! count {
+                    ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+                        $($( if grpc_path(stringify!($method)).unwrap().starts_with(&format!("/{service}/")) { n += 1; } )*)*
+                    };
+                }
+                for_each_unary_rpc!(count);
+                n
+            };
+            assert!(rpcs_in_service > 0, "no RPC maps onto {service}");
+        }
+        assert_eq!(
+            grpc_path("answer_request").as_deref(),
+            Some("/akort.v1.MissionService/AnswerRequest")
+        );
+        assert_eq!(grpc_path("AnswerRequest"), None);
+    }
+
+    /// The client signs exactly the path the daemon's forward handler dispatches on.
+    #[test]
+    fn grpc_paths_match_the_daemon_forwardable_methods() {
+        let mut forwardable = 0;
+        macro_rules! check {
+            ($( $module:ident :: $client:ident { $( $method:ident ( $req:ident ) -> $resp:ident ; )* } )*) => {
+                $($(
+                    if let Some(daemon) = akort_daemon::mesh::forward::method_path(stringify!($req)) {
+                        assert_eq!(grpc_path(stringify!($method)).as_deref(), Some(daemon), "{}", stringify!($req));
+                        forwardable += 1;
+                    }
+                )*)*
+            };
+        }
+        for_each_unary_rpc!(check);
+        assert!(
+            forwardable >= 30,
+            "only {forwardable} forwardable commands matched"
+        );
+    }
+}

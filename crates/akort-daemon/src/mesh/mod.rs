@@ -10,10 +10,12 @@ pub mod dispatch;
 pub mod failpoint;
 pub mod forward;
 pub mod git;
+pub mod host_keys;
 pub mod interlock;
 pub mod lane_process;
 pub mod pairing;
 pub mod peer_lane;
+pub mod peer_router;
 pub mod policy;
 pub mod promotion;
 pub mod quarantine;
@@ -460,6 +462,13 @@ struct RuntimeInner {
     registry: RwLock<Registry>,
     epochs: Mutex<HashMap<String, watch::Sender<u64>>>,
     clock: Arc<dyn BootClock>,
+    host_keys: RwLock<Option<Arc<host_keys::HostKeys>>>,
+    credentials: RwLock<Option<Arc<credentials::LeaseStore>>>,
+    peer_lanes: RwLock<Option<Arc<peer_lane::PeerLanes>>>,
+    pairing: pairing::PairingTable,
+    peer_router: peer_router::PeerRouter,
+    /// The running Mode 2 tunnel's dialer; weak, so it never outlives its `CoordTunnel`.
+    coord_dialer: RwLock<Option<std::sync::Weak<coord_tunnel::RelayDialer>>>,
     #[cfg(any(test, feature = "mesh-test-hooks"))]
     failpoints: failpoint::Failpoints,
 }
@@ -483,6 +492,12 @@ impl MeshRuntime {
                 registry: RwLock::new(Registry::default()),
                 epochs: Mutex::new(HashMap::new()),
                 clock,
+                host_keys: RwLock::new(None),
+                credentials: RwLock::new(None),
+                peer_lanes: RwLock::new(None),
+                pairing: pairing::PairingTable::new(),
+                peer_router: peer_router::PeerRouter::new(),
+                coord_dialer: RwLock::new(None),
                 #[cfg(any(test, feature = "mesh-test-hooks"))]
                 failpoints: failpoint::Failpoints::default(),
             }),
@@ -491,6 +506,86 @@ impl MeshRuntime {
 
     pub fn clock(&self) -> &Arc<dyn BootClock> {
         &self.inner.clock
+    }
+
+    /// Installs the host identity once per process; a second install is refused.
+    pub fn install_host_keys(&self, keys: Arc<host_keys::HostKeys>) -> Result<(), DaemonError> {
+        let mut slot = self.inner.host_keys.write();
+        if slot.is_some() {
+            return Err(DaemonError::Invalid(
+                "host keys are already installed".into(),
+            ));
+        }
+        *slot = Some(keys);
+        Ok(())
+    }
+
+    /// The current host identity snapshot; a leaf rotation swaps it, so never hold it as "the" served leaf.
+    pub fn host_keys(&self) -> Option<Arc<host_keys::HostKeys>> {
+        self.inner.host_keys.read().clone()
+    }
+
+    /// Leaf rotation only (Announce/Switch/Finalize); the identity keys inside must not change.
+    pub(crate) fn replace_host_keys(&self, keys: Arc<host_keys::HostKeys>) {
+        *self.inner.host_keys.write() = Some(keys);
+    }
+
+    /// Installs the S9 lease store once (at boot); credential RPCs refuse until then.
+    pub fn install_credentials(
+        &self,
+        store: Arc<credentials::LeaseStore>,
+    ) -> Result<(), DaemonError> {
+        let mut slot = self.inner.credentials.write();
+        if slot.is_some() {
+            return Err(DaemonError::Invalid(
+                "credential store is already installed".into(),
+            ));
+        }
+        *slot = Some(store);
+        Ok(())
+    }
+
+    /// Gates swap the boot store for one wired to fakes (token endpoint, in-process peers).
+    #[cfg(any(test, feature = "mesh-test-hooks"))]
+    pub fn replace_credentials(&self, store: Arc<credentials::LeaseStore>) {
+        *self.inner.credentials.write() = Some(store);
+    }
+
+    pub fn credentials(&self) -> Option<Arc<credentials::LeaseStore>> {
+        self.inner.credentials.read().clone()
+    }
+
+    /// Installs the peer-lane host once (`--mesh-lanes` or an in-process gate); `StartRemoteLane` refuses until then.
+    pub fn install_peer_lanes(&self, lanes: Arc<peer_lane::PeerLanes>) -> Result<(), DaemonError> {
+        let mut slot = self.inner.peer_lanes.write();
+        if slot.is_some() {
+            return Err(DaemonError::Invalid(
+                "peer lanes are already installed".into(),
+            ));
+        }
+        *slot = Some(lanes);
+        Ok(())
+    }
+
+    pub fn peer_lanes(&self) -> Option<Arc<peer_lane::PeerLanes>> {
+        self.inner.peer_lanes.read().clone()
+    }
+
+    pub fn peer_router(&self) -> &peer_router::PeerRouter {
+        &self.inner.peer_router
+    }
+
+    pub fn pairing(&self) -> &pairing::PairingTable {
+        &self.inner.pairing
+    }
+
+    /// Set by a running Mode 2 tunnel, cleared when it stops.
+    pub fn set_coord_dialer(&self, dialer: Option<std::sync::Weak<coord_tunnel::RelayDialer>>) {
+        *self.inner.coord_dialer.write() = dialer;
+    }
+
+    pub fn coord_dialer(&self) -> Option<Arc<coord_tunnel::RelayDialer>> {
+        self.inner.coord_dialer.read().as_ref()?.upgrade()
     }
 
     #[cfg(any(test, feature = "mesh-test-hooks"))]
@@ -516,6 +611,23 @@ impl MeshRuntime {
             .pins
             .get(&peer.env_id)
             .is_some_and(|pin| !pin.revoked && pin.noise_x25519_pub == peer.noise_static)
+    }
+
+    /// The unrevoked peer pinned to an IK static; `None` when absent or claimed by more than one pin.
+    pub fn peer_by_static(&self, noise_static: &[u8; 32]) -> Option<MeshPeer> {
+        let registry = self.inner.registry.read();
+        let mut live = registry
+            .pins
+            .values()
+            .filter(|pin| !pin.revoked && pin.noise_x25519_pub == *noise_static);
+        let pin = live.next()?;
+        if live.next().is_some() {
+            return None;
+        }
+        Some(MeshPeer {
+            env_id: pin.env_id.clone(),
+            noise_static: *noise_static,
+        })
     }
 
     /// Writer-only: called after commit and before the projection lock is released.
@@ -688,6 +800,7 @@ pub fn revoke_device_key(tx: &mut Tx, device_id: &str) -> Result<(), Rejection> 
             params![device_id],
         )
         .map_err(sql_issue)?;
+    read_auth::evict_device(tx.sql(), device_id).map_err(sql_issue)?;
     tx.after_commit(MeshEffect::DeviceRevoked(device_id.to_owned()));
     Ok(())
 }
@@ -723,6 +836,7 @@ pub fn revoke_peer_pin(tx: &mut Tx, env_id: &str) -> Result<(), Rejection> {
             params![env_id],
         )
         .map_err(sql_issue)?;
+    read_auth::evict_peer(tx.sql(), env_id).map_err(sql_issue)?;
     tx.after_commit(MeshEffect::PeerRevoked(env_id.to_owned()));
     Ok(())
 }
@@ -731,6 +845,8 @@ pub fn revoke_peer_pin(tx: &mut Tx, env_id: &str) -> Result<(), Rejection> {
 pub struct Activation<'a> {
     pub account_key: &'a str,
     pub self_env_id: &'a str,
+    /// The old owner the proof names; the CAS only moves an account this host recorded under it.
+    pub old_owner_env_id: &'a str,
     pub transfer_id: &'a str,
     pub old_epoch: u64,
     pub updated_at_ms: i64,
@@ -745,15 +861,17 @@ pub fn activate_credential_owner(
     sql.execute(
         "UPDATE credential_accounts
          SET owner_env_id = ?1, owner_epoch = ?2, state = 'awaiting_reauth', transfer_id = ?3,
-             successor_env_id = NULL, updated_at_ms = ?4
-         WHERE account_key = ?5 AND owner_epoch = ?6 AND transfer_id IS NOT ?3",
+             activated_transfer_id = ?3, successor_env_id = NULL, updated_at_ms = ?4
+         WHERE account_key = ?5 AND owner_env_id = ?7 AND owner_epoch = ?6
+           AND transfer_id IS NOT ?3",
         params![
             activation.self_env_id,
             new_epoch as i64,
             activation.transfer_id,
             activation.updated_at_ms,
             activation.account_key,
-            activation.old_epoch as i64
+            activation.old_epoch as i64,
+            activation.old_owner_env_id
         ],
     )
     .map(|rows| rows == 1)
@@ -856,6 +974,35 @@ pub fn boot_reconcile(tx: &mut Tx, runtime: &MeshRuntime) -> Result<BootReport, 
     })
 }
 
+// Defined outside the cfg-gated `failpoint` module so release builds resolve `crate::failpoint!` as a no-op.
+#[macro_export]
+macro_rules! failpoint {
+    ($runtime:expr, $point:expr) => {{
+        #[cfg(any(test, feature = "mesh-test-hooks"))]
+        {
+            $runtime.failpoints().hit_blocking($point)
+        }
+        #[cfg(not(any(test, feature = "mesh-test-hooks")))]
+        {
+            Ok::<(), $crate::error::DaemonError>(())
+        }
+    }};
+}
+
+#[macro_export]
+macro_rules! failpoint_async {
+    ($runtime:expr, $point:expr) => {{
+        #[cfg(any(test, feature = "mesh-test-hooks"))]
+        {
+            $runtime.failpoints().hit($point).await
+        }
+        #[cfg(not(any(test, feature = "mesh-test-hooks")))]
+        {
+            Ok::<(), $crate::error::DaemonError>(())
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,6 +1043,41 @@ mod tests {
                 .device_by_static(&[2; 32])
                 .expect("by static")
                 .revoked
+        );
+    }
+
+    #[test]
+    fn peer_by_static_returns_only_a_unique_unrevoked_pin() {
+        let runtime = MeshRuntime::new(Arc::new(clock::FakeBootClock::new(0)));
+        let pin = |env_id: &str| PeerPin {
+            env_id: env_id.into(),
+            ed25519_pub: [1; 32],
+            noise_x25519_pub: [9; 32],
+            sealing_x25519_pub: [3; 32],
+            revoked: false,
+        };
+        assert_eq!(runtime.peer_by_static(&[9; 32]), None);
+        runtime.apply_all(std::iter::once(MeshEffect::Pin(pin("env-b"))));
+        let peer = runtime.peer_by_static(&[9; 32]).expect("pinned");
+        assert_eq!(peer.env_id, "env-b");
+        assert!(runtime.is_live_peer(&peer));
+        assert_eq!(runtime.peer_by_static(&[8; 32]), None);
+        runtime.apply_all(std::iter::once(MeshEffect::Pin(pin("env-c"))));
+        assert_eq!(
+            runtime.peer_by_static(&[9; 32]),
+            None,
+            "ambiguous static is denied"
+        );
+        runtime.apply_all(std::iter::once(MeshEffect::PeerRevoked("env-c".into())));
+        assert_eq!(
+            runtime.peer_by_static(&[9; 32]).expect("unique").env_id,
+            "env-b"
+        );
+        runtime.apply_all(std::iter::once(MeshEffect::PeerRevoked("env-b".into())));
+        assert_eq!(
+            runtime.peer_by_static(&[9; 32]),
+            None,
+            "revoked pin is denied"
         );
     }
 

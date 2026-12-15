@@ -92,7 +92,7 @@ impl Proof {
     /// Flip to `true` only in the lane that verifies the proof; until then the verdict fails closed.
     pub const fn is_enforced(self) -> bool {
         match self {
-            Proof::ReadProof | Proof::GatewayIngress | Proof::GatewayReadProof => false,
+            Proof::GatewayIngress | Proof::ReadProof | Proof::GatewayReadProof => true,
         }
     }
 }
@@ -118,18 +118,18 @@ impl PeerCondition {
     /// Flip to `true` only in the lane that enforces the condition; until then the verdict fails closed.
     pub const fn is_enforced(self) -> bool {
         match self {
-            PeerCondition::LeaseHolderIsPeerDispatch => true,
             PeerCondition::EnvelopeOrigin
-            | PeerCondition::ForwardedDeviceProof
+            | PeerCondition::LeaseHolderIsPeerDispatch
             | PeerCondition::RelayingGateway
-            | PeerCondition::RelayingDestinationProof
-            | PeerCondition::RelayingForDevice
-            | PeerCondition::DispatchOrigin
-            | PeerCondition::DispatchPeer
-            | PeerCondition::CommandOrigin
             | PeerCondition::CredentialOwner
             | PeerCondition::ActiveGrant
-            | PeerCondition::PinnedOldOwner => false,
+            | PeerCondition::PinnedOldOwner
+            | PeerCondition::RelayingDestinationProof
+            | PeerCondition::RelayingForDevice
+            | PeerCondition::ForwardedDeviceProof
+            | PeerCondition::DispatchOrigin
+            | PeerCondition::CommandOrigin
+            | PeerCondition::DispatchPeer => true,
         }
     }
 }
@@ -324,8 +324,22 @@ pub struct PeerCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerCommandKind {
-    AcquireLease { holder_id: String },
-    ReleaseLease { lease_id: String },
+    AcquireLease {
+        holder_id: String,
+    },
+    ReleaseLease {
+        lease_id: String,
+    },
+    /// The encoded request; its envelope is verified against the live pin before replay.
+    DeliverPeerMessage {
+        request: Vec<u8>,
+    },
+    /// S3 "peer == command origin": the caller is the dispatch's origin at its current fence tuple.
+    RunRemoteCommand {
+        command_id: String,
+        dispatch_id: String,
+        dispatch_fence: u64,
+    },
     Unenforced,
 }
 
@@ -345,6 +359,16 @@ impl PeerCommand {
         } else if let Some(release) = request.downcast_ref::<v1::ReleaseLeaseRequest>() {
             PeerCommandKind::ReleaseLease {
                 lease_id: release.lease_id.clone(),
+            }
+        } else if let Some(run) = request.downcast_ref::<v1::RunRemoteCommandRequest>() {
+            PeerCommandKind::RunRemoteCommand {
+                command_id: run.command_id.clone(),
+                dispatch_id: run.dispatch_id.clone(),
+                dispatch_fence: run.dispatch_fence,
+            }
+        } else if let Some(deliver) = request.downcast_ref::<v1::DeliverPeerMessageRequest>() {
+            PeerCommandKind::DeliverPeerMessage {
+                request: prost::Message::encode_to_vec(deliver),
             }
         } else {
             PeerCommandKind::Unenforced
@@ -405,12 +429,19 @@ pub fn pre_replay(
             |row| row.get(0),
         )
         .map_err(sql_denied)?;
-    match pinned {
-        true => Ok(PreReplay::Settled),
-        false => Err(Status::permission_denied(
+    if !pinned {
+        return Err(Status::permission_denied(
             "peer static key is not the current pin",
-        )),
+        ));
     }
+    if let PeerCommandKind::DeliverPeerMessage { request } = &peer.kind {
+        let denied = || Status::permission_denied("peer envelope is not signed by this peer");
+        let request = <v1::DeliverPeerMessageRequest as prost::Message>::decode(request.as_slice())
+            .map_err(|_| denied())?;
+        crate::remote::verify_peer_envelope_signature(sql, &actor.device, &request)
+            .map_err(|_| denied())?;
+    }
+    Ok(PreReplay::Settled)
 }
 
 /// Only on fresh execution (after a replay miss): the lease holder is this peer's dispatch.
@@ -428,6 +459,39 @@ pub fn fresh_peer(
             .get::<v1::Lease>(lease_id)
             .map(|lease| lease.holder_id.clone())
             .ok_or_else(|| Status::permission_denied("lease is not held by a peer dispatch"))?,
+        PeerCommandKind::DeliverPeerMessage { .. } => return Ok(()),
+        PeerCommandKind::RunRemoteCommand {
+            command_id,
+            dispatch_id,
+            dispatch_fence,
+        } => {
+            let denied =
+                |why: &str| Status::permission_denied(format!("remote command refused: {why}"));
+            let current = super::peer_lane::current_fence(sql, dispatch_id)
+                .map_err(|_| Status::internal("mesh admission query failed"))?;
+            match current {
+                Some((origin, _epoch, fence)) if origin == peer.env_id => {
+                    if fence != *dispatch_fence {
+                        return Err(denied("stale fence"));
+                    }
+                }
+                _ => return Err(denied("caller is not this dispatch's origin")),
+            }
+            let owner: Option<String> = sql
+                .query_row(
+                    "SELECT peer_env_id FROM remote_commands WHERE command_id = ?1",
+                    params![command_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_denied)?;
+            return match owner {
+                Some(owner) if owner != peer.env_id => {
+                    Err(denied("command id belongs to another origin"))
+                }
+                _ => Ok(()),
+            };
+        }
         PeerCommandKind::Unenforced => {
             return Err(Status::permission_denied(
                 "mesh condition is not enforced for this peer command",
@@ -1064,21 +1128,27 @@ mod tests {
     }
 
     #[test]
-    fn unenforced_conditions_fail_closed() {
+    fn every_peer_condition_is_enforced_once_its_handler_reproves_it() {
+        use PeerCondition as C;
+        for condition in [
+            C::EnvelopeOrigin,
+            C::DispatchOrigin,
+            C::DispatchPeer,
+            C::CommandOrigin,
+            C::RelayingDestinationProof,
+            C::RelayingGateway,
+            C::RelayingForDevice,
+            C::ForwardedDeviceProof,
+        ] {
+            assert!(
+                Verdict::Peer(condition).into_result().is_ok(),
+                "{condition:?}"
+            );
+        }
         assert!(
-            Verdict::Peer(PeerCondition::EnvelopeOrigin)
+            Verdict::AllowWithProof(Proof::GatewayReadProof)
                 .into_result()
-                .is_err()
-        );
-        assert!(
-            Verdict::Peer(PeerCondition::ForwardedDeviceProof)
-                .into_result()
-                .is_err()
-        );
-        assert!(
-            Verdict::AllowWithProof(Proof::ReadProof)
-                .into_result()
-                .is_err()
+                .is_ok()
         );
         assert_eq!(
             Verdict::Peer(PeerCondition::LeaseHolderIsPeerDispatch)

@@ -25,6 +25,12 @@ macro_rules! define_commands {
                 }
             }
 
+            /// The full gRPC path a `ForwardedCommandEnvelope.method` must carry for this command.
+            pub fn grpc_path(&self) -> String {
+                crate::client::grpc_path(self.method())
+                    .expect("every command is a generated unary RPC")
+            }
+
             /// `CommandMeta` for envelope commands; `None` for explicit recovery envelopes keyed by `idempotency_key`.
             pub fn meta(&self) -> Option<&v1::CommandMeta> {
                 match self {

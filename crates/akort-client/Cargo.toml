@@ -10,6 +10,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test doubles for other crates' tests (`ShutdownProbe`); not part of the public API.
+test-support = []
+
 [dependencies]
 akort-proto.workspace = true
 akort-mesh.workspace = true
@@ -25,11 +29,20 @@ uuid.workspace = true
 chrono.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
+rand.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+hyper.workspace = true
+http-body-util.workspace = true
+webpki-roots = "1"
 ed25519-dalek.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 
 [dev-dependencies]
 akort-daemon.workspace = true
+tokio-tungstenite.workspace = true
+rcgen.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
 

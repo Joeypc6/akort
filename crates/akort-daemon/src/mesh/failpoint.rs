@@ -21,6 +21,12 @@ pub enum Point {
     PairAfterStart,
     LaneProcessAfterSpawnBeforeGate,
     LaneProcessShimBeforeJoin,
+    PeerMessageAfterInbox,
+    StreamAfterLiveQueue,
+    RemoteCommandAfterExecClaim,
+    CancelAfterTombstoneDecode,
+    LaneProcessBeforeExitWait,
+    LaneProcessAfterExitCommit,
 }
 
 impl Point {
@@ -37,6 +43,12 @@ impl Point {
             Point::PairAfterStart => "pair.after_start",
             Point::LaneProcessAfterSpawnBeforeGate => "lane_process.after_spawn_before_gate",
             Point::LaneProcessShimBeforeJoin => "lane_process.shim_before_join",
+            Point::PeerMessageAfterInbox => "peer_message.after_inbox",
+            Point::StreamAfterLiveQueue => "stream.after_live_queue",
+            Point::RemoteCommandAfterExecClaim => "remote_command.after_exec_claim",
+            Point::CancelAfterTombstoneDecode => "dispatch.cancel_after_tombstone_decode",
+            Point::LaneProcessBeforeExitWait => "lane_process.before_exit_wait",
+            Point::LaneProcessAfterExitCommit => "lane_process.after_exit_commit",
         }
     }
 }
@@ -143,34 +155,6 @@ async fn park(tx: &watch::Sender<BarrierState>) {
 }
 
 /// `failpoint!(runtime, Point::X)?` inside a function returning `Result<_, DaemonError>`.
-#[macro_export]
-macro_rules! failpoint {
-    ($runtime:expr, $point:expr) => {{
-        #[cfg(any(test, feature = "mesh-test-hooks"))]
-        {
-            $runtime.failpoints().hit_blocking($point)
-        }
-        #[cfg(not(any(test, feature = "mesh-test-hooks")))]
-        {
-            Ok::<(), $crate::error::DaemonError>(())
-        }
-    }};
-}
-
-#[macro_export]
-macro_rules! failpoint_async {
-    ($runtime:expr, $point:expr) => {{
-        #[cfg(any(test, feature = "mesh-test-hooks"))]
-        {
-            $runtime.failpoints().hit($point).await
-        }
-        #[cfg(not(any(test, feature = "mesh-test-hooks")))]
-        {
-            Ok::<(), $crate::error::DaemonError>(())
-        }
-    }};
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

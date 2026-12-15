@@ -140,6 +140,31 @@ pub fn revocation_message(
     format!("akort-revocation-v1\n{environment_id}\n{device_id}\n{issued_at_ms}\n{nonce_b64}")
 }
 
+/// `ns = hex(SHA-256(env_pub))`.
+pub fn namespace_of(env_pub: &[u8; 32]) -> String {
+    sha256_hex(env_pub)
+}
+
+pub fn enroll_message_v2(
+    ns: &str,
+    operator_pub_b64: &str,
+    issued_at_ms: u64,
+    nonce_b64: &str,
+) -> String {
+    format!("akort-enroll-v2\n{ns}\n{operator_pub_b64}\n{issued_at_ms}\n{nonce_b64}")
+}
+
+/// Binds `ns`, so an envelope cannot be replayed into another namespace.
+pub fn revocation_message_v2(
+    ns: &str,
+    environment_id: &str,
+    device_id: &str,
+    issued_at_ms: u64,
+    nonce_b64: &str,
+) -> String {
+    format!("akort-revocation-v2\n{ns}\n{environment_id}\n{device_id}\n{issued_at_ms}\n{nonce_b64}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

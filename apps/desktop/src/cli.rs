@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use akort_client::BackendMode;
 use akort_gpui::session::VIEW_STEMS;
 
-pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://host:port] [--token-file <path>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
+pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://loopback:port|grpcs://host:port|coord+wss://relay/path] [--token-file <path>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]\n\ngrpcs:// and coord+wss:// reach a paired host only: they need the pins and device identity pairing stores, and fail closed without them.";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
@@ -217,6 +217,19 @@ mod tests {
     #[test]
     fn rejects_bad_input() {
         assert!(args(&["--backend", "http://x"]).is_err());
+        assert!(args(&["--backend", "grpc://mac-studio.tailnet:50051"]).is_err());
+        assert!(matches!(
+            args(&["--backend", "grpcs://mac-studio.tailnet:7443"])
+                .unwrap()
+                .backend,
+            BackendMode::GrpcTls { pins: None, .. }
+        ));
+        assert!(matches!(
+            args(&["--backend", "coord+wss://relay.example.org/v3/tunnel"])
+                .unwrap()
+                .backend,
+            BackendMode::Coord { peer: None, .. }
+        ));
         assert!(args(&["--backend", "unix://"]).is_err());
         assert!(args(&["--backend", "unix://@abstract"]).is_err());
         assert!(args(&["--mode", "guided"]).is_err());

@@ -14,6 +14,7 @@ use tonic::{Request, Response, Status};
 use crate::authz::{self, ActorKind, ReadScope};
 use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
 use crate::mesh::policy::{self, Rpc, Verdict};
+use crate::mesh::transport::MeshConnectInfo;
 use crate::mesh::{self, ConnCtx};
 use crate::state::{DaemonState, Entity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
@@ -27,7 +28,9 @@ pub struct AkortService {
     daemon: Arc<AkortDaemon>,
 }
 
-fn peer_transport<T>(request: &Request<T>) -> PeerTransport {
+/// Only for a request with no `ConnCtx`: listeners we serve insert one (TLS/Noise) or carry
+/// tonic's UDS/TCP connect info, so `InProcess` here means no socket at all.
+fn socket_transport<T>(request: &Request<T>) -> PeerTransport {
     #[cfg(unix)]
     if request
         .extensions()
@@ -45,16 +48,43 @@ fn peer_transport<T>(request: &Request<T>) -> PeerTransport {
 
 /// The transport-inserted `ConnCtx` extension, else one derived from the accepted socket (S1).
 pub(crate) fn conn_ctx<T>(request: &Request<T>) -> ConnCtx {
+    let extensions = request.extensions();
+    extensions
+        .get::<ConnCtx>()
+        .or_else(|| extensions.get::<MeshConnectInfo>().map(|info| &info.ctx))
+        .cloned()
+        .unwrap_or_else(|| ConnCtx::from_peer_transport(socket_transport(request)))
+}
+
+/// The caller's socket address, including TLS and Noise connections tonic's `remote_addr` misses.
+pub fn peer_addr<T>(request: &Request<T>) -> Option<std::net::SocketAddr> {
     request
         .extensions()
-        .get::<ConnCtx>()
-        .cloned()
-        .unwrap_or_else(|| ConnCtx::from_peer_transport(peer_transport(request)))
+        .get::<MeshConnectInfo>()
+        .and_then(|info| info.remote_addr)
+        .or_else(|| request.remote_addr())
+}
+
+/// Locality for credential checks, from the same `ConnCtx` policy sees: a TLS or Noise
+/// connection has no tonic `remote_addr`, so the raw socket must never decide it is local.
+fn ctx_transport(ctx: &ConnCtx) -> PeerTransport {
+    match ctx.transport {
+        mesh::Transport::Uds => PeerTransport::UnixSocket,
+        mesh::Transport::Loopback => PeerTransport::LoopbackTcp,
+        mesh::Transport::Tls
+        | mesh::Transport::MeshNoise
+        | mesh::Transport::CoordNoise
+        | mesh::Transport::Plaintext => PeerTransport::RemoteTcp,
+    }
 }
 
 impl AkortService {
     pub fn new(daemon: Arc<AkortDaemon>) -> Self {
         Self { daemon }
+    }
+
+    pub(crate) fn daemon(&self) -> &Arc<AkortDaemon> {
+        &self.daemon
     }
 
     async fn authenticate<T>(&self, request: &Request<T>) -> Result<Actor, Status> {
@@ -67,7 +97,7 @@ impl AkortService {
                 .get(name)
                 .and_then(|value| value.to_str().ok())
         };
-        let peer = peer_transport(request);
+        let peer = ctx_transport(&conn_ctx(request));
         self.daemon
             .authenticate_request(
                 header(ACTOR_HEADER),
@@ -716,7 +746,6 @@ service! {
         dispatch_branch(DispatchBranchRequest);
         handoff_mission(HandoffMissionRequest);
         prepare_transfer(PrepareTransferRequest);
-        deliver_peer_message(DeliverPeerMessageRequest);
         acquire_lease(AcquireLeaseRequest);
         release_lease(ReleaseLeaseRequest);
         cancel_wait(CancelWaitRequest);
@@ -776,6 +805,11 @@ service! {
             let (actor, verdict) = self.authorize(&request, Rpc::IssueReadChallenge).await?;
             let ctx = conn_ctx(&request);
             mesh::service::issue_read_challenge(&self.daemon, &actor, &ctx, verdict, request.into_inner()).await.map(Response::new)
+        }
+        async fn deliver_peer_message(&self, request: Request<v1::DeliverPeerMessageRequest>) -> Result<Response<v1::Receipt>, Status> {
+            let (actor, _) = self.authorize(&request, Rpc::DeliverPeerMessage).await?;
+            let ctx = conn_ctx(&request);
+            mesh::service::deliver_peer_message(&self.daemon, &actor, &ctx, request.into_inner()).await.map(Response::new)
         }
     }
 }
@@ -1206,6 +1240,65 @@ mod tests {
             );
         }
         request
+    }
+
+    /// A TLS connection carries the acceptor's `ConnCtx` and no tonic `remote_addr`; the owner
+    /// token must still be judged remote, never as an in-process local call.
+    #[tokio::test]
+    async fn an_owner_token_over_tls_is_never_local_and_denied_on_owner_only_rpcs() {
+        let dir = std::env::temp_dir().join(format!(
+            "akort-owner-tls-{}",
+            &uuid::Uuid::now_v7().simple().to_string()[..12]
+        ));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
+        let service = AkortService::new(daemon.clone());
+        let owner_over = |ctx: Option<ConnCtx>| {
+            let mut request = Request::new(());
+            if let Some(ctx) = ctx {
+                request.extensions_mut().insert(ctx);
+            }
+            request.metadata_mut().insert(
+                CREDENTIAL_HEADER,
+                MetadataValue::try_from(daemon.owner_session_token()).expect("metadata"),
+            );
+            request
+        };
+        let tls = ConnCtx {
+            locality: mesh::Locality::Remote,
+            transport: mesh::Transport::Tls,
+            binding: mesh::ChannelBinding::TlsExporter([3; 32]),
+            mesh_peer: None,
+            device_static: None,
+        };
+        let over_tls = owner_over(Some(tls));
+        assert!(over_tls.remote_addr().is_none(), "the gap the fix closes");
+        assert!(
+            service.authenticate(&over_tls).await.is_err(),
+            "an owner token over TLS is not a local owner"
+        );
+        for rpc in [
+            Rpc::CreatePairingOffer,
+            Rpc::SetCredentialShare,
+            Rpc::TransferCredentialOwner,
+            Rpc::ForceFenceDispatch,
+        ] {
+            assert!(
+                service.authorize(&over_tls, rpc).await.is_err(),
+                "{rpc:?} over TLS"
+            );
+        }
+        let local = owner_over(Some(ConnCtx::from_peer_transport(
+            PeerTransport::UnixSocket,
+        )));
+        assert!(
+            service
+                .authorize(&local, Rpc::CreatePairingOffer)
+                .await
+                .is_ok(),
+            "control: the same token over UDS is the owner"
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

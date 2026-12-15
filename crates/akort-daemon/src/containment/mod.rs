@@ -115,6 +115,8 @@ pub struct WorkerSandboxSpec {
     pub agent_id: String,
     pub worktree_path: PathBuf,
     pub allowed_ro_paths: Vec<PathBuf>,
+    /// Bound writable at the same path, before the read-only binds, so a read-only path nested inside stays read-only.
+    pub allowed_rw_paths: Vec<PathBuf>,
     pub agent_socket_dir: PathBuf,
     pub mcp_sock_path: Option<PathBuf>,
     pub agent_bearer_token: Option<Zeroizing<String>>,
@@ -124,6 +126,8 @@ pub struct WorkerSandboxSpec {
     pub env_allowlist: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
     pub allow_inherited_fds: Vec<u32>,
+    /// Argv run in front of the spawned program (S7 `__lane-shim`); the prefix execs the rest.
+    pub launcher_prefix: Vec<OsString>,
 }
 
 impl WorkerSandboxSpec {
@@ -136,6 +140,7 @@ impl WorkerSandboxSpec {
             agent_id: agent_id.into(),
             worktree_path: worktree_path.into(),
             allowed_ro_paths: Vec::new(),
+            allowed_rw_paths: Vec::new(),
             agent_socket_dir: agent_socket_dir.into(),
             mcp_sock_path: None,
             agent_bearer_token: None,
@@ -148,11 +153,17 @@ impl WorkerSandboxSpec {
                 .collect(),
             extra_env: BTreeMap::new(),
             allow_inherited_fds: Vec::new(),
+            launcher_prefix: Vec::new(),
         }
     }
 
     pub fn with_allowed_ro_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.allowed_ro_paths.push(path.into());
+        self
+    }
+
+    pub fn with_allowed_rw_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.allowed_rw_paths.push(path.into());
         self
     }
 
@@ -193,6 +204,14 @@ impl WorkerSandboxSpec {
 
     pub fn with_allow_inherited_fd(mut self, fd: u32) -> Self {
         self.allow_inherited_fds.push(fd);
+        self
+    }
+
+    pub fn with_launcher_prefix(
+        mut self,
+        prefix: impl IntoIterator<Item = impl Into<OsString>>,
+    ) -> Self {
+        self.launcher_prefix = prefix.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -391,6 +410,7 @@ fn is_unix_socket(_path: &Path) -> bool {
 struct ValidatedPaths {
     worktree: PathBuf,
     ro_paths: Vec<PathBuf>,
+    rw_paths: Vec<PathBuf>,
     mcp_sock_path: Option<PathBuf>,
     egress_sock_path: Option<PathBuf>,
     state_dir: PathBuf,
@@ -446,32 +466,44 @@ fn validate_spec(
         )?),
     };
 
-    let mut ro_paths = Vec::new();
-    for raw in policy
-        .extra_ro_paths
-        .iter()
-        .chain(spec.allowed_ro_paths.iter())
-    {
-        rejects_host_secret_exposure(raw, "allowed_ro_paths")?;
-        let canon = std::fs::canonicalize(raw).map_err(|error| {
-            ContainmentError::InvalidSpec(format!(
-                "allowed_ro_paths entry {} is invalid: {error}",
-                raw.display()
-            ))
-        })?;
-        rejects_host_secret_exposure(&canon, "allowed_ro_paths")?;
-        if !ro_paths.contains(&canon) {
-            ro_paths.push(canon);
-        }
-    }
+    let ro_paths = canonical_mount_paths(
+        policy
+            .extra_ro_paths
+            .iter()
+            .chain(spec.allowed_ro_paths.iter()),
+        "allowed_ro_paths",
+    )?;
+    let rw_paths = canonical_mount_paths(spec.allowed_rw_paths.iter(), "allowed_rw_paths")?;
 
     Ok(ValidatedPaths {
         worktree,
         ro_paths,
+        rw_paths,
         mcp_sock_path,
         egress_sock_path,
         state_dir,
     })
+}
+
+fn canonical_mount_paths<'a>(
+    raw_paths: impl Iterator<Item = &'a PathBuf>,
+    label: &str,
+) -> Result<Vec<PathBuf>, ContainmentError> {
+    let mut paths = Vec::new();
+    for raw in raw_paths {
+        rejects_host_secret_exposure(raw, label)?;
+        let canon = std::fs::canonicalize(raw).map_err(|error| {
+            ContainmentError::InvalidSpec(format!(
+                "{label} entry {} is invalid: {error}",
+                raw.display()
+            ))
+        })?;
+        rejects_host_secret_exposure(&canon, label)?;
+        if !paths.contains(&canon) {
+            paths.push(canon);
+        }
+    }
+    Ok(paths)
 }
 
 fn collect_sandbox_env(
@@ -736,6 +768,7 @@ fn os_ro_mounts() -> Vec<Mount> {
 #[cfg(target_os = "linux")]
 fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError> {
     let mut mounts = os_ro_mounts();
+    mounts.extend(paths.rw_paths.iter().cloned().map(Mount::Bind));
     mounts.extend(paths.ro_paths.iter().cloned().map(Mount::RoBind));
     mounts.push(Mount::Bind(paths.worktree.clone()));
     let sockets: Vec<&PathBuf> = [&paths.mcp_sock_path, &paths.egress_sock_path]
@@ -919,7 +952,7 @@ fn spawn_bwrap_contained(
     args.push(program.to_owned());
     args.extend(program_args.iter().cloned());
 
-    let mut cmd = Command::new(&policy.bwrap_binary);
+    let mut cmd = prefixed_command(&spec.launcher_prefix, policy.bwrap_binary.as_os_str());
     cmd.env_clear()
         .args(&args)
         .stdin(io.stdin)
@@ -938,7 +971,7 @@ fn spawn_uncontained(
     program_args: &[OsString],
     io: SpawnIo,
 ) -> Result<Child, ContainmentError> {
-    let mut cmd = Command::new(program);
+    let mut cmd = prefixed_command(&spec.launcher_prefix, program);
     cmd.env_clear()
         .envs(env)
         .current_dir(&paths.worktree)
@@ -946,8 +979,18 @@ fn spawn_uncontained(
         .stdin(io.stdin)
         .stdout(io.stdout)
         .stderr(io.stderr);
-    let _ = spec;
     Ok(cmd.spawn()?)
+}
+
+fn prefixed_command(prefix: &[OsString], program: &OsStr) -> Command {
+    match prefix.split_first() {
+        Some((launcher, rest)) => {
+            let mut cmd = Command::new(launcher);
+            cmd.args(rest).arg(program);
+            cmd
+        }
+        None => Command::new(program),
+    }
 }
 
 pub fn launch_contained(
@@ -1161,6 +1204,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn rw_paths_bind_writable_before_read_only_paths_and_never_over_state() {
+        let fx = Fixture::new();
+        let shared = fx.root.join("shared");
+        let nested_ro = shared.join("objects");
+        std::fs::create_dir_all(&nested_ro).expect("nested");
+        let spec = fx
+            .spec(&fx.worktree)
+            .with_allowed_ro_path(&nested_ro)
+            .with_allowed_rw_path(&shared);
+        let mounts = plan(&ContainmentPolicy::new(), &spec).expect("valid spec");
+        let rw = mounts
+            .iter()
+            .position(|mount| *mount == Mount::Bind(shared.clone()))
+            .expect("rw bind");
+        let ro = mounts
+            .iter()
+            .position(|mount| *mount == Mount::RoBind(nested_ro.clone()))
+            .expect("ro bind");
+        assert!(rw < ro, "a later rw bind would shadow the nested ro path");
+        assert_eq!(
+            WorkerSandboxSpec::new("a", &fx.worktree, &fx.sock_dir)
+                .allowed_rw_paths
+                .len(),
+            0
+        );
+
+        assert_invalid(&fx.spec(&fx.worktree).with_allowed_rw_path(&fx.state_dir));
+        assert_invalid(&fx.spec(&fx.worktree).with_allowed_rw_path(&fx.root));
+        assert_invalid(&fx.spec(&fx.worktree).with_allowed_rw_path("/etc"));
+        assert_invalid(
+            &fx.spec(&fx.worktree)
+                .with_allowed_rw_path(fx.root.join("absent")),
+        );
     }
 
     #[test]

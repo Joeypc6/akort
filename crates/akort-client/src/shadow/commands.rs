@@ -2376,17 +2376,28 @@ impl Shared {
     }
 
     pub(crate) fn revoke_device(&self, req: v1::RevokeDeviceRequest) -> R<v1::Receipt> {
-        self.command("revoke_device", &req, req.meta.as_ref(), |w, _| {
-            let device = w
-                .devices
-                .get_mut(&req.device_id)
-                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+        let mesh_paired = self.mesh.is_paired(&req.device_id);
+        let receipt = self.command("revoke_device", &req, req.meta.as_ref(), |w, _| {
+            let Some(device) = w.devices.get_mut(&req.device_id) else {
+                if mesh_paired {
+                    let r = rref("device", &req.device_id, 2, &w.env_id);
+                    w.emit(Change::Invalidated(r.clone()));
+                    return Ok(Committed::completed(r));
+                }
+                return Err(issue(v1::IssueCode::NotFound));
+            };
             device.revoked = true;
             bump(&mut device.r#ref);
             let r = device.r#ref.clone().unwrap_or_default();
             w.emit(Change::Invalidated(r.clone()));
             Ok(Committed::completed(r))
-        })
+        })?;
+        // A rejected command still returns Ok(receipt); only a Completed revoke drops the mesh cert.
+        let completed = receipt.phase == Some(v1::ReceiptPhase::Completed as i32);
+        if mesh_paired && completed {
+            self.mesh.revoke(&req.device_id);
+        }
+        Ok(receipt)
     }
 
     pub(crate) fn prepare_transfer(&self, req: v1::PrepareTransferRequest) -> R<v1::Receipt> {

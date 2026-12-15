@@ -59,7 +59,7 @@ http-body-util = "0.1"
 tower = "0.5"
 bytes = "1"
 zeroize = { version = "1.9", features = ["derive"] }
-snow = { version = "0.10.3", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom", "std"] }
+snow = { version = "0.10.3", default-features = false, features = ["default-resolver", "ring-accelerated", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom", "std"] }
 p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
 ed25519-dalek = { version = "2", features = ["zeroize"] }
 x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }

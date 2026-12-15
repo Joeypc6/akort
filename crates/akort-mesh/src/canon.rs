@@ -258,6 +258,137 @@ pub fn peer_envelope(f: &PeerEnvelopeFields<'_>) -> CanonicalMessage {
         .finish()
 }
 
+pub const BUNDLE_MANIFEST_LABEL: &str = "akort-bundle-manifest-v1";
+pub const EMPTY_DELTA_LABEL: &str = "akort-empty-delta-v1";
+pub const NO_CHANGE_RETURN_LABEL: &str = "akort-no-change-return-v1";
+pub const LANE_RETURN_LABEL: &str = "akort-lane-return-v1";
+
+/// A `v1::Ref` as signed inside bundle-wire messages; encoded sorted and count-prefixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ArtifactRef<'a> {
+    pub kind: &'a str,
+    pub id: &'a str,
+    pub revision: u64,
+    pub environment_id: &'a str,
+}
+
+impl Encoder {
+    fn artifact_refs(&mut self, refs: &[ArtifactRef<'_>]) -> &mut Self {
+        let mut sorted = refs.to_vec();
+        sorted.sort_unstable();
+        self.u64(sorted.len() as u64);
+        for r in sorted {
+            self.str(r.kind)
+                .str(r.id)
+                .u64(r.revision)
+                .str(r.environment_id);
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BundleManifestFields<'a> {
+    pub dispatch_id: &'a str,
+    pub repo_id: &'a str,
+    pub expected_prerequisites: &'a [&'a str],
+    pub advertised_ref: &'a str,
+    pub expected_tip_sha: &'a str,
+    pub bundle_sha256: &'a str,
+    pub owner_epoch: u64,
+    pub dispatch_fence: u64,
+}
+
+pub fn bundle_manifest(f: &BundleManifestFields<'_>) -> CanonicalMessage {
+    Encoder::new(BUNDLE_MANIFEST_LABEL)
+        .str(f.dispatch_id)
+        .str(f.repo_id)
+        .str_set(f.expected_prerequisites)
+        .str(f.advertised_ref)
+        .str(f.expected_tip_sha)
+        .str(f.bundle_sha256)
+        .u64(f.owner_epoch)
+        .u64(f.dispatch_fence)
+        .finish()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EmptyDeltaFields<'a> {
+    pub repo_id: &'a str,
+    pub base_sha: &'a str,
+    pub tip_sha: &'a str,
+    pub ref_name: &'a str,
+    pub dispatch_id: &'a str,
+    pub owner_epoch: u64,
+    pub dispatch_fence: u64,
+}
+
+pub fn empty_delta_notice(f: &EmptyDeltaFields<'_>) -> CanonicalMessage {
+    Encoder::new(EMPTY_DELTA_LABEL)
+        .str(f.repo_id)
+        .str(f.base_sha)
+        .str(f.tip_sha)
+        .str(f.ref_name)
+        .str(f.dispatch_id)
+        .u64(f.owner_epoch)
+        .u64(f.dispatch_fence)
+        .finish()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct NoChangeReturnFields<'a> {
+    pub dispatch_id: &'a str,
+    pub lane_id: &'a str,
+    pub repo_id: &'a str,
+    pub dispatched_sha: &'a str,
+    pub clean_tree_digest: &'a str,
+    pub test_artifact_refs: &'a [ArtifactRef<'a>],
+    pub owner_epoch: u64,
+    pub dispatch_fence: u64,
+}
+
+pub fn no_change_return(f: &NoChangeReturnFields<'_>) -> CanonicalMessage {
+    Encoder::new(NO_CHANGE_RETURN_LABEL)
+        .str(f.dispatch_id)
+        .str(f.lane_id)
+        .str(f.repo_id)
+        .str(f.dispatched_sha)
+        .str(f.clean_tree_digest)
+        .artifact_refs(f.test_artifact_refs)
+        .u64(f.owner_epoch)
+        .u64(f.dispatch_fence)
+        .finish()
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LaneReturnFields<'a> {
+    pub dispatch_id: &'a str,
+    pub lane_id: &'a str,
+    pub repo_id: &'a str,
+    pub owner_epoch: u64,
+    pub dispatch_fence: u64,
+    pub base_sha: &'a str,
+    pub dispatched_sha: &'a str,
+    pub result_head_sha: &'a str,
+    pub bundle_sha256: &'a str,
+    pub test_artifact_refs: &'a [ArtifactRef<'a>],
+}
+
+pub fn lane_return_attestation(f: &LaneReturnFields<'_>) -> CanonicalMessage {
+    Encoder::new(LANE_RETURN_LABEL)
+        .str(f.dispatch_id)
+        .str(f.lane_id)
+        .str(f.repo_id)
+        .u64(f.owner_epoch)
+        .u64(f.dispatch_fence)
+        .str(f.base_sha)
+        .str(f.dispatched_sha)
+        .str(f.result_head_sha)
+        .str(f.bundle_sha256)
+        .artifact_refs(f.test_artifact_refs)
+        .finish()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ForwardedCommandFields<'a> {
     pub device_id: &'a str,
@@ -331,6 +462,39 @@ pub fn h_cd(binding: DestinationBinding<'_>) -> [u8; 32] {
 pub fn interest_scope_digest(interests: &[&str]) -> [u8; 32] {
     Encoder::new(INTEREST_SCOPE_LABEL)
         .str_set(interests)
+        .finish()
+        .sha256()
+}
+
+pub const SUBSCRIBE_SCOPE_LABEL: &str = "akort-subscribe-scope-v1";
+
+/// Every field of a `SubscribeRequest` that defines what may be read (collection, filter, full target).
+/// `owner_epoch` is excluded: it fences writes, not read scope.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SubscribeScope<'a> {
+    pub collection: &'a str,
+    pub filter: &'a str,
+    pub environment_id: &'a str,
+    pub project_id: Option<&'a str>,
+    pub mission_id: Option<&'a str>,
+    pub node_id: Option<&'a str>,
+    pub thread_id: Option<&'a str>,
+    pub turn_id: Option<&'a str>,
+    pub entity_id: Option<&'a str>,
+}
+
+/// The one scope digest for subscribe proofs and cache read grants; client and daemon both call this.
+pub fn subscribe_scope_digest(scope: &SubscribeScope<'_>) -> [u8; 32] {
+    Encoder::new(SUBSCRIBE_SCOPE_LABEL)
+        .str(scope.collection)
+        .str(scope.filter)
+        .str(scope.environment_id)
+        .opt_str(scope.project_id)
+        .opt_str(scope.mission_id)
+        .opt_str(scope.node_id)
+        .opt_str(scope.thread_id)
+        .opt_str(scope.turn_id)
+        .opt_str(scope.entity_id)
         .finish()
         .sha256()
 }
@@ -856,6 +1020,195 @@ mod tests {
 
     fn key() -> SigningKey {
         SigningKey::from_bytes(&[7u8; 32])
+    }
+
+    #[test]
+    fn bundle_wire_encoders_bind_every_field_and_sort_sets() {
+        let refs = [
+            ArtifactRef {
+                kind: "log",
+                id: "b",
+                revision: 1,
+                environment_id: "e",
+            },
+            ArtifactRef {
+                kind: "log",
+                id: "a",
+                revision: 1,
+                environment_id: "e",
+            },
+        ];
+        let reversed = [refs[1], refs[0]];
+        let base = LaneReturnFields {
+            dispatch_id: "d",
+            lane_id: "l",
+            repo_id: "r",
+            owner_epoch: 1,
+            dispatch_fence: 2,
+            base_sha: "b0",
+            dispatched_sha: "d0",
+            result_head_sha: "h0",
+            bundle_sha256: "s0",
+            test_artifact_refs: &refs,
+        };
+        let m = lane_return_attestation(&base);
+        assert_eq!(
+            m,
+            lane_return_attestation(&LaneReturnFields {
+                test_artifact_refs: &reversed,
+                ..base
+            })
+        );
+        for changed in [
+            LaneReturnFields {
+                dispatch_fence: 3,
+                ..base
+            },
+            LaneReturnFields {
+                owner_epoch: 2,
+                ..base
+            },
+            LaneReturnFields {
+                result_head_sha: "h1",
+                ..base
+            },
+            LaneReturnFields {
+                test_artifact_refs: &refs[..1],
+                ..base
+            },
+        ] {
+            assert_ne!(lane_return_attestation(&changed), m);
+        }
+        let prereqs = ["b", "a"];
+        let manifest = BundleManifestFields {
+            dispatch_id: "d",
+            repo_id: "r",
+            expected_prerequisites: &prereqs,
+            advertised_ref: "refs/x",
+            expected_tip_sha: "t",
+            bundle_sha256: "s",
+            owner_epoch: 1,
+            dispatch_fence: 1,
+        };
+        assert_eq!(
+            bundle_manifest(&manifest),
+            bundle_manifest(&BundleManifestFields {
+                expected_prerequisites: &["a", "b"],
+                ..manifest
+            })
+        );
+        assert_ne!(
+            bundle_manifest(&manifest),
+            bundle_manifest(&BundleManifestFields {
+                dispatch_fence: 2,
+                ..manifest
+            })
+        );
+        let empty = EmptyDeltaFields {
+            repo_id: "r",
+            base_sha: "b",
+            tip_sha: "b",
+            ref_name: "refs/x",
+            dispatch_id: "d",
+            owner_epoch: 1,
+            dispatch_fence: 1,
+        };
+        assert_ne!(
+            empty_delta_notice(&empty),
+            empty_delta_notice(&EmptyDeltaFields {
+                tip_sha: "c",
+                ..empty
+            })
+        );
+        let no_change = NoChangeReturnFields {
+            dispatch_id: "d",
+            lane_id: "l",
+            repo_id: "r",
+            dispatched_sha: "d0",
+            clean_tree_digest: "c",
+            test_artifact_refs: &refs,
+            owner_epoch: 1,
+            dispatch_fence: 1,
+        };
+        assert_ne!(
+            no_change_return(&no_change),
+            no_change_return(&NoChangeReturnFields {
+                clean_tree_digest: "x",
+                ..no_change
+            })
+        );
+        let k = key();
+        let sig = sign(&k, &m);
+        assert!(verify(k.verifying_key().as_bytes(), &m, &sig).is_ok());
+        assert!(
+            verify(
+                k.verifying_key().as_bytes(),
+                &lane_return_attestation(&LaneReturnFields {
+                    dispatch_fence: 9,
+                    ..base
+                }),
+                &sig
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn subscribe_scope_digest_binds_every_scope_field() {
+        let base = SubscribeScope {
+            collection: "threads",
+            filter: "",
+            environment_id: "env-a",
+            mission_id: Some("m1"),
+            ..Default::default()
+        };
+        let d = subscribe_scope_digest(&base);
+        let widened = [
+            SubscribeScope {
+                collection: "missions",
+                ..base
+            },
+            SubscribeScope {
+                filter: "x",
+                ..base
+            },
+            SubscribeScope {
+                environment_id: "env-b",
+                ..base
+            },
+            SubscribeScope {
+                mission_id: None,
+                ..base
+            },
+            SubscribeScope {
+                mission_id: Some(""),
+                ..base
+            },
+            SubscribeScope {
+                node_id: Some("n"),
+                ..base
+            },
+            SubscribeScope {
+                thread_id: Some("t"),
+                ..base
+            },
+            SubscribeScope {
+                turn_id: Some("u"),
+                ..base
+            },
+            SubscribeScope {
+                entity_id: Some("e"),
+                ..base
+            },
+            SubscribeScope {
+                project_id: Some("p"),
+                ..base
+            },
+        ];
+        for scope in widened {
+            assert_ne!(subscribe_scope_digest(&scope), d, "{scope:?}");
+        }
+        assert_eq!(subscribe_scope_digest(&base), d);
     }
 
     fn pk() -> [u8; 32] {

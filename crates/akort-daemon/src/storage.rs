@@ -50,6 +50,8 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/0007_usage_and_roi_telemetry.sql"),
     ),
     (9, include_str!("../migrations/0009_mesh_runtime.sql")),
+    (10, include_str!("../migrations/0010_credential_fences.sql")),
+    (11, include_str!("../migrations/0011_peer_lane.sql")),
 ];
 
 #[derive(Debug, Clone)]

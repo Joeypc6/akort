@@ -23,7 +23,7 @@ use tokio_stream::wrappers::ReceiverStream;
 pub use faults::ScenarioInput;
 
 use self::world::{Session, StoredReceipt, World};
-use crate::client::{AkortClient, Inbound, Rpc, for_each_unary_rpc};
+use crate::client::{AkortClient, Inbound, PairingInput, RemoteRoute, Rpc, for_each_unary_rpc};
 use crate::v1::client_frame::Frame as ClientFrameKind;
 use crate::v1::event::Change;
 use crate::{ClientError, staging, v1};
@@ -64,6 +64,7 @@ fn current_caller_device_id() -> String {
 
 pub(crate) struct Shared {
     pub(crate) world: Mutex<World>,
+    pub(crate) mesh: mesh::MeshHost,
 }
 
 /// Validated command context handed to a handler under the single simulated writer.
@@ -145,6 +146,7 @@ impl ShadowBackend {
         atlas::seed(&mut world);
         let shared = Arc::new(Shared {
             world: Mutex::new(world),
+            mesh: mesh::MeshHost::new(),
         });
         (
             Self {
@@ -276,6 +278,7 @@ impl ShadowControls {
                 )),
                 origin_environment_id: handoff.source_environment_id.clone(),
                 message_id: format!("transfer:{handoff_id}"),
+                payload_sha256: Vec::new(),
                 receipt: Some(v1::Receipt {
                     client_request_id: format!("transfer:{handoff_id}"),
                     target: Some(v1::Target {
@@ -526,6 +529,45 @@ macro_rules! impl_shadow_client {
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound> {
                 let shared = self.shared.clone();
                 Box::pin(async move { Ok(shared.open_session(outbound)) })
+            }
+
+            fn create_pairing_offer(
+                &self,
+                request: v1::CreatePairingOfferRequest,
+            ) -> Rpc<v1::CreatePairingOfferResponse> {
+                let shared = self.shared.clone();
+                Box::pin(async move { shared.create_pairing_offer(request) })
+            }
+
+            fn pair_with_offer(&self, offer: PairingInput) -> Rpc<v1::PairingResult> {
+                let pending = self.pair_start(offer);
+                Box::pin(async move { {
+                    let mut pending = pending?;
+                    pending.finish().await
+                } })
+            }
+
+            fn get_host_pins(&self, request: v1::GetHostPinsRequest) -> Rpc<v1::GetHostPinsResponse> {
+                let shared = self.shared.clone();
+                Box::pin(async move { shared.get_host_pins(request) })
+            }
+
+            fn forward_signed_command(&self, envelope: v1::ForwardedCommandEnvelope) -> Rpc<v1::Receipt> {
+                let shared = self.shared.clone();
+                Box::pin(async move { shared.forward_signed_command(envelope) })
+            }
+
+            fn issue_read_challenge(
+                &self,
+                request: v1::IssueReadChallengeRequest,
+            ) -> Rpc<v1::IssueReadChallengeResponse> {
+                let shared = self.shared.clone();
+                Box::pin(async move { shared.issue_read_challenge(request) })
+            }
+
+            fn set_remote_route(&self, route: RemoteRoute) -> Rpc<()> {
+                let shared = self.shared.clone();
+                Box::pin(async move { shared.set_remote_route(route) })
             }
         }
     };

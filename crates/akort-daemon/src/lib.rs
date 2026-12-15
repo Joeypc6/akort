@@ -37,6 +37,14 @@ pub use state::DaemonState;
 pub type Io<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
+    router_with(tonic::transport::Server::builder(), daemon)
+}
+
+/// [`router`] on a configured server builder (e.g. the mesh h2 keepalive).
+pub fn router_with(
+    mut builder: tonic::transport::Server,
+    daemon: Arc<AkortDaemon>,
+) -> tonic::transport::server::Router {
     use v1::environment_service_server::EnvironmentServiceServer;
     use v1::event_stream_service_server::EventStreamServiceServer;
     use v1::mission_service_server::MissionServiceServer;
@@ -48,7 +56,7 @@ pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
 
     let service = Arc::new(server::AkortService::new(daemon));
     let mesh = mesh_router(service.clone());
-    tonic::transport::Server::builder()
+    builder
         .add_service(MissionServiceServer::from_arc(service.clone()))
         .add_service(TreeServiceServer::from_arc(service.clone()))
         .add_service(PlanServiceServer::from_arc(service.clone()))

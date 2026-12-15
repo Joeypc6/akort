@@ -40,6 +40,9 @@ pub struct DaemonConfig {
     pub allow_insecure_plaintext_remote: bool,
     pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     pub mesh_clock: Arc<dyn mesh::BootClock>,
+    pub credentials: mesh::credentials::CredentialConfig,
+    /// Pattern A work dirs (quarantine, WIP, mirrors); must sit outside `state_dir`.
+    pub mesh_work_root: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -60,6 +63,8 @@ impl DaemonConfig {
             allow_insecure_plaintext_remote: false,
             agent_runner: None,
             mesh_clock: Arc::new(mesh::clock::SystemBootClock),
+            credentials: Default::default(),
+            mesh_work_root: None,
         }
     }
 
@@ -113,6 +118,16 @@ impl DaemonConfig {
 
     pub fn with_mesh_clock(mut self, clock: Arc<dyn mesh::BootClock>) -> Self {
         self.mesh_clock = clock;
+        self
+    }
+
+    pub fn with_credentials(mut self, credentials: mesh::credentials::CredentialConfig) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    pub fn with_mesh_work_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.mesh_work_root = Some(root.into());
         self
     }
 
@@ -479,6 +494,7 @@ commands! {
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
     DispatchBranchRequest => mesh::service::dispatch_branch;
+    RunRemoteCommandRequest => mesh::remote_command::reserve_exec;
     HandoffMissionRequest => remote::handoff_mission;
     PrepareTransferRequest => remote::prepare_transfer;
     DeliverPeerMessageRequest => remote::deliver_peer_message;
@@ -534,6 +550,22 @@ pub struct AkortDaemon {
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
     mesh: mesh::MeshRuntime,
+    mesh_work_root: Option<PathBuf>,
+}
+
+/// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
+fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
+    std::fs::create_dir_all(root)?;
+    let root = std::fs::canonicalize(root)?;
+    let state = std::fs::canonicalize(state_dir)?;
+    if root.starts_with(&state) || state.starts_with(&root) {
+        return Err(DaemonError::Containment(format!(
+            "mesh work root {} overlaps the state dir {}",
+            root.display(),
+            state.display()
+        )));
+    }
+    Ok(root)
 }
 
 pub fn credential_digest(device_id: &str, credential: &str) -> String {
@@ -570,15 +602,23 @@ fn acquire_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
         opts.mode(0o600);
     }
     let file = opts.open(&lock_path)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return Err(DaemonError::Invalid(format!(
-                "state directory {} is already locked by another akortd instance",
-                state_dir.display()
-            )));
+    // A child forked by another thread briefly shares our previous lock fd until its exec,
+    // so a just-released flock can read as held; absorb that window before blaming a live akortd.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(DaemonError::Invalid(format!(
+                    "state directory {} is already locked by another akortd instance",
+                    state_dir.display()
+                )));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
     }
     #[cfg(unix)]
     {
@@ -648,6 +688,14 @@ impl AkortDaemon {
         } else {
             None
         };
+        let mesh_work_root = config
+            .mesh_work_root
+            .as_deref()
+            .map(|root| check_mesh_work_root(&state_dir, root))
+            .transpose()?;
+        let (boot_state_dir, boot_work_root) = (state_dir.clone(), mesh_work_root.clone());
+        mesh::host_keys::load_or_create_and_install(&state_dir, &mesh)?;
+        mesh::credentials::install_at_boot(&state_dir, &mesh, &config.credentials)?;
         let store = Store::open(
             OpenOptions {
                 state_dir: &state_dir,
@@ -664,6 +712,9 @@ impl AkortDaemon {
                         plan_engine::backfill_outbox_targets(tx)?;
                         remote::backfill_reservations(tx)?;
                         let report = mesh::boot_reconcile(tx, &mesh_boot)?;
+                        mesh::host_keys::converge_rotation(tx, &mesh_boot)?;
+                        mesh::credentials::settle_interrupted_refreshes(tx)?;
+                        mesh::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())?;
                         tracing::info!(device_grants = report.device_grants, reserved_promotions = ?report.reserved_promotions, "mesh boot reconcile");
                         if allow_uncontained {
                             storage::set_meta(
@@ -716,6 +767,7 @@ impl AkortDaemon {
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
             mesh,
+            mesh_work_root,
         }))
     }
 
@@ -729,6 +781,15 @@ impl AkortDaemon {
 
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// Pattern A work dirs; dispatch refuses with `Containment` when akortd has no `--mesh-work-root`.
+    pub fn mesh_work_root(&self) -> Result<&Path, DaemonError> {
+        self.mesh_work_root.as_deref().ok_or_else(|| {
+            DaemonError::Containment(
+                "mesh lanes need a work root: start akortd with --mesh-work-root".into(),
+            )
+        })
     }
 
     pub fn trusted_local_device(&self) -> Option<&str> {
@@ -1292,6 +1353,9 @@ impl AkortDaemon {
     pub fn shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         self.outbox_notify.notify_waiters();
+        if let Some(credentials) = self.mesh.credentials() {
+            credentials.drain();
+        }
         self.store.shutdown();
         self.state_lock.lock().take();
     }

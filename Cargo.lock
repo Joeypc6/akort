@@ -161,20 +161,29 @@ dependencies = [
  "akort-daemon",
  "akort-mesh",
  "akort-proto",
+ "base64 0.22.1",
  "chrono",
  "ed25519-dalek",
+ "futures-util",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "parking_lot",
  "prost",
  "prost-types",
+ "rand 0.9.5",
+ "rcgen",
  "rustls",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
+ "tokio-tungstenite",
  "tonic",
  "tower",
  "uuid",
+ "webpki-roots 1.0.12",
  "zeroize",
 ]
 
@@ -182,6 +191,7 @@ dependencies = [
 name = "akort-daemon"
 version = "0.1.0"
 dependencies = [
+ "akort-client",
  "akort-mesh",
  "akort-proto",
  "axum",
@@ -206,6 +216,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "snow",
  "subtle",
  "thiserror 2.0.21",
  "tokio",
@@ -216,6 +227,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots 1.0.12",
  "x25519-dalek",
  "zeroize",
 ]
@@ -255,6 +267,7 @@ dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
  "ed25519-dalek",
+ "futures-util",
  "hex",
  "hkdf 0.13.0",
  "hmac 0.13.0",
@@ -263,6 +276,8 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-webpki",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "snow",
  "subtle",
@@ -279,6 +294,7 @@ name = "akort-mobile-ffi"
 version = "0.1.0"
 dependencies = [
  "akort-client",
+ "akort-mesh",
  "chrono",
  "parking_lot",
  "prost-types",
@@ -288,6 +304,7 @@ dependencies = [
  "tokio",
  "uniffi",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

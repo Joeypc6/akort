@@ -111,6 +111,12 @@ pub fn configure(cfg: &mut web::ServiceConfig, config: &Config) {
             .route("/{environment_id}", web::get().to(revocation::list)),
     )
     .service(
+        web::scope("/v2/ns/{ns}")
+            .route("/signers", web::post().to(revocation::enroll_v2))
+            .route("/revocations", web::post().to(revocation::post_v2))
+            .route("/revocations", web::get().to(revocation::list_v2)),
+    )
+    .service(
         web::scope("/v1/admin")
             .wrap(portal_cors(
                 origins,
@@ -191,6 +197,9 @@ mod tests {
             ("POST", "/v1/wakeups"),
             ("POST", "/v1/revocations"),
             ("GET", "/v1/revocations/env"),
+            ("POST", "/v2/ns/ns/signers"),
+            ("POST", "/v2/ns/ns/revocations"),
+            ("GET", "/v2/ns/ns/revocations"),
             ("GET", "/v1/admin/overview"),
             ("GET", "/v1/admin/environments"),
             ("PUT", "/v1/admin/wake-policy"),

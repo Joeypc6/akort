@@ -1,10 +1,233 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use akort_mesh::canon::{self, DestinationBinding};
 use prost::Message;
+use rand::RngCore;
 
+use crate::ClientError;
+use crate::mesh::{ChannelBinding, DeviceKeys, sign_read_proof};
 use crate::v1;
 use crate::v1::client_frame::Frame as ClientFrameKind;
 use crate::v1::server_frame::Frame as ServerFrameKind;
+
+/// Lifetime of a subscribe proof; the destination challenge outlives it by design.
+pub const READ_PROOF_TTL_MS: u64 = 60_000;
+const READ_NONCE_LEN: std::ops::RangeInclusive<usize> = 16..=64;
+
+/// What a device signs with: its keys, identity, and the environment its connection terminates at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceSigner {
+    keys: Arc<DeviceKeys>,
+    device_id: String,
+    principal_id: String,
+    home_env_id: String,
+    label: String,
+}
+
+/// `SHA-256` over every `SubscribeRequest` field except its proofs (the `request_sha256` both proofs sign).
+pub fn subscribe_request_digest(request: &v1::SubscribeRequest) -> [u8; 32] {
+    let target = request.target.as_ref().map(|t| canon::TargetFields {
+        environment_id: &t.environment_id,
+        project_id: t.project_id.as_deref(),
+        mission_id: t.mission_id.as_deref(),
+        node_id: t.node_id.as_deref(),
+        thread_id: t.thread_id.as_deref(),
+        turn_id: t.turn_id.as_deref(),
+        entity_id: t.entity_id.as_deref(),
+        owner_epoch: t.owner_epoch,
+    });
+    canon::subscribe_request_sha256(&canon::SubscribeRequestFields {
+        interest_id: &request.interest_id,
+        generation: request.generation,
+        target,
+        collection: &request.collection,
+        filter: &request.filter,
+        after_cursor: request.after_cursor,
+        stream_epoch: request.stream_epoch.as_deref(),
+    })
+}
+
+/// The proof's scope digest over the subscribe's collection, filter and target, exactly as the daemon recomputes it.
+pub fn subscribe_scope_digest(request: &v1::SubscribeRequest) -> [u8; 32] {
+    let target = request.target.as_ref();
+    let opt = |field: fn(&v1::Target) -> &Option<String>| target.and_then(|t| field(t).as_deref());
+    canon::subscribe_scope_digest(&canon::SubscribeScope {
+        collection: &request.collection,
+        filter: &request.filter,
+        environment_id: target.map_or("", |t| t.environment_id.as_str()),
+        project_id: opt(|t| &t.project_id),
+        mission_id: opt(|t| &t.mission_id),
+        node_id: opt(|t| &t.node_id),
+        thread_id: opt(|t| &t.thread_id),
+        turn_id: opt(|t| &t.turn_id),
+        entity_id: opt(|t| &t.entity_id),
+    })
+}
+
+impl DeviceSigner {
+    pub fn new(
+        keys: Arc<DeviceKeys>,
+        device_id: impl Into<String>,
+        principal_id: impl Into<String>,
+        home_env_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            keys,
+            device_id: device_id.into(),
+            principal_id: principal_id.into(),
+            home_env_id: home_env_id.into(),
+            label: String::new(),
+        }
+    }
+
+    /// The human label (hostname/platform) the origin lists this device under for revocation.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn keys(&self) -> &DeviceKeys {
+        &self.keys
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn principal_id(&self) -> &str {
+        &self.principal_id
+    }
+
+    /// The destination environment when the subscribe targets a peer reached through this connection.
+    pub fn remote_destination<'a>(&self, request: &'a v1::SubscribeRequest) -> Option<&'a str> {
+        let env = request.target.as_ref()?.environment_id.as_str();
+        (!env.is_empty() && env != self.home_env_id).then_some(env)
+    }
+
+    /// Signs both S5 proofs for one (re)subscribe: `read_proof` for the destination `challenge` (`h_cd`)
+    /// and `gateway_read_proof` for the connection's current `binding` (`h_cg`). Nothing is cached, so a
+    /// reconnect's new binding can never meet a proof signed before it; `request` is untouched on error.
+    pub fn prove_subscribe(
+        &self,
+        request: &mut v1::SubscribeRequest,
+        challenge: &v1::ReadChallenge,
+        binding: ChannelBinding,
+        now_ms: u64,
+    ) -> Result<(), ClientError> {
+        let destination = self
+            .remote_destination(request)
+            .ok_or_else(|| {
+                ClientError::InvalidArgument(
+                    "subscribe targets the connected environment; it takes no read proof".into(),
+                )
+            })?
+            .to_owned();
+        self.check_challenge(challenge, &destination, now_ms)?;
+        let destination_hash = canon::h_cd(DestinationBinding::DestChallenge(&challenge.nonce));
+        let mut gateway_nonce = [0u8; 32];
+        rand::rng().fill_bytes(&mut gateway_nonce);
+        let read_proof = self.sign_subscribe(
+            request,
+            &destination,
+            &challenge.nonce,
+            &destination_hash,
+            now_ms,
+        )?;
+        let gateway_read_proof = self.sign_subscribe(
+            request,
+            &destination,
+            &gateway_nonce,
+            &binding.gateway_hash(),
+            now_ms,
+        )?;
+        request.read_proof = Some(read_proof);
+        request.gateway_read_proof = Some(gateway_read_proof);
+        Ok(())
+    }
+
+    /// The one `read_proof` a paired device sends its own host on every (re)subscribe, bound to the
+    /// connection it subscribes on: `h_cg(TlsExporter)` on direct TLS (this host terminates it), or
+    /// `h_cd(Noise h)` over a Mode 2 session. Its fresh nonce is consumed once by the host.
+    pub fn prove_home_subscribe(
+        &self,
+        request: &mut v1::SubscribeRequest,
+        binding: ChannelBinding,
+        now_ms: u64,
+    ) -> Result<(), ClientError> {
+        if self.remote_destination(request).is_some() {
+            return Err(ClientError::InvalidArgument(
+                "a peer subscribe takes the dual gateway and destination proofs".into(),
+            ));
+        }
+        let channel_binding_hash = match binding {
+            ChannelBinding::TlsExporter(_) => binding.gateway_hash(),
+            ChannelBinding::Noise(hash) => canon::h_cd(DestinationBinding::NoiseHandshake(&hash)),
+        };
+        let mut nonce = [0u8; 32];
+        rand::rng().fill_bytes(&mut nonce);
+        let home = self.home_env_id.clone();
+        let read_proof =
+            self.sign_subscribe(request, &home, &nonce, &channel_binding_hash, now_ms)?;
+        request.read_proof = Some(read_proof);
+        request.gateway_read_proof = None;
+        Ok(())
+    }
+
+    fn sign_subscribe(
+        &self,
+        request: &v1::SubscribeRequest,
+        destination: &str,
+        nonce: &[u8],
+        channel_binding_hash: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<v1::DeviceReadProof, ClientError> {
+        Ok(sign_read_proof(
+            &self.keys,
+            &canon::DeviceReadProofFields {
+                device_id: &self.device_id,
+                principal_id: &self.principal_id,
+                destination_env_id: destination,
+                method: canon::SYNC_EVENTS_METHOD,
+                request_sha256: &subscribe_request_digest(request),
+                subscription_id: Some(&request.interest_id),
+                interest_scope_digest: &subscribe_scope_digest(request),
+                channel_binding_hash,
+                read_nonce: nonce,
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + READ_PROOF_TTL_MS,
+            },
+            now_ms,
+        )?)
+    }
+
+    fn check_challenge(
+        &self,
+        challenge: &v1::ReadChallenge,
+        destination: &str,
+        now_ms: u64,
+    ) -> Result<(), ClientError> {
+        let live = challenge
+            .expires_at
+            .as_ref()
+            .and_then(|ts| canon::timestamp_ms(ts).ok())
+            .is_some_and(|expires| expires > now_ms);
+        if challenge.device_id != self.device_id
+            || challenge.destination_env_id != destination
+            || !READ_NONCE_LEN.contains(&challenge.nonce.len())
+            || !live
+        {
+            return Err(ClientError::Unauthorized(
+                "read challenge is not for this device and destination, or has expired".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Default per-interest byte budget for deltas buffered while a snapshot loads.
 pub const DEFAULT_BUFFER_BUDGET: usize = 4 * 1024 * 1024;
@@ -481,5 +704,189 @@ impl InterestTable {
                 generation,
             })),
         })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Re-derives a proof's canonical message from its own fields and verifies the device signature.
+    pub(crate) fn verify_proof(proof: &v1::DeviceReadProof, keys: &DeviceKeys) -> bool {
+        let digest = |bytes: &[u8]| <[u8; 32]>::try_from(bytes).unwrap();
+        let (request, scope, binding) = (
+            digest(&proof.request_sha256),
+            digest(&proof.interest_scope_digest),
+            digest(&proof.channel_binding_hash),
+        );
+        let message = canon::device_read_proof(&canon::DeviceReadProofFields {
+            device_id: &proof.device_id,
+            principal_id: &proof.principal_id,
+            destination_env_id: &proof.destination_env_id,
+            method: &proof.method,
+            request_sha256: &request,
+            subscription_id: proof.subscription_id.as_deref(),
+            interest_scope_digest: &scope,
+            channel_binding_hash: &binding,
+            read_nonce: &proof.read_nonce,
+            issued_at_ms: canon::timestamp_ms(proof.issued_at.as_ref().unwrap()).unwrap(),
+            expires_at_ms: canon::timestamp_ms(proof.expires_at.as_ref().unwrap()).unwrap(),
+        });
+        canon::verify(&keys.ed25519_public(), &message, &proof.device_ed25519_sig).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::verify_proof;
+    use super::*;
+
+    const NOW: u64 = 5_000_000;
+
+    fn signer() -> (DeviceSigner, Arc<DeviceKeys>) {
+        let keys = Arc::new(DeviceKeys::generate().unwrap());
+        (
+            DeviceSigner::new(keys.clone(), "phone", "owner", "env-gateway"),
+            keys,
+        )
+    }
+
+    fn request(env: &str) -> v1::SubscribeRequest {
+        v1::SubscribeRequest {
+            interest_id: "environment".into(),
+            generation: 3,
+            target: Some(v1::Target {
+                environment_id: env.into(),
+                ..Default::default()
+            }),
+            collection: "missions".into(),
+            filter: String::new(),
+            after_cursor: Some(9),
+            stream_epoch: Some("epoch-1".into()),
+            read_proof: None,
+            gateway_read_proof: None,
+        }
+    }
+
+    fn challenge(device: &str, env: &str, nonce: u8) -> v1::ReadChallenge {
+        v1::ReadChallenge {
+            nonce: vec![nonce; 32],
+            device_id: device.into(),
+            destination_env_id: env.into(),
+            expires_at: canon::timestamp_from_ms(NOW + 120_000).ok(),
+        }
+    }
+
+    #[test]
+    fn remote_subscribe_gets_a_destination_proof_and_a_gateway_proof() {
+        let (signer, keys) = signer();
+        let mut req = request("env-peer");
+        let binding = ChannelBinding::TlsExporter([7; 32]);
+        signer
+            .prove_subscribe(&mut req, &challenge("phone", "env-peer", 1), binding, NOW)
+            .unwrap();
+        let (dest, gateway) = (
+            req.read_proof.as_ref().unwrap(),
+            req.gateway_read_proof.as_ref().unwrap(),
+        );
+        assert!(verify_proof(dest, &keys) && verify_proof(gateway, &keys));
+        assert_eq!(
+            dest.channel_binding_hash,
+            canon::h_cd(DestinationBinding::DestChallenge(&[1; 32]))
+        );
+        assert_eq!(dest.read_nonce, vec![1; 32]);
+        assert_eq!(gateway.channel_binding_hash, binding.gateway_hash());
+        assert_ne!(gateway.read_nonce, dest.read_nonce);
+        for proof in [dest, gateway] {
+            assert_eq!(proof.destination_env_id, "env-peer");
+            assert_eq!(proof.method, canon::SYNC_EVENTS_METHOD);
+            assert_eq!(proof.request_sha256, subscribe_request_digest(&req));
+            assert_eq!(proof.subscription_id.as_deref(), Some("environment"));
+            assert_eq!(proof.interest_scope_digest, subscribe_scope_digest(&req));
+        }
+    }
+
+    #[test]
+    fn scope_digest_changes_with_target_or_filter() {
+        let base = request("env-peer");
+        let digest = subscribe_scope_digest(&base);
+        let mut other_env = base.clone();
+        other_env.target.as_mut().unwrap().environment_id = "env-other".into();
+        let mut narrowed = base.clone();
+        narrowed.target.as_mut().unwrap().mission_id = Some("m-1".into());
+        let mut filtered = base.clone();
+        filtered.filter = "state:running".into();
+        let mut collection = base.clone();
+        collection.collection = "agents".into();
+        for changed in [other_env, narrowed, filtered, collection] {
+            assert_ne!(subscribe_scope_digest(&changed), digest);
+        }
+        let mut cursor_only = base.clone();
+        cursor_only.after_cursor = Some(10);
+        assert_eq!(subscribe_scope_digest(&cursor_only), digest);
+    }
+
+    #[test]
+    fn a_new_binding_or_request_never_reuses_an_earlier_proof() {
+        let (signer, _) = signer();
+        let prove = |req: &mut v1::SubscribeRequest, exporter: u8, nonce: u8| {
+            signer
+                .prove_subscribe(
+                    req,
+                    &challenge("phone", "env-peer", nonce),
+                    ChannelBinding::TlsExporter([exporter; 32]),
+                    NOW,
+                )
+                .unwrap();
+        };
+        let (mut first, mut after_reconnect) = (request("env-peer"), request("env-peer"));
+        prove(&mut first, 1, 1);
+        after_reconnect.generation += 1;
+        prove(&mut after_reconnect, 2, 2);
+        let (old, new) = (
+            first.gateway_read_proof.unwrap(),
+            after_reconnect.gateway_read_proof.unwrap(),
+        );
+        assert_ne!(old.channel_binding_hash, new.channel_binding_hash);
+        assert_ne!(old.request_sha256, new.request_sha256);
+        assert_ne!(old.device_ed25519_sig, new.device_ed25519_sig);
+        assert_ne!(old.read_nonce, new.read_nonce);
+    }
+
+    #[test]
+    fn local_targets_take_no_proof_and_bad_challenges_leave_the_request_untouched() {
+        let (signer, _) = signer();
+        let binding = ChannelBinding::TlsExporter([7; 32]);
+        for env in ["env-gateway", ""] {
+            let mut local = request(env);
+            assert!(signer.remote_destination(&local).is_none());
+            assert!(
+                signer
+                    .prove_subscribe(&mut local, &challenge("phone", env, 1), binding, NOW)
+                    .is_err()
+            );
+            assert!(local.read_proof.is_none() && local.gateway_read_proof.is_none());
+        }
+        let mut no_target = request("env-peer");
+        no_target.target = None;
+        assert!(signer.remote_destination(&no_target).is_none());
+
+        let mut expired = challenge("phone", "env-peer", 1);
+        expired.expires_at = canon::timestamp_from_ms(NOW).ok();
+        let mut short = challenge("phone", "env-peer", 1);
+        short.nonce.truncate(8);
+        for bad in [
+            challenge("other", "env-peer", 1),
+            challenge("phone", "env-other", 1),
+            expired,
+            short,
+        ] {
+            let mut req = request("env-peer");
+            assert!(matches!(
+                signer.prove_subscribe(&mut req, &bad, binding, NOW),
+                Err(ClientError::Unauthorized(_))
+            ));
+            assert!(req.read_proof.is_none() && req.gateway_read_proof.is_none());
+        }
     }
 }
