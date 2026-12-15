@@ -1236,6 +1236,10 @@ pub fn authorize_command_with_sql(
             CommandAction::ReviewDelta => Err(Status::permission_denied(
                 "review_delta requires root or owner",
             )),
+            // review_submit's binding and round-budget exemption is the Owner's alone; decide relies on this deny.
+            CommandAction::ReviewSubmit { .. } => Err(Status::permission_denied(
+                "review_submit requires a bound reviewer or the owner",
+            )),
             _ => Ok(()),
         },
         ActorKind::Agent {
