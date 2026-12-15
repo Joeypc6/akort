@@ -398,6 +398,20 @@ async fn nudge(daemon: &AkortDaemon, agent: &'static str) -> bool {
         .expect("nudge")
 }
 
+fn pending_nudge_payload(daemon: &AkortDaemon) -> Vec<u8> {
+    rusqlite::Connection::open_with_flags(
+        daemon.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("ledger")
+    .query_row(
+        "SELECT payload FROM outbox WHERE intent_key LIKE 'stage_nudge:%'",
+        [],
+        |row| row.get(0),
+    )
+    .expect("pending nudge wake")
+}
+
 #[tokio::test]
 async fn first_incomplete_attempt_commits_the_nudge_and_later_attempts_find_it_spent() {
     let (_dir, daemon) = seeded("stage-nudge");
@@ -448,8 +462,16 @@ async fn first_incomplete_attempt_commits_the_nudge_and_later_attempts_find_it_s
         .expect("next turn");
     assert_eq!(
         (nudges(&daemon), wakes(&daemon)),
-        (2, 2),
-        "one per stage per turn"
+        (2, 1),
+        "one nudge per stage per turn, merged into the still-pending wake"
+    );
+    let pending = pending_nudge_payload(&daemon);
+    assert_eq!(
+        String::from_utf8_lossy(&pending)
+            .matches("Required stage checks are still unmet")
+            .count(),
+        2,
+        "the merged wake carries both nudges"
     );
 
     update_stage(&daemon, &owner(), "check-n1", None, Some("not needed")).await;
