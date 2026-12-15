@@ -1,0 +1,142 @@
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+
+service DocsService {
+  rpc Index(DocsIndexRequest) returns (DocsIndexResponse);
+  rpc ForFiles(DocsForFilesRequest) returns (DocsForFilesResponse);
+  rpc Search(DocsSearchRequest) returns (DocsSearchResponse);
+  rpc Read(DocsReadRequest) returns (DocsReadResponse);
+  rpc ListStale(DocsListStaleRequest) returns (DocsListStaleResponse);
+
+  rpc Upsert(DocsUpsertRequest) returns (Receipt);
+  rpc MarkVerified(DocsMarkVerifiedRequest) returns (Receipt);
+  rpc RebuildIndex(DocsRebuildIndexRequest) returns (Receipt);
+  // OwnerOnly: binds a project to the absolute repo root that holds .akort/docs/.
+  rpc SetProjectRepo(SetProjectRepoRequest) returns (Receipt);
+}
+
+enum DocKind {
+  DOC_KIND_OVERVIEW = 0;
+  DOC_KIND_DOMAIN = 1;
+  DOC_KIND_INVARIANT = 2;
+  DOC_KIND_DECISION = 3;
+  DOC_KIND_RUNBOOK = 4;
+  DOC_KIND_EXTERNAL = 5;
+}
+
+message DocMeta {
+  string id = 1;
+  optional DocKind kind = 2;
+  string title = 3;
+  string summary = 4;
+  repeated string owns_paths = 5;
+  repeated string tags = 6;
+  string last_verified_commit = 7;
+  bool stale = 8;
+  repeated string stale_files = 9;
+  uint64 token_estimate = 10;
+  uint64 revision = 11;
+  string rel_path = 12;
+}
+
+message DocSectionHit {
+  string doc_id = 1;
+  string rel_path = 2;
+  string heading = 3;
+  string snippet = 4;
+  double score = 5;
+  string section_slug = 6;
+  uint64 token_estimate = 7;
+}
+
+message DocTocEntry {
+  string heading = 1;
+  uint32 level = 2;
+  uint64 token_estimate = 3;
+}
+
+message DocToc {
+  repeated DocTocEntry entries = 1;
+}
+
+message DocsIndexRequest {
+  Window window = 1;
+  optional DocKind kind = 2;
+}
+message DocsIndexResponse {
+  repeated DocMeta rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message DocsForFilesRequest {
+  Target target = 1;
+  repeated string paths = 2;
+}
+// At most 32 rows; truncated is set when more docs matched.
+message DocsForFilesResponse {
+  repeated DocMeta rows = 1;
+  bool truncated = 2;
+}
+
+message DocsSearchRequest {
+  Window window = 1;
+  string query = 2;
+  optional DocKind kind = 3;
+}
+message DocsSearchResponse {
+  repeated DocSectionHit rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+// toc_only returns the outline instead of the body; section narrows body to one heading.
+message DocsReadRequest {
+  Target target = 1;
+  string doc_id = 2;
+  bool toc_only = 3;
+  optional string section = 4;
+}
+message DocsReadResponse {
+  DocMeta meta = 1;
+  oneof content {
+    string body = 2;
+    DocToc toc = 3;
+  }
+}
+
+message DocsListStaleRequest {
+  Window window = 1;
+}
+message DocsListStaleResponse {
+  repeated DocMeta rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+// body is at most 64 KiB of Markdown; rel_path is relative to <repo>/.akort/docs/.
+message DocsUpsertRequest {
+  CommandMeta meta = 1;
+  string rel_path = 2;
+  bytes body = 3;
+  uint64 expected_revision = 4;
+}
+
+message DocsMarkVerifiedRequest {
+  CommandMeta meta = 1;
+  string doc_id = 2;
+  string commit = 3;
+}
+
+message DocsRebuildIndexRequest {
+  CommandMeta meta = 1;
+}
+
+message SetProjectRepoRequest {
+  CommandMeta meta = 1;
+  string project_id = 2;
+  string repo_root = 3;
+}

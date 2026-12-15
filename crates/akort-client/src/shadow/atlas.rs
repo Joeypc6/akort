@@ -1637,6 +1637,9 @@ fn seed_plan(world: &mut World) {
                 revisit_when: None,
                 prerequisite: None,
                 source_lane_id: String::new(),
+                anchors: vec![],
+                code_kind: None,
+                silent_false_pass: false,
             },
         );
     }
@@ -2396,6 +2399,9 @@ fn seed_leases(world: &mut World) {
                 fence: 1,
                 acquired_at: ts(at(10, 30)),
                 revoking: false,
+                phase: None,
+                plan_node_id: String::new(),
+                state: None,
             },
         );
     }

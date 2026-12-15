@@ -50,6 +50,10 @@ const MIGRATION_SQLS: &[(i64, &str)] = &[
         7,
         include_str!("../migrations/0007_usage_and_roi_telemetry.sql"),
     ),
+    (
+        8,
+        include_str!("../migrations/0008_lead_scope_and_project_docs.sql"),
+    ),
 ];
 
 fn queue_request(
@@ -631,7 +635,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         .collect();
     assert_eq!(
         recorded_migrations, expected_migrations,
-        "strict FNV-64 checksums for migrations 1..=7"
+        "strict FNV-64 checksums for migrations 1..=8"
     );
 
     let objects: Vec<(String, String)> = daemon
@@ -670,10 +674,22 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         "usage_calls",
         "review_telemetry",
         "guardrail_events",
+        "scope_ledgers",
+        "lead_direct_work_counters",
+        "project_docs",
+        "project_doc_sections",
+        "project_doc_paths",
+        "project_doc_bodies",
+        "project_docs_fts",
+        "custom_role_bases",
+        "project_repo_bindings",
     ] {
         assert!(has("table", table), "missing migrated table {table}");
     }
     for index in [
+        "scope_ledgers_node_idx",
+        "project_doc_paths_prefix_idx",
+        "staged_chunks_age_idx",
         "agent_tokens_agent_revoked",
         "receipts_unknown_prov_idx",
         "usage_calls_mission_idx",
@@ -1338,6 +1354,135 @@ async fn upgrade_preserves_whitespace_device_id_and_rejects_tampered_checksum() 
         matches!(err, Err(DaemonError::MigrationChecksum { version: 6, .. })),
         "tampered migration 6 checksum must fail open"
     );
+
+    {
+        let conn = Connection::open(&db_path).expect("open db to restore checksum");
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = ?1 WHERE version = 6",
+            params![digest_hex(&[MIGRATION_SQLS[5].1.as_bytes()])],
+        )
+        .expect("restore checksum 6");
+        conn.execute(
+            "UPDATE schema_migrations SET checksum = '0000000000000000' WHERE version = 8",
+            [],
+        )
+        .expect("tamper checksum 8");
+    }
+
+    let err = AkortDaemon::open(DaemonConfig::new(dir.path()).with_environment(ENV, ENV));
+    assert!(
+        matches!(err, Err(DaemonError::MigrationChecksum { version: 8, .. })),
+        "tampered migration 8 checksum must fail open"
+    );
+}
+
+#[tokio::test]
+async fn upgrade_0004_to_0008_preserves_old_checksums_and_adds_nullable_columns() {
+    let dir = TestDir::new("migration-upgrade-0004-0008");
+    let db_path = dir.path().join(DATABASE_FILE);
+
+    let before_checksums: Vec<(i64, String)> = {
+        let conn = Connection::open(&db_path).expect("create 0004 db");
+        seed_0004_schema(&conn);
+        conn.execute(
+            "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+            params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
+        )
+        .expect("insert environment");
+        conn.execute(
+            "INSERT INTO tool_results (turn_id, call_id, agent_id, tool_key, executed_on, outcome, pin_generation, committed_cursor)
+             VALUES ('turn-legacy', 'call-legacy', ?1, 'tool', 'local', 'ok', 0, 1)",
+            params![AGENT_ROOT],
+        )
+        .expect("legacy tool_results");
+        conn.execute(
+            "INSERT INTO staged_chunks (batch_id, ordinal, purpose, chunk) VALUES ('batch-legacy', 0, 1, x'01')",
+            [],
+        )
+        .expect("legacy staged_chunks");
+        conn.execute(
+            "INSERT INTO staged_batches (batch_id, purpose, digest, body, sealed_cursor) VALUES ('batch-legacy', 1, 'd', x'01', 1)",
+            [],
+        )
+        .expect("legacy staged_batches");
+        let mut stmt = conn
+            .prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")
+            .expect("prepare checksums");
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query checksums")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect checksums");
+        rows
+    };
+    assert_eq!(before_checksums.len(), 4);
+
+    let daemon = open_plain(&dir, ENV, clock());
+    let recorded: Vec<(i64, String)> = daemon
+        .query_ledger(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT version, checksum FROM schema_migrations ORDER BY version")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+        .expect("query schema_migrations");
+    assert_eq!(
+        &recorded[..4],
+        before_checksums.as_slice(),
+        "checksums for versions 1..=4 must be byte-equal after the upgrade"
+    );
+    let installed: Vec<(i64, String)> = MIGRATION_SQLS[4..]
+        .iter()
+        .map(|(v, sql)| (*v, digest_hex(&[sql.as_bytes()])))
+        .collect();
+    assert_eq!(
+        &recorded[4..],
+        installed.as_slice(),
+        "versions 5..=8 must record digest_hex of the shipped sql"
+    );
+
+    let legacy_nulls = count(
+        &daemon,
+        "SELECT COUNT(*) FROM tool_results WHERE turn_id = 'turn-legacy' AND session_gen IS NULL AND mcp_session_id IS NULL",
+    );
+    assert_eq!(legacy_nulls, 1);
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM staged_chunks WHERE batch_id = 'batch-legacy' AND staged_at_ms IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM staged_batches WHERE batch_id = 'batch-legacy' AND sealed_at_ms IS NULL AND consumed_at_ms IS NULL"
+        ),
+        1
+    );
+    shutdown(daemon);
+
+    let conn = Connection::open(&db_path).expect("reopen for fts round-trip");
+    let fts5: i64 = conn
+        .query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| {
+            r.get(0)
+        })
+        .expect("compileoption");
+    assert_eq!(fts5, 1, "bundled sqlite must be built with FTS5");
+    conn.execute(
+        "INSERT INTO project_docs_fts (doc_id, section_slug, heading, body) VALUES ('doc-1', 'intro', 'Overview', 'lease revocation fencing')",
+        [],
+    )
+    .expect("fts insert");
+    let hit: String = conn
+        .query_row(
+            "SELECT doc_id FROM project_docs_fts WHERE project_docs_fts MATCH 'fencing'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("fts match");
+    assert_eq!(hit, "doc-1");
 }
 
 #[tokio::test]

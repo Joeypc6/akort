@@ -1343,6 +1343,9 @@ async fn review_submit_follow_ups_gate_a_fresh_head() {
         summary: summary.into(),
         affected_node_id: NODE_MAP_VIEW.into(),
         evidence_ref: None,
+        anchors: vec![],
+        code_kind: None,
+        silent_false_pass: false,
     };
     let review = c
         .review_submit(v1::ReviewSubmitRequest {
@@ -2146,6 +2149,8 @@ async fn probe_on_tier_two(failback: v1::FailbackPolicy, fill_gpu: bool) -> Prob
                 resource_key: "gpu".into(),
                 holder_id: "vllm-session-4".into(),
                 slots: 1,
+                phase: None,
+                plan_node_id: String::new(),
             })
             .await
             .unwrap();

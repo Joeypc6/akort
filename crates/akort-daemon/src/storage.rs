@@ -49,6 +49,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         7,
         include_str!("../migrations/0007_usage_and_roi_telemetry.sql"),
     ),
+    (
+        8,
+        include_str!("../migrations/0008_lead_scope_and_project_docs.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone)]

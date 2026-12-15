@@ -40,7 +40,14 @@ fn used(tx: &Tx, key: &str) -> u32 {
         .sum()
 }
 
-fn grant(tx: &mut Tx, key: &str, holder: &str, slots: u32) -> v1::Lease {
+fn grant(
+    tx: &mut Tx,
+    key: &str,
+    holder: &str,
+    slots: u32,
+    phase: Option<i32>,
+    plan_node_id: &str,
+) -> v1::Lease {
     let fence = {
         let meta = tx.internal().resources.entry(key.to_owned()).or_default();
         meta.fence += 1;
@@ -56,6 +63,9 @@ fn grant(tx: &mut Tx, key: &str, holder: &str, slots: u32) -> v1::Lease {
         fence,
         acquired_at: Some(ts(tx.now)),
         revoking: false,
+        phase,
+        plan_node_id: plan_node_id.to_owned(),
+        state: None,
     };
     tx.put(lease.clone());
     lease
@@ -81,7 +91,14 @@ fn promote_waiters(tx: &mut Tx, key: &str) {
             break;
         }
         tx.remove::<v1::Waiter>(&ref_id(&waiter.r#ref));
-        grant(tx, key, &waiter.holder_id, waiter.slots);
+        grant(
+            tx,
+            key,
+            &waiter.holder_id,
+            waiter.slots,
+            waiter.phase,
+            &waiter.plan_node_id,
+        );
     }
 }
 
@@ -106,7 +123,14 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
         .values()
         .any(|waiter| waiter.resource_key == request.resource_key);
     if queue_empty && used(tx, &request.resource_key) + request.slots <= meta.capacity {
-        let lease = grant(tx, &request.resource_key, &request.holder_id, request.slots);
+        let lease = grant(
+            tx,
+            &request.resource_key,
+            &request.holder_id,
+            request.slots,
+            request.phase,
+            &request.plan_node_id,
+        );
         return Ok(Accepted::completed(lease.fence, lease.r#ref));
     }
     let position = {
@@ -127,6 +151,8 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
         holder_id: request.holder_id.clone(),
         position,
         queued_at: Some(ts(tx.now)),
+        phase: request.phase,
+        plan_node_id: request.plan_node_id.clone(),
     };
     let result = waiter.r#ref.clone();
     tx.put(waiter);

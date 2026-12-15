@@ -1574,6 +1574,8 @@ pub(super) async fn dispatch_lease_manage(
                         resource_key,
                         holder_id,
                         slots,
+                        phase: None,
+                        plan_node_id: String::new(),
                     },
                 )
                 .await?;
@@ -1737,6 +1739,9 @@ pub(super) async fn dispatch_review_submit(
                         summary: item.summary,
                         affected_node_id: item.affected_node_id,
                         evidence_ref: item.evidence_ref.map(JsonRef::into_proto),
+                        anchors: vec![],
+                        code_kind: None,
+                        silent_false_pass: false,
                     })
                 })
                 .collect::<Result<Vec<_>, McpError>>()?
@@ -1762,6 +1767,9 @@ pub(super) async fn dispatch_review_submit(
                         summary: item.summary,
                         affected_node_id: item.affected_node_id,
                         evidence_ref: item.evidence_ref.map(JsonRef::into_proto),
+                        anchors: vec![],
+                        code_kind: None,
+                        silent_false_pass: false,
                     })
                 })
                 .collect::<Result<Vec<_>, McpError>>()?

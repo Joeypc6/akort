@@ -542,6 +542,26 @@ service! {
                 .map(Response::new)
                 .ok_or_else(|| Status::not_found("lane"))
         }
+
+        async fn lane_inspect(&self, request: Request<v1::Target>) -> Result<Response<v1::LaneInspection>, Status> {
+            let _ = self.authenticate(&request).await?;
+            Err(Status::unimplemented("LaneInspect not yet implemented"))
+        }
+
+        async fn get_scope(&self, request: Request<v1::Target>) -> Result<Response<v1::LeadScope>, Status> {
+            let _ = self.authenticate(&request).await?;
+            Err(Status::unimplemented("GetScope not yet implemented"))
+        }
+
+        async fn update_scope(&self, request: Request<v1::UpdateScopeRequest>) -> Result<Response<v1::Receipt>, Status> {
+            let _ = self.authenticate(&request).await?;
+            Err(Status::unimplemented("UpdateScope not yet implemented"))
+        }
+
+        async fn check_scope_criteria(&self, request: Request<v1::Target>) -> Result<Response<v1::ScopeCriteriaReport>, Status> {
+            let _ = self.authenticate(&request).await?;
+            Err(Status::unimplemented("CheckScopeCriteria not yet implemented"))
+        }
     }
 }
 

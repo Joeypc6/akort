@@ -1379,6 +1379,9 @@ fn seed_plan(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
             revisit_when: None,
             prerequisite: None,
             source_lane_id: lane.to_owned(),
+            anchors: vec![],
+            code_kind: None,
+            silent_false_pass: false,
         });
     }
 

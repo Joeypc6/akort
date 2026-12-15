@@ -1591,6 +1591,8 @@ mod tests {
                         resource_key: "compile".into(),
                         holder_id: ids::AGENT_COORDINATOR.into(),
                         slots: 1,
+                        phase: None,
+                        plan_node_id: String::new(),
                     },
                 )
                 .await
@@ -1606,6 +1608,8 @@ mod tests {
                     resource_key: "compile".into(),
                     holder_id: "agent-w001".into(),
                     slots: 1,
+                    phase: None,
+                    plan_node_id: String::new(),
                 },
             )
             .await
@@ -1661,6 +1665,8 @@ mod tests {
                         resource_key: "compile".into(),
                         holder_id: "agent-w001".into(),
                         slots: 1,
+                        phase: None,
+                        plan_node_id: String::new(),
                     },
                 )
                 .await
@@ -1696,6 +1702,8 @@ mod tests {
                     resource_key: "compile".into(),
                     holder_id: "holder-phone".into(),
                     slots: 1,
+                    phase: None,
+                    plan_node_id: String::new(),
                 },
             )
             .await
@@ -2538,6 +2546,9 @@ mod tests {
                                 summary: "Cross-mission finding".into(),
                                 affected_node_id: "node-search-1".into(),
                                 evidence_ref: None,
+                                anchors: vec![],
+                                code_kind: None,
+                                silent_false_pass: false,
                             }],
                             follow_ups: vec![],
                             batch_ref: None,
@@ -2558,6 +2569,9 @@ mod tests {
                 summary: "Staged cross-mission follow-up".into(),
                 affected_node_id: "node-search-1".into(),
                 evidence_ref: None,
+                anchors: vec![],
+                code_kind: None,
+                silent_false_pass: false,
             }],
             batch_ref: None,
         }
@@ -2602,6 +2616,9 @@ mod tests {
                 summary: "Staged same-mission follow-up".into(),
                 affected_node_id: ids::NODE_MAP_VIEW.into(),
                 evidence_ref: None,
+                anchors: vec![],
+                code_kind: None,
+                silent_false_pass: false,
             }],
             batch_ref: None,
         }
@@ -2808,6 +2825,8 @@ mod tests {
                         resource_key: resource.into(),
                         holder_id: holder.into(),
                         slots: 1,
+                        phase: None,
+                        plan_node_id: String::new(),
                     },
                 )
                 .await
@@ -3049,6 +3068,8 @@ mod tests {
             resource_key: "compile".into(),
             holder_id: "agent-w001".into(),
             slots: 1,
+            phase: None,
+            plan_node_id: String::new(),
         };
         let rid_a = req_a.meta.as_ref().unwrap().client_request_id.clone();
         let receipt_a = daemon
@@ -3121,6 +3142,8 @@ mod tests {
             resource_key: "compile".into(),
             holder_id: "agent-w001".into(),
             slots: 1,
+            phase: None,
+            plan_node_id: String::new(),
         };
         let rid_b = req_b.meta.as_ref().unwrap().client_request_id.clone();
         daemon
@@ -3423,6 +3446,8 @@ mod tests {
                         resource_key: "compile".into(),
                         holder_id: "agent-w001".into(),
                         slots: 1,
+                        phase: None,
+                        plan_node_id: String::new(),
                     },
                 )
                 .await
@@ -3665,6 +3690,9 @@ mod tests {
                                     summary: "Smuggled evidence".into(),
                                     affected_node_id: ids::NODE_MAP_VIEW.into(),
                                     evidence_ref: Some(bad_ref.clone()),
+                                    anchors: vec![],
+                                    code_kind: None,
+                                    silent_false_pass: false,
                                 }],
                                 follow_ups: vec![],
                                 batch_ref: None,
@@ -3719,6 +3747,9 @@ mod tests {
                     id: "art-search-secret".into(),
                     ..Default::default()
                 }),
+                anchors: vec![],
+                code_kind: None,
+                silent_false_pass: false,
             }],
             batch_ref: None,
         }
@@ -3834,6 +3865,9 @@ mod tests {
                                 id: "art-live-agent".into(),
                                 ..Default::default()
                             }),
+                            anchors: vec![],
+                            code_kind: None,
+                            silent_false_pass: false,
                         }],
                         follow_ups: vec![],
                         batch_ref: None,

@@ -8,7 +8,7 @@ use prost_types::{
     FileDescriptorSet,
 };
 
-const FILES: [&str; 10] = [
+const FILES: [&str; 11] = [
     "akort/v1/common.proto",
     "akort/v1/mission.proto",
     "akort/v1/tree.proto",
@@ -19,9 +19,10 @@ const FILES: [&str; 10] = [
     "akort/v1/search.proto",
     "akort/v1/events.proto",
     "akort/v1/mesh.proto",
+    "akort/v1/docs.proto",
 ];
 
-const SERVICES: [&str; 9] = [
+const SERVICES: [&str; 10] = [
     "MissionService",
     "TreeService",
     "PlanService",
@@ -31,6 +32,7 @@ const SERVICES: [&str; 9] = [
     "SearchService",
     "EventStreamService",
     "PeerMeshService",
+    "DocsService",
 ];
 
 fn akort_files() -> Vec<FileDescriptorProto> {
@@ -109,7 +111,7 @@ fn assert_field(
 }
 
 #[test]
-fn descriptor_set_contains_exactly_the_ten_akort_files() {
+fn descriptor_set_contains_exactly_the_eleven_akort_files() {
     let files = akort_files();
     let names: BTreeSet<&str> = files.iter().map(|file| file.name()).collect();
     assert_eq!(names, FILES.into_iter().collect());
@@ -139,7 +141,7 @@ fn descriptor_set_contains_exactly_the_ten_akort_files() {
 }
 
 #[test]
-fn exactly_nine_services_and_only_allowlisted_rpcs_stream() {
+fn exactly_ten_services_and_only_allowlisted_rpcs_stream() {
     let services: Vec<_> = akort_files()
         .into_iter()
         .flat_map(|file| file.service)
@@ -237,7 +239,7 @@ fn list_rpcs_follow_the_collection_rule() {
         assert_field(&response, "at", 3, Type::Message, Some(".akort.v1.Cursor"));
         checked += 1;
     }
-    assert_eq!(checked, 61, "windowed collection RPC inventory");
+    assert_eq!(checked, 63, "windowed collection RPC inventory");
 
     let page_request = message("PageRequest");
     assert_field(&page_request, "page_size", 1, Type::Uint32, None);
@@ -1239,4 +1241,224 @@ fn wave3_contract_extensions() {
     let _seal_wave = v1::SealWaveRequest::default();
     let _notify = v1::NotifyWatcherParentRequest::default();
     let _roi = v1::MissionRoiSummary::default();
+}
+
+fn assert_rpc(service: &str, method: &str, input: &str, output: &str) {
+    let found = akort_files()
+        .into_iter()
+        .flat_map(|file| file.service)
+        .find(|candidate| candidate.name() == service)
+        .unwrap_or_else(|| panic!("service {service} exists"))
+        .method
+        .into_iter()
+        .find(|candidate| candidate.name() == method)
+        .unwrap_or_else(|| panic!("{service}.{method} exists"));
+    assert_eq!(
+        found.input_type(),
+        format!(".akort.v1.{input}"),
+        "{service}.{method} input"
+    );
+    assert_eq!(
+        found.output_type(),
+        format!(".akort.v1.{output}"),
+        "{service}.{method} output"
+    );
+}
+
+fn assert_code_kind_fields(name: &str, base: i32) {
+    let message = message(name);
+    assert_field(
+        &message,
+        "code_kind",
+        base,
+        Type::Enum,
+        Some(".akort.v1.CodeKind"),
+    );
+    assert!(field(&message, "code_kind").proto3_optional());
+    assert_field(&message, "silent_false_pass", base + 1, Type::Bool, None);
+    assert_field(&message, "anchors", base + 2, Type::String, None);
+    assert_eq!(field(&message, "anchors").label(), Label::Repeated);
+}
+
+#[test]
+fn wave3c_contract_extensions() {
+    assert_enum(
+        "CodeKind",
+        &[
+            "CODE_KIND_UNSPECIFIED",
+            "CODE_KIND_PRODUCTION",
+            "CODE_KIND_TEST_HARNESS",
+            "CODE_KIND_TOOLING",
+            "CODE_KIND_LOCAL_CACHE_SIDECAR",
+        ],
+    );
+    assert_code_kind_fields("Finding", 16);
+    assert_code_kind_fields("FindingInput", 5);
+    assert_code_kind_fields("FollowUp", 5);
+
+    assert_rpc("PlanService", "LaneInspect", "Target", "LaneInspection");
+    assert_rpc("PlanService", "GetScope", "Target", "LeadScope");
+    assert_rpc(
+        "PlanService",
+        "UpdateScope",
+        "UpdateScopeRequest",
+        "Receipt",
+    );
+    assert_rpc(
+        "PlanService",
+        "CheckScopeCriteria",
+        "Target",
+        "ScopeCriteriaReport",
+    );
+    let inspection = message("LaneInspection");
+    assert_field(
+        &inspection,
+        "gate",
+        2,
+        Type::Message,
+        Some(".akort.v1.LaneGate"),
+    );
+    assert_field(
+        &inspection,
+        "diffstat",
+        3,
+        Type::Message,
+        Some(".akort.v1.LaneDiffstat"),
+    );
+    assert_field(
+        &inspection,
+        "verification",
+        4,
+        Type::Message,
+        Some(".akort.v1.LaneVerificationSummary"),
+    );
+    assert_field(&inspection, "review_rounds", 7, Type::Uint32, None);
+    assert_field(&inspection, "reviewed_sha", 9, Type::String, None);
+    assert!(message("PlanNode").field.iter().all(|f| f.number() <= 18));
+    let scope = message("LeadScope");
+    assert_field(
+        &scope,
+        "criteria",
+        10,
+        Type::Message,
+        Some(".akort.v1.ScopeCriterion"),
+    );
+    assert_field(
+        &scope,
+        "wave_journal",
+        11,
+        Type::Message,
+        Some(".akort.v1.WaveJournalEntry"),
+    );
+    assert_enum(
+        "ScopeCriterionState",
+        &[
+            "SCOPE_CRITERION_STATE_OPEN",
+            "SCOPE_CRITERION_STATE_VERIFIED",
+            "SCOPE_CRITERION_STATE_WAIVED",
+        ],
+    );
+    let update = message("UpdateScopeRequest");
+    assert_field(&update, "expected_revision", 2, Type::Uint64, None);
+    assert_field(
+        &update,
+        "patch",
+        3,
+        Type::Message,
+        Some(".akort.v1.LeadScopePatch"),
+    );
+    assert_field(
+        &message("ScopeCriteriaReport"),
+        "complete",
+        4,
+        Type::Bool,
+        None,
+    );
+
+    assert_enum(
+        "LeasePhase",
+        &[
+            "LEASE_PHASE_UNSPECIFIED",
+            "LEASE_PHASE_BUILD",
+            "LEASE_PHASE_VERIFY",
+            "LEASE_PHASE_GATE",
+        ],
+    );
+    assert_enum(
+        "LeaseState",
+        &["LEASE_STATE_ACTIVE", "LEASE_STATE_REVOKING"],
+    );
+    for (name, phase) in [("AcquireLeaseRequest", 5), ("Lease", 9), ("Waiter", 8)] {
+        let message = message(name);
+        assert_field(
+            &message,
+            "phase",
+            phase,
+            Type::Enum,
+            Some(".akort.v1.LeasePhase"),
+        );
+        assert_field(&message, "plan_node_id", phase + 1, Type::String, None);
+    }
+    let lease = message("Lease");
+    assert_field(&lease, "revoking", 8, Type::Bool, None);
+    assert_field(
+        &lease,
+        "state",
+        11,
+        Type::Enum,
+        Some(".akort.v1.LeaseState"),
+    );
+    assert_field(
+        &message("ForceReleaseRequest"),
+        "confirm_quiesced",
+        5,
+        Type::Bool,
+        None,
+    );
+
+    for (method, input, output) in [
+        ("Index", "DocsIndexRequest", "DocsIndexResponse"),
+        ("ForFiles", "DocsForFilesRequest", "DocsForFilesResponse"),
+        ("Search", "DocsSearchRequest", "DocsSearchResponse"),
+        ("Read", "DocsReadRequest", "DocsReadResponse"),
+        ("ListStale", "DocsListStaleRequest", "DocsListStaleResponse"),
+        ("Upsert", "DocsUpsertRequest", "Receipt"),
+        ("MarkVerified", "DocsMarkVerifiedRequest", "Receipt"),
+        ("RebuildIndex", "DocsRebuildIndexRequest", "Receipt"),
+        ("SetProjectRepo", "SetProjectRepoRequest", "Receipt"),
+    ] {
+        assert_rpc("DocsService", method, input, output);
+    }
+    assert_enum(
+        "DocKind",
+        &[
+            "DOC_KIND_OVERVIEW",
+            "DOC_KIND_DOMAIN",
+            "DOC_KIND_INVARIANT",
+            "DOC_KIND_DECISION",
+            "DOC_KIND_RUNBOOK",
+            "DOC_KIND_EXTERNAL",
+        ],
+    );
+    let doc = message("DocMeta");
+    assert_field(&doc, "kind", 2, Type::Enum, Some(".akort.v1.DocKind"));
+    assert_field(&doc, "rel_path", 12, Type::String, None);
+    let read = message("DocsReadResponse");
+    assert_eq!(read.oneof_decl.len(), 1);
+    assert_field(&read, "body", 2, Type::String, None);
+    assert_field(&read, "toc", 3, Type::Message, Some(".akort.v1.DocToc"));
+    assert_eq!(field(&read, "body").oneof_index, Some(0));
+    assert_eq!(field(&read, "toc").oneof_index, Some(0));
+    let hit = message("DocSectionHit");
+    assert_field(&hit, "section_slug", 6, Type::String, None);
+    assert_field(&hit, "token_estimate", 7, Type::Uint64, None);
+    assert_field(&message("DocsForFilesResponse"), "truncated", 2, Type::Bool, None);
+    assert_field(&message("LaneVerificationSummary"), "failed_entries_total", 5, Type::Uint64, None);
+    assert_field(&message("LeadScopePatch"), "clear_plan_node_id", 9, Type::Bool, None);
+    let upsert = message("DocsUpsertRequest");
+    assert_field(&upsert, "body", 3, Type::Bytes, None);
+    assert_field(&upsert, "expected_revision", 4, Type::Uint64, None);
+    let set_repo = message("SetProjectRepoRequest");
+    assert_field(&set_repo, "project_id", 2, Type::String, None);
+    assert_field(&set_repo, "repo_root", 3, Type::String, None);
 }

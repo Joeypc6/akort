@@ -558,6 +558,9 @@ impl World {
                 fence,
                 acquired_at: ts(self.now),
                 revoking: false,
+                phase: None,
+                plan_node_id: String::new(),
+                state: None,
             },
         );
         let r = rref("lease", &id, 1, env);
@@ -1753,6 +1756,9 @@ impl Shared {
                         revisit_when: None,
                         prerequisite: None,
                         source_lane_id: String::new(),
+                        anchors: vec![],
+                        code_kind: None,
+                        silent_false_pass: false,
                     },
                 );
                 w.emit_finding(&id);
@@ -1782,6 +1788,9 @@ impl Shared {
                         revisit_when: None,
                         prerequisite: None,
                         source_lane_id: String::new(),
+                        anchors: vec![],
+                        code_kind: None,
+                        silent_false_pass: false,
                     },
                 );
                 w.emit_finding(&id);
@@ -2335,6 +2344,8 @@ impl Shared {
                     holder_id: req.holder_id.clone(),
                     position,
                     queued_at: ts(w.now),
+                    phase: None,
+                    plan_node_id: String::new(),
                 },
             );
             let r = rref("waiter", &id, 1, &env);

@@ -48,6 +48,18 @@ enum HandoffState {
   HANDOFF_STATE_RECONCILING = 4;
 }
 
+enum LeasePhase {
+  LEASE_PHASE_UNSPECIFIED = 0;
+  LEASE_PHASE_BUILD = 1;
+  LEASE_PHASE_VERIFY = 2;
+  LEASE_PHASE_GATE = 3;
+}
+
+enum LeaseState {
+  LEASE_STATE_ACTIVE = 0;
+  LEASE_STATE_REVOKING = 1;
+}
+
 message Environment {
   Ref ref = 1;
   string name = 2;
@@ -101,7 +113,11 @@ message Lease {
   string holder_id = 5;
   uint64 fence = 6;
   google.protobuf.Timestamp acquired_at = 7;
+  // Written in lock-step with state == LEASE_STATE_REVOKING.
   bool revoking = 8;
+  optional LeasePhase phase = 9;
+  string plan_node_id = 10;
+  optional LeaseState state = 11;
 }
 
 message Waiter {
@@ -112,6 +128,8 @@ message Waiter {
   string holder_id = 5;
   uint64 position = 6;
   google.protobuf.Timestamp queued_at = 7;
+  optional LeasePhase phase = 8;
+  string plan_node_id = 9;
 }
 
 message HostReceipt {
@@ -253,6 +271,8 @@ message AcquireLeaseRequest {
   string resource_key = 2;
   string holder_id = 3;
   uint32 slots = 4;
+  optional LeasePhase phase = 5;
+  string plan_node_id = 6;
 }
 
 message ReleaseLeaseRequest {
@@ -271,6 +291,8 @@ message ForceReleaseRequest {
   string lease_id = 2;
   uint64 fence = 3;
   Ref confirmation_ref = 4;
+  // Operator attests a holder with no local process has quiesced.
+  bool confirm_quiesced = 5;
 }
 
 message DeclareResourceRequest {

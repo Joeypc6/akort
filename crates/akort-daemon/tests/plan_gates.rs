@@ -210,6 +210,8 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
                 resource_key: "cargo-build".into(),
                 holder_id: "fold-c".into(),
                 slots: 1,
+                phase: None,
+                plan_node_id: String::new(),
             },
         )
         .await
@@ -500,6 +502,9 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
                         summary: "must resolve before fold".into(),
                         affected_node_id: "stage-b".into(),
                         evidence_ref: None,
+                        anchors: vec![],
+                        code_kind: None,
+                        silent_false_pass: false,
                     }],
                     follow_ups: vec![],
                     batch_ref: None,
@@ -583,6 +588,8 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
                 resource_key: "cargo-build".into(),
                 holder_id: "stage-a".into(),
                 slots: 1,
+                phase: None,
+                plan_node_id: String::new(),
             },
         )
         .await

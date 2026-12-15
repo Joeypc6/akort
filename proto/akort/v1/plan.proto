@@ -16,6 +16,9 @@ service PlanService {
   rpc ListContracts(ListContractsRequest) returns (ListContractsResponse);
   rpc ListLandingStages(ListLandingStagesRequest) returns (ListLandingStagesResponse);
   rpc GetLaneGate(Target) returns (LaneGate);
+  rpc LaneInspect(Target) returns (LaneInspection);
+  rpc GetScope(Target) returns (LeadScope);
+  rpc CheckScopeCriteria(Target) returns (ScopeCriteriaReport);
 
   rpc EditNode(EditNodeRequest) returns (Receipt);
   rpc ReviewDelta(ReviewDeltaRequest) returns (Receipt);
@@ -31,6 +34,7 @@ service PlanService {
   rpc LandLane(LandLaneRequest) returns (Receipt);
   rpc RetryLanding(RetryLandingRequest) returns (Receipt);
   rpc CompactPlan(CompactPlanRequest) returns (Receipt);
+  rpc UpdateScope(UpdateScopeRequest) returns (Receipt);
 }
 
 enum PlanNodeKind {
@@ -115,6 +119,21 @@ enum VerificationEntryStatus {
   VERIFICATION_ENTRY_STATUS_METADATA_CHANGED = 6;
 }
 
+// UNSPECIFIED is treated as PRODUCTION.
+enum CodeKind {
+  CODE_KIND_UNSPECIFIED = 0;
+  CODE_KIND_PRODUCTION = 1;
+  CODE_KIND_TEST_HARNESS = 2;
+  CODE_KIND_TOOLING = 3;
+  CODE_KIND_LOCAL_CACHE_SIDECAR = 4;
+}
+
+enum ScopeCriterionState {
+  SCOPE_CRITERION_STATE_OPEN = 0;
+  SCOPE_CRITERION_STATE_VERIFIED = 1;
+  SCOPE_CRITERION_STATE_WAIVED = 2;
+}
+
 message PlanNode {
   string id = 1;
   uint64 revision = 2;
@@ -154,6 +173,7 @@ message StructuralChange {
 
 message Finding {
   Ref ref = 1;
+  // The affected node: Finding.lane_id == FindingInput/FollowUp.affected_node_id.
   string lane_id = 2;
   string review_id = 3;
   string reviewed_sha = 4;
@@ -168,6 +188,9 @@ message Finding {
   optional string revisit_when = 13;
   Ref prerequisite = 14;
   string source_lane_id = 15;
+  optional CodeKind code_kind = 16;
+  bool silent_false_pass = 17;
+  repeated string anchors = 18;
 }
 
 message MilestoneSummary {
@@ -254,6 +277,96 @@ message LaneGate {
   uint64 blocker_count = 6;
 }
 
+message LaneDiffstat {
+  uint64 files = 1;
+  uint64 added = 2;
+  uint64 removed = 3;
+}
+
+message LaneVerificationSummary {
+  string attempt_id = 1;
+  bool passed = 2;
+  uint64 evidence_revision = 3;
+  // At most 20 entries; failed_entries_total counts all failures.
+  repeated VerificationEntry failed_entries = 4;
+  uint64 failed_entries_total = 5;
+}
+
+// Review rounds and overrides live in daemon NodeMeta, not PlanNode.
+message LaneInspection {
+  Target target = 1;
+  LaneGate gate = 2;
+  LaneDiffstat diffstat = 3;
+  LaneVerificationSummary verification = 4;
+  uint64 untriaged_count = 5;
+  uint64 blocking_open_count = 6;
+  uint32 review_rounds = 7;
+  optional Verdict verdict = 8;
+  optional string reviewed_sha = 9;
+}
+
+message LockedDecision {
+  string text = 1;
+  optional string adr_ref = 2;
+}
+
+message ScopeCriterion {
+  string id = 1;
+  string description = 2;
+  optional ScopeCriterionState state = 3;
+  Ref evidence_ref = 4;
+  optional string waived_by = 5;
+  optional string reason = 6;
+}
+
+message WaveJournalEntry {
+  string wave_id = 1;
+  string summary = 2;
+}
+
+message LeadScope {
+  Ref ref = 1;
+  string mission_id = 2;
+  string agent_id = 3;
+  optional string plan_node_id = 4;
+  string objective = 5;
+  repeated string in_scope = 6;
+  repeated string non_goals = 7;
+  repeated LockedDecision locked_decisions = 8;
+  repeated string invariants = 9;
+  repeated ScopeCriterion criteria = 10;
+  repeated WaveJournalEntry wave_journal = 11;
+}
+
+message ScopeStringList {
+  repeated string values = 1;
+}
+
+message LockedDecisionList {
+  repeated LockedDecision values = 1;
+}
+
+// Unset fields are unchanged; a set list replaces; criteria upsert by id; wave_journal appends.
+message LeadScopePatch {
+  optional string objective = 1;
+  optional string plan_node_id = 2;
+  ScopeStringList in_scope = 3;
+  ScopeStringList non_goals = 4;
+  LockedDecisionList locked_decisions = 5;
+  ScopeStringList invariants = 6;
+  repeated ScopeCriterion criteria = 7;
+  repeated WaveJournalEntry wave_journal = 8;
+  // Clears plan_node_id; rejected together with plan_node_id.
+  bool clear_plan_node_id = 9;
+}
+
+message ScopeCriteriaReport {
+  repeated ScopeCriterion open = 1;
+  repeated ScopeCriterion verified = 2;
+  repeated ScopeCriterion waived = 3;
+  bool complete = 4;
+}
+
 message NodeRevisionPrecondition {
   string node_id = 1;
   uint64 expected_revision = 2;
@@ -264,6 +377,9 @@ message FindingInput {
   string summary = 2;
   string affected_node_id = 3;
   Ref evidence_ref = 4;
+  optional CodeKind code_kind = 5;
+  bool silent_false_pass = 6;
+  repeated string anchors = 7;
 }
 
 message FollowUp {
@@ -271,6 +387,9 @@ message FollowUp {
   string summary = 2;
   string affected_node_id = 3;
   Ref evidence_ref = 4;
+  optional CodeKind code_kind = 5;
+  bool silent_false_pass = 6;
+  repeated string anchors = 7;
 }
 
 message ReviewVerdict {
@@ -459,4 +578,10 @@ message CompactPlanRequest {
   string milestone_id = 2;
   repeated NodeRevisionPrecondition selection = 3;
   Ref selection_ref = 4;
+}
+
+message UpdateScopeRequest {
+  CommandMeta meta = 1;
+  uint64 expected_revision = 2;
+  LeadScopePatch patch = 3;
 }
