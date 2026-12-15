@@ -143,7 +143,7 @@ struct Parser {
     section: Section,
     state: State,
     after_hunk_line: bool,
-    /// The section's `b/` path, UTF-8-validated once when its header fires and reused for every added line.
+    /// The section's `b/` path, validated once at its header, borrowed per added line, then moved into the entry.
     added_path: String,
 }
 
@@ -285,8 +285,14 @@ impl Parser {
             (callbacks.on_header)(&self.section.header(true)?)?;
         }
         let finding = self.scanner.finding.take();
-        let header = self.section.header(self.state == State::FileHeader)?;
-        let entry = self.section.entry(&header, finding);
+        let hunkless = self.state == State::FileHeader;
+        let header = self.section.header(hunkless)?;
+        let path = if hunkless {
+            header.dst.to_owned()
+        } else {
+            std::mem::take(&mut self.added_path)
+        };
+        let entry = self.section.entry(&header, path, finding);
         (callbacks.on_entry)(header.src, entry)
     }
 }
@@ -589,6 +595,7 @@ impl Section {
     fn entry(
         &self,
         header: &SectionHeader<'_>,
+        path: String,
         finding: Option<&'static str>,
     ) -> v1::VerificationEntry {
         let metadata = if self.binary {
@@ -606,7 +613,7 @@ impl Section {
         };
         let mode = |mode: Option<u32>| mode.map(|m| format!("{m:06o}")).unwrap_or_default();
         v1::VerificationEntry {
-            path: header.dst.to_owned(),
+            path,
             old_mode: mode(self.old_mode),
             new_mode: mode(self.new_mode),
             change_kind: char::from(header.kind).to_string(),
@@ -1478,6 +1485,21 @@ index 0000000..8ba3a16
             (run.headers[0].src.clone(), run.headers[0].dst.len()),
             ("é".repeat(4_000), 8_001)
         );
+    }
+
+    #[test]
+    fn long_rename_destinations_move_one_path_copy_into_each_entry() {
+        let (first, second) = ("n".repeat(42_000), "m".repeat(55_000));
+        let section = |src: &str, dst: &str| {
+            format!(
+                "diff --git a/{src} b/{dst}\nsimilarity index 90%\nrename from {src}\nrename to {dst}\nindex 1111111..2222222 100644\n--- a/{src}\n+++ b/{dst}\n@@ -1,0 +2 @@\n+{src}\n"
+            )
+        };
+        let input = section("a", &first) + &section("b", &second);
+        let run = ok(input.as_bytes());
+        let paths: Vec<_> = run.entries.iter().map(|(src, e)| (src.as_str(), e.path.len(), e.path.capacity())).collect();
+        assert_eq!(paths, [("a", 42_000, 42_000), ("b", 55_000, 55_000)]);
+        assert_eq!((run.added_for(&first), run.added_for(&second)), (b"a\n".to_vec(), b"b\n".to_vec()));
     }
 
     #[test]

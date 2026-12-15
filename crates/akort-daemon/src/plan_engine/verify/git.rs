@@ -116,6 +116,7 @@ pub(crate) fn diff_entries(
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path())
             .env("LC_ALL", "C")
@@ -841,6 +842,38 @@ mod tests {
         assert_eq!(SPAWNED_CHILDREN.with(std::cell::Cell::get), before, "malformed revs never spawn");
     }
 
+    #[test]
+    fn partial_clone_missing_blob_is_unavailable_without_lazy_fetch() {
+        let source = Repo::new();
+        source.write("a.txt", b"old\n");
+        let base = source.commit("base");
+        source.write("a.txt", b"old\nnew\n");
+        let head = source.commit("head");
+        source.git(&["config", "uploadpack.allowFilter", "true"]);
+        let clone = Repo(TempHome::new().expect("clone dir"));
+        let url = format!("file://{}", source.path().display());
+        let clone_path = clone.path().to_str().expect("utf8 path");
+        source.git(&["clone", "-q", "--filter=blob:none", "--no-checkout", &url, clone_path]);
+        let blob = clone.git(&["rev-parse", &format!("{head}:a.txt")]);
+        let blob_present = || {
+            Command::new("git")
+                .arg("-C")
+                .arg(clone.path())
+                .args(["cat-file", "-e", &blob])
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .status()
+                .expect("cat-file")
+                .success()
+        };
+        assert!(!blob_present(), "clone must start without the head blob");
+        let before = SPAWNED_CHILDREN.with(std::cell::Cell::get);
+        let mut sink = Recorder::default();
+        let result = run(&clone, &base, &head, &VerifyConfig::default(), &mut sink);
+        assert_eq!(result, Err(VerifyAbort::Status(Status::DiffUnavailable)));
+        assert_eq!(SPAWNED_CHILDREN.with(std::cell::Cell::get) - before, 2);
+        assert!(!blob_present(), "no lazy fetch may have filled the missing blob");
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn address_space_limit_maps_by_stderr_evidence() {
@@ -981,20 +1014,20 @@ mod tests {
 
     #[test]
     fn type_change_merge_prefers_binary_on_ties() {
-        let raw = b":120000 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 T\0t\0";
+        let raw = b":100644 120000 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 T\0t\0";
         let mut sink = Recorder::default();
         let mut pairing = Pairing::new(&raw[..], &mut sink, EMPTY_BLOB_SHA1);
         pairing.announce().expect("announce");
-        pairing.on_header(&header("t", b'D', (Some(0o120000), Some(0)), ("1111111", "0000000"))).expect("delete");
+        let delete = parser::SectionHeader { binary: true, hunkless: true, ..header("t", b'D', (Some(0o100644), Some(0)), ("1111111", "0000000")) };
+        pairing.on_header(&delete).expect("delete");
         let mut first = section("t", "D");
         first.set_status(Status::MetadataChanged);
-        first.reason = Some("symlink".into());
+        first.reason = Some("binary".into());
         pairing.on_section("t", first).expect("delete half");
-        let add = parser::SectionHeader { binary: true, hunkless: true, ..header("t", b'A', (Some(0), Some(0o100644)), ("0000000", "2222222")) };
-        pairing.on_header(&add).expect("add");
+        pairing.on_header(&header("t", b'A', (Some(0), Some(0o120000)), ("0000000", "2222222"))).expect("add");
         let mut second = section("t", "A");
         second.set_status(Status::MetadataChanged);
-        second.reason = Some("binary".into());
+        second.reason = Some("symlink".into());
         pairing.on_section("t", second).expect("add half");
         assert_eq!(status_of(sink.entries()[0]), (Status::MetadataChanged, Some("binary")));
     }
