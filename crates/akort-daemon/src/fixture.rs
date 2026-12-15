@@ -639,6 +639,7 @@ fn seed_missions(tx: &mut Tx) {
                 owner_epoch: 1,
                 owner_environment_id: owner_env.to_owned(),
                 checkpoint: None,
+                runtime_mode: None,
             },
         );
     }
@@ -1178,6 +1179,10 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
             repo_id: "atlas-app".to_owned(),
             ownership_version,
             attestation,
+            review_rounds: 0,
+            review_round_override: None,
+            rereview_after_generation: None,
+            last_approve_generation: None,
         },
     );
 }

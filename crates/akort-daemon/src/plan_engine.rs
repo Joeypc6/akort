@@ -20,13 +20,17 @@ use crate::staging::{STAGED_BATCH_KIND, read_sealed};
 use crate::state::{DaemonState, NodeMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
+pub mod contracts;
 mod grants;
-mod review_gates;
-mod verify;
+pub mod review_gates;
+pub mod scope;
+pub mod verify;
 
 use grants::unsettled_claims;
 pub(crate) use grants::{grant_files, release_files};
-pub use review_gates::{blockers_for, lane_blockers, lane_gate, lane_pr, untriaged};
+pub use review_gates::{
+    blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_pr, untriaged,
+};
 use review_gates::{finding_state, prerequisite_blockers};
 pub(crate) use review_gates::{
     land_lane, mark_done, review_submit, triage_finding, update_finding,

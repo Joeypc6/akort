@@ -29,55 +29,118 @@ pub enum DaemonError {
     WriterStopped,
     #[error("{0}")]
     Invalid(String),
+    /// A typed rejection from a read or maintenance path; maps to `issue_status`.
+    #[error("rejected: {0:?}")]
+    Rejected(Rejection),
+}
+
+impl From<Rejection> for DaemonError {
+    fn from(rejection: Rejection) -> Self {
+        Self::Rejected(rejection)
+    }
 }
 
 impl From<DaemonError> for tonic::Status {
     fn from(error: DaemonError) -> Self {
         match error {
             DaemonError::Invalid(message) => tonic::Status::invalid_argument(message),
+            DaemonError::Rejected(rejection) => issue_status(rejection),
             other => tonic::Status::internal(other.to_string()),
         }
     }
 }
 
+/// A `guardrail_events.kind` value (migration 0007 CHECK).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardrailKind {
+    FileLockConflictPrevented,
+    ExclusiveResourceQueued,
+    StaleShaBlocked,
+    UntriagedFindingBlocked,
+}
+
+impl GuardrailKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileLockConflictPrevented => "file_lock_conflict_prevented",
+            Self::ExclusiveResourceQueued => "exclusive_resource_queued",
+            Self::StaleShaBlocked => "stale_sha_blocked",
+            Self::UntriagedFindingBlocked => "untriaged_finding_blocked",
+        }
+    }
+}
+
+/// A guardrail that fired; on a rejection it is recorded after rollback via `telemetry::record_rejected_guardrail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardrailEvent {
+    pub kind: GuardrailKind,
+    pub mission_id: String,
+    pub plan_node_id: Option<String>,
+    pub detail: Option<String>,
+}
+
 /// A typed rejection: the command was validly addressed but refused. Boxed to keep `Result` small.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Rejection(Box<v1::Issue>);
+pub struct Rejection {
+    issue: Box<v1::Issue>,
+    pub guardrail: Option<Box<GuardrailEvent>>,
+}
 
 impl Rejection {
     pub fn issue(&self) -> &v1::Issue {
-        &self.0
+        &self.issue
     }
 
     pub fn into_issue(self) -> v1::Issue {
-        *self.0
+        *self.issue
+    }
+
+    /// Attaches a guardrail event that survives the decide rollback.
+    pub fn with_guardrail(
+        mut self,
+        kind: GuardrailKind,
+        mission_id: &str,
+        plan_node_id: Option<&str>,
+    ) -> Self {
+        self.guardrail = Some(Box::new(GuardrailEvent {
+            kind,
+            mission_id: mission_id.to_owned(),
+            plan_node_id: plan_node_id.map(str::to_owned),
+            detail: None,
+        }));
+        self
     }
 
     pub fn code(&self) -> Option<IssueCode> {
-        self.0.code.and_then(|raw| IssueCode::try_from(raw).ok())
+        self.issue
+            .code
+            .and_then(|raw| IssueCode::try_from(raw).ok())
     }
 
     pub fn with_winner(mut self, winner: v1::Ref) -> Self {
-        self.0.winner = Some(winner);
+        self.issue.winner = Some(winner);
         self
     }
 
     pub fn with_blockers(mut self, blockers: v1::Ref) -> Self {
-        self.0.blockers = Some(blockers);
+        self.issue.blockers = Some(blockers);
         self
     }
 
     pub fn with_count(mut self, count: u64) -> Self {
-        self.0.blocker_count = Some(count);
+        self.issue.blocker_count = Some(count);
         self
     }
 }
 
 pub fn issue(code: IssueCode) -> Rejection {
-    Rejection(Box::new(v1::Issue {
-        code: Some(code as i32),
-        ..Default::default()
-    }))
+    Rejection {
+        issue: Box::new(v1::Issue {
+            code: Some(code as i32),
+            ..Default::default()
+        }),
+        guardrail: None,
+    }
 }
 
 pub fn invalid() -> Rejection {
@@ -94,7 +157,7 @@ pub fn unsupported() -> Rejection {
 
 pub fn revision_conflict(current: u64) -> Rejection {
     let mut rejection = issue(IssueCode::RevisionConflict);
-    rejection.0.current_revision = Some(current);
+    rejection.issue.current_revision = Some(current);
     rejection
 }
 

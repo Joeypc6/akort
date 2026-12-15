@@ -1,12 +1,72 @@
 //! Lane verification: queue an attestation for a head SHA and record the host's result.
 
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::params;
+use tonic::Status;
 
 use super::{live_node, node_target};
-use crate::error::{invalid, issue, not_found};
+use crate::daemon::AkortDaemon;
+use crate::error::{Rejection, invalid, issue, not_found, unsupported};
 use crate::storage::{Accepted, Decision, Tx};
+
+mod git;
+mod parser;
+mod worker;
+
+/// Verify worker limits and locations; `DaemonConfig.verify`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyConfig {
+    /// `RLIMIT_AS` for each git child.
+    pub child_as_limit_bytes: u64,
+    /// Sliding overlap kept between scanner chunks; bounds the longest rule match.
+    pub max_rule_match_bytes: usize,
+    /// Snapshot worktree parent; `None` means `$STATE_DIR/verify/wt`.
+    pub snapshot_root: Option<PathBuf>,
+    /// Content-addressed manifest store; `None` means `$STATE_DIR/verify/manifests`.
+    pub manifest_root: Option<PathBuf>,
+}
+
+impl Default for VerifyConfig {
+    fn default() -> Self {
+        Self {
+            child_as_limit_bytes: 1 << 30,
+            max_rule_match_bytes: 4096,
+            snapshot_root: None,
+            manifest_root: None,
+        }
+    }
+}
+
+/// Starts the `verify:*` outbox consumer; it exits on daemon shutdown.
+pub fn spawn_verify_worker(
+    daemon: Arc<AkortDaemon>,
+    config: VerifyConfig,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(worker::run(daemon, config))
+}
+
+/// Settles one verify attempt strictly by `attempt_id`; a stale tuple is `STALE_TURN`.
+pub fn settle_attempt(
+    _tx: &mut Tx,
+    _lane_id: &str,
+    _attempt_id: &str,
+    _passed: bool,
+) -> Result<(), Rejection> {
+    Err(unsupported())
+}
+
+/// Boot/maintenance recovery: re-attach spooled manifests, drop stale orphans and snapshot worktrees.
+pub async fn sweep_orphans(
+    _daemon: &AkortDaemon,
+    _config: &VerifyConfig,
+    _now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), Status> {
+    Ok(())
+}
 
 pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest) -> Decision {
     let lane_id = node_target(&request.meta)?;

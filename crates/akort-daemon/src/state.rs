@@ -174,6 +174,42 @@ pub struct AgentMeta {
     /// Bound by `request_review`/`request_spec_review` in the spawn tx; `ReviewSubmit` authz enforces it.
     #[serde(default)]
     pub review_binding: Option<ReviewBinding>,
+    /// Latest context-token count observed for the agent's session (rotation input).
+    #[serde(default)]
+    pub last_context_tokens: u64,
+    /// Durable, fenced context-rotation intent recorded by the rotation sink.
+    #[serde(default)]
+    pub rotation: Option<RotationIntent>,
+    /// Runtime-mode override set by `SetPermissions` at AGENT or SUBTREE scope.
+    #[serde(default)]
+    pub runtime_mode: Option<ScopedMode>,
+}
+
+/// Lifecycle of a [`RotationIntent`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RotationState {
+    #[default]
+    Pending,
+    Applied,
+}
+
+/// A context rotation decided at a usage threshold and applied once the turn settles.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationIntent {
+    pub rotation_gen: u64,
+    pub target_session_gen: u64,
+    pub seed_ref: Option<String>,
+    pub observed_tokens: u64,
+    pub turn_generation: u64,
+    pub pin_generation: u64,
+    pub state: RotationState,
+}
+
+/// A `v1::RuntimeMode` value with the `v1::PermissionScope` it was set at.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedMode {
+    pub mode: i32,
+    pub scope: i32,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +220,12 @@ pub struct ReviewBinding {
     pub round: u32,
     pub tail_items: Vec<String>,
     pub plan_id: String,
+    /// `PlanNode.structural_revision` the reviewer was bound at.
+    #[serde(default)]
+    pub structural_revision: u64,
+    /// `PlanNode.review_generation` the reviewer was bound at.
+    #[serde(default)]
+    pub review_generation: u64,
 }
 
 impl Default for AgentMeta {
@@ -202,6 +244,9 @@ impl Default for AgentMeta {
             turn_settled: false,
             pending_route: None,
             review_binding: None,
+            last_context_tokens: 0,
+            rotation: None,
+            runtime_mode: None,
         }
     }
 }
@@ -241,6 +286,18 @@ pub struct NodeMeta {
     #[serde(default)]
     pub ownership_version: u64,
     pub attestation: Option<Attestation>,
+    /// Review rounds submitted against this node; a fresh reviewer never resets it.
+    #[serde(default)]
+    pub review_rounds: u32,
+    /// Lead/Coordinator reason allowing a review round beyond the second.
+    #[serde(default)]
+    pub review_round_override: Option<String>,
+    /// Set by FixNow triage: an APPROVE at or after this review generation is required.
+    #[serde(default)]
+    pub rereview_after_generation: Option<u64>,
+    /// Review generation of the latest APPROVE.
+    #[serde(default)]
+    pub last_approve_generation: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +320,9 @@ pub struct MissionMeta {
     /// Recorded when the tree reaches `Paused`; cleared when it runs again.
     #[serde(default)]
     pub checkpoint: Option<MissionCheckpoint>,
+    /// Mission-scope `v1::RuntimeMode`, validated at create and updated by `SetPermissions`.
+    #[serde(default)]
+    pub runtime_mode: Option<i32>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -315,6 +375,9 @@ pub struct InternalState {
     pub removed_watcher_missions: BTreeMap<String, String>,
     #[serde(default)]
     pub removed_watcher_targets: BTreeMap<String, RemovedWatcherTarget>,
+    /// Wave id to host-only barrier state; retired ids are never reused.
+    #[serde(default)]
+    pub wave_meta: BTreeMap<String, WaveMeta>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +385,32 @@ pub struct RemovedWatcherTarget {
     pub root_id: String,
     #[serde(default)]
     pub rule_id: String,
+    /// Watcher cursor generation at removal; notifications at other generations are stale.
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub mission_id: String,
+}
+
+/// Host-only wave barrier state alongside the public `v1::Wave` row.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaveMeta {
+    /// True once the member count is fixed (by `expected_count` or by sealing).
+    pub armed: bool,
+    pub expected_count: Option<u64>,
+    /// Spawned members; written only by `waves::on_member_spawned` in the spawn tx.
+    pub member_count: u64,
+    pub retired: bool,
+    /// A fired barrier whose parent could not be woken yet; delivered once on resume.
+    pub wake_pending: Option<WakeRecord>,
+}
+
+/// One fired wave barrier awaiting delivery to its parent.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WakeRecord {
+    pub generation: u64,
+    pub receipt_ref: String,
+    pub child_results_ref: String,
 }
 
 /// A destination's acceptance of one preparation of a handoff; a re-prepare needs a fresh one.

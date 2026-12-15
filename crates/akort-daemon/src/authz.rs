@@ -13,6 +13,8 @@ use crate::plan_engine::{MAX_COMPACT_SELECTION, decode_run_selection_bytes};
 use crate::staging::{STAGED_BATCH_KIND, digest as staged_digest, target_key};
 use crate::state::{DaemonState, ref_id};
 
+pub mod custom_roles;
+
 pub const AGENT_TOKEN_PREFIX: &str = "akort-agent:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

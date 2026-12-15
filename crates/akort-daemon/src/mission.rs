@@ -26,7 +26,10 @@ use crate::scheduler;
 use crate::state::{AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
-pub(crate) mod waves;
+pub mod control;
+pub mod rotation;
+pub mod watchers;
+pub mod waves;
 
 pub const OUTBOX_KIND_STEER: &str = "steer_agent";
 pub const OUTBOX_KIND_RESTART_AGENT: &str = "restart_agent";
@@ -487,6 +490,7 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
             owner_epoch: 1,
             owner_environment_id: env,
             checkpoint: None,
+            runtime_mode: None,
         },
     );
     let counts = tx.state().agent_counts(&mission_id);
@@ -2472,6 +2476,8 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
                 crate::state::RemovedWatcherTarget {
                     root_id: agent_id.clone(),
                     rule_id,
+                    generation: 0,
+                    mission_id: String::new(),
                 },
             );
         }

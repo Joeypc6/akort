@@ -764,6 +764,10 @@ async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
                         repo_id: "atlas-app".into(),
                         attestation: None,
                         ownership_version: 0,
+                        review_rounds: 0,
+                        review_round_override: None,
+                        rereview_after_generation: None,
+                        last_approve_generation: None,
                     },
                 );
                 tx.put(v1::PlanNode {

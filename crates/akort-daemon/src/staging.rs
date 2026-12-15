@@ -207,3 +207,11 @@ pub(crate) fn read_rows<M: Message + Default>(
     }
     Ok(rows)
 }
+
+/// Maintenance GC of idle unsealed chunks and aged sealed/consumed batches, skipping live references; returns rows removed.
+pub async fn gc_staged(
+    _daemon: &crate::daemon::AkortDaemon,
+    _now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, tonic::Status> {
+    Ok(0)
+}

@@ -12,6 +12,8 @@ use crate::plan_engine::canonical_path;
 use crate::state::{ResourceMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
+pub mod revocation;
+
 /// Host-local runtime resources: `compile` is a two-slot semaphore, the others are exclusive.
 pub const DEFAULT_RESOURCES: &[(&str, u32)] = &[("compile", 2), ("cargo-build", 1), ("gpu", 1)];
 
@@ -219,6 +221,11 @@ pub(crate) fn register_process(
 
 /// Records the kill intent only for a verified handle with a matching start identity; the signal is
 /// sent by the effect worker after commit, never inferred from a process name.
+/// `DeclareResource` (OwnerOnly): upserts `ResourceMeta.capacity`.
+pub fn declare_resource(_tx: &mut Tx, _request: &v1::DeclareResourceRequest) -> Decision {
+    Err(crate::error::unsupported())
+}
+
 pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Decision {
     let process_ref = request.process_ref.clone().ok_or_else(invalid)?;
     let process = tx

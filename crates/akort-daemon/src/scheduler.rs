@@ -1367,6 +1367,8 @@ fn resolve_review(
         round: last_round + 1,
         tail_items: request.tail_items.clone(),
         plan_id,
+        structural_revision: 0,
+        review_generation: 0,
     };
     Ok(Some((binding, live_holder)))
 }

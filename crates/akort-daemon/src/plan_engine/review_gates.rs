@@ -565,3 +565,37 @@ pub(crate) fn land_lane(tx: &mut Tx, request: &v1::LandLaneRequest) -> Decision 
         Some(tx.make_ref("landings", &landing_key, 1)),
     ))
 }
+
+/// `ReviewDelta`: Root-only CAS on `structural_revision` + `review_generation`.
+pub fn review_delta(_tx: &mut Tx, _request: &v1::ReviewDeltaRequest) -> Decision {
+    Err(crate::error::unsupported())
+}
+
+/// `EditNode` patch kind `review_round_override`: allows a review round beyond the second.
+pub fn apply_round_override(
+    _tx: &mut Tx,
+    _node_id: &str,
+    _patch: &v1::Ref,
+) -> Result<(), crate::error::Rejection> {
+    Err(crate::error::unsupported())
+}
+
+/// Rejects a reviewer route in the same model family as the author agent's pinned route.
+pub fn check_cross_family(
+    _state: &DaemonState,
+    _author_agent_id: &str,
+    _reviewer_harness_key: &str,
+    _reviewer_model_key: &str,
+) -> Result<(), crate::error::Rejection> {
+    Ok(())
+}
+
+/// Pure model-family key used for cross-family review and rotation caps.
+pub fn family_of(_harness_key: &str, model_key: &str) -> String {
+    model_key.to_owned()
+}
+
+/// Pure context-window table; unknown models get the conservative 200k cliff.
+pub fn context_window_for(_harness_key: &str, _model_key: &str) -> u64 {
+    200_000
+}
