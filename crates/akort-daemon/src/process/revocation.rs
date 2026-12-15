@@ -12,7 +12,7 @@ use tonic::Status;
 
 use super::{
     Liveness, ProcessHost, ProcfsHost, SignalOutcome, drop_lease, fenced_lease, holder_processes,
-    is_revoking, start_ticks,
+    is_revoking,
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue};
@@ -36,6 +36,9 @@ pub struct BoundProcess {
     pub environment_id: String,
     pub pid: u32,
     pub start_identity: String,
+    /// Group members verified in an earlier observation: the continuity set for this leader's PGID.
+    #[serde(default)]
+    pub known_members: Vec<(u32, String)>,
 }
 
 impl From<&v1::OwnedProcess> for BoundProcess {
@@ -45,6 +48,7 @@ impl From<&v1::OwnedProcess> for BoundProcess {
             environment_id: process.environment_id.clone(),
             pid: process.pid,
             start_identity: process.start_identity.clone(),
+            known_members: Vec::new(),
         }
     }
 }
@@ -164,51 +168,67 @@ impl ProcessSignaler for PidfdKill {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Quiescence {
     Quiescent,
-    /// Live identities to kill: the leader and/or verified group survivors.
+    /// Live identities to kill: the leader and/or group members proven continuous with it.
     Busy(Vec<(u32, String)>),
     Unknown,
+    /// Group members whose continuity with the leader cannot be proven; never signalled, left to the operator.
+    Orphaned,
 }
 
-/// Enumerates group `pid` before inspecting the leader, so an `Alive` leader proves the snapshot is its group.
-fn assess(host: &dyn ProcessHost, process: &BoundProcess) -> Quiescence {
+/// Assesses one bound process and returns it with its continuity set extended by this observation.
+fn assess(host: &dyn ProcessHost, mut process: BoundProcess) -> (BoundProcess, Quiescence) {
     let members = host.group_members(process.pid);
     let leader = host.inspect(process.pid, &process.start_identity);
-    match leader {
-        Liveness::Unknown => return Quiescence::Unknown,
+    let alive = match leader {
+        Liveness::Unknown => return (process, Quiescence::Unknown),
         // A PGID number is never reallocated while any member lives, so a reused pid means the group emptied.
-        Liveness::Reused => return Quiescence::Quiescent,
-        Liveness::Alive | Liveness::Exited => {}
-    }
+        Liveness::Reused => return (process, Quiescence::Quiescent),
+        Liveness::Alive => true,
+        Liveness::Exited => false,
+    };
+    let leader_target = (process.pid, process.start_identity.clone());
     let Some(members) = members else {
-        return match leader {
-            Liveness::Alive => {
-                Quiescence::Busy(vec![(process.pid, process.start_identity.clone())])
-            }
-            _ => Quiescence::Unknown,
+        let quiescence = if alive {
+            Quiescence::Busy(vec![leader_target])
+        } else {
+            Quiescence::Unknown
         };
+        return (process, quiescence);
     };
     let others: Vec<(u32, String)> = members
         .into_iter()
         .filter(|(pid, _)| *pid != process.pid)
         .collect();
-    let leader_start = start_ticks(&process.start_identity);
-    // Dead leader: a survivor counts only with its own identity started no earlier than the leader.
-    let mut survivors = Vec::new();
-    for (pid, identity) in others {
-        match (leader_start, start_ticks(&identity)) {
-            (Some(leader), Some(start)) if start >= leader => survivors.push((pid, identity)),
-            _ if leader == Liveness::Alive => {}
-            _ => return Quiescence::Unknown,
+    // A PGID is reused only after its group empties, so a snapshot (taken before the leader check) that
+    // holds the verified-alive leader or an already-known member proves these members are the same group;
+    // without such an anchor the group may have emptied and been reused, so nothing new is trusted.
+    let continuous = alive
+        || others
+            .iter()
+            .any(|member| process.known_members.contains(member));
+    if !continuous {
+        let quiescence = if others.is_empty() {
+            Quiescence::Quiescent
+        } else {
+            Quiescence::Orphaned
+        };
+        return (process, quiescence);
+    }
+    for member in &others {
+        if !process.known_members.contains(member) {
+            process.known_members.push(member.clone());
         }
     }
-    if leader == Liveness::Alive {
-        survivors.insert(0, (process.pid, process.start_identity.clone()));
+    let mut targets = others;
+    if alive {
+        targets.insert(0, leader_target);
     }
-    if survivors.is_empty() {
+    let quiescence = if targets.is_empty() {
         Quiescence::Quiescent
     } else {
-        Quiescence::Busy(survivors)
-    }
+        Quiescence::Busy(targets)
+    };
+    (process, quiescence)
 }
 
 /// Starts the process-effects worker; it exits on daemon shutdown.
@@ -532,10 +552,7 @@ async fn run_revocation(
         .partition(|process| process.environment_id == env);
     let assessed: Vec<(BoundProcess, Quiescence)> = local
         .into_iter()
-        .map(|process| {
-            let quiescence = assess(host, &process);
-            (process, quiescence)
-        })
+        .map(|process| assess(host, process))
         .collect();
     let key = effect.key.clone();
     host_tx(daemon, move |tx| {
@@ -548,6 +565,7 @@ async fn run_revocation(
         }
         let mut unknown = false;
         let mut busy = false;
+        let mut orphaned = false;
         for (process, quiescence) in &assessed {
             match quiescence {
                 Quiescence::Quiescent => observe(
@@ -557,6 +575,15 @@ async fn run_revocation(
                     "quiescent",
                 )?,
                 Quiescence::Unknown => unknown = true,
+                Quiescence::Orphaned => {
+                    orphaned = true;
+                    observe(
+                        tx,
+                        &key,
+                        &orphaned_observation(&process.process_ref, &process.start_identity),
+                        "orphaned",
+                    )?;
+                }
                 Quiescence::Busy(targets) => {
                     busy = true;
                     for (pid, identity) in targets {
@@ -594,8 +621,8 @@ async fn run_revocation(
             );
             return Ok(true);
         }
-        if assessed.is_empty() || !remote.is_empty() {
-            // Nothing local left to prove: the claimed ledger row awaits ForceRelease{confirm_quiesced} (D-11).
+        if orphaned || assessed.is_empty() || !remote.is_empty() {
+            // Nothing local left to prove: the claimed ledger row awaits ForceRelease{confirm_quiesced}.
             retire(tx, &key)?;
             return Ok(false);
         }
@@ -610,6 +637,10 @@ fn quiescent_observation(process_ref: &str, start_identity: &str) -> String {
     format!("quiescent:{process_ref}:{start_identity}")
 }
 
+fn orphaned_observation(process_ref: &str, start_identity: &str) -> String {
+    format!("orphaned:{process_ref}:{start_identity}")
+}
+
 /// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node.
 pub fn settle_revocation(tx: &mut Tx, lease_id: &str, fence: u64) -> Result<(), Rejection> {
     let lease = fenced_lease(tx, lease_id, fence)?;
@@ -620,7 +651,7 @@ pub fn settle_revocation(tx: &mut Tx, lease_id: &str, fence: u64) -> Result<(), 
     Ok(())
 }
 
-/// Operator attestation (D-11): every *current* local registration must already be proven quiescent.
+/// Operator attestation (D-11): every *current* local registration must be proven quiescent or orphaned.
 pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rejection> {
     if !is_revoking(lease) {
         return Err(issue(IssueCode::GateBlocked));
@@ -647,12 +678,14 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rej
         .filter(|process| process.environment_id == tx.env)
         .collect();
     for process in &local {
-        let observation = quiescent_observation(&ref_id(&process.r#ref), &process.start_identity);
+        let process_ref = ref_id(&process.r#ref);
+        let quiescent = quiescent_observation(&process_ref, &process.start_identity);
+        let orphaned = orphaned_observation(&process_ref, &process.start_identity);
         let proven = keys.iter().any(|(key, _)| {
             tx.sql
                 .query_row(
-                    "SELECT 1 FROM effect_observations WHERE effect_key = ?1 AND observation_id = ?2",
-                    params![key, observation],
+                    "SELECT 1 FROM effect_observations WHERE effect_key = ?1 AND observation_id IN (?2, ?3)",
+                    params![key, quiescent, orphaned],
                     |_| Ok(()),
                 )
                 .optional()

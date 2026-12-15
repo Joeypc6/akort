@@ -420,11 +420,6 @@ pub trait ProcessHost: Send + Sync {
     }
 }
 
-/// The kernel start time inside a `procfs:<ticks>` identity; other identity schemes are not comparable.
-pub fn start_ticks(start_identity: &str) -> Option<u64> {
-    start_identity.strip_prefix("procfs:")?.parse().ok()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignalOutcome {
     Signaled,

@@ -29,6 +29,7 @@ struct Table {
     killed: Mutex<Vec<(u32, String)>>,
     refused: Mutex<Vec<(u32, String)>>,
     fail_signals: Mutex<bool>,
+    stubborn: Mutex<Vec<u32>>,
     wake: Option<tokio::sync::mpsc::UnboundedSender<u32>>,
 }
 
@@ -87,7 +88,7 @@ impl ProcessHost for Table {
 
 impl ProcessSignaler for Table {
     fn kill(&self, pid: u32, start_identity: &str) -> SignalOutcome {
-        if *self.fail_signals.lock().unwrap() {
+        if *self.fail_signals.lock().unwrap() || self.stubborn.lock().unwrap().contains(&pid) {
             return SignalOutcome::Failed("EPERM".into());
         }
         let mut procs = self.procs.lock().unwrap();
@@ -576,8 +577,9 @@ async fn a_dead_leader_with_a_surviving_child_is_not_quiescent_until_the_child_i
     let dir = TestDir::new("lease-orphan");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
+    table.spawn(900_100, 100, 900_100);
     table.spawn(900_101, 150, 900_100);
-    table.spawn(900_102, 50, 900_100);
+    table.stubborn.lock().unwrap().push(900_101);
     register(
         &daemon,
         "proc-leader",
@@ -589,25 +591,76 @@ async fn a_dead_leader_with_a_surviving_child_is_not_quiescent_until_the_child_i
     .await;
     let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
 
-    let report = drain(&daemon, &table, false).await;
-    assert_eq!(report.retries_pending, 1);
-    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
-    assert!(
-        pending_kills(&daemon).is_empty(),
-        "an older group member is unproven: nothing is signalled"
+    assert_eq!(drain(&daemon, &table, false).await.retries_pending, 1);
+    assert_eq!(
+        pending_kills(&daemon),
+        vec![
+            format!("kill:proc-leader:procfs:100@{lease_id}:{fence}:0"),
+            format!("kill:proc-leader:procfs:150@{lease_id}:{fence}:0"),
+        ],
+        "the alive leader anchors its group: both are known and targeted"
+    );
+    drain(&daemon, &table, false).await;
+    assert_eq!(
+        table.killed(),
+        vec![900_100],
+        "the child survived its first signal"
     );
 
-    table.exit(900_102);
+    table.stubborn.lock().unwrap().clear();
     drain(&daemon, &table, true).await;
+    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
     let child_kill = format!("kill:proc-leader:procfs:150@{lease_id}:{fence}:1");
-    assert_eq!(pending_kills(&daemon), vec![child_kill.clone()]);
+    assert_eq!(
+        pending_kills(&daemon),
+        vec![child_kill],
+        "a known member keeps continuity"
+    );
     drain(&daemon, &table, false).await;
-    assert_eq!(table.killed(), vec![900_101]);
+    assert_eq!(table.killed(), vec![900_100, 900_101]);
 
     drain(&daemon, &table, true).await;
     assert!(lease(&daemon, &lease_id).is_none());
     assert_promoted(&daemon);
     assert!(table.refused.lock().unwrap().is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_reused_pgid_whose_new_leader_left_children_is_never_signalled() {
+    let dir = TestDir::new("lease-pgid-reuse");
+    let daemon = open_seeded(&dir, clock());
+    register(
+        &daemon,
+        "proc-gone",
+        "agent-rev-a",
+        900_700,
+        100,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let table = Table::default();
+    table.spawn(900_701, 300, 900_700);
+    table.spawn(900_702, 400, 900_700);
+
+    for retries in [false, true] {
+        assert_eq!(drain(&daemon, &table, retries).await.retries_pending, 0);
+    }
+    assert!(table.killed().is_empty() && table.refused.lock().unwrap().is_empty());
+    assert!(pending_kills(&daemon).is_empty());
+    assert!(revoking(
+        &lease(&daemon, &lease_id).expect("fenced for the operator")
+    ));
+    assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("done"));
+    assert_eq!(ledger(&daemon, &key), Some(("claimed".into(), None)));
+
+    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert_promoted(&daemon);
+    assert!(table.killed().is_empty());
     shutdown(daemon);
 }
 
