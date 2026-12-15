@@ -67,8 +67,24 @@ pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
     a == b || nested(a, b) || nested(b, a)
 }
 
+/// Per-path bounds, checked on every inline and batch path before canonicalization or any lock lookup.
+const MAX_GRANT_PATH_BYTES: usize = 4096;
+const MAX_GRANT_PATH_SEGMENTS: usize = 64;
+
+fn bounded_canonical_path(raw: &str) -> Result<String, crate::error::Rejection> {
+    if raw.len() > MAX_GRANT_PATH_BYTES {
+        return Err(invalid());
+    }
+    let path = canonical_path(raw).ok_or_else(invalid)?;
+    if path.split('/').count() > MAX_GRANT_PATH_SEGMENTS {
+        return Err(invalid());
+    }
+    Ok(path)
+}
+
 /// Locks in `repo_id` overlapping any of the canonical `paths`, each lock once.
-/// Cost per requested path of depth d: d ancestor lookups plus one range scan over its descendants, O((d + k) log N) for N locks and k hits, so a 4,096-path batch never scans every lock.
+/// Per path (≤ 64 segments, ≤ 4,096 bytes): one key allocation, ≤ 64 ancestor lookups on borrowed
+/// prefixes of that key, and one descendant range scan: O((d + k) log N) for N locks and k hits.
 fn overlapping_locks<'a>(
     tx: &'a Tx,
     repo_id: &str,
@@ -76,24 +92,30 @@ fn overlapping_locks<'a>(
 ) -> Vec<&'a v1::FileLock> {
     let locks = tx.rows::<v1::FileLock>();
     let mut hits: BTreeMap<&str, &v1::FileLock> = BTreeMap::new();
+    let repo_prefix = lock_key(repo_id, "");
+    let prefix = repo_prefix.len();
+    let mut key = String::new();
     for path in paths {
-        let mut candidates = vec![lock_key(repo_id, path)];
-        candidates.extend(
-            path.match_indices('/')
-                .map(|(at, _)| lock_key(repo_id, &path[..at])),
-        );
-        let ancestors = candidates
-            .iter()
-            .filter_map(|key| locks.get_key_value(key.as_str()));
-        let below = format!("{}/", lock_key(repo_id, path));
-        let above = format!("{}0", lock_key(repo_id, path));
-        let range = (
-            Bound::Included(below.as_str()),
-            Bound::Excluded(above.as_str()),
-        );
-        for (key, lock) in ancestors.chain(locks.range::<str, _>(range)) {
+        key.clear();
+        key.push_str(&repo_prefix);
+        key.push_str(path);
+        let ancestors = path
+            .match_indices('/')
+            .map(|(at, _)| &key[..prefix + at])
+            .chain(std::iter::once(key.as_str()))
+            .filter_map(|ancestor| locks.get_key_value(ancestor));
+        for (lock_id, lock) in ancestors {
             if lock.repo_id == repo_id && paths_overlap(path, &lock.canonical_path) {
-                hits.insert(key, lock);
+                hits.insert(lock_id, lock);
+            }
+        }
+        key.push('/');
+        let descendants = locks
+            .range::<str, _>((Bound::Included(key.as_str()), Bound::Unbounded))
+            .take_while(|(lock_id, _)| lock_id.starts_with(key.as_str()));
+        for (lock_id, lock) in descendants {
+            if lock.repo_id == repo_id && paths_overlap(path, &lock.canonical_path) {
+                hits.insert(lock_id, lock);
             }
         }
     }
@@ -153,7 +175,7 @@ pub(crate) fn grant_files(tx: &mut Tx, request: &v1::GrantFilesRequest) -> Decis
     }
     let mut paths = BTreeSet::new();
     for path in &raw_paths {
-        paths.insert(canonical_path(path).ok_or_else(invalid)?);
+        paths.insert(bounded_canonical_path(path)?);
     }
     let conflicts: Vec<&v1::FileLock> = overlapping_locks(tx, &request.repo_id, &paths)
         .into_iter()

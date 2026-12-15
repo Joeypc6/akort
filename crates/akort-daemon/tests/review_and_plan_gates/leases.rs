@@ -551,7 +551,7 @@ async fn every_lease_bound_process_must_quiesce_before_promotion() {
     );
     assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
     assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
-    let old_kill = format!("kill:proc-old:procfs:10@{lease_id}:{fence}:0");
+    let old_kill = format!("kill:proc-old:900001:procfs:10@{lease_id}:{fence}:0");
     assert_eq!(pending_kills(&daemon), vec![old_kill.clone()]);
 
     drain(&daemon, &table, false).await;
@@ -595,8 +595,8 @@ async fn a_dead_leader_with_a_surviving_child_is_not_quiescent_until_the_child_i
     assert_eq!(
         pending_kills(&daemon),
         vec![
-            format!("kill:proc-leader:procfs:100@{lease_id}:{fence}:0"),
-            format!("kill:proc-leader:procfs:150@{lease_id}:{fence}:0"),
+            format!("kill:proc-leader:900100:procfs:100@{lease_id}:{fence}:0"),
+            format!("kill:proc-leader:900101:procfs:150@{lease_id}:{fence}:0"),
         ],
         "the alive leader anchors its group: both are known and targeted"
     );
@@ -610,7 +610,7 @@ async fn a_dead_leader_with_a_surviving_child_is_not_quiescent_until_the_child_i
     table.stubborn.lock().unwrap().clear();
     drain(&daemon, &table, true).await;
     assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
-    let child_kill = format!("kill:proc-leader:procfs:150@{lease_id}:{fence}:1");
+    let child_kill = format!("kill:proc-leader:900101:procfs:150@{lease_id}:{fence}:1");
     assert_eq!(
         pending_kills(&daemon),
         vec![child_kill],
@@ -810,7 +810,7 @@ async fn a_reused_pid_is_never_signalled() {
         "both pids now name different processes"
     );
     assert_eq!(
-        ledger(&daemon, "kill:proc-kill:procfs:10"),
+        ledger(&daemon, "kill:proc-kill:900201:procfs:10"),
         Some(("settled".into(), Some("not_running".into())))
     );
     assert!(
@@ -845,11 +845,11 @@ async fn transient_kill_failures_stay_retryable_and_ack_the_real_result() {
     let report = drain(&daemon, &table, false).await;
     assert_eq!(report.retries_pending, 1);
     assert_eq!(
-        ledger(&daemon, "kill:proc-k:procfs:30"),
+        ledger(&daemon, "kill:proc-k:900301:procfs:30"),
         Some(("settled".into(), Some("failed".into())))
     );
     assert_eq!(
-        outbox_state(&daemon, "kill:proc-k:procfs:30#1").as_deref(),
+        outbox_state(&daemon, "kill:proc-k:900301:procfs:30#1").as_deref(),
         Some("pending")
     );
     assert_eq!(
@@ -862,7 +862,7 @@ async fn transient_kill_failures_stay_retryable_and_ack_the_real_result() {
     drain(&daemon, &table, true).await;
     assert_eq!(table.killed(), vec![900_301]);
     assert_eq!(
-        ledger(&daemon, "kill:proc-k:procfs:30#1"),
+        ledger(&daemon, "kill:proc-k:900301:procfs:30#1"),
         Some(("settled".into(), Some("signaled".into())))
     );
     shutdown(daemon);
@@ -1005,6 +1005,16 @@ async fn confirm_quiesced_rechecks_current_local_registrations() {
     assert!(revoking(
         &lease(&daemon, &lease_id).expect("a local process is now bound")
     ));
+
+    // The way out: a plain ForceRelease re-arms the parked revocation onto the new roster.
+    let rearmed = force(&daemon, &lease_id, fence, false).await;
+    assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
+    drain(&daemon, &table, true).await;
+    drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), vec![900_401]);
+    drain(&daemon, &table, true).await;
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert_promoted(&daemon);
     shutdown(daemon);
 }
 
@@ -1275,5 +1285,266 @@ async fn mcp_contract_publish_is_served() {
             .any(|c| c.name == "bundle-api" && c.version == 1)
     });
     assert!(published);
+    shutdown(daemon);
+}
+
+/// Re-points `id` at a new pid the way the harness launcher does: a raw `processes` write, no `register_process`.
+async fn relaunch_under_ref(daemon: &AkortDaemon, id: &str, agent: &str, pid: u32, start: u64) {
+    let process = owned(id, agent, pid, start, ids::ENV_LOCAL);
+    daemon
+        .host(move |tx| {
+            tx.put(process);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("relaunch");
+}
+
+#[tokio::test]
+async fn a_replacement_pid_under_the_same_ref_is_bound_and_must_quiesce_before_settle() {
+    let dir = TestDir::new("lease-ref-relaunch");
+    let daemon = open_seeded(&dir, clock());
+    let table = Table::default();
+    table.spawn(900_801, 81, 900_801);
+    table.spawn(900_802, 82, 900_802);
+    register(
+        &daemon,
+        "proc-s",
+        "agent-rev-a",
+        900_801,
+        81,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    relaunch_under_ref(&daemon, "proc-s", "agent-rev-a", 900_802, 82).await;
+    table.stubborn.lock().unwrap().push(900_802);
+
+    drain(&daemon, &table, false).await;
+    assert_eq!(
+        pending_kills(&daemon),
+        vec![
+            format!("kill:proc-s:900801:procfs:81@{lease_id}:{fence}:0"),
+            format!("kill:proc-s:900802:procfs:82@{lease_id}:{fence}:0"),
+        ],
+        "the new identity joins the bound set beside the captured one"
+    );
+    drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), vec![900_801]);
+
+    drain(&daemon, &table, true).await;
+    assert!(
+        revoking(&lease(&daemon, &lease_id).expect("still fenced")),
+        "the captured pid is gone but the replacement is alive"
+    );
+    assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
+
+    table.stubborn.lock().unwrap().clear();
+    drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), vec![900_801, 900_802]);
+    drain(&daemon, &table, true).await;
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert_promoted(&daemon);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_captured_unknown_blocks_confirm_after_reassignment_and_a_moved_lane_or_fence_rejects() {
+    let dir = TestDir::new("lease-confirm-union");
+    let daemon = open_seeded(&dir, clock());
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "atlas-app",
+            v1::PlanNode {
+                id: "lane-unk".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                owner: "agent-rev-owner-a".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add lane");
+    register(
+        &daemon,
+        "proc-u",
+        "agent-rev-owner-a",
+        900_901,
+        91,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let table = Table::default();
+    table.spawn(900_901, 91, 900_901);
+    table.mark_unknown(900_901);
+    let (lease_id, fence) = forced_rig(&daemon, "lane-unk").await;
+    assert_eq!(drain(&daemon, &table, true).await.retries_pending, 1);
+
+    let edit = daemon
+        .submit(
+            &owner(),
+            v1::EditNodeRequest {
+                meta: meta(node("lane-unk"), node_revision(&daemon, "lane-unk")),
+                patch_ref: Some(v1::Ref {
+                    kind: "owner".into(),
+                    id: "agent-rev-owner-b".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("edit owner");
+    assert_accepted(&edit);
+    assert_rejected(
+        &force(&daemon, &lease_id, fence, true).await,
+        IssueCode::GateBlocked,
+    );
+
+    // The next attempt rebinds to the new owner but keeps the captured Unknown identity.
+    assert_eq!(drain(&daemon, &table, true).await.retries_pending, 1);
+    assert_rejected(
+        &force(&daemon, &lease_id, fence, true).await,
+        IssueCode::GateBlocked,
+    );
+    assert_rejected(
+        &force(&daemon, &lease_id, fence - 1, true).await,
+        IssueCode::RevisionConflict,
+    );
+    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
+    assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
+    assert!(table.killed().is_empty(), "unknown is never signalled");
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_direct_kill_signals_verified_group_members_and_never_a_non_continuous_group() {
+    let dir = TestDir::new("kill-group");
+    let daemon = open_seeded(&dir, clock());
+    let table = Table::default();
+    table.spawn(901_001, 101, 901_001);
+    table.spawn(901_002, 102, 901_001);
+    table.spawn(901_003, 102, 901_001);
+    register(
+        &daemon,
+        "proc-g",
+        "agent-rev-z",
+        901_001,
+        101,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    assert_eq!(
+        phase(&kill_request(&daemon, "proc-g", 101).await),
+        v1::ReceiptPhase::Accepted
+    );
+    drain(&daemon, &table, false).await;
+    assert_eq!(
+        table.killed(),
+        vec![901_001, 901_002, 901_003],
+        "leader and both same-tick children, each by its own identity"
+    );
+    assert_eq!(
+        ledger(&daemon, "kill:proc-g:901001:procfs:101"),
+        Some(("settled".into(), Some("signaled".into())))
+    );
+
+    // The registered leader is gone and its PGID now holds an unrelated group.
+    register(
+        &daemon,
+        "proc-h",
+        "agent-rev-z",
+        901_100,
+        110,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    table.spawn(901_101, 300, 901_100);
+    assert_eq!(
+        phase(&kill_request(&daemon, "proc-h", 110).await),
+        v1::ReceiptPhase::Accepted
+    );
+    assert_eq!(drain(&daemon, &table, true).await.retries_pending, 0);
+    assert_eq!(table.killed(), vec![901_001, 901_002, 901_003]);
+    assert!(table.refused.lock().unwrap().is_empty());
+    assert_eq!(
+        ledger(&daemon, "kill:proc-h:901100:procfs:110"),
+        Some(("settled".into(), Some("orphaned".into())))
+    );
+    table.exit(901_101);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn siblings_with_an_equal_start_tick_get_distinct_revocation_kill_keys() {
+    let dir = TestDir::new("lease-sibling-keys");
+    let daemon = open_seeded(&dir, clock());
+    let table = Table::default();
+    table.spawn(902_000, 200, 902_000);
+    table.spawn(902_001, 250, 902_000);
+    table.spawn(902_002, 250, 902_000);
+    register(
+        &daemon,
+        "proc-sib",
+        "agent-rev-a",
+        902_000,
+        200,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+
+    drain(&daemon, &table, false).await;
+    assert_eq!(
+        pending_kills(&daemon),
+        vec![
+            format!("kill:proc-sib:902000:procfs:200@{lease_id}:{fence}:0"),
+            format!("kill:proc-sib:902001:procfs:250@{lease_id}:{fence}:0"),
+            format!("kill:proc-sib:902002:procfs:250@{lease_id}:{fence}:0"),
+        ]
+    );
+    drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), vec![902_000, 902_001, 902_002]);
+    drain(&daemon, &table, true).await;
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert_promoted(&daemon);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_legacy_pre_pid_kill_key_still_decodes_and_drains() {
+    let dir = TestDir::new("kill-legacy-key");
+    let daemon = open_seeded(&dir, clock());
+    let table = Table::default();
+    table.spawn(903_000, 120, 903_000);
+    register(
+        &daemon,
+        "proc-legacy",
+        "agent-rev-z",
+        903_000,
+        120,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let legacy_key = "kill:proc-legacy:procfs:120";
+    rusqlite::Connection::open(daemon.database_path())
+        .expect("ledger")
+        .execute(
+            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+             VALUES (?1, 'kill_process', 'processes', 'proc-legacy', ?2, 'pending', 0)",
+            rusqlite::params![
+                legacy_key,
+                br#"{"pid":903000,"start_identity":"procfs:120","origin":{"Request":{"attempt":0}}}"#.to_vec()
+            ],
+        )
+        .expect("queue a legacy kill intent");
+
+    drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), vec![903_000]);
+    assert_eq!(
+        ledger(&daemon, legacy_key),
+        Some(("settled".into(), Some("signaled".into())))
+    );
+    assert_eq!(outbox_state(&daemon, legacy_key).as_deref(), Some("done"));
     shutdown(daemon);
 }

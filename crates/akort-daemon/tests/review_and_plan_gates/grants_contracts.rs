@@ -884,3 +884,47 @@ async fn grant_overlap_check_stays_fast_for_a_full_batch_against_many_locks() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn grant_paths_over_64_segments_or_4096_bytes_are_rejected_inline_and_batched() {
+    let dir = TestDir::new("grant-path-bounds");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "bound-a").await;
+    let deep = |segments: usize| vec!["d"; segments].join("/");
+    let long = |bytes: usize| "x".repeat(bytes);
+    let locks = |daemon: &AkortDaemon| daemon.read(|s| s.rows::<v1::FileLock>().len());
+    let before = locks(&daemon);
+
+    for over in [deep(65), long(4097)] {
+        assert_rejected(
+            &grant(&daemon, "bound-a", REPO, 0, &[over.as_str(), "ok.rs"], None).await,
+            IssueCode::InvalidArgument,
+        );
+        let batch = stage(
+            &daemon,
+            "bound-a",
+            v1::StagePurpose::FileGrantPaths,
+            format!("ok.rs\n{over}\n").into_bytes(),
+        )
+        .await;
+        assert_rejected(
+            &grant(&daemon, "bound-a", REPO, 0, &[], Some(batch)).await,
+            IssueCode::InvalidArgument,
+        );
+    }
+    assert_eq!(locks(&daemon), before, "a rejected bound writes no lock");
+    assert_eq!(ownership(&daemon, "bound-a"), (0, 0));
+
+    let (at_depth, at_length) = (deep(64), long(4096));
+    assert_accepted(
+        &grant(
+            &daemon,
+            "bound-a",
+            REPO,
+            0,
+            &[at_depth.as_str(), at_length.as_str()],
+            None,
+        )
+        .await,
+    );
+}

@@ -1,6 +1,6 @@
 //! Process-effects worker: sole consumer of `lease_revocation` and `kill_process`, woken by `process_effects_notify`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use tonic::Status;
 
 use super::{
-    Liveness, ProcessHost, ProcfsHost, SignalOutcome, drop_lease, fenced_lease, holder_processes,
-    is_revoking,
+    Liveness, ProcessHost, ProcfsHost, SignalOutcome, drop_lease, fenced_lease, holder_owner,
+    holder_processes, is_revoking,
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{GuardrailEvent, GuardrailKind, Rejection, issue};
@@ -53,6 +53,19 @@ impl From<&v1::OwnedProcess> for BoundProcess {
     }
 }
 
+/// Full process identity: a launcher may re-point one ref at a new pid, so the ref alone never names a process.
+type Identity = (String, u32, String);
+
+impl BoundProcess {
+    fn identity(&self) -> Identity {
+        (
+            self.process_ref.clone(),
+            self.pid,
+            self.start_identity.clone(),
+        )
+    }
+}
+
 /// Every process bound to the holder when the lease was forced REVOKING (re-read on each attempt).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationPayload {
@@ -60,6 +73,9 @@ pub struct RevocationPayload {
     pub fence: u64,
     pub attempt: u32,
     pub holder_id: String,
+    /// Owner of the holder lane when this attempt's roster was bound; a confirm against another owner is stale.
+    #[serde(default)]
+    pub holder_owner: String,
     pub processes: Vec<BoundProcess>,
 }
 
@@ -91,6 +107,9 @@ pub struct KillPayload {
     pub pid: u32,
     pub start_identity: String,
     pub origin: KillOrigin,
+    /// `Request` only: group members verified by an earlier attempt (continuity for the retry).
+    #[serde(default)]
+    pub known_members: Vec<(u32, String)>,
 }
 
 impl KillPayload {
@@ -110,16 +129,18 @@ fn is_revocation_key_of(key: &str, base: &str) -> bool {
             .is_some_and(|rest| rest.starts_with(':'))
 }
 
+/// Keyed by pid and start identity: group siblings may share a start tick. Pre-pid keys
+/// (`kill:<process>:<identity>…`) stay drainable because the worker decodes the payload, never the key.
 pub fn kill_key(process_id: &str, payload: &KillPayload) -> String {
-    let identity = &payload.start_identity;
+    let (pid, identity) = (payload.pid, &payload.start_identity);
     match &payload.origin {
-        KillOrigin::Request { attempt: 0 } => format!("kill:{process_id}:{identity}"),
-        KillOrigin::Request { attempt } => format!("kill:{process_id}:{identity}#{attempt}"),
+        KillOrigin::Request { attempt: 0 } => format!("kill:{process_id}:{pid}:{identity}"),
+        KillOrigin::Request { attempt } => format!("kill:{process_id}:{pid}:{identity}#{attempt}"),
         KillOrigin::Revocation {
             lease_id,
             fence,
             attempt,
-        } => format!("kill:{process_id}:{identity}@{lease_id}:{fence}:{attempt}"),
+        } => format!("kill:{process_id}:{pid}:{identity}@{lease_id}:{fence}:{attempt}"),
     }
 }
 
@@ -340,7 +361,7 @@ pub async fn drain_process_effects(
                 report.retries_pending += 1;
                 continue;
             }
-            run_kill(daemon, signaler, &effect, payload).await?
+            run_kill(daemon, host, signaler, &effect, payload).await?
         } else {
             let Ok(payload) = serde_json::from_slice::<RevocationPayload>(&effect.payload) else {
                 settle(
@@ -487,27 +508,74 @@ async fn settle(
     .await
 }
 
-/// Acks the actual signal result; a failed `KillProcess` request re-enqueues its next attempt.
+/// Live identities a kill intent may signal, from the same group assessment revocation uses.
+enum KillPlan {
+    Signal(Vec<(u32, String)>),
+    /// Leader liveness is unproven; nothing is signalled.
+    Unknown,
+    /// Survivors are not provably the requested group; nothing is signalled.
+    Orphaned,
+}
+
+/// A `Request` assesses its whole group; a `Revocation` kill is one member its revocation already verified.
+fn plan_kill(host: &dyn ProcessHost, payload: &mut KillPayload, process_id: &str) -> KillPlan {
+    if matches!(payload.origin, KillOrigin::Revocation { .. }) {
+        return KillPlan::Signal(vec![(payload.pid, payload.start_identity.clone())]);
+    }
+    let bound = BoundProcess {
+        process_ref: process_id.to_owned(),
+        environment_id: String::new(),
+        pid: payload.pid,
+        start_identity: payload.start_identity.clone(),
+        known_members: std::mem::take(&mut payload.known_members),
+    };
+    let (bound, quiescence) = assess(host, bound);
+    payload.known_members = bound.known_members;
+    match quiescence {
+        Quiescence::Quiescent => KillPlan::Signal(Vec::new()),
+        Quiescence::Busy(targets) => KillPlan::Signal(targets),
+        Quiescence::Unknown => KillPlan::Unknown,
+        Quiescence::Orphaned => KillPlan::Orphaned,
+    }
+}
+
+/// Signals each planned identity through its own pidfd and acks the real result; a failed or
+/// unproven `KillProcess` request re-enqueues its next attempt carrying the verified members.
 async fn run_kill(
     daemon: &AkortDaemon,
+    host: &dyn ProcessHost,
     signaler: &dyn ProcessSignaler,
     effect: &PendingEffect,
-    payload: KillPayload,
+    mut payload: KillPayload,
 ) -> Result<bool, Status> {
     if !claim_effect(daemon, &effect.key, "processes", &effect.target_id).await? {
         return Ok(false);
     }
-    let outcome = signaler.kill(payload.pid, &payload.start_identity);
+    let label = match plan_kill(host, &mut payload, &effect.target_id) {
+        KillPlan::Unknown => "unknown",
+        KillPlan::Orphaned => "orphaned",
+        KillPlan::Signal(targets) => {
+            let outcomes: Vec<SignalOutcome> = targets
+                .iter()
+                .map(|(pid, identity)| signaler.kill(*pid, identity))
+                .collect();
+            if outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, SignalOutcome::Failed(_)))
+            {
+                "failed"
+            } else if outcomes.contains(&SignalOutcome::Signaled) {
+                "signaled"
+            } else {
+                "not_running"
+            }
+        }
+    };
     let (key, process_id) = (effect.key.clone(), effect.target_id.clone());
     host_tx(daemon, move |tx| {
-        let label = match &outcome {
-            SignalOutcome::Signaled => "signaled",
-            SignalOutcome::NotRunning => "not_running",
-            SignalOutcome::Failed(_) => "failed",
-        };
         settle_effect(tx, &key, "processes", &process_id, label)?;
-        match (outcome, payload.origin) {
-            (SignalOutcome::Failed(_), KillOrigin::Request { attempt }) => {
+        match (label, payload.origin.clone()) {
+            ("failed" | "unknown", KillOrigin::Request { attempt }) => {
                 enqueue_kill(
                     tx,
                     &process_id,
@@ -537,15 +605,16 @@ async fn run_revocation(
         return Ok(false);
     }
     let env = daemon.environment_id().to_owned();
-    let mut bound: BTreeMap<String, BoundProcess> = payload
+    // A new identity under a known ref joins the bound set; it never replaces the captured one.
+    let mut bound: BTreeMap<Identity, BoundProcess> = payload
         .processes
         .iter()
-        .map(|process| (process.process_ref.clone(), process.clone()))
+        .map(|process| (process.identity(), process.clone()))
         .collect();
     let current = daemon.read(|state| holder_processes(state, &payload.holder_id));
     for process in &current {
         let process = BoundProcess::from(process);
-        bound.entry(process.process_ref.clone()).or_insert(process);
+        bound.entry(process.identity()).or_insert(process);
     }
     let (local, remote): (Vec<BoundProcess>, Vec<BoundProcess>) = bound
         .into_values()
@@ -563,6 +632,21 @@ async fn run_revocation(
             settle_effect(tx, &key, "leases", &payload.lease_id, "superseded")?;
             return Ok(false);
         }
+        // Reconcile against registrations committed since the pre-assessment read: anything unseen,
+        // or a lane handed to another owner, is bound into the next attempt instead of settling.
+        let seen: BTreeSet<Identity> = assessed
+            .iter()
+            .map(|(process, _)| process)
+            .chain(&remote)
+            .map(BoundProcess::identity)
+            .collect();
+        let unseen: Vec<BoundProcess> = holder_processes(tx.state(), &payload.holder_id)
+            .iter()
+            .map(BoundProcess::from)
+            .filter(|process| !seen.contains(&process.identity()))
+            .collect();
+        let owner = holder_owner(tx.state(), &payload.holder_id);
+        let rebind = !unseen.is_empty() || owner != payload.holder_owner;
         let mut unknown = false;
         let mut busy = false;
         let mut orphaned = false;
@@ -571,7 +655,7 @@ async fn run_revocation(
                 Quiescence::Quiescent => observe(
                     tx,
                     &key,
-                    &quiescent_observation(&process.process_ref, &process.start_identity),
+                    &quiescent_observation(&process.identity()),
                     "quiescent",
                 )?,
                 Quiescence::Unknown => unknown = true,
@@ -611,23 +695,32 @@ async fn run_revocation(
                                     fence: payload.fence,
                                     attempt: payload.attempt,
                                 },
+                                known_members: Vec::new(),
                             },
                         );
                     }
                 }
             }
         }
-        if busy || unknown {
-            let outcome = if busy { "busy" } else { "unknown" };
+        if busy || unknown || rebind {
+            let outcome = if busy {
+                "busy"
+            } else if unknown {
+                "unknown"
+            } else {
+                "rebind"
+            };
             settle_effect(tx, &key, "leases", &payload.lease_id, outcome)?;
             enqueue_revocation(
                 tx,
                 RevocationPayload {
                     attempt: payload.attempt + 1,
+                    holder_owner: owner,
                     processes: assessed
                         .into_iter()
                         .map(|(process, _)| process)
                         .chain(remote)
+                        .chain(unseen)
                         .collect(),
                     ..payload
                 },
@@ -646,8 +739,8 @@ async fn run_revocation(
     .await
 }
 
-fn quiescent_observation(process_ref: &str, start_identity: &str) -> String {
-    format!("quiescent:{process_ref}:{start_identity}")
+fn quiescent_observation((process_ref, pid, start_identity): &Identity) -> String {
+    format!("quiescent:{process_ref}:{pid}:{start_identity}")
 }
 
 fn orphaned_observation(pgid: u32) -> String {
@@ -664,7 +757,41 @@ pub fn settle_revocation(tx: &mut Tx, lease_id: &str, fence: u64) -> Result<(), 
     Ok(())
 }
 
-/// Owner attestation (D-11): each current local registration is quiescent or orphaned by the latest attempt.
+/// Every revocation attempt payload enqueued for `lease_id` at `fence`, oldest first.
+fn revocation_attempts(
+    tx: &Tx,
+    lease_id: &str,
+    fence: u64,
+) -> Result<Vec<RevocationPayload>, Rejection> {
+    let base = revocation_key(lease_id, fence);
+    let rows: Vec<(String, Vec<u8>)> = {
+        let mut stmt = tx
+            .sql
+            .prepare("SELECT intent_key, payload FROM outbox WHERE kind = ?1 AND target_id = ?2")
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        stmt.query_map(params![KIND_LEASE_REVOCATION, lease_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .and_then(Iterator::collect)
+        .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    let mut attempts = Vec::new();
+    for (key, body) in rows {
+        if !is_revocation_key_of(&key, &base) {
+            continue;
+        }
+        // An attempt whose roster cannot be read cannot be proven quiescent.
+        let payload: RevocationPayload =
+            serde_json::from_slice(&body).map_err(|_| issue(IssueCode::GateBlocked))?;
+        attempts.push(payload);
+    }
+    attempts.sort_by_key(|payload| payload.attempt);
+    Ok(attempts)
+}
+
+/// Owner attestation (D-11). Rejected unless the latest attempt was bound at this fence to the current
+/// holder lane, and every local identity captured by any attempt or registered now is proven quiescent
+/// (any attempt) or orphaned (latest attempt). An identity only ever observed Unknown blocks.
 pub(crate) fn confirm_quiesced(
     tx: &mut Tx,
     lease: &v1::Lease,
@@ -674,6 +801,18 @@ pub(crate) fn confirm_quiesced(
     }
     let lease_id = ref_id(&lease.r#ref);
     let base = revocation_key(&lease_id, lease.fence);
+    let attempts = revocation_attempts(tx, &lease_id, lease.fence)?;
+    let Some(latest_attempt) = attempts.last() else {
+        return Err(issue(IssueCode::GateBlocked));
+    };
+    if latest_attempt.fence != lease.fence {
+        return Err(crate::error::revision_conflict(lease.fence));
+    }
+    if latest_attempt.holder_id != lease.holder_id
+        || latest_attempt.holder_owner != holder_owner(tx.state(), &lease.holder_id)
+    {
+        return Err(issue(IssueCode::GateBlocked));
+    }
     let keys: Vec<(String, String)> = {
         let mut stmt = tx
             .sql
@@ -690,10 +829,18 @@ pub(crate) fn confirm_quiesced(
         .into_iter()
         .filter(|(key, _)| is_revocation_key_of(key, &base))
         .collect();
-    let local: Vec<v1::OwnedProcess> = holder_processes(tx.state(), &lease.holder_id)
-        .into_iter()
-        .filter(|process| process.environment_id == tx.env)
-        .collect();
+    let mut identities: BTreeMap<Identity, u32> = BTreeMap::new();
+    for process in attempts.iter().flat_map(|attempt| &attempt.processes) {
+        if process.environment_id == tx.env {
+            identities.insert(process.identity(), process.pid);
+        }
+    }
+    for process in holder_processes(tx.state(), &lease.holder_id) {
+        if process.environment_id == tx.env {
+            let process = BoundProcess::from(&process);
+            identities.insert(process.identity(), process.pid);
+        }
+    }
     let observed = |key: &str, observation: &str| {
         tx.sql
             .query_row(
@@ -708,12 +855,12 @@ pub(crate) fn confirm_quiesced(
     };
     let latest = keys.last().map(|(key, _)| key.as_str());
     let mut orphan = None;
-    for process in &local {
-        let quiescent = quiescent_observation(&ref_id(&process.r#ref), &process.start_identity);
+    for (identity, pid) in &identities {
+        let quiescent = quiescent_observation(identity);
         if keys.iter().any(|(key, _)| observed(key, &quiescent)) {
             continue;
         }
-        let orphaned = orphaned_observation(process.pid);
+        let orphaned = orphaned_observation(*pid);
         if latest.is_some_and(|key| observed(key, &orphaned)) {
             orphan = Some(orphaned);
             continue;
@@ -746,4 +893,36 @@ pub(crate) fn confirm_quiesced(
         settle_effect(tx, &key, "leases", &lease_id, "operator_quiesced")?;
     }
     Ok(orphan)
+}
+
+/// Re-arms a parked revocation (no attempt pending or claimed) so it rebinds the current roster;
+/// the way out after a confirm was rejected for a lane reassignment.
+pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, Rejection> {
+    let lease_id = ref_id(&lease.r#ref);
+    let base = revocation_key(&lease_id, lease.fence);
+    let live: Vec<String> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_id = ?2 AND state IN ('pending', 'claimed')",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        stmt.query_map(params![KIND_LEASE_REVOCATION, lease_id], |row| row.get(0))
+            .and_then(Iterator::collect)
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    if live.iter().any(|key| is_revocation_key_of(key, &base)) {
+        return Ok(false);
+    }
+    let Some(latest) = revocation_attempts(tx, &lease_id, lease.fence)?.pop() else {
+        return Ok(false);
+    };
+    enqueue_revocation(
+        tx,
+        RevocationPayload {
+            attempt: latest.attempt + 1,
+            ..latest
+        },
+    );
+    Ok(true)
 }

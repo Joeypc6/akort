@@ -283,6 +283,7 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
         return Ok(Accepted::completed(lease.fence, result));
     }
     if is_revoking(&lease) {
+        revocation::rearm_revocation(tx, &lease)?;
         return Ok(Accepted::intent(lease.fence, lease.r#ref));
     }
     lease.fence = {
@@ -311,6 +312,7 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
             fence: lease.fence,
             attempt: 0,
             holder_id: lease.holder_id.clone(),
+            holder_owner: holder_owner(tx.state(), &lease.holder_id),
             processes,
         },
     );
@@ -331,14 +333,23 @@ pub(crate) fn holder_processes(state: &DaemonState, holder_id: &str) -> Vec<v1::
         .collect()
 }
 
-/// An agent that holds a REVOKING lease, directly or as owner of the holder lane, may start no new work.
-fn agent_fenced(state: &DaemonState, agent_id: &str) -> bool {
+/// Owner of the lane `holder_id` names; empty for an agent holder.
+pub(crate) fn holder_owner(state: &DaemonState, holder_id: &str) -> String {
+    state
+        .get::<v1::PlanNode>(holder_id)
+        .map(|node| node.owner.clone())
+        .unwrap_or_default()
+}
+
+/// True while `holder_id` holds a REVOKING lease, directly or as owner of the holder lane: it may start
+/// no new process. Launch paths that write `processes` outside `register_process` must check this.
+pub fn admission_fenced(state: &DaemonState, holder_id: &str) -> bool {
     state.rows::<v1::Lease>().values().any(|lease| {
         is_revoking(lease)
-            && (lease.holder_id == agent_id
+            && (lease.holder_id == holder_id
                 || state
                     .get::<v1::PlanNode>(&lease.holder_id)
-                    .is_some_and(|node| node.owner == agent_id))
+                    .is_some_and(|node| node.owner == holder_id))
     })
 }
 
@@ -349,7 +360,7 @@ pub(crate) fn register_process(
     if process.start_identity.is_empty() || ref_id(&process.r#ref).is_empty() {
         return Err(invalid());
     }
-    if agent_fenced(tx.state(), &process.agent_id) {
+    if admission_fenced(tx.state(), &process.agent_id) {
         return Err(issue(IssueCode::GateBlocked));
     }
     tx.put(process);
@@ -377,8 +388,8 @@ pub fn declare_resource(tx: &mut Tx, request: &v1::DeclareResourceRequest) -> De
     ))
 }
 
-/// Records the kill intent only for a verified handle with a matching start identity; the signal is
-/// sent by the effect worker after commit, never inferred from a process name.
+/// Records the kill intent only for a verified handle with a matching start identity; after commit the
+/// effect worker signals its continuity-verified group, member by member, never by name or bare PGID.
 pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Decision {
     let process_ref = request.process_ref.clone().ok_or_else(invalid)?;
     let process = tx
@@ -398,6 +409,7 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
             pid: process.pid,
             start_identity: process.start_identity.clone(),
             origin: revocation::KillOrigin::Request { attempt: 0 },
+            known_members: Vec::new(),
         },
     );
     Ok(Accepted::intent(1, process.r#ref))
@@ -576,6 +588,56 @@ impl UmbrellaWorktree {
 #[cfg(test)]
 mod liveness_tests {
     use super::*;
+
+    #[test]
+    fn admission_is_fenced_only_while_the_holder_or_its_lane_has_a_revoking_lease() {
+        let mut state = DaemonState::default();
+        state.tables.plan_nodes.insert(
+            "lane-x".into(),
+            v1::PlanNode {
+                id: "lane-x".into(),
+                owner: "agent-owner".into(),
+                ..Default::default()
+            },
+        );
+        let lease = |id: &str, holder: &str, revoking: bool| v1::Lease {
+            r#ref: Some(v1::Ref {
+                id: id.into(),
+                ..Default::default()
+            }),
+            holder_id: holder.into(),
+            revoking,
+            state: Some(if revoking {
+                v1::LeaseState::Revoking
+            } else {
+                v1::LeaseState::Active
+            } as i32),
+            ..Default::default()
+        };
+        state
+            .tables
+            .leases
+            .insert("l-agent".into(), lease("l-agent", "agent-direct", false));
+        state
+            .tables
+            .leases
+            .insert("l-lane".into(), lease("l-lane", "lane-x", false));
+        for holder in ["agent-direct", "agent-owner", "lane-x", "agent-other"] {
+            assert!(!admission_fenced(&state, holder), "{holder}: active leases");
+        }
+        state
+            .tables
+            .leases
+            .insert("l-agent".into(), lease("l-agent", "agent-direct", true));
+        state
+            .tables
+            .leases
+            .insert("l-lane".into(), lease("l-lane", "lane-x", true));
+        for holder in ["agent-direct", "agent-owner", "lane-x"] {
+            assert!(admission_fenced(&state, holder), "{holder}: revoking");
+        }
+        assert!(!admission_fenced(&state, "agent-other"));
+    }
 
     #[test]
     fn unreadable_identity_of_a_present_pid_is_unknown_not_exited() {
