@@ -15,7 +15,7 @@ const PROTOS: [&str; 11] = [
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let include_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../proto");
+    let include_root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?).join("../../proto");
     let inputs: Vec<PathBuf> = PROTOS
         .iter()
         .map(|name| include_root.join(format!("akort/v1/{name}.proto")))
