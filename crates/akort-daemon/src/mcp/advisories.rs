@@ -79,13 +79,22 @@ impl AdvisoryTrigger {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Full identity of the session that produced a sample: its `session_handles` key and generation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct SampleSession {
+    pub harness_key: String,
+    pub provider_key: String,
+    pub account_key: String,
+    pub session_gen: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageSample {
     pub context_tokens: u64,
     pub cumulative_input_tokens: u64,
     pub elapsed: Duration,
-    /// `session_handles.session_gen` of the session that produced the sample; `None` never arms a rotation.
-    pub session_gen: Option<u64>,
+    /// The producing session; `None` never arms a rotation.
+    pub session: Option<SampleSession>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -252,7 +261,12 @@ impl AdvisoryTracker {
             .collect()
         };
         if let Some(sink) = self.context_sink.get() {
-            sink.observe(agent_id, role, sample.context_tokens, sample.session_gen);
+            sink.observe(
+                agent_id,
+                role,
+                sample.context_tokens,
+                sample.session.as_ref(),
+            );
         }
         triggers
     }
@@ -547,7 +561,7 @@ mod tests {
         }
     }
 
-    type Observed = (String, CanonicalRole, u64, Option<u64>);
+    type Observed = (String, CanonicalRole, u64, Option<SampleSession>);
 
     #[derive(Default)]
     struct RecordingContextSink(Mutex<Vec<Observed>>);
@@ -558,11 +572,11 @@ mod tests {
             agent_id: &str,
             role: CanonicalRole,
             context_tokens: u64,
-            session_gen: Option<u64>,
+            session: Option<&SampleSession>,
         ) {
             self.0
                 .lock()
-                .push((agent_id.to_owned(), role, context_tokens, session_gen));
+                .push((agent_id.to_owned(), role, context_tokens, session.cloned()));
         }
     }
 
@@ -578,11 +592,17 @@ mod tests {
         tracker.set_context_sink(sink.clone());
         tracker.set_context_sink(Arc::new(RecordingContextSink::default()));
         tracker.record_usage("lead", CanonicalRole::Lead, sample(250_000));
+        let session = SampleSession {
+            harness_key: "claude".into(),
+            provider_key: "anthropic".into(),
+            account_key: "acct".into(),
+            session_gen: 4,
+        };
         tracker.record_usage(
             "lead",
             CanonicalRole::Lead,
             UsageSample {
-                session_gen: Some(4),
+                session: Some(session.clone()),
                 ..sample(260_000)
             },
         );
@@ -590,7 +610,12 @@ mod tests {
             *sink.0.lock(),
             [
                 ("lead".to_owned(), CanonicalRole::Lead, 250_000, None),
-                ("lead".to_owned(), CanonicalRole::Lead, 260_000, Some(4))
+                (
+                    "lead".to_owned(),
+                    CanonicalRole::Lead,
+                    260_000,
+                    Some(session)
+                )
             ]
         );
     }
@@ -666,18 +691,18 @@ mod tests {
             context_tokens: 10_000,
             cumulative_input_tokens: RESEARCH_CHECKIN_INPUT_TOKENS - 1,
             elapsed: RESEARCH_CHECKIN_ELAPSED - Duration::from_secs(1),
-            session_gen: None,
+            session: None,
         };
         assert!(
             tracker
-                .record_usage("r1", CanonicalRole::Researcher, below)
+                .record_usage("r1", CanonicalRole::Researcher, below.clone())
                 .is_empty()
         );
         let at_time = UsageSample {
             elapsed: RESEARCH_CHECKIN_ELAPSED,
             ..below
         };
-        let fired = tracker.record_usage("r1", CanonicalRole::Researcher, at_time);
+        let fired = tracker.record_usage("r1", CanonicalRole::Researcher, at_time.clone());
         assert_eq!(fired.len(), 1);
         assert_eq!(fired[0].kind, AdvisoryKind::ResearchCheckin);
         let text = fired[0].text();
@@ -701,7 +726,7 @@ mod tests {
         };
         assert_eq!(
             tracker
-                .record_usage("r2", CanonicalRole::Researcher, tokens)
+                .record_usage("r2", CanonicalRole::Researcher, tokens.clone())
                 .len(),
             1
         );
