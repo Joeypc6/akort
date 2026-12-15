@@ -9,6 +9,7 @@ use parking_lot::Mutex;
 
 use akort_proto::v1;
 
+use super::ProviderSignal;
 use super::adapters::Observed;
 pub use super::adapters::{
     AcpConfig, AntigravityAcp, ClaudeCli, ClaudeConfig, CodexAppServer, CodexConfig, LocalOpenAiV1,
@@ -32,6 +33,26 @@ pub trait TurnObserver: Send + Sync {
     -> Io<'a, ()>;
 
     fn on_command<'a>(&'a self, agent_id: &'a str, sample: CommandSample) -> Io<'a, ()>;
+
+    /// Usage reported while `attempt` ran; consumers that key usage by attempt override it, the rest keep [`Self::on_usage`].
+    fn on_attempt_usage<'a>(
+        &'a self,
+        agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        sample: UsageSample,
+    ) -> Io<'a, ()> {
+        self.on_usage(agent_id, sample)
+    }
+
+    /// The provider rejected or failed `attempt`; `signal` is its classified evidence.
+    fn on_provider_error<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _signal: ProviderSignal,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
 
     /// Streamed text of `attempt`; adapters forward only the attempt they accepted, and consumers gate persistence on it.
     fn on_text<'a>(
@@ -153,6 +174,24 @@ pub enum TurnReconcile {
     /// Provably never accepted by this runtime.
     NotExecuted,
     Unknown(String),
+}
+
+/// Whether the provider path of an account answers; only reachability, never credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Reachable,
+    Unreachable,
+    /// No endpoint or base to probe.
+    Unsupported,
+}
+
+/// What the provider reports for a turn cancelled by its own identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    Cancelled,
+    AlreadyTerminal,
+    /// Not provable either way; never treated as done.
+    Unknown,
 }
 
 /// Forwards adapter turn events to the gateway's advisory tracker and delivers the advisories it fires.
@@ -455,6 +494,9 @@ pub enum ReattachRefused {
     NotWired(&'static str),
     #[error("live session does not match the resume attempt")]
     Mismatch,
+    /// The live host runs no session with this bind token.
+    #[error("no live session carries the resume attempt's bind token")]
+    Absent,
 }
 
 pub trait RuntimeAdapter: Send + Sync {
@@ -539,6 +581,50 @@ pub trait RuntimeAdapter: Send + Sync {
         _attempt: &'a TurnAttempt,
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move { Err(not_wired(self.adapter_key(), "cancel_turn")) })
+    }
+
+    /// Injects `text` into the running `attempt` without ending it; `Unsupported` unless the runtime can.
+    fn steer_turn<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        _attempt: &'a TurnAttempt,
+        _text: &'a str,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async { Err(PoolError::Unsupported("steer_turn")) })
+    }
+
+    /// Reachability of `account_key`'s provider path.
+    fn probe<'a>(&'a self, _account_key: &'a str) -> Io<'a, ProbeOutcome> {
+        Box::pin(async { ProbeOutcome::Unsupported })
+    }
+
+    /// The provider's own id for the accepted `attempt`, if the runtime has one.
+    fn turn_identity<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        _attempt: &'a TurnAttempt,
+    ) -> Io<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    /// Resumes observing the accepted `attempt` on a reattached session so it still settles.
+    fn resume_tracking<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        _attempt: &'a TurnAttempt,
+        _provider_turn_id: Option<&'a str>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async { Err(PoolError::Unsupported("resume_tracking")) })
+    }
+
+    /// Cancels the turn the provider knows as `provider_turn_id`, for a runtime that no longer holds `attempt` in memory.
+    fn cancel_provider_turn<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        _attempt: &'a TurnAttempt,
+        _provider_turn_id: &'a str,
+    ) -> Io<'a, CancelOutcome> {
+        Box::pin(async { CancelOutcome::Unknown })
     }
 }
 
@@ -786,6 +872,19 @@ pub enum FakeCall {
     /// A delivery the runtime accepted for the first time; same-intent retries are not recorded.
     DeliverTurn(TurnAttempt),
     CancelTurn(TurnAttempt),
+    SteerTurn {
+        attempt: TurnAttempt,
+        text: String,
+    },
+    Probe(String),
+    ResumeTracking {
+        attempt: TurnAttempt,
+        provider_turn_id: Option<String>,
+    },
+    CancelProviderTurn {
+        attempt: TurnAttempt,
+        provider_turn_id: String,
+    },
 }
 
 struct FakeSession {
@@ -805,6 +904,11 @@ struct FakeState {
     reattach: Option<Result<Reattached, ReattachRefused>>,
     accepted: BTreeMap<String, TurnAccepted>,
     delivered: Vec<TurnRequest>,
+    steer: Option<Result<(), PoolError>>,
+    probe: Option<ProbeOutcome>,
+    identity: Option<Option<String>>,
+    resume_tracking: Option<Result<(), PoolError>>,
+    cancel_provider: Option<CancelOutcome>,
 }
 
 /// Scriptable adapter for tests: records calls, counts live native sessions and dedupes turns by `intent_key`.
@@ -831,6 +935,11 @@ impl FakeAdapter {
                 reattach: None,
                 accepted: BTreeMap::new(),
                 delivered: Vec::new(),
+                steer: None,
+                probe: None,
+                identity: None,
+                resume_tracking: None,
+                cancel_provider: None,
             }),
             observer: None,
         }
@@ -845,6 +954,33 @@ impl FakeAdapter {
     pub async fn emit_usage(&self, key: &SessionKey, sample: UsageSample) {
         if let Some(observer) = &self.observer {
             observer.on_usage(&key.agent_id, sample).await;
+        }
+    }
+
+    /// Reports attempt-keyed usage for `key`'s agent through the observer; a no-op without one.
+    pub async fn emit_attempt_usage(
+        &self,
+        key: &SessionKey,
+        attempt: &TurnAttempt,
+        sample: UsageSample,
+    ) {
+        if let Some(observer) = &self.observer {
+            observer
+                .on_attempt_usage(&key.agent_id, attempt, sample)
+                .await;
+        }
+    }
+
+    pub async fn emit_provider_error(
+        &self,
+        key: &SessionKey,
+        attempt: &TurnAttempt,
+        signal: ProviderSignal,
+    ) {
+        if let Some(observer) = &self.observer {
+            observer
+                .on_provider_error(&key.agent_id, attempt, signal)
+                .await;
         }
     }
 
@@ -875,6 +1011,31 @@ impl FakeAdapter {
     /// Overrides `reattach`; unscripted, a multiplexed fake verifies the binding against its own live sessions.
     pub fn script_reattach(&self, outcome: Result<Reattached, ReattachRefused>) {
         self.state.lock().reattach = Some(outcome);
+    }
+
+    /// Every `steer_turn` returns `outcome`; unscripted, it is `Unsupported`.
+    pub fn script_steer(&self, outcome: Result<(), PoolError>) {
+        self.state.lock().steer = Some(outcome);
+    }
+
+    /// Every `probe` returns `outcome`; unscripted, it is `Unsupported`.
+    pub fn script_probe(&self, outcome: ProbeOutcome) {
+        self.state.lock().probe = Some(outcome);
+    }
+
+    /// Every `turn_identity` returns `identity`; unscripted, it is `None`.
+    pub fn script_turn_identity(&self, identity: Option<String>) {
+        self.state.lock().identity = Some(identity);
+    }
+
+    /// Every `resume_tracking` returns `outcome`; unscripted, it is `Unsupported`.
+    pub fn script_resume_tracking(&self, outcome: Result<(), PoolError>) {
+        self.state.lock().resume_tracking = Some(outcome);
+    }
+
+    /// Every `cancel_provider_turn` returns `outcome`; unscripted, it is `Unknown`.
+    pub fn script_cancel_provider_turn(&self, outcome: CancelOutcome) {
+        self.state.lock().cancel_provider = Some(outcome);
     }
 
     pub fn calls(&self) -> Vec<FakeCall> {
@@ -1125,6 +1286,76 @@ impl RuntimeAdapter for FakeAdapter {
             Ok(())
         })
     }
+
+    fn steer_turn<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        text: &'a str,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock();
+            state.calls.push(FakeCall::SteerTurn {
+                attempt: attempt.clone(),
+                text: text.to_owned(),
+            });
+            state
+                .steer
+                .clone()
+                .unwrap_or(Err(PoolError::Unsupported("steer_turn")))
+        })
+    }
+
+    fn probe<'a>(&'a self, account_key: &'a str) -> Io<'a, ProbeOutcome> {
+        Box::pin(async move {
+            let mut state = self.state.lock();
+            state.calls.push(FakeCall::Probe(account_key.to_owned()));
+            state.probe.unwrap_or(ProbeOutcome::Unsupported)
+        })
+    }
+
+    fn turn_identity<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        _attempt: &'a TurnAttempt,
+    ) -> Io<'a, Option<String>> {
+        Box::pin(async move { self.state.lock().identity.clone().flatten() })
+    }
+
+    fn resume_tracking<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: Option<&'a str>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock();
+            state.calls.push(FakeCall::ResumeTracking {
+                attempt: attempt.clone(),
+                provider_turn_id: provider_turn_id.map(str::to_owned),
+            });
+            state
+                .resume_tracking
+                .clone()
+                .unwrap_or(Err(PoolError::Unsupported("resume_tracking")))
+        })
+    }
+
+    fn cancel_provider_turn<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: &'a str,
+    ) -> Io<'a, CancelOutcome> {
+        Box::pin(async move {
+            let mut state = self.state.lock();
+            state.calls.push(FakeCall::CancelProviderTurn {
+                attempt: attempt.clone(),
+                provider_turn_id: provider_turn_id.to_owned(),
+            });
+            state.cancel_provider.unwrap_or(CancelOutcome::Unknown)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1287,6 +1518,62 @@ mod tests {
             Bare.prepare(&key("a"), &LaunchSpec::default()).await,
             Ok(Prepared::default())
         );
+    }
+
+    #[tokio::test]
+    async fn seam_methods_default_to_unsupported_unknown_and_none() {
+        let launch = in_process_launch("s".into(), &bare_binding());
+        let at = attempt("i", 1);
+        assert_eq!(
+            Bare.steer_turn(&launch, &at, "x").await,
+            Err(PoolError::Unsupported("steer_turn"))
+        );
+        assert_eq!(Bare.probe("a").await, ProbeOutcome::Unsupported);
+        assert_eq!(Bare.turn_identity(&launch, &at).await, None);
+        assert_eq!(
+            Bare.resume_tracking(&launch, &at, Some("p")).await,
+            Err(PoolError::Unsupported("resume_tracking"))
+        );
+        assert_eq!(
+            Bare.cancel_provider_turn(&launch, &at, "p").await,
+            CancelOutcome::Unknown
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_scripts_seam_outcomes_and_records_calls() {
+        let fake = FakeAdapter::new("codex", RuntimeClass::Multiplexed);
+        let launch = in_process_launch("s".into(), &bare_binding());
+        let at = attempt("i", 1);
+        assert_eq!(fake.probe("a").await, ProbeOutcome::Unsupported);
+        assert_eq!(fake.turn_identity(&launch, &at).await, None);
+        fake.script_probe(ProbeOutcome::Reachable);
+        fake.script_steer(Ok(()));
+        fake.script_turn_identity(Some("provider-turn".into()));
+        fake.script_resume_tracking(Ok(()));
+        fake.script_cancel_provider_turn(CancelOutcome::AlreadyTerminal);
+        assert_eq!(fake.probe("a").await, ProbeOutcome::Reachable);
+        assert_eq!(fake.steer_turn(&launch, &at, "x").await, Ok(()));
+        assert_eq!(
+            fake.turn_identity(&launch, &at).await.as_deref(),
+            Some("provider-turn")
+        );
+        assert_eq!(fake.resume_tracking(&launch, &at, None).await, Ok(()));
+        assert_eq!(
+            fake.cancel_provider_turn(&launch, &at, "provider-turn")
+                .await,
+            CancelOutcome::AlreadyTerminal
+        );
+        assert_eq!(
+            fake.calls().last(),
+            Some(&FakeCall::CancelProviderTurn {
+                attempt: at,
+                provider_turn_id: "provider-turn".into()
+            })
+        );
+        fake.script_reattach(Err(ReattachRefused::Absent));
+        let refused = fake.reattach(&key("a"), &bare_binding()).await;
+        assert_eq!(refused, Err(ReattachRefused::Absent));
     }
 
     #[test]

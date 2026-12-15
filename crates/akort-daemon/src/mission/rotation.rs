@@ -17,12 +17,14 @@ use crate::clock::ts;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status, not_found};
 use crate::mcp::advisories::{
-    ADVISORY_MARKER_PREFIX, DirectWorkCounts, LeadDelegationNudge, SampleSession,
+    ADVISORY_MARKER_PREFIX, DirectWorkCounts, LeadDelegationNudge, SampleSession, UsageSample,
 };
 use crate::mcp::preamble::{MAX_DELTA_PREAMBLE_TOKENS, estimate_tokens};
-use crate::mission::restart_in_tx;
+use crate::mission::{RestartRotation, restart_in_tx};
 use crate::plan_engine::review_gates::{context_window_for, family_of};
-use crate::state::{AgentMeta, DaemonState, RotationIntent, RotationState, agent_state};
+use crate::state::{
+    ActiveAttempt, AgentMeta, DaemonState, RotationIntent, RotationState, agent_state,
+};
 use crate::storage::Tx;
 use akort_proto::v1::IssueCode;
 
@@ -433,7 +435,7 @@ fn observe(
     let latest = meta.rotation.as_ref();
     let from_this_session =
         latest.is_some_and(|r| intent_source(tx.state(), r) == Some(tag.as_str()));
-    if from_this_session && latest.is_some_and(|r| r.state == RotationState::Applied) {
+    if from_this_session && latest.is_some_and(|r| r.state.is_closed()) {
         return Ok(outcome);
     }
     let cap = hard_cap(tx.state(), agent_id);
@@ -656,7 +658,7 @@ pub fn apply_rotation_in_tx(
     if intent.rotation_gen != rotation_gen {
         return Err(issue(IssueCode::StaleTurn));
     }
-    if intent.state == RotationState::Applied {
+    if intent.state.is_closed() {
         return Ok(false);
     }
     if rotation_blocked(tx.state(), agent_id, &meta) {
@@ -670,13 +672,17 @@ pub fn apply_rotation_in_tx(
     if !meta.turn_settled {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let record_id = intent.seed_ref.clone().ok_or_else(not_found)?;
-    let seed_ref = tx.make_ref("artifacts", &record_id, 1);
+    let seed_ref = intent.seed_ref.clone().ok_or_else(not_found)?;
     restart_in_tx(
         tx,
         agent_id.to_owned(),
         v1::ContextPolicy::Compact,
-        Some(seed_ref),
+        Some(RestartRotation {
+            rotation_gen,
+            target_session_gen: intent.target_session_gen,
+            seed_ref,
+            retry: 0,
+        }),
         None,
     )?;
     let agent = tx
@@ -712,6 +718,36 @@ pub fn apply_rotation_in_tx(
         rotation.state = RotationState::Applied;
     }
     Ok(true)
+}
+
+/// What `try_apply_in_tx` did with the matching intent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    Applied,
+    AlreadyClosed,
+    /// A read-only pre-check refused the apply; the settle and the Pending intent are kept.
+    Deferred,
+}
+
+/// Arms a fenced Pending intent inside the settle tx from the settled attempt and its own usage `sample`;
+/// `settled.pin_generation` is the pin captured at reservation, so a route change mid-settle never arms the new pin. Stub: L3 implements it.
+pub fn arm_on_settle_in_tx(
+    _tx: &mut Tx,
+    _agent_id: &str,
+    _settled: &ActiveAttempt,
+    _sample: Option<&UsageSample>,
+) -> Result<Option<RotationIntent>, Rejection> {
+    Ok(None)
+}
+
+/// Applies the matching intent, returning `Deferred` instead of an error when the apply is refused. Stub: always `Deferred`
+/// with no side effects until L3 supplies the read-only pre-check.
+pub fn try_apply_in_tx(
+    _tx: &mut Tx,
+    _agent_id: &str,
+    _rotation_gen: u64,
+) -> Result<ApplyOutcome, Rejection> {
+    Ok(ApplyOutcome::Deferred)
 }
 
 fn sql_failed(err: rusqlite::Error) -> Rejection {

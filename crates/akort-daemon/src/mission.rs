@@ -23,7 +23,7 @@ use crate::harness::session_store::{
     revalidate_dispatch, turn_fence,
 };
 use crate::scheduler;
-use crate::state::{AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
+use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
 pub mod control;
@@ -176,14 +176,78 @@ pub enum DispatchError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchAck {
     pub runtime_ack_id: String,
+    /// The accepted attempt the outbox commit stores as `AgentMeta.active_attempt`.
+    pub active: Option<ActiveAttempt>,
 }
 
 impl DispatchAck {
     pub fn new(runtime_ack_id: impl Into<String>) -> Self {
         Self {
             runtime_ack_id: runtime_ack_id.into(),
+            active: None,
         }
     }
+}
+
+/// A rotation restart's seed and its retry count; `retry` is 0 on the first enqueue and 1 on the one allowed re-enqueue.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestartRotation {
+    pub rotation_gen: u64,
+    pub target_session_gen: u64,
+    /// Id of the seed `Artifact` the fresh session is seeded from.
+    pub seed_ref: String,
+    #[serde(default)]
+    pub retry: u32,
+}
+
+/// The seed delivery recorded before the adapter is asked to deliver it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SeedDelivery {
+    /// The reserved attempt; it carries the intent key and the session binding (key, `session_gen`, bind token).
+    pub attempt: ActiveAttempt,
+    /// The transcript ordinal the prepared seed covers, persisted before handoff; acceptance reconciliation passes it to `commit_turn_accepted` so accepted replay is never redelivered.
+    pub delivered_through: i64,
+}
+
+/// The stable acknowledgment stamped with `commit_turn_accepted` under the same claim generation.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SeedAck {
+    pub runtime_ack_id: String,
+    #[serde(default)]
+    pub provider_turn_id: Option<String>,
+    /// The claim generation that stamped it; a stale claim never overwrites a newer ack.
+    pub claim_generation: u64,
+}
+
+/// `Retired` then `Seeding` means delivery may or may not have reached the provider; only `Seeded` proves acceptance.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RestartPhase {
+    #[default]
+    Planned,
+    Retiring,
+    Retired,
+    Seeding(SeedDelivery),
+    Seeded(SeedAck),
+}
+
+/// Where a restart intent got to, persisted so a reopen resumes it instead of repeating it.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestartProgress {
+    #[serde(default)]
+    pub phase: RestartPhase,
+    #[serde(default)]
+    pub seed_attempts: u32,
+}
+
+/// The restart payload's fields stored beside the tagged `AgentOutboxPayload`; rows without them decode to `None`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RestartEnvelopes {
+    #[serde(default)]
+    pub rotation: Option<RestartRotation>,
+    #[serde(default)]
+    pub origin: Option<TurnFence>,
+    #[serde(default)]
+    pub progress: Option<RestartProgress>,
 }
 
 /// Result of querying a runtime by stable `intent_key` before retrying an interrupted claim.
@@ -1284,7 +1348,7 @@ pub(crate) fn restart_in_tx(
     tx: &mut Tx,
     agent_id: String,
     policy: v1::ContextPolicy,
-    _seed: Option<v1::Ref>,
+    rotation: Option<RestartRotation>,
     meta: Option<&v1::CommandMeta>,
 ) -> Decision {
     let agent = tx
@@ -1373,7 +1437,10 @@ pub(crate) fn restart_in_tx(
         result_ref_bytes,
         revision: rev,
     };
-    let payload_bytes = encode_intent(tx, &agent_id, &payload)?;
+    let mut payload_bytes = encode_intent(tx, &agent_id, &payload)?;
+    if let Some(rotation) = &rotation {
+        payload_bytes = with_envelope(&payload_bytes, ENVELOPE_ROTATION, rotation)?;
+    }
     tx.enqueue(
         intent_key,
         OUTBOX_KIND_RESTART_AGENT,
@@ -1433,6 +1500,7 @@ fn decode_claimed_intent(
 
 const ENVELOPE_ORIGIN: &str = "origin";
 const ENVELOPE_CLAIM: &str = "claim";
+const ENVELOPE_ROTATION: &str = "rotation";
 
 /// The claim's authorization persisted beside the payload, so quiescence can see which session it holds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2908,7 +2976,91 @@ pub(crate) fn search(
 
 #[cfg(test)]
 mod tests {
-    use super::{restart_intent_key, steer_intent_key};
+    use super::{
+        AgentOutboxPayload, ENVELOPE_ROTATION, RestartEnvelopes, RestartPhase, RestartProgress,
+        RestartRotation, SeedAck, SeedDelivery, restart_intent_key, steer_intent_key,
+        with_envelope,
+    };
+    use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
+
+    const LEGACY_RESTART: &str = r#"{"kind":"restart_agent","agent_id":"a1","thread_id":"t1","turn_id":"turn-1","turn_generation":1,"context_policy":0,"command_id":"cid-1","actor":"principal-shared","target_bytes":[],"result_ref_bytes":[],"revision":1}"#;
+
+    #[test]
+    fn restart_payload_without_envelopes_decodes() {
+        let payload: AgentOutboxPayload = serde_json::from_str(LEGACY_RESTART).expect("payload");
+        assert!(matches!(
+            payload,
+            AgentOutboxPayload::RestartAgent { ref agent_id, .. } if agent_id == "a1"
+        ));
+        let envelopes: RestartEnvelopes = serde_json::from_str(LEGACY_RESTART).expect("envelopes");
+        assert_eq!(envelopes, RestartEnvelopes::default());
+    }
+
+    #[test]
+    fn seed_phases_carry_attempt_and_ack() {
+        let attempt = ActiveAttempt {
+            intent_key: "restart:a1".into(),
+            turn_id: "t".into(),
+            turn_generation: 2,
+            kind: AttemptKind::Seed,
+            key: AttemptKey::default(),
+            session_gen: 3,
+            session_bind_token: "tok".into(),
+            pin_generation: 5,
+            phase: AttemptPhase::Reserved,
+        };
+        for phase in [
+            RestartPhase::Seeding(SeedDelivery {
+                attempt,
+                delivered_through: 9,
+            }),
+            RestartPhase::Seeded(SeedAck {
+                runtime_ack_id: "ack".into(),
+                provider_turn_id: Some("p1".into()),
+                claim_generation: 2,
+            }),
+        ] {
+            let progress = RestartProgress {
+                phase,
+                seed_attempts: 1,
+            };
+            let back: RestartProgress =
+                serde_json::from_slice(&serde_json::to_vec(&progress).unwrap()).unwrap();
+            assert_eq!(back, progress);
+        }
+    }
+
+    #[test]
+    fn restart_envelopes_round_trip_beside_payload() {
+        let rotation = RestartRotation {
+            rotation_gen: 2,
+            target_session_gen: 3,
+            seed_ref: "rotation-seed:a1:2".into(),
+            retry: 1,
+        };
+        let stamped = with_envelope(LEGACY_RESTART.as_bytes(), ENVELOPE_ROTATION, &rotation)
+            .expect("stamped");
+        let stamped = with_envelope(
+            &stamped,
+            "progress",
+            &RestartProgress {
+                phase: RestartPhase::Retired,
+                seed_attempts: 1,
+            },
+        )
+        .expect("stamped");
+        serde_json::from_slice::<AgentOutboxPayload>(&stamped).expect("payload ignores envelopes");
+        let envelopes: RestartEnvelopes = serde_json::from_slice(&stamped).expect("envelopes");
+        assert_eq!(envelopes.rotation, Some(rotation));
+        assert_eq!(envelopes.origin, None);
+        assert_eq!(
+            envelopes.progress,
+            Some(RestartProgress {
+                phase: RestartPhase::Retired,
+                seed_attempts: 1,
+            })
+        );
+    }
 
     #[test]
     fn intent_keys_are_unambiguous_with_colons() {

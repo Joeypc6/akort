@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use super::ProviderSignal;
 use super::pool::{ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
 use crate::Io;
 use crate::daemon::AkortDaemon;
@@ -187,6 +188,36 @@ impl TurnObserver for FanOut {
         Box::pin(async move {
             for observer in &self.0 {
                 observer.on_command(agent_id, sample.clone()).await;
+            }
+        })
+    }
+
+    fn on_attempt_usage<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        sample: UsageSample,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            for observer in &self.0 {
+                observer
+                    .on_attempt_usage(agent_id, attempt, sample.clone())
+                    .await;
+            }
+        })
+    }
+
+    fn on_provider_error<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        signal: ProviderSignal,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            for observer in &self.0 {
+                observer
+                    .on_provider_error(agent_id, attempt, signal.clone())
+                    .await;
             }
         })
     }

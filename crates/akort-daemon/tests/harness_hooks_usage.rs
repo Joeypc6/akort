@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon::fixture::ids;
+use akort_daemon::harness::ProviderSignal;
 use akort_daemon::harness::adapters::local_v1::LocalV1Config;
 use akort_daemon::harness::pool::{
     AdvisoryBridge, LaunchSpec, LocalOpenAiV1, Prepared, RuntimeAdapter, SessionBinding,
@@ -66,6 +67,125 @@ impl TurnObserver for Settled {
         assert_eq!(outcome, TurnOutcome::Completed);
         let _ = self.0.send(attempt.turn_id.clone());
         Box::pin(async {})
+    }
+}
+
+/// Records the seam events; leaves `on_attempt_usage` at its default so the forward to `on_usage` is observable.
+#[derive(Default)]
+struct Seam {
+    usage: Mutex<Vec<UsageSample>>,
+    errors: Mutex<Vec<(String, String)>>,
+}
+
+impl TurnObserver for Seam {
+    fn on_usage<'a>(&'a self, _: &'a str, sample: UsageSample) -> Io<'a, ()> {
+        self.usage.lock().push(sample);
+        Box::pin(async {})
+    }
+
+    fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_command<'a>(&'a self, _: &'a str, _: CommandSample) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_provider_error<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        signal: ProviderSignal,
+    ) -> Io<'a, ()> {
+        self.errors.lock().push((
+            format!("{agent_id}/{}", attempt.intent_key),
+            signal.reason_code,
+        ));
+        Box::pin(async {})
+    }
+}
+
+/// Overrides `on_attempt_usage` and records exactly what it receives; plain `on_usage` is recorded apart.
+#[derive(Default)]
+struct AttemptSeam {
+    attempt_usage: Mutex<Vec<(String, TurnAttempt, UsageSample)>>,
+    plain_usage: Mutex<Vec<UsageSample>>,
+}
+
+impl TurnObserver for AttemptSeam {
+    fn on_usage<'a>(&'a self, _: &'a str, sample: UsageSample) -> Io<'a, ()> {
+        self.plain_usage.lock().push(sample);
+        Box::pin(async {})
+    }
+
+    fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_command<'a>(&'a self, _: &'a str, _: CommandSample) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_attempt_usage<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        sample: UsageSample,
+    ) -> Io<'a, ()> {
+        self.attempt_usage
+            .lock()
+            .push((agent_id.to_owned(), attempt.clone(), sample));
+        Box::pin(async {})
+    }
+}
+
+#[tokio::test]
+async fn fan_out_forwards_attempt_usage_and_provider_errors_to_every_observer() {
+    let (first, second) = (Arc::new(Seam::default()), Arc::new(Seam::default()));
+    let attempt_aware = Arc::new(AttemptSeam::default());
+    let fan_out = FanOut(vec![first.clone(), attempt_aware.clone(), second.clone()]);
+    let attempt = TurnAttempt {
+        intent_key: "intent-seam".into(),
+        turn_id: "turn-seam".into(),
+        turn_generation: 1,
+    };
+    let sample = UsageSample {
+        context_tokens: 4_321,
+        cumulative_input_tokens: 8_765,
+        ..UsageSample::default()
+    };
+    fan_out
+        .on_attempt_usage(LEAD, &attempt, sample.clone())
+        .await;
+    assert_eq!(
+        *attempt_aware.attempt_usage.lock(),
+        [(LEAD.to_owned(), attempt.clone(), sample.clone())],
+        "an overriding observer receives the exact agent, attempt and sample"
+    );
+    assert!(
+        attempt_aware.plain_usage.lock().is_empty(),
+        "an override is not routed through on_usage"
+    );
+    fan_out
+        .on_provider_error(
+            LEAD,
+            &attempt,
+            ProviderSignal {
+                reason_code: "overloaded".into(),
+                ..ProviderSignal::default()
+            },
+        )
+        .await;
+    for seam in [first, second] {
+        assert_eq!(
+            *seam.usage.lock(),
+            [sample.clone()],
+            "the default on_attempt_usage forwards the sample to on_usage"
+        );
+        assert_eq!(
+            *seam.errors.lock(),
+            [(format!("{LEAD}/intent-seam"), "overloaded".to_owned())]
+        );
     }
 }
 

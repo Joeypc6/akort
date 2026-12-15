@@ -198,6 +198,76 @@ pub struct AgentMeta {
     /// The spawn's structured `owned_files`, so the first turn's doc hints need no lane lock yet.
     #[serde(default)]
     pub owned_files: Vec<String>,
+    /// The turn attempt the runner reserved or the provider accepted; cleared by that attempt's settle, a release or an outage close.
+    #[serde(default)]
+    pub active_attempt: Option<ActiveAttempt>,
+    /// Durable reason the agent's outbox claims stay pending; cleared only by proof of recovery or an Owner resume.
+    #[serde(default)]
+    pub hold: Option<AgentHold>,
+}
+
+/// Session identity an attempt was delivered to.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptKey {
+    pub harness_key: String,
+    pub provider_key: String,
+    pub account_key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptKind {
+    Send,
+    Seed,
+    SafeRestart,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AttemptPhase {
+    /// Written in the revalidate tx, before the adapter is asked to deliver.
+    Reserved,
+    /// Written when the delivery is accepted; `provider_turn_id` is known only to adapters with turn identity.
+    Accepted {
+        #[serde(default)]
+        provider_turn_id: Option<String>,
+    },
+}
+
+/// One turn attempt delivered, or about to be delivered, to a provider session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveAttempt {
+    pub intent_key: String,
+    pub turn_id: String,
+    pub turn_generation: u64,
+    pub kind: AttemptKind,
+    pub key: AttemptKey,
+    pub session_gen: i64,
+    pub session_bind_token: String,
+    /// The pin generation at reservation; a settle arms rotation only against this pin, never a later one.
+    #[serde(default)]
+    pub pin_generation: u64,
+    pub phase: AttemptPhase,
+}
+
+/// Why an agent is held, with the evidence recorded when the hold was taken.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HoldReason {
+    Outage {
+        account: String,
+        /// `v1::ErrorClass` as i32.
+        class: i32,
+        #[serde(default)]
+        retry_after_until_ms: Option<i64>,
+        #[serde(default)]
+        resets_at: Option<i64>,
+    },
+    /// The attempt's settle failed in isolation; only an Owner `ResumeAgent` clears it.
+    SettleFailed { attempt: ActiveAttempt },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentHold {
+    pub reason: HoldReason,
+    pub since_ms: i64,
 }
 
 /// One queued system wake; `key` makes pushes idempotent.
@@ -219,6 +289,15 @@ pub enum RotationState {
     #[default]
     Pending,
     Applied,
+    /// The restart was proven never to execute within its retry cap; the session is unchanged.
+    Abandoned,
+}
+
+impl RotationState {
+    /// True once the intent can no longer arm or apply.
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Applied | Self::Abandoned)
+    }
 }
 
 /// A context rotation decided at a usage threshold and applied once the turn settles.
@@ -283,6 +362,8 @@ impl Default for AgentMeta {
             wake_attempts: 0,
             wake_retry_at_ms: None,
             owned_files: Vec::new(),
+            active_attempt: None,
+            hold: None,
         }
     }
 }
@@ -381,6 +462,49 @@ pub struct AccountMeta {
     pub drain_request: Option<String>,
     #[serde(default)]
     pub in_flight_reservations: u32,
+    /// Per-account route endpoint from `--route-endpoint <account_key>=...`; this map's key is the account.
+    #[serde(default)]
+    pub endpoint: Option<AccountEndpoint>,
+    /// Bumped whenever a hold is recorded for the account; a probe result carrying an older epoch is stale.
+    #[serde(default)]
+    pub probe_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEndpoint {
+    pub url: String,
+    #[serde(default)]
+    pub secret: Option<SecretRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SecretRef {
+    Env(String),
+    File(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeaseScopeState {
+    Active,
+    Withdrawn,
+    Removed,
+}
+
+/// One lease's cgroup scope `<delegated>/leases/<lease_id>-<seq>`; `seq` is never reused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseScope {
+    pub scope_id: String,
+    pub state: LeaseScopeState,
+    /// Set by the grant tx; the post-commit `mkdir` follows it and boot never recreates a created scope.
+    pub created: bool,
+    /// Every process of the holder and its lanes was inside the scope from the grant on.
+    pub covered: bool,
+    /// `resume_attempt_id`s authorized to join, not yet recorded as processes.
+    #[serde(default)]
+    pub reservations: BTreeSet<String>,
+    /// Recorded process identities that joined the scope.
+    #[serde(default)]
+    pub members: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,6 +572,9 @@ pub struct InternalState {
     /// Wave id to host-only barrier state; retired ids are never reused.
     #[serde(default)]
     pub wave_meta: BTreeMap<String, WaveMeta>,
+    /// Lease id to its cgroup scope.
+    #[serde(default)]
+    pub lease_scopes: BTreeMap<String, LeaseScope>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,4 +699,67 @@ pub fn account_health(account: &v1::Account) -> Option<v1::AccountHealth> {
     account
         .health
         .and_then(|s| v1::AccountHealth::try_from(s).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_without_track4a_fields_decode_to_defaults() {
+        let agent: AgentMeta = serde_json::from_str(
+            r#"{"mission_id":"m","turn_id":"t","explicit_stop":false,"recovery_paused":false,"failback_pending":false,"policy_id":null,"route_ordinal":0,"reconnect_attempts":0,"ordinal":1}"#,
+        )
+        .expect("old agent row");
+        assert_eq!((agent.active_attempt, agent.hold), (None, None));
+        let account: AccountMeta = serde_json::from_str(
+            r#"{"pool_key":"p","aimd_window":1,"aimd_capacity":1,"launches_in_window":0,"retry_after_until_ms":null,"outage_since_ms":null,"drain_request":null}"#,
+        )
+        .expect("old account row");
+        assert_eq!((account.endpoint, account.probe_epoch), (None, 0));
+        let internal: InternalState = serde_json::from_str(
+            r#"{"seeded_atlas":true,"sequence":3,"agent_ordinal":0,"agents":{},"nodes":{},"accounts":{},"missions":{},"review_slots":{},"policy_active_ordinal":{},"resources":{},"pairing_codes":{}}"#,
+        )
+        .expect("old internal state");
+        assert!(internal.lease_scopes.is_empty());
+        let intent: RotationIntent = serde_json::from_str(
+            r#"{"rotation_gen":1,"target_session_gen":2,"seed_ref":null,"observed_tokens":9,"turn_generation":1,"pin_generation":1,"state":"Applied"}"#,
+        )
+        .expect("old intent");
+        assert_eq!(intent.state, RotationState::Applied);
+    }
+
+    #[test]
+    fn hold_evidence_round_trips() {
+        let attempt = ActiveAttempt {
+            intent_key: "send:a".into(),
+            turn_id: "t".into(),
+            turn_generation: 2,
+            kind: AttemptKind::Seed,
+            key: AttemptKey::default(),
+            session_gen: 4,
+            session_bind_token: "tok".into(),
+            pin_generation: 7,
+            phase: AttemptPhase::Accepted {
+                provider_turn_id: Some("p1".into()),
+            },
+        };
+        for reason in [
+            HoldReason::Outage {
+                account: "acct".into(),
+                class: v1::ErrorClass::MacroQuotaExhausted as i32,
+                retry_after_until_ms: Some(10),
+                resets_at: Some(20),
+            },
+            HoldReason::SettleFailed { attempt },
+        ] {
+            let hold = AgentHold {
+                reason,
+                since_ms: 5,
+            };
+            let back: AgentHold =
+                serde_json::from_slice(&serde_json::to_vec(&hold).unwrap()).unwrap();
+            assert_eq!(back, hold);
+        }
+    }
 }

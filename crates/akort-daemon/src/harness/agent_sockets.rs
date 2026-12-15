@@ -10,9 +10,9 @@ use tokio::task::JoinHandle;
 use super::CapabilitySupport;
 use super::adapters::claude::EGRESS_SOCKET_FILE;
 use super::pool::{
-    PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding,
-    SessionKey, SessionLaunch, TerminateOutcome, TurnAccepted, TurnAttempt, TurnReconcile,
-    TurnRequest,
+    CancelOutcome, PoolError, Prepared, ProbeOutcome, ReattachRefused, Reattached, RuntimeAdapter,
+    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, TurnAccepted,
+    TurnAttempt, TurnReconcile, TurnRequest,
 };
 use crate::Io;
 use crate::containment::egress::{
@@ -213,6 +213,47 @@ impl RuntimeAdapter for WithAgentSockets {
         attempt: &'a TurnAttempt,
     ) -> Io<'a, Result<(), PoolError>> {
         self.inner.cancel_turn(launch, attempt)
+    }
+
+    fn steer_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        text: &'a str,
+    ) -> Io<'a, Result<(), PoolError>> {
+        self.inner.steer_turn(launch, attempt, text)
+    }
+
+    fn probe<'a>(&'a self, account_key: &'a str) -> Io<'a, ProbeOutcome> {
+        self.inner.probe(account_key)
+    }
+
+    fn turn_identity<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Option<String>> {
+        self.inner.turn_identity(launch, attempt)
+    }
+
+    fn resume_tracking<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: Option<&'a str>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        self.inner
+            .resume_tracking(launch, attempt, provider_turn_id)
+    }
+
+    fn cancel_provider_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: &'a str,
+    ) -> Io<'a, CancelOutcome> {
+        self.inner
+            .cancel_provider_turn(launch, attempt, provider_turn_id)
     }
 }
 
