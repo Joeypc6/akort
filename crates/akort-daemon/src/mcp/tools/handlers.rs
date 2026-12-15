@@ -193,32 +193,6 @@ fn without(args: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
     out
 }
 
-/// Entry points whose backend stays `not_served` until their Wave 3C track lands; they fail before any service call.
-pub(super) fn is_wave3c_gated(tool: McpTool, action: &str) -> bool {
-    match tool {
-        McpTool::PlanManage => action == "review_delta",
-        _ => false,
-    }
-}
-
-/// Validated entry points call this just before their service call.
-pub(super) fn require_served(tool: McpTool, action: &str) -> Result<(), McpError> {
-    if is_wave3c_gated(tool, action) {
-        return Err(wave3c_error(tool, action));
-    }
-    Ok(())
-}
-
-pub(super) fn wave3c_error(tool: McpTool, action: &str) -> McpError {
-    let name = tool.name();
-    let label = if tool_actions(tool).is_some() {
-        format!("{name}/{action}")
-    } else {
-        name.to_owned()
-    };
-    McpError::Unsupported(format!("{label} is not available until Wave 3C"))
-}
-
 /// Whether a caller with `access` may run `action` of `tool` through `dispatch_mcp_tool`.
 pub(super) fn action_permitted(tool: McpTool, access: Access, action: Option<&str>) -> bool {
     let spec = match tool_actions(tool) {
@@ -233,7 +207,7 @@ pub(super) fn action_permitted(tool: McpTool, access: Access, action: Option<&st
             *spec
         }
     };
-    !is_wave3c_gated(tool, spec.name) && enforce_access(tool, access, spec).is_ok()
+    enforce_access(tool, access, spec).is_ok()
 }
 
 /// Spawn rejections and failed receipts carry `phase`; routers use this to set `isError`.
@@ -809,7 +783,6 @@ pub(super) async fn dispatch_plan_edit(
             let structural_revision = req_u64(args, "structural_revision")?;
             let review_generation = req_u64(args, "review_generation")?;
             let decision = parse_delta_decision(req_str(args, "decision")?)?;
-            require_served(McpTool::PlanManage, action)?;
             daemon
                 .submit(
                     actor,
@@ -1017,7 +990,6 @@ pub(super) async fn dispatch_contract_publish(
     let signature_ref = opt_ref(args, "signature_ref")?
         .ok_or_else(|| McpError::InvalidArgument("signature_ref is required".into()))?;
     let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
-    require_served(McpTool::ContractManage, "publish")?;
     let target = default_target(daemon, actor, None, Some(node_id), None, None, None);
     let receipt = daemon
         .submit(

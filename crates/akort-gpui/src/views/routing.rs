@@ -4612,6 +4612,7 @@ fn roi_summary_is_empty(s: &v1::MissionRoiSummary) -> bool {
     s.observed_cost_micros == 0
         && s.coordinator_cost_micros == 0
         && s.routing_savings_micros == 0
+        && s.paired_cost_micros == 0
         && s.context_counterfactual_low_micros == 0
         && s.context_counterfactual_mid_micros == 0
         && s.context_counterfactual_high_micros == 0
@@ -4714,8 +4715,7 @@ fn roi_cards(
     let savings = match summary.filter(|s| s.routing_savings_micros != 0) {
         Some(s) => {
             let delta = s.routing_savings_micros.unsigned_abs();
-            let root_cost =
-                i128::from(s.observed_cost_micros) + i128::from(s.routing_savings_micros);
+            let root_cost = i128::from(s.paired_cost_micros) + i128::from(s.routing_savings_micros);
             let pct = u64::try_from(root_cost)
                 .ok()
                 .filter(|r| *r > 0)
@@ -6474,6 +6474,7 @@ mod tests {
             observed_cost_micros: 56_450_000,
             coordinator_cost_micros: 8_180_000,
             routing_savings_micros: 17_830_000,
+            paired_cost_micros: 56_450_000,
             context_counterfactual_low_micros: 60_000_000,
             context_counterfactual_mid_micros: 75_000_000,
             context_counterfactual_high_micros: 90_000_000,
@@ -6588,18 +6589,26 @@ mod tests {
     }
 
     #[test]
-    fn routing_savings_percent_divides_by_the_summary_root_cost() {
-        // $17.83 saved against $56.45 observed: the same calls on the root model would cost $74.28.
+    fn routing_savings_percent_divides_by_the_paired_root_cost() {
+        // $17.83 saved against $56.45 paired spend: the same calls on the root model would cost $74.28.
         assert_eq!(
             savings_value(&populated_roi(), &populated_usage(), false),
             "$17.83 saved (24%)"
         );
         let mut costlier = populated_roi();
         costlier.observed_cost_micros = 25_000_000;
+        costlier.paired_cost_micros = 25_000_000;
         costlier.routing_savings_micros = -5_000_000;
         assert_eq!(
             savings_value(&costlier, &populated_usage(), false),
             "$5.00 more (25%)"
+        );
+        let mut unpaired = populated_roi();
+        unpaired.observed_cost_micros = 120_000_000;
+        assert_eq!(
+            savings_value(&unpaired, &populated_usage(), false),
+            "$17.83 saved (24%)",
+            "spend without a root-model price stays out of the denominator"
         );
         let mut zero = populated_roi();
         zero.routing_savings_micros = 0;

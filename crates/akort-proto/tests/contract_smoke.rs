@@ -1221,6 +1221,7 @@ fn wave3_contract_extensions() {
     assert_field(&roi, "target", 1, Type::Message, Some(".akort.v1.Target"));
     assert_field(&roi, "observed_cost_micros", 2, Type::Uint64, None);
     assert_field(&roi, "routing_savings_micros", 4, Type::Int64, None);
+    assert_field(&roi, "paired_cost_micros", 17, Type::Uint64, None);
     assert_field(
         &roi,
         "stratified_first_pass_approve",

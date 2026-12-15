@@ -906,6 +906,16 @@ pub fn lane_gate(
     env: &str,
     target: &v1::Target,
 ) -> Result<Option<v1::LaneGate>, DaemonError> {
+    Ok(lane_gate_with_blockers(state, sql, env, target)?.map(|(gate, _)| gate))
+}
+
+/// The lane gate together with the blockers it was derived from, evaluated once.
+pub fn lane_gate_with_blockers(
+    state: &DaemonState,
+    sql: &Connection,
+    env: &str,
+    target: &v1::Target,
+) -> Result<Option<(v1::LaneGate, Vec<v1::Blocker>)>, DaemonError> {
     let Some(lane_id) = target.node_id.as_deref() else {
         return Ok(None);
     };
@@ -916,7 +926,7 @@ pub fn lane_gate(
     let head = lane_pr(state, lane_id)
         .map(|pr| pr.head_sha.clone())
         .unwrap_or_default();
-    Ok(Some(v1::LaneGate {
+    let gate = v1::LaneGate {
         target: Some(target.clone()),
         eligible: blockers.is_empty(),
         target_revision: node.revision,
@@ -928,7 +938,8 @@ pub fn lane_gate(
             environment_id: env.to_owned(),
         }),
         blocker_count: blockers.len() as u64,
-    }))
+    };
+    Ok(Some((gate, blockers)))
 }
 
 /// Shared MarkDone/LandLane rejection: untriaged first (an Err, so its guardrail is the only record), then Track B's stage nudge (an Ok receipt commits it whatever else blocks), then the GATE lease, then the full blocker set.

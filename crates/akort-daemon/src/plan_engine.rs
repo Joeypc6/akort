@@ -30,7 +30,8 @@ use grants::unsettled_claims;
 pub(crate) use grants::{grant_files, release_files};
 use review_gates::prerequisite_blockers;
 pub use review_gates::{
-    blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_pr, untriaged,
+    blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_gate_with_blockers,
+    lane_pr, untriaged,
 };
 pub(crate) use review_gates::{
     land_lane, mark_done, review_submit, triage_finding, update_finding,

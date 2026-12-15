@@ -42,6 +42,9 @@ struct Step {
     code: Option<String>,
     #[serde(default)]
     args_match: BTreeMap<String, Value>,
+    /// Arguments that may be omitted (or empty, meaning the tool's default) but must match when given.
+    #[serde(default)]
+    args_if_present: BTreeMap<String, Value>,
     before_step: Option<usize>,
     after_advisory: Option<String>,
     within_turns: Option<usize>,
@@ -135,6 +138,14 @@ fn step_matches(step: &Step, call: &Call) -> bool {
             .args_match
             .iter()
             .all(|(ptr, want)| call.args.pointer(ptr) == Some(want))
+        && step
+            .args_if_present
+            .iter()
+            .all(|(ptr, want)| match call.args.pointer(ptr) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) if s.is_empty() => true,
+                Some(got) => got == want,
+            })
 }
 
 fn call_key(call: &Call) -> (String, String) {
@@ -357,12 +368,13 @@ fn check_step(
     if step.code.is_some() && step.outcome != Some(Outcome::Rejected) {
         errors.push(format!("{scope}: code requires outcome rejected"));
     }
-    if step.args_match.keys().any(|p| !p.starts_with('/')) {
+    let pointers = step.args_match.iter().chain(&step.args_if_present);
+    if pointers.clone().any(|(p, _)| !p.starts_with('/')) {
         errors.push(format!("{scope}: args_match keys must be JSON pointers"));
         return;
     }
     let schema = tool_schema(role, &step.tool, role_only).unwrap_or_default();
-    for (pointer, want) in &step.args_match {
+    for (pointer, want) in pointers {
         match schema_at(&schema, pointer) {
             None => errors.push(format!(
                 "{scope}: {} has no argument at {pointer}",
@@ -886,6 +898,35 @@ mod tests {
             turns: vec![Vec::new(), Vec::new(), golden.turns.concat()],
         };
         assert!(!grade(&late, &after_window).is_empty());
+    }
+
+    #[test]
+    fn docs_init_grades_the_intended_overview_doc_and_its_path_override() {
+        let case = case("docs_init_two_stage");
+        let golden = golden_transcript(&case);
+        assert!(grade(&case, &golden).is_empty());
+        let upsert_with = |key: &str, value: Value| {
+            let mut t = golden.clone();
+            let last = t.turns[0].len() - 1;
+            t.turns[0][last].args[key] = value;
+            t
+        };
+        let wrong_id = upsert_with("id", json!("courier"));
+        assert!(
+            !grade(&case, &wrong_id).is_empty(),
+            "any overview id passed"
+        );
+        let misplaced = upsert_with("rel_path", json!("domains/courier.md"));
+        assert!(
+            !grade(&case, &misplaced).is_empty(),
+            "a misplaced override passed"
+        );
+        for ok in [json!("overview.md"), json!("")] {
+            assert!(
+                grade(&case, &upsert_with("rel_path", ok.clone())).is_empty(),
+                "{ok}"
+            );
+        }
     }
 
     #[test]

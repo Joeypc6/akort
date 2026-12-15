@@ -221,6 +221,8 @@ message MissionRoiSummary {
   optional double paired_delta_review_savings_pct = 14;
   uint64 file_lock_conflicts_prevented = 15;
   repeated StratifiedApprovalBucket stratified_first_pass_approve = 16;
+  // Observed spend of only the calls also priced on the root model, the base of routing_savings_micros.
+  uint64 paired_cost_micros = 17;
 }
 
 message Capability {

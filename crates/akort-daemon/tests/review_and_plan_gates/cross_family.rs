@@ -1038,6 +1038,39 @@ async fn only_root_among_agents_may_review_delta() {
 }
 
 #[tokio::test]
+async fn root_may_not_review_delta_a_node_of_another_mission() {
+    let dir = TestDir::new("delta-cross-mission");
+    let daemon = open_seeded(&dir, clock());
+    daemon
+        .plan_add_node(
+            ids::MISSION_SEARCH,
+            "atlas-app",
+            v1::PlanNode {
+                id: "foreign".into(),
+                kind: Some(v1::PlanNodeKind::Build as i32),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add foreign node");
+    approve(&daemon, "foreign").await;
+    let before = plan_node(&daemon, "foreign");
+    let root = agent_actor(&daemon, ids::AGENT_COORDINATOR);
+    let mut request = review_delta_request(&daemon, "foreign", root.device.clone());
+    request.decision = Some(v1::DeltaDecision::Reject as i32);
+    let denied = daemon.submit(&root, request).await.expect_err("denied");
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
+    assert_eq!(plan_node(&daemon, "foreign"), before);
+    let owner_request = review_delta_request(&daemon, "foreign", owner().device);
+    assert_accepted(
+        &daemon
+            .submit(&owner(), owner_request)
+            .await
+            .expect("owner delta"),
+    );
+}
+
+#[tokio::test]
 async fn a_spec_review_recheck_passes_authz_and_submit_alike() {
     let dir = TestDir::new("spec-recheck");
     let daemon = open_seeded(&dir, clock());

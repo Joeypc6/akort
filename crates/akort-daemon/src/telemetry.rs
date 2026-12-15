@@ -313,12 +313,13 @@ pub fn roi_summary(
     };
 
     // Routing savings counts only calls priced on both the actual and the root model.
-    let (observed, coordinator, savings, compactions) = sql
+    let (observed, coordinator, savings, paired, compactions) = sql
         .prepare_cached(
             "SELECT COALESCE(SUM(cost_micros), 0),
                     COALESCE(SUM(CASE WHEN is_coordinator = 1 THEN cost_micros END), 0),
                     COALESCE(SUM(CASE WHEN cost_micros IS NOT NULL AND root_model_cost_micros IS NOT NULL
                                       THEN root_model_cost_micros - cost_micros END), 0),
+                    COALESCE(SUM(CASE WHEN root_model_cost_micros IS NOT NULL THEN cost_micros END), 0),
                     COALESCE(SUM(compaction_occurred), 0)
              FROM usage_calls WHERE mission_id = ?1",
         )?
@@ -328,9 +329,11 @@ pub fn roi_summary(
                 row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,
                 row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
             ))
         })?;
     summary.observed_cost_micros = db_uint(observed);
+    summary.paired_cost_micros = db_uint(paired);
     summary.coordinator_cost_micros = db_uint(coordinator);
     summary.routing_savings_micros = savings;
     summary.compactions_observed = db_uint(compactions);
@@ -892,6 +895,7 @@ mod tests {
         assert_eq!(summary.observed_cost_micros, 1_000 + 400 + 600 + 200);
         assert_eq!(summary.coordinator_cost_micros, 1_000);
         assert_eq!(summary.routing_savings_micros, 600 + 300);
+        assert_eq!(summary.paired_cost_micros, 1_000 + 400 + 600);
         assert_eq!(summary.compactions_observed, 2);
         assert_eq!(summary.context_counterfactual_low_micros, 0);
         assert_eq!(summary.context_counterfactual_mid_micros, 0);

@@ -158,40 +158,72 @@ mod tests {
     use crate::mcp::catalog::{Access, McpTool};
 
     #[tokio::test]
-    async fn not_served_backends_return_unsupported_after_validation_and_before_the_service() {
-        let (daemon, dir) = open_daemon("wave3c");
-        let owner = Actor::owner();
-        let cases = [(
-            McpTool::PlanManage,
+    async fn review_delta_is_served_for_owner_and_root() {
+        let (daemon, dir) = open_daemon("review-delta");
+        let node = |id: &str| daemon.read(|s| s.get::<v1::PlanNode>(id).cloned().expect("node"));
+        let delta = |id: &str| {
+            let current = node(id);
             json!({
                 "action": "review_delta",
-                "structural_revision": 1,
-                "review_generation": 1,
-                "decision": "approve"
-            }),
-            "akort.plan_manage/review_delta",
-        )];
-        for (tool, args, label) in &cases {
-            let err = dispatch_mcp_tool(&daemon, &owner, *tool, Access::Full, args)
-                .await
-                .expect_err("not served");
-            assert_eq!(err.code(), "UNSUPPORTED", "{label}");
-            assert!(
-                err.to_string()
-                    .contains(&format!("{label} is not available until Wave 3C")),
-                "{err}"
-            );
-            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
-            assert!(is_wave3c_gated(*tool, action), "{label}");
-            let invalid = match args.get("action") {
-                Some(action) => json!({ "action": action }),
-                None => json!({ "unexpected_key": true }),
-            };
-            let err = dispatch_mcp_tool(&daemon, &owner, *tool, Access::Full, &invalid)
-                .await
-                .expect_err("invalid arguments");
-            assert_eq!(err.code(), "INVALID_ARGUMENT", "{label} validates first");
+                "node_id": id,
+                "structural_revision": current.structural_revision,
+                "review_generation": current.review_generation,
+                "decision": "reject"
+            })
+        };
+        let owner = Actor::owner();
+        let authority = crate::mcp::auth::McpTokenAuthority::new().expect("authority");
+        let (epoch, pin) = daemon.read(|s| {
+            (
+                s.internal.missions[ids::MISSION_LIVE].owner_epoch,
+                s.get::<v1::Pin>(ids::AGENT_COORDINATOR)
+                    .map_or(0, |p| p.generation),
+            )
+        });
+        let minted = authority
+            .mint_agent_token(
+                &daemon,
+                crate::mcp::auth::MintTokenSpec {
+                    agent_id: ids::AGENT_COORDINATOR.into(),
+                    role_key: "coordinator".into(),
+                    mission_id: ids::MISSION_LIVE.into(),
+                    owner_epoch: epoch,
+                    pin_generation: pin,
+                },
+            )
+            .await
+            .expect("mint root token");
+        let root = authority
+            .verify_agent_token(&daemon, minted.bearer())
+            .await
+            .expect("root token");
+        for (actor, id) in [
+            (&owner, ids::NODE_MAP_VIEW),
+            (&root, ids::NODE_ROUTE_REPLAY),
+        ] {
+            let before = node(id).review_generation;
+            let payload = dispatch_mcp_tool(
+                &daemon,
+                actor,
+                McpTool::PlanManage,
+                Access::Full,
+                &delta(id),
+            )
+            .await
+            .expect("review_delta served");
+            assert!(!payload_is_error(&payload), "{id}: {payload}");
+            assert_eq!(node(id).review_generation, before + 1, "{id} re-review");
         }
+        let err = dispatch_mcp_tool(
+            &daemon,
+            &owner,
+            McpTool::PlanManage,
+            Access::Full,
+            &json!({ "action": "review_delta" }),
+        )
+        .await
+        .expect_err("invalid arguments");
+        assert_eq!(err.code(), "INVALID_ARGUMENT");
         let open = |extra: Value| {
             let mut args = json!({ "action": "open", "parent_id": ids::AGENT_COORDINATOR });
             args.as_object_mut()

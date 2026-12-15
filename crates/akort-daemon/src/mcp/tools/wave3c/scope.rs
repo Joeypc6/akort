@@ -242,21 +242,14 @@ fn verification_entry_json(entry: &v1::VerificationEntry) -> Value {
 /// MCP view of the typed `plan_engine::scope::lane_inspect`, plus lane title, findings and PR.
 fn lane_inspection_json(
     state: &DaemonState,
-    sql: &rusqlite::Connection,
-    env_id: &str,
     node: &v1::PlanNode,
     inspection: &v1::LaneInspection,
+    blockers: Vec<v1::Blocker>,
 ) -> Value {
     let node_id = node.id.as_str();
     let meta = state.internal.nodes.get(node_id);
     let gate = inspection.gate.as_ref();
-    let mut reasons: Vec<String> = match gate.and_then(|g| g.blockers_ref.as_ref()) {
-        Some(bref) => plan_engine::blockers_for(state, sql, env_id, bref).unwrap_or_default(),
-        None => Vec::new(),
-    }
-    .into_iter()
-    .map(|b| b.reason_code)
-    .collect();
+    let mut reasons: Vec<String> = blockers.into_iter().map(|b| b.reason_code).collect();
     reasons.sort();
     reasons.dedup();
     let (mut open, mut resolved, mut deferred, mut p0_open) = (0u32, 0u32, 0u32, 0u32);
@@ -360,13 +353,14 @@ pub(in crate::mcp::tools) async fn plan_lane_inspect(
     let payload = daemon
         .query_ledger(move |sql| {
             let state = state.read();
-            let Some(inspection) = plan_engine::scope::lane_inspect(&state, sql, &env_id, &target)?
+            let Some((inspection, blockers)) =
+                plan_engine::scope::lane_inspect_with_blockers(&state, sql, &env_id, &target)?
             else {
                 return Ok(None);
             };
             Ok(state
                 .get::<v1::PlanNode>(&node_id)
-                .map(|node| lane_inspection_json(&state, sql, &env_id, node, &inspection)))
+                .map(|node| lane_inspection_json(&state, node, &inspection, blockers)))
         })
         .await?
         .ok_or_else(|| McpError::NotFound("lane not found".into()))?;

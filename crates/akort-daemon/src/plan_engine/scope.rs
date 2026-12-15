@@ -485,22 +485,6 @@ pub fn inheritance_header(
     Ok(Some(out))
 }
 
-fn gate_for(
-    state: &DaemonState,
-    sql: &Connection,
-    env: &str,
-    target: &v1::Target,
-) -> Result<Option<(v1::LaneGate, Vec<v1::Blocker>)>, DaemonError> {
-    let Some(gate) = super::lane_gate(state, sql, env, target)? else {
-        return Ok(None);
-    };
-    let blockers = match gate.blockers_ref.as_ref() {
-        Some(reference) => super::blockers_for(state, sql, env, reference)?,
-        None => Vec::new(),
-    };
-    Ok(Some((gate, blockers)))
-}
-
 fn verification_entry(entry: &FailedEntry) -> v1::VerificationEntry {
     v1::VerificationEntry {
         path: entry.path.clone(),
@@ -519,13 +503,23 @@ pub fn lane_inspect(
     env: &str,
     target: &v1::Target,
 ) -> Result<Option<v1::LaneInspection>, DaemonError> {
+    Ok(lane_inspect_with_blockers(state, sql, env, target)?.map(|(inspection, _)| inspection))
+}
+
+/// `lane_inspect` plus the gate's blockers, so callers never re-evaluate the gate.
+pub fn lane_inspect_with_blockers(
+    state: &DaemonState,
+    sql: &Connection,
+    env: &str,
+    target: &v1::Target,
+) -> Result<Option<(v1::LaneInspection, Vec<v1::Blocker>)>, DaemonError> {
     let Some(node_id) = target.node_id.as_deref() else {
         return Ok(None);
     };
     let Some(node) = state.get::<v1::PlanNode>(node_id) else {
         return Ok(None);
     };
-    let Some((gate, blockers)) = gate_for(state, sql, env, target)? else {
+    let Some((gate, blockers)) = super::lane_gate_with_blockers(state, sql, env, target)? else {
         return Ok(None);
     };
     let meta = state.internal.nodes.get(node_id);
@@ -545,7 +539,7 @@ pub fn lane_inspect(
                 .failed_entries_total
                 .max(attestation.failed_entries.len() as u64),
         });
-    Ok(Some(v1::LaneInspection {
+    let inspection = v1::LaneInspection {
         target: Some(target.clone()),
         gate: Some(gate),
         diffstat: meta
@@ -565,7 +559,8 @@ pub fn lane_inspect(
         review_rounds: meta.map_or(0, |m| m.review_rounds),
         verdict: node.verdict,
         reviewed_sha: node.reviewed_sha.clone(),
-    }))
+    };
+    Ok(Some((inspection, blockers)))
 }
 
 #[cfg(test)]

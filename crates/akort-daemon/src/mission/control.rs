@@ -307,6 +307,11 @@ fn addressee_of(request: &v1::OwnerRequest) -> Addressee {
     }
 }
 
+/// `escalate` can only re-target a request still addressed to an agent; the Owner is the top.
+pub fn escalatable(request: &v1::OwnerRequest) -> bool {
+    request.resolution.is_none() && matches!(addressee_of(request), Addressee::Agent(_))
+}
+
 fn parent_of(state: &DaemonState, agent_id: &str) -> Option<String> {
     state
         .get::<v1::Agent>(agent_id)

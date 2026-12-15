@@ -3,7 +3,7 @@
 use akort_proto::v1;
 use serde_json::{Value, json};
 
-use super::handlers::{action_permitted, is_wave3c_gated};
+use super::handlers::action_permitted;
 use crate::authz::{self, ActorKind, BuiltInTool, CanonicalRole};
 use crate::daemon::{Actor, AkortDaemon};
 use crate::mcp::McpError;
@@ -92,14 +92,12 @@ impl RailView<'_> {
         authz::capability_allowed(self.role, self.allow, cap)
     }
 
-    /// The tool is mounted for the caller's role, served, and its single capability survives the allowlist.
+    /// The tool is mounted for the caller's role and its single capability survives the allowlist.
     fn has(&self, tool: McpTool) -> bool {
-        tool_access(self.role, tool).is_some()
-            && !is_wave3c_gated(tool, "")
-            && action_survives(self.role, self.allow, tool, None)
+        tool_access(self.role, tool).is_some() && action_survives(self.role, self.allow, tool, None)
     }
 
-    /// The tool and its `action` pass the caller's access and allowlist and are served, so the call cannot be denied by policy.
+    /// The tool and its `action` pass the caller's access and allowlist, so the call cannot be denied by policy.
     fn permits(&self, tool: McpTool, args: Option<&Value>) -> bool {
         let action = args
             .and_then(|args| args.get("action"))
@@ -205,12 +203,26 @@ fn rejection_step(
             None,
         )),
         v1::IssueCode::GateBlocked
-            if blockers("kind") == Some(plan_engine::review_gates::WAITING_ON_CROSS_FAMILY_QUOTA) =>
+            if blockers("kind")
+                == Some(plan_engine::review_gates::WAITING_ON_CROSS_FAMILY_QUOTA) =>
         {
+            let block = v1::Ref {
+                kind: plan_engine::review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+                id: blockers("id").unwrap_or_default().to_owned(),
+                ..Default::default()
+            };
+            let request_id = escalatable_request(state, view, Some(&block));
+            let action = if request_id.is_some() {
+                "escalate"
+            } else {
+                "wait for reviewer quota, then retry"
+            };
             Some(escalate_step(
-                state,
                 view,
-                "waiting_on_cross_family_quota: no reviewer route outside the author's model family has quota; escalate".into(),
+                format!(
+                    "waiting_on_cross_family_quota: no reviewer route outside the author's model family has quota; {action}"
+                ),
+                request_id,
             ))
         }
         v1::IssueCode::GateBlocked
@@ -228,7 +240,9 @@ fn rejection_step(
                 json!({ "action": "land_lane", "node_id": node_id, "head_sha": head_sha })
             });
             Some(view.step(
-                format!("use_land_lane: node {node_id} completes through land_lane once its PR merges"),
+                format!(
+                    "use_land_lane: node {node_id} completes through land_lane once its PR merges"
+                ),
                 Some(McpTool::LaneComplete),
                 args,
             ))
@@ -275,26 +289,52 @@ fn error_step(
             if view.has(McpTool::AskParent) {
                 return Some(view.step(hint, Some(McpTool::AskParent), None));
             }
-            Some(escalate_step(state, view, hint))
+            Some(escalate_step(
+                view,
+                hint,
+                escalatable_request(state, view, None),
+            ))
         }
         _ => None,
     }
 }
 
-/// `escalate` re-targets an existing request, so it is recommended only with one of the caller's own open ones.
-fn escalate_step(state: &DaemonState, view: &RailView<'_>, hint: String) -> NextStep {
-    let open_request = state
+/// The caller's own request `escalate` can still re-target; with a `block`, only one raised about that block.
+fn escalatable_request(
+    state: &DaemonState,
+    view: &RailView<'_>,
+    block: Option<&v1::Ref>,
+) -> Option<String> {
+    if !view.has(McpTool::Escalate) {
+        return None;
+    }
+    let tied = |request: &v1::OwnerRequest| {
+        block.is_none_or(|block| match &request.body {
+            Some(v1::owner_request::Body::Escalation(body)) => body
+                .context_ref
+                .as_ref()
+                .is_some_and(|context| context.kind == block.kind && context.id == block.id),
+            _ => false,
+        })
+    };
+    state
         .rows::<v1::OwnerRequest>()
         .iter()
-        .find(|(_, r)| r.source_id == view.agent_id && r.resolution.is_none())
-        .map(|(id, _)| id.clone());
-    match open_request {
-        Some(request_id) if view.has(McpTool::Escalate) => view.step(
+        .find(|(_, r)| {
+            r.source_id == view.agent_id && crate::mission::control::escalatable(r) && tied(r)
+        })
+        .map(|(id, _)| id.clone())
+}
+
+/// `escalate` re-targets an existing request, so it is recommended only with an escalatable one.
+fn escalate_step(view: &RailView<'_>, hint: String, request_id: Option<String>) -> NextStep {
+    match request_id {
+        Some(request_id) => view.step(
             hint,
             Some(McpTool::Escalate),
             Some(json!({ "request_id": request_id })),
         ),
-        _ => view.step(hint, None, None),
+        None => view.step(hint, None, None),
     }
 }
 
@@ -896,6 +936,40 @@ mod tests {
         })
     }
 
+    async fn put_request(
+        daemon: &AkortDaemon,
+        id: &str,
+        context: v1::Ref,
+        route: v1::Ref,
+        resolved: bool,
+    ) {
+        let request = v1::OwnerRequest {
+            r#ref: Some(v1::Ref {
+                kind: "requests".into(),
+                id: id.into(),
+                revision: 1,
+                ..Default::default()
+            }),
+            source_id: LEAD.into(),
+            route_ref: Some(route),
+            body: Some(v1::owner_request::Body::Escalation(v1::EscalationBody {
+                from_agent_id: LEAD.into(),
+                question: "quota".into(),
+                context_ref: Some(context),
+            })),
+            resolution: resolved.then(v1::RequestResolution::default),
+            ..Default::default()
+        };
+        daemon
+            .host(move |tx| {
+                tx.put(request);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("put request");
+    }
+
     #[tokio::test]
     async fn rail_escalates_a_cross_family_quota_wait() {
         let (_dir, daemon) = open();
@@ -904,16 +978,59 @@ mod tests {
             plan_engine::review_gates::WAITING_ON_CROSS_FAMILY_QUOTA,
             "agent-author",
         );
+        let waits = |daemon: &AkortDaemon| {
+            let step = rail_payload(daemon, LEAD, CanonicalRole::Lead, &payload);
+            assert!(
+                step.hint.starts_with("waiting_on_cross_family_quota")
+                    && step.hint.ends_with("wait for reviewer quota, then retry"),
+                "{}",
+                step.hint
+            );
+            assert_eq!(step.recommended_tool, None, "{step:?}");
+            assert_eq!(step.recommended_args, None);
+        };
+        waits(&daemon);
+        let block = |id: &str| v1::Ref {
+            kind: plan_engine::review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.into(),
+            id: id.into(),
+            ..Default::default()
+        };
+        let parent = v1::Ref {
+            kind: "agents".into(),
+            id: ids::AGENT_COORDINATOR.into(),
+            ..Default::default()
+        };
+        let owner = v1::Ref {
+            kind: "environments".into(),
+            id: "env".into(),
+            ..Default::default()
+        };
+        put_request(
+            &daemon,
+            "req-unrelated",
+            block("agent-other"),
+            parent.clone(),
+            false,
+        )
+        .await;
+        put_request(&daemon, "req-owner", block("agent-author"), owner, false).await;
+        put_request(
+            &daemon,
+            "req-closed",
+            block("agent-author"),
+            parent.clone(),
+            true,
+        )
+        .await;
+        waits(&daemon);
+        put_request(&daemon, "req-tied", block("agent-author"), parent, false).await;
         let step = rail_payload(&daemon, LEAD, CanonicalRole::Lead, &payload);
-        assert!(
-            step.hint.starts_with("waiting_on_cross_family_quota")
-                && step.hint.ends_with("escalate"),
-            "{}",
-            step.hint
+        assert!(step.hint.ends_with("; escalate"), "{}", step.hint);
+        assert_eq!(step.recommended_tool.as_deref(), Some("akort.escalate"));
+        assert_eq!(
+            step.recommended_args,
+            Some(json!({ "request_id": "req-tied" }))
         );
-        // Without an open request of the lead's own there is nothing for `escalate` to re-target.
-        assert_eq!(step.recommended_tool, None, "{step:?}");
-        assert_eq!(step.recommended_args, None);
         let other = gate_blocked_payload("not_a_known_blocker", "agent-author");
         let step = rail_payload(&daemon, LEAD, CanonicalRole::Lead, &other);
         assert!(!step.hint.contains("escalate"), "{}", step.hint);
@@ -1014,24 +1131,19 @@ mod tests {
     }
 
     #[test]
-    fn track_b_tools_are_served_and_other_tracks_stay_gated() {
-        for tool in [
-            McpTool::StageUpdate,
-            McpTool::AskParent,
-            McpTool::Escalate,
-            McpTool::WaveManage,
-            McpTool::WatcherNotify,
-            McpTool::SubtreeRead,
-        ] {
-            for action in ["", "open", "seal", "list_waves"] {
-                assert!(!is_wave3c_gated(tool, action), "{} {action}", tool.name());
-            }
-        }
-        assert!(is_wave3c_gated(McpTool::PlanManage, "review_delta"));
-        assert!(!is_wave3c_gated(McpTool::ContractManage, "publish"));
-        let view = view(WORKER, CanonicalRole::Implementer);
-        assert!(view.has(McpTool::AskParent));
-        assert!(view.permits(McpTool::StageUpdate, None));
+    fn rail_permits_served_wave3c_actions_by_role() {
+        let root = view(LEAD, CanonicalRole::Root);
+        assert!(root.permits(
+            McpTool::PlanManage,
+            Some(&json!({ "action": "review_delta" }))
+        ));
+        let worker = view(WORKER, CanonicalRole::Implementer);
+        assert!(worker.has(McpTool::AskParent));
+        assert!(worker.permits(McpTool::StageUpdate, None));
+        assert!(!worker.permits(
+            McpTool::PlanManage,
+            Some(&json!({ "action": "review_delta" }))
+        ));
     }
 
     async fn lead_rail(daemon: &AkortDaemon) -> String {

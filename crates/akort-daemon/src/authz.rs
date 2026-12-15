@@ -2399,7 +2399,12 @@ fn authorize_agent_command(
                     "review_delta requires root or owner",
                 ));
             }
-            Ok(())
+            let Some(nid) = non_empty(target.node_id.as_ref()) else {
+                return Err(Status::permission_denied(
+                    "review_delta requires target node_id",
+                ));
+            };
+            require_live_node_in_mission(state, mission_id, nid)
         }
         CommandAction::PlanCompact {
             selection,

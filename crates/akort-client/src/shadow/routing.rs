@@ -826,6 +826,7 @@ impl Shared {
                     - i64::try_from(actual).unwrap_or(i64::MAX);
                 summary.routing_savings_micros =
                     summary.routing_savings_micros.saturating_add(saved);
+                summary.paired_cost_micros = summary.paired_cost_micros.saturating_add(actual);
             }
             summary.compactions_observed += u64::from(sample.compaction_occurred);
         }
@@ -1572,9 +1573,10 @@ mod tests {
                 shadow.observed_cost_micros,
                 shadow.coordinator_cost_micros,
                 shadow.routing_savings_micros,
+                shadow.paired_cost_micros,
                 shadow.compactions_observed,
             ),
-            (400, 300, 300, 1)
+            (400, 300, 300, 100, 1)
         );
     }
 }
