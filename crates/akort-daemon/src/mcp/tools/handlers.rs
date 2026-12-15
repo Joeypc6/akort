@@ -285,7 +285,9 @@ pub(super) async fn dispatch_mcp_tool(
             wave3c::waves::dispatch_subtree_read(daemon, actor, &forwarded).await?
         }
         McpTool::WatcherSet => dispatch_watcher_set(daemon, actor, &args, &request_id).await?,
-        McpTool::WatcherNotify => wave3c::waves::dispatch_watcher_notify(&args)?,
+        McpTool::WatcherNotify => {
+            wave3c::waves::dispatch_watcher_notify(daemon, actor, &args, &request_id).await?
+        }
         McpTool::PlanManage => {
             dispatch_plan_manage(daemon, actor, spec.name, &args, &request_id).await?
         }

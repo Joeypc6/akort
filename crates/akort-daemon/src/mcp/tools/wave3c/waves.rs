@@ -260,8 +260,11 @@ pub(in crate::mcp::tools) async fn dispatch_subtree_read(
     }
 }
 
-pub(in crate::mcp::tools) fn dispatch_watcher_notify(
+pub(in crate::mcp::tools) async fn dispatch_watcher_notify(
+    _daemon: &AkortDaemon,
+    _actor: &Actor,
     args: &Map<String, Value>,
+    _request_id: &str,
 ) -> Result<(Value, bool), McpError> {
     reject_unknown_keys(
         args,
