@@ -183,6 +183,31 @@ pub struct AgentMeta {
     /// Runtime-mode override set by `SetPermissions` at AGENT or SUBTREE scope.
     #[serde(default)]
     pub runtime_mode: Option<ScopedMode>,
+    /// System wakes (wave wakes, nudges, answers) awaiting the agent's next turn.
+    #[serde(default)]
+    pub system_inbox: Vec<SystemWake>,
+    /// The last wake Send minted for this inbox; a new one waits until it is done.
+    #[serde(default)]
+    pub wake_send: Option<String>,
+    /// Wake Sends minted since entries were last delivered; keys the next attempt and its backoff.
+    #[serde(default)]
+    pub wake_attempts: u32,
+    /// When maintenance may re-arm a released wake; cleared on delivery.
+    #[serde(default)]
+    pub wake_retry_at_ms: Option<i64>,
+}
+
+/// One queued system wake; `key` makes pushes idempotent.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemWake {
+    pub key: String,
+    pub text: String,
+    /// The transcript notice stamped with the turn that drains it.
+    #[serde(default)]
+    pub transcript_id: String,
+    /// The in-flight Send carrying this entry; it leaves the inbox only when that Send's turn starts.
+    #[serde(default)]
+    pub claimed_by: Option<String>,
 }
 
 /// Lifecycle of a [`RotationIntent`].
@@ -250,6 +275,10 @@ impl Default for AgentMeta {
             last_context_tokens: 0,
             rotation: None,
             runtime_mode: None,
+            system_inbox: Vec::new(),
+            wake_send: None,
+            wake_attempts: 0,
+            wake_retry_at_ms: None,
         }
     }
 }

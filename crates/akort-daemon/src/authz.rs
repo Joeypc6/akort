@@ -342,6 +342,9 @@ pub enum CommandAction {
         context_ref: Option<v1::Ref>,
     },
     Escalate,
+    AnswerRequest {
+        request_id: String,
+    },
     Spawn {
         parent_id: String,
         child_role_key: String,
@@ -1283,6 +1286,9 @@ pub fn authorize_command_with_sql(
                 criteria,
                 "paired device may not waive scope criteria",
             ),
+            CommandAction::UpdateStage { waive: true, .. } => Err(Status::permission_denied(
+                "paired device may not waive stage checks",
+            )),
             _ => Ok(()),
         },
         ActorKind::Agent {
@@ -1753,9 +1759,9 @@ fn authorize_agent_command(
                     "stage_update capability required",
                 ));
             }
-            if *waive && role != CanonicalRole::Root {
+            if *waive && role != CanonicalRole::Root && !role.is_subtree_coordinator() {
                 return Err(Status::permission_denied(
-                    "only root or owner may waive stage checks",
+                    "only root, a coordinator or the owner may waive stage checks",
                 ));
             }
             let Some(check) = state.get::<v1::StageCheck>(check_id) else {
@@ -1867,6 +1873,22 @@ fn authorize_agent_command(
                     target,
                     context,
                 )?;
+            }
+            Ok(())
+        }
+        CommandAction::AnswerRequest { request_id } => {
+            let Some(request) = state.get::<v1::OwnerRequest>(request_id) else {
+                return Err(Status::permission_denied("request not found"));
+            };
+            let addressed = request
+                .route_ref
+                .as_ref()
+                .is_some_and(|route| route.kind == "agents" && route.id == agent_id);
+            if !addressed || canonical_agent_mission(state, &request.source_id) != Some(mission_id)
+            {
+                return Err(Status::permission_denied(
+                    "request is not addressed to this agent",
+                ));
             }
             Ok(())
         }

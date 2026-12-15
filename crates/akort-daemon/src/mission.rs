@@ -373,10 +373,16 @@ pub(crate) fn refresh_mission(tx: &mut Tx, mission_id: &str) {
     }
 }
 
-pub(crate) fn set_agent_state(tx: &mut Tx, agent_id: &str, state: AgentState) -> Option<u64> {
-    let mut agent = tx.get::<v1::Agent>(agent_id).cloned()?;
+pub(crate) fn set_agent_state(
+    tx: &mut Tx,
+    agent_id: &str,
+    state: AgentState,
+) -> Result<Option<u64>, crate::error::Rejection> {
+    let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(None);
+    };
     if agent_state(&agent) == Some(state) && agent.overlay.is_none() {
-        return Some(revision(&agent.r#ref));
+        return Ok(Some(revision(&agent.r#ref)));
     }
     agent.state = Some(state as i32);
     if !matches!(
@@ -391,9 +397,9 @@ pub(crate) fn set_agent_state(tx: &mut Tx, agent_id: &str, state: AgentState) ->
         state,
         AgentState::Done | AgentState::Failed | AgentState::Stopped
     ) {
-        waves::on_member_terminal(tx, agent_id);
+        waves::on_member_terminal(tx, agent_id)?;
     }
-    Some(rev)
+    Ok(Some(rev))
 }
 
 pub(crate) fn create_project(tx: &mut Tx, request: &v1::CreateProjectRequest) -> Decision {
@@ -1001,7 +1007,10 @@ pub(crate) fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) ->
         let winner = owner_request.r#ref.clone().unwrap_or_default();
         return Err(conflict_with(IssueCode::RevisionConflict, winner));
     }
-    expect_revision(&request.meta, revision(&owner_request.r#ref))?;
+    // MCP retries send 0 for a stable digest: it skips only the CAS, never the resolved check above.
+    if meta(&request.meta)?.expected_revision != 0 {
+        expect_revision(&request.meta, revision(&owner_request.r#ref))?;
+    }
     let answer = request.answer.clone().ok_or_else(invalid)?;
     match (&owner_request.body, &answer.answer) {
         (
@@ -1031,17 +1040,43 @@ pub(crate) fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) ->
     let rev = bump(&mut owner_request.r#ref);
     let source = owner_request.source_id.clone();
     let result = owner_request.r#ref.clone();
+    let was_ask_parent = matches!(
+        owner_request.body,
+        Some(v1::owner_request::Body::Escalation(_))
+    );
     tx.put(owner_request);
     let still_blocked = tx
         .rows::<v1::OwnerRequest>()
         .values()
         .any(|other| other.source_id == source && other.blocking && other.resolution.is_none());
     if !still_blocked
-        && tx
-            .get::<v1::Agent>(&source)
-            .is_some_and(|agent| agent_state(agent) == Some(AgentState::NeedsYou))
+        && tx.get::<v1::Agent>(&source).is_some_and(|agent| {
+            match agent_state(agent) {
+                Some(AgentState::NeedsYou) => true,
+                // `ask_parent` parks the asker in Waiting until its parent answers.
+                Some(AgentState::Waiting) => was_ask_parent,
+                _ => false,
+            }
+        })
     {
-        set_agent_state(tx, &source, AgentState::Running);
+        set_agent_state(tx, &source, AgentState::Running)?;
+        let summary = match request.answer.as_ref().and_then(|a| a.answer.as_ref()) {
+            Some(v1::request_answer::Answer::OptionKey(key)) => format!("option {key}"),
+            Some(v1::request_answer::Answer::CustomRef(r)) => format!("{} {}", r.kind, r.id),
+            Some(v1::request_answer::Answer::Approval(raw)) => format!("approval decision {raw}"),
+            None => "no answer".to_owned(),
+        };
+        // The inbox holds the continuation through a pause; resume schedules it.
+        waves::enqueue_system_wake(
+            tx,
+            &source,
+            &format!("request_answer:{}", request.request_id),
+            format!(
+                "Your request {} was answered: {summary}.",
+                request.request_id
+            ),
+            None,
+        )?;
     }
     if let Some(mission_id) = mission_of_agent(tx.state(), &source) {
         refresh_mission(tx, &mission_id);
@@ -1088,17 +1123,19 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
         return Ok(false);
     };
     crate::mcp::auth::revoke_agent_tokens_in_tx(tx, agent_id)?;
-    close_unsettled_sends(tx, agent_id, "stop")?;
-    if matches!(
+    let live = !matches!(
         agent_state(&agent),
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
-    ) {
-        return Ok(false);
-    }
-    set_agent_state(tx, agent_id, AgentState::Stopped);
-    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+    );
+    // Marked before its Sends close, so neither their retirement nor the terminal hook sees a deliverable agent.
+    if live && let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.explicit_stop = true;
     }
+    close_unsettled_sends(tx, agent_id, "stop")?;
+    if !live {
+        return Ok(false);
+    }
+    set_agent_state(tx, agent_id, AgentState::Stopped)?;
     let held: Vec<v1::QueueItem> = tx
         .rows::<v1::QueueItem>()
         .values()
@@ -1219,7 +1256,7 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
     {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
+    let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
     scheduler::continue_turn(tx, &agent_id);
     if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
         meta.explicit_stop = false;
@@ -1295,7 +1332,7 @@ pub(crate) fn restart_in_tx(
             label: format!("restarted:{policy_label}"),
         })),
     });
-    let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
+    let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
     if !mission_id.is_empty() {
         refresh_mission(tx, &mission_id);
     }
@@ -1700,6 +1737,29 @@ fn claim_intent(
     Ok(IntentClaim::Claimed(Box::new(intent), auth))
 }
 
+/// The dispatch-time revalidation tx: a still-authorized Send takes the system inbox as it stands now.
+/// `Ok(None)` retires a wake Send with nothing left to deliver.
+fn revalidate_for_dispatch(
+    tx: &mut Tx,
+    mut item: Box<ClaimedAgentIntent>,
+    auth: &DispatchAuthorization,
+) -> Result<Result<Option<Box<ClaimedAgentIntent>>, DispatchBlock>, crate::error::Rejection> {
+    let (intent_key, claim_generation) = (
+        item.dispatch.intent_key.clone(),
+        item.dispatch.claim_generation,
+    );
+    if let Err(block) = revalidate_claim(tx, &intent_key, claim_generation, auth)? {
+        return Ok(Err(block));
+    }
+    if let AgentDispatchAction::Send { payload_text } = &mut item.dispatch.action
+        && !waves::copy_into_send(tx, &intent_key, &item.dispatch.agent_id, payload_text)?
+    {
+        finish_claim(tx, &intent_key, claim_generation, "done")?;
+        return Ok(Ok(None));
+    }
+    Ok(Ok(Some(item)))
+}
+
 /// Re-checks a claim's authorization right before runtime dispatch; a moved fence requeues it undispatched.
 fn revalidate_claim(
     tx: &mut Tx,
@@ -1839,7 +1899,8 @@ fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::err
         tx.remove::<v1::QueueItem>(&qid);
     }
     if let Some((agent_id, turn_id)) = s.started_turn {
-        start_turn(tx, &agent_id, turn_id);
+        waves::on_send_started(tx, &agent_id, &s.intent_key, &turn_id)?;
+        start_turn(tx, &agent_id, turn_id)?;
     }
     settle_outbox_receipt(
         tx,
@@ -2080,16 +2141,17 @@ fn close_send(
 }
 
 /// A dispatched Send's turn begins: the agent's turn advances and it is marked Running.
-fn start_turn(tx: &mut Tx, agent_id: &str, turn_id: String) {
+fn start_turn(tx: &mut Tx, agent_id: &str, turn_id: String) -> Result<(), crate::error::Rejection> {
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.turn_id = turn_id;
         meta.turn_generation += 1;
         meta.turn_settled = false;
     }
-    set_agent_state(tx, agent_id, AgentState::Running);
+    set_agent_state(tx, agent_id, AgentState::Running)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
         refresh_mission(tx, &mission_id);
     }
+    Ok(())
 }
 
 impl AkortDaemon {
@@ -2217,15 +2279,12 @@ impl AkortDaemon {
         }
         report.claimed = claimed.len();
         for (item, auth) in claimed {
-            let (intent_key, claim_generation) = (
-                item.dispatch.intent_key.clone(),
-                item.dispatch.claim_generation,
-            );
             let checked = self
-                .settle(move |tx| revalidate_claim(tx, &intent_key, claim_generation, &auth))
+                .settle(move |tx| revalidate_for_dispatch(tx, item, &auth))
                 .await?;
             match checked {
-                Ok(()) => self.dispatch_claimed(runner, *item, &mut report).await?,
+                Ok(Some(item)) => self.dispatch_claimed(runner, *item, &mut report).await?,
+                Ok(None) => {}
                 Err(reason) => {
                     tracing::debug!(?reason, "dispatch fence moved after claim; intent requeued");
                     report.retryable += 1;
@@ -2287,6 +2346,11 @@ impl AkortDaemon {
         decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
     ) -> Result<R, Status> {
         self.host(decide).await?.map_err(issue_status)
+    }
+
+    /// Resolves once the outbox worker has drained with no retry pending and parked on its armed notify.
+    pub async fn outbox_worker_parked(&self) {
+        self.outbox_parked.notified().await;
     }
 
     /// Spawns the exclusive background outbox worker for this daemon; returns `None` if one is already active.
@@ -2419,6 +2483,7 @@ impl AkortDaemon {
                         }
                     }
                     None => {
+                        daemon.outbox_parked.notify_one();
                         tokio::select! {
                             biased;
                             _ = wait_worker_stop(&mut daemon_shutdown, &mut local_stop) => break,
@@ -2505,8 +2570,8 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
         tx.put(watcher);
         (rev, result)
     };
-    watchers::on_set_watcher(tx, &rule_id, action)?;
-    set_agent_state(tx, &agent_id, next_state);
+    watchers::on_set_watcher(tx, &watcher_id, action)?;
+    set_agent_state(tx, &agent_id, next_state)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
         refresh_mission(tx, &mission_id);
     }

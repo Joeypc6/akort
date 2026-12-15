@@ -1770,7 +1770,7 @@ pub(crate) fn rollover(
             return Ok(Some(next));
         }
     }
-    set_agent_state(tx, agent_id, AgentState::Queued);
+    set_agent_state(tx, agent_id, AgentState::Queued)?;
     if cross_family_wait(tx.state(), author.as_deref()).is_some() {
         // The queue write stays so the account cooldown commits; the overlay makes the wait readable on the agent row.
         set_overlay(
@@ -2057,6 +2057,20 @@ pub(crate) fn turn_boundary(
     turn_generation: u64,
     pin_generation: u64,
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
+    let next = settle_turn_boundary(tx, agent_id, turn_id, turn_generation, pin_generation)?;
+    // After any route switch, so a nudge or wake Send is fenced to the refreshed pin like an owner Send.
+    crate::mission::control::on_turn_end(tx, agent_id)?;
+    crate::mission::waves::on_turn_settled(tx, agent_id)?;
+    Ok(next)
+}
+
+fn settle_turn_boundary(
+    tx: &mut Tx,
+    agent_id: &str,
+    turn_id: &str,
+    turn_generation: u64,
+    pin_generation: u64,
+) -> Result<Option<v1::Pin>, crate::error::Rejection> {
     let meta = tx
         .internal_ref()
         .agents
@@ -2081,7 +2095,6 @@ pub(crate) fn turn_boundary(
     {
         meta.turn_settled = true;
     }
-    crate::mission::control::on_turn_end(tx, agent_id)?;
     let pending_route = tx
         .internal()
         .agents
@@ -2490,7 +2503,7 @@ fn force_migrate_pins(
             .flatten()
             .is_none()
         {
-            set_agent_state(tx, &agent_id, AgentState::Stopped);
+            set_agent_state(tx, &agent_id, AgentState::Stopped)?;
             release_pin(tx, &agent_id, RouteEventKind::Stopped, reason)?;
         }
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
@@ -2644,7 +2657,7 @@ pub(crate) fn recovery_pause(
         if tx.get::<v1::Agent>(lead_id).is_none() {
             return Err(not_found());
         }
-        set_agent_state(tx, lead_id, AgentState::Stopped);
+        set_agent_state(tx, lead_id, AgentState::Stopped)?;
         if let Some(meta) = tx.internal().agents.get_mut(lead_id) {
             meta.recovery_paused = true;
         }
@@ -2746,8 +2759,13 @@ fn decide_lead(tx: &mut Tx, recovery_id: &str, lead_id: &str) -> v1::RecoveryLea
                 Some(class),
                 "pinned account is not healthy yet",
             ),
+            None if set_agent_state(tx, lead_id, AgentState::Running).is_err() => outcome(
+                lead_id,
+                S::RecoveryOutcomeFailedRetryable,
+                None,
+                "agent state write rejected",
+            ),
             None => {
-                set_agent_state(tx, lead_id, AgentState::Running);
                 continue_turn(tx, lead_id);
                 if let Some(meta) = tx.internal().agents.get_mut(lead_id) {
                     meta.recovery_paused = false;
@@ -3376,7 +3394,7 @@ pub(crate) mod tests {
         let old = submit_spawn(&daemon, spawn()).await.result.expect("old").id;
         let done = old.clone();
         daemon
-            .host(move |tx| Ok(crate::mission::set_agent_state(tx, &done, AgentState::Done)))
+            .host(move |tx| crate::mission::set_agent_state(tx, &done, AgentState::Done))
             .await
             .expect("host")
             .expect("mark done");
@@ -3771,7 +3789,7 @@ pub(crate) mod tests {
                 for id in waves {
                     tx.remove::<v1::Wave>(&id);
                 }
-                set_agent_state(tx, &a, AgentState::Waiting);
+                set_agent_state(tx, &a, AgentState::Waiting)?;
                 Ok(())
             })
             .await

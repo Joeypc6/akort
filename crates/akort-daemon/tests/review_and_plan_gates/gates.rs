@@ -399,7 +399,6 @@ async fn put_unmet_stage_check(daemon: &AkortDaemon, stage: &str) {
 }
 
 #[tokio::test]
-#[ignore = "needs Track B completion_gate"]
 async fn mark_done_falls_through_to_the_normal_gate_when_no_nudge_is_written() {
     let dir = TestDir::new("gates-stage");
     let daemon = open_seeded(&dir, clock());
@@ -440,7 +439,6 @@ async fn mark_done_falls_through_to_the_normal_gate_when_no_nudge_is_written() {
 }
 
 #[tokio::test]
-#[ignore = "needs Track B completion_gate"]
 async fn first_incomplete_stage_attempt_commits_the_nudge_despite_other_blockers() {
     let dir = TestDir::new("gates-nudge");
     let daemon = open_seeded(&dir, clock());
@@ -638,17 +636,33 @@ async fn lane_gate_and_mark_done_share_one_blocker_set() {
 }
 
 #[tokio::test]
-#[ignore = "needs track D: scope::completion_gate is a stub returning no blockers"]
 async fn lane_gate_and_mark_done_both_report_open_scope_criteria() {
     let dir = TestDir::new("gates-scope");
     let daemon = open_seeded(&dir, clock());
     add(&daemon, "scoped", v1::PlanNodeKind::Build, None).await;
-    let sql = rusqlite::Connection::open(daemon.database_path()).expect("ledger");
-    sql.execute(
-        "INSERT INTO scope_ledgers (mission_id, agent_id, plan_node_id, revision, body, updated_at) VALUES (?1, ?2, 'scoped', 1, x'', '2026-01-01T00:00:00Z')",
-        rusqlite::params![ids::MISSION_LIVE, ids::AGENT_EVENTS],
-    )
-    .expect("seed ledger");
+    let mut target = mission(ids::MISSION_LIVE);
+    target.entity_id = Some(ids::AGENT_EVENTS.into());
+    let scope = daemon
+        .submit(
+            &owner(),
+            v1::UpdateScopeRequest {
+                meta: meta(target, 0),
+                expected_revision: 0,
+                patch: Some(v1::LeadScopePatch {
+                    plan_node_id: Some("scoped".into()),
+                    criteria: vec![v1::ScopeCriterion {
+                        id: "c-open".into(),
+                        description: "still open".into(),
+                        state: Some(v1::ScopeCriterionState::Open as i32),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("scope ledger");
+    assert_accepted(&scope);
     assert_eq!(reasons(&daemon, "scoped"), ["scope_criteria_open"]);
     let done = mark_done(&daemon, "scoped").await;
     assert_rejected(&done, IssueCode::GateBlocked);
@@ -1345,7 +1359,6 @@ async fn lane_gate_and_mark_done_agree_on_a_missing_gate_lease() {
 }
 
 #[tokio::test]
-#[ignore = "needs Track B stage_blockers"]
 async fn the_read_gate_projects_an_unmet_required_stage_check() {
     let dir = TestDir::new("gates-stage-read");
     let daemon = open_seeded(&dir, clock());

@@ -362,7 +362,9 @@ commands! {
         queue_item_id: None,
         allow_thread_fallback: true,
     };
-    AnswerRequestRequest => mission::answer_request;
+    AnswerRequestRequest => mission::answer_request, auth |r, _id| CommandAction::AnswerRequest {
+        request_id: r.request_id.clone(),
+    };
     UpdateStageRequest => mission::control::update_stage, auth |r, _id| CommandAction::UpdateStage {
         check_id: r.check_id.clone(),
         waive: r.waive_reason.as_deref().is_some_and(|reason| !reason.trim().is_empty()),
@@ -536,6 +538,8 @@ pub struct AkortDaemon {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) outbox_notify: Arc<Notify>,
+    /// Signalled each time the outbox worker parks with no retry pending, waiting only on `outbox_notify`.
+    pub(crate) outbox_parked: Arc<Notify>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) active_outbox_workers: Arc<AtomicUsize>,
     pub(crate) agent_runner: Option<Arc<dyn mission::AgentRunner>>,
@@ -712,6 +716,7 @@ impl AkortDaemon {
             store,
             clock: config.clock,
             outbox_notify,
+            outbox_parked: Arc::new(Notify::new()),
             shutdown_tx,
             active_outbox_workers: Arc::new(AtomicUsize::new(0)),
             agent_runner: config.agent_runner,

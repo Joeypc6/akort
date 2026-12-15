@@ -78,6 +78,8 @@ const WAVE_ACTIONS: &[ActionSpec] = &[
     write_action("open"),
     write_action("seal"),
 ];
+const ASK_PARENT_ACTIONS: &[ActionSpec] = &[write_action("ask"), write_action("answer")];
+const ESCALATE_ACTIONS: &[ActionSpec] = &[write_action("escalate"), write_action("answer")];
 const AGENT_CONTROL_ACTIONS: &[ActionSpec] = &[
     write_action("send"),
     write_action("queue"),
@@ -126,6 +128,8 @@ pub(super) const fn tool_actions(tool: McpTool) -> Option<&'static [ActionSpec]>
         McpTool::ScopeManage => Some(SCOPE_ACTIONS),
         McpTool::Docs => Some(DOCS_ACTIONS),
         McpTool::WaveManage => Some(WAVE_ACTIONS),
+        McpTool::AskParent => Some(ASK_PARENT_ACTIONS),
+        McpTool::Escalate => Some(ESCALATE_ACTIONS),
         McpTool::AgentControl => Some(AGENT_CONTROL_ACTIONS),
         McpTool::SubtreeRead => Some(SUBTREE_ACTIONS),
         McpTool::FileGrant => Some(FILE_GRANT_ACTIONS),
@@ -142,6 +146,8 @@ pub(super) const fn tool_actions(tool: McpTool) -> Option<&'static [ActionSpec]>
 const fn default_action(tool: McpTool) -> Option<&'static str> {
     match tool {
         McpTool::SubtreeRead => Some("subtree"),
+        McpTool::AskParent => Some("ask"),
+        McpTool::Escalate => Some("escalate"),
         McpTool::LaneVerify => Some("verify"),
         _ => None,
     }
@@ -187,14 +193,10 @@ fn without(args: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
     out
 }
 
-/// Entry points whose backend stays `not_served` until Wave 3C; they fail before any service call.
+/// Entry points whose backend stays `not_served` until their Wave 3C track lands; they fail before any service call.
 pub(super) fn is_wave3c_gated(tool: McpTool, action: &str) -> bool {
     match tool {
-        McpTool::StageUpdate | McpTool::AskParent | McpTool::Escalate | McpTool::WatcherNotify => {
-            true
-        }
         McpTool::PlanManage => action == "review_delta",
-        McpTool::WaveManage => matches!(action, "open" | "seal"),
         _ => false,
     }
 }
@@ -285,7 +287,9 @@ pub(super) async fn dispatch_mcp_tool(
             wave3c::waves::dispatch_subtree_read(daemon, actor, &forwarded).await?
         }
         McpTool::WatcherSet => dispatch_watcher_set(daemon, actor, &args, &request_id).await?,
-        McpTool::WatcherNotify => wave3c::waves::dispatch_watcher_notify(&args)?,
+        McpTool::WatcherNotify => {
+            wave3c::waves::dispatch_watcher_notify(daemon, actor, &args, &request_id).await?
+        }
         McpTool::PlanManage => {
             dispatch_plan_manage(daemon, actor, spec.name, &args, &request_id).await?
         }

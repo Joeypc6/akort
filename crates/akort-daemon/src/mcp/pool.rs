@@ -480,6 +480,17 @@ fn committed_role_granted(
     ))
 }
 
+/// The spec asks for tool approval, or an explicit runtime mode on the agent's chain requires it.
+fn tool_approval_required(
+    state: &crate::state::DaemonState,
+    agent_id: &str,
+    spec: &ExternalMcpServerSpec,
+) -> bool {
+    spec.require_tool_approval
+        || crate::mission::control::effective_runtime_mode(state, agent_id)
+            == Some(v1::RuntimeMode::ApprovalRequired)
+}
+
 /// Committed-state admission for an external call: server enabled at `generation` and the role still granted.
 fn committed_server_violation(
     tx: &crate::storage::Tx<'_>,
@@ -2419,7 +2430,9 @@ impl ExternalMcpPool {
                 spec.server_key
             )));
         }
-        if spec.require_tool_approval && matches!(actor.kind, ActorKind::Agent { .. }) {
+        if let ActorKind::Agent { agent_id, .. } = &actor.kind
+            && daemon.read(|state| tool_approval_required(state, agent_id, spec))
+        {
             return Err(McpError::GateBlocked(format!(
                 "APPROVAL_KIND_TOOL required before invoking {full_tool_name}"
             )));
@@ -2866,6 +2879,7 @@ async fn claim_external_tool_effect(
     let pin_gen = *pin_generation;
     let cid = call_id.to_owned();
     let (server_key, server_generation) = (spec.server_key.clone(), spec.generation);
+    let spec = spec.clone();
 
     daemon
         .host(move |tx| {
@@ -2884,6 +2898,9 @@ async fn claim_external_tool_effect(
                 committed_server_violation(tx, &aid, &server_key, server_generation)
             {
                 return Err(crate::error::issue(code));
+            }
+            if tool_approval_required(tx.state(), &aid, &spec) {
+                return Err(crate::error::issue(v1::IssueCode::GateBlocked));
             }
             let (turn_id, turn_generation) = current_turn(tx, &aid);
             let effect_key = format!("mcp-ext:{turn_id}:{cid}");
@@ -4351,6 +4368,42 @@ mod tests {
         assert_eq!(
             ledger_outcomes(&rig.daemon).await,
             settled("released:cancelled")
+        );
+        rig.daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_permission_change_after_discovery_blocks_the_claim() {
+        let rig = ClaimRig::open("mcp-claim-approval").await;
+        rig.seed(crate::harness::session_store::HandleState::Warm)
+            .await;
+        rig.daemon
+            .host(|tx| {
+                tx.internal()
+                    .agents
+                    .get_mut(crate::fixture::ids::AGENT_CLIENT)
+                    .expect("agent meta")
+                    .runtime_mode = Some(crate::state::ScopedMode {
+                    mode: v1::RuntimeMode::ApprovalRequired as i32,
+                    scope: v1::PermissionScope::Agent as i32,
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("tighten the mode");
+        let blocked = ClaimLease::claim(
+            &rig.daemon,
+            &rig.pool.claim_settlers,
+            &rig.actor,
+            &rig.spec(),
+            TOOL,
+            "call-approval",
+        )
+        .await;
+        assert!(
+            matches!(&blocked, Err(err) if err.code() == "GATE_BLOCKED"),
+            "claim must refuse inside its own transaction"
         );
         rig.daemon.shutdown();
     }

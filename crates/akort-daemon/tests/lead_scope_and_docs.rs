@@ -100,7 +100,13 @@ async fn ensure_live_pin(daemon: &AkortDaemon, agent_id: &str) -> u64 {
 async fn agent_actor(daemon: &AkortDaemon, agent_id: &str, role: &str, mission: &str) -> Actor {
     ensure_agent(daemon, agent_id, role, mission).await;
     let pin = ensure_live_pin(daemon, agent_id).await;
-    let owner_epoch = daemon.read(|s| s.internal.missions.get(mission).expect("mission").owner_epoch);
+    let owner_epoch = daemon.read(|s| {
+        s.internal
+            .missions
+            .get(mission)
+            .expect("mission")
+            .owner_epoch
+    });
     let minted = McpTokenAuthority::new()
         .expect("authority")
         .mint_agent_token(
@@ -267,14 +273,20 @@ fn lead_direct_work_nudges_once_per_crossing_and_spares_trivial_fixes_and_read_o
     let tracker = AdvisoryTracker::new().with_telemetry(sink.clone());
     let lead = CanonicalRole::Lead;
 
-    assert_eq!(tracker.record_file_edit("agent-trivial", lead, "src/a.rs", 30), None);
+    assert_eq!(
+        tracker.record_file_edit("agent-trivial", lead, "src/a.rs", 30),
+        None
+    );
     assert_eq!(
         tracker.record_file_edit("agent-trivial", lead, "src/a.rs", 10),
         None,
         "40 changed lines in one file is still within bounds"
     );
     assert_eq!(tracker.take_nudge("agent-trivial"), None);
-    assert!(sink.0.lock().is_empty(), "a trivial surgical fix is neither nudged nor recorded");
+    assert!(
+        sink.0.lock().is_empty(),
+        "a trivial surgical fix is neither nudged nor recorded"
+    );
 
     let agent = "agent-direct";
     assert_eq!(tracker.record_file_edit(agent, lead, "src/a.rs", 10), None);
@@ -283,7 +295,11 @@ fn lead_direct_work_nudges_once_per_crossing_and_spares_trivial_fixes_and_read_o
         .record_file_edit(agent, lead, "src/c.rs", 5)
         .expect("third file crosses the file threshold");
     assert_eq!(files.threshold, DirectWorkThreshold::FileEdits);
-    assert!(files.hint().starts_with("lead_delegation_nudge:"), "{}", files.hint());
+    assert!(
+        files.hint().starts_with("lead_delegation_nudge:"),
+        "{}",
+        files.hint()
+    );
     assert_eq!(
         tracker.record_file_edit(agent, lead, "src/d.rs", 1),
         None,
@@ -295,13 +311,22 @@ fn lead_direct_work_nudges_once_per_crossing_and_spares_trivial_fixes_and_read_o
     assert_eq!(loc.threshold, DirectWorkThreshold::ChangedLoc);
     assert_eq!(tracker.record_file_edit(agent, lead, "src/a.rs", 99), None);
 
-    for command in ["git status", "git diff --stat", "rg lead_delegation src", "ls -la"] {
+    for command in [
+        "git status",
+        "git diff --stat",
+        "rg lead_delegation src",
+        "ls -la",
+    ] {
         let heavy = CommandSample {
             command: command.into(),
             output_bytes: 1 << 20,
             elapsed: Duration::from_secs(60),
         };
-        assert_eq!(tracker.record_command(agent, lead, &heavy), None, "{command}");
+        assert_eq!(
+            tracker.record_command(agent, lead, &heavy),
+            None,
+            "{command}"
+        );
     }
     let build = |output_bytes, secs| CommandSample {
         command: "cargo test -p akort-daemon".into(),
@@ -312,7 +337,10 @@ fn lead_direct_work_nudges_once_per_crossing_and_spares_trivial_fixes_and_read_o
         .record_command(agent, lead, &build(5 * 1024, 1))
         .expect("more than 4 KiB of output");
     assert_eq!(output.threshold, DirectWorkThreshold::CommandOutput);
-    assert_eq!(tracker.record_command(agent, lead, &build(9 * 1024, 1)), None);
+    assert_eq!(
+        tracker.record_command(agent, lead, &build(9 * 1024, 1)),
+        None
+    );
     let duration = tracker
         .record_command(agent, lead, &build(0, 11))
         .expect("longer than 10s");
@@ -339,11 +367,17 @@ fn lead_direct_work_nudges_once_per_crossing_and_spares_trivial_fixes_and_read_o
     assert_eq!(recorded.len(), 4);
     assert_eq!(
         recorded[0].2,
-        DirectWorkCounts { edited_files: 3, changed_loc: 35 }
+        DirectWorkCounts {
+            edited_files: 3,
+            changed_loc: 35
+        }
     );
     assert_eq!(
         recorded[1].2,
-        DirectWorkCounts { edited_files: 4, changed_loc: 46 }
+        DirectWorkCounts {
+            edited_files: 4,
+            changed_loc: 46
+        }
     );
 }
 
@@ -371,7 +405,10 @@ async fn lead_direct_work_counters_persist_real_edited_files_and_changed_loc() {
     assert_eq!(row("changed_loc", "edited_files"), 3);
     assert_eq!(row("changed_loc", "changed_loc"), 45);
     assert_eq!(
-        common::count(&daemon, "SELECT SUM(crossings) FROM lead_direct_work_counters"),
+        common::count(
+            &daemon,
+            "SELECT SUM(crossings) FROM lead_direct_work_counters"
+        ),
         2,
         "one crossing per threshold, not per edit"
     );
@@ -417,8 +454,12 @@ async fn rotation_rig(role_key: &str, role: CanonicalRole) -> Rotation {
     let daemon = open_plain(&dir, ids::ENV_LOCAL, clock());
     let (lead, child) = ("agent-rot-lead".to_owned(), "agent-rot-child".to_owned());
     let thread = "thread-rot-lead".to_owned();
-    let (rig_lead, rig_child, rig_role, rig_thread) =
-        (lead.clone(), child.clone(), role_key.to_owned(), thread.clone());
+    let (rig_lead, rig_child, rig_role, rig_thread) = (
+        lead.clone(),
+        child.clone(),
+        role_key.to_owned(),
+        thread.clone(),
+    );
     daemon
         .host(move |tx| {
             tx.put(v1::Mission {
@@ -503,7 +544,14 @@ async fn rotation_rig(role_key: &str, role: CanonicalRole) -> Rotation {
     common::assert_accepted(&receipt);
     let tracker = AdvisoryTracker::new();
     tracker.set_context_sink(Arc::new(RotationSink::new(daemon.clone())));
-    Rotation { _dir: dir, daemon, tracker, lead, thread, role }
+    Rotation {
+        _dir: dir,
+        daemon,
+        tracker,
+        lead,
+        thread,
+        role,
+    }
 }
 
 impl Rotation {
@@ -547,7 +595,9 @@ impl Rotation {
         self.daemon.read(|s| {
             (
                 s.get::<v1::Agent>(&self.lead).cloned().expect("lead"),
-                s.get::<v1::Agent>("agent-rot-child").cloned().expect("child"),
+                s.get::<v1::Agent>("agent-rot-child")
+                    .cloned()
+                    .expect("child"),
                 s.get::<v1::FileLock>(ROT_LOCK).cloned().expect("lock"),
             )
         })
@@ -567,7 +617,11 @@ async fn rotation_preserves_identity(role_key: &str, role: CanonicalRole) {
     let (agent_before, child_before, lock_before) = rig.identity();
 
     rig.sample(100_000, 2).await;
-    assert_eq!(rig.meta().last_context_tokens, 100_000, "below 160k only tokens persist");
+    assert_eq!(
+        rig.meta().last_context_tokens,
+        100_000,
+        "below 160k only tokens persist"
+    );
     assert!(rig.meta().rotation.is_none());
     assert!(rig.marker_ids("advisory:").is_empty());
 
@@ -578,7 +632,10 @@ async fn rotation_preserves_identity(role_key: &str, role: CanonicalRole) {
         1,
         "one advisory past 160k"
     );
-    assert!(rig.meta().rotation.is_none(), "no intent before the hard cap");
+    assert!(
+        rig.meta().rotation.is_none(),
+        "no intent before the hard cap"
+    );
 
     rig.sample(191_000, 2).await;
     let intent = rig.meta().rotation.expect("pending intent past 190k");
@@ -592,9 +649,17 @@ async fn rotation_preserves_identity(role_key: &str, role: CanonicalRole) {
         "an unsettled turn is never rotated"
     );
 
-    common::end_turn(daemon, &rig.lead).await.expect("settle the turn");
-    daemon.apply_rotation(&rig.lead, 1).await.expect("apply rotation");
-    assert_eq!(rig.meta().rotation.expect("intent").state, RotationState::Applied);
+    common::end_turn(daemon, &rig.lead)
+        .await
+        .expect("settle the turn");
+    daemon
+        .apply_rotation(&rig.lead, 1)
+        .await
+        .expect("apply rotation");
+    assert_eq!(
+        rig.meta().rotation.expect("intent").state,
+        RotationState::Applied
+    );
 
     let markers = rig.markers();
     let tail: Vec<_> = markers.iter().rev().take(2).rev().collect();
@@ -607,7 +672,11 @@ async fn rotation_preserves_identity(role_key: &str, role: CanonicalRole) {
         .expect("seed line resolves from the seed marker");
     assert!(seed.contains(&format!("Objective: {OBJECTIVE}")), "{seed}");
     assert!(seed.contains("c-open: rotation applies"), "{seed}");
-    assert!(estimate_tokens(&seed) <= 512, "{} tokens", estimate_tokens(&seed));
+    assert!(
+        estimate_tokens(&seed) <= 512,
+        "{} tokens",
+        estimate_tokens(&seed)
+    );
 
     let (agent_after, child_after, lock_after) = rig.identity();
     assert_eq!(agent_after.thread_id, agent_before.thread_id);
@@ -618,8 +687,16 @@ async fn rotation_preserves_identity(role_key: &str, role: CanonicalRole) {
     assert_eq!(child_after.parent_id, child_before.parent_id);
     assert_eq!(child_after.wave_id, child_before.wave_id);
     assert_eq!(
-        (&lock_after.canonical_path, &lock_after.holder_lane_id, lock_after.ownership_version),
-        (&lock_before.canonical_path, &lock_before.holder_lane_id, lock_before.ownership_version)
+        (
+            &lock_after.canonical_path,
+            &lock_after.holder_lane_id,
+            lock_after.ownership_version
+        ),
+        (
+            &lock_before.canonical_path,
+            &lock_before.holder_lane_id,
+            lock_before.ownership_version
+        )
     );
     assert!(tail.iter().all(|item| item.wave_id == ROT_WAVE));
     common::shutdown(rig.daemon.clone());
@@ -653,18 +730,32 @@ async fn a_stale_sample_from_before_a_fresh_restart_never_arms_the_new_session()
         .expect("host")
         .expect("fresh session");
     rig.sample(195_000, 2).await;
-    assert_eq!(rig.meta().last_context_tokens, 195_000, "tokens still persist");
-    assert!(rig.meta().rotation.is_none(), "the old session's sample never arms a rotation");
+    assert_eq!(
+        rig.meta().last_context_tokens,
+        195_000,
+        "tokens still persist"
+    );
+    assert!(
+        rig.meta().rotation.is_none(),
+        "the old session's sample never arms a rotation"
+    );
     assert!(rig.marker_ids("advisory:").is_empty());
 
     rig.sample(191_000, 3).await;
     let intent = rig.meta().rotation.expect("the live session arms");
     assert_eq!(intent.target_session_gen, 4);
 
-    let unsigned = UsageSample { context_tokens: 230_000, ..Default::default() };
+    let unsigned = UsageSample {
+        context_tokens: 230_000,
+        ..Default::default()
+    };
     rig.tracker.record_usage(&rig.lead, rig.role, unsigned);
     flush(&rig.daemon).await;
-    assert_eq!(rig.meta().rotation.expect("intent").rotation_gen, 1, "an unsigned sample changes nothing");
+    assert_eq!(
+        rig.meta().rotation.expect("intent").rotation_gen,
+        1,
+        "an unsigned sample changes nothing"
+    );
     common::shutdown(rig.daemon.clone());
 }
 
@@ -732,7 +823,10 @@ fn criterion(id: &str) -> v1::ScopeCriterion {
 }
 
 fn criteria_patch(criteria: Vec<v1::ScopeCriterion>) -> v1::LeadScopePatch {
-    v1::LeadScopePatch { criteria, ..Default::default() }
+    v1::LeadScopePatch {
+        criteria,
+        ..Default::default()
+    }
 }
 
 #[tokio::test]
@@ -741,8 +835,17 @@ async fn open_scope_criteria_block_completion_until_verified_or_waived() {
     let daemon = open_seeded(&dir, clock());
     let lead_id = ids::AGENT_CLIENT;
     let lead = agent_actor(&daemon, lead_id, "lead", ids::MISSION_LIVE).await;
-    let root = agent_actor(&daemon, ids::AGENT_COORDINATOR, "coordinator", ids::MISSION_LIVE).await;
-    assert!(gate_reasons(&daemon).is_empty(), "no ledger, no scope blocker");
+    let root = agent_actor(
+        &daemon,
+        ids::AGENT_COORDINATOR,
+        "coordinator",
+        ids::MISSION_LIVE,
+    )
+    .await;
+    assert!(
+        gate_reasons(&daemon).is_empty(),
+        "no ledger, no scope blocker"
+    );
 
     let bind = v1::LeadScopePatch {
         objective: Some("map view parity".into()),
@@ -750,7 +853,10 @@ async fn open_scope_criteria_block_completion_until_verified_or_waived() {
         criteria: vec![criterion("c1"), criterion("c2"), criterion("c3")],
         ..Default::default()
     };
-    assert_eq!(scope_write(&daemon, &lead, lead_id, 0, bind).await, "completed");
+    assert_eq!(
+        scope_write(&daemon, &lead, lead_id, 0, bind).await,
+        "completed"
+    );
     assert_eq!(gate_reasons(&daemon), ["scope_criteria_open"]);
     let report = criteria_report(&daemon, lead_id);
     assert_eq!((report.open.len(), report.complete), (3, false));
@@ -762,16 +868,38 @@ async fn open_scope_criteria_block_completion_until_verified_or_waived() {
     };
     let rev = ledger_revision(&daemon, lead_id);
     assert_eq!(
-        scope_write(&daemon, &lead, lead_id, rev, criteria_patch(vec![verified("c1", None)])).await,
+        scope_write(
+            &daemon,
+            &lead,
+            lead_id,
+            rev,
+            criteria_patch(vec![verified("c1", None)])
+        )
+        .await,
         "rejected:Some(InvalidArgument)",
         "verified needs an evidence_ref"
     );
-    let evidence = v1::Ref { kind: "artifacts".into(), id: "evidence-1".into(), ..Default::default() };
+    let evidence = v1::Ref {
+        kind: "artifacts".into(),
+        id: "evidence-1".into(),
+        ..Default::default()
+    };
     assert_eq!(
-        scope_write(&daemon, &lead, lead_id, rev, criteria_patch(vec![verified("c1", Some(evidence))])).await,
+        scope_write(
+            &daemon,
+            &lead,
+            lead_id,
+            rev,
+            criteria_patch(vec![verified("c1", Some(evidence))])
+        )
+        .await,
         "completed"
     );
-    assert_eq!(gate_reasons(&daemon), ["scope_criteria_open"], "c2 and c3 are still open");
+    assert_eq!(
+        gate_reasons(&daemon),
+        ["scope_criteria_open"],
+        "c2 and c3 are still open"
+    );
 
     let waived = |id: &str, by: &str, reason: &str| v1::ScopeCriterion {
         state: Some(v1::ScopeCriterionState::Waived as i32),
@@ -793,26 +921,59 @@ async fn open_scope_criteria_block_completion_until_verified_or_waived() {
         "a lead cannot waive its own criteria: {lead_waive}"
     );
     assert_eq!(
-        scope_write(&daemon, &root, lead_id, rev, criteria_patch(vec![waived("c2", &root.principal, "  ")])).await,
+        scope_write(
+            &daemon,
+            &root,
+            lead_id,
+            rev,
+            criteria_patch(vec![waived("c2", &root.principal, "  ")])
+        )
+        .await,
         "rejected:Some(InvalidArgument)",
         "waiver needs a reason"
     );
     assert_eq!(
-        scope_write(&daemon, &root, lead_id, rev, criteria_patch(vec![waived("c2", &root.principal, "superseded")])).await,
+        scope_write(
+            &daemon,
+            &root,
+            lead_id,
+            rev,
+            criteria_patch(vec![waived("c2", &root.principal, "superseded")])
+        )
+        .await,
         "completed",
         "a Root agent may waive"
     );
-    assert_eq!(gate_reasons(&daemon), ["scope_criteria_open"], "c3 is still open");
+    assert_eq!(
+        gate_reasons(&daemon),
+        ["scope_criteria_open"],
+        "c3 is still open"
+    );
     let rev = ledger_revision(&daemon, lead_id);
     assert_eq!(
-        scope_write(&daemon, &owner(), lead_id, rev, criteria_patch(vec![waived("c3", "owner", "owner call")])).await,
+        scope_write(
+            &daemon,
+            &owner(),
+            lead_id,
+            rev,
+            criteria_patch(vec![waived("c3", "owner", "owner call")])
+        )
+        .await,
         "completed",
         "the Owner may waive"
     );
-    assert!(gate_reasons(&daemon).is_empty(), "verified and waived criteria no longer block");
+    assert!(
+        gate_reasons(&daemon).is_empty(),
+        "verified and waived criteria no longer block"
+    );
     let report = criteria_report(&daemon, lead_id);
     assert_eq!(
-        (report.open.len(), report.verified.len(), report.waived.len(), report.complete),
+        (
+            report.open.len(),
+            report.verified.len(),
+            report.waived.len(),
+            report.complete
+        ),
         (0, 1, 2, true)
     );
     common::shutdown(daemon);
@@ -852,7 +1013,14 @@ async fn docs_over_mcp_end_to_end() {
     let written = docs(
         &daemon,
         &lead,
-        upsert_args("stream.inv", "invariant", &["crates/stream/"], "# Stream invariants\nPositions are never reordered.\n", "", 0),
+        upsert_args(
+            "stream.inv",
+            "invariant",
+            &["crates/stream/"],
+            "# Stream invariants\nPositions are never reordered.\n",
+            "",
+            0,
+        ),
     )
     .await
     .expect("upsert invariant");
@@ -864,12 +1032,21 @@ async fn docs_over_mcp_end_to_end() {
     docs(
         &daemon,
         &lead,
-        upsert_args("stream.dom", "domain", &["crates/stream/"], "# Courier stream\nPositions are batched before fan-out.\n", "", 0),
+        upsert_args(
+            "stream.dom",
+            "domain",
+            &["crates/stream/"],
+            "# Courier stream\nPositions are batched before fan-out.\n",
+            "",
+            0,
+        ),
     )
     .await
     .expect("upsert domain");
 
-    let index = docs(&daemon, &lead, json!({ "action": "index" })).await.expect("index");
+    let index = docs(&daemon, &lead, json!({ "action": "index" }))
+        .await
+        .expect("index");
     let mut indexed = ids_of(&index, "docs");
     indexed.sort();
     assert_eq!(indexed, ["stream.dom", "stream.inv"]);
@@ -881,9 +1058,17 @@ async fn docs_over_mcp_end_to_end() {
     )
     .await
     .expect("for_files");
-    assert_eq!(ids_of(&matched, "docs")[0], "stream.inv", "invariants first: {matched}");
+    assert_eq!(
+        ids_of(&matched, "docs")[0],
+        "stream.inv",
+        "invariants first: {matched}"
+    );
     assert!(
-        matched["docs"].as_array().expect("docs").iter().all(|doc| doc.get("body").is_none()),
+        matched["docs"]
+            .as_array()
+            .expect("docs")
+            .iter()
+            .all(|doc| doc.get("body").is_none()),
         "for_files is metadata only: {matched}"
     );
 
@@ -891,7 +1076,14 @@ async fn docs_over_mcp_end_to_end() {
         docs(
             &daemon,
             &lead,
-            upsert_args(&format!("bulk{i:02}"), "domain", &["crates/stream/"], "# Bulk\nx\n", "", 0),
+            upsert_args(
+                &format!("bulk{i:02}"),
+                "domain",
+                &["crates/stream/"],
+                "# Bulk\nx\n",
+                "",
+                0,
+            ),
         )
         .await
         .expect("bulk upsert");
@@ -907,33 +1099,62 @@ async fn docs_over_mcp_end_to_end() {
     assert_eq!(wide["truncated"], true);
     assert_eq!(ids_of(&wide, "docs")[0], "stream.inv");
 
-    let hits = docs(&daemon, &lead, json!({ "action": "search", "query": "batched fan-out" }))
-        .await
-        .expect("search");
+    let hits = docs(
+        &daemon,
+        &lead,
+        json!({ "action": "search", "query": "batched fan-out" }),
+    )
+    .await
+    .expect("search");
     assert_eq!(hits["hits"][0]["doc_id"], "stream.dom", "{hits}");
 
-    let small = docs(&daemon, &lead, json!({ "action": "read", "id": "stream.dom" }))
-        .await
-        .expect("read");
+    let small = docs(
+        &daemon,
+        &lead,
+        json!({ "action": "read", "id": "stream.dom" }),
+    )
+    .await
+    .expect("read");
     assert!(small["body"].as_str().expect("body").contains("batched"));
 
     let big_body: String = "# Big\n".to_owned()
-        + &(0..5).map(|i| format!("## Part {i}\n{}\n", "word ".repeat(225))).collect::<String>();
-    docs(&daemon, &lead, upsert_args("big.doc", "domain", &["crates/big/"], &big_body, "", 0))
-        .await
-        .expect("a doc under 1500 tokens is accepted");
+        + &(0..5)
+            .map(|i| format!("## Part {i}\n{}\n", "word ".repeat(225)))
+            .collect::<String>();
+    docs(
+        &daemon,
+        &lead,
+        upsert_args("big.doc", "domain", &["crates/big/"], &big_body, "", 0),
+    )
+    .await
+    .expect("a doc under 1500 tokens is accepted");
     let big = docs(&daemon, &lead, json!({ "action": "read", "id": "big.doc" }))
         .await
         .expect("read big");
-    assert!(big.get("body").is_none() && big["toc"].as_array().is_some_and(|t| t.len() == 6), "TOC over 1,200 tokens: {big}");
-    let section = docs(&daemon, &lead, json!({ "action": "read", "id": "big.doc", "section": "part-2" }))
-        .await
-        .expect("read section");
+    assert!(
+        big.get("body").is_none() && big["toc"].as_array().is_some_and(|t| t.len() == 6),
+        "TOC over 1,200 tokens: {big}"
+    );
+    let section = docs(
+        &daemon,
+        &lead,
+        json!({ "action": "read", "id": "big.doc", "section": "part-2" }),
+    )
+    .await
+    .expect("read section");
     assert!(section["body"].as_str().expect("section body").len() / 4 <= 1_200);
 
     let monolith = "# Monolith\n".to_owned() + &"x".repeat(6_100);
-    let over = docs(&daemon, &lead, upsert_args("mono", "domain", &["crates/mono/"], &monolith, "", 0)).await;
-    assert!(rejected(&over), "an upsert over 1,500 tokens is rejected: {over:?}");
+    let over = docs(
+        &daemon,
+        &lead,
+        upsert_args("mono", "domain", &["crates/mono/"], &monolith, "", 0),
+    )
+    .await;
+    assert!(
+        rejected(&over),
+        "an upsert over 1,500 tokens is rejected: {over:?}"
+    );
     assert!(!root.join(".akort/docs/domain/mono.md").exists());
 
     let hints = DocHints::new(daemon.clone());
@@ -957,18 +1178,34 @@ async fn docs_over_mcp_end_to_end() {
         "the invariant leads the hint even though 36 docs match: {}",
         section.body
     );
-    assert!(section.body.lines().count() > 1, "background pointers follow: {}", section.body);
-    assert!(!section.body.contains("batched before fan-out"), "pointers only, never bodies");
+    assert!(
+        section.body.lines().count() > 1,
+        "background pointers follow: {}",
+        section.body
+    );
+    assert!(
+        !section.body.contains("batched before fan-out"),
+        "pointers only, never bodies"
+    );
     let _ = DocKind::Invariant;
 
     docs(
         &daemon,
         &lead,
-        upsert_args("stale.doc", "domain", &["crates/stale/"], "# Stale\nowned code\n", &c1, 0),
+        upsert_args(
+            "stale.doc",
+            "domain",
+            &["crates/stale/"],
+            "# Stale\nowned code\n",
+            &c1,
+            0,
+        ),
     )
     .await
     .expect("verified doc");
-    let none_stale = docs(&daemon, &lead, json!({ "action": "list_stale" })).await.expect("list_stale");
+    let none_stale = docs(&daemon, &lead, json!({ "action": "list_stale" }))
+        .await
+        .expect("list_stale");
     assert_eq!(none_stale["docs"], json!([]));
     let c2 = commit_file(&root, "crates/stale/src/lib.rs", "fn s() { 1; }\n", "c2");
     let head = c2.clone();
@@ -977,9 +1214,14 @@ async fn docs_over_mcp_end_to_end() {
     })
     .await
     .expect("head advanced");
-    let stale = docs(&daemon, &lead, json!({ "action": "list_stale" })).await.expect("list_stale");
+    let stale = docs(&daemon, &lead, json!({ "action": "list_stale" }))
+        .await
+        .expect("list_stale");
     assert_eq!(ids_of(&stale, "docs"), ["stale.doc"], "{stale}");
-    assert_eq!(stale["docs"][0]["stale_files"], json!(["crates/stale/src/lib.rs"]));
+    assert_eq!(
+        stale["docs"][0]["stale_files"],
+        json!(["crates/stale/src/lib.rs"])
+    );
     let verified = docs(
         &daemon,
         &lead,
@@ -988,14 +1230,22 @@ async fn docs_over_mcp_end_to_end() {
     .await
     .expect("mark_verified");
     assert_eq!(verified["phase"], "completed", "{verified}");
-    let cleared = docs(&daemon, &lead, json!({ "action": "list_stale" })).await.expect("list_stale");
+    let cleared = docs(&daemon, &lead, json!({ "action": "list_stale" }))
+        .await
+        .expect("list_stale");
     assert_eq!(cleared["docs"], json!([]));
     common::shutdown(daemon);
 }
 
 // ---------------------------------------------------------------- 5. crash reconcile
 
-async fn put(daemon: &AkortDaemon, project: &str, rel: &str, body: &str, expected: u64) -> Result<v1::Receipt, tonic::Status> {
+async fn put(
+    daemon: &AkortDaemon,
+    project: &str,
+    rel: &str,
+    body: &str,
+    expected: u64,
+) -> Result<v1::Receipt, tonic::Status> {
     daemon
         .submit(
             &owner(),
@@ -1011,7 +1261,10 @@ async fn put(daemon: &AkortDaemon, project: &str, rel: &str, body: &str, expecte
 
 async fn search_ids(daemon: &AkortDaemon, project: &str, query: &str) -> Vec<String> {
     let request = v1::DocsSearchRequest {
-        window: Some(v1::Window { target: Some(project_target(project)), ..Default::default() }),
+        window: Some(v1::Window {
+            target: Some(project_target(project)),
+            ..Default::default()
+        }),
         query: query.into(),
         kind: None,
     };
@@ -1047,9 +1300,13 @@ async fn docs_upsert_crash_reconciles_disk_wins() {
     bind_repo(&daemon, ids::PROJECT_ATLAS, &root).await;
     let docs_dir = root.join(".akort/docs");
     let old = doc_text("a", "domain", "src", "# A\nwalrus\n");
-    put(&daemon, ids::PROJECT_ATLAS, "a.md", &old, 0).await.expect("v1");
+    put(&daemon, ids::PROJECT_ATLAS, "a.md", &old, 0)
+        .await
+        .expect("v1");
     let second = doc_text("b", "domain", "lib", "# B\nheron\n");
-    put(&daemon, ids::PROJECT_ATLAS, "b.md", &second, 0).await.expect("b");
+    put(&daemon, ids::PROJECT_ATLAS, "b.md", &second, 0)
+        .await
+        .expect("b");
 
     // Window 1: the file was renamed into place but the index transaction never committed.
     let new = old.replace("walrus", "narwhal");
@@ -1065,30 +1322,71 @@ async fn docs_upsert_crash_reconciles_disk_wins() {
     })
     .await;
     assert!(rolled.is_err());
-    assert_eq!(std::fs::read_to_string(docs_dir.join("a.md")).expect("a"), new);
-    assert_eq!(indexed_revision(&daemon, "a.md").await, 1, "the index still describes the old file");
-    assert_eq!(search_ids(&daemon, ids::PROJECT_ATLAS, "walrus").await, ["a#a"]);
+    assert_eq!(
+        std::fs::read_to_string(docs_dir.join("a.md")).expect("a"),
+        new
+    );
+    assert_eq!(
+        indexed_revision(&daemon, "a.md").await,
+        1,
+        "the index still describes the old file"
+    );
+    assert_eq!(
+        search_ids(&daemon, ids::PROJECT_ATLAS, "walrus").await,
+        ["a#a"]
+    );
     let clobber = put(&daemon, ids::PROJECT_ATLAS, "a.md", &old, 1).await;
     assert!(
-        clobber.is_err() || common::phase(clobber.as_ref().expect("receipt")) == v1::ReceiptPhase::Rejected,
+        clobber.is_err()
+            || common::phase(clobber.as_ref().expect("receipt")) == v1::ReceiptPhase::Rejected,
         "an unreconciled disk edit is never clobbered by a CAS write: {clobber:?}"
     );
-    assert_eq!(std::fs::read_to_string(docs_dir.join("a.md")).expect("a"), new);
-    akort_daemon::docs::reconcile(&daemon).await.expect("reconcile window 1");
+    assert_eq!(
+        std::fs::read_to_string(docs_dir.join("a.md")).expect("a"),
+        new
+    );
+    akort_daemon::docs::reconcile(&daemon)
+        .await
+        .expect("reconcile window 1");
     assert_eq!(indexed_revision(&daemon, "a.md").await, 2);
-    assert!(search_ids(&daemon, ids::PROJECT_ATLAS, "walrus").await.is_empty());
-    assert_eq!(search_ids(&daemon, ids::PROJECT_ATLAS, "narwhal").await, ["a#a"]);
+    assert!(
+        search_ids(&daemon, ids::PROJECT_ATLAS, "walrus")
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        search_ids(&daemon, ids::PROJECT_ATLAS, "narwhal").await,
+        ["a#a"]
+    );
 
     // Window 2: the index committed, then the file changed on disk before the next reconcile.
     let edited = second.replace("heron", "ibis");
     std::fs::write(docs_dir.join("b.md"), &edited).expect("disk edit");
-    assert_eq!(search_ids(&daemon, ids::PROJECT_ATLAS, "heron").await, ["b#b"]);
-    akort_daemon::docs::reconcile(&daemon).await.expect("reconcile window 2");
+    assert_eq!(
+        search_ids(&daemon, ids::PROJECT_ATLAS, "heron").await,
+        ["b#b"]
+    );
+    akort_daemon::docs::reconcile(&daemon)
+        .await
+        .expect("reconcile window 2");
     assert_eq!(indexed_revision(&daemon, "b.md").await, 2);
-    assert!(search_ids(&daemon, ids::PROJECT_ATLAS, "heron").await.is_empty());
-    assert_eq!(search_ids(&daemon, ids::PROJECT_ATLAS, "ibis").await, ["b#b"]);
-    assert_eq!(std::fs::read_to_string(docs_dir.join("b.md")).expect("b"), edited, "disk is never rewritten");
-    akort_daemon::docs::reconcile(&daemon).await.expect("idempotent");
+    assert!(
+        search_ids(&daemon, ids::PROJECT_ATLAS, "heron")
+            .await
+            .is_empty()
+    );
+    assert_eq!(
+        search_ids(&daemon, ids::PROJECT_ATLAS, "ibis").await,
+        ["b#b"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(docs_dir.join("b.md")).expect("b"),
+        edited,
+        "disk is never rewritten"
+    );
+    akort_daemon::docs::reconcile(&daemon)
+        .await
+        .expect("idempotent");
     assert_eq!(indexed_revision(&daemon, "a.md").await, 2);
 
     let sub = docs_dir.join("sub");
@@ -1108,7 +1406,11 @@ async fn docs_upsert_crash_reconciles_disk_wins() {
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(left, [".fresh.md.tmp-2"], "temp files older than 1h are collected");
+    assert_eq!(
+        left,
+        [".fresh.md.tmp-2"],
+        "temp files older than 1h are collected"
+    );
     common::shutdown(daemon);
 }
 
@@ -1120,10 +1422,27 @@ async fn docs_reads_and_writes_never_cross_projects() {
     let daemon = open_seeded(&dir, clock());
     let root = new_repo(&dir, "repo");
     bind_repo(&daemon, ids::PROJECT_ATLAS, &root).await;
-    let lead = agent_actor(&daemon, ids::AGENT_LOCATION_STREAM, "lead", ids::MISSION_LIVE).await;
-    docs(&daemon, &lead, upsert_args("atlas.only", "domain", &["a/"], "# Atlas\nsecret-atlas-term\n", "", 0))
-        .await
-        .expect("atlas doc");
+    let lead = agent_actor(
+        &daemon,
+        ids::AGENT_LOCATION_STREAM,
+        "lead",
+        ids::MISSION_LIVE,
+    )
+    .await;
+    docs(
+        &daemon,
+        &lead,
+        upsert_args(
+            "atlas.only",
+            "domain",
+            &["a/"],
+            "# Atlas\nsecret-atlas-term\n",
+            "",
+            0,
+        ),
+    )
+    .await
+    .expect("atlas doc");
 
     let write = daemon
         .submit(
@@ -1138,16 +1457,31 @@ async fn docs_reads_and_writes_never_cross_projects() {
         .await
         .expect_err("cross-project write");
     assert_eq!(write.code(), tonic::Code::PermissionDenied);
-    for args in [json!({ "action": "upsert", "expected_revision": 0, "id": "x", "kind": "domain", "title": "t", "summary": "s", "project_id": ids::PROJECT_BEACON }),
-        json!({ "action": "search", "query": "secret", "project_id": ids::PROJECT_BEACON })]
-    {
-        let attempt = docs(&daemon, &lead, args).await.expect_err("no project selector exists on the MCP tool");
+    for args in [
+        json!({ "action": "upsert", "expected_revision": 0, "id": "x", "kind": "domain", "title": "t", "summary": "s", "project_id": ids::PROJECT_BEACON }),
+        json!({ "action": "search", "query": "secret", "project_id": ids::PROJECT_BEACON }),
+    ] {
+        let attempt = docs(&daemon, &lead, args)
+            .await
+            .expect_err("no project selector exists on the MCP tool");
         assert_eq!(attempt.code(), "INVALID_ARGUMENT");
     }
-    let usage_mission_project = daemon.read(|s| s.get::<v1::Mission>(ids::MISSION_USAGE).map(|m| m.project_id.clone())).expect("mission");
+    let usage_mission_project = daemon
+        .read(|s| {
+            s.get::<v1::Mission>(ids::MISSION_USAGE)
+                .map(|m| m.project_id.clone())
+        })
+        .expect("mission");
     let outsider = agent_actor(&daemon, "agent-other-project", "lead", ids::MISSION_USAGE).await;
-    let seen = docs(&daemon, &outsider, json!({ "action": "search", "query": "secret-atlas-term" })).await;
-    let leaked = seen.as_ref().is_ok_and(|v| v["hits"].as_array().is_some_and(|h| !h.is_empty()));
+    let seen = docs(
+        &daemon,
+        &outsider,
+        json!({ "action": "search", "query": "secret-atlas-term" }),
+    )
+    .await;
+    let leaked = seen
+        .as_ref()
+        .is_ok_and(|v| v["hits"].as_array().is_some_and(|h| !h.is_empty()));
     assert!(
         !leaked || usage_mission_project == ids::PROJECT_ATLAS,
         "an agent of another project must not read atlas docs: {seen:?}"
@@ -1167,7 +1501,10 @@ async fn update_scope_without_plan_edit_is_permission_denied_over_grpc_and_mcp()
             v1::UpdateScopeRequest {
                 meta: cmeta(&reviewer, target, 0),
                 expected_revision: 0,
-                patch: Some(v1::LeadScopePatch { objective: Some("x".into()), ..Default::default() }),
+                patch: Some(v1::LeadScopePatch {
+                    objective: Some("x".into()),
+                    ..Default::default()
+                }),
             },
         )
         .await
@@ -1193,9 +1530,20 @@ async fn turn_one_preamble_includes_the_doc_hint() {
     bind_repo(&daemon, ids::PROJECT_ATLAS, &root).await;
     let lead_id = ids::AGENT_LOCATION_STREAM;
     let lead = agent_actor(&daemon, lead_id, "lead", ids::MISSION_LIVE).await;
-    docs(&daemon, &lead, upsert_args("hint.inv", "invariant", &["crates/hint/"], "# Hint\nbody text\n", "", 0))
-        .await
-        .expect("invariant doc");
+    docs(
+        &daemon,
+        &lead,
+        upsert_args(
+            "hint.inv",
+            "invariant",
+            &["crates/hint/"],
+            "# Hint\nbody text\n",
+            "",
+            0,
+        ),
+    )
+    .await
+    .expect("invariant doc");
     let ctx = RoleInstructionContext {
         mission_id: ids::MISSION_LIVE.into(),
         agent_id: lead_id.into(),
@@ -1205,14 +1553,22 @@ async fn turn_one_preamble_includes_the_doc_hint() {
         owned_files: vec!["crates/hint/src/lib.rs".into()],
         stages: vec![],
     };
-    let with = build_role_instructions(CanonicalRole::Lead, &[]).for_turn_one(&ctx, &DocHints::new(daemon.clone()));
+    let with = build_role_instructions(CanonicalRole::Lead, &[])
+        .for_turn_one(&ctx, &DocHints::new(daemon.clone()));
     with.verify_bounds().expect("bounded");
     let rendered = with.render();
     assert!(rendered.contains("[kind=invariant] hint.inv"), "{rendered}");
     assert!(!rendered.contains("body text"));
-    let unmatched = RoleInstructionContext { owned_files: vec!["elsewhere/x.rs".into()], ..ctx };
-    let without = build_role_instructions(CanonicalRole::Lead, &[]).for_turn_one(&unmatched, &DocHints::new(daemon.clone()));
-    assert!(without.sections.iter().all(|s| s.id != "matching_doc_ids"), "no hint without a matching doc");
+    let unmatched = RoleInstructionContext {
+        owned_files: vec!["elsewhere/x.rs".into()],
+        ..ctx
+    };
+    let without = build_role_instructions(CanonicalRole::Lead, &[])
+        .for_turn_one(&unmatched, &DocHints::new(daemon.clone()));
+    assert!(
+        without.sections.iter().all(|s| s.id != "matching_doc_ids"),
+        "no hint without a matching doc"
+    );
     common::shutdown(daemon);
 }
 
@@ -1234,7 +1590,14 @@ fn action_enum(tools: &[akort_daemon::mcp::ToolDefinition], name: &str) -> Optio
 fn scope_manage_and_docs_surfaces_are_isolated_per_role() {
     const READ_ONLY_DOCS: [&str; 4] = ["index", "for_files", "search", "read"];
     const FULL_DOCS: [&str; 8] = [
-        "index", "for_files", "search", "read", "upsert", "mark_verified", "list_stale", "rebuild_index",
+        "index",
+        "for_files",
+        "search",
+        "read",
+        "upsert",
+        "mark_verified",
+        "list_stale",
+        "rebuild_index",
     ];
     let mut counts = Vec::new();
     for role in CanonicalRole::ALL {
@@ -1242,21 +1605,41 @@ fn scope_manage_and_docs_surfaces_are_isolated_per_role() {
         counts.push(tools.len());
         let scope = action_enum(&tools, "akort.scope_manage");
         let docs = action_enum(&tools, "akort.docs");
-        let coordinator = matches!(role, CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead);
+        let coordinator = matches!(
+            role,
+            CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
+        );
         let scope_reader = matches!(role, CanonicalRole::Reviewer | CanonicalRole::SpecReviewer);
         match (coordinator, scope_reader) {
             (true, _) => {
-                assert_eq!(scope.as_deref(), Some(&["get".into(), "update".into(), "check_criteria".into()][..]), "{role:?}");
-                assert_eq!(docs.as_deref(), Some(&FULL_DOCS.map(String::from)[..]), "{role:?}");
+                assert_eq!(
+                    scope.as_deref(),
+                    Some(&["get".into(), "update".into(), "check_criteria".into()][..]),
+                    "{role:?}"
+                );
+                assert_eq!(
+                    docs.as_deref(),
+                    Some(&FULL_DOCS.map(String::from)[..]),
+                    "{role:?}"
+                );
             }
             (false, true) => {
-                assert_eq!(scope.as_deref(), Some(&["get".into(), "check_criteria".into()][..]), "{role:?}");
+                assert_eq!(
+                    scope.as_deref(),
+                    Some(&["get".into(), "check_criteria".into()][..]),
+                    "{role:?}"
+                );
             }
             (false, false) => assert_eq!(scope, None, "{role:?} must not list scope_manage"),
         }
         if !coordinator {
             let docs = docs.unwrap_or_default();
-            assert!(!docs.iter().any(|a| matches!(a.as_str(), "upsert" | "rebuild_index" | "mark_verified")), "{role:?} {docs:?}");
+            assert!(
+                !docs
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "upsert" | "rebuild_index" | "mark_verified")),
+                "{role:?} {docs:?}"
+            );
             if !matches!(role, CanonicalRole::Tester | CanonicalRole::Watcher) {
                 assert_eq!(docs, READ_ONLY_DOCS, "{role:?}");
             }
@@ -1276,17 +1659,31 @@ async fn rebuild_index_baselines_the_real_architecture_docs_as_external() {
     let target = root.join("docs/architecture");
     std::fs::create_dir_all(&target).expect("target");
     let mut copied = 0;
-    for entry in std::fs::read_dir(&source).expect("docs/architecture").flatten() {
+    for entry in std::fs::read_dir(&source)
+        .expect("docs/architecture")
+        .flatten()
+    {
         if entry.path().extension().is_some_and(|ext| ext == "md") {
             std::fs::copy(entry.path(), target.join(entry.file_name())).expect("copy");
             copied += 1;
         }
     }
     bind_repo(&daemon, ids::PROJECT_ATLAS, &root).await;
-    let lead = agent_actor(&daemon, ids::AGENT_LOCATION_STREAM, "lead", ids::MISSION_LIVE).await;
-    let rebuilt = docs(&daemon, &lead, json!({ "action": "rebuild_index" })).await.expect("rebuild");
+    let lead = agent_actor(
+        &daemon,
+        ids::AGENT_LOCATION_STREAM,
+        "lead",
+        ids::MISSION_LIVE,
+    )
+    .await;
+    let rebuilt = docs(&daemon, &lead, json!({ "action": "rebuild_index" }))
+        .await
+        .expect("rebuild");
     assert_eq!(rebuilt["phase"], "completed", "{rebuilt}");
-    let files = common::count(&daemon, "SELECT COUNT(*) FROM project_docs WHERE kind = 'external'");
+    let files = common::count(
+        &daemon,
+        "SELECT COUNT(*) FROM project_docs WHERE kind = 'external'",
+    );
     let sections = common::count(
         &daemon,
         "SELECT COUNT(*) FROM project_doc_sections s JOIN project_docs d ON d.doc_id = s.doc_id WHERE d.kind = 'external' AND s.level IN (2, 3)",
@@ -1295,16 +1692,39 @@ async fn rebuild_index_baselines_the_real_architecture_docs_as_external() {
         &daemon,
         "SELECT COUNT(*) FROM project_doc_sections s JOIN project_docs d ON d.doc_id = s.doc_id WHERE d.kind = 'external'",
     );
-    eprintln!("external baseline: {copied} source files, {files} indexed, {sections} H2-H3 sections ({all_sections} incl. H1)");
-    assert_eq!((files, sections), (9, 87), "expected baseline 9 files / 87 H2-H3 sections");
-    let hits = docs(&daemon, &lead, json!({ "action": "search", "query": "delegation nudge" })).await.expect("search");
+    eprintln!(
+        "external baseline: {copied} source files, {files} indexed, {sections} H2-H3 sections ({all_sections} incl. H1)"
+    );
+    assert_eq!(
+        (files, sections),
+        (9, 87),
+        "expected baseline 9 files / 87 H2-H3 sections"
+    );
+    let hits = docs(
+        &daemon,
+        &lead,
+        json!({ "action": "search", "query": "delegation nudge" }),
+    )
+    .await
+    .expect("search");
     assert!(
         hits["hits"].as_array().is_some_and(|h| !h.is_empty()),
         "external docs are searchable: {hits}"
     );
-    let external = docs(&daemon, &lead, json!({ "action": "index", "kind": "external", "limit": 50 })).await.expect("index");
+    let external = docs(
+        &daemon,
+        &lead,
+        json!({ "action": "index", "kind": "external", "limit": 50 }),
+    )
+    .await
+    .expect("index");
     assert_eq!(ids_of(&external, "docs").len(), 9);
-    let refuse = docs(&daemon, &lead, upsert_args("arch.x", "domain", &["a/"], "x", "", 0)).await;
+    let refuse = docs(
+        &daemon,
+        &lead,
+        upsert_args("arch.x", "domain", &["a/"], "x", "", 0),
+    )
+    .await;
     assert!(refuse.is_ok(), "ordinary docs still write beside externals");
     common::shutdown(daemon);
 }
@@ -1333,7 +1753,12 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
                 "filler ".repeat(290)
             ));
         }
-        let text = doc_text(&format!("d{d}"), "overview", &format!("crates/c{}/src", d % 50), &body);
+        let text = doc_text(
+            &format!("d{d}"),
+            "overview",
+            &format!("crates/c{}/src", d % 50),
+            &body,
+        );
         bytes += text.len();
         std::fs::write(docs_dir.join(format!("d{d}.md")), text).expect("doc");
     }
@@ -1342,7 +1767,9 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
     let receipt = daemon
         .submit(
             &owner(),
-            v1::DocsRebuildIndexRequest { meta: cmeta(&owner(), project_target(ids::PROJECT_ATLAS), 0) },
+            v1::DocsRebuildIndexRequest {
+                meta: cmeta(&owner(), project_target(ids::PROJECT_ATLAS), 0),
+            },
         )
         .await
         .expect("rebuild");
@@ -1353,7 +1780,10 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
     let mut search = Vec::new();
     for i in 0..200 {
         let request = v1::DocsSearchRequest {
-            window: Some(v1::Window { target: Some(project_target(ids::PROJECT_ATLAS)), ..Default::default() }),
+            window: Some(v1::Window {
+                target: Some(project_target(ids::PROJECT_ATLAS)),
+                ..Default::default()
+            }),
             query: format!("leases topic{} word{}", i % 8, i * 7 % 300),
             kind: None,
         };
@@ -1371,7 +1801,9 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
     let search_p95 = p95(&mut search);
     let request = v1::DocsForFilesRequest {
         target: Some(project_target(ids::PROJECT_ATLAS)),
-        paths: (0..64).map(|i| format!("crates/c{i}/src/deep/mod{i}.rs")).collect(),
+        paths: (0..64)
+            .map(|i| format!("crates/c{i}/src/deep/mod{i}.rs"))
+            .collect(),
     };
     let for_files = daemon
         .query_ledger(move |sql| {
@@ -1386,7 +1818,16 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
         let request = v1::DocsUpsertRequest {
             meta: cmeta(&owner(), project_target(ids::PROJECT_ATLAS), 0),
             rel_path: "leaf.md".into(),
-            body: doc_text("leaf", "domain", "src", &format!("# L\n{}\n", if i % 2 == 0 { "y" } else { "z" }.repeat(5_000))).into_bytes(),
+            body: doc_text(
+                "leaf",
+                "domain",
+                "src",
+                &format!(
+                    "# L\n{}\n",
+                    if i % 2 == 0 { "y" } else { "z" }.repeat(5_000)
+                ),
+            )
+            .into_bytes(),
             expected_revision: i,
         };
         holds.push(
@@ -1399,7 +1840,11 @@ async fn docs_budget_bench_at_300_docs_by_8_sections() {
         );
     }
     holds.sort();
-    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
     eprintln!(
         "docs budgets [{profile}] corpus {:.1} MB / 300 docs / {sections} sections: rebuild {rebuild:?} (<=3s), search p95 {search_p95:?} (<=20ms), for_files(64) {for_files:?} (<=5ms), upsert hold p50 {:?} max {:?} (~22ms accepted)",
         bytes as f64 / 1e6,

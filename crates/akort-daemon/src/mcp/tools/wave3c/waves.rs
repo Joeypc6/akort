@@ -1,7 +1,8 @@
 //! Wave 3C wave tools: wave management, watcher notifications and subtree reads.
 
+use std::collections::BTreeSet;
+
 use super::super::*;
-use crate::mcp::catalog::McpTool;
 
 /// Parses every supplied wave write field so malformed input is INVALID_ARGUMENT, not UNSUPPORTED.
 fn validate_wave_write_args(args: &Map<String, Value>) -> Result<(), McpError> {
@@ -28,6 +29,18 @@ fn validate_wave_write_args(args: &Map<String, Value>) -> Result<(), McpError> {
     opt_u64(args, "expected_count")?;
     opt_u64(args, "expected_generation")?;
     Ok(())
+}
+
+fn wave_json(w: &v1::Wave) -> Value {
+    json!({
+        "wave_id": ref_id(&w.r#ref),
+        "parent_id": w.parent_id,
+        "generation": w.generation,
+        "finished_count": w.finished_count,
+        "required_count": w.required_count,
+        "sealed": w.sealed,
+        "woken": w.wake_receipt.is_some(),
+    })
 }
 
 pub(in crate::mcp::tools) async fn dispatch_wave_manage(
@@ -121,17 +134,7 @@ pub(in crate::mcp::tools) async fn dispatch_wave_manage(
                                         .is_none_or(|id| ref_id(&w.r#ref) == id)
                                     && authz::agent_can_see_agent(state, viewer, &w.parent_id)
                             })
-                            .map(|w| {
-                                json!({
-                                    "wave_id": ref_id(&w.r#ref),
-                                    "parent_id": w.parent_id,
-                                    "generation": w.generation,
-                                    "finished_count": w.finished_count,
-                                    "required_count": w.required_count,
-                                    "sealed": w.sealed,
-                                    "woken": w.wake_receipt.is_some(),
-                                })
-                            })
+                            .map(wave_json)
                             .collect();
                         json!({ "waves": waves })
                     },
@@ -140,18 +143,57 @@ pub(in crate::mcp::tools) async fn dispatch_wave_manage(
             Ok((payload, false))
         }
         "open" => {
-            parent_id
+            let parent_id = parent_id
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| McpError::InvalidArgument("parent_id is required".into()))?;
             validate_wave_write_args(args)?;
-            Err(wave3c_error(McpTool::WaveManage, action))
+            let request_id = resolve_request_id(args)?;
+            let rule = opt_str(args, "rule")?.map(|rule| match rule {
+                "any" => v1::WaveRule::Any,
+                "quorum" => v1::WaveRule::Quorum,
+                _ => v1::WaveRule::All,
+            });
+            let failure_policy = opt_str(args, "failure_policy")?.map(|policy| match policy {
+                "wait_all_terminal" => v1::WaveFailurePolicy::WaitAllTerminal,
+                "require_excuse" => v1::WaveFailurePolicy::RequireExcuse,
+                _ => v1::WaveFailurePolicy::FailFast,
+            });
+            let wave_id = wave_id.unwrap_or_default();
+            let target = default_target(daemon, actor, None, None, None, None, Some(&parent_id));
+            let receipt = daemon
+                .submit(
+                    actor,
+                    v1::OpenWaveRequest {
+                        meta: build_meta(&request_id, actor, target, 0),
+                        wave_id,
+                        parent_id,
+                        rule: rule.map(|r| r as i32),
+                        expected_count: opt_u64(args, "expected_count")?,
+                        failure_policy: failure_policy.map(|p| p as i32),
+                    },
+                )
+                .await?;
+            Ok(receipt_to_json(&receipt))
         }
         "seal" => {
-            wave_id
+            let wave_id = wave_id
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| McpError::InvalidArgument("wave_id is required".into()))?;
             validate_wave_write_args(args)?;
-            Err(wave3c_error(McpTool::WaveManage, action))
+            let expected_generation = req_u64(args, "expected_generation")?;
+            let request_id = resolve_request_id(args)?;
+            let target = default_target(daemon, actor, None, None, None, None, Some(&wave_id));
+            let receipt = daemon
+                .submit(
+                    actor,
+                    v1::SealWaveRequest {
+                        meta: build_meta(&request_id, actor, target, 0),
+                        wave_id,
+                        expected_generation,
+                    },
+                )
+                .await?;
+            Ok(receipt_to_json(&receipt))
         }
         other => Err(McpError::InvalidArgument(format!(
             "unknown wave_manage action {other:?}"
@@ -251,17 +293,55 @@ pub(in crate::mcp::tools) async fn dispatch_subtree_read(
                 .await?;
             Ok((payload, false))
         }
-        "list_waves" => Err(McpError::Unsupported(
-            "subtree_read/list_waves is not available until Wave 3C".into(),
-        )),
+        "list_waves" => {
+            let root_id = opt_str(args, "root_id")?
+                .or(default_self)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let payload = daemon
+                .read_visible(
+                    actor,
+                    ReadScope::Waves {
+                        parent_id: root_id.clone(),
+                        wave_id: None,
+                    },
+                    move |state, viewer| {
+                        let parents: Option<BTreeSet<String>> = root_id.as_deref().map(|root| {
+                            mission::descendants(state, root)
+                                .into_iter()
+                                .map(|(id, _)| id)
+                                .chain([root.to_owned()])
+                                .collect()
+                        });
+                        let waves: Vec<Value> = state
+                            .tables
+                            .waves
+                            .values()
+                            .filter(|w| {
+                                parents
+                                    .as_ref()
+                                    .is_none_or(|set| set.contains(&w.parent_id))
+                                    && authz::agent_can_see_agent(state, viewer, &w.parent_id)
+                            })
+                            .map(wave_json)
+                            .collect();
+                        json!({ "root_id": root_id, "waves": waves })
+                    },
+                )
+                .await?;
+            Ok((payload, false))
+        }
         other => Err(McpError::InvalidArgument(format!(
             "unknown subtree_read action {other:?}"
         ))),
     }
 }
 
-pub(in crate::mcp::tools) fn dispatch_watcher_notify(
+pub(in crate::mcp::tools) async fn dispatch_watcher_notify(
+    daemon: &AkortDaemon,
+    actor: &Actor,
     args: &Map<String, Value>,
+    request_id: &str,
 ) -> Result<(Value, bool), McpError> {
     reject_unknown_keys(
         args,
@@ -274,10 +354,27 @@ pub(in crate::mcp::tools) fn dispatch_watcher_notify(
             "client_request_id",
         ],
     )?;
-    req_str(args, "watcher_id")?;
-    req_u64(args, "watcher_generation")?;
-    req_str(args, "trigger_key")?;
-    opt_str(args, "notification_idempotency_key")?;
-    opt_ref(args, "result_ref")?;
-    Err(wave3c_error(McpTool::WatcherNotify, "notify"))
+    let watcher_id = req_str(args, "watcher_id")?.to_owned();
+    let watcher_generation = req_u64(args, "watcher_generation")?;
+    let trigger_key = req_str(args, "trigger_key")?.to_owned();
+    let notification_idempotency_key = opt_str(args, "notification_idempotency_key")?
+        .filter(|key| !key.is_empty())
+        .unwrap_or(&trigger_key)
+        .to_owned();
+    let result_ref = opt_ref(args, "result_ref")?;
+    let target = default_target(daemon, actor, None, None, None, None, Some(&watcher_id));
+    let receipt = daemon
+        .submit(
+            actor,
+            v1::NotifyWatcherParentRequest {
+                meta: build_meta(request_id, actor, target, 0),
+                watcher_id,
+                watcher_generation,
+                trigger_key,
+                notification_idempotency_key,
+                result_ref,
+            },
+        )
+        .await?;
+    Ok(receipt_to_json(&receipt))
 }

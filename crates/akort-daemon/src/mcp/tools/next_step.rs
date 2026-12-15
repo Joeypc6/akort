@@ -142,7 +142,7 @@ pub(crate) fn rail(
         return step;
     }
     if let Err(err) = outcome
-        && let Some(step) = error_step(view, tool, err)
+        && let Some(step) = error_step(state, view, tool, err)
     {
         return step;
     }
@@ -207,10 +207,10 @@ fn rejection_step(
         v1::IssueCode::GateBlocked
             if blockers("kind") == Some(plan_engine::review_gates::WAITING_ON_CROSS_FAMILY_QUOTA) =>
         {
-            Some(view.step(
+            Some(escalate_step(
+                state,
+                view,
                 "waiting_on_cross_family_quota: no reviewer route outside the author's model family has quota; escalate".into(),
-                Some(McpTool::Escalate),
-                None,
             ))
         }
         v1::IssueCode::GateBlocked
@@ -256,7 +256,12 @@ fn rejection_step(
 
 const NO_LINKED_PR: &str = "no_linked_pr";
 
-fn error_step(view: &RailView<'_>, tool: Option<McpTool>, err: &McpError) -> Option<NextStep> {
+fn error_step(
+    state: &DaemonState,
+    view: &RailView<'_>,
+    tool: Option<McpTool>,
+    err: &McpError,
+) -> Option<NextStep> {
     let name = tool.map_or("this tool", McpTool::name);
     match err {
         McpError::InvalidArgument(_) => Some(view.step(
@@ -265,18 +270,31 @@ fn error_step(view: &RailView<'_>, tool: Option<McpTool>, err: &McpError) -> Opt
             None,
         )),
         McpError::PermissionDenied(_) => {
-            let fallback = if view.has(McpTool::AskParent) {
-                McpTool::AskParent
-            } else {
-                McpTool::Escalate
-            };
-            Some(view.step(
-                format!("PERMISSION_DENIED: {name} is outside your role surface; ask instead"),
-                Some(fallback),
-                None,
-            ))
+            let hint =
+                format!("PERMISSION_DENIED: {name} is outside your role surface; ask instead");
+            if view.has(McpTool::AskParent) {
+                return Some(view.step(hint, Some(McpTool::AskParent), None));
+            }
+            Some(escalate_step(state, view, hint))
         }
         _ => None,
+    }
+}
+
+/// `escalate` re-targets an existing request, so it is recommended only with one of the caller's own open ones.
+fn escalate_step(state: &DaemonState, view: &RailView<'_>, hint: String) -> NextStep {
+    let open_request = state
+        .rows::<v1::OwnerRequest>()
+        .iter()
+        .find(|(_, r)| r.source_id == view.agent_id && r.resolution.is_none())
+        .map(|(id, _)| id.clone());
+    match open_request {
+        Some(request_id) if view.has(McpTool::Escalate) => view.step(
+            hint,
+            Some(McpTool::Escalate),
+            Some(json!({ "request_id": request_id })),
+        ),
+        _ => view.step(hint, None, None),
     }
 }
 
@@ -337,7 +355,7 @@ fn state_step(state: &DaemonState, view: &RailView<'_>) -> NextStep {
                 if mine {
                     return view.step(
                         format!("lane {} verified; report it ready for review", lane.id),
-                        Some(McpTool::StageUpdate),
+                        None,
                         None,
                     );
                 }
@@ -839,10 +857,7 @@ mod tests {
             CanonicalRole::Implementer,
             Some(&unreviewed),
         );
-        assert_eq!(
-            step.recommended_tool, None,
-            "ask_parent is not served until Wave 3C"
-        );
+        assert_eq!(step.recommended_tool.as_deref(), Some("akort.ask_parent"));
         assert!(step.hint.starts_with("PLAN_UNREVIEWED"), "{}", step.hint);
 
         let files: Vec<String> = (0..6).map(|i| format!("src/f{i}.rs")).collect();
@@ -862,10 +877,7 @@ mod tests {
 
         let denied = McpError::PermissionDenied("nope".into());
         let step = rail_for(&daemon, WORKER, CanonicalRole::Implementer, Some(&denied));
-        assert_eq!(
-            step.recommended_tool, None,
-            "ask_parent and escalate are not served until Wave 3C"
-        );
+        assert_eq!(step.recommended_tool.as_deref(), Some("akort.ask_parent"));
 
         let blocked = McpError::GateBlocked("lane gate".into());
         let step = rail_for(&daemon, WORKER, CanonicalRole::Implementer, Some(&blocked));
@@ -899,14 +911,8 @@ mod tests {
             "{}",
             step.hint
         );
-        // Escalate is Track B's tool: the rail names it in the hint either way and recommends it only once it is served.
-        assert!(
-            matches!(
-                step.recommended_tool.as_deref(),
-                None | Some("akort.escalate")
-            ),
-            "{step:?}"
-        );
+        // Without an open request of the lead's own there is nothing for `escalate` to re-target.
+        assert_eq!(step.recommended_tool, None, "{step:?}");
         assert_eq!(step.recommended_args, None);
         let other = gate_blocked_payload("not_a_known_blocker", "agent-author");
         let step = rail_payload(&daemon, LEAD, CanonicalRole::Lead, &other);
@@ -1005,6 +1011,27 @@ mod tests {
         silent(&gate);
         silent(&gate_blocked_payload("lane_blockers", "lane-ns-plain"));
         daemon.shutdown();
+    }
+
+    #[test]
+    fn track_b_tools_are_served_and_other_tracks_stay_gated() {
+        for tool in [
+            McpTool::StageUpdate,
+            McpTool::AskParent,
+            McpTool::Escalate,
+            McpTool::WaveManage,
+            McpTool::WatcherNotify,
+            McpTool::SubtreeRead,
+        ] {
+            for action in ["", "open", "seal", "list_waves"] {
+                assert!(!is_wave3c_gated(tool, action), "{} {action}", tool.name());
+            }
+        }
+        assert!(is_wave3c_gated(McpTool::PlanManage, "review_delta"));
+        assert!(!is_wave3c_gated(McpTool::ContractManage, "publish"));
+        let view = view(WORKER, CanonicalRole::Implementer);
+        assert!(view.has(McpTool::AskParent));
+        assert!(view.permits(McpTool::StageUpdate, None));
     }
 
     async fn lead_rail(daemon: &AkortDaemon) -> String {
