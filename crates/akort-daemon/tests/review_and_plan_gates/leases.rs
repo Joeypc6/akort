@@ -7,7 +7,7 @@ use akort_daemon::fixture::ids;
 use akort_daemon::process::revocation::{
     DrainReport, ProcessSignaler, drain_process_effects, spawn_process_effects_worker,
 };
-use akort_daemon::process::{Liveness, ProcessHost, SignalOutcome, require_phase_lease};
+use akort_daemon::process::{Liveness, ProcessHost, SignalOutcome, Topology, require_phase_lease};
 use akort_daemon::v1;
 use akort_daemon::v1::IssueCode;
 
@@ -26,6 +26,8 @@ struct Entry {
 enum Event {
     Inspect(u32),
     Signal(u32),
+    /// The worker drained and waits for a notification only.
+    Idle,
 }
 
 type Script = Box<dyn FnMut(Event, &mut BTreeMap<u32, Entry>) + Send>;
@@ -90,6 +92,23 @@ impl ProcessHost for Table {
             Some(entry) if entry.identity == start_identity => Liveness::Alive,
             Some(_) => Liveness::Reused,
         }
+    }
+
+    /// Every live process is a lone non-leader without children: the shape the old automatic release trusted.
+    fn topology(&self, pid: u32, start_identity: &str) -> Option<Topology> {
+        let procs = self.procs.lock().unwrap();
+        procs
+            .get(&pid)
+            .filter(|entry| entry.identity == start_identity)
+            .map(|_| Topology {
+                leads_group: false,
+                has_children: false,
+            })
+    }
+
+    fn worker_idle(&self) {
+        let mut procs = self.procs.lock().unwrap();
+        self.run_script(Event::Idle, &mut procs);
     }
 }
 
@@ -200,6 +219,16 @@ async fn force(daemon: &AkortDaemon, lease_id: &str, fence: u64, confirm: bool) 
         )
         .await
         .expect("force release")
+}
+
+async fn confirm_blocked(daemon: &AkortDaemon, lease_id: &str, fence: u64, why: &str) {
+    let receipt = force(daemon, lease_id, fence, true).await;
+    assert_eq!(
+        issue(&receipt),
+        Some(IssueCode::GateBlocked),
+        "{why}: {receipt:?}"
+    );
+    assert!(revoking(&lease(daemon, lease_id).expect(why)), "{why}");
 }
 
 async fn release(daemon: &AkortDaemon, lease_id: &str, fence: u64) -> v1::Receipt {
@@ -826,7 +855,7 @@ async fn a_reused_pid_is_never_signalled() {
     );
     assert_eq!(
         ledger(&daemon, "kill:proc-kill:900201:procfs:10"),
-        Some(("settled".into(), Some("quiescent".into())))
+        Some(("settled".into(), Some("not_running".into())))
     );
     // Proven gone, yet the worker never releases: the Owner confirms.
     assert!(revoking(&lease(&daemon, &lease_id).expect("parked")));
@@ -836,51 +865,43 @@ async fn a_reused_pid_is_never_signalled() {
 }
 
 #[tokio::test]
-async fn transient_kill_failures_stay_retryable_and_ack_the_real_result() {
-    let dir = TestDir::new("lease-kill-retry");
+async fn a_direct_kill_retires_after_one_attempt_with_its_real_outcome() {
+    let dir = TestDir::new("lease-kill-once");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
-    table.spawn(900_301, 30);
-    register(
-        &daemon,
-        "proc-k",
-        "agent-rev-a",
-        900_301,
-        30,
-        ids::ENV_LOCAL,
-    )
-    .await;
-    assert_eq!(
-        phase(&kill_request(&daemon, "proc-k", 30).await),
-        v1::ReceiptPhase::Accepted
-    );
+    let cases = [
+        ("proc-ok", 900_301, "signalled"),
+        ("proc-fail", 900_302, "failed"),
+        ("proc-unknown", 900_303, "unknown"),
+        ("proc-gone", 900_304, "not_running"),
+    ];
+    for (id, pid, _) in cases {
+        register(&daemon, id, "agent-rev-z", pid, 30, ids::ENV_LOCAL).await;
+        if pid != 900_304 {
+            table.spawn(pid, 30);
+        }
+        assert_eq!(
+            phase(&kill_request(&daemon, id, 30).await),
+            v1::ReceiptPhase::Accepted
+        );
+    }
+    table.mark_unknown(900_303);
+    table.stubborn.lock().unwrap().push(900_302);
 
-    *table.fail_signals.lock().unwrap() = true;
     let report = drain(&daemon, &table, false).await;
-    assert_eq!(report.retries_pending, 1);
-    let key = "kill:proc-k:900301:procfs:30";
-    assert_eq!(ledger(&daemon, key), Some(("claimed".into(), None)));
-    assert_eq!(outbox_state(&daemon, key).as_deref(), Some("pending"));
-    assert_eq!(roster(&daemon, key), vec![(900_301, "Alive".into())]);
-    assert_eq!(
-        drain(&daemon, &table, false).await.retries_pending,
-        1,
-        "retries wait for the timer"
-    );
-
-    *table.fail_signals.lock().unwrap() = false;
-    drain(&daemon, &table, true).await;
+    assert_eq!((report.processed, report.retries_pending), (4, 0));
+    for (id, pid, outcome) in cases {
+        let key = format!("kill:{id}:{pid}:procfs:30");
+        assert_eq!(
+            ledger(&daemon, &key),
+            Some(("settled".into(), Some(outcome.into()))),
+            "{id}"
+        );
+        assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("done"));
+    }
+    table.stubborn.lock().unwrap().clear();
+    assert_eq!(drain(&daemon, &table, true).await.processed, 0, "no retry");
     assert_eq!(table.killed(), vec![900_301]);
-    assert_eq!(
-        ledger(&daemon, key),
-        Some(("claimed".into(), None)),
-        "re-checked before it settles"
-    );
-    drain(&daemon, &table, true).await;
-    assert_eq!(
-        ledger(&daemon, key),
-        Some(("settled".into(), Some("quiescent".into())))
-    );
     shutdown(daemon);
 }
 
@@ -938,16 +959,46 @@ async fn no_local_process_waits_for_confirm_quiesced_at_current_fence() {
             .await;
         }
         let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+        let key = format!("lease_revocation:{lease_id}:{fence}");
         let table = Table::default();
+        confirm_blocked(
+            &daemon,
+            &lease_id,
+            fence,
+            "an empty roster still needs a parked observation",
+        )
+        .await;
 
         assert_eq!(drain(&daemon, &table, true).await.retries_pending, 0);
-        let key = format!("lease_revocation:{lease_id}:{fence}");
         assert!(
             revoking(&lease(&daemon, &lease_id).expect("awaits the operator")),
             "{name}"
         );
         assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("done"));
         assert_eq!(ledger(&daemon, &key), Some(("claimed".into(), None)));
+        let rearmed = force(&daemon, &lease_id, fence, false).await;
+        assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
+        assert_eq!(payload(&daemon, &key)["parked"], serde_json::Value::Null);
+        confirm_blocked(
+            &daemon,
+            &lease_id,
+            fence,
+            "a rearmed attempt has not parked yet",
+        )
+        .await;
+        drain(&daemon, &table, false).await;
+        let mut legacy = payload(&daemon, &key);
+        legacy.as_object_mut().expect("payload").remove("parked");
+        set_payload(&daemon, &key, &legacy);
+        confirm_blocked(
+            &daemon,
+            &lease_id,
+            fence,
+            "a legacy roster starts unobserved",
+        )
+        .await;
+        assert_accepted(&force(&daemon, &lease_id, fence, false).await);
+        drain(&daemon, &table, false).await;
 
         assert_rejected(
             &force(&daemon, &lease_id, fence - 1, true).await,
@@ -1406,7 +1457,7 @@ async fn a_legacy_pre_pid_kill_key_still_decodes_and_drains() {
     drain(&daemon, &table, true).await;
     assert_eq!(
         ledger(&daemon, legacy_key),
-        Some(("settled".into(), Some("quiescent".into())))
+        Some(("settled".into(), Some("signalled".into())))
     );
     assert_eq!(outbox_state(&daemon, legacy_key).as_deref(), Some("done"));
     shutdown(daemon);
@@ -1439,8 +1490,9 @@ async fn confirm_reads_the_numerically_latest_attempt_past_nine() {
                         "start_identity": "procfs:50", "pgid": 905_000,
                     },
                     "phase": phase,
-                    "observed": { "owner": "", "fence": fence, "attempt": attempt },
+                    "observed": { "ownership_revision": 0, "fence": fence, "attempt": attempt },
                 }],
+                "parked": { "ownership_revision": 0, "fence": fence, "attempt": attempt },
             });
             serde_json::to_vec(&body).expect("encode")
         };
@@ -1531,7 +1583,7 @@ async fn legacy_binary_kill_and_json_revocation_payloads_decode_and_drain() {
     drain(&daemon, &table, true).await;
     assert_eq!(
         ledger(&daemon, binary_key),
-        Some(("settled".into(), Some("quiescent".into())))
+        Some(("settled".into(), Some("signalled".into())))
     );
     assert!(revoking(
         &lease(&daemon, &lease_id).expect("leader and member await the Owner")
@@ -1586,7 +1638,7 @@ async fn a_legacy_member_kill_signals_exactly_its_target_within_its_fence() {
     assert_eq!(table.alive(), vec![913_001, 913_100]);
     assert_eq!(
         ledger(&daemon, &live),
-        Some(("settled".into(), Some("quiescent".into())))
+        Some(("settled".into(), Some("signalled".into())))
     );
     assert_eq!(
         ledger(&daemon, &stale),
@@ -1641,49 +1693,48 @@ async fn a_lane_reassigned_mid_attempt_is_re_observed_under_the_new_owner() {
         (
             body["roster"][0]["phase"].clone(),
             body["roster"][0]["observed"].clone(),
+            body["parked"].clone(),
         )
-    };
-    let under = |owner: &str, attempt: u64| {
-        let stamp = serde_json::json!({ "owner": owner, "fence": fence, "attempt": attempt });
-        (serde_json::json!({ "Exited": attempt }), stamp)
     };
     assert_eq!(
         observed(&daemon),
-        ("Bound".into(), serde_json::Value::Null),
+        (
+            "Bound".into(),
+            serde_json::Value::Null,
+            serde_json::Value::Null
+        ),
         "the observation made under a is discarded, never kept as a stale phase"
     );
-    assert_rejected(
-        &force(&daemon, &lease_id, fence, true).await,
-        IssueCode::GateBlocked,
-    );
-    // A→B→A: back under a, nothing observed before the switch may be confirmed.
+    confirm_blocked(&daemon, &lease_id, fence, "a discarded observation").await;
     set_owner(&daemon, "lane-mid", "agent-rev-owner-a").await;
-    assert_rejected(
-        &force(&daemon, &lease_id, fence, true).await,
-        IssueCode::GateBlocked,
-    );
+    confirm_blocked(&daemon, &lease_id, fence, "A→B→A mid-attempt").await;
 
     drain(&daemon, &table, false).await;
-    assert_eq!(observed(&daemon), under("agent-rev-owner-a", 1));
-    set_owner(&daemon, "lane-mid", "agent-rev-owner-b").await;
-    assert_rejected(
-        &force(&daemon, &lease_id, fence, true).await,
-        IssueCode::GateBlocked,
+    let revision = daemon.read(|s| {
+        s.get::<v1::PlanNode>("lane-mid")
+            .expect("lane")
+            .structural_revision
+    });
+    let stamp = serde_json::json!({ "ownership_revision": revision, "fence": fence, "attempt": 1 });
+    assert_eq!(
+        observed(&daemon),
+        (serde_json::json!({ "Exited": 1 }), stamp.clone(), stamp)
     );
+    // A→B→A over a parked observation: a's owner, fence and attempt all still match, its revision does not.
+    set_owner(&daemon, "lane-mid", "agent-rev-owner-b").await;
+    set_owner(&daemon, "lane-mid", "agent-rev-owner-a").await;
+    confirm_blocked(&daemon, &lease_id, fence, "A→B→A after parking").await;
     let rearmed = force(&daemon, &lease_id, fence, false).await;
     assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
-    set_owner(&daemon, "lane-mid", "agent-rev-owner-a").await;
-    assert_eq!(observed(&daemon), under("agent-rev-owner-a", 1));
-    assert_rejected(
-        &force(&daemon, &lease_id, fence, true).await,
-        IssueCode::GateBlocked,
-    );
-    assert!(revoking(
-        &lease(&daemon, &lease_id).expect("attempt 1 is not the latest")
-    ));
+    confirm_blocked(
+        &daemon,
+        &lease_id,
+        fence,
+        "a rearmed attempt has not parked",
+    )
+    .await;
 
     drain(&daemon, &table, false).await;
-    assert_eq!(observed(&daemon), under("agent-rev-owner-a", 2));
     assert_accepted(&force(&daemon, &lease_id, fence, true).await);
     assert!(lease(&daemon, &lease_id).is_none());
     assert_promoted(&daemon);
@@ -1835,7 +1886,7 @@ async fn a_legacy_singleton_blocks_confirm_until_re_observed() {
             .retries_pending,
         0
     );
-    assert_eq!(payload(&daemon, &key)["complete"], true);
+    assert_eq!(payload(&daemon, &key)["parked"]["attempt"], 0);
     assert_accepted(&force(&daemon, &lease_id, fence, true).await);
     assert!(lease(&daemon, &lease_id).is_none());
     assert_promoted(&daemon);
@@ -1895,15 +1946,22 @@ async fn a_rearm_wakes_the_worker_without_a_timer() {
     .await;
     let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel();
     let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (idle_tx, mut idle_rx) = tokio::sync::mpsc::unbounded_channel();
     let table = Arc::new(Table {
         wake: Some(wake_tx),
         ..Default::default()
     });
     table.spawn(918_000, 8);
-    table.script(move |event, _| {
-        if event == Event::Inspect(918_100) {
+    let mut seen = false;
+    table.script(move |event, _| match event {
+        Event::Inspect(918_100) => {
+            seen = true;
             let _ = seen_tx.send(());
         }
+        Event::Idle if seen => {
+            let _ = idle_tx.send(());
+        }
+        _ => {}
     });
     let (lease_id, fence) = forced_rig(&daemon, "lane-wake").await;
     drain(&daemon, &table, true).await;
@@ -1921,15 +1979,14 @@ async fn a_rearm_wakes_the_worker_without_a_timer() {
     tokio::time::timeout(Duration::from_secs(10), seen_rx.recv())
         .await
         .expect("the worker ran a pass");
-    // Let that pass retire its row, so no wake queued by the kill is still pending when the rearm commits.
-    let idle = "kill:proc-idle:918100:procfs:9";
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while outbox_state(&daemon, idle).as_deref() != Some("done") {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the idle pass retired its kill");
+    // Idle after that pass: its row is retired and no wake is queued, so only the rearm's own notify can run the next.
+    tokio::time::timeout(Duration::from_secs(10), idle_rx.recv())
+        .await
+        .expect("the worker went idle after the pass");
+    assert_eq!(
+        outbox_state(&daemon, "kill:proc-idle:918100:procfs:9").as_deref(),
+        Some("done")
+    );
     let rearmed = force(&daemon, &lease_id, fence, false).await;
     assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
     let killed = tokio::time::timeout(Duration::from_secs(10), wake_rx.recv())
@@ -1942,4 +1999,135 @@ async fn a_rearm_wakes_the_worker_without_a_timer() {
         .await
         .expect("worker exits on shutdown")
         .expect("worker join");
+}
+
+#[tokio::test]
+async fn a_single_live_non_leader_proven_gone_still_parks() {
+    let dir = TestDir::new("lease-single-non-leader");
+    let daemon = open_seeded(&dir, clock());
+    register(
+        &daemon,
+        "proc-one",
+        "agent-rev-a",
+        923_000,
+        3,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    let table = Table::default();
+    table.spawn(923_000, 3);
+
+    assert_eq!(drain(&daemon, &table, false).await.retries_pending, 1);
+    assert_eq!(table.killed(), vec![923_000]);
+    assert_eq!(drain(&daemon, &table, true).await.retries_pending, 0);
+    assert_eq!(roster(&daemon, &key), vec![(923_000, "Exited".into())]);
+    assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("done"));
+    assert!(
+        revoking(&lease(&daemon, &lease_id).expect("parked")),
+        "one lone non-leader, seen alive then gone, still never auto-releases"
+    );
+    assert_eq!(waiters(&daemon), 1);
+    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    assert_promoted(&daemon);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_rearm_recovers_an_unreadable_fence_keeping_every_captured_identity() {
+    let dir = TestDir::new("lease-recover-unreadable");
+    let daemon = open_seeded(&dir, clock());
+    register(
+        &daemon,
+        "proc-cap",
+        "agent-rev-a",
+        924_000,
+        4,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    // The captured pid survives only in an older readable row (the registration now names its replacement); the
+    // current row and another one are unreadable.
+    relaunch_under_ref(&daemon, "proc-cap", "agent-rev-a", 924_001, 5).await;
+    let captured = payload(&daemon, &key);
+    insert_intent(
+        &daemon,
+        &format!("{key}:1"),
+        "lease_revocation",
+        ("leases", &lease_id),
+        &serde_json::to_vec(&captured).expect("encode"),
+    );
+    insert_intent(
+        &daemon,
+        &format!("{key}:2"),
+        "lease_revocation",
+        ("leases", &lease_id),
+        b"\x00\xff",
+    );
+    rusqlite::Connection::open(daemon.database_path())
+        .expect("ledger")
+        .execute(
+            "UPDATE outbox SET state = 'done',
+               payload = CASE WHEN intent_key = ?1 THEN x'00ff' ELSE payload END
+             WHERE intent_key IN (?1, ?2, ?3)",
+            rusqlite::params![key, format!("{key}:1"), format!("{key}:2")],
+        )
+        .expect("the current row becomes unreadable");
+    confirm_blocked(
+        &daemon,
+        &lease_id,
+        fence,
+        "an unreadable row blocks confirm",
+    )
+    .await;
+
+    let rearmed = force(&daemon, &lease_id, fence, false).await;
+    assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
+    let mut pids: Vec<u32> = roster(&daemon, &key)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect();
+    pids.sort_unstable();
+    assert_eq!(
+        pids,
+        vec![924_000, 924_001],
+        "the captured identity is never dropped"
+    );
+    let table = Table::default();
+    table.spawn(924_000, 4);
+    table.spawn(924_001, 5);
+    drain(&daemon, &table, false).await;
+    let mut killed = table.killed();
+    killed.sort_unstable();
+    assert_eq!(killed, vec![924_000, 924_001]);
+    drain(&daemon, &table, true).await;
+    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    assert_promoted(&daemon);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_rearm_recreates_a_missing_revocation_row() {
+    let dir = TestDir::new("lease-recover-missing");
+    let daemon = open_seeded(&dir, clock());
+    register(&daemon, "proc-m", "agent-rev-a", 925_000, 5, ids::ENV_LOCAL).await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    rusqlite::Connection::open(daemon.database_path())
+        .expect("ledger")
+        .execute("DELETE FROM outbox WHERE intent_key = ?1", [&key])
+        .expect("lose the row");
+    confirm_blocked(&daemon, &lease_id, fence, "no observation at all").await;
+
+    let rearmed = force(&daemon, &lease_id, fence, false).await;
+    assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
+    assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("pending"));
+    assert_eq!(roster(&daemon, &key), vec![(925_000, "Bound".into())]);
+    drain(&daemon, &Table::default(), true).await;
+    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    assert_promoted(&daemon);
+    shutdown(daemon);
 }

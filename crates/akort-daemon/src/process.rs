@@ -302,7 +302,6 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
     let fence = revocation::Fence::revocation(
         &lease,
         &request.lease_id,
-        holder_owner(tx.state(), &lease.holder_id),
         &holder_processes(tx.state(), &lease.holder_id),
     );
     revocation::enqueue(tx, &fence);
@@ -323,12 +322,12 @@ pub(crate) fn holder_processes(state: &DaemonState, holder_id: &str) -> Vec<v1::
         .collect()
 }
 
-/// Owner of the lane `holder_id` names; empty for an agent holder.
-pub(crate) fn holder_owner(state: &DaemonState, holder_id: &str) -> String {
+/// A counter that moves on every reassignment of the lane `holder_id` names (an owner edit bumps the node's
+/// `structural_revision`); 0 for an agent holder, whose process set never changes hands.
+pub(crate) fn ownership_revision(state: &DaemonState, holder_id: &str) -> u64 {
     state
         .get::<v1::PlanNode>(holder_id)
-        .map(|node| node.owner.clone())
-        .unwrap_or_default()
+        .map_or(0, |node| node.structural_revision)
 }
 
 /// True while `holder_id` holds a REVOKING lease, directly or as owner of the holder lane: it may start
@@ -416,6 +415,10 @@ pub trait ProcessHost: Send + Sync {
     fn topology(&self, _pid: u32, _start_identity: &str) -> Option<Topology> {
         None
     }
+
+    /// The process-effects worker has drained and now waits only for a commit notification: no pass is queued and
+    /// no retry is armed. A synchronisation point for test hosts.
+    fn worker_idle(&self) {}
 }
 
 /// An indication only, never a proof: a fork after the read is invisible (group quiescence is hook H7).

@@ -1,7 +1,7 @@
 //! Process-effects worker: sole consumer of `lease_revocation` and `kill_process`, woken by `process_effects_notify`.
 //! It only observes rosters and best-effort SIGKILLs live identities through pidfds, written ahead; it never releases a
 //! lease or promotes waiters. A fence whose local identities are all proven gone parks in REVOKING, and the only release
-//! is the Owner's `ForceRelease{confirm_quiesced}` at the current fence over a complete, current observation.
+//! is the Owner's `ForceRelease{confirm_quiesced}` at the current fence over the parked observation of its latest attempt.
 //! Automatic release, group quiescence and same-tick/cross-boot PID-alias SIGKILL safety are deferred to cgroup v2 /
 //! launch-handle hook H7: without them no `/proc` observation rules out a fork race.
 
@@ -16,8 +16,8 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use super::{
-    Liveness, ProcessHost, ProcfsHost, SignalOutcome, drop_lease, fenced_lease, holder_owner,
-    holder_processes, is_revoking,
+    Liveness, ProcessHost, ProcfsHost, SignalOutcome, drop_lease, fenced_lease, holder_processes,
+    is_revoking, ownership_revision,
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue};
@@ -74,10 +74,11 @@ pub enum Phase {
     Unknown(u64),
 }
 
-/// Provenance of a member's phase: the holder-lane owner, lease fence and attempt it was observed under.
+/// Provenance of an observation: the holder's ownership revision (it moves on every lane reassignment, so A→B→A
+/// never matches), the lease fence and the attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Observed {
-    pub owner: String,
+    pub ownership_revision: u64,
     pub fence: u64,
     pub attempt: u64,
 }
@@ -151,10 +152,10 @@ pub struct Fence {
     pub lease_id: String,
     pub fence: u64,
     pub holder_id: String,
-    /// Holder-lane owner of the latest complete observation; a confirm against another owner is stale.
-    pub holder_owner: String,
-    /// The roster is one complete observation; a legacy singleton is not until a conclude re-observes it.
-    pub complete: bool,
+    /// Written by `conclude` when this exact attempt parked; every attempt bump clears it, and a payload without it
+    /// (every legacy shape) starts unobserved.
+    #[serde(default)]
+    pub parked: Option<Observed>,
     pub attempt: u64,
     /// A retry waiting for the backoff timer (a fresh or re-armed attempt runs on notification).
     #[serde(default)]
@@ -168,7 +169,6 @@ impl Fence {
     pub(crate) fn revocation(
         lease: &v1::Lease,
         lease_id: &str,
-        holder_owner: String,
         processes: &[v1::OwnedProcess],
     ) -> Self {
         let mut roster = Roster::default();
@@ -177,7 +177,6 @@ impl Fence {
             lease_id: lease_id.to_owned(),
             fence: lease.fence,
             holder_id: lease.holder_id.clone(),
-            holder_owner,
             overflow,
             roster,
             ..Self::default()
@@ -282,8 +281,7 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
         lease_id: wire.lease_id,
         fence: wire.fence,
         holder_id: wire.holder_id,
-        holder_owner: wire.holder_owner,
-        complete: wire.complete,
+        parked: wire.parked,
         attempt: wire.attempt,
         backoff: wire.backoff,
         overflow: wire.overflow,
@@ -309,7 +307,6 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
             let process_ref = wire.holder_process_ref.as_deref().unwrap_or_default();
             let env_id = &wire.holder_environment_id;
             bound &= fence.roster.bind(identity(process_ref, env_id, pid, start));
-            fence.complete = false;
         } else {
             fence.roster.bind(identity(target_id, env, pid, start));
             match wire.origin {
@@ -345,10 +342,7 @@ struct Wire {
     lease_id: String,
     fence: u64,
     holder_id: String,
-    holder_owner: String,
-    /// Absent from rosters written before the flag; only the legacy singleton branch clears it.
-    #[serde(default = "complete_by_default")]
-    complete: bool,
+    parked: Option<Observed>,
     attempt: u64,
     backoff: bool,
     overflow: bool,
@@ -360,10 +354,6 @@ struct Wire {
     start_identity: Option<String>,
     origin: Option<LegacyOrigin>,
     known_members: Vec<(u32, String)>,
-}
-
-fn complete_by_default() -> bool {
-    true
 }
 
 #[derive(Deserialize)]
@@ -447,6 +437,9 @@ pub fn spawn_process_effects_worker(
             }
             include_retries = false;
             let deadline = retry_at.unwrap_or_else(Instant::now);
+            if retry_at.is_none() && !notified.as_mut().enable() {
+                host.worker_idle();
+            }
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break,
@@ -635,6 +628,7 @@ fn persist(tx: &mut Tx, key: &str, fence: &Fence) -> Result<(), Rejection> {
 fn requeue(tx: &mut Tx, key: &str, mut fence: Fence, backoff: bool) -> Result<bool, Rejection> {
     fence.attempt += 1;
     fence.backoff = backoff;
+    fence.parked = None;
     persist(tx, key, &fence)?;
     set_state(tx, key, "pending")?;
     Ok(true)
@@ -689,39 +683,44 @@ async fn run(
     mut fence: Fence,
     env: &str,
 ) -> Result<bool, Status> {
-    let mut observed_owner = String::new();
+    let mut revision = 0;
     if fence.is_lease() {
         let holder = fence.holder_id.clone();
-        let (current, owner) = daemon.read(|state| {
+        let (current, observed_revision) = daemon.read(|state| {
             (
                 holder_processes(state, &holder),
-                holder_owner(state, &holder),
+                ownership_revision(state, &holder),
             )
         });
         fence.overflow |= !fence.roster.bind_registered(&current);
-        observed_owner = owner;
+        revision = observed_revision;
     }
     let attempt = fence.attempt;
     let stamp = Observed {
-        owner: observed_owner.clone(),
+        ownership_revision: revision,
         fence: fence.fence,
         attempt,
     };
+    // Per identity, what this attempt did; a direct kill retires with it.
+    let mut outcomes = Vec::with_capacity(fence.roster.0.len());
     let mut alive = Vec::new();
-    for member in &mut fence.roster.0 {
+    for (index, member) in fence.roster.0.iter_mut().enumerate() {
         let id = &member.identity;
         if id.environment_id != env {
+            outcomes.push("unknown");
             continue;
         }
-        member.phase = match host.inspect(id.pid, &id.start_identity) {
+        let (phase, outcome) = match host.inspect(id.pid, &id.start_identity) {
             Liveness::Alive => {
-                alive.push((id.pid, id.start_identity.clone()));
-                Phase::Alive(attempt)
+                alive.push((index, id.pid, id.start_identity.clone()));
+                (Phase::Alive(attempt), "failed")
             }
-            Liveness::Exited | Liveness::Reused => Phase::Exited(attempt),
-            Liveness::Unknown => Phase::Unknown(attempt),
+            Liveness::Exited | Liveness::Reused => (Phase::Exited(attempt), "not_running"),
+            Liveness::Unknown => (Phase::Unknown(attempt), "unknown"),
         };
+        member.phase = phase;
         member.observed = Some(stamp.clone());
+        outcomes.push(outcome);
     }
     if !alive.is_empty() {
         let (ahead, ahead_key) = (fence.clone(), key.clone());
@@ -736,56 +735,63 @@ async fn run(
         if !proceed {
             return Ok(false);
         }
-        for (pid, start) in &alive {
-            signaler.kill(*pid, start);
+        for (index, pid, start) in &alive {
+            outcomes[*index] = match signaler.kill(*pid, start) {
+                SignalOutcome::Signaled => "signalled",
+                SignalOutcome::NotRunning => "not_running",
+                SignalOutcome::Failed(_) => "failed",
+            };
         }
     }
-    let env = env.to_owned();
+    let (env, outcome) = (env.to_owned(), outcomes.join(","));
     host_tx(daemon, move |tx| {
-        conclude(tx, &key, fence, &observed_owner, &env)
+        conclude(tx, &key, fence, revision, &env, &outcome)
     })
     .await
 }
 
-/// Records the attempt's observation. An unproven one retries; otherwise a kill retires and a lease fence parks,
-/// releasing nothing.
+/// Records the attempt. A direct kill retires after this one attempt with `kill_outcome`; a lease fence retries
+/// while unproven and otherwise parks for the Owner, releasing nothing.
 fn conclude(
     tx: &mut Tx,
     key: &str,
     mut fence: Fence,
-    observed_owner: &str,
+    observed_revision: u64,
     env: &str,
+    kill_outcome: &str,
 ) -> Result<bool, Rejection> {
     if superseded(tx, key, &fence)? {
         return Ok(false);
     }
-    if fence.is_lease() {
-        // Registrations committed since this attempt's read join as Bound, so they force another attempt.
-        fence.overflow |= !fence
-            .roster
-            .bind_registered(&holder_processes(tx.state(), &fence.holder_id));
-        if holder_owner(tx.state(), &fence.holder_id) != observed_owner {
-            // Observed under another owner: discard every phase and re-observe under this one.
-            for member in &mut fence.roster.0 {
-                member.phase = Phase::Bound;
-                member.observed = None;
-            }
-            return requeue(tx, key, fence, false);
-        }
-        observed_owner.clone_into(&mut fence.holder_owner);
+    if !fence.is_lease() {
+        persist(tx, key, &fence)?;
+        let (target_kind, target_id) = fence.target();
+        settle_effect(tx, key, target_kind, &target_id, kill_outcome)?;
+        return Ok(false);
     }
-    fence.complete = true;
+    // Registrations committed since this attempt's read join as Bound, so they force another attempt.
+    fence.overflow |= !fence
+        .roster
+        .bind_registered(&holder_processes(tx.state(), &fence.holder_id));
+    if ownership_revision(tx.state(), &fence.holder_id) != observed_revision {
+        // The lane was reassigned mid-attempt: discard every phase and re-observe.
+        for member in &mut fence.roster.0 {
+            member.phase = Phase::Bound;
+            member.observed = None;
+        }
+        return requeue(tx, key, fence, false);
+    }
     if unproven(&fence, env) {
         return requeue(tx, key, fence, true);
     }
+    fence.parked = Some(Observed {
+        ownership_revision: observed_revision,
+        fence: fence.fence,
+        attempt: fence.attempt,
+    });
     persist(tx, key, &fence)?;
-    if fence.is_lease() {
-        // Parked: the claimed ledger row awaits the Owner's ForceRelease{confirm_quiesced} (hook H7 automates it).
-        set_state(tx, key, "done")?;
-    } else {
-        let (target_kind, target_id) = fence.target();
-        settle_effect(tx, key, target_kind, &target_id, "quiescent")?;
-    }
+    // The claimed ledger row awaits the Owner's ForceRelease{confirm_quiesced} (hook H7 automates it).
+    set_state(tx, key, "done")?;
     Ok(false)
 }
 
@@ -806,8 +812,11 @@ struct Attempt {
     fence: Fence,
 }
 
-/// Every revocation row of `lease_id` at `fence`, by decoded payload; an unreadable one blocks.
-fn revocation_attempts(tx: &Tx, lease_id: &str, fence: u64) -> Result<Vec<Attempt>, Rejection> {
+/// Every revocation row of `lease_id` with its state and decoded payload (`None` when unreadable).
+fn revocation_rows(
+    tx: &Tx,
+    lease_id: &str,
+) -> Result<Vec<(String, bool, Option<Fence>)>, Rejection> {
     let rows: Vec<(String, String, Vec<u8>)> = {
         let mut stmt = tx
             .sql
@@ -821,14 +830,24 @@ fn revocation_attempts(tx: &Tx, lease_id: &str, fence: u64) -> Result<Vec<Attemp
         .and_then(Iterator::collect)
         .map_err(|_| issue(IssueCode::Unsupported))?
     };
+    Ok(rows
+        .into_iter()
+        .map(|(key, state, body)| {
+            let decoded = decode(KIND_LEASE_REVOCATION, &key, lease_id, tx.env, &body);
+            (key, state != "done", decoded)
+        })
+        .collect())
+}
+
+/// Every revocation row of `lease_id` at `fence`; an unreadable row blocks until a rearm recovers it.
+fn revocation_attempts(tx: &Tx, lease_id: &str, fence: u64) -> Result<Vec<Attempt>, Rejection> {
     let mut attempts = Vec::new();
-    for (key, state, body) in rows {
-        let decoded = decode(KIND_LEASE_REVOCATION, &key, lease_id, tx.env, &body)
-            .ok_or_else(|| issue(IssueCode::GateBlocked))?;
+    for (key, live, decoded) in revocation_rows(tx, lease_id)? {
+        let decoded = decoded.ok_or_else(|| issue(IssueCode::GateBlocked))?;
         if decoded.lease_id == lease_id && decoded.fence == fence {
             attempts.push(Attempt {
                 key,
-                live: state != "done",
+                live,
                 fence: decoded,
             });
         }
@@ -841,9 +860,9 @@ fn latest(attempts: &[Attempt]) -> Option<&Attempt> {
     attempts.iter().max_by_key(|attempt| attempt.fence.attempt)
 }
 
-/// Owner attestation (D-11): the latest attempt must be a complete observation under the current holder lane owner,
-/// and every local identity in it, current registrations included, must be proven gone by that very observation
-/// (owner, fence and attempt). Remote and unbound identities are what the Owner attests.
+/// Owner attestation (D-11): the latest attempt must have parked under the current ownership revision and fence, and
+/// every local identity in it, current registrations included, must be proven gone by that very observation. Remote
+/// and unbound identities are what the Owner attests.
 pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rejection> {
     if !is_revoking(lease) {
         return Err(issue(IssueCode::GateBlocked));
@@ -851,20 +870,19 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rej
     let lease_id = ref_id(&lease.r#ref);
     let attempts = revocation_attempts(tx, &lease_id, lease.fence)?;
     let latest = latest(&attempts).ok_or_else(|| issue(IssueCode::GateBlocked))?;
-    let owner = holder_owner(tx.state(), &lease.holder_id);
     let mut fence = latest.fence.clone();
-    if fence.holder_id != lease.holder_id || fence.holder_owner != owner || !fence.complete {
+    let current = Observed {
+        ownership_revision: ownership_revision(tx.state(), &lease.holder_id),
+        fence: lease.fence,
+        attempt: fence.attempt,
+    };
+    if fence.holder_id != lease.holder_id || fence.parked.as_ref() != Some(&current) {
         return Err(issue(IssueCode::GateBlocked));
     }
     // A registration the roster could not bind is unobservable here, like a remote one.
     fence
         .roster
         .bind_registered(&holder_processes(tx.state(), &lease.holder_id));
-    let current = Observed {
-        owner,
-        fence: lease.fence,
-        attempt: fence.attempt,
-    };
     let proven = |member: &Member| {
         matches!(member.phase, Phase::Exited(_)) && member.observed.as_ref() == Some(&current)
     };
@@ -909,22 +927,51 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rej
     Ok(())
 }
 
-/// Re-arms a parked revocation (no attempt pending or claimed) so it re-observes under the current owner;
-/// the way out after a confirm was rejected for a lane reassignment.
+/// Re-arms a parked revocation (no attempt pending or claimed) so it re-observes under the current owner: the Owner's
+/// way out after a rejected confirm. It also recovers a fence whose rows are missing or unreadable: every identity a
+/// readable row at this fence captured carries over with the current registrations, and an unreadable row is
+/// overwritten as a retired copy so it can no longer block a confirm.
 pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, Rejection> {
     let lease_id = ref_id(&lease.r#ref);
-    let attempts = revocation_attempts(tx, &lease_id, lease.fence)?;
-    if attempts.iter().any(|attempt| attempt.live) {
+    let mut readable = Vec::new();
+    let mut unreadable = Vec::new();
+    for (key, live, decoded) in revocation_rows(tx, &lease_id)? {
+        match decoded {
+            Some(fence) if fence.lease_id == lease_id && fence.fence == lease.fence => {
+                readable.push(Attempt { key, live, fence });
+            }
+            Some(_) => {}
+            None => unreadable.push(key),
+        }
+    }
+    if readable.iter().any(|attempt| attempt.live) {
         return Ok(false);
     }
-    let Some(latest) = latest(&attempts) else {
-        return Ok(false);
-    };
-    let (key, fence) = (latest.key.clone(), latest.fence.clone());
-    requeue(tx, &key, fence, false)?;
-    // Staging the existing key inserts nothing, but it is what makes this commit wake the worker.
-    let target = lease_id.clone();
-    tx.enqueue(key, KIND_LEASE_REVOCATION, ("leases", &target), Vec::new());
+    // Rebuilt from the lease, so a recovered fence re-observes every identity from Bound.
+    let mut fence = Fence::revocation(
+        lease,
+        &lease_id,
+        &holder_processes(tx.state(), &lease.holder_id),
+    );
+    fence.attempt = latest(&readable).map_or(0, |latest| latest.fence.attempt);
+    for attempt in &readable {
+        fence.overflow |= attempt.fence.overflow;
+        for member in &attempt.fence.roster.0 {
+            fence.overflow |= !fence.roster.bind(member.identity.clone());
+        }
+    }
+    let mut retired = fence.clone();
+    retired.attempt = 0;
+    retired.parked = None;
+    for key in unreadable {
+        persist(tx, &key, &retired)?;
+        set_state(tx, &key, "done")?;
+    }
+    let key = revocation_key(&lease_id, lease.fence);
+    requeue(tx, &key, fence.clone(), false)?;
+    fence.attempt += 1;
+    // Inserts the row when it is missing; for an existing one it only makes this commit wake the worker.
+    enqueue(tx, &fence);
     Ok(true)
 }
 
@@ -1041,7 +1088,7 @@ mod tests {
 
         let r2 = br#"{"lease_id":"l","fence":4,"attempt":9,"holder_id":"h","processes":[{"process_ref":"p","environment_id":"env-local","pid":7,"start_identity":"procfs:70","known_members":[[8,"procfs:80"]]}]}"#;
         let r2 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r2).expect("r2 revocation");
-        assert_eq!((r2.fence, r2.attempt, r2.complete), (4, 9, true));
+        assert_eq!((r2.fence, r2.attempt, r2.parked), (4, 9, None));
         assert_eq!(
             r2.roster.0,
             vec![bound(id("p", 7, 70)), bound(id("p", 8, 80))]
@@ -1049,10 +1096,13 @@ mod tests {
         let r1 = br#"{"lease_id":"l","fence":4,"attempt":0,"holder_id":"h","holder_environment_id":"env-local","holder_process_ref":"p","pid":7,"start_identity":"procfs:70"}"#;
         let r1 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r1).expect("r1 revocation");
         assert_eq!(r1.roster.0, vec![bound(id("p", 7, 70))]);
-        assert!(!r1.complete, "a legacy singleton must be re-observed");
+        assert!(
+            r1.parked.is_none(),
+            "a legacy singleton must be re-observed"
+        );
         let r3 = br#"{"lease_id":"l","fence":4,"attempt":3,"holder_id":"h","holder_owner":"o","roster":[{"identity":{"process_ref":"p","environment_id":"env-local","pid":7,"start_identity":"procfs:70","pgid":7},"phase":{"Quiescent":2}}]}"#;
         let r3 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r3).expect("r3 roster");
-        assert!(r3.complete && r3.roster.0[0].observed.is_none());
+        assert!(r3.parked.is_none() && r3.roster.0[0].observed.is_none());
         assert_eq!(
             r3.roster.0[0].phase,
             Phase::Unknown(2),
@@ -1064,7 +1114,11 @@ mod tests {
             fence: 4,
             attempt: 10,
             backoff: true,
-            complete: true,
+            parked: Some(Observed {
+                ownership_revision: 2,
+                fence: 4,
+                attempt: 10,
+            }),
             roster: r2.roster.clone(),
             ..Fence::default()
         };
