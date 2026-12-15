@@ -5,7 +5,9 @@ use akort_proto::v1::{IssueCode, ScopeCriterionState};
 use prost::Message;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::authz::{CanonicalRole, is_same_or_descendant};
+use crate::authz::{
+    CanonicalRole, canonical_agent_mission, canonical_node_mission, is_same_or_descendant,
+};
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
 use crate::mission::{required, target};
 use crate::state::{DaemonState, FailedEntry};
@@ -138,6 +140,30 @@ fn standing(state: &DaemonState, actor: &str, lead: &str) -> Result<Standing, Re
     Err(issue(IssueCode::PermissionDenied))
 }
 
+/// Doc 07: a criterion is `verified` only with an `evidence_ref`.
+fn has_evidence(criterion: &v1::ScopeCriterion) -> bool {
+    criterion
+        .evidence_ref
+        .as_ref()
+        .is_some_and(|evidence| !evidence.kind.is_empty() && !evidence.id.is_empty())
+}
+
+/// A ledger may bind only a node of its own mission whose owner lies in the ledger agent's subtree.
+fn check_binding(
+    state: &DaemonState,
+    mission_id: &str,
+    agent_id: &str,
+    node_id: &str,
+) -> Result<(), Rejection> {
+    let node = state.get::<v1::PlanNode>(node_id).ok_or_else(not_found)?;
+    let same_mission = canonical_node_mission(state, node_id) == Some(mission_id)
+        && canonical_agent_mission(state, agent_id) == Some(mission_id);
+    if !same_mission || !is_same_or_descendant(state, agent_id, &node.owner) {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    Ok(())
+}
+
 fn normalized_criterion(
     mut criterion: v1::ScopeCriterion,
     standing: Standing,
@@ -147,6 +173,9 @@ fn normalized_criterion(
     }
     let state = criterion_state(&criterion);
     criterion.state = Some(state as i32);
+    if state == ScopeCriterionState::Verified && !has_evidence(&criterion) {
+        return Err(invalid());
+    }
     if state == ScopeCriterionState::Waived {
         if standing != Standing::Root {
             return Err(issue(IssueCode::PermissionDenied));
@@ -162,6 +191,7 @@ fn normalized_criterion(
 
 fn apply_patch(
     tx: &Tx,
+    (mission_id, agent_id): (&str, &str),
     scope: &mut v1::LeadScope,
     patch: &v1::LeadScopePatch,
     standing: Standing,
@@ -179,9 +209,7 @@ fn apply_patch(
         if node_id.is_empty() {
             return Err(invalid());
         }
-        if tx.get::<v1::PlanNode>(node_id).is_none() {
-            return Err(not_found());
-        }
+        check_binding(tx.state(), mission_id, agent_id, node_id)?;
         scope.plan_node_id = Some(node_id.clone());
     }
     if let Some(list) = &patch.in_scope {
@@ -239,7 +267,7 @@ pub fn update_scope(tx: &mut Tx, request: &v1::UpdateScopeRequest) -> Decision {
             agent_id: agent_id.clone(),
             ..Default::default()
         });
-    apply_patch(tx, &mut scope, patch, standing)?;
+    apply_patch(tx, (&mission_id, &agent_id), &mut scope, patch, standing)?;
     let revision = current + 1;
     scope.r#ref = None;
     let body = scope.encode_to_vec();
@@ -494,16 +522,28 @@ mod tests {
 
     fn state_with_agents() -> DaemonState {
         let mut state = DaemonState::default();
-        for (id, parent, role) in [
-            ("root-1", None, "root"),
-            ("lead-1", Some("root-1"), "lead"),
-            ("lead-2", Some("root-1"), "lead"),
+        for (id, parent, role, mission) in [
+            ("root-1", None, "root", "m1"),
+            ("lead-1", Some("root-1"), "lead", "m1"),
+            ("lead-2", Some("root-1"), "lead", "m1"),
+            ("impl-1", Some("lead-1"), "implementer", "m1"),
+            ("coord-1", Some("root-1"), "sub_coordinator", "m1"),
+            ("lead-3", Some("coord-1"), "lead", "m1"),
+            ("root-2", None, "root", "m2"),
+            ("lead-m2", Some("root-2"), "lead", "m2"),
         ] {
             state.tables.agents.insert(
                 id.to_owned(),
                 v1::Agent {
                     parent_id: parent.map(str::to_owned),
                     role_key: role.to_owned(),
+                    ..Default::default()
+                },
+            );
+            state.internal.agents.insert(
+                id.to_owned(),
+                crate::state::AgentMeta {
+                    mission_id: mission.to_owned(),
                     ..Default::default()
                 },
             );
@@ -518,9 +558,13 @@ mod tests {
     }
 
     fn target_of(agent: &str) -> v1::Target {
+        target_in("m1", agent)
+    }
+
+    fn target_in(mission: &str, agent: &str) -> v1::Target {
         v1::Target {
             environment_id: ENV.into(),
-            mission_id: Some("m1".into()),
+            mission_id: Some(mission.into()),
             entity_id: Some(agent.into()),
             ..Default::default()
         }
@@ -531,9 +575,18 @@ mod tests {
         expected_revision: u64,
         patch: v1::LeadScopePatch,
     ) -> v1::UpdateScopeRequest {
+        request_in("m1", agent, expected_revision, patch)
+    }
+
+    fn request_in(
+        mission: &str,
+        agent: &str,
+        expected_revision: u64,
+        patch: v1::LeadScopePatch,
+    ) -> v1::UpdateScopeRequest {
         v1::UpdateScopeRequest {
             meta: Some(v1::CommandMeta {
-                target: Some(target_of(agent)),
+                target: Some(target_in(mission, agent)),
                 ..Default::default()
             }),
             expected_revision,
@@ -546,6 +599,12 @@ mod tests {
             id: id.into(),
             description: format!("criterion {id}"),
             state: Some(state as i32),
+            evidence_ref: (state == ScopeCriterionState::Verified).then(|| v1::Ref {
+                kind: "artifacts".into(),
+                id: format!("evidence-{id}"),
+                revision: 1,
+                environment_id: ENV.into(),
+            }),
             ..Default::default()
         }
     }
@@ -562,17 +621,166 @@ mod tests {
     }
 
     fn plan_node(tx: &mut Tx, id: &str) {
+        plan_node_in(tx, id, "m1", "lead-1");
+    }
+
+    fn plan_node_in(tx: &mut Tx, id: &str, mission: &str, owner: &str) {
         tx.internal().nodes.insert(
             id.to_owned(),
             NodeMeta {
-                mission_id: "m1".into(),
+                mission_id: mission.into(),
                 ..Default::default()
             },
         );
         tx.put(v1::PlanNode {
             id: id.into(),
             revision: 1,
+            owner: owner.into(),
             ..Default::default()
+        });
+    }
+
+    fn bind(node: &str) -> v1::LeadScopePatch {
+        v1::LeadScopePatch {
+            plan_node_id: Some(node.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn plan_node_binding_stays_inside_the_ledger_agents_mission_and_subtree() {
+        let mut state = state_with_agents();
+        run(&mut state, |tx| {
+            plan_node_in(tx, "node-own", "m1", "lead-1");
+            plan_node_in(tx, "node-child", "m1", "impl-1");
+            plan_node_in(tx, "node-sibling", "m1", "lead-2");
+            plan_node_in(tx, "node-unowned", "m1", "");
+            plan_node_in(tx, "node-m2", "m2", "lead-m2");
+            plan_node_in(tx, "node-m2-by-m1-owner", "m2", "lead-1");
+            for node in [
+                "node-sibling",
+                "node-unowned",
+                "node-m2",
+                "node-m2-by-m1-owner",
+            ] {
+                let denied =
+                    update_scope(tx, &request("lead-1", 0, bind(node))).expect_err("foreign node");
+                assert_eq!(code(denied), Some(IssueCode::PermissionDenied), "{node}");
+            }
+            let reverse = update_scope(tx, &request_in("m2", "lead-m2", 0, bind("node-own")))
+                .expect_err("m2 lead binds an m1 node");
+            assert_eq!(code(reverse), Some(IssueCode::PermissionDenied));
+            let missing =
+                update_scope(tx, &request("lead-1", 0, bind("nope"))).expect_err("unknown");
+            assert_eq!(code(missing), Some(IssueCode::NotFound));
+            update_scope(tx, &request("lead-1", 0, bind("node-child")))?;
+            update_scope(tx, &request("lead-1", 1, bind("node-own")))?;
+            update_scope(tx, &request_in("m2", "lead-m2", 0, bind("node-m2")))?;
+            assert_eq!(
+                get_scope(tx.sql, &target_of("lead-1"))
+                    .expect("scope")
+                    .plan_node_id
+                    .as_deref(),
+                Some("node-own")
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn verified_requires_a_non_empty_evidence_ref() {
+        let mut state = state_with_agents();
+        run(&mut state, |tx| {
+            let bare = v1::ScopeCriterion {
+                evidence_ref: None,
+                ..criterion("c1", ScopeCriterionState::Verified)
+            };
+            let empty = v1::ScopeCriterion {
+                evidence_ref: Some(v1::Ref::default()),
+                ..criterion("c1", ScopeCriterionState::Verified)
+            };
+            for rejected in [bare, empty] {
+                let err = update_scope(tx, &request("lead-1", 0, criteria_patch(vec![rejected])))
+                    .expect_err("verified without evidence");
+                assert_eq!(code(err), Some(IssueCode::InvalidArgument));
+            }
+            update_scope(
+                tx,
+                &request(
+                    "lead-1",
+                    0,
+                    criteria_patch(vec![criterion("c1", ScopeCriterionState::Verified)]),
+                ),
+            )?;
+            assert!(
+                check_scope_criteria(tx.sql, &target_of("lead-1"))
+                    .expect("report")
+                    .complete
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn ledger_accepts_exactly_64_kib_and_rejects_one_byte_more() {
+        let encoded = |n: usize| {
+            v1::LeadScope {
+                mission_id: "m1".into(),
+                agent_id: "lead-1".into(),
+                objective: "o".repeat(n),
+                ..Default::default()
+            }
+            .encoded_len()
+        };
+        let n = (60_000..MAX_LEDGER_BYTES)
+            .find(|n| encoded(*n) == MAX_LEDGER_BYTES)
+            .expect("an objective length encodes to exactly 64 KiB");
+        assert_eq!(encoded(n + 1), MAX_LEDGER_BYTES + 1);
+        let mut state = state_with_agents();
+        run(&mut state, |tx| {
+            let objective = |len: usize| v1::LeadScopePatch {
+                objective: Some("o".repeat(len)),
+                ..Default::default()
+            };
+            let over = update_scope(tx, &request("lead-1", 0, objective(n + 1)))
+                .expect_err("65,537 bytes");
+            assert_eq!(code(over), Some(IssueCode::InvalidArgument));
+            update_scope(tx, &request("lead-1", 0, objective(n)))?;
+            let stored: i64 = tx
+                .sql
+                .query_row(
+                    "SELECT length(body) FROM scope_ledgers WHERE agent_id = 'lead-1'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("stored");
+            assert_eq!(stored as usize, MAX_LEDGER_BYTES);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn ancestor_coordinator_and_paired_device_may_write() {
+        let mut state = state_with_agents();
+        run(&mut state, |tx| {
+            let objective = |text: &str| v1::LeadScopePatch {
+                objective: Some(text.into()),
+                ..Default::default()
+            };
+            tx.actor = "coord-1";
+            update_scope(tx, &request("lead-3", 0, objective("from coordinator")))?;
+            tx.actor = "paired-device-principal";
+            update_scope(tx, &request("lead-3", 1, objective("from device")))?;
+            tx.actor = "lead-2";
+            let sibling = update_scope(tx, &request("lead-3", 2, objective("sibling")))
+                .expect_err("not an ancestor");
+            assert_eq!(code(sibling), Some(IssueCode::PermissionDenied));
+            let scope = get_scope(tx.sql, &target_of("lead-3")).expect("scope");
+            assert_eq!(
+                (scope.objective.as_str(), scope.r#ref.expect("ref").revision),
+                ("from device", 2)
+            );
+            Ok(())
         });
     }
 
