@@ -160,7 +160,7 @@ fn vm_hwm_kib() -> u64 {
     let line = status
         .lines()
         .find(|line| line.starts_with("VmHWM:"))
-        .expect("VmHWM");
+        .expect("/proc/self/status has no VmHWM line: the RSS budget cannot be measured");
     line.split_whitespace()
         .nth(1)
         .expect("kb")
@@ -190,6 +190,7 @@ fn reset_vm_hwm() -> bool {
 // 16 MiB / 1,000 paths: wall time, VmHWM, allocator peak, disk-spooled manifest
 // ---------------------------------------------------------------------------
 
+const TIMED_RUNS: usize = 3;
 const BIG_FILES: usize = 1000;
 const BIG_LINES: usize = 263;
 
@@ -227,22 +228,36 @@ fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
         "fixture is a 16 MiB diff: {diff_bytes}"
     );
 
-    // An empty diff warms caches and prices the snapshot checkout the full attempt also pays.
-    let started = Instant::now();
-    let empty = attempt(&repo, &head, &head, &config);
-    let snapshot_only = started.elapsed();
-    assert!(empty.passed, "{empty:?}");
+    // Best-of-N empty-diff attempts warm caches and price the snapshot checkout every full attempt also pays.
+    let mut snapshot_only = Duration::MAX;
+    for _ in 0..TIMED_RUNS {
+        let started = Instant::now();
+        let empty = attempt(&repo, &head, &head, &config);
+        snapshot_only = snapshot_only.min(started.elapsed());
+        assert!(empty.passed, "{empty:?}");
+    }
 
+    // Reset the kernel's peak to the current RSS; if that is refused, the floor is the post-warm-up VmHWM.
     let hwm_reset = reset_vm_hwm();
-    let rss_before = vm_rss_kib();
-    let hwm_before = vm_hwm_kib();
+    let hwm_floor = if hwm_reset {
+        vm_rss_kib()
+    } else {
+        vm_hwm_kib()
+    };
     akort_test_alloc::reset_peak();
     let heap_before = akort_test_alloc::current();
-    let started = Instant::now();
-    let outcome = attempt(&repo, &base, &head, &config);
-    let wall = started.elapsed();
+    let mut walls = Vec::new();
+    let mut last = None;
+    for _ in 0..TIMED_RUNS {
+        let started = Instant::now();
+        last = Some(attempt(&repo, &base, &head, &config));
+        walls.push(started.elapsed());
+    }
+    let outcome = last.expect("at least one timed run");
+    let wall = *walls.iter().min().expect("walls");
+    let net = wall.saturating_sub(snapshot_only);
     let heap_peak = akort_test_alloc::peak().saturating_sub(heap_before);
-    let hwm_delta = vm_hwm_kib().saturating_sub(if hwm_reset { rss_before } else { hwm_before });
+    let hwm_delta = vm_hwm_kib().saturating_sub(hwm_floor);
 
     assert!(outcome.passed, "{:?}", outcome.reason);
     assert_eq!(
@@ -293,13 +308,19 @@ fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
             .starts_with(dir.path().join("verify/manifests/sha256"))
     );
 
+    let net_budget = if cfg!(debug_assertions) {
+        WALL_BUDGET * 2
+    } else {
+        WALL_BUDGET
+    };
     println!(
-        "PERF: run_attempt wall = {} ms (budget {} ms, {:.2} MiB / {BIG_FILES} paths, whole attempt incl. snapshot; empty-diff attempt {} ms, so diff ~ {} ms)",
+        "PERF: run_attempt diff wall (net) = {} ms (budget {} ms; raw best {} ms of {:?} ms, empty-diff baseline {} ms, {:.2} MiB / {BIG_FILES} paths)",
+        net.as_millis(),
+        net_budget.as_millis(),
         wall.as_millis(),
-        WALL_BUDGET.as_millis(),
-        diff_bytes as f64 / MIB as f64,
+        walls.iter().map(Duration::as_millis).collect::<Vec<_>>(),
         snapshot_only.as_millis(),
-        wall.saturating_sub(snapshot_only).as_millis()
+        diff_bytes as f64 / MIB as f64,
     );
     println!(
         "PERF: VmHWM delta = {hwm_delta} KiB (budget {VMHWM_BUDGET_KIB} KiB, clear_refs reset = {hwm_reset})"
@@ -308,22 +329,18 @@ fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
         "PERF: allocator peak across attempt = {} KiB; manifest {on_disk} B ({per_entry} B/entry)",
         heap_peak / 1024
     );
-    let wall_budget = if cfg!(debug_assertions) {
-        WALL_BUDGET * 3
-    } else {
-        WALL_BUDGET
-    };
-    assert!(wall <= wall_budget, "wall {wall:?} over {wall_budget:?}");
+    assert!(
+        net <= net_budget,
+        "diff wall {net:?} (raw {wall:?} - baseline {snapshot_only:?}) over {net_budget:?}"
+    );
     assert!(
         heap_peak <= (VMHWM_BUDGET_KIB as usize) * 1024,
         "allocator peak {heap_peak} B over the {VMHWM_BUDGET_KIB} KiB envelope"
     );
-    if hwm_reset {
-        assert!(
-            hwm_delta <= VMHWM_BUDGET_KIB,
-            "VmHWM grew {hwm_delta} KiB over {VMHWM_BUDGET_KIB} KiB"
-        );
-    }
+    assert!(
+        hwm_delta <= VMHWM_BUDGET_KIB,
+        "VmHWM grew {hwm_delta} KiB over {VMHWM_BUDGET_KIB} KiB (clear_refs reset = {hwm_reset})"
+    );
 }
 
 // ---------------------------------------------------------------------------

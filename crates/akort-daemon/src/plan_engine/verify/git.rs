@@ -62,6 +62,7 @@ const EMPTY_BLOB_SHA256: &str = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f
 #[cfg(test)]
 thread_local! {
     static SPAWNED_CHILDREN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SPAWNED_ARGV: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Runs both diff streams for `base..head` in `repo` and pairs the k-th raw record with the k-th patch section.
@@ -236,7 +237,13 @@ impl GitChild {
         }
         let mut child = command.spawn()?;
         #[cfg(test)]
-        SPAWNED_CHILDREN.with(|count| count.set(count.get() + 1));
+        {
+            SPAWNED_CHILDREN.with(|count| count.set(count.get() + 1));
+            SPAWNED_ARGV.with(|argv| {
+                let args = command.get_args().map(|arg| arg.to_string_lossy().into_owned());
+                argv.borrow_mut().push(args.collect());
+            });
+        }
         let stderr = child.stderr.take().map(drain_stderr_tail).transpose();
         match stderr {
             Ok(stderr) => Ok(Self { child, stderr }),
@@ -735,6 +742,71 @@ mod tests {
         assert_eq!((entry.path.as_str(), entry.change_kind.as_str()), ("new.txt", "R"));
         assert_eq!((entry.old_mode.as_str(), entry.new_mode.as_str()), ("100644", "100644"));
         assert_eq!(status_of(entry), (Status::Passed, None));
+    }
+
+    #[test]
+    fn both_children_carry_the_pinned_flags_before_a_pathspec_free_tail() {
+        let repo = Repo::new();
+        repo.write("a.txt", b"a\n");
+        let base = repo.commit("base");
+        repo.write("a.txt", b"a\nb\n");
+        let head = repo.commit("head");
+        SPAWNED_ARGV.with(|argv| argv.borrow_mut().clear());
+        let mut sink = Recorder::default();
+        run(&repo, &base, &head, &VerifyConfig::default(), &mut sink).expect("diff");
+        let argv = SPAWNED_ARGV.with(|argv| argv.borrow().clone());
+        let [raw, patch] = argv.as_slice() else {
+            panic!("exactly two children, got {argv:?}");
+        };
+        let tree = match base.len() {
+            40 => EMPTY_TREE_SHA1,
+            _ => EMPTY_TREE_SHA256,
+        };
+        for (name, args) in [("raw", raw), ("patch", patch)] {
+            let at = |flag: &str| args.iter().position(|arg| arg == flag);
+            assert_eq!(args[0], "-c", "{name}: sh -c wrapper");
+            assert_eq!(args[1], LIMIT_THEN_EXEC, "{name}: RLIMIT_AS wrapper");
+            let diff = at("diff").unwrap_or_else(|| panic!("{name}: no diff subcommand: {args:?}"));
+            let globals = [
+                format!("--attr-source={tree}"),
+                "--no-replace-objects".to_owned(),
+                "--literal-pathspecs".to_owned(),
+            ];
+            for global in &globals {
+                let index = at(global).unwrap_or_else(|| panic!("{name}: missing {global}: {args:?}"));
+                assert!(index < diff, "{name}: {global} must precede `diff`");
+            }
+            for pin in PINNED_CONFIG {
+                let pair = args.windows(2).position(|w| w[0] == "-c" && w[1] == pin);
+                assert!(pair.is_some_and(|index| index < diff), "{name}: -c {pin} must precede `diff`");
+            }
+            for flag in SHARED_DIFF_FLAGS {
+                assert!(at(flag).is_some_and(|index| index > diff), "{name}: {flag} must follow `diff`");
+            }
+            assert!(
+                args.windows(2).any(|w| w[0] == "-M" && w[1] == "-C"),
+                "{name}: rename and copy detection flags are adjacent and identical across children"
+            );
+            let tail = &args[args.len() - 3..];
+            assert_eq!(
+                tail,
+                [format!("{base}^{{commit}}"), format!("{head}^{{commit}}"), "--".to_owned()],
+                "{name}: trailing revisions and `--`, no pathspec"
+            );
+        }
+        for flag in RAW_FLAGS {
+            assert!(raw.iter().any(|arg| arg == flag), "raw: {flag}");
+        }
+        for flag in PATCH_FLAGS {
+            assert!(patch.iter().any(|arg| arg == flag), "patch: {flag}");
+        }
+        for flag in ["--no-textconv", "--no-ext-diff", "--no-color", "-U0"] {
+            assert!(patch.iter().any(|arg| arg == flag), "patch carries {flag}");
+        }
+        assert!(
+            !raw.iter().any(|arg| arg == "-p"),
+            "the raw stream is not a patch stream"
+        );
     }
 
     #[test]
