@@ -15,6 +15,7 @@ async fn add_lane(daemon: &akort_daemon::AkortDaemon, id: &str) {
             v1::PlanNode {
                 id: id.into(),
                 kind: Some(v1::PlanNodeKind::Lane as i32),
+                requires_pr: Some(false),
                 owner: ids::AGENT_EVENTS.into(),
                 ..Default::default()
             },
@@ -108,7 +109,13 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .expect("stale edit");
     assert_rejected(&stale_edit, IssueCode::RevisionConflict);
     assert_eq!(node_revision(&daemon, "fold-a"), 2);
-    let selection = [("fold-a", 2), ("fold-b", 2), ("fold-c", 2)];
+    let selection = || {
+        [
+            ("fold-a", node_revision(&daemon, "fold-a")),
+            ("fold-b", 2),
+            ("fold-c", 2),
+        ]
+    };
 
     // Unsettled effect claim blocks the whole fold.
     daemon
@@ -116,7 +123,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .await
         .expect("claim");
     let rejected = daemon
-        .submit(&owner(), compact("milestone-02", &selection))
+        .submit(&owner(), compact("milestone-02", &selection()))
         .await
         .expect("compact");
     assert_rejected(&rejected, IssueCode::GateBlocked);
@@ -143,7 +150,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
             v1::GrantFilesRequest {
                 meta: meta(node("fold-a"), 0),
                 repo_id: "atlas-app".into(),
-                ownership_version: 1,
+                ownership_version: 0,
                 paths: vec!["./src//delivery/eta.rs".into()],
                 batch_ref: None,
             },
@@ -157,7 +164,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
             v1::GrantFilesRequest {
                 meta: meta(node(ids::NODE_FALLBACK_MARKER), 0),
                 repo_id: "atlas-app".into(),
-                ownership_version: 1,
+                ownership_version: 0,
                 paths: vec![
                     "src/location/stream.rs".into(),
                     "src/delivery/other.rs".into(),
@@ -175,7 +182,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         "all or none"
     );
     let rejected = daemon
-        .submit(&owner(), compact("milestone-02", &selection))
+        .submit(&owner(), compact("milestone-02", &selection()))
         .await
         .expect("compact");
     assert_rejected(&rejected, IssueCode::GateBlocked);
@@ -218,7 +225,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .expect("lease");
     assert_accepted(&lease);
     let rejected = daemon
-        .submit(&owner(), compact("milestone-02", &selection))
+        .submit(&owner(), compact("milestone-02", &selection()))
         .await
         .expect("compact");
     assert_eq!(
@@ -255,7 +262,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
     let duplicate = daemon
         .submit(
             &owner(),
-            compact("milestone-02", &[("fold-a", 2), ("fold-a", 2)]),
+            compact("milestone-02", &[selection()[0], selection()[0]]),
         )
         .await
         .expect("dup");
@@ -267,8 +274,9 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
     assert_rejected(&unverified, IssueCode::GateBlocked);
 
     // Clean verified interior folds in one commit.
+    let fold_selection = selection();
     let folded = daemon
-        .submit(&owner(), compact("milestone-02", &selection))
+        .submit(&owner(), compact("milestone-02", &fold_selection))
         .await
         .expect("fold");
     assert_accepted(&folded);
@@ -346,7 +354,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
             .is_err()
     );
     let again = daemon
-        .submit(&owner(), compact("milestone-02", &selection))
+        .submit(&owner(), compact("milestone-02", &fold_selection))
         .await
         .expect("refold");
     assert_rejected(&again, IssueCode::RevisionConflict);
@@ -360,7 +368,12 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .expect("range");
     let ids: Vec<&str> = range.iter().map(|node| node.node_id.as_str()).collect();
     assert_eq!(ids, ["fold-a", "fold-b", "fold-c"]);
-    assert!(range.iter().all(|node| node.final_revision == 2));
+    assert!(
+        range
+            .iter()
+            .zip(&fold_selection)
+            .all(|(node, (_, revision))| node.final_revision == *revision)
+    );
 }
 
 async fn stage_rows<M: prost::Message>(
@@ -554,6 +567,22 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
             .map(|(id, _)| id.clone())
             .expect("blocking finding")
     });
+    // Wave 3C: a finding is triaged before it can be resolved.
+    let triaged = daemon
+        .submit(
+            &owner(),
+            v1::TriageFindingRequest {
+                meta: meta(entity(&finding_id), finding_revision(&daemon, &finding_id)),
+                disposition: Some(v1::TriageDisposition::FixNow as i32),
+                reason: None,
+                revisit_when: None,
+                assignee: Some(ids::AGENT_EVENTS.into()),
+                prerequisite: None,
+            },
+        )
+        .await
+        .expect("triage finding");
+    assert_accepted(&triaged);
     let resolved = daemon
         .submit(
             &owner(),
@@ -566,6 +595,21 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
         .await
         .expect("resolve finding");
     assert_accepted(&resolved);
+    let refolded_ref = stage_rows(
+        &daemon,
+        v1::StagePurpose::PlanCompactSelection,
+        &[
+            v1::NodeRevisionPrecondition {
+                node_id: "stage-a".into(),
+                expected_revision: node_revision(&daemon, "stage-a"),
+            },
+            v1::NodeRevisionPrecondition {
+                node_id: "stage-b".into(),
+                expected_revision: node_revision(&daemon, "stage-b"),
+            },
+        ],
+    )
+    .await;
 
     let folded = daemon
         .submit(
@@ -574,7 +618,7 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
                 meta: meta(entity("milestone-staged"), 0),
                 milestone_id: "milestone-staged".into(),
                 selection: vec![],
-                selection_ref: Some(updated_ref),
+                selection_ref: Some(refolded_ref),
             },
         )
         .await
@@ -604,6 +648,7 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
             v1::PlanNode {
                 id: "stage-a".into(),
                 kind: Some(v1::PlanNodeKind::Lane as i32),
+                requires_pr: Some(false),
                 owner: ids::AGENT_EVENTS.into(),
                 ..Default::default()
             },
@@ -774,6 +819,7 @@ async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
                 tx.put(v1::PlanNode {
                     id,
                     kind: Some(v1::PlanNodeKind::Lane as i32),
+                    requires_pr: Some(false),
                     revision: 1,
                     ..Default::default()
                 });
@@ -858,6 +904,7 @@ async fn run_ready_enforces_pause_and_prerequisite_gates() {
                 v1::PlanNode {
                     id: id.into(),
                     kind: Some(v1::PlanNodeKind::Lane as i32),
+                    requires_pr: Some(false),
                     owner: owner_id.into(),
                     ..Default::default()
                 },

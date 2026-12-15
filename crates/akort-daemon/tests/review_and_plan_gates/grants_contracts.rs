@@ -1,3 +1,494 @@
 #![allow(unused_imports)]
 
+use akort_daemon::fixture::ids;
+use akort_daemon::mcp::catalog::{McpTool, compute_next_step};
+use akort_daemon::plan_engine::node_launchable;
+use akort_daemon::state::NodeMeta;
+use akort_daemon::v1;
+use akort_daemon::v1::IssueCode;
+use akort_daemon::{Actor, AkortDaemon};
+
 use super::common::*;
+
+const REPO: &str = "atlas-app";
+
+async fn add_lane(daemon: &AkortDaemon, id: &str) {
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            REPO,
+            v1::PlanNode {
+                id: id.into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                requires_pr: Some(false),
+                owner: ids::AGENT_CLIENT.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add node");
+}
+
+async fn grant(
+    daemon: &AkortDaemon,
+    lane: &str,
+    repo: &str,
+    version: u64,
+    paths: &[&str],
+    batch_ref: Option<v1::Ref>,
+) -> v1::Receipt {
+    daemon
+        .submit(
+            &owner(),
+            v1::GrantFilesRequest {
+                meta: meta(node(lane), 0),
+                repo_id: repo.into(),
+                ownership_version: version,
+                paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+                batch_ref,
+            },
+        )
+        .await
+        .expect("grant submit")
+}
+
+async fn stage(
+    daemon: &AkortDaemon,
+    lane: &str,
+    purpose: v1::StagePurpose,
+    body: Vec<u8>,
+) -> v1::Ref {
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::StageBatchRequest {
+                meta: meta(node(lane), 0),
+                batch_id: rid(),
+                purpose: Some(purpose as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(&body),
+                chunk: body,
+                final_chunk: true,
+            },
+        )
+        .await
+        .expect("stage submit");
+    assert_accepted(&receipt);
+    receipt.result.expect("sealed batch ref")
+}
+
+fn ownership(daemon: &AkortDaemon, lane: &str) -> (u64, u64) {
+    daemon.read(|s| {
+        let node = s.get::<v1::PlanNode>(lane).expect("node");
+        let meta_version = s.internal.nodes[lane].ownership_version;
+        assert_eq!(
+            node.ownership_version, meta_version,
+            "PlanNode and NodeMeta stay in lock-step"
+        );
+        (meta_version, node.evidence_revision)
+    })
+}
+
+#[tokio::test]
+async fn grant_ownership_version_is_a_cas_and_every_scope_change_bumps_it() {
+    let dir = TestDir::new("grant-cas");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "cas-a").await;
+    assert_eq!(ownership(&daemon, "cas-a"), (0, 0));
+
+    let stale = grant(&daemon, "cas-a", REPO, 1, &["src/a.rs"], None).await;
+    assert_rejected(&stale, IssueCode::RevisionConflict);
+    assert_eq!(
+        stale.issue.as_ref().and_then(|i| i.current_revision),
+        Some(0)
+    );
+    assert_eq!(ownership(&daemon, "cas-a"), (0, 0));
+
+    let first = grant(&daemon, "cas-a", REPO, 0, &["src/a.rs"], None).await;
+    assert_accepted(&first);
+    assert_eq!(ownership(&daemon, "cas-a"), (1, 1));
+    assert_eq!(
+        daemon.read(|s| s
+            .get::<v1::FileLock>("atlas-app:src/a.rs")
+            .map(|l| l.ownership_version)),
+        Some(1)
+    );
+
+    assert_rejected(
+        &grant(&daemon, "cas-a", REPO, 0, &["src/b.rs"], None).await,
+        IssueCode::RevisionConflict,
+    );
+    assert_accepted(&grant(&daemon, "cas-a", REPO, 1, &["src/b.rs"], None).await);
+    assert_eq!(ownership(&daemon, "cas-a"), (2, 2));
+
+    // Re-granting only held paths changes no scope.
+    assert_accepted(&grant(&daemon, "cas-a", REPO, 2, &["src/b.rs"], None).await);
+    assert_eq!(ownership(&daemon, "cas-a"), (2, 2));
+
+    let released = daemon
+        .submit(
+            &owner(),
+            v1::ReleaseFilesRequest {
+                meta: meta(node("cas-a"), 0),
+                grant_ref: first.result.clone(),
+                repo_id: String::new(),
+                ownership_version: 0,
+            },
+        )
+        .await
+        .expect("release");
+    assert_accepted(&released);
+    assert_eq!(ownership(&daemon, "cas-a"), (3, 3));
+}
+
+#[tokio::test]
+async fn grant_rejects_repo_mismatch_and_paths_with_batch_ref() {
+    let dir = TestDir::new("grant-shape");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "shape-a").await;
+
+    assert_rejected(
+        &grant(&daemon, "shape-a", "other-repo", 0, &["src/a.rs"], None).await,
+        IssueCode::InvalidArgument,
+    );
+    let held = |daemon: &AkortDaemon| {
+        daemon.read(|s| {
+            s.rows::<v1::FileLock>()
+                .values()
+                .filter(|l| l.holder_lane_id == "shape-a")
+                .count()
+        })
+    };
+    assert_eq!(held(&daemon), 0);
+
+    let batch = stage(
+        &daemon,
+        "shape-a",
+        v1::StagePurpose::FileGrantPaths,
+        b"src/a.rs\n".to_vec(),
+    )
+    .await;
+    assert_rejected(
+        &grant(&daemon, "shape-a", REPO, 0, &["src/b.rs"], Some(batch)).await,
+        IssueCode::InvalidArgument,
+    );
+    assert_eq!(held(&daemon), 0);
+    assert_eq!(ownership(&daemon, "shape-a"), (0, 0));
+}
+
+#[tokio::test]
+async fn grant_accepts_a_sealed_file_grant_paths_batch_and_bounds_it() {
+    let dir = TestDir::new("grant-batch");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "batch-a").await;
+
+    let batch = stage(
+        &daemon,
+        "batch-a",
+        v1::StagePurpose::FileGrantPaths,
+        b"./src//x.rs\nsrc/y.rs\n\n".to_vec(),
+    )
+    .await;
+    let granted = grant(&daemon, "batch-a", REPO, 0, &[], Some(batch)).await;
+    assert_accepted(&granted);
+    for path in ["src/x.rs", "src/y.rs"] {
+        assert_eq!(
+            daemon.read(|s| s
+                .get::<v1::FileLock>(&format!("atlas-app:{path}"))
+                .map(|l| l.holder_lane_id.clone())),
+            Some("batch-a".to_owned())
+        );
+    }
+    assert_eq!(ownership(&daemon, "batch-a"), (1, 1));
+
+    let wrong_purpose = stage(
+        &daemon,
+        "batch-a",
+        v1::StagePurpose::MessageBody,
+        b"src/z.rs\n".to_vec(),
+    )
+    .await;
+    assert_rejected(
+        &grant(&daemon, "batch-a", REPO, 1, &[], Some(wrong_purpose)).await,
+        IssueCode::InvalidArgument,
+    );
+
+    let too_many: String = (0..4097).map(|i| format!("src/f{i}.rs\n")).collect();
+    let oversize = stage(
+        &daemon,
+        "batch-a",
+        v1::StagePurpose::FileGrantPaths,
+        too_many.into_bytes(),
+    )
+    .await;
+    assert_rejected(
+        &grant(&daemon, "batch-a", REPO, 1, &[], Some(oversize)).await,
+        IssueCode::InvalidArgument,
+    );
+
+    let at_cap: String = (0..4096).map(|i| format!("src/g{i}.rs\n")).collect();
+    let capped = stage(
+        &daemon,
+        "batch-a",
+        v1::StagePurpose::FileGrantPaths,
+        at_cap.into_bytes(),
+    )
+    .await;
+    assert_accepted(&grant(&daemon, "batch-a", REPO, 1, &[], Some(capped)).await);
+    assert_eq!(
+        daemon.read(|s| s
+            .rows::<v1::FileLock>()
+            .values()
+            .filter(|l| l.holder_lane_id == "batch-a")
+            .count()),
+        4098
+    );
+}
+
+#[tokio::test]
+async fn grant_conflict_is_all_or_none_and_gate_blocked() {
+    let dir = TestDir::new("grant-conflict");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "conf-a").await;
+    add_lane(&daemon, "conf-b").await;
+    assert_accepted(&grant(&daemon, "conf-a", REPO, 0, &["src/held.rs"], None).await);
+    let rejected = grant(
+        &daemon,
+        "conf-b",
+        REPO,
+        0,
+        &["src/free.rs", "src/held.rs"],
+        None,
+    )
+    .await;
+    assert_rejected(&rejected, IssueCode::GateBlocked);
+    assert!(daemon.read(|s| s.get::<v1::FileLock>("atlas-app:src/free.rs").is_none()));
+    assert_eq!(ownership(&daemon, "conf-b"), (0, 0));
+}
+
+async fn publish(
+    daemon: &AkortDaemon,
+    lane: &str,
+    name: &str,
+    expected_version: u64,
+) -> v1::Receipt {
+    daemon
+        .submit(
+            &owner(),
+            v1::PublishContractRequest {
+                meta: meta(node(lane), 0),
+                signature_ref: Some(v1::Ref {
+                    kind: "artifacts".into(),
+                    id: "sig".into(),
+                    ..Default::default()
+                }),
+                name: name.into(),
+                expected_version,
+            },
+        )
+        .await
+        .expect("publish submit")
+}
+
+fn contract_version(daemon: &AkortDaemon, name: &str) -> Option<u64> {
+    daemon.read(|s| {
+        s.get::<v1::Contract>(&format!("{}:{name}", ids::MISSION_LIVE))
+            .map(|c| c.version)
+    })
+}
+
+#[tokio::test]
+async fn publish_contract_is_cas_checked_and_monotonic_per_mission_and_name() {
+    let dir = TestDir::new("contract-cas");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "pub-a").await;
+
+    let stale = publish(&daemon, "pub-a", "EtaApi", 3).await;
+    assert_rejected(&stale, IssueCode::RevisionConflict);
+    assert_eq!(contract_version(&daemon, "EtaApi"), None);
+
+    let first = publish(&daemon, "pub-a", "EtaApi", 0).await;
+    assert_accepted(&first);
+    assert_eq!(contract_version(&daemon, "EtaApi"), Some(1));
+    assert_eq!(first.result.as_ref().map(|r| r.revision), Some(1));
+
+    // Replaying the same expected version loses the CAS.
+    let replay = publish(&daemon, "pub-a", "EtaApi", 0).await;
+    assert_rejected(&replay, IssueCode::RevisionConflict);
+    assert_eq!(
+        replay.issue.as_ref().and_then(|i| i.current_revision),
+        Some(1)
+    );
+    assert_eq!(contract_version(&daemon, "EtaApi"), Some(1));
+
+    assert_accepted(&publish(&daemon, "pub-a", "EtaApi", 1).await);
+    assert_eq!(contract_version(&daemon, "EtaApi"), Some(2));
+
+    // Names version independently; malformed names are rejected.
+    assert_accepted(&publish(&daemon, "pub-a", "MapApi", 0).await);
+    assert_eq!(contract_version(&daemon, "MapApi"), Some(1));
+    assert_rejected(
+        &publish(&daemon, "pub-a", "bad@name", 0).await,
+        IssueCode::InvalidArgument,
+    );
+}
+
+async fn require_contract(daemon: &AkortDaemon, prerequisite: &str, dependent: &str, output: &str) {
+    let (from, to, output) = (
+        prerequisite.to_owned(),
+        dependent.to_owned(),
+        output.to_owned(),
+    );
+    daemon
+        .host(move |tx| {
+            tx.put(v1::Edge {
+                r#ref: Some(tx.make_ref("edges", &format!("edge-{from}-{to}"), 1)),
+                prerequisite_id: from,
+                dependent_id: to,
+                required_output: output,
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("put edge");
+}
+
+async fn run_ready_launched(daemon: &AkortDaemon, lane: &str) -> u64 {
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::RunReadyRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                selection_ref: Some(v1::Ref {
+                    kind: "plan_nodes".into(),
+                    id: lane.into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("run ready");
+    assert_accepted(&receipt);
+    receipt.revision
+}
+
+async fn mark_done(daemon: &AkortDaemon, lane: &str) {
+    let done = daemon
+        .submit(
+            &owner(),
+            v1::MarkDoneRequest {
+                meta: meta(node(lane), node_revision(daemon, lane)),
+            },
+        )
+        .await
+        .expect("mark done");
+    assert_accepted(&done);
+}
+
+fn launchable(daemon: &AkortDaemon, lane: &str) -> bool {
+    daemon.read(|s| {
+        let node = s.get::<v1::PlanNode>(lane).expect("lane").clone();
+        node_launchable(s, ids::MISSION_LIVE, &node)
+    })
+}
+
+#[tokio::test]
+async fn unmet_contract_output_blocks_run_ready_until_published() {
+    let dir = TestDir::new("contract-run-ready");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "prov").await;
+    add_lane(&daemon, "cons").await;
+    require_contract(&daemon, "prov", "cons", "contract:EtaApi@>=2").await;
+    mark_done(&daemon, "prov").await;
+
+    assert!(!launchable(&daemon, "cons"));
+    assert_eq!(run_ready_launched(&daemon, "cons").await, 0);
+
+    assert_accepted(&publish(&daemon, "prov", "EtaApi", 0).await);
+    assert!(!launchable(&daemon, "cons"), "v1 < required v2");
+    assert_eq!(run_ready_launched(&daemon, "cons").await, 0);
+
+    assert_accepted(&publish(&daemon, "prov", "EtaApi", 1).await);
+    assert!(launchable(&daemon, "cons"));
+    assert_eq!(run_ready_launched(&daemon, "cons").await, 1);
+}
+
+const LEAD: &str = "agent-gc-lead";
+const WORKER: &str = "agent-gc-worker";
+
+async fn next_step_hint(daemon: &AkortDaemon) -> String {
+    let actor = Actor::agent("tok-gc-lead", LEAD, "lead", ids::MISSION_LIVE, 1, 1);
+    compute_next_step(
+        daemon,
+        &actor,
+        McpTool::StageUpdate,
+        Ok(&serde_json::json!({})),
+    )
+    .await
+    .expect("next step")
+    .hint
+}
+
+#[tokio::test]
+async fn unmet_contract_output_hides_the_lane_from_next_step_ready_list_until_published() {
+    let dir = TestDir::new("contract-next-step");
+    let daemon = open_plain(&dir, ids::ENV_LOCAL, clock());
+    daemon
+        .host(|tx| {
+            for (id, parent, role, state) in [
+                (
+                    LEAD,
+                    ids::AGENT_COORDINATOR,
+                    "lead",
+                    v1::AgentState::Running,
+                ),
+                (WORKER, LEAD, "implementer", v1::AgentState::Queued),
+            ] {
+                let agent = v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", id, 1)),
+                    parent_id: Some(parent.into()),
+                    thread_id: format!("thread-{id}"),
+                    role_key: role.into(),
+                    state: Some(state as i32),
+                    ..Default::default()
+                };
+                tx.internal()
+                    .agents
+                    .entry(id.into())
+                    .or_default()
+                    .mission_id = ids::MISSION_LIVE.into();
+                tx.put(agent);
+            }
+            for (id, done) in [("prov", true), ("cons", false)] {
+                tx.internal().nodes.insert(
+                    id.into(),
+                    NodeMeta {
+                        mission_id: ids::MISSION_LIVE.into(),
+                        done,
+                        ..Default::default()
+                    },
+                );
+                tx.put(v1::PlanNode {
+                    id: id.into(),
+                    revision: 1,
+                    owner: WORKER.into(),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("seed");
+    require_contract(&daemon, "prov", "cons", "contract:EtaApi@>=1").await;
+
+    assert!(!launchable(&daemon, "cons"));
+    let hint = next_step_hint(&daemon).await;
+    assert!(!hint.contains("ready plan_node_ids"), "{hint}");
+
+    assert_accepted(&publish(&daemon, "prov", "EtaApi", 0).await);
+    assert!(launchable(&daemon, "cons"));
+    let hint = next_step_hint(&daemon).await;
+    assert!(hint.contains("ready plan_node_ids: cons"), "{hint}");
+}

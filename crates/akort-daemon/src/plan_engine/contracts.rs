@@ -1,22 +1,129 @@
 //! Published interface contracts and `contract:<name>@>=<v>` required-output checks.
-// stub until Track A (A4)
 
 use akort_proto::v1;
 
-use crate::error::unsupported;
+use super::{live_node, node_target};
+use crate::error::{invalid, revision_conflict};
 use crate::state::DaemonState;
-use crate::storage::{Decision, Tx};
+use crate::storage::{Accepted, Decision, Tx};
 
-/// `PublishContract`: `version == expected_version`, monotonic per `(mission, name)`.
-pub fn publish_contract(_tx: &mut Tx, _request: &v1::PublishContractRequest) -> Decision {
-    Err(unsupported())
+const CONTRACT_UNMET: &str = "contract_unmet";
+const REQUIRED_PREFIX: &str = "contract:";
+const VERSION_SEPARATOR: &str = "@>=";
+
+fn contract_id(mission_id: &str, name: &str) -> String {
+    format!("{mission_id}:{name}")
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(VERSION_SEPARATOR)
+        && !name.contains('@')
+        && !name.chars().any(char::is_whitespace)
+}
+
+/// `PublishContract`: `expected_version` must equal the published version (0 when none); the new version is `expected_version + 1`.
+pub fn publish_contract(tx: &mut Tx, request: &v1::PublishContractRequest) -> Decision {
+    let node_id = node_target(&request.meta)?;
+    live_node(tx, &node_id)?;
+    let signature_ref = request.signature_ref.clone().ok_or_else(invalid)?;
+    if !valid_name(&request.name) {
+        return Err(invalid());
+    }
+    let mission_id = tx
+        .internal_ref()
+        .nodes
+        .get(&node_id)
+        .map(|meta| meta.mission_id.clone())
+        .filter(|mission| !mission.is_empty())
+        .ok_or_else(invalid)?;
+    let id = contract_id(&mission_id, &request.name);
+    let current = tx.get::<v1::Contract>(&id).map(|c| c.version);
+    if request.expected_version != current.unwrap_or(0) {
+        let rejection = revision_conflict(current.unwrap_or(0));
+        return Err(match current {
+            Some(version) => rejection.with_winner(tx.make_ref("contracts", &id, version)),
+            None => rejection,
+        });
+    }
+    let version = request.expected_version + 1;
+    let reference = tx.make_ref("contracts", &id, version);
+    tx.put(v1::Contract {
+        r#ref: Some(reference.clone()),
+        name: request.name.clone(),
+        signature_ref: Some(signature_ref),
+        publisher_node_id: node_id,
+        version,
+        mission_id,
+    });
+    Ok(Accepted::completed(version, Some(reference)))
+}
+
+/// A `contract:<name>` or `contract:<name>@>=<v>` required output; `None` when it is not a contract output.
+fn parse_requirement(required_output: &str) -> Option<(&str, Option<u64>)> {
+    let rest = required_output.strip_prefix(REQUIRED_PREFIX)?;
+    Some(match rest.split_once(VERSION_SEPARATOR) {
+        Some((name, version)) => (name, version.parse().ok()),
+        None => (rest, Some(1)),
+    })
+}
+
+/// `(contract id, published version)` for each contract required output of `node_id` that is not yet satisfied.
+fn unmet_requirements(state: &DaemonState, node_id: &str) -> Vec<(String, u64)> {
+    let mission_id = state
+        .internal
+        .nodes
+        .get(node_id)
+        .map(|meta| meta.mission_id.as_str())
+        .unwrap_or_default();
+    state
+        .tables
+        .edges
+        .values()
+        .filter(|edge| edge.dependent_id == node_id)
+        .filter_map(|edge| {
+            let (name, minimum) = parse_requirement(&edge.required_output)?;
+            let id = contract_id(mission_id, name);
+            let published = state.get::<v1::Contract>(&id).map_or(0, |c| c.version);
+            (!minimum.is_some_and(|minimum| published >= minimum)).then_some((id, published))
+        })
+        .collect()
+}
+
+/// Whether every `contract:<name>@>=<v>` required output of `node_id` is published; the launchability predicate.
+pub fn required_outputs_met(state: &DaemonState, node_id: &str) -> bool {
+    unmet_requirements(state, node_id).is_empty()
 }
 
 /// Gate-core input: one blocker per unmet `contract:<name>@>=<v>` required output of `node_id`.
 pub fn required_outputs_blockers(
-    _state: &DaemonState,
-    _env: &str,
-    _node_id: &str,
+    state: &DaemonState,
+    env: &str,
+    node_id: &str,
 ) -> Vec<v1::Blocker> {
-    Vec::new()
+    let mut out = Vec::new();
+    for (id, published) in unmet_requirements(state, node_id) {
+        out.push(v1::Blocker {
+            r#ref: Some(v1::Ref {
+                kind: "blockers".to_owned(),
+                id: format!("{node_id}:{CONTRACT_UNMET}:{id}"),
+                revision: 0,
+                environment_id: env.to_owned(),
+            }),
+            blocked: Some(v1::Ref {
+                kind: "plan_nodes".to_owned(),
+                id: node_id.to_owned(),
+                revision: 0,
+                environment_id: env.to_owned(),
+            }),
+            blocking: Some(v1::Ref {
+                kind: "contracts".to_owned(),
+                id,
+                revision: published,
+                environment_id: env.to_owned(),
+            }),
+            reason_code: CONTRACT_UNMET.to_owned(),
+        });
+    }
+    out
 }

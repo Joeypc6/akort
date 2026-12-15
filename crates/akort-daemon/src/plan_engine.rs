@@ -310,7 +310,7 @@ fn decode_run_selection(
     Ok(BTreeSet::from([selection_ref.id.clone()]))
 }
 
-/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, prerequisites done.
+/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, prerequisites done, contract outputs published.
 pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNode) -> bool {
     let Some(node_meta) = state.internal.nodes.get(&node.id) else {
         return false;
@@ -340,6 +340,7 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
                         .is_some_and(|meta| meta.done)
                 })
         })
+        && contracts::required_outputs_met(state, &node.id)
 }
 
 pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
@@ -372,7 +373,6 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&node.id))
                 && node_launchable(tx.state(), &mission_id, node)
-                && contracts::required_outputs_blockers(tx.state(), tx.env, &node.id).is_empty()
         })
         .cloned()
         .collect();
@@ -987,7 +987,9 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
             ));
         }
         let blockers = if lane_pr(tx.state(), &node.id).is_some() {
-            lane_blockers(tx.state(), tx.env, &node.id, None).len() as u64
+            lane_blockers(tx.state(), tx.sql, tx.env, &node.id, None)
+                .map_err(review_gates::decide_error)?
+                .len() as u64
         } else {
             prerequisite_blockers(tx.state(), tx.env, &node.id).len() as u64
                 + open_blocking_findings(tx.state(), &node.id)
