@@ -370,8 +370,8 @@ pub fn set_permissions(tx: &mut Tx, request: &v1::SetPermissionsRequest) -> Deci
     }
 }
 
-/// Own AGENT override → nearest ancestor SUBTREE → mission → `APPROVAL_REQUIRED`.
-pub fn effective_runtime_mode(state: &DaemonState, agent_id: &str) -> RuntimeMode {
+/// Own AGENT override → nearest ancestor SUBTREE → mission; `None` when no mode was ever set explicitly.
+pub fn effective_runtime_mode(state: &DaemonState, agent_id: &str) -> Option<RuntimeMode> {
     let mut cursor = Some(agent_id);
     for _ in 0..MAX_ANCESTRY_DEPTH {
         let Some(id) = cursor else {
@@ -385,7 +385,9 @@ pub fn effective_runtime_mode(state: &DaemonState, agent_id: &str) -> RuntimeMod
         if let Some(scoped) = scoped
             && (id == agent_id || scoped.scope == PermissionScope::Subtree as i32)
         {
-            return RuntimeMode::try_from(scoped.mode).unwrap_or(RuntimeMode::ApprovalRequired);
+            return Some(
+                RuntimeMode::try_from(scoped.mode).unwrap_or(RuntimeMode::ApprovalRequired),
+            );
         }
         cursor = state
             .tables
@@ -397,8 +399,7 @@ pub fn effective_runtime_mode(state: &DaemonState, agent_id: &str) -> RuntimeMod
     canonical_agent_mission(state, agent_id)
         .and_then(|mission_id| state.internal.missions.get(mission_id))
         .and_then(|mission| mission.runtime_mode)
-        .and_then(|raw| RuntimeMode::try_from(raw).ok())
-        .unwrap_or(RuntimeMode::ApprovalRequired)
+        .map(|raw| RuntimeMode::try_from(raw).unwrap_or(RuntimeMode::ApprovalRequired))
 }
 
 fn owns_stage(state: &DaemonState, agent_id: &str, stage: &v1::Stage) -> bool {

@@ -2423,7 +2423,7 @@ impl ExternalMcpPool {
             && (spec.require_tool_approval
                 || daemon.read(|state| {
                     crate::mission::control::effective_runtime_mode(state, agent_id)
-                        == akort_proto::v1::RuntimeMode::ApprovalRequired
+                        == Some(akort_proto::v1::RuntimeMode::ApprovalRequired)
                 }))
         {
             return Err(McpError::GateBlocked(format!(

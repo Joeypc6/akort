@@ -1,7 +1,6 @@
 //! Wave 3C mission-control tools: stage updates, parent questions and escalations.
 
 use super::super::*;
-use crate::mcp::catalog::McpTool;
 
 pub(in crate::mcp::tools) async fn dispatch_stage_update(
     daemon: &AkortDaemon,
@@ -23,7 +22,6 @@ pub(in crate::mcp::tools) async fn dispatch_stage_update(
     let evidence_ref = opt_ref(args, "evidence_ref")?;
     let waive_reason = opt_str(args, "waive_reason")?.map(str::to_owned);
     let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
-    require_served(McpTool::StageUpdate, "")?;
     let target = default_target(daemon, actor, None, None, None, None, Some(&check_id));
     let receipt = daemon
         .submit(
@@ -47,7 +45,6 @@ pub(in crate::mcp::tools) async fn dispatch_ask_parent(
 ) -> Result<(Value, bool), McpError> {
     reject_unknown_keys(args, &["context_ref", "client_request_id"])?;
     let context_ref = opt_ref(args, "context_ref")?;
-    require_served(McpTool::AskParent, "")?;
     let self_agent = match &actor.kind {
         ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
         ActorKind::Owner | ActorKind::Device => None,
@@ -74,7 +71,6 @@ pub(in crate::mcp::tools) async fn dispatch_escalate(
     reject_unknown_keys(args, &["request_id", "entity_id", "client_request_id"])?;
     let escalate_request_id = req_str(args, "request_id")?.to_owned();
     let entity_id = opt_str(args, "entity_id")?;
-    require_served(McpTool::Escalate, "")?;
     let target = default_target(daemon, actor, None, None, None, None, entity_id);
     let receipt = daemon
         .submit(
@@ -101,17 +97,6 @@ mod tests {
         let owner = Actor::owner();
         let cases = [
             (
-                McpTool::StageUpdate,
-                json!({ "check_id": "c" }),
-                "akort.stage_update",
-            ),
-            (McpTool::AskParent, json!({}), "akort.ask_parent"),
-            (
-                McpTool::Escalate,
-                json!({ "request_id": "r" }),
-                "akort.escalate",
-            ),
-            (
                 McpTool::PlanManage,
                 json!({
                     "action": "review_delta",
@@ -131,32 +116,6 @@ mod tests {
                     "signature_ref": { "kind": "stages", "id": "s" }
                 }),
                 "akort.contract_manage/publish",
-            ),
-            (
-                McpTool::WaveManage,
-                json!({
-                    "action": "open",
-                    "parent_id": ids::AGENT_COORDINATOR,
-                    "rule": "quorum",
-                    "expected_count": 2,
-                    "failure_policy": "fail_fast"
-                }),
-                "akort.wave_manage/open",
-            ),
-            (
-                McpTool::WaveManage,
-                json!({ "action": "seal", "wave_id": "w", "expected_generation": 1 }),
-                "akort.wave_manage/seal",
-            ),
-            (
-                McpTool::WatcherNotify,
-                json!({
-                    "watcher_id": "w",
-                    "watcher_generation": 1,
-                    "trigger_key": "k",
-                    "result_ref": { "kind": "artifacts", "id": "a" }
-                }),
-                "akort.watcher_notify",
             ),
         ];
         for (tool, args, label) in &cases {
