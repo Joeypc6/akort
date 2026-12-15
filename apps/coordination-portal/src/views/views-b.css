@@ -1,0 +1,125 @@
+.vb-list {
+  margin: 0;
+  padding-left: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.vb-list--ordered {
+  gap: var(--space-2);
+}
+
+.vb-tabs {
+  display: flex;
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--line);
+}
+
+.vb-tab {
+  font: inherit;
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.vb-tab:hover {
+  color: var(--ink);
+}
+
+.vb-tab[aria-selected="true"] {
+  color: var(--ink);
+  border-bottom-color: var(--primary);
+}
+
+.vb-code {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  min-width: 0;
+}
+
+.vb-code__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.vb-code__title {
+  color: var(--tertiary);
+  font-size: 12px;
+}
+
+.vb-code__body {
+  margin: 0;
+  padding: var(--space-3);
+  overflow-x: auto;
+  color: var(--body);
+  line-height: 1.6;
+}
+
+.vb-copyline {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr) max-content;
+  align-items: start;
+  gap: var(--space-3);
+}
+
+.vb-copyline__value {
+  overflow-wrap: anywhere;
+  color: var(--body);
+}
+
+.vb-fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.vb-radio {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--card-edge);
+  border-radius: var(--radius-control);
+  background: var(--raised);
+  cursor: pointer;
+}
+
+.vb-radio:hover {
+  border-color: var(--hover-edge);
+}
+
+.vb-radio:has(input:checked) {
+  border-color: var(--primary);
+  background: var(--tint);
+}
+
+.vb-radio input {
+  margin-top: var(--space-1);
+}
+
+.vb-radio__label {
+  display: block;
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.vb-radio__summary {
+  display: block;
+  color: var(--muted);
+}
+
+@media (max-width: 720px) {
+  .vb-copyline {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

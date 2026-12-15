@@ -1,0 +1,73 @@
+.va-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.va-posture {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.va-posture__columns {
+  display: grid;
+  gap: var(--space-4);
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+}
+
+.va-posture__heading {
+  margin: 0 0 var(--space-2);
+  padding-bottom: var(--space-1);
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.va-posture__heading--can {
+  color: var(--state-needs-you);
+}
+
+.va-posture__heading--cannot {
+  color: var(--state-running);
+}
+
+.va-list {
+  margin: 0;
+  padding-left: var(--space-5);
+}
+
+.va-env__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.va-env__header .panel__title {
+  margin-bottom: 0;
+}
+
+.va-env__meta {
+  margin-bottom: var(--space-3);
+}
+
+.va-dialog {
+  width: min(520px, calc(100% - 2 * var(--space-4)));
+  max-height: calc(100% - 2 * var(--space-4));
+  overflow-y: auto;
+  border-color: var(--card-edge);
+  color: var(--body);
+}
+
+.va-dialog::backdrop {
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+}
+
+.va-dialog__actions {
+  justify-content: flex-end;
+}
