@@ -364,6 +364,7 @@ pub(crate) struct Writer {
     head_shared: Arc<AtomicU64>,
     events: broadcast::Sender<Arc<CommitBatch>>,
     outbox_notify: Arc<Notify>,
+    process_effects_notify: Arc<Notify>,
     clock: Arc<dyn crate::clock::Clock>,
 }
 
@@ -488,6 +489,10 @@ impl Writer {
             .outbox
             .iter()
             .any(|intent| crate::mission::is_agent_outbox_kind(&intent.kind));
+        let notify_process_effects = staged
+            .outbox
+            .iter()
+            .any(|intent| crate::process::revocation::is_process_effect_kind(&intent.kind));
         let flushed = flush(
             &sql,
             &self.env,
@@ -534,6 +539,9 @@ impl Writer {
                 self.publish(batch);
                 if notify_agent_outbox {
                     self.outbox_notify.notify_one();
+                }
+                if notify_process_effects {
+                    self.process_effects_notify.notify_one();
                 }
                 Ok(Ok(receipt))
             }
@@ -584,6 +592,10 @@ impl Writer {
             .outbox
             .iter()
             .any(|intent| crate::mission::is_agent_outbox_kind(&intent.kind));
+        let notify_process_effects = staged
+            .outbox
+            .iter()
+            .any(|intent| crate::process::revocation::is_process_effect_kind(&intent.kind));
         let flushed = flush(
             &sql,
             &self.env,
@@ -604,6 +616,9 @@ impl Writer {
                 self.publish(batch);
                 if notify_agent_outbox {
                     self.outbox_notify.notify_one();
+                }
+                if notify_process_effects {
+                    self.process_effects_notify.notify_one();
                 }
                 Ok(Ok(value))
             }
@@ -1510,6 +1525,7 @@ pub(crate) struct Store {
     pub path: PathBuf,
     pub state: Arc<RwLock<DaemonState>>,
     pub events: broadcast::Sender<Arc<CommitBatch>>,
+    pub process_effects_notify: Arc<Notify>,
     head: Arc<AtomicU64>,
     permits: Arc<Semaphore>,
     mailbox: Arc<WriterMailbox>,
@@ -1577,6 +1593,7 @@ impl Store {
         let state = Arc::new(RwLock::new(load_state(&conn)?));
         let head_shared = Arc::new(AtomicU64::new(head));
         let (events, _) = broadcast::channel(EVENT_FANOUT_DEPTH);
+        let process_effects_notify = Arc::new(Notify::new());
         let mut writer = Writer {
             conn,
             state: state.clone(),
@@ -1586,6 +1603,7 @@ impl Store {
             head_shared: head_shared.clone(),
             events: events.clone(),
             outbox_notify: options.outbox_notify,
+            process_effects_notify: process_effects_notify.clone(),
             clock: options.clock,
         };
         prepare(&mut writer)?;
@@ -1632,6 +1650,7 @@ impl Store {
             path,
             state,
             events,
+            process_effects_notify,
             head: head_shared,
             permits,
             mailbox,

@@ -1041,6 +1041,11 @@ impl AkortDaemon {
         self.clock.now()
     }
 
+    /// Fired after a commit that enqueues a `lease_revocation` or `kill_process` intent.
+    pub(crate) fn process_effects_notify(&self) -> &Arc<Notify> {
+        &self.store.process_effects_notify
+    }
+
     pub(crate) fn cut(&self) -> ReadCut {
         ReadCut {
             env: self.store.env.clone(),
