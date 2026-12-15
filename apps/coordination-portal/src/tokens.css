@@ -1,0 +1,76 @@
+@font-face {
+  font-family: "Inter";
+  src: url("/fonts/Inter-Regular.ttf") format("truetype");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/JetBrainsMono-Regular.ttf") format("truetype");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --bg: #000000;
+  --nav: #0A0A0B;
+  --panel: #121214;
+  --raised: #18181B;
+  --tray: #1C1D21;
+  --menu: #1F2024;
+  --surface-active: #28292F;
+
+  --hairline: #19191A;
+  --line: #262629;
+  --card-edge: #2A2A2C;
+  --hover-edge: #3D3D3F;
+  --input-edge: #666770;
+  --edge-idle: #747682;
+
+  --ink: #F4F4F5;
+  --body: #D4D4DC;
+  --muted: #A1A1AA;
+  --tertiary: #8E8E98;
+  --disabled: #71717A;
+
+  --primary: #3064E8;
+  --primary-hover: #2957CC;
+  --on-primary: #FFFFFF;
+  --accent: #AD8DFD;
+  --focus: #A689F1;
+  --tint: #222F4A;
+  --danger: #F89CA8;
+  --brand: #E5A93B;
+  --reconnect: #F0A85B;
+
+  --status-positive-bg: #153932;
+  --status-blue-bg: #1C2E4A;
+  --status-warn-bg: #271F13;
+  --status-purple-bg: #2D2542;
+  --status-red-bg: #3E2228;
+
+  --state-running: #72E0B0;
+  --state-waiting: #93BBFF;
+  --state-needs-you: #FFCA6A;
+  --state-queued: #C3ACFF;
+  --state-done: #A9BBCF;
+  --state-failed: #FF9292;
+  --state-stopped: #BCC3CC;
+
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --radius-control: 8px;
+  --radius-panel: 10px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --nav-width: 232px;
+}
