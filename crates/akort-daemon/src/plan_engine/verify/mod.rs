@@ -25,6 +25,26 @@ mod worker;
 pub use crate::state::DiffCounts;
 pub use worker::{AttemptOutcome, AttemptSpec, PathScope, StopAt, run_attempt, run_one};
 
+/// Test seam over the `pub(crate)` parser: `(counts, added bytes, sections)` of one patch stream.
+#[doc(hidden)]
+pub fn scan_patch_stats<R: io::BufRead>(
+    reader: R,
+    max_rule_match_bytes: usize,
+) -> Result<(DiffCounts, u64, u64), v1::VerificationEntryStatus> {
+    let (mut added, mut sections) = (0u64, 0u64);
+    let counts = parser::scan_patch(
+        reader,
+        max_rule_match_bytes,
+        &mut |_| Ok(()),
+        &mut |_, bytes| added += bytes.len() as u64,
+        &mut |_, _| {
+            sections += 1;
+            Ok(())
+        },
+    )?;
+    Ok((counts, added, sections))
+}
+
 /// Outbox kind of every `verify:<attempt_id>` intent.
 pub(crate) const VERIFY_KIND: &str = "plan_verify_lane";
 const INTENT_PREFIX: &str = "verify:";
