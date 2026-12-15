@@ -103,7 +103,9 @@ fn compose_doc(args: &Map<String, Value>) -> Result<(String, Vec<u8>), McpError>
     }
     let rel_path = match opt_str(args, "rel_path")? {
         Some(path) if !path.is_empty() => path.to_owned(),
-        _ => format!("{kind}/{id}.md"),
+        // Default layout matches 07: `overview.md` at the root, every other kind under a plural folder.
+        _ if kind == "overview" => format!("{id}.md"),
+        _ => format!("{kind}s/{id}.md"),
     };
     let doc = format!(
         "---\nid: {id}\nkind: {kind}\ntitle: {title}\nsummary: {summary}\nowns_paths: {}\ntags: {}\nlast_verified_commit: {commit}\n---\n{body}",
@@ -374,7 +376,7 @@ mod tests {
         let lead = lead(&daemon).await;
         let written = docs(&daemon, &lead, upsert_args(0)).await.expect("upsert");
         assert_eq!(written["phase"], "completed", "{written}");
-        let file = repo.join(".akort/docs/domain/courier.stream.md");
+        let file = repo.join(".akort/docs/domains/courier.stream.md");
         let on_disk = std::fs::read_to_string(&file).expect("doc written");
         assert!(
             on_disk.starts_with("---\nid: courier.stream\nkind: domain\n"),

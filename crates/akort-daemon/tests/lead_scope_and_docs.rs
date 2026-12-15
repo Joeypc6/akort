@@ -1026,8 +1026,8 @@ async fn docs_over_mcp_end_to_end() {
     .expect("upsert invariant");
     assert_eq!(written["phase"], "completed", "{written}");
     assert!(
-        root.join(".akort/docs/invariant/stream.inv.md").is_file(),
-        "rel_path defaults to <kind>/<id>.md under .akort/docs"
+        root.join(".akort/docs/invariants/stream.inv.md").is_file(),
+        "rel_path defaults to <kind>s/<id>.md (overview.md at the root) under .akort/docs"
     );
     docs(
         &daemon,
@@ -1155,7 +1155,7 @@ async fn docs_over_mcp_end_to_end() {
         rejected(&over),
         "an upsert over 1,500 tokens is rejected: {over:?}"
     );
-    assert!(!root.join(".akort/docs/domain/mono.md").exists());
+    assert!(!root.join(".akort/docs/domains/mono.md").exists());
 
     let hints = DocHints::new(daemon.clone());
     let ctx = RoleInstructionContext {
