@@ -145,11 +145,7 @@ pub fn role_allowlist(sql: &rusqlite::Connection, role_key: &str) -> Option<Vec<
 
 /// Authorization class for a role key: canonical keys map to their role; a configured custom key (`role.config.<key>` row) is `Researcher`, narrowed only by `role_allowlist`.
 pub fn effective_role_class(sql: &rusqlite::Connection, role_key: &str) -> Option<CanonicalRole> {
-    if let Some(role) = CanonicalRole::parse(role_key) {
-        return Some(role);
-    }
-    let key = format!("{}{role_key}", crate::harness::ROLE_CONFIG_META_PREFIX);
-    matches!(crate::storage::read_meta(sql, &key), Ok(Some(_))).then_some(CanonicalRole::Researcher)
+    CanonicalRole::parse(role_key).or_else(|| custom_roles::base_class(sql, role_key))
 }
 
 /// `UpdateRole` narrowing for the canonical agent row; no ledger means no narrowing is visible.
@@ -315,11 +311,22 @@ pub enum ReadScope {
     Search {
         mission_id: Option<String>,
     },
+    Scope {
+        mission_id: Option<String>,
+        agent_id: Option<String>,
+    },
+    Docs {
+        mission_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandAction {
     StageBatch,
+    SetPermissions,
+    DeclareResource,
+    UpdateScope,
+    DocsWrite,
     UpdateStage {
         check_id: String,
         waive: bool,
@@ -1180,6 +1187,42 @@ fn authorize_agent_read(
             }
             Ok(())
         }
+        ReadScope::Scope {
+            mission_id: req_mission,
+            agent_id: lead,
+        } => {
+            let readable = matches!(
+                role,
+                CanonicalRole::Root
+                    | CanonicalRole::SubCoordinator
+                    | CanonicalRole::Lead
+                    | CanonicalRole::Reviewer
+                    | CanonicalRole::SpecReviewer
+            );
+            if !readable {
+                return Err(Status::permission_denied(
+                    "scope_manage denied for agent role",
+                ));
+            }
+            if non_empty(req_mission.as_ref()).is_some_and(|m| m != mission_id)
+                || non_empty(lead.as_ref())
+                    .is_some_and(|lead| canonical_agent_mission(state, lead) != Some(mission_id))
+            {
+                return Err(Status::permission_denied("cross-mission scope read denied"));
+            }
+            Ok(())
+        }
+        ReadScope::Docs {
+            mission_id: req_mission,
+        } => {
+            if role == CanonicalRole::Watcher {
+                return Err(Status::permission_denied("docs denied for agent role"));
+            }
+            if non_empty(req_mission.as_ref()).is_some_and(|m| m != mission_id) {
+                return Err(Status::permission_denied("cross-mission docs read denied"));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1196,6 +1239,9 @@ pub fn authorize_command_with_sql(
             CommandAction::OwnerOnly(method) => Err(Status::permission_denied(format!(
                 "paired device is not authorized for owner-only command {method}"
             ))),
+            CommandAction::DeclareResource => Err(Status::permission_denied(
+                "paired device is not authorized for owner-only command DeclareResourceRequest",
+            )),
             _ => Ok(()),
         },
         ActorKind::Agent {
@@ -2167,7 +2213,13 @@ fn authorize_agent_command(
                 ));
             }
             let Some(watcher) = state.get::<v1::Watcher>(watcher_id) else {
-                return Err(Status::permission_denied("watcher not found"));
+                // A removed watcher's own late notify reaches decide, which answers STALE_TURN.
+                return match state.internal.removed_watcher_targets.get(watcher_id) {
+                    Some(tomb) if tomb.root_id == agent_id && tomb.mission_id == mission_id => {
+                        Ok(())
+                    }
+                    _ => Err(Status::permission_denied("watcher not found")),
+                };
             };
             if watcher.root_id != agent_id
                 || canonical_agent_mission(state, &watcher.root_id) != Some(mission_id)
@@ -2903,6 +2955,43 @@ fn authorize_agent_command(
                 ));
             }
             Ok(())
+        }
+        CommandAction::UpdateScope => match role {
+            CanonicalRole::Root => Ok(()),
+            CanonicalRole::SubCoordinator | CanonicalRole::Lead => {
+                let Some(lead) = non_empty(target.entity_id.as_ref()) else {
+                    return Err(Status::permission_denied(
+                        "update_scope requires target agent",
+                    ));
+                };
+                if canonical_agent_mission(state, lead) != Some(mission_id)
+                    || !is_same_or_descendant(state, agent_id, lead)
+                {
+                    return Err(Status::permission_denied(
+                        "lead update_scope restricted to own subtree",
+                    ));
+                }
+                Ok(())
+            }
+            _ => Err(Status::permission_denied(
+                "scope_manage is read-only for this role",
+            )),
+        },
+        CommandAction::DocsWrite => {
+            let speccer = state
+                .get::<v1::Agent>(agent_id)
+                .is_some_and(|agent| agent.role_key == "speccer");
+            if speccer || matches!(role, CanonicalRole::Root) || role.is_subtree_coordinator() {
+                Ok(())
+            } else {
+                Err(Status::permission_denied("docs is read-only for this role"))
+            }
+        }
+        CommandAction::SetPermissions | CommandAction::DeclareResource => {
+            Err(Status::permission_denied(format!(
+                "agent role {} is not authorized for {action:?}",
+                role.as_str()
+            )))
         }
         CommandAction::OwnerOnly(method) | CommandAction::OwnerOrDeviceOnly(method) => {
             Err(Status::permission_denied(format!(

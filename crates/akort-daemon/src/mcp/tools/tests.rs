@@ -421,6 +421,39 @@ fn review_submit_schema_requires_structured_verdict_and_findings() {
     assert!(blocking_req.contains(&json!("affected_node_id")));
 }
 
+#[test]
+fn review_submit_and_subtree_schemas_carry_wave3c_fields() {
+    let review_tools = list_tools_for_role(CanonicalRole::Reviewer);
+    let review = review_tools
+        .iter()
+        .find(|t| t.name == "akort.review_submit")
+        .expect("reviewer has review_submit");
+    for list in ["blocking_findings", "follow_ups"] {
+        let props = &review.input_schema["properties"][list]["items"]["properties"];
+        assert_eq!(
+            props["code_kind"]["enum"],
+            json!([
+                "production",
+                "test_harness",
+                "tooling",
+                "local_cache_sidecar"
+            ])
+        );
+        assert_eq!(props["anchors"]["maxItems"], json!(8));
+        assert_eq!(props["silent_false_pass"]["type"], json!("boolean"));
+    }
+    let subtree = list_tools_for_role(CanonicalRole::Lead)
+        .into_iter()
+        .find(|t| t.name == "akort.subtree_read")
+        .expect("lead has subtree_read");
+    assert!(
+        subtree.input_schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("enum")
+            .contains(&json!("list_waves"))
+    );
+}
+
 #[tokio::test]
 async fn dispatch_enforces_role_scope_request_id_and_service_authz() {
     let dir = TempDir::new("dispatch");

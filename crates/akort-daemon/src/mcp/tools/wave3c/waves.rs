@@ -251,6 +251,9 @@ pub(in crate::mcp::tools) async fn dispatch_subtree_read(
                 .await?;
             Ok((payload, false))
         }
+        "list_waves" => Err(McpError::Unsupported(
+            "subtree_read/list_waves is not available until Wave 3C".into(),
+        )),
         other => Err(McpError::InvalidArgument(format!(
             "unknown subtree_read action {other:?}"
         ))),

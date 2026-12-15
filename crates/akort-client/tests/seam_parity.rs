@@ -1565,6 +1565,7 @@ async fn store_compact_plan_stages_selections_over_the_inline_limit() {
                         repo_id: "atlas-app".into(),
                         attestation: None,
                         ownership_version: 0,
+                        ..Default::default()
                     },
                 );
                 tx.put(v1::PlanNode {

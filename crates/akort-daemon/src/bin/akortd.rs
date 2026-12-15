@@ -120,6 +120,8 @@ async fn main() -> ExitCode {
             "akortd started with --allow-uncontained-local-workers (unsafe dev override)"
         );
     }
+    let verify_config = config.verify.clone();
+    let maintenance_interval = config.maintenance_interval;
     let daemon = match AkortDaemon::open(config) {
         Ok(daemon) => daemon,
         Err(error) => {
@@ -139,6 +141,13 @@ async fn main() -> ExitCode {
         akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon),
     );
     let mcp_gateway = akort_daemon::mcp::McpGateway::new(daemon.clone(), mcp_authority, mcp_pool);
+    let rotation_sink = std::sync::Arc::new(akort_daemon::mission::rotation::RotationSink::new(
+        daemon.clone(),
+    ));
+    mcp_gateway
+        .advisories()
+        .set_context_sink(rotation_sink.clone());
+    mcp_gateway.advisories().set_direct_work_sink(rotation_sink);
     let turn_observer = std::sync::Arc::new(akort_daemon::harness::pool::AdvisoryBridge::new(
         daemon.clone(),
         mcp_gateway.advisories().clone(),
@@ -245,6 +254,9 @@ async fn main() -> ExitCode {
             .reconcile_on_boot()
             .await
             .map_err(|error| format!("hibernation boot reconciliation failed: {error}"))?;
+        akort_daemon::maintenance::boot_pass(&daemon, &verify_config)
+            .await
+            .map_err(|error| format!("maintenance boot pass failed: {error}"))?;
         tracing::info!(adopted, settled = settled.len(), "boot reconciliation");
         Ok::<(), String>(())
     };
@@ -261,6 +273,17 @@ async fn main() -> ExitCode {
     }
     let outbox_worker =
         akort_daemon::harness::runner::spawn_outbox_worker(&daemon, &adapters, hibernator.clone());
+    let verify_worker = akort_daemon::plan_engine::verify::spawn_verify_worker(
+        daemon.clone(),
+        verify_config.clone(),
+    );
+    let revocation_worker =
+        akort_daemon::process::revocation::spawn_revocation_worker(daemon.clone());
+    let maintenance_task = akort_daemon::maintenance::spawn_maintenance(
+        daemon.clone(),
+        verify_config,
+        maintenance_interval,
+    );
     if outbox_worker.is_none() {
         tracing::warn!("agent outbox worker already active; not starting the pool runner");
     }
@@ -402,6 +425,7 @@ async fn main() -> ExitCode {
     mcp_drain_consumer.stop().await;
     let _ = hibernation_task.await;
     daemon.shutdown();
+    let _ = tokio::join!(verify_worker, revocation_worker, maintenance_task);
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

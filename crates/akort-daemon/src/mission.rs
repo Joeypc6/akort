@@ -387,6 +387,12 @@ pub(crate) fn set_agent_state(tx: &mut Tx, agent_id: &str, state: AgentState) ->
     }
     let rev = bump(&mut agent.r#ref);
     tx.put(agent);
+    if matches!(
+        state,
+        AgentState::Done | AgentState::Failed | AgentState::Stopped
+    ) {
+        waves::on_member_terminal(tx, agent_id);
+    }
     Some(rev)
 }
 
@@ -420,7 +426,7 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
     if goal.is_empty() && title.is_none() {
         return Err(invalid());
     }
-    let _: v1::RuntimeMode = enum_field("runtime_mode", request.runtime_mode)?;
+    let runtime_mode: v1::RuntimeMode = enum_field("runtime_mode", request.runtime_mode)?;
     let _: v1::InteractionMode = enum_field("interaction_mode", request.interaction_mode)?;
     let _: v1::WorktreePolicy = enum_field("worktree_policy", request.worktree_policy)?;
     if tx.get::<v1::Project>(&project_id).is_none() {
@@ -490,7 +496,7 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
             owner_epoch: 1,
             owner_environment_id: env,
             checkpoint: None,
-            runtime_mode: None,
+            runtime_mode: Some(runtime_mode as i32),
         },
     );
     let counts = tx.state().agent_counts(&mission_id);
@@ -1219,6 +1225,7 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
         meta.explicit_stop = false;
         meta.recovery_paused = false;
     }
+    waves::on_parent_resumed(tx, &agent_id)?;
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(rev, agent.r#ref))
 }
@@ -2457,6 +2464,7 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
         .get::<v1::Watcher>(&watcher_id)
         .cloned()
         .ok_or_else(not_found)?;
+    let rule_id = ref_id(&watcher.rule_ref);
     let agent_id = watcher.root_id.clone();
     let next_state = match action {
         v1::WatcherAction::Enable => AgentState::Waiting,
@@ -2466,7 +2474,6 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
         tx.remove::<v1::Watcher>(&watcher_id);
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id).filter(|m| !m.is_empty())
         {
-            let rule_id = ref_id(&watcher.rule_ref);
             let internal = tx.internal();
             internal
                 .removed_watcher_missions
@@ -2475,7 +2482,7 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
                 watcher_id.clone(),
                 crate::state::RemovedWatcherTarget {
                     root_id: agent_id.clone(),
-                    rule_id,
+                    rule_id: rule_id.clone(),
                     generation: 0,
                     mission_id: String::new(),
                 },
@@ -2498,6 +2505,7 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
         tx.put(watcher);
         (rev, result)
     };
+    watchers::on_set_watcher(tx, &rule_id, action)?;
     set_agent_state(tx, &agent_id, next_state);
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
         refresh_mission(tx, &mission_id);
@@ -2580,6 +2588,18 @@ fn set_pause(tx: &mut Tx, meta_field: &Option<v1::CommandMeta>, pause: bool) -> 
                 mission_revision: rev,
                 owner_epoch,
             });
+    }
+    if !pause {
+        let members: Vec<String> = tx
+            .internal_ref()
+            .agents
+            .iter()
+            .filter(|(_, meta)| meta.mission_id == mission_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for agent_id in members {
+            waves::on_parent_resumed(tx, &agent_id)?;
+        }
     }
     if next == v1::PausePhase::PausePending {
         Ok(Accepted::intent(rev, result))

@@ -461,6 +461,9 @@ impl Writer {
                 staged.rollback(&mut state_guard);
                 sql.execute_batch("ROLLBACK TO decide; RELEASE decide")?;
                 staged = Staged::default();
+                if let Some(g) = &rejection.guardrail {
+                    crate::telemetry::record_rejected_guardrail(&sql, g, &envelope.request_id)?;
+                }
                 Err(rejection)
             }
         };

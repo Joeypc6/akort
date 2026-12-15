@@ -1,6 +1,39 @@
 //! Wave 3C review submission.
 
+use super::super::schema::REVIEW_MAX_ANCHORS;
 use super::super::*;
+
+fn parse_code_kind(raw: &str) -> Result<v1::CodeKind, McpError> {
+    match raw {
+        "production" => Ok(v1::CodeKind::Production),
+        "test_harness" => Ok(v1::CodeKind::TestHarness),
+        "tooling" => Ok(v1::CodeKind::Tooling),
+        "local_cache_sidecar" => Ok(v1::CodeKind::LocalCacheSidecar),
+        other => Err(McpError::InvalidArgument(format!(
+            "unknown code_kind {other:?}"
+        ))),
+    }
+}
+
+/// Shared by blocking findings and follow-ups: `code_kind`, bounded non-empty `anchors`, `silent_false_pass`.
+fn parse_triage_fields(
+    code_kind: Option<String>,
+    anchors: Option<Vec<String>>,
+    silent_false_pass: Option<bool>,
+) -> Result<(Option<i32>, Vec<String>, bool), McpError> {
+    let code_kind = code_kind
+        .as_deref()
+        .map(parse_code_kind)
+        .transpose()?
+        .map(|kind| kind as i32);
+    let anchors = anchors.unwrap_or_default();
+    if anchors.len() > REVIEW_MAX_ANCHORS || anchors.iter().any(|anchor| anchor.trim().is_empty()) {
+        return Err(McpError::InvalidArgument(format!(
+            "anchors must be at most {REVIEW_MAX_ANCHORS} non-empty strings"
+        )));
+    }
+    Ok((code_kind, anchors, silent_false_pass.unwrap_or(false)))
+}
 
 pub(in crate::mcp::tools) async fn dispatch_review_submit(
     daemon: &AkortDaemon,
@@ -51,14 +84,16 @@ pub(in crate::mcp::tools) async fn dispatch_review_submit(
                                 .into(),
                         ));
                     }
+                    let (code_kind, anchors, silent_false_pass) =
+                        parse_triage_fields(item.code_kind, item.anchors, item.silent_false_pass)?;
                     Ok(v1::FindingInput {
                         severity: Some(severity as i32),
                         summary: item.summary,
                         affected_node_id: item.affected_node_id,
                         evidence_ref: item.evidence_ref.map(JsonRef::into_proto),
-                        anchors: vec![],
-                        code_kind: None,
-                        silent_false_pass: false,
+                        anchors,
+                        code_kind,
+                        silent_false_pass,
                     })
                 })
                 .collect::<Result<Vec<_>, McpError>>()?
@@ -79,14 +114,16 @@ pub(in crate::mcp::tools) async fn dispatch_review_submit(
                             "follow_up requires non-empty summary and affected_node_id".into(),
                         ));
                     }
+                    let (code_kind, anchors, silent_false_pass) =
+                        parse_triage_fields(item.code_kind, item.anchors, item.silent_false_pass)?;
                     Ok(v1::FollowUp {
                         kind: Some(kind as i32),
                         summary: item.summary,
                         affected_node_id: item.affected_node_id,
                         evidence_ref: item.evidence_ref.map(JsonRef::into_proto),
-                        anchors: vec![],
-                        code_kind: None,
-                        silent_false_pass: false,
+                        anchors,
+                        code_kind,
+                        silent_false_pass,
                     })
                 })
                 .collect::<Result<Vec<_>, McpError>>()?
@@ -113,4 +150,36 @@ pub(in crate::mcp::tools) async fn dispatch_review_submit(
         )
         .await?;
     Ok(receipt_to_json(&receipt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triage_fields_decode_and_reject_bad_input() {
+        let (kind, anchors, silent) = parse_triage_fields(
+            Some("local_cache_sidecar".into()),
+            Some(vec!["a.rs:1".into()]),
+            Some(true),
+        )
+        .expect("valid");
+        assert_eq!(kind, Some(v1::CodeKind::LocalCacheSidecar as i32));
+        assert_eq!(anchors, ["a.rs:1"]);
+        assert!(silent);
+        assert_eq!(
+            parse_triage_fields(None, None, None).expect("defaults"),
+            (None, vec![], false)
+        );
+        for bad in [
+            parse_triage_fields(Some("prod".into()), None, None),
+            parse_triage_fields(None, Some(vec!["x".into(); REVIEW_MAX_ANCHORS + 1]), None),
+            parse_triage_fields(None, Some(vec![" ".into()]), None),
+        ] {
+            assert!(matches!(bad, Err(McpError::InvalidArgument(_))));
+        }
+        assert!(
+            parse_triage_fields(None, Some(vec!["x".into(); REVIEW_MAX_ANCHORS]), None).is_ok()
+        );
+    }
 }

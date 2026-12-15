@@ -14,7 +14,9 @@ use crate::error::{DaemonError, unsupported};
 use crate::paging::ReadCut;
 use crate::state::DaemonState;
 use crate::storage::{self, CommandEnvelope, Decision, OpenOptions, Store, Tx};
-use crate::{fixture, harness, mission, plan_engine, process, remote, scheduler, staging};
+use crate::{
+    docs, fixture, harness, maintenance, mission, plan_engine, process, remote, scheduler, staging,
+};
 
 pub const SESSION_TOKEN_FILE: &str = "session.token";
 pub const LOCK_FILE: &str = "akortd.lock";
@@ -38,6 +40,8 @@ pub struct DaemonConfig {
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     pub allow_insecure_plaintext_remote: bool,
     pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
+    pub verify: plan_engine::verify::VerifyConfig,
+    pub maintenance_interval: std::time::Duration,
 }
 
 impl DaemonConfig {
@@ -57,6 +61,8 @@ impl DaemonConfig {
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: false,
             agent_runner: None,
+            verify: plan_engine::verify::VerifyConfig::default(),
+            maintenance_interval: maintenance::DEFAULT_MAINTENANCE_INTERVAL,
         }
     }
 
@@ -357,17 +363,17 @@ commands! {
         allow_thread_fallback: true,
     };
     AnswerRequestRequest => mission::answer_request;
-    UpdateStageRequest => not_served, auth |r, _id| CommandAction::UpdateStage {
+    UpdateStageRequest => mission::control::update_stage, auth |r, _id| CommandAction::UpdateStage {
         check_id: r.check_id.clone(),
         waive: r.waive_reason.as_deref().is_some_and(|reason| !reason.trim().is_empty()),
         evidence_ref: r.evidence_ref.clone(),
     };
     UpdateTodoRequest => mission::update_todo, auth |r, _id| CommandAction::UpdateTodo { todo_id: r.todo_id.clone() };
-    AskParentRequest => not_served, auth |r, _id| CommandAction::AskParent {
+    AskParentRequest => mission::control::ask_parent, auth |r, _id| CommandAction::AskParent {
         context_ref: r.context_ref.clone(),
     };
-    EscalateRequest => not_served, auth |_r, _id| CommandAction::Escalate;
-    SetPermissionsRequest => not_served;
+    EscalateRequest => mission::control::escalate, auth |_r, _id| CommandAction::Escalate;
+    SetPermissionsRequest => mission::control::set_permissions, auth |_r, _id| CommandAction::SetPermissions;
 
     SpawnRequest => scheduler::spawn, auth |r, _id| CommandAction::Spawn {
         parent_id: r.parent_id.clone(),
@@ -401,11 +407,20 @@ commands! {
         action: r.action,
     };
     KillProcessRequest => process::kill_process;
+    OpenWaveRequest => mission::waves::open_wave, auth |r, _id| CommandAction::OpenWave {
+        parent_id: r.parent_id.clone(),
+    };
+    SealWaveRequest => mission::waves::seal_wave, auth |r, _id| CommandAction::SealWave {
+        wave_id: r.wave_id.clone(),
+    };
+    NotifyWatcherParentRequest => mission::watchers::notify_watcher_parent, auth |r, _id| CommandAction::NotifyWatcherParent {
+        watcher_id: r.watcher_id.clone(),
+    };
 
     EditNodeRequest => plan_engine::edit_node, auth |r, _id| CommandAction::PlanEdit {
         patch_ref: r.patch_ref.clone(),
     };
-    ReviewDeltaRequest => not_served, auth |_r, _id| CommandAction::ReviewDelta;
+    ReviewDeltaRequest => plan_engine::review_gates::review_delta, auth |_r, _id| CommandAction::ReviewDelta;
     RunReadyRequest => plan_engine::run_ready, auth |r, _id| CommandAction::RunReady {
         selection_ref: r.selection_ref.clone(),
     };
@@ -413,7 +428,7 @@ commands! {
     ReleaseFilesRequest => plan_engine::release_files, auth |r, _id| CommandAction::ReleaseFiles {
         grant_id: r.grant_ref.as_ref().map(|g| g.id.clone()),
     };
-    PublishContractRequest => not_served, auth |r, _id| CommandAction::PublishContract {
+    PublishContractRequest => plan_engine::contracts::publish_contract, auth |r, _id| CommandAction::PublishContract {
         signature_ref: r.signature_ref.clone(),
     };
     PlanVerifyLaneRequest => plan_engine::plan_verify_lane, auth |_r, _id| CommandAction::PlanVerifyLane;
@@ -440,6 +455,12 @@ commands! {
         selection: r.selection.clone(),
         selection_ref: r.selection_ref.clone(),
     };
+    UpdateScopeRequest => plan_engine::scope::update_scope, auth |_r, _id| CommandAction::UpdateScope;
+
+    DocsUpsertRequest => docs::upsert, auth |_r, _id| CommandAction::DocsWrite;
+    DocsMarkVerifiedRequest => docs::mark_verified, auth |_r, _id| CommandAction::DocsWrite;
+    DocsRebuildIndexRequest => docs::rebuild_index, auth |_r, _id| CommandAction::DocsWrite;
+    SetProjectRepoRequest => docs::set_project_repo, auth |_r, _id| CommandAction::OwnerOnly("SetProjectRepoRequest");
 
     LinkPrRequest => plan_engine::link_pr;
     UnlinkPrRequest => not_served;
@@ -484,6 +505,7 @@ commands! {
         waiter_id: r.waiter_id.clone(),
     };
     ForceReleaseRequest => process::force_release;
+    DeclareResourceRequest => process::declare_resource, auth |_r, _id| CommandAction::DeclareResource;
 }
 
 impl Command for v1::SetAccountStatusRequest {
@@ -1068,6 +1090,17 @@ impl AkortDaemon {
         let state = self.store.state.read();
         authz::authorize_read(&state, &viewer, &scope)?;
         Ok(read(&state, &viewer))
+    }
+
+    /// Authorizes `scope` against the projection, then runs `read` on the ledger reader.
+    pub async fn read_sql_authorized<R: Send + 'static>(
+        &self,
+        actor: &Actor,
+        scope: ReadScope,
+        read: impl FnOnce(&rusqlite::Connection) -> Result<R, DaemonError> + Send + 'static,
+    ) -> Result<R, Status> {
+        self.read_authorized(actor, scope, |_| ()).await?;
+        self.query_ledger(read).await
     }
 
     pub async fn submit<C: Command>(

@@ -1115,6 +1115,9 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         },
     );
     tx.put(agent);
+    if let Some(w) = &request.wave_id {
+        crate::mission::waves::on_member_spawned(tx, w, &agent_id)?;
+    }
     let round = review_binding.as_ref().map_or(1, |binding| binding.round);
     if let Some(binding) = review_binding {
         bind_review_slot(tx, &agent_id, binding)?;
@@ -1897,6 +1900,7 @@ pub(crate) fn turn_boundary(
     {
         meta.turn_settled = true;
     }
+    crate::mission::control::on_turn_end(tx, agent_id)?;
     let pending_route = tx
         .internal()
         .agents

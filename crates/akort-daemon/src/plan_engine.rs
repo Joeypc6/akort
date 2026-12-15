@@ -35,7 +35,7 @@ use review_gates::{finding_state, prerequisite_blockers};
 pub(crate) use review_gates::{
     land_lane, mark_done, review_submit, triage_finding, update_finding,
 };
-pub(crate) use verify::{plan_verify_lane, record_verification};
+pub(crate) use verify::plan_verify_lane;
 
 pub const MAX_GRANT_PATHS: usize = 512;
 /// Cap on inline `CompactPlanRequest.selection`; larger selections go through a staged `selection_ref`.
@@ -153,6 +153,7 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
             node.exclusive_resource = (!patch.id.is_empty()).then_some(patch.id);
         }
         "worktree" => node.worktree_ref = Some(patch),
+        "review_round_override" => review_gates::apply_round_override(tx, &node_id, &patch)?,
         _ => return Err(unsupported()),
     }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
@@ -371,6 +372,7 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&node.id))
                 && node_launchable(tx.state(), &mission_id, node)
+                && contracts::required_outputs_blockers(tx.state(), tx.env, &node.id).is_empty()
         })
         .cloned()
         .collect();

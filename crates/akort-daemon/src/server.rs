@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use akort_proto::v1;
+use akort_proto::v1::docs_service_server::DocsService;
 use akort_proto::v1::environment_service_server::EnvironmentService;
 use akort_proto::v1::event_stream_service_server::EventStreamService;
 use akort_proto::v1::mission_service_server::MissionService;
@@ -308,6 +309,9 @@ service! {
         resume_tree(ResumeTreeRequest);
         set_watcher(SetWatcherRequest);
         kill_process(KillProcessRequest);
+        open_wave(OpenWaveRequest);
+        seal_wave(SealWaveRequest);
+        notify_watcher_parent(NotifyWatcherParentRequest);
     }
     lists {
         list_subtree(ListSubtreeRequest) -> ListSubtreeResponse |s, r, actor| (ReadScope::Subtree { root_id: r.root_id.clone() }) [format!("subtree:{}:{}:{}", r.root_id, r.min_depth, r.max_depth)] {
@@ -379,21 +383,6 @@ service! {
         };
     }
     custom {
-        async fn open_wave(&self, request: Request<v1::OpenWaveRequest>) -> Result<Response<v1::Receipt>, Status> {
-            let _ = self.authenticate(&request).await?;
-            Err(Status::unimplemented("OpenWave not yet implemented"))
-        }
-
-        async fn seal_wave(&self, request: Request<v1::SealWaveRequest>) -> Result<Response<v1::Receipt>, Status> {
-            let _ = self.authenticate(&request).await?;
-            Err(Status::unimplemented("SealWave not yet implemented"))
-        }
-
-        async fn notify_watcher_parent(&self, request: Request<v1::NotifyWatcherParentRequest>) -> Result<Response<v1::Receipt>, Status> {
-            let _ = self.authenticate(&request).await?;
-            Err(Status::unimplemented("NotifyWatcherParent not yet implemented"))
-        }
-
         async fn list_recovery_leads(&self, request: Request<v1::ListRecoveryLeadsRequest>) -> Result<Response<v1::ListRecoveryLeadsResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             let request = request.into_inner();
@@ -441,6 +430,7 @@ service! {
         land_lane(LandLaneRequest);
         retry_landing(RetryLandingRequest);
         compact_plan(CompactPlanRequest);
+        update_scope(UpdateScopeRequest);
     }
     lists {
         list_nodes(ListNodesRequest) -> ListNodesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [format!("nodes:{}", opt(&window_target(&r.window).mission_id))] {
@@ -544,23 +534,31 @@ service! {
         }
 
         async fn lane_inspect(&self, request: Request<v1::Target>) -> Result<Response<v1::LaneInspection>, Status> {
-            let _ = self.authenticate(&request).await?;
-            Err(Status::unimplemented("LaneInspect not yet implemented"))
+            let actor = self.authenticate(&request).await?;
+            let target = request.into_inner();
+            let scope = ReadScope::Plan { mission_id: target.mission_id.clone(), node_id: target.node_id.clone() };
+            self.daemon.read_authorized(&actor, scope, |_| ()).await?;
+            Err(crate::error::DaemonError::from(crate::error::unsupported()).into())
         }
 
         async fn get_scope(&self, request: Request<v1::Target>) -> Result<Response<v1::LeadScope>, Status> {
-            let _ = self.authenticate(&request).await?;
-            Err(Status::unimplemented("GetScope not yet implemented"))
-        }
-
-        async fn update_scope(&self, request: Request<v1::UpdateScopeRequest>) -> Result<Response<v1::Receipt>, Status> {
-            let _ = self.authenticate(&request).await?;
-            Err(Status::unimplemented("UpdateScope not yet implemented"))
+            let actor = self.authenticate(&request).await?;
+            let target = request.into_inner();
+            let scope = ReadScope::Scope { mission_id: target.mission_id.clone(), agent_id: target.entity_id.clone() };
+            self.daemon
+                .read_sql_authorized(&actor, scope, move |sql| plan_engine::scope::get_scope(sql, &target))
+                .await
+                .map(Response::new)
         }
 
         async fn check_scope_criteria(&self, request: Request<v1::Target>) -> Result<Response<v1::ScopeCriteriaReport>, Status> {
-            let _ = self.authenticate(&request).await?;
-            Err(Status::unimplemented("CheckScopeCriteria not yet implemented"))
+            let actor = self.authenticate(&request).await?;
+            let target = request.into_inner();
+            let scope = ReadScope::Scope { mission_id: target.mission_id.clone(), agent_id: target.entity_id.clone() };
+            self.daemon
+                .read_sql_authorized(&actor, scope, move |sql| plan_engine::scope::check_scope_criteria(sql, &target))
+                .await
+                .map(Response::new)
         }
     }
 }
@@ -675,8 +673,11 @@ service! {
     custom {
         async fn get_mission_roi_summary(&self, request: Request<v1::Target>) -> Result<Response<v1::MissionRoiSummary>, Status> {
             let actor = self.authenticate(&request).await?;
-            self.daemon.read_authorized(&actor, ReadScope::HostAdmin, |_| ()).await?;
-            Err(Status::unimplemented("GetMissionRoiSummary not yet implemented"))
+            let target = request.into_inner();
+            self.daemon
+                .read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::telemetry::roi_summary(sql, &target))
+                .await
+                .map(Response::new)
         }
     }
 }
@@ -697,6 +698,7 @@ service! {
         release_lease(ReleaseLeaseRequest);
         cancel_wait(CancelWaitRequest);
         force_release(ForceReleaseRequest);
+        declare_resource(DeclareResourceRequest);
     }
     lists {
         list_environments(ListEnvironmentsRequest) -> ListEnvironmentsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["environments".into()] all::<v1::Environment>(s);
@@ -723,11 +725,122 @@ service! {
         list_handoffs(ListHandoffsRequest) -> ListHandoffsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["handoffs".into()] all::<v1::Handoff>(s);
     }
     owned {}
-    custom {
-        async fn declare_resource(&self, request: Request<v1::DeclareResourceRequest>) -> Result<Response<v1::Receipt>, Status> {
-            let _ = self.authenticate(&request).await?;
-            Err(Status::unimplemented("DeclareResource not yet implemented"))
-        }
+    custom {}
+}
+
+#[tonic::async_trait]
+impl DocsService for AkortService {
+    async fn index(
+        &self,
+        request: Request<v1::DocsIndexRequest>,
+    ) -> Result<Response<v1::DocsIndexResponse>, Status> {
+        let actor = self.authenticate(&request).await?;
+        let request = request.into_inner();
+        let scope = ReadScope::Docs {
+            mission_id: window_target(&request.window).mission_id,
+        };
+        self.daemon
+            .read_sql_authorized(&actor, scope, move |sql| {
+                crate::docs::index::index(sql, &request)
+            })
+            .await
+            .map(Response::new)
+    }
+
+    async fn for_files(
+        &self,
+        request: Request<v1::DocsForFilesRequest>,
+    ) -> Result<Response<v1::DocsForFilesResponse>, Status> {
+        let actor = self.authenticate(&request).await?;
+        let request = request.into_inner();
+        let scope = ReadScope::Docs {
+            mission_id: request.target.as_ref().and_then(|t| t.mission_id.clone()),
+        };
+        self.daemon
+            .read_sql_authorized(&actor, scope, move |sql| {
+                crate::docs::index::for_files(sql, &request)
+            })
+            .await
+            .map(Response::new)
+    }
+
+    async fn search(
+        &self,
+        request: Request<v1::DocsSearchRequest>,
+    ) -> Result<Response<v1::DocsSearchResponse>, Status> {
+        let actor = self.authenticate(&request).await?;
+        let request = request.into_inner();
+        let scope = ReadScope::Docs {
+            mission_id: window_target(&request.window).mission_id,
+        };
+        self.daemon
+            .read_sql_authorized(&actor, scope, move |sql| {
+                crate::docs::index::search(sql, &request)
+            })
+            .await
+            .map(Response::new)
+    }
+
+    async fn read(
+        &self,
+        request: Request<v1::DocsReadRequest>,
+    ) -> Result<Response<v1::DocsReadResponse>, Status> {
+        let actor = self.authenticate(&request).await?;
+        let request = request.into_inner();
+        let scope = ReadScope::Docs {
+            mission_id: request.target.as_ref().and_then(|t| t.mission_id.clone()),
+        };
+        self.daemon
+            .read_sql_authorized(&actor, scope, move |sql| {
+                crate::docs::index::read(sql, &request)
+            })
+            .await
+            .map(Response::new)
+    }
+
+    async fn list_stale(
+        &self,
+        request: Request<v1::DocsListStaleRequest>,
+    ) -> Result<Response<v1::DocsListStaleResponse>, Status> {
+        let actor = self.authenticate(&request).await?;
+        let request = request.into_inner();
+        let scope = ReadScope::Docs {
+            mission_id: window_target(&request.window).mission_id,
+        };
+        self.daemon
+            .read_sql_authorized(&actor, scope, move |sql| {
+                crate::docs::index::list_stale(sql, &request)
+            })
+            .await
+            .map(Response::new)
+    }
+
+    async fn upsert(
+        &self,
+        request: Request<v1::DocsUpsertRequest>,
+    ) -> Result<Response<v1::Receipt>, Status> {
+        self.submit(request).await
+    }
+
+    async fn mark_verified(
+        &self,
+        request: Request<v1::DocsMarkVerifiedRequest>,
+    ) -> Result<Response<v1::Receipt>, Status> {
+        self.submit(request).await
+    }
+
+    async fn rebuild_index(
+        &self,
+        request: Request<v1::DocsRebuildIndexRequest>,
+    ) -> Result<Response<v1::Receipt>, Status> {
+        self.submit(request).await
+    }
+
+    async fn set_project_repo(
+        &self,
+        request: Request<v1::SetProjectRepoRequest>,
+    ) -> Result<Response<v1::Receipt>, Status> {
+        self.submit(request).await
     }
 }
 

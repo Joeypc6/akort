@@ -11,10 +11,12 @@ use crate::mcp::McpError;
 use crate::mcp::advisories::ADVISORY_MARKER_PREFIX;
 use crate::mcp::catalog::{McpTool, tool_access};
 use crate::mcp::tools::MCP_TOOL_PREFIX;
+use crate::mission::rotation;
 use crate::state::{DaemonState, ref_id};
 use crate::storage::read_events;
 use crate::stream::EventScope;
 
+const ROTATION_SEED_LABEL_PREFIX: &str = "rotation_seed:";
 pub const MAX_SECTION_BYTES: usize = 3_800;
 pub const HARD_SECTION_LIMIT_BYTES: usize = 4_000;
 pub const TARGET_DELTA_PREAMBLE_TOKENS: usize = 256;
@@ -894,6 +896,11 @@ fn classify_event(
                         "OwnerDecision",
                         &format!("approval {}: {}", a.request_id, a.summary),
                     )))
+                }
+                v1::transcript_item::Body::Marker(m)
+                    if m.label.starts_with(ROTATION_SEED_LABEL_PREFIX) =>
+                {
+                    Some(ClassifiedDelta::Critical(rotation::seed_line(state, item)?))
                 }
                 v1::transcript_item::Body::Marker(m)
                     if m.marker_id.starts_with(ADVISORY_MARKER_PREFIX) =>

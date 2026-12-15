@@ -39,6 +39,7 @@ pub use state::DaemonState;
 pub type Io<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
+    use v1::docs_service_server::DocsServiceServer;
     use v1::environment_service_server::EnvironmentServiceServer;
     use v1::event_stream_service_server::EventStreamServiceServer;
     use v1::mission_service_server::MissionServiceServer;
@@ -57,5 +58,6 @@ pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
         .add_service(RoutingServiceServer::from_arc(service.clone()))
         .add_service(EnvironmentServiceServer::from_arc(service.clone()))
         .add_service(SearchServiceServer::from_arc(service.clone()))
+        .add_service(DocsServiceServer::from_arc(service.clone()))
         .add_service(EventStreamServiceServer::from_arc(service))
 }

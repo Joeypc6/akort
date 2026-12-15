@@ -157,11 +157,11 @@ impl AkortDaemon {
     pub async fn record_verification(
         &self,
         lane_id: &str,
-        head_sha: &str,
+        attempt_id: &str,
         passed: bool,
     ) -> Result<(), Status> {
-        let (lane, head) = (lane_id.to_owned(), head_sha.to_owned());
-        self.host_call(move |tx| plan_engine::record_verification(tx, &lane, &head, passed))
+        let (lane, attempt) = (lane_id.to_owned(), attempt_id.to_owned());
+        self.host_call(move |tx| plan_engine::verify::settle_attempt(tx, &lane, &attempt, passed))
             .await
     }
 

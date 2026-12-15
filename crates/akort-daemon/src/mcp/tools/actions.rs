@@ -345,6 +345,11 @@ pub(super) async fn prepare_spawn(
         None,
         Some(&parent_id),
     );
+    let inherits_scope = matches!(
+        kind,
+        SpawnKind::Tool(McpTool::Implement | McpTool::Spec | McpTool::RequestReview)
+    );
+    let scope_parent = parent_id.clone();
     let mut request = spawn_request(
         kind,
         &role_key,
@@ -352,7 +357,15 @@ pub(super) async fn prepare_spawn(
         args,
         build_meta(request_id, actor, target, 0),
     )?;
-    let body = task_body(kind, args, &request)?;
+    let mut body = task_body(kind, args, &request)?;
+    if inherits_scope
+        && let Some(header) = daemon
+            .query_ledger(move |sql| plan_engine::scope::inheritance_header(sql, &scope_parent))
+            .await?
+    {
+        body.push_str("\n\n");
+        body.push_str(&header);
+    }
     if body.len() > crate::scheduler::MAX_SPAWN_TASK_TEXT {
         return Err(McpError::InvalidArgument(format!(
             "task exceeds {} bytes",

@@ -10,7 +10,7 @@ use tonic::Status;
 
 use super::{live_node, node_target};
 use crate::daemon::AkortDaemon;
-use crate::error::{Rejection, invalid, issue, not_found, unsupported};
+use crate::error::{Rejection, invalid, issue, not_found};
 use crate::storage::{Accepted, Decision, Tx};
 
 mod git;
@@ -51,12 +51,27 @@ pub fn spawn_verify_worker(
 
 /// Settles one verify attempt strictly by `attempt_id`; a stale tuple is `STALE_TURN`.
 pub fn settle_attempt(
-    _tx: &mut Tx,
-    _lane_id: &str,
-    _attempt_id: &str,
-    _passed: bool,
+    tx: &mut Tx,
+    lane_id: &str,
+    attempt_id: &str,
+    passed: bool,
 ) -> Result<(), Rejection> {
-    Err(unsupported())
+    // stub until C3: the attempt id is the `attestations` receipt ref id `<lane>@<head>`.
+    let meta = tx.internal().nodes.get_mut(lane_id).ok_or_else(not_found)?;
+    match &mut meta.attestation {
+        Some(attestation) if format!("{lane_id}@{}", attestation.head_sha) == attempt_id => {
+            attestation.passed = Some(passed);
+            let intent_key = format!("verify:{lane_id}:{}", attestation.head_sha);
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
+                    params![intent_key],
+                )
+                .map_err(|_| issue(IssueCode::Unsupported))?;
+            Ok(())
+        }
+        _ => Err(issue(IssueCode::StaleTurn)),
+    }
 }
 
 /// Boot/maintenance recovery: re-attach spooled manifests, drop stale orphans and snapshot worktrees.
@@ -96,26 +111,4 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
             1,
         )),
     ))
-}
-
-pub(crate) fn record_verification(
-    tx: &mut Tx,
-    lane_id: &str,
-    head_sha: &str,
-    passed: bool,
-) -> Result<(), crate::error::Rejection> {
-    let meta = tx.internal().nodes.get_mut(lane_id).ok_or_else(not_found)?;
-    match &mut meta.attestation {
-        Some(attestation) if attestation.head_sha == head_sha => {
-            attestation.passed = Some(passed);
-            tx.sql
-                .execute(
-                    "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
-                    params![format!("verify:{lane_id}:{head_sha}")],
-                )
-                .map_err(|_| issue(IssueCode::Unsupported))?;
-            Ok(())
-        }
-        _ => Err(issue(IssueCode::StaleTurn)),
-    }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use akort_proto::v1;
@@ -12,6 +12,7 @@ use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
 use crate::mcp::McpError;
+use crate::mission::rotation::ContextSink;
 use crate::state::DaemonState;
 
 pub const HIGH_CONTEXT_TOKENS: u64 = 150_000;
@@ -191,7 +192,8 @@ impl AgentCounters {
 #[derive(Default)]
 pub struct AdvisoryTracker {
     agents: Mutex<HashMap<String, AgentCounters>>,
-    telemetry: Option<Arc<dyn DirectWorkTelemetry>>,
+    telemetry: OnceLock<Arc<dyn DirectWorkTelemetry>>,
+    context_sink: OnceLock<Arc<dyn ContextSink>>,
 }
 
 impl AdvisoryTracker {
@@ -199,9 +201,18 @@ impl AdvisoryTracker {
         Self::default()
     }
 
-    pub fn with_telemetry(mut self, sink: Arc<dyn DirectWorkTelemetry>) -> Self {
-        self.telemetry = Some(sink);
+    pub fn with_telemetry(self, sink: Arc<dyn DirectWorkTelemetry>) -> Self {
+        self.set_direct_work_sink(sink);
         self
+    }
+
+    /// First sink wins; the gateway shares the tracker, so wiring happens once after the daemon exists.
+    pub fn set_direct_work_sink(&self, sink: Arc<dyn DirectWorkTelemetry>) {
+        let _ = self.telemetry.set(sink);
+    }
+
+    pub fn set_context_sink(&self, sink: Arc<dyn ContextSink>) {
+        let _ = self.context_sink.set(sink);
     }
 
     pub fn record_tool_call(&self, agent_id: &str, role: CanonicalRole) -> Option<AdvisoryTrigger> {
@@ -217,18 +228,24 @@ impl AdvisoryTracker {
         role: CanonicalRole,
         sample: UsageSample,
     ) -> Vec<AdvisoryTrigger> {
-        let mut agents = self.agents.lock();
-        let counters = agents.entry(agent_id.to_owned()).or_default();
-        counters.context_tokens = sample.context_tokens;
-        counters.input_tokens = counters.input_tokens.max(sample.cumulative_input_tokens);
-        counters.elapsed = counters.elapsed.max(sample.elapsed);
-        [
-            counters.high_context(role, agent_id),
-            counters.research(role, agent_id),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
+        let triggers = {
+            let mut agents = self.agents.lock();
+            let counters = agents.entry(agent_id.to_owned()).or_default();
+            counters.context_tokens = sample.context_tokens;
+            counters.input_tokens = counters.input_tokens.max(sample.cumulative_input_tokens);
+            counters.elapsed = counters.elapsed.max(sample.elapsed);
+            [
+                counters.high_context(role, agent_id),
+                counters.research(role, agent_id),
+            ]
+            .into_iter()
+            .flatten()
+            .collect()
+        };
+        if let Some(sink) = self.context_sink.get() {
+            sink.observe(agent_id, role, sample.context_tokens);
+        }
+        triggers
     }
 
     pub fn record_file_edit(
@@ -340,7 +357,7 @@ impl AdvisoryTracker {
                 agent_id: agent_id.to_owned(),
                 threshold,
             };
-            if let Some(sink) = &self.telemetry {
+            if let Some(sink) = self.telemetry.get() {
                 sink.lead_direct_work(&nudge);
             }
             counters.pending_nudges.push_back(nudge.clone());
@@ -508,6 +525,46 @@ mod tests {
         fn lead_direct_work(&self, nudge: &LeadDelegationNudge) {
             self.0.lock().push(nudge.threshold);
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingContextSink(Mutex<Vec<(String, CanonicalRole, u64)>>);
+
+    impl ContextSink for RecordingContextSink {
+        fn observe(&self, agent_id: &str, role: CanonicalRole, context_tokens: u64) {
+            self.0
+                .lock()
+                .push((agent_id.to_owned(), role, context_tokens));
+        }
+    }
+
+    #[test]
+    fn record_usage_reports_context_tokens_to_the_late_bound_sink() {
+        let tracker = AdvisoryTracker::new();
+        let sample = |context_tokens| UsageSample {
+            context_tokens,
+            ..Default::default()
+        };
+        tracker.record_usage("lead", CanonicalRole::Lead, sample(10));
+        let sink = Arc::new(RecordingContextSink::default());
+        tracker.set_context_sink(sink.clone());
+        tracker.set_context_sink(Arc::new(RecordingContextSink::default()));
+        tracker.record_usage("lead", CanonicalRole::Lead, sample(250_000));
+        assert_eq!(
+            *sink.0.lock(),
+            [("lead".to_owned(), CanonicalRole::Lead, 250_000)]
+        );
+    }
+
+    #[test]
+    fn direct_work_sink_can_be_set_after_construction() {
+        let sink = Arc::new(RecordingSink::default());
+        let tracker = AdvisoryTracker::new();
+        tracker.set_direct_work_sink(sink.clone());
+        for path in ["a.rs", "b.rs", "c.rs"] {
+            tracker.record_file_edit("lead", CanonicalRole::Lead, path, 1);
+        }
+        assert_eq!(*sink.0.lock(), [DirectWorkThreshold::FileEdits]);
     }
 
     #[test]

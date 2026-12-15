@@ -3,6 +3,8 @@
 use super::*;
 use crate::mcp::catalog::{Access, DELEGATE_CUSTOM_TOOL_NAME, McpTool, SLICE_CAP_MAX_FILES};
 
+pub(super) const REVIEW_MAX_ANCHORS: usize = 8;
+
 pub(super) fn ref_schema() -> Value {
     json!({
         "type": "object",
@@ -111,7 +113,7 @@ const AGENT_FULL: &[&str] = &[
     "pause_tree",
     "resume_tree",
 ];
-const SUBTREE: &[&str] = &["subtree", "ancestors"];
+const SUBTREE: &[&str] = &["subtree", "ancestors", "list_waves"];
 const WATCHER: &[&str] = &["enable", "disable", "remove"];
 const FILE_GRANT: &[&str] = &["grant", "release"];
 const CONTRACT_READ: &[&str] = &["list"];
@@ -346,7 +348,10 @@ fn review_submit() -> Value {
                     severity_key: severities,
                     "summary": string(),
                     "affected_node_id": string(),
-                    "evidence_ref": ref_schema()
+                    "evidence_ref": ref_schema(),
+                    "code_kind": choice(&["production", "test_harness", "tooling", "local_cache_sidecar"]),
+                    "anchors": { "type": "array", "maxItems": REVIEW_MAX_ANCHORS, "items": string() },
+                    "silent_false_pass": { "type": "boolean" }
                 }
             }
         })

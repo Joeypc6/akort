@@ -448,6 +448,7 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
         .await
         .expect("verify lane");
     assert_accepted(&verify);
+    let attempt_id = verify.result.as_ref().expect("attestation ref").id.clone();
 
     let pending_blocked = daemon
         .submit(
@@ -464,7 +465,7 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
     assert_rejected(&pending_blocked, IssueCode::GateBlocked);
 
     daemon
-        .record_verification("stage-a", "abc1234", false)
+        .record_verification("stage-a", &attempt_id, false)
         .await
         .expect("record failed verify");
     let failed_blocked = daemon
@@ -482,7 +483,7 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
     assert_rejected(&failed_blocked, IssueCode::GateBlocked);
 
     daemon
-        .record_verification("stage-a", "abc1234", true)
+        .record_verification("stage-a", &attempt_id, true)
         .await
         .expect("record passed verify");
 

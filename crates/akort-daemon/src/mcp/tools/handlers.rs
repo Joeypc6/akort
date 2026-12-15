@@ -89,7 +89,11 @@ const AGENT_CONTROL_ACTIONS: &[ActionSpec] = &[
     write_action("resume_tree"),
     full_action("stop_all"),
 ];
-const SUBTREE_ACTIONS: &[ActionSpec] = &[read_action("subtree"), read_action("ancestors")];
+const SUBTREE_ACTIONS: &[ActionSpec] = &[
+    read_action("subtree"),
+    read_action("ancestors"),
+    read_action("list_waves"),
+];
 const FILE_GRANT_ACTIONS: &[ActionSpec] = &[write_action("grant"), write_action("release")];
 const CONTRACT_ACTIONS: &[ActionSpec] = &[read_action("list"), write_action("publish")];
 const LEASE_ACTIONS: &[ActionSpec] = &[

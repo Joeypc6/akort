@@ -863,6 +863,9 @@ struct BlockingFindingInput {
     summary: String,
     affected_node_id: String,
     evidence_ref: Option<JsonRef>,
+    code_kind: Option<String>,
+    anchors: Option<Vec<String>>,
+    silent_false_pass: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -872,6 +875,9 @@ struct FollowUpInput {
     summary: String,
     affected_node_id: String,
     evidence_ref: Option<JsonRef>,
+    code_kind: Option<String>,
+    anchors: Option<Vec<String>>,
+    silent_false_pass: Option<bool>,
 }
 
 fn parse_stage_manifest(raw: &Value) -> Result<Vec<v1::StageManifestEntry>, McpError> {
