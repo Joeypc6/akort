@@ -1,9 +1,9 @@
 //! Process-effects worker: sole consumer of `lease_revocation` and `kill_process`, woken by `process_effects_notify`.
-//! Guarantee: a fence auto-releases only when its roster is one local process, observed alive as neither a group leader
-//! nor a parent, whose own pid is now proven gone (no task holds it, or it names another start identity). Zombies,
-//! groups, children, several identities and unreadable state are unproven: the fence stays REVOKING until the Owner's
-//! `ForceRelease{confirm_quiesced}`. Live identities get a best-effort pidfd SIGKILL, written ahead to the roster and
-//! never feeding a release. Group quiescence is deferred to the cgroup v2 post-merge hook H7.
+//! It only observes rosters and best-effort SIGKILLs live identities through pidfds, written ahead; it never releases a
+//! lease or promotes waiters. A fence whose local identities are all proven gone parks in REVOKING, and the only release
+//! is the Owner's `ForceRelease{confirm_quiesced}` at the current fence over a complete, current observation.
+//! Automatic release, group quiescence and same-tick/cross-boot PID-alias SIGKILL safety are deferred to cgroup v2 /
+//! launch-handle hook H7: without them no `/proc` observation rules out a fork race.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,25 +74,21 @@ pub enum Phase {
     Unknown(u64),
 }
 
-/// What the live observations said about the identity's process tree; only `Single` can auto-release.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Shape {
-    #[default]
-    Unobserved,
-    Single,
-    /// Ever seen leading a group, with children, or with an unreadable tree.
-    Grouped,
+/// Provenance of a member's phase: the holder-lane owner, lease fence and attempt it was observed under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Observed {
+    pub owner: String,
+    pub fence: u64,
+    pub attempt: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub identity: Identity,
     pub phase: Phase,
+    /// Written in the same persist as `phase`; reset with it when the observation is discarded.
     #[serde(default)]
-    pub shape: Shape,
-    /// Holder-lane owner the latest complete observation of this identity ran under.
-    #[serde(default)]
-    pub owner: String,
+    pub observed: Option<Observed>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,8 +107,7 @@ impl Roster {
         self.0.push(Member {
             identity,
             phase: Phase::Bound,
-            shape: Shape::Unobserved,
-            owner: String::new(),
+            observed: None,
         });
         true
     }
@@ -126,32 +121,18 @@ impl Roster {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// A local identity is not proven gone, or an identity could not be bound.
-    Unproven,
-    /// One local `Single` identity, proven gone: the worker may release.
-    Released,
-    /// Every local identity is gone, but the roster is not a single verified process: Owner attests (D-11).
-    AwaitsOwner,
-}
-
-/// The one predicate for worker settle and Owner confirm.
-pub fn verdict(fence: &Fence, env: &str) -> Verdict {
-    let local: Vec<&Member> = fence
+fn local<'a>(fence: &'a Fence, env: &'a str) -> impl Iterator<Item = &'a Member> {
+    fence
         .roster
         .0
         .iter()
-        .filter(|member| member.identity.environment_id == env)
-        .collect();
-    let gone = |member: &&Member| matches!(member.phase, Phase::Exited(_));
-    if fence.overflow || !local.iter().all(gone) {
-        return Verdict::Unproven;
-    }
-    match local.as_slice() {
-        [only] if fence.roster.0.len() == 1 && only.shape == Shape::Single => Verdict::Released,
-        _ => Verdict::AwaitsOwner,
-    }
+        .filter(move |member| member.identity.environment_id == env)
+}
+
+/// Some local identity is not proven gone, so the attempt retries. Remote and unbound (overflow) identities are
+/// never observable here: they are the Owner's attestation (D-11), so they park rather than retry forever.
+pub fn unproven(fence: &Fence, env: &str) -> bool {
+    local(fence, env).any(|member| !matches!(member.phase, Phase::Exited(_)))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,6 +153,8 @@ pub struct Fence {
     pub holder_id: String,
     /// Holder-lane owner of the latest complete observation; a confirm against another owner is stale.
     pub holder_owner: String,
+    /// The roster is one complete observation; a legacy singleton is not until a conclude re-observes it.
+    pub complete: bool,
     pub attempt: u64,
     /// A retry waiting for the backoff timer (a fresh or re-armed attempt runs on notification).
     #[serde(default)]
@@ -300,6 +283,7 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
         fence: wire.fence,
         holder_id: wire.holder_id,
         holder_owner: wire.holder_owner,
+        complete: wire.complete,
         attempt: wire.attempt,
         backoff: wire.backoff,
         overflow: wire.overflow,
@@ -325,6 +309,7 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
             let process_ref = wire.holder_process_ref.as_deref().unwrap_or_default();
             let env_id = &wire.holder_environment_id;
             bound &= fence.roster.bind(identity(process_ref, env_id, pid, start));
+            fence.complete = false;
         } else {
             fence.roster.bind(identity(target_id, env, pid, start));
             match wire.origin {
@@ -361,6 +346,9 @@ struct Wire {
     fence: u64,
     holder_id: String,
     holder_owner: String,
+    /// Absent from rosters written before the flag; only the legacy singleton branch clears it.
+    #[serde(default = "complete_by_default")]
+    complete: bool,
     attempt: u64,
     backoff: bool,
     overflow: bool,
@@ -372,6 +360,10 @@ struct Wire {
     start_identity: Option<String>,
     origin: Option<LegacyOrigin>,
     known_members: Vec<(u32, String)>,
+}
+
+fn complete_by_default() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -710,6 +702,11 @@ async fn run(
         observed_owner = owner;
     }
     let attempt = fence.attempt;
+    let stamp = Observed {
+        owner: observed_owner.clone(),
+        fence: fence.fence,
+        attempt,
+    };
     let mut alive = Vec::new();
     for member in &mut fence.roster.0 {
         let id = &member.identity;
@@ -718,19 +715,13 @@ async fn run(
         }
         member.phase = match host.inspect(id.pid, &id.start_identity) {
             Liveness::Alive => {
-                let single = host
-                    .topology(id.pid, &id.start_identity)
-                    .is_some_and(|tree| !tree.leads_group && !tree.has_children);
-                member.shape = match member.shape {
-                    Shape::Unobserved | Shape::Single if single => Shape::Single,
-                    _ => Shape::Grouped,
-                };
                 alive.push((id.pid, id.start_identity.clone()));
                 Phase::Alive(attempt)
             }
             Liveness::Exited | Liveness::Reused => Phase::Exited(attempt),
             Liveness::Unknown => Phase::Unknown(attempt),
         };
+        member.observed = Some(stamp.clone());
     }
     if !alive.is_empty() {
         let (ahead, ahead_key) = (fence.clone(), key.clone());
@@ -756,7 +747,8 @@ async fn run(
     .await
 }
 
-/// Records the attempt's observation and acts on its verdict.
+/// Records the attempt's observation. An unproven one retries; otherwise a kill retires and a lease fence parks,
+/// releasing nothing.
 fn conclude(
     tx: &mut Tx,
     key: &str,
@@ -772,37 +764,33 @@ fn conclude(
         fence.overflow |= !fence
             .roster
             .bind_registered(&holder_processes(tx.state(), &fence.holder_id));
-        let owner = holder_owner(tx.state(), &fence.holder_id);
-        if owner != observed_owner {
-            // Observed under another owner: incomplete for this one, so nothing is stamped and it re-observes.
+        if holder_owner(tx.state(), &fence.holder_id) != observed_owner {
+            // Observed under another owner: discard every phase and re-observe under this one.
+            for member in &mut fence.roster.0 {
+                member.phase = Phase::Bound;
+                member.observed = None;
+            }
             return requeue(tx, key, fence, false);
         }
-        fence.holder_owner = owner;
+        observed_owner.clone_into(&mut fence.holder_owner);
     }
-    for member in &mut fence.roster.0 {
-        member.owner.clone_from(&fence.holder_owner);
+    fence.complete = true;
+    if unproven(&fence, env) {
+        return requeue(tx, key, fence, true);
     }
-    let (target_kind, target_id) = fence.target();
-    match verdict(&fence, env) {
-        Verdict::Unproven => requeue(tx, key, fence, true),
-        Verdict::AwaitsOwner if fence.is_lease() => {
-            persist(tx, key, &fence)?;
-            // The claimed ledger row awaits ForceRelease{confirm_quiesced}.
-            set_state(tx, key, "done")?;
-            Ok(false)
-        }
-        Verdict::Released | Verdict::AwaitsOwner => {
-            persist(tx, key, &fence)?;
-            if fence.is_lease() {
-                settle_revocation(tx, &fence.lease_id, fence.fence)?;
-            }
-            settle_effect(tx, key, target_kind, &target_id, "quiescent")?;
-            Ok(false)
-        }
+    persist(tx, key, &fence)?;
+    if fence.is_lease() {
+        // Parked: the claimed ledger row awaits the Owner's ForceRelease{confirm_quiesced} (hook H7 automates it).
+        set_state(tx, key, "done")?;
+    } else {
+        let (target_kind, target_id) = fence.target();
+        settle_effect(tx, key, target_kind, &target_id, "quiescent")?;
     }
+    Ok(false)
 }
 
-/// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node.
+/// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node; reached only from the
+/// Owner's confirm.
 pub fn settle_revocation(tx: &mut Tx, lease_id: &str, fence: u64) -> Result<(), Rejection> {
     let lease = fenced_lease(tx, lease_id, fence)?;
     if !is_revoking(&lease) {
@@ -854,7 +842,8 @@ fn latest(attempts: &[Attempt]) -> Option<&Attempt> {
 }
 
 /// Owner attestation (D-11): the latest attempt must be a complete observation under the current holder lane owner,
-/// every identity in it and every current registration must be proven gone, and `verdict` must not be `Unproven`.
+/// and every local identity in it, current registrations included, must be proven gone by that very observation
+/// (owner, fence and attempt). Remote and unbound identities are what the Owner attests.
 pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rejection> {
     if !is_revoking(lease) {
         return Err(issue(IssueCode::GateBlocked));
@@ -864,15 +853,22 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rej
     let latest = latest(&attempts).ok_or_else(|| issue(IssueCode::GateBlocked))?;
     let owner = holder_owner(tx.state(), &lease.holder_id);
     let mut fence = latest.fence.clone();
-    let observed_by_owner =
-        fence.holder_owner == owner && fence.roster.0.iter().all(|member| member.owner == owner);
-    if fence.holder_id != lease.holder_id || !observed_by_owner {
+    if fence.holder_id != lease.holder_id || fence.holder_owner != owner || !fence.complete {
         return Err(issue(IssueCode::GateBlocked));
     }
-    fence.overflow |= !fence
+    // A registration the roster could not bind is unobservable here, like a remote one.
+    fence
         .roster
         .bind_registered(&holder_processes(tx.state(), &lease.holder_id));
-    if verdict(&fence, tx.env) == Verdict::Unproven {
+    let current = Observed {
+        owner,
+        fence: lease.fence,
+        attempt: fence.attempt,
+    };
+    let proven = |member: &Member| {
+        matches!(member.phase, Phase::Exited(_)) && member.observed.as_ref() == Some(&current)
+    };
+    if !local(&fence, tx.env).all(proven) {
         return Err(issue(IssueCode::GateBlocked));
     }
     settle_revocation(tx, &lease_id, lease.fence)?;
@@ -947,12 +943,11 @@ mod tests {
         }
     }
 
-    fn member(identity: Identity, phase: Phase, shape: Shape) -> Member {
+    fn member(identity: Identity, phase: Phase) -> Member {
         Member {
             identity,
             phase,
-            shape,
-            owner: String::new(),
+            observed: None,
         }
     }
 
@@ -964,31 +959,20 @@ mod tests {
     }
 
     #[test]
-    fn only_one_single_process_proven_gone_releases() {
-        let gone = |shape| member(id("p", 1, 1), Phase::Exited(1), shape);
-        assert_eq!(
-            verdict(&fence(vec![gone(Shape::Single)]), ENV),
-            Verdict::Released
-        );
-        for shape in [Shape::Grouped, Shape::Unobserved] {
-            assert_eq!(
-                verdict(&fence(vec![gone(shape)]), ENV),
-                Verdict::AwaitsOwner
-            );
-        }
-        let two = fence(vec![
-            gone(Shape::Single),
-            member(id("p", 2, 2), Phase::Exited(1), Shape::Single),
-        ]);
-        assert_eq!(verdict(&two, ENV), Verdict::AwaitsOwner);
+    fn only_a_local_identity_not_proven_gone_retries() {
+        let gone = member(id("p", 1, 1), Phase::Exited(1));
+        assert!(!unproven(&fence(vec![gone.clone()]), ENV));
         for phase in [Phase::Bound, Phase::Alive(1), Phase::Unknown(1)] {
-            let unproven = fence(vec![member(id("p", 1, 1), phase, Shape::Single)]);
-            assert_eq!(verdict(&unproven, ENV), Verdict::Unproven);
+            let local = fence(vec![gone.clone(), member(id("p", 2, 2), phase)]);
+            assert!(unproven(&local, ENV), "{phase:?}");
+            let mut remote = member(id("p", 2, 2), phase);
+            remote.identity.environment_id = "env-studio".into();
+            assert!(!unproven(&fence(vec![gone.clone(), remote]), ENV));
         }
-        let mut overflow = fence(vec![gone(Shape::Single)]);
+        let mut overflow = fence(vec![gone]);
         overflow.overflow = true;
-        assert_eq!(verdict(&overflow, ENV), Verdict::Unproven);
-        assert_eq!(verdict(&fence(Vec::new()), ENV), Verdict::AwaitsOwner);
+        assert!(!unproven(&overflow, ENV), "overflow parks for the Owner");
+        assert!(!unproven(&fence(Vec::new()), ENV));
     }
 
     #[test]
@@ -1023,7 +1007,7 @@ mod tests {
 
     #[test]
     fn legacy_payloads_decode_through_one_adapter() {
-        let bound = |identity| member(identity, Phase::Bound, Shape::Unobserved);
+        let bound = |identity| member(identity, Phase::Bound);
         let binary = decode(
             KIND_KILL_PROCESS,
             "kill:proc-a:procfs:120",
@@ -1057,7 +1041,7 @@ mod tests {
 
         let r2 = br#"{"lease_id":"l","fence":4,"attempt":9,"holder_id":"h","processes":[{"process_ref":"p","environment_id":"env-local","pid":7,"start_identity":"procfs:70","known_members":[[8,"procfs:80"]]}]}"#;
         let r2 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r2).expect("r2 revocation");
-        assert_eq!((r2.fence, r2.attempt), (4, 9));
+        assert_eq!((r2.fence, r2.attempt, r2.complete), (4, 9, true));
         assert_eq!(
             r2.roster.0,
             vec![bound(id("p", 7, 70)), bound(id("p", 8, 80))]
@@ -1065,8 +1049,10 @@ mod tests {
         let r1 = br#"{"lease_id":"l","fence":4,"attempt":0,"holder_id":"h","holder_environment_id":"env-local","holder_process_ref":"p","pid":7,"start_identity":"procfs:70"}"#;
         let r1 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r1).expect("r1 revocation");
         assert_eq!(r1.roster.0, vec![bound(id("p", 7, 70))]);
+        assert!(!r1.complete, "a legacy singleton must be re-observed");
         let r3 = br#"{"lease_id":"l","fence":4,"attempt":3,"holder_id":"h","holder_owner":"o","roster":[{"identity":{"process_ref":"p","environment_id":"env-local","pid":7,"start_identity":"procfs:70","pgid":7},"phase":{"Quiescent":2}}]}"#;
         let r3 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r3).expect("r3 roster");
+        assert!(r3.complete && r3.roster.0[0].observed.is_none());
         assert_eq!(
             r3.roster.0[0].phase,
             Phase::Unknown(2),
@@ -1078,6 +1064,7 @@ mod tests {
             fence: 4,
             attempt: 10,
             backoff: true,
+            complete: true,
             roster: r2.roster.clone(),
             ..Fence::default()
         };

@@ -7,7 +7,7 @@ use akort_daemon::fixture::ids;
 use akort_daemon::process::revocation::{
     DrainReport, ProcessSignaler, drain_process_effects, spawn_process_effects_worker,
 };
-use akort_daemon::process::{Liveness, ProcessHost, SignalOutcome, Topology, require_phase_lease};
+use akort_daemon::process::{Liveness, ProcessHost, SignalOutcome, require_phase_lease};
 use akort_daemon::v1;
 use akort_daemon::v1::IssueCode;
 
@@ -18,7 +18,6 @@ const RIG: &str = "rig";
 #[derive(Clone)]
 struct Entry {
     identity: String,
-    pgid: u32,
     unknown: bool,
 }
 
@@ -44,14 +43,10 @@ struct Table {
     wake: Option<tokio::sync::mpsc::UnboundedSender<u32>>,
 }
 
-/// A process that is not its group's leader: the only shape that can auto-release.
-const NOT_A_LEADER: u32 = 1;
-
 impl Table {
-    fn spawn(&self, pid: u32, start: u64, pgid: u32) {
+    fn spawn(&self, pid: u32, start: u64) {
         let entry = Entry {
             identity: format!("procfs:{start}"),
-            pgid,
             unknown: false,
         };
         self.procs.lock().unwrap().insert(pid, entry);
@@ -95,17 +90,6 @@ impl ProcessHost for Table {
             Some(entry) if entry.identity == start_identity => Liveness::Alive,
             Some(_) => Liveness::Reused,
         }
-    }
-
-    fn topology(&self, pid: u32, start_identity: &str) -> Option<Topology> {
-        let procs = self.procs.lock().unwrap();
-        let entry = procs
-            .get(&pid)
-            .filter(|entry| entry.identity == start_identity)?;
-        Some(Topology {
-            leads_group: entry.pgid == pid,
-            has_children: false,
-        })
     }
 }
 
@@ -379,6 +363,61 @@ fn roster(daemon: &AkortDaemon, key: &str) -> Vec<(u32, String)> {
         .collect()
 }
 
+fn payload(daemon: &AkortDaemon, key: &str) -> serde_json::Value {
+    let body: Vec<u8> = ledger_conn(daemon)
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .expect("intent");
+    serde_json::from_slice(&body).expect("payload")
+}
+
+fn set_payload(daemon: &AkortDaemon, key: &str, body: &serde_json::Value) {
+    rusqlite::Connection::open(daemon.database_path())
+        .expect("ledger")
+        .execute(
+            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
+            rusqlite::params![key, serde_json::to_vec(body).expect("encode")],
+        )
+        .expect("rewrite payload");
+}
+
+async fn add_lane(daemon: &AkortDaemon, id: &str, owner: &str) {
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "atlas-app",
+            v1::PlanNode {
+                id: id.into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                owner: owner.into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add lane");
+}
+
+async fn set_owner(daemon: &AkortDaemon, lane: &str, owner_id: &str) {
+    let edit = daemon
+        .submit(
+            &owner(),
+            v1::EditNodeRequest {
+                meta: meta(node(lane), node_revision(daemon, lane)),
+                patch_ref: Some(v1::Ref {
+                    kind: "owner".into(),
+                    id: owner_id.into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("edit owner");
+    assert_accepted(&edit);
+}
+
 fn insert_intent(daemon: &AkortDaemon, key: &str, kind: &str, target: (&str, &str), body: &[u8]) {
     rusqlite::Connection::open(daemon.database_path())
         .expect("ledger")
@@ -585,7 +624,7 @@ async fn every_lease_bound_process_must_quiesce_before_promotion() {
     let dir = TestDir::new("lease-all-processes");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
-    table.spawn(900_001, 10, 900_001);
+    table.spawn(900_001, 10);
     register(
         &daemon,
         "proc-old",
@@ -691,7 +730,7 @@ async fn only_the_owner_may_release_an_orphaned_fence() {
     .await;
     let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
     let table = Table::default();
-    table.spawn(900_701, 300, 900_700);
+    table.spawn(900_701, 300);
     drain(&daemon, &table, true).await;
 
     let device = akort_daemon::Actor::device("principal-owner", ids::DEVICE_PHONE);
@@ -754,8 +793,8 @@ async fn a_reused_pid_is_never_signalled() {
     let dir = TestDir::new("lease-reused");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
-    table.spawn(900_201, 999, 900_201);
-    table.spawn(900_202, 999, 900_202);
+    table.spawn(900_201, 999);
+    table.spawn(900_202, 999);
     register(
         &daemon,
         "proc-kill",
@@ -789,10 +828,8 @@ async fn a_reused_pid_is_never_signalled() {
         ledger(&daemon, "kill:proc-kill:900201:procfs:10"),
         Some(("settled".into(), Some("quiescent".into())))
     );
-    // Its pid is gone, but it was never seen alive to rule out a group: the Owner attests.
-    assert!(revoking(
-        &lease(&daemon, &lease_id).expect("unobserved shape")
-    ));
+    // Proven gone, yet the worker never releases: the Owner confirms.
+    assert!(revoking(&lease(&daemon, &lease_id).expect("parked")));
     assert_accepted(&force(&daemon, &lease_id, fence, true).await);
     assert_promoted(&daemon);
     shutdown(daemon);
@@ -803,7 +840,7 @@ async fn transient_kill_failures_stay_retryable_and_ack_the_real_result() {
     let dir = TestDir::new("lease-kill-retry");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
-    table.spawn(900_301, 30, 900_301);
+    table.spawn(900_301, 30);
     register(
         &daemon,
         "proc-k",
@@ -852,7 +889,7 @@ async fn unknown_local_liveness_stays_fenced_without_operator_escape() {
     let dir = TestDir::new("lease-unknown");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
-    table.spawn(900_003, 3, 900_003);
+    table.spawn(900_003, 3);
     table.mark_unknown(900_003);
     register(
         &daemon,
@@ -932,19 +969,7 @@ async fn no_local_process_waits_for_confirm_quiesced_at_current_fence() {
 async fn confirm_quiesced_rechecks_current_local_registrations() {
     let dir = TestDir::new("lease-confirm-recheck");
     let daemon = open_seeded(&dir, clock());
-    daemon
-        .plan_add_node(
-            ids::MISSION_LIVE,
-            "atlas-app",
-            v1::PlanNode {
-                id: "lane-rev".into(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                owner: "agent-rev-owner-a".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("add lane");
+    add_lane(&daemon, "lane-rev", "agent-rev-owner-a").await;
     register(
         &daemon,
         "proc-owner-b",
@@ -956,27 +981,13 @@ async fn confirm_quiesced_rechecks_current_local_registrations() {
     .await;
     let (lease_id, fence) = forced_rig(&daemon, "lane-rev").await;
     let table = Table::default();
-    table.spawn(900_401, 41, 900_401);
+    table.spawn(900_401, 41);
     drain(&daemon, &table, true).await;
     assert!(revoking(
         &lease(&daemon, &lease_id).expect("parked for the operator")
     ));
 
-    let edit = daemon
-        .submit(
-            &owner(),
-            v1::EditNodeRequest {
-                meta: meta(node("lane-rev"), node_revision(&daemon, "lane-rev")),
-                patch_ref: Some(v1::Ref {
-                    kind: "owner".into(),
-                    id: "agent-rev-owner-b".into(),
-                    ..Default::default()
-                }),
-            },
-        )
-        .await
-        .expect("edit owner");
-    assert_accepted(&edit);
+    set_owner(&daemon, "lane-rev", "agent-rev-owner-b").await;
     assert_rejected(
         &force(&daemon, &lease_id, fence, true).await,
         IssueCode::GateBlocked,
@@ -993,7 +1004,7 @@ async fn confirm_quiesced_rechecks_current_local_registrations() {
     assert_eq!(table.killed(), vec![900_401]);
     drain(&daemon, &table, true).await;
     assert!(revoking(
-        &lease(&daemon, &lease_id).expect("a group leader awaits the Owner")
+        &lease(&daemon, &lease_id).expect("proven gone awaits the Owner")
     ));
     assert_accepted(&force(&daemon, &lease_id, fence, true).await);
     assert!(lease(&daemon, &lease_id).is_none());
@@ -1005,19 +1016,7 @@ async fn confirm_quiesced_rechecks_current_local_registrations() {
 async fn each_retry_rebinds_processes_registered_to_the_current_owner() {
     let dir = TestDir::new("lease-rebind");
     let daemon = open_seeded(&dir, clock());
-    daemon
-        .plan_add_node(
-            ids::MISSION_LIVE,
-            "atlas-app",
-            v1::PlanNode {
-                id: "lane-rebind".into(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                owner: "agent-rev-owner-a".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("add lane");
+    add_lane(&daemon, "lane-rebind", "agent-rev-owner-a").await;
     register(
         &daemon,
         "proc-a",
@@ -1037,27 +1036,13 @@ async fn each_retry_rebinds_processes_registered_to_the_current_owner() {
     )
     .await;
     let table = Table::default();
-    table.spawn(900_601, 61, 900_601);
-    table.spawn(900_602, 62, 900_602);
+    table.spawn(900_601, 61);
+    table.spawn(900_602, 62);
     let (lease_id, fence) = forced_rig(&daemon, "lane-rebind").await;
     drain(&daemon, &table, false).await;
     assert_eq!(table.killed(), vec![900_601]);
 
-    let edit = daemon
-        .submit(
-            &owner(),
-            v1::EditNodeRequest {
-                meta: meta(node("lane-rebind"), node_revision(&daemon, "lane-rebind")),
-                patch_ref: Some(v1::Ref {
-                    kind: "owner".into(),
-                    id: "agent-rev-owner-b".into(),
-                    ..Default::default()
-                }),
-            },
-        )
-        .await
-        .expect("edit owner");
-    assert_accepted(&edit);
+    set_owner(&daemon, "lane-rebind", "agent-rev-owner-b").await;
     drain(&daemon, &table, true).await;
     drain(&daemon, &table, false).await;
     assert_eq!(
@@ -1148,8 +1133,8 @@ async fn kill_process_commit_wakes_the_worker_without_a_timer() {
         wake: Some(tx),
         ..Default::default()
     });
-    table.spawn(900_011, 11, 900_011);
-    table.spawn(900_012, 12, 900_012);
+    table.spawn(900_011, 11);
+    table.spawn(900_012, 12);
     let worker = spawn_process_effects_worker(daemon.clone(), table.clone(), table.clone());
     for (id, pid, start) in [("proc-wake-1", 900_011, 11), ("proc-wake-2", 900_012, 12)] {
         let receipt = kill_request(&daemon, id, start).await;
@@ -1299,8 +1284,8 @@ async fn a_replacement_pid_under_the_same_ref_is_bound_and_must_quiesce_before_s
     let dir = TestDir::new("lease-ref-relaunch");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
-    table.spawn(900_801, 81, 900_801);
-    table.spawn(900_802, 82, 900_802);
+    table.spawn(900_801, 81);
+    table.spawn(900_802, 82);
     register(
         &daemon,
         "proc-s",
@@ -1350,19 +1335,7 @@ async fn a_replacement_pid_under_the_same_ref_is_bound_and_must_quiesce_before_s
 async fn a_captured_unknown_blocks_confirm_after_reassignment_and_a_moved_lane_or_fence_rejects() {
     let dir = TestDir::new("lease-confirm-union");
     let daemon = open_seeded(&dir, clock());
-    daemon
-        .plan_add_node(
-            ids::MISSION_LIVE,
-            "atlas-app",
-            v1::PlanNode {
-                id: "lane-unk".into(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                owner: "agent-rev-owner-a".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("add lane");
+    add_lane(&daemon, "lane-unk", "agent-rev-owner-a").await;
     register(
         &daemon,
         "proc-u",
@@ -1373,26 +1346,12 @@ async fn a_captured_unknown_blocks_confirm_after_reassignment_and_a_moved_lane_o
     )
     .await;
     let table = Table::default();
-    table.spawn(900_901, 91, 900_901);
+    table.spawn(900_901, 91);
     table.mark_unknown(900_901);
     let (lease_id, fence) = forced_rig(&daemon, "lane-unk").await;
     assert_eq!(drain(&daemon, &table, true).await.retries_pending, 1);
 
-    let edit = daemon
-        .submit(
-            &owner(),
-            v1::EditNodeRequest {
-                meta: meta(node("lane-unk"), node_revision(&daemon, "lane-unk")),
-                patch_ref: Some(v1::Ref {
-                    kind: "owner".into(),
-                    id: "agent-rev-owner-b".into(),
-                    ..Default::default()
-                }),
-            },
-        )
-        .await
-        .expect("edit owner");
-    assert_accepted(&edit);
+    set_owner(&daemon, "lane-unk", "agent-rev-owner-b").await;
     assert_rejected(
         &force(&daemon, &lease_id, fence, true).await,
         IssueCode::GateBlocked,
@@ -1419,7 +1378,7 @@ async fn a_legacy_pre_pid_kill_key_still_decodes_and_drains() {
     let dir = TestDir::new("kill-legacy-key");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
-    table.spawn(903_000, 120, 903_000);
+    table.spawn(903_000, 120);
     register(
         &daemon,
         "proc-legacy",
@@ -1480,6 +1439,7 @@ async fn confirm_reads_the_numerically_latest_attempt_past_nine() {
                         "start_identity": "procfs:50", "pgid": 905_000,
                     },
                     "phase": phase,
+                    "observed": { "owner": "", "fence": fence, "attempt": attempt },
                 }],
             });
             serde_json::to_vec(&body).expect("encode")
@@ -1518,9 +1478,9 @@ async fn legacy_binary_kill_and_json_revocation_payloads_decode_and_drain() {
     let dir = TestDir::new("legacy-payloads");
     let daemon = open_seeded(&dir, clock());
     let table = Table::default();
-    table.spawn(906_000, 60, 906_000);
-    table.spawn(906_100, 61, 906_100);
-    table.spawn(906_101, 62, 906_100);
+    table.spawn(906_000, 60);
+    table.spawn(906_100, 61);
+    table.spawn(906_101, 62);
     register(
         &daemon,
         "proc-bin",
@@ -1588,10 +1548,10 @@ async fn a_legacy_member_kill_signals_exactly_its_target_within_its_fence() {
     let daemon = open_seeded(&dir, clock());
     let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
     let table = Table::default();
-    // The member now leads its own group with a peer; a second member's fence has moved on.
-    table.spawn(913_000, 3, 913_000);
-    table.spawn(913_001, 4, 913_000);
-    table.spawn(913_100, 5, 913_100);
+    // The member has a peer it must not reach; a second member's fence has moved on.
+    table.spawn(913_000, 3);
+    table.spawn(913_001, 4);
+    table.spawn(913_100, 5);
     let member = |pid: u32, start: u64, at: u64| {
         let body = serde_json::json!({
             "pid": pid, "start_identity": format!("procfs:{start}"),
@@ -1639,19 +1599,7 @@ async fn a_legacy_member_kill_signals_exactly_its_target_within_its_fence() {
 async fn a_lane_reassigned_mid_attempt_is_re_observed_under_the_new_owner() {
     let dir = TestDir::new("lease-owner-mid-attempt");
     let daemon = open_seeded(&dir, clock());
-    daemon
-        .plan_add_node(
-            ids::MISSION_LIVE,
-            "atlas-app",
-            v1::PlanNode {
-                id: "lane-mid".into(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                owner: "agent-rev-owner-a".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("add lane");
+    add_lane(&daemon, "lane-mid", "agent-rev-owner-a").await;
     register(
         &daemon,
         "proc-mid",
@@ -1683,54 +1631,59 @@ async fn a_lane_reassigned_mid_attempt_is_re_observed_under_the_new_owner() {
         .await
         .expect("join")
         .expect("attempt paused mid-observation");
-    let edit = daemon
-        .submit(
-            &owner(),
-            v1::EditNodeRequest {
-                meta: meta(node("lane-mid"), node_revision(&daemon, "lane-mid")),
-                patch_ref: Some(v1::Ref {
-                    kind: "owner".into(),
-                    id: "agent-rev-owner-b".into(),
-                    ..Default::default()
-                }),
-            },
-        )
-        .await
-        .expect("edit owner");
-    assert_accepted(&edit);
+    set_owner(&daemon, "lane-mid", "agent-rev-owner-b").await;
     resume_tx.send(()).expect("resume");
     let report = worker.await.expect("join").expect("drain");
     assert_eq!(report.retries_pending, 1, "re-observes under b");
-    let owner_of = |daemon: &AkortDaemon| {
-        let key = format!("lease_revocation:{lease_id}:{fence}");
-        let body: Vec<u8> = ledger_conn(daemon)
-            .query_row(
-                "SELECT payload FROM outbox WHERE intent_key = ?1",
-                [&key],
-                |row| row.get(0),
-            )
-            .expect("intent");
-        let payload: serde_json::Value = serde_json::from_slice(&body).expect("payload");
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    let observed = |daemon: &AkortDaemon| {
+        let body = payload(daemon, &key);
         (
-            payload["holder_owner"].clone(),
-            payload["roster"][0]["owner"].clone(),
+            body["roster"][0]["phase"].clone(),
+            body["roster"][0]["observed"].clone(),
         )
     };
+    let under = |owner: &str, attempt: u64| {
+        let stamp = serde_json::json!({ "owner": owner, "fence": fence, "attempt": attempt });
+        (serde_json::json!({ "Exited": attempt }), stamp)
+    };
     assert_eq!(
-        owner_of(&daemon),
-        ("agent-rev-owner-a".into(), "".into()),
-        "an observation made under a is never stamped b"
+        observed(&daemon),
+        ("Bound".into(), serde_json::Value::Null),
+        "the observation made under a is discarded, never kept as a stale phase"
     );
+    assert_rejected(
+        &force(&daemon, &lease_id, fence, true).await,
+        IssueCode::GateBlocked,
+    );
+    // A→B→A: back under a, nothing observed before the switch may be confirmed.
+    set_owner(&daemon, "lane-mid", "agent-rev-owner-a").await;
     assert_rejected(
         &force(&daemon, &lease_id, fence, true).await,
         IssueCode::GateBlocked,
     );
 
     drain(&daemon, &table, false).await;
-    assert_eq!(
-        owner_of(&daemon),
-        ("agent-rev-owner-b".into(), "agent-rev-owner-b".into())
+    assert_eq!(observed(&daemon), under("agent-rev-owner-a", 1));
+    set_owner(&daemon, "lane-mid", "agent-rev-owner-b").await;
+    assert_rejected(
+        &force(&daemon, &lease_id, fence, true).await,
+        IssueCode::GateBlocked,
     );
+    let rearmed = force(&daemon, &lease_id, fence, false).await;
+    assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
+    set_owner(&daemon, "lane-mid", "agent-rev-owner-a").await;
+    assert_eq!(observed(&daemon), under("agent-rev-owner-a", 1));
+    assert_rejected(
+        &force(&daemon, &lease_id, fence, true).await,
+        IssueCode::GateBlocked,
+    );
+    assert!(revoking(
+        &lease(&daemon, &lease_id).expect("attempt 1 is not the latest")
+    ));
+
+    drain(&daemon, &table, false).await;
+    assert_eq!(observed(&daemon), under("agent-rev-owner-a", 2));
     assert_accepted(&force(&daemon, &lease_id, fence, true).await);
     assert!(lease(&daemon, &lease_id).is_none());
     assert_promoted(&daemon);
@@ -1755,22 +1708,24 @@ async fn a_stream_of_notifications_never_delays_a_due_retry() {
     }
     let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel();
     let table = Arc::new(Table::default());
-    table.spawn(915_000, 5, NOT_A_LEADER);
+    table.spawn(915_000, 5);
     // Attempt 0 sees it alive and kills it; only the retry can prove it gone.
     table.script(move |event, _| {
         if event == Event::Signal(915_000) {
             let _ = first_tx.send(());
         }
     });
-    let (lease_id, _) = forced_rig(&daemon, "agent-rev-a").await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
     let worker = spawn_process_effects_worker(daemon.clone(), table.clone(), table.clone());
     tokio::time::timeout(Duration::from_secs(10), first_rx.recv())
         .await
         .expect("attempt 0 ran");
 
     let started = std::time::Instant::now();
+    let parked = || outbox_state(&daemon, &key).as_deref() == Some("done");
     for i in 0..60u32 {
-        if lease(&daemon, &lease_id).is_none() {
+        if parked() {
             break;
         }
         let noise = kill_request(&daemon, &format!("proc-noise-{i}"), u64::from(i)).await;
@@ -1778,11 +1733,14 @@ async fn a_stream_of_notifications_never_delays_a_due_retry() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        lease(&daemon, &lease_id).is_none(),
+        parked(),
         "the due retry ran despite a notification every 50ms ({:?})",
         started.elapsed()
     );
-    assert_promoted(&daemon);
+    assert_eq!(roster(&daemon, &key), vec![(915_000, "Exited".into())]);
+    assert!(revoking(
+        &lease(&daemon, &lease_id).expect("parked, not released")
+    ));
     daemon.shutdown();
     tokio::time::timeout(Duration::from_secs(10), worker)
         .await
@@ -1791,8 +1749,8 @@ async fn a_stream_of_notifications_never_delays_a_due_retry() {
 }
 
 #[tokio::test]
-async fn a_single_verified_process_proven_gone_auto_releases() {
-    let dir = TestDir::new("lease-single-release");
+async fn exited_or_reused_never_releases_until_the_owner_confirms() {
+    let dir = TestDir::new("lease-no-auto-release");
     let daemon = open_seeded(&dir, clock());
     register(
         &daemon,
@@ -1803,55 +1761,109 @@ async fn a_single_verified_process_proven_gone_auto_releases() {
         ids::ENV_LOCAL,
     )
     .await;
-    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
-    let table = Table::default();
-    table.spawn(916_000, 6, NOT_A_LEADER);
-
-    assert_eq!(drain(&daemon, &table, false).await.retries_pending, 1);
-    assert_eq!(table.killed(), vec![916_000]);
-    assert!(revoking(
-        &lease(&daemon, &lease_id).expect("not yet proven gone")
-    ));
-    assert_eq!(drain(&daemon, &table, true).await.retries_pending, 0);
-    assert!(lease(&daemon, &lease_id).is_none(), "proven gone: released");
-    assert_promoted(&daemon);
-    assert_eq!(
-        ledger(&daemon, &format!("lease_revocation:{lease_id}:{fence}")),
-        Some(("settled".into(), Some("quiescent".into())))
-    );
-    shutdown(daemon);
-}
-
-#[tokio::test]
-async fn a_group_leader_holder_stays_revoking_until_the_owner_confirms() {
-    let dir = TestDir::new("lease-leader-owner");
-    let daemon = open_seeded(&dir, clock());
     register(
         &daemon,
-        "proc-lead",
+        "proc-reused",
         "agent-rev-a",
-        917_000,
+        916_001,
         7,
         ids::ENV_LOCAL,
     )
     .await;
     let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
     let table = Table::default();
-    table.spawn(917_000, 7, 917_000);
+    table.spawn(916_000, 6);
+    table.spawn(916_001, 99);
 
-    for retries in [false, true, true] {
-        drain(&daemon, &table, retries).await;
-    }
-    assert_eq!(table.killed(), vec![917_000], "best-effort kill still runs");
-    assert!(
-        revoking(&lease(&daemon, &lease_id).expect("a leader's group is unproven")),
-        "its pid is gone, but its group may not be"
-    );
-    assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
+    assert_eq!(drain(&daemon, &table, false).await.retries_pending, 1);
     assert_eq!(
-        roster(&daemon, &format!("lease_revocation:{lease_id}:{fence}")),
-        vec![(917_000, "Exited".into())]
+        table.killed(),
+        vec![916_000],
+        "the reused pid is never signalled"
     );
+    for _ in 0..2 {
+        assert_eq!(drain(&daemon, &table, true).await.retries_pending, 0);
+    }
+    let mut phases = roster(&daemon, &key);
+    phases.sort();
+    assert_eq!(
+        phases,
+        vec![(916_000, "Exited".into()), (916_001, "Exited".into())]
+    );
+    assert!(revoking(
+        &lease(&daemon, &lease_id).expect("proven gone, still fenced")
+    ));
+    assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
+    assert_eq!(waiters(&daemon), 1, "the waiter stays queued");
+    assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("done"));
+    assert_eq!(ledger(&daemon, &key), Some(("claimed".into(), None)));
+
+    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert_promoted(&daemon);
+    assert_eq!(waiters(&daemon), 0);
+    assert_eq!(
+        ledger(&daemon, &key),
+        Some(("settled".into(), Some("operator_quiesced".into())))
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_legacy_singleton_blocks_confirm_until_re_observed() {
+    let dir = TestDir::new("lease-legacy-singleton");
+    let daemon = open_seeded(&dir, clock());
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    // The r1 shape: one identity keyed by holder_process_ref/pid, never a complete roster observation.
+    let r1 = serde_json::json!({
+        "lease_id": lease_id, "fence": fence, "attempt": 0, "holder_id": "agent-rev-a", "holder_owner": "",
+        "holder_environment_id": "env-studio", "holder_process_ref": "proc-r1", "pid": 920_000,
+        "start_identity": "procfs:1",
+    });
+    set_payload(&daemon, &key, &r1);
+    assert_rejected(
+        &force(&daemon, &lease_id, fence, true).await,
+        IssueCode::GateBlocked,
+    );
+    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
+
+    assert_eq!(
+        drain(&daemon, &Table::default(), true)
+            .await
+            .retries_pending,
+        0
+    );
+    assert_eq!(payload(&daemon, &key)["complete"], true);
+    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert_promoted(&daemon);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn an_overflowed_roster_parks_for_the_owner_instead_of_retrying() {
+    let dir = TestDir::new("lease-overflow-parks");
+    let daemon = open_seeded(&dir, clock());
+    register(&daemon, "proc-o", "agent-rev-a", 921_000, 1, ids::ENV_LOCAL).await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    let mut body = payload(&daemon, &key);
+    body["overflow"] = true.into();
+    set_payload(&daemon, &key, &body);
+
+    let table = Table::default();
+    assert_eq!(drain(&daemon, &table, true).await.retries_pending, 0);
+    assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("done"));
+    assert_eq!(payload(&daemon, &key)["overflow"], true);
+    assert_eq!(
+        drain(&daemon, &table, true).await.processed,
+        0,
+        "no retry loop"
+    );
+    assert!(revoking(&lease(&daemon, &lease_id).expect("parked")));
+    // Unbound identities are the Owner's attestation; only a local Alive/Unknown would block.
     assert_accepted(&force(&daemon, &lease_id, fence, true).await);
     assert!(lease(&daemon, &lease_id).is_none());
     assert_promoted(&daemon);
@@ -1862,19 +1874,7 @@ async fn a_group_leader_holder_stays_revoking_until_the_owner_confirms() {
 async fn a_rearm_wakes_the_worker_without_a_timer() {
     let dir = TestDir::new("lease-rearm-wake");
     let daemon = open_seeded(&dir, clock());
-    daemon
-        .plan_add_node(
-            ids::MISSION_LIVE,
-            "atlas-app",
-            v1::PlanNode {
-                id: "lane-wake".into(),
-                kind: Some(v1::PlanNodeKind::Lane as i32),
-                owner: "agent-rev-owner-a".into(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("add lane");
+    add_lane(&daemon, "lane-wake", "agent-rev-owner-a").await;
     register(
         &daemon,
         "proc-b",
@@ -1899,7 +1899,7 @@ async fn a_rearm_wakes_the_worker_without_a_timer() {
         wake: Some(wake_tx),
         ..Default::default()
     });
-    table.spawn(918_000, 8, NOT_A_LEADER);
+    table.spawn(918_000, 8);
     table.script(move |event, _| {
         if event == Event::Inspect(918_100) {
             let _ = seen_tx.send(());
@@ -1911,23 +1911,8 @@ async fn a_rearm_wakes_the_worker_without_a_timer() {
         &lease(&daemon, &lease_id).expect("parked: owner a has no process")
     ));
 
-    let edit = daemon
-        .submit(
-            &owner(),
-            v1::EditNodeRequest {
-                meta: meta(node("lane-wake"), node_revision(&daemon, "lane-wake")),
-                patch_ref: Some(v1::Ref {
-                    kind: "owner".into(),
-                    id: "agent-rev-owner-b".into(),
-                    ..Default::default()
-                }),
-            },
-        )
-        .await
-        .expect("edit owner");
-    assert_accepted(&edit);
-    // A pass that settles at once (its process is already gone) leaves the worker idle with no timer armed,
-    // and the rows that pass listed predate the rearm.
+    set_owner(&daemon, "lane-wake", "agent-rev-owner-b").await;
+    // A pass that settles at once (its process is already gone) leaves the worker idle with no timer armed.
     let worker = spawn_process_effects_worker(daemon.clone(), table.clone(), table.clone());
     assert_eq!(
         phase(&kill_request(&daemon, "proc-idle", 9).await),
@@ -1936,6 +1921,15 @@ async fn a_rearm_wakes_the_worker_without_a_timer() {
     tokio::time::timeout(Duration::from_secs(10), seen_rx.recv())
         .await
         .expect("the worker ran a pass");
+    // Let that pass retire its row, so no wake queued by the kill is still pending when the rearm commits.
+    let idle = "kill:proc-idle:918100:procfs:9";
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while outbox_state(&daemon, idle).as_deref() != Some("done") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the idle pass retired its kill");
     let rearmed = force(&daemon, &lease_id, fence, false).await;
     assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
     let killed = tokio::time::timeout(Duration::from_secs(10), wake_rx.recv())

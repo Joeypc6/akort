@@ -268,7 +268,8 @@ pub(crate) fn cancel_wait(tx: &mut Tx, request: &v1::CancelWaitRequest) -> Decis
     Ok(Accepted::completed(waiter.position, waiter.r#ref))
 }
 
-/// Two-phase revocation: REVOKING + fence bump + proof intent, never promotion; `confirm_quiesced` is D-11.
+/// Two-phase revocation: REVOKING + fence bump + observation intent, never promotion; only `confirm_quiesced`
+/// (D-11) releases.
 pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> Decision {
     let confirmation = request.confirmation_ref.clone().ok_or_else(invalid)?;
     if confirmation.id.is_empty() {
@@ -641,6 +642,8 @@ mod liveness_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_zombie_leader_with_live_threads_is_alive_until_the_whole_process_is_reaped() {
+        use std::os::unix::process::ExitStatusExt;
+
         let script = "import threading, time, ctypes\n\
                       threading.Thread(target=time.sleep, args=(30,)).start()\n\
                       ctypes.CDLL(None).pthread_exit(None)";
@@ -667,13 +670,21 @@ mod liveness_tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("task dir")
+            .count();
+        assert!(
+            tasks >= 2,
+            "a live thread outlives the leader: {tasks} task(s)"
+        );
         assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Alive);
 
         assert_eq!(
             signal_verified(pid, &identity, rustix::process::Signal::KILL),
             SignalOutcome::Signaled
         );
-        child.wait().expect("reap");
+        let status = child.wait().expect("reap");
+        assert_eq!(status.signal(), Some(9), "{status:?}");
         assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Exited);
     }
 
