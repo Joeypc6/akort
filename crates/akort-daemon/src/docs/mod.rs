@@ -848,6 +848,7 @@ pub(crate) fn reindex_path(
     };
     let sha = sha256_hex(&bytes);
     if existing.as_ref().is_some_and(|row| row.sha256 == sha) {
+        clear_invalid(sql, project_id, &rel.rel)?;
         return Ok(Reindexed::Unchanged);
     }
     let validated = match rel.base {
@@ -1159,7 +1160,8 @@ fn scan_project(
             Ok(None) => continue,
             Err(_) => String::new(),
         };
-        let known = indexed.get(&rel) == Some(&sha)
+        // A stale invalid marker beside matching indexed bytes still needs a pass to clear it.
+        let known = (indexed.get(&rel) == Some(&sha) && !invalid.contains_key(&rel))
             || invalid.get(&rel).is_some_and(|(recorded, reason)| {
                 *recorded == sha && !sha.is_empty() && !reason.starts_with(ID_CLASH)
             });
@@ -3075,6 +3077,47 @@ mod tests {
         })
         .await;
         assert_eq!(commit.as_deref(), Some("abcdef1"));
+    }
+
+    #[tokio::test]
+    async fn reverting_to_indexed_bytes_clears_a_stale_invalid_marker() {
+        let dir = TempDir::new("revert-invalid");
+        let daemon = open(&dir);
+        let root = repo(&dir, "repo");
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
+        let arch = root.join("docs/architecture");
+        std::fs::create_dir_all(&arch).expect("arch");
+        std::fs::write(arch.join("a.md"), "# A\n## One\nlynx\n").expect("a");
+        reconcile(&daemon).await.expect("index");
+        std::fs::write(arch.join("a.md"), "# A\n## One\nmink\n").expect("edit");
+        host(&daemon, |tx| {
+            tx.sql
+                .execute_batch(
+                    "CREATE TEMP TRIGGER docs_boom BEFORE INSERT ON project_doc_bodies
+                     WHEN NEW.doc_id = 'proj-atlas:arch.a' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+                )
+                .map_err(sql_failed)
+        })
+        .await
+        .expect("trigger");
+        reconcile(&daemon).await.expect("failing pass");
+        let marked = ledger(&daemon, |sql| Ok(invalid_docs(sql, PROJECT_ATLAS)?)).await;
+        assert_eq!(marked.len(), 1, "failed reindex leaves a marker");
+        host(&daemon, |tx| {
+            tx.sql
+                .execute_batch("DROP TRIGGER temp.docs_boom")
+                .map_err(sql_failed)
+        })
+        .await
+        .expect("drop trigger");
+        std::fs::write(arch.join("a.md"), "# A\n## One\nlynx\n").expect("revert");
+        reconcile(&daemon).await.expect("retry");
+        let marked = ledger(&daemon, |sql| Ok(invalid_docs(sql, PROJECT_ATLAS)?)).await;
+        assert!(marked.is_empty(), "{marked:?}");
+        assert_eq!(
+            search_ids(&daemon, PROJECT_ATLAS, "lynx").await,
+            ["arch.a#one"]
+        );
     }
 
     #[test]
