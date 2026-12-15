@@ -657,10 +657,119 @@ async fn a_reused_pgid_whose_new_leader_left_children_is_never_signalled() {
     assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("done"));
     assert_eq!(ledger(&daemon, &key), Some(("claimed".into(), None)));
 
-    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    let released = force(&daemon, &lease_id, fence, true).await;
+    assert_accepted(&released);
+    let observation = released.result.as_ref().expect("orphaned observation ref");
+    assert_eq!(
+        (observation.kind.as_str(), observation.id.as_str()),
+        ("observations", "orphaned:900700")
+    );
     assert!(lease(&daemon, &lease_id).is_none());
     assert_promoted(&daemon);
     assert!(table.killed().is_empty());
+    shutdown(daemon);
+}
+
+async fn force_as(
+    daemon: &AkortDaemon,
+    actor: &akort_daemon::Actor,
+    lease_id: &str,
+    fence: u64,
+) -> tonic::Status {
+    daemon
+        .submit(
+            actor,
+            v1::ForceReleaseRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(local()),
+                    expected_revision: 0,
+                    device_id: actor.device.clone(),
+                }),
+                lease_id: lease_id.into(),
+                fence,
+                confirmation_ref: Some(v1::Ref {
+                    kind: "operator".into(),
+                    id: "confirm-1".into(),
+                    ..Default::default()
+                }),
+                confirm_quiesced: true,
+            },
+        )
+        .await
+        .expect_err("only the owner may confirm quiescence")
+}
+
+#[tokio::test]
+async fn only_the_owner_may_release_an_orphaned_fence() {
+    let dir = TestDir::new("lease-orphan-owner");
+    let daemon = open_seeded(&dir, clock());
+    register(
+        &daemon,
+        "proc-gone",
+        "agent-rev-a",
+        900_700,
+        100,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let table = Table::default();
+    table.spawn(900_701, 300, 900_700);
+    drain(&daemon, &table, true).await;
+
+    let device = akort_daemon::Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let denied = force_as(&daemon, &device, &lease_id, fence).await;
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
+    assert!(
+        denied
+            .message()
+            .contains("owner-only command ForceReleaseRequest"),
+        "{denied}"
+    );
+
+    let worker = ids::AGENT_MAP_VIEW;
+    let (role, epoch, pin) = daemon.read(|s| {
+        (
+            s.get::<v1::Agent>(worker)
+                .expect("fixture agent")
+                .role_key
+                .clone(),
+            s.internal.missions[ids::MISSION_LIVE].owner_epoch,
+            s.tables.pins.get(worker).map_or(0, |p| p.generation),
+        )
+    });
+    rusqlite::Connection::open(daemon.database_path())
+        .expect("ledger")
+        .execute(
+            "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked) VALUES ('tok-rev', ?1, ?2, ?3, ?4, ?5, 'digest', 0)",
+            rusqlite::params![worker, role, ids::MISSION_LIVE, epoch as i64, pin as i64],
+        )
+        .expect("seed agent token");
+    let agent = akort_daemon::Actor::agent(
+        "tok-rev",
+        worker,
+        role.as_str(),
+        ids::MISSION_LIVE,
+        epoch,
+        pin,
+    );
+    let denied = force_as(&daemon, &agent, &lease_id, fence).await;
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
+    assert!(
+        denied
+            .message()
+            .contains("not authorized for ForceReleaseRequest"),
+        "{denied}"
+    );
+    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
+
+    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert!(
+        table.killed().is_empty(),
+        "nothing in the orphaned group is ever signalled"
+    );
     shutdown(daemon);
 }
 

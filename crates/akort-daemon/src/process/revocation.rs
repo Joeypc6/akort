@@ -15,7 +15,7 @@ use super::{
     is_revoking,
 };
 use crate::daemon::AkortDaemon;
-use crate::error::{Rejection, issue};
+use crate::error::{GuardrailEvent, GuardrailKind, Rejection, issue};
 use crate::state::ref_id;
 use crate::storage::Tx;
 
@@ -577,11 +577,24 @@ async fn run_revocation(
                 Quiescence::Unknown => unknown = true,
                 Quiescence::Orphaned => {
                     orphaned = true;
-                    observe(
+                    let observation = orphaned_observation(process.pid);
+                    observe(tx, &key, &observation, "orphaned")?;
+                    let lease = tx.get::<v1::Lease>(&payload.lease_id);
+                    let node = lease.map(|l| l.plan_node_id.clone()).unwrap_or_default();
+                    let mission_id = tx
+                        .internal_ref()
+                        .nodes
+                        .get(&node)
+                        .map(|meta| meta.mission_id.clone())
+                        .unwrap_or_default();
+                    crate::telemetry::record_guardrail(
                         tx,
-                        &key,
-                        &orphaned_observation(&process.process_ref, &process.start_identity),
-                        "orphaned",
+                        &GuardrailEvent {
+                            kind: GuardrailKind::ExclusiveResourceQueued,
+                            mission_id,
+                            plan_node_id: (!node.is_empty()).then_some(node),
+                            detail: Some(observation),
+                        },
                     )?;
                 }
                 Quiescence::Busy(targets) => {
@@ -637,8 +650,8 @@ fn quiescent_observation(process_ref: &str, start_identity: &str) -> String {
     format!("quiescent:{process_ref}:{start_identity}")
 }
 
-fn orphaned_observation(process_ref: &str, start_identity: &str) -> String {
-    format!("orphaned:{process_ref}:{start_identity}")
+fn orphaned_observation(pgid: u32) -> String {
+    format!("orphaned:{pgid}")
 }
 
 /// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node.
@@ -651,8 +664,11 @@ pub fn settle_revocation(tx: &mut Tx, lease_id: &str, fence: u64) -> Result<(), 
     Ok(())
 }
 
-/// Operator attestation (D-11): every *current* local registration must be proven quiescent or orphaned.
-pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rejection> {
+/// Owner attestation (D-11): each current local registration is quiescent or orphaned by the latest attempt.
+pub(crate) fn confirm_quiesced(
+    tx: &mut Tx,
+    lease: &v1::Lease,
+) -> Result<Option<String>, Rejection> {
     if !is_revoking(lease) {
         return Err(issue(IssueCode::GateBlocked));
     }
@@ -662,7 +678,8 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rej
         let mut stmt = tx
             .sql
             .prepare(
-                "SELECT effect_key, state FROM effect_ledger WHERE target_kind = 'leases' AND target_id = ?1",
+                "SELECT effect_key, state FROM effect_ledger WHERE target_kind = 'leases' AND target_id = ?1
+                 ORDER BY claimed_cursor, effect_key",
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
         stmt.query_map(params![lease_id], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -677,25 +694,31 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rej
         .into_iter()
         .filter(|process| process.environment_id == tx.env)
         .collect();
+    let observed = |key: &str, observation: &str| {
+        tx.sql
+            .query_row(
+                "SELECT 1 FROM effect_observations WHERE effect_key = ?1 AND observation_id = ?2",
+                params![key, observation],
+                |_| Ok(()),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+    };
+    let latest = keys.last().map(|(key, _)| key.as_str());
+    let mut orphan = None;
     for process in &local {
-        let process_ref = ref_id(&process.r#ref);
-        let quiescent = quiescent_observation(&process_ref, &process.start_identity);
-        let orphaned = orphaned_observation(&process_ref, &process.start_identity);
-        let proven = keys.iter().any(|(key, _)| {
-            tx.sql
-                .query_row(
-                    "SELECT 1 FROM effect_observations WHERE effect_key = ?1 AND observation_id IN (?2, ?3)",
-                    params![key, quiescent, orphaned],
-                    |_| Ok(()),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .is_some()
-        });
-        if !proven {
-            return Err(issue(IssueCode::GateBlocked));
+        let quiescent = quiescent_observation(&ref_id(&process.r#ref), &process.start_identity);
+        if keys.iter().any(|(key, _)| observed(key, &quiescent)) {
+            continue;
         }
+        let orphaned = orphaned_observation(process.pid);
+        if latest.is_some_and(|key| observed(key, &orphaned)) {
+            orphan = Some(orphaned);
+            continue;
+        }
+        return Err(issue(IssueCode::GateBlocked));
     }
     settle_revocation(tx, &lease_id, lease.fence)?;
     tx.sql
@@ -716,10 +739,11 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rej
         } else {
             base
         };
-        return settle_effect(tx, &ack, "leases", &lease_id, "operator_quiesced");
+        settle_effect(tx, &ack, "leases", &lease_id, "operator_quiesced")?;
+        return Ok(orphan);
     }
     for key in open {
         settle_effect(tx, &key, "leases", &lease_id, "operator_quiesced")?;
     }
-    Ok(())
+    Ok(orphan)
 }

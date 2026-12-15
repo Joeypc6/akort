@@ -276,8 +276,11 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
     }
     let mut lease = fenced_lease(tx, &request.lease_id, request.fence)?;
     if request.confirm_quiesced {
-        revocation::confirm_quiesced(tx, &lease)?;
-        return Ok(Accepted::completed(lease.fence, lease.r#ref));
+        let result = match revocation::confirm_quiesced(tx, &lease)? {
+            Some(orphaned) => Some(tx.make_ref("observations", &orphaned, lease.fence)),
+            None => lease.r#ref,
+        };
+        return Ok(Accepted::completed(lease.fence, result));
     }
     if is_revoking(&lease) {
         return Ok(Accepted::intent(lease.fence, lease.r#ref));
