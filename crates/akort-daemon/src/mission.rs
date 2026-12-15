@@ -16,7 +16,7 @@ use crate::Io;
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
 use crate::error::{conflict_with, invalid, issue, issue_status, not_found, revision_conflict};
-use crate::harness::hibernation::{DispatchGate, OpenGate};
+use crate::harness::hibernation::{DispatchGate, DispatchPoll, OpenGate};
 use crate::harness::pool::SessionKey;
 use crate::harness::session_store::{
     DispatchAuthorization, DispatchBlock, DispatchCheck, TurnFence, check_dispatch,
@@ -194,6 +194,11 @@ pub enum ReconcileOutcome {
 
 pub trait AgentRunner: Send + Sync {
     fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>>;
+
+    /// Called once the outbox committed `intent_key` as dispatched (a Send's turn has started).
+    fn dispatched<'a>(&'a self, _intent_key: &'a str) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
 
     /// Queries the runtime by stable `intent_key` before re-dispatching an interrupted claim.
     fn reconcile(&self, _intent_key: &str) -> Io<'_, Result<ReconcileOutcome, DispatchError>> {
@@ -1608,7 +1613,7 @@ fn pending_agent_outbox(tx: &mut Tx) -> Result<Vec<(String, String)>, crate::err
 
 enum IntentClaim {
     Claimed(Box<ClaimedAgentIntent>, DispatchAuthorization),
-    Cold(SessionKey),
+    Cold,
     Blocked(DispatchBlock),
     /// Created for a turn or pin that has since moved: settled failed, never re-authorized.
     Stale,
@@ -1641,7 +1646,7 @@ fn claim_intent(
     }
     let auth = match check_dispatch(tx, &intent.dispatch.agent_id) {
         DispatchCheck::Authorized(auth) => auth,
-        DispatchCheck::Cold(key) => return Ok(IntentClaim::Cold(key)),
+        DispatchCheck::Cold(_) => return Ok(IntentClaim::Cold),
         DispatchCheck::Blocked(block) => return Ok(IntentClaim::Blocked(block)),
     };
     let record = ClaimRecord {
@@ -1675,6 +1680,36 @@ fn claim_intent(
     }
     intent.dispatch.authorization = Some(auth.clone());
     Ok(IntentClaim::Claimed(Box::new(intent), auth))
+}
+
+/// Fails a pending intent whose session's resume the runtime permanently refused at this turn; never retried.
+fn refuse_intent(
+    tx: &mut Tx,
+    intent_key: &str,
+    reason: String,
+) -> Result<bool, crate::error::Rejection> {
+    let row: Option<(Vec<u8>, i64)> = tx
+        .sql
+        .query_row(
+            "SELECT payload, claim_generation FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some((payload, generation)) = row else {
+        return Ok(false);
+    };
+    let next_gen = (generation.max(0) as u64) + 1;
+    let intent = decode_claimed_intent(intent_key.to_owned(), next_gen, &payload)?;
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'claimed', claim_generation = ?2
+             WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key, next_gen as i64],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    fail_dispatched(tx, intent.settlement(), format!("resume refused: {reason}"))
 }
 
 /// Re-checks a claim's authorization right before runtime dispatch; a moved fence requeues it undispatched.
@@ -2057,6 +2092,27 @@ fn close_send(
 }
 
 /// A dispatched Send's turn begins: the agent's turn advances and it is marked Running.
+/// Mirror of `start_turn`: ends the turn through `turn_boundary`, then returns an agent still Running it to Waiting.
+pub(crate) fn settle_turn(
+    tx: &mut Tx,
+    agent_id: &str,
+    turn_id: &str,
+    turn_generation: u64,
+    pin_generation: u64,
+) -> Result<Option<v1::Pin>, crate::error::Rejection> {
+    let next = scheduler::turn_boundary(tx, agent_id, turn_id, turn_generation, pin_generation)?;
+    if tx
+        .get::<v1::Agent>(agent_id)
+        .is_some_and(|agent| agent_state(agent) == Some(AgentState::Running))
+    {
+        set_agent_state(tx, agent_id, AgentState::Waiting);
+        if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
+            refresh_mission(tx, &mission_id);
+        }
+    }
+    Ok(next)
+}
+
 fn start_turn(tx: &mut Tx, agent_id: &str, turn_id: String) {
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.turn_id = turn_id;
@@ -2126,6 +2182,7 @@ impl AkortDaemon {
                         .settle(move |tx| settle_dispatched(tx, settlement))
                         .await?
                     {
+                        runner.dispatched(&intent_key).await;
                         report.settled += 1;
                     }
                 }
@@ -2173,20 +2230,40 @@ impl AkortDaemon {
                 continue;
             }
             let admission_open = gate.admission_open();
-            match self
-                .settle(move |tx| claim_intent(tx, &intent_key, admission_open))
+            let claiming = intent_key.clone();
+            let block = match self
+                .settle(move |tx| claim_intent(tx, &claiming, admission_open))
                 .await?
             {
-                IntentClaim::Claimed(item, auth) => claimed.push((item, auth)),
-                IntentClaim::Gone => {}
-                IntentClaim::Stale => report.failed += 1,
-                IntentClaim::Cold(key) => {
-                    Arc::clone(gate).resume_cold(key);
-                    skipped.push(agent_id);
-                    report.retryable += 1;
+                IntentClaim::Claimed(item, auth) => {
+                    claimed.push((item, auth));
+                    continue;
                 }
-                IntentClaim::Blocked(reason) => {
-                    tracing::debug!(%agent_id, ?reason, "agent dispatch gated; intents stay pending");
+                IntentClaim::Gone => continue,
+                IntentClaim::Stale => {
+                    report.failed += 1;
+                    continue;
+                }
+                // Polling (not `resume_cold`) surfaces a parked permanent refusal; otherwise it starts the resume.
+                IntentClaim::Cold => {
+                    match Arc::clone(gate).poll_dispatchable(agent_id.clone()).await {
+                        DispatchPoll::Blocked(block) => block,
+                        DispatchPoll::Ready | DispatchPoll::Pending => DispatchBlock::FenceMoved,
+                    }
+                }
+                IntentClaim::Blocked(block) => block,
+            };
+            match block {
+                DispatchBlock::ResumeRefused { reason } => {
+                    if self
+                        .settle(move |tx| refuse_intent(tx, &intent_key, reason))
+                        .await?
+                    {
+                        report.failed += 1;
+                    }
+                }
+                block => {
+                    tracing::debug!(%agent_id, ?block, "agent dispatch gated; intents stay pending");
                     skipped.push(agent_id);
                     report.retryable += 1;
                 }
@@ -2229,10 +2306,12 @@ impl AkortDaemon {
         };
         match dispatch_result {
             Ok(_ack) => {
+                let intent_key = settlement.intent_key.clone();
                 if self
                     .settle(move |tx| settle_dispatched(tx, settlement))
                     .await?
                 {
+                    runner.dispatched(&intent_key).await;
                     report.settled += 1;
                 }
             }

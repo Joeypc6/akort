@@ -1,0 +1,321 @@
+//! Per-agent sockets under `agent-sockets/<agent_id>/`: the gateway's `mcp.sock` and, when enabled, the `egress.sock` proxy sandboxed runtimes reach the network through.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use super::CapabilitySupport;
+use super::adapters::claude::EGRESS_SOCKET_FILE;
+use super::pool::{
+    PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding,
+    SessionKey, SessionLaunch, TerminateOutcome, TurnAccepted, TurnAttempt, TurnReconcile,
+    TurnRequest,
+};
+use crate::Io;
+use crate::containment::egress::{
+    EgressPolicy, EgressProxyHandle, SystemDnsResolver, spawn_egress_proxy,
+};
+use crate::harness::pool::LaunchSpec;
+use crate::mcp::gateway::{McpGateway, bind_agent_mcp_uds, serve_mcp_uds_with_shutdown};
+
+/// One agent's live listeners.
+struct Served {
+    mcp: JoinHandle<()>,
+    egress: Option<EgressProxyHandle>,
+}
+
+/// Per-agent listeners, bound on an agent's first launch and kept for the daemon's lifetime (a relaunch reuses them).
+pub struct AgentSockets {
+    state_dir: PathBuf,
+    gateway: Arc<McpGateway>,
+    /// `Some` serves `egress.sock` under this policy; `None` leaves sessions offline.
+    egress: Option<EgressPolicy>,
+    served: tokio::sync::Mutex<HashMap<String, Served>>,
+    stop: watch::Sender<bool>,
+}
+
+impl AgentSockets {
+    pub fn new(
+        state_dir: PathBuf,
+        gateway: Arc<McpGateway>,
+        egress: Option<EgressPolicy>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state_dir,
+            gateway,
+            egress,
+            served: tokio::sync::Mutex::new(HashMap::new()),
+            stop: watch::Sender::new(false),
+        })
+    }
+
+    /// Binds and serves `agent_id`'s sockets unless its live listeners already do; idempotent.
+    pub async fn ensure(&self, agent_id: &str) -> Result<(), PoolError> {
+        let mut served = self.served.lock().await;
+        if *self.stop.borrow() {
+            return Err(PoolError::Launch("agent sockets are shut down".into()));
+        }
+        if served
+            .get(agent_id)
+            .is_some_and(|live| !live.mcp.is_finished())
+        {
+            return Ok(());
+        }
+        drop(served.remove(agent_id));
+        let socket_error = |error: String| PoolError::Launch(format!("agent sockets: {error}"));
+        let (_, listener) = bind_agent_mcp_uds(&self.state_dir, agent_id)
+            .await
+            .map_err(|error| socket_error(error.to_string()))?;
+        let egress = match &self.egress {
+            Some(policy) => {
+                let dir = crate::containment::agent_socket_dir(&self.state_dir, agent_id)
+                    .map_err(|error| socket_error(error.to_string()))?;
+                let proxy = spawn_egress_proxy(
+                    dir.join(EGRESS_SOCKET_FILE),
+                    policy.clone(),
+                    Arc::new(SystemDnsResolver),
+                )
+                .await
+                .map_err(|error| socket_error(error.to_string()))?;
+                Some(proxy)
+            }
+            None => None,
+        };
+        let (gateway, mut stop, agent) = (
+            self.gateway.clone(),
+            self.stop.subscribe(),
+            agent_id.to_owned(),
+        );
+        let mcp = tokio::spawn(async move {
+            let shutdown = async move {
+                let _ = stop.wait_for(|stopped| *stopped).await;
+            };
+            if let Err(error) = serve_mcp_uds_with_shutdown(listener, gateway, shutdown).await {
+                tracing::warn!(agent_id = %agent, %error, "agent MCP socket stopped serving");
+            }
+        });
+        served.insert(agent_id.to_owned(), Served { mcp, egress });
+        Ok(())
+    }
+
+    /// Stops every listener, waits for them, and removes their socket files.
+    pub async fn shutdown(&self) {
+        self.stop.send_replace(true);
+        let served: Vec<(String, Served)> = self.served.lock().await.drain().collect();
+        for (agent_id, live) in served {
+            let _ = live.mcp.await;
+            if let Ok(dir) = crate::containment::agent_socket_dir(&self.state_dir, &agent_id) {
+                let _ = std::fs::remove_file(dir.join(crate::mcp::MCP_SOCKET_FILE));
+            }
+            if let Some(egress) = live.egress {
+                egress.shutdown().await;
+            }
+        }
+    }
+}
+
+/// Wraps an adapter whose sessions need the agent's sockets: `prepare` (before every spawn and resume) ensures them.
+pub struct WithAgentSockets {
+    inner: Arc<dyn RuntimeAdapter>,
+    sockets: Arc<AgentSockets>,
+}
+
+impl WithAgentSockets {
+    pub fn new(inner: Arc<dyn RuntimeAdapter>, sockets: Arc<AgentSockets>) -> Self {
+        Self { inner, sockets }
+    }
+}
+
+impl RuntimeAdapter for WithAgentSockets {
+    fn adapter_key(&self) -> &'static str {
+        self.inner.adapter_key()
+    }
+
+    fn runtime_class(&self) -> RuntimeClass {
+        self.inner.runtime_class()
+    }
+
+    fn low_memory(&self) -> CapabilitySupport {
+        self.inner.low_memory()
+    }
+
+    fn reconnectable(&self) -> bool {
+        self.inner.reconnectable()
+    }
+
+    fn prepare<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+    ) -> Io<'a, Result<Prepared, PoolError>> {
+        Box::pin(async move {
+            self.sockets.ensure(&key.agent_id).await?;
+            self.inner.prepare(key, spec).await
+        })
+    }
+
+    fn spawn<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        self.inner.spawn(key, spec, binding)
+    }
+
+    fn resume<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        external_session_id: &'a str,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        self.inner.resume(key, spec, external_session_id, binding)
+    }
+
+    fn reattach<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+        self.inner.reattach(key, binding)
+    }
+
+    fn terminate<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+        self.inner.terminate(launch)
+    }
+
+    fn deliver_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        turn: &'a TurnRequest,
+    ) -> Io<'a, Result<TurnAccepted, PoolError>> {
+        self.inner.deliver_turn(launch, turn)
+    }
+
+    fn reconcile_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        intent_key: &'a str,
+    ) -> Io<'a, TurnReconcile> {
+        self.inner.reconcile_turn(launch, intent_key)
+    }
+
+    fn cancel_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Result<(), PoolError>> {
+        self.inner.cancel_turn(launch, attempt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+    use crate::containment::egress::EgressPolicy;
+    use crate::containment::{ContainmentPolicy, ENV_AGENT_TOKEN};
+    use crate::harness::adapters::claude::{ClaudeCli, ClaudeConfig, McpBridge};
+    use crate::harness::session_store::test_support::{self as ts, TempDir};
+    use crate::mcp::{ExternalMcpPool, McpTokenAuthority};
+
+    const FAKE_CLAUDE: &str =
+        include_str!("../../tests/provider_adapters_e2e/fixtures/claude/fake-claude.sh");
+
+    #[tokio::test]
+    async fn a_claude_launch_provisions_and_serves_the_agents_sockets() {
+        let id = uuid::Uuid::now_v7().to_string();
+        // Short root keeps agent-sockets/<agent>/*.sock under SUN_LEN.
+        let dir = TempDir(PathBuf::from(format!("/tmp/aks-{}", &id[id.len() - 10..])));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let daemon = crate::daemon::AkortDaemon::open(
+            crate::daemon::DaemonConfig::new(dir.0.join("state")).with_clock(ts::clock()),
+        )
+        .unwrap();
+        let state_dir = daemon.state_dir().to_path_buf();
+        let worktree = dir.0.join("worktree");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let binary = dir.0.join("bin").join("claude");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, FAKE_CLAUDE).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let gateway = McpGateway::new(
+            daemon.clone(),
+            McpTokenAuthority::new().unwrap(),
+            ExternalMcpPool::new(),
+        );
+        let agent_dir = state_dir.join("agent-sockets").join("a1");
+        assert!(
+            !agent_dir.exists(),
+            "nothing pre-creates the agent's sockets"
+        );
+        let sockets = AgentSockets::new(state_dir.clone(), gateway, Some(EgressPolicy::new()));
+        let claude = ClaudeCli::new(
+            Arc::new(crate::process::ProcfsHost),
+            ClaudeConfig {
+                binary,
+                state_dir: Some(state_dir.clone()),
+                containment: ContainmentPolicy::new().with_allow_uncontained_local_workers(true),
+                mcp_bridge: Some(McpBridge {
+                    command: "/bin/true".into(),
+                    args: vec!["bridge".into()],
+                }),
+                egress_proxy: true,
+                ..ClaudeConfig::default()
+            },
+        );
+        let adapter = WithAgentSockets::new(Arc::new(claude), sockets.clone());
+        let key = ts::key("a1", "claude", "acct");
+        let spec = LaunchSpec {
+            cwd: worktree.clone(),
+            model: Some("claude-haiku-5-5".into()),
+            env: [
+                (
+                    "FAKE_CLAUDE_LOG".to_owned(),
+                    worktree.join("claude.log").display().to_string(),
+                ),
+                (ENV_AGENT_TOKEN.to_owned(), "agent-token".to_owned()),
+            ]
+            .into(),
+        };
+
+        let prepared = adapter.prepare(&key, &spec).await.expect("prepare");
+        let launch = adapter
+            .spawn(&key, &spec, &SessionBinding::fresh(prepared))
+            .await
+            .expect("claude spawns once its MCP socket exists");
+
+        let socket = agent_dir.join(crate::mcp::MCP_SOCKET_FILE);
+        let egress = agent_dir.join(EGRESS_SOCKET_FILE);
+        assert!(egress.exists(), "the egress proxy is bound for the agent");
+        let mut stream = tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("the agent's MCP socket accepts connections");
+        stream
+            .write_all(b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 401"),
+            "the gateway answers and requires the agent's bearer: {response}"
+        );
+        assert_eq!(sockets.ensure("a1").await, Ok(()), "idempotent");
+
+        adapter.terminate(&launch).await.expect("terminate");
+        sockets.shutdown().await;
+        assert!(!socket.exists() && !egress.exists());
+        daemon.shutdown();
+    }
+}

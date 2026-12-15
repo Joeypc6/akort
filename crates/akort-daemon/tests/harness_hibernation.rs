@@ -11,16 +11,46 @@ use akort_daemon::harness::hibernation::{
 };
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    FakeAdapter, FakeCall, LaunchSpec, PoolError, ReattachRefused, Reattached, RuntimeAdapter,
-    RuntimeClass, SessionKey, SessionLaunch, TerminateOutcome,
+    FakeAdapter, FakeCall, LaunchSpec, PoolError, ReattachRefused, Reattached, ReplayMessage,
+    ReplayRole, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
+    TerminateOutcome, TurnAttempt,
 };
 use akort_daemon::harness::session_store::{
     self as store, Admission, Busy, HandleState, HoldReason, LaunchMarker, ResumeFence,
     SessionHandle, StoreError,
 };
+use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
 use akort_daemon::process::{Liveness, ProcessHost};
+use akort_daemon::state::DaemonState;
 use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use common::TestDir;
+
+/// A first launch through the adapter's own `prepare`, as dispatch would make it.
+async fn spawn_fresh(adapter: &dyn RuntimeAdapter, key: &SessionKey) -> SessionLaunch {
+    let spec = LaunchSpec::default();
+    let binding = SessionBinding::fresh(adapter.prepare(key, &spec).await.expect("prepare"));
+    adapter.spawn(key, &spec, &binding).await.expect("spawn")
+}
+
+/// A fixed spec, standing in for akortd's workspace resolver.
+struct TestSpecs;
+
+impl LaunchSpecSource for TestSpecs {
+    fn launch_spec(
+        &self,
+        _state: &DaemonState,
+        _key: &SessionKey,
+    ) -> Result<LaunchSpec, WorkspaceError> {
+        Ok(LaunchSpec {
+            cwd: std::env::temp_dir(),
+            ..LaunchSpec::default()
+        })
+    }
+}
+
+fn test_specs() -> Arc<dyn LaunchSpecSource> {
+    Arc::new(TestSpecs)
+}
 
 struct ExitedHost;
 
@@ -114,6 +144,7 @@ impl Rig {
                 clock.clone(),
                 Arc::new(ExitedHost),
             )
+            .with_launch_specs(test_specs())
             .with_adapter("claude", claude.clone()),
         );
         Self {
@@ -131,11 +162,7 @@ impl Rig {
     }
 
     async fn warm(&self, key: &SessionKey, last_activity_ms: i64) -> SessionLaunch {
-        let launch = self
-            .claude
-            .spawn(key, &LaunchSpec::default())
-            .await
-            .expect("spawn");
+        let launch = spawn_fresh(&*self.claude, key).await;
         let (key, stored) = (key.clone(), launch.clone());
         store::write(&self.daemon, move |tx| {
             store::put_live_pin(tx, &key);
@@ -339,37 +366,32 @@ impl RuntimeAdapter for Probe {
         &'a self,
         key: &'a SessionKey,
         spec: &'a LaunchSpec,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        self.inner.spawn(key, spec)
+        self.inner.spawn(key, spec, binding)
     }
 
     fn resume<'a>(
         &'a self,
         key: &'a SessionKey,
+        spec: &'a LaunchSpec,
         external_session_id: &'a str,
-        resume_attempt_id: &'a str,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
             self.observe("resuming").await;
             self.inner
-                .resume(key, external_session_id, resume_attempt_id)
+                .resume(key, spec, external_session_id, binding)
                 .await
         })
     }
 
     fn reattach<'a>(
         &'a self,
-        control_channel_uri: &'a str,
-        resume_attempt_id: &'a str,
-        session_bind_token: &'a str,
-        expected_session_gen: i64,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-        self.inner.reattach(
-            control_channel_uri,
-            resume_attempt_id,
-            session_bind_token,
-            expected_session_gen,
-        )
+        self.inner.reattach(key, binding)
     }
 
     fn terminate<'a>(
@@ -403,6 +425,7 @@ async fn fenced_quiescence_holds_admission_until_the_session_settles() {
             rig.clock.clone(),
             Arc::new(ExitedHost),
         )
+        .with_launch_specs(test_specs())
         .with_adapter("claude", probe.clone()),
     );
     probe.hibernator.set(hibernator.clone()).ok();
@@ -572,6 +595,7 @@ async fn crash_before_checkpoint_commit_enters_recovery_hold_never_silent_hibern
         clock.clone(),
         Arc::new(ExitedHost),
     )
+    .with_launch_specs(test_specs())
     .with_adapter("claude", claude.clone());
     let mut outcomes = hibernator.reconcile_on_boot().await.unwrap();
     outcomes.sort_by(|a, b| a.0.cmp(&b.0));
@@ -695,11 +719,14 @@ async fn wake_resumes_the_native_session_by_external_id_and_cycles_cleanly() {
         Some(first.external_session_id.as_str())
     );
     let attempt = handle.resume_attempt_id.clone().expect("attempt id");
-    assert!(rig.claude.calls().contains(&FakeCall::Resume {
-        key: session.clone(),
-        external_session_id: first.external_session_id.clone(),
-        resume_attempt_id: attempt,
-    }));
+    assert!(rig.claude.calls().iter().any(|call| matches!(
+        call,
+        FakeCall::Resume { key, external_session_id, binding }
+            if *key == session
+                && *external_session_id == first.external_session_id
+                && binding.resume_attempt_id == attempt
+                && Some(&binding.session_bind_token) == handle.session_bind_token.as_ref()
+    )));
     assert_eq!(
         spawn_calls(&rig.claude),
         1,
@@ -991,13 +1018,11 @@ mod gated_dispatch {
                     clock,
                     Arc::new(ExitedHost),
                 )
+                .with_launch_specs(test_specs())
                 .with_adapter("claude", claude.clone()),
             );
             let session = key(ids::AGENT_COORDINATOR, ids::ACCOUNT_CLAUDE_TEAM);
-            let launch = claude
-                .spawn(&session, &LaunchSpec::default())
-                .await
-                .expect("spawn");
+            let launch = spawn_fresh(&*claude, &session).await;
             let (stored_key, stored) = (session.clone(), launch);
             store::write(&daemon, move |tx| {
                 store::create_warm(tx, &stored_key, &stored, 0)
@@ -1204,11 +1229,7 @@ mod gated_dispatch {
             WakeOutcome::Fenced(ResumeFence::Paused)
         );
         let other = key(ids::AGENT_COORDINATOR, "acct-warm");
-        let launch = rig
-            .claude
-            .spawn(&other, &LaunchSpec::default())
-            .await
-            .unwrap();
+        let launch = spawn_fresh(&*rig.claude, &other).await;
         let (stored_key, stored) = (other.clone(), launch);
         store::write(&rig.daemon, move |tx| {
             store::create_warm(tx, &stored_key, &stored, 0)
@@ -1411,38 +1432,33 @@ mod gated_dispatch {
             &'a self,
             key: &'a SessionKey,
             spec: &'a LaunchSpec,
+            binding: &'a SessionBinding,
         ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-            self.inner.spawn(key, spec)
+            self.inner.spawn(key, spec, binding)
         }
 
         fn resume<'a>(
             &'a self,
             key: &'a SessionKey,
+            spec: &'a LaunchSpec,
             external_session_id: &'a str,
-            resume_attempt_id: &'a str,
+            binding: &'a SessionBinding,
         ) -> Io<'a, Result<SessionLaunch, PoolError>> {
             Box::pin(async move {
                 self.entered.notify_one();
                 self.release.acquire().await.expect("release").forget();
                 self.inner
-                    .resume(key, external_session_id, resume_attempt_id)
+                    .resume(key, spec, external_session_id, binding)
                     .await
             })
         }
 
         fn reattach<'a>(
             &'a self,
-            control_channel_uri: &'a str,
-            resume_attempt_id: &'a str,
-            session_bind_token: &'a str,
-            expected_session_gen: i64,
+            key: &'a SessionKey,
+            binding: &'a SessionBinding,
         ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-            self.inner.reattach(
-                control_channel_uri,
-                resume_attempt_id,
-                session_bind_token,
-                expected_session_gen,
-            )
+            self.inner.reattach(key, binding)
         }
 
         fn terminate<'a>(
@@ -1537,6 +1553,7 @@ mod gated_dispatch {
                 rig.clock.clone(),
                 Arc::new(ExitedHost),
             )
+            .with_launch_specs(test_specs())
             .with_adapter("claude", slow.clone()),
         );
         let (a, b) = (key("agent-a", "acct"), key("agent-b", "acct"));
@@ -1629,6 +1646,7 @@ mod gated_dispatch {
                 rig.clock.clone(),
                 Arc::new(ExitedHost),
             )
+            .with_launch_specs(test_specs())
             .with_adapter("claude", slow.clone()),
         );
         let a = key("agent-a", "acct");
@@ -2235,6 +2253,7 @@ mod launch_fences {
                 rig.clock.clone(),
                 Arc::new(ExitedHost),
             )
+            .with_launch_specs(test_specs())
             .with_adapter("claude", rig.claude.clone())
             .with_resume_hook(hook),
         )
@@ -2293,6 +2312,302 @@ mod launch_fences {
         assert_eq!(resume_calls(&rig.claude), 0, "Stop beat the launch");
         assert_eq!(spawn_calls(&rig.claude), 1, "only the original warm spawn");
         assert_eq!(rig.claude.live_sessions(&session), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_between_resume_refusal_and_fallback_spawn_launches_nothing() {
+        let rig = Rig::new("r3-unsupported-stop");
+        let session = key("a1", "acct");
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&session, 0).await;
+        rig.hibernator.hibernate(&session).await.unwrap();
+        rig.claude
+            .fail_next_launch(PoolError::ResumeUnsupported("no loadSession".into()));
+
+        let daemon = rig.daemon.clone();
+        let hibernator = hooked(
+            &rig,
+            Arc::new(move |step| {
+                if step == ResumeStep::Spawning {
+                    block_on_write(daemon.clone(), "a1", true, None);
+                }
+            }),
+        );
+        assert_eq!(
+            hibernator.wake(&session).await,
+            Ok(WakeOutcome::Fenced(store::ResumeFence::Stopped))
+        );
+        assert_eq!(resume_calls(&rig.claude), 1, "native resume was refused");
+        assert_eq!(spawn_calls(&rig.claude), 1, "no fallback spawn after Stop");
+        assert_eq!(rig.claude.live_sessions(&session), 0);
+        let handle = get(&rig.daemon, &session).await;
+        assert_eq!(
+            (handle.state, handle.launch_marker),
+            (HandleState::Hibernated, LaunchMarker::Idle)
+        );
+        assert!(
+            handle.external_session_id.is_some(),
+            "a fenced fallback keeps the native session for a later resume"
+        );
+    }
+
+    /// Resumes into a launch that names `other` with a foreign bind token.
+    struct Misreports {
+        inner: Arc<FakeAdapter>,
+        other: SessionLaunch,
+    }
+
+    impl RuntimeAdapter for Misreports {
+        fn adapter_key(&self) -> &'static str {
+            self.inner.adapter_key()
+        }
+
+        fn runtime_class(&self) -> RuntimeClass {
+            self.inner.runtime_class()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.inner.spawn(key, spec, binding)
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _key: &'a SessionKey,
+            _spec: &'a LaunchSpec,
+            _external_session_id: &'a str,
+            _binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            Box::pin(async move { Ok(self.other.clone()) })
+        }
+
+        fn reattach<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+            self.inner.reattach(key, binding)
+        }
+
+        fn terminate<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+        ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+            self.inner.terminate(launch)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_launch_naming_another_live_session_leaves_it_untouched() {
+        let rig = Rig::new("r3-rejected-launch");
+        let (session, bystander) = (key("a1", "acct"), key("a2", "acct"));
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&session, 0).await;
+        rig.hibernator.hibernate(&session).await.unwrap();
+        let other = spawn_fresh(&*rig.claude, &bystander).await;
+
+        let misreports = Arc::new(Misreports {
+            inner: rig.claude.clone(),
+            other: other.clone(),
+        });
+        let hibernator = Hibernator::new(
+            rig.daemon.clone(),
+            rig.sampler.clone(),
+            rig.clock.clone(),
+            Arc::new(ExitedHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", misreports);
+        assert!(matches!(
+            hibernator.wake(&session).await,
+            Err(HibernationError::Pool(PoolError::BindingMismatch(_)))
+        ));
+        assert_eq!(
+            rig.claude.live_sessions(&bystander),
+            1,
+            "bystander untouched"
+        );
+        assert!(
+            rig.claude.calls().iter().all(
+                |call| !matches!(call, FakeCall::Terminate(id) if *id == other.external_session_id)
+            ),
+            "{:?}",
+            rig.claude.calls()
+        );
+        let held = get(&rig.daemon, &session).await;
+        assert_eq!(held.state, HandleState::RecoveryHold);
+        assert_ne!(held.external_session_id, Some(other.external_session_id));
+        let process_id = store::session_process_id(&session);
+        let recorded = rig
+            .daemon
+            .read(|s| s.get::<v1::OwnedProcess>(&process_id).cloned());
+        assert_ne!(
+            recorded.map(|p| p.pid),
+            other.pid,
+            "no foreign identity recorded"
+        );
+    }
+
+    /// A fresh launch with `stop` committed while the spawn is in flight; returns the delivery verdict for the pre-launch claim.
+    async fn deliver_after_fresh_launch(label: &str, stop: bool) -> Result<(), DispatchBlock> {
+        let rig = Rig::new(label);
+        let session = key("a1", "acct");
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.pin(&session).await;
+        let auth = match store::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
+            .await
+            .unwrap()
+        {
+            store::DispatchCheck::Authorized(auth) => auth,
+            other => panic!("{other:?}"),
+        };
+        let turn = TurnFence {
+            turn_gen: auth.turn_gen,
+            pin_gen: auth.pin_gen,
+        };
+        let daemon = rig.daemon.clone();
+        let hibernator = hooked(
+            &rig,
+            Arc::new(move |step| {
+                if stop && step == ResumeStep::Spawning {
+                    block_on_write(daemon.clone(), "a1", true, None);
+                }
+            }),
+        );
+        let Ok(WakeOutcome::Resumed {
+            launch,
+            session_gen,
+        }) = hibernator.launch_fresh(&session, turn).await
+        else {
+            panic!("the spawn was already authorized");
+        };
+        hibernator
+            .revalidate_delivery(&auth, &session, session_gen, &launch)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_permanent_resume_refusal_parks_the_gate_until_the_turn_moves() {
+        let rig = Rig::new("r3-refused-gate");
+        let session = key("a1", "acct");
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&session, 0).await;
+        rig.hibernator.hibernate(&session).await.unwrap();
+        rig.claude
+            .fail_next_launch(PoolError::LaunchRefused("ENOENT: claude".into()));
+
+        let gate = rig.hibernator.clone();
+        assert_eq!(
+            gate.clone().poll_dispatchable("a1".into()).await,
+            DispatchPoll::Pending
+        );
+        rig.hibernator.join_resumes().await;
+        assert_eq!(
+            get(&rig.daemon, &session).await.state,
+            HandleState::Hibernated
+        );
+        let refused = DispatchBlock::ResumeRefused {
+            reason: PoolError::LaunchRefused("ENOENT: claude".into()).to_string(),
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                gate.clone().poll_dispatchable("a1".into()).await,
+                DispatchPoll::Blocked(refused.clone())
+            );
+        }
+        assert_eq!(
+            gate.await_dispatchable("a1").await,
+            DispatchGateDecision::Blocked(refused)
+        );
+        rig.hibernator.join_resumes().await;
+        assert_eq!(
+            resume_calls(&rig.claude),
+            1,
+            "a parked refusal never re-wakes"
+        );
+
+        store::write(&rig.daemon, |tx| {
+            tx.internal()
+                .agents
+                .entry("a1".into())
+                .or_default()
+                .turn_generation += 1;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.hibernator.clone().poll_dispatchable("a1".into()).await,
+            DispatchPoll::Pending,
+            "a new turn retries the resume"
+        );
+        rig.hibernator.join_resumes().await;
+        assert_eq!(resume_calls(&rig.claude), 2);
+        assert_eq!(get(&rig.daemon, &session).await.state, HandleState::Warm);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_dropped_supervised_fresh_launch_still_completes_under_drain() {
+        let rig = Rig::new("r3-supervised-fresh");
+        let session = key("a1", "acct");
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.pin(&session).await;
+        let turn = store::write(&rig.daemon, |tx| Ok(store::turn_fence(tx, "a1")))
+            .await
+            .unwrap();
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (hook_reached, hook_release) = (reached.clone(), release.clone());
+        let hibernator = hooked(
+            &rig,
+            Arc::new(move |step| {
+                if step == ResumeStep::Spawning {
+                    hook_reached.notify_one();
+                    let release = hook_release.clone();
+                    tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(release.notified())
+                    });
+                }
+            }),
+        );
+        let launch = hibernator.launch_fresh_supervised(session.clone(), turn);
+        reached.notified().await;
+        drop(launch);
+        assert_eq!(
+            hibernator
+                .launch_fresh_supervised(session.clone(), turn)
+                .await,
+            Ok(WakeOutcome::Superseded(DispatchBlock::FenceMoved)),
+            "one supervised launch per key"
+        );
+        release.notify_one();
+        let far = tokio::time::Instant::now() + Duration::from_secs(30);
+        hibernator.drain(far, far).await;
+        let handle = get(&rig.daemon, &session).await;
+        assert_eq!(
+            (handle.state, handle.launch_marker),
+            (HandleState::Warm, LaunchMarker::Running)
+        );
+        assert_eq!(rig.claude.live_sessions(&session), 1);
+        assert!(matches!(
+            hibernator.launch_fresh_supervised(session, turn).await,
+            Err(HibernationError::ShuttingDown)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_committed_during_a_fresh_spawn_refuses_delivery() {
+        assert_eq!(
+            deliver_after_fresh_launch("r3-deliver-ok", false).await,
+            Ok(())
+        );
+        assert_eq!(
+            deliver_after_fresh_launch("r3-deliver-stop", true).await,
+            Err(DispatchBlock::Stopped)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2487,6 +2802,7 @@ mod launch_fences {
             common::clock(),
             Arc::new(UnknownHost),
         )
+        .with_launch_specs(test_specs())
         .with_adapter(
             "claude",
             Arc::new(FakeAdapter::new(
@@ -2534,38 +2850,33 @@ mod launch_fences {
             &'a self,
             key: &'a SessionKey,
             spec: &'a LaunchSpec,
+            binding: &'a SessionBinding,
         ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-            self.inner.spawn(key, spec)
+            self.inner.spawn(key, spec, binding)
         }
 
         fn resume<'a>(
             &'a self,
             key: &'a SessionKey,
+            spec: &'a LaunchSpec,
             external_session_id: &'a str,
-            resume_attempt_id: &'a str,
+            binding: &'a SessionBinding,
         ) -> Io<'a, Result<SessionLaunch, PoolError>> {
             Box::pin(async move {
                 self.entered.notify_one();
                 self.release.notified().await;
                 self.inner
-                    .resume(key, external_session_id, resume_attempt_id)
+                    .resume(key, spec, external_session_id, binding)
                     .await
             })
         }
 
         fn reattach<'a>(
             &'a self,
-            control_channel_uri: &'a str,
-            resume_attempt_id: &'a str,
-            session_bind_token: &'a str,
-            expected_session_gen: i64,
+            key: &'a SessionKey,
+            binding: &'a SessionBinding,
         ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-            self.inner.reattach(
-                control_channel_uri,
-                resume_attempt_id,
-                session_bind_token,
-                expected_session_gen,
-            )
+            self.inner.reattach(key, binding)
         }
 
         fn terminate<'a>(
@@ -2613,6 +2924,7 @@ mod launch_fences {
                 rig.clock.clone(),
                 Arc::new(ExitedHost),
             )
+            .with_launch_specs(test_specs())
             .with_adapter("claude", stalling.clone())
             .with_resume_hook(Arc::new(move |step| {
                 if step == ResumeStep::ShutdownFenced {
@@ -2760,6 +3072,7 @@ mod launch_fences {
                 rig.clock.clone(),
                 Arc::new(ExitedHost),
             )
+            .with_launch_specs(test_specs())
             .with_adapter("claude", stalling.clone()),
         );
         hibernator.clone().resume_cold(session.clone());
@@ -2864,7 +3177,7 @@ mod launch_fences {
                 })
                 .await
                 .unwrap();
-            assert_eq!(packet, (format!("thread-{}", session.agent_id), 2, 3, 2, 3));
+            assert_eq!(packet, (format!("thread-{}", session.agent_id), 2, 3, 1, 3));
         }
         let spawns = spawn_calls(&rig.claude);
         assert!(matches!(
@@ -2876,20 +3189,289 @@ mod launch_fences {
             spawns + 1,
             "continues from the transcript, not native resume"
         );
-        let (spawned, spec) = rig.claude.spawn_specs().pop().expect("spawn spec");
-        assert_eq!(spawned, corrupt);
-        let handoff = spec
-            .handoff
-            .expect("replacement launch carries the handoff");
+        assert_eq!(resume_calls(&rig.claude), 0);
+        let warm = get(&rig.daemon, &corrupt).await;
+        assert_eq!(
+            (warm.state, warm.last_delivered_ordinal),
+            (HandleState::Warm, 0),
+            "the replacement native session starts with an empty baseline"
+        );
+
+        let attempt = |turn_id: &str| TurnAttempt {
+            intent_key: format!("intent-{turn_id}"),
+            turn_id: turn_id.into(),
+            turn_generation: 1,
+        };
+        let replay_for = |attempt: TurnAttempt| {
+            let session = corrupt.clone();
+            store::write(&rig.daemon, move |tx| {
+                store::pending_replay(tx, &session, &attempt)
+            })
+        };
+        let replay = replay_for(attempt("turn-new"))
+            .await
+            .unwrap()
+            .expect("replay stays pending after warm commit");
         assert_eq!(
             (
-                handoff.thread_id.as_str(),
-                handoff.covered_from,
-                handoff.covered_to
+                replay.covered_from,
+                replay.covered_to,
+                replay.summary.as_deref()
             ),
-            ("thread-a1", 2, 3)
+            (1, 3, None),
+            "a fresh replacement replays from the start, not from the old session's baseline"
         );
-        assert_eq!(resume_calls(&rig.claude), 0);
+        assert_eq!(
+            replay
+                .messages
+                .iter()
+                .map(|m| m.ordinal)
+                .collect::<Vec<_>>(),
+            Vec::<i64>::new(),
+            "seeded items carry no text body"
+        );
+        set_turn(&rig.daemon, "thread-a1", 3, "turn-3").await;
+        let cut = replay_for(attempt("turn-3")).await.unwrap().unwrap();
+        assert_eq!(
+            (cut.covered_from, cut.covered_to),
+            (1, 2),
+            "the current input is never replayed"
+        );
+
+        let (session, session_gen) = (corrupt.clone(), warm.session_gen);
+        let accepted = store::write(&rig.daemon, move |tx| {
+            let through =
+                store::prepare_delivery(tx, &session, &attempt("turn-3"))?.delivered_through;
+            store::commit_turn_accepted(tx, &session, session_gen, through)
+        })
+        .await
+        .unwrap();
+        assert_eq!(accepted.last_delivered_ordinal, 3);
+        assert_eq!(replay_for(attempt("turn-4")).await.unwrap(), None);
+        let (session, stale_gen) = (corrupt.clone(), warm.session_gen - 1);
+        assert!(matches!(
+            store::write(&rig.daemon, move |tx| {
+                store::commit_turn_accepted(tx, &session, stale_gen, 4)
+            })
+            .await,
+            Err(StoreError::StaleFence { .. })
+        ));
+    }
+
+    /// Makes transcript `ordinal` a text item belonging to `turn_id`.
+    async fn set_turn(daemon: &AkortDaemon, thread_id: &str, ordinal: u64, turn_id: &str) {
+        let (id, thread_id, turn_id) = (
+            format!("{thread_id}-{ordinal}"),
+            thread_id.to_owned(),
+            turn_id.to_owned(),
+        );
+        store::write(daemon, move |tx| {
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", &id, 2)),
+                thread_id,
+                turn_id,
+                ordinal,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    text: "current input".into(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn resume_unsupported_continues_via_handoff_and_replays_until_accepted() {
+        let rig = Rig::new("r3-resume-unsupported");
+        let session = key("a1", "acct");
+        seed_thread(&rig.daemon, "a1", 3).await;
+        let first = rig.warm(&session, 0).await;
+        rig.hibernator.hibernate(&session).await.expect("hibernate");
+        let spawns = spawn_calls(&rig.claude);
+        rig.claude
+            .fail_next_launch(PoolError::ResumeUnsupported("no loadSession".into()));
+
+        let Ok(WakeOutcome::Resumed {
+            launch,
+            session_gen,
+        }) = rig.hibernator.wake(&session).await
+        else {
+            panic!("wake must spawn fresh after an unsupported resume");
+        };
+        assert_eq!(resume_calls(&rig.claude), 1, "native resume was tried once");
+        assert_eq!(spawn_calls(&rig.claude), spawns + 1);
+        assert_ne!(launch.external_session_id, first.external_session_id);
+        let warm = get(&rig.daemon, &session).await;
+        assert_eq!(warm.state, HandleState::Warm);
+        assert_eq!(
+            warm.external_session_id.as_ref(),
+            Some(&launch.external_session_id)
+        );
+        let packets: i64 = rig
+            .daemon
+            .query_ledger(|sql| {
+                Ok(sql.query_row(
+                    "SELECT COUNT(*) FROM handoff_packets WHERE thread_id = 'thread-a1' AND covered_from = 1 AND covered_to = 3",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(packets, 1);
+
+        let attempt = TurnAttempt {
+            intent_key: "intent-4".into(),
+            turn_id: "turn-4".into(),
+            turn_generation: 1,
+        };
+        let (target, pending) = (session.clone(), attempt.clone());
+        let prepared = store::write(&rig.daemon, move |tx| {
+            store::prepare_delivery(tx, &target, &pending)
+        })
+        .await
+        .unwrap();
+        assert_eq!(prepared.delivered_through, 3);
+        let replay = prepared.replay.expect("replay pending for the first turn");
+        assert_eq!((replay.covered_from, replay.covered_to), (1, 3));
+        let turn = akort_daemon::harness::pool::TurnRequest {
+            attempt: attempt.clone(),
+            thread_id: "thread-a1".into(),
+            text: "next".into(),
+            replay: Some(replay),
+        };
+        let accepted = rig.claude.deliver_turn(&launch, &turn).await.unwrap();
+        assert_eq!(rig.claude.deliver_turn(&launch, &turn).await, Ok(accepted));
+        assert_eq!(rig.claude.delivered_turns().len(), 1);
+        set_turn(&rig.daemon, "thread-a1", 4, "turn-later").await;
+        let (target, through) = (session.clone(), prepared.delivered_through);
+        let advanced = store::write(&rig.daemon, move |tx| {
+            store::commit_turn_accepted(tx, &target, session_gen, through)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            advanced.last_delivered_ordinal, 3,
+            "a transcript item committed after preparation was never delivered"
+        );
+        let target = session.clone();
+        assert_eq!(
+            store::write(&rig.daemon, move |tx| {
+                store::pending_replay(tx, &target, &attempt)
+            })
+            .await
+            .unwrap(),
+            None,
+            "the handoff packet is fully delivered"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_resolves_text_and_tool_items_with_roles() {
+        let rig = Rig::new("r3-replay-text");
+        let session = key("a1", "acct");
+        seed_thread(&rig.daemon, "a1", 0).await;
+        rig.pin(&session).await;
+        held(&rig.daemon, &session).await;
+        store::write(&rig.daemon, move |tx| {
+            let thread_id = "thread-a1".to_owned();
+            let bodies = [
+                (
+                    1,
+                    v1::transcript_item::Body::Text(v1::TextSegment {
+                        text: "old".into(),
+                        author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                        ..Default::default()
+                    }),
+                ),
+                (
+                    2,
+                    v1::transcript_item::Body::Text(v1::TextSegment {
+                        text: "please fix".into(),
+                        author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                        ..Default::default()
+                    }),
+                ),
+                (
+                    3,
+                    v1::transcript_item::Body::Tool(v1::ToolSummary {
+                        tool_key: "edit".into(),
+                        summary: "edited a.rs".into(),
+                        ..Default::default()
+                    }),
+                ),
+                (
+                    4,
+                    v1::transcript_item::Body::Marker(v1::MarkerNotice::default()),
+                ),
+                (
+                    5,
+                    v1::transcript_item::Body::Text(v1::TextSegment {
+                        text: "done".into(),
+                        author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                        ..Default::default()
+                    }),
+                ),
+            ];
+            for (ordinal, body) in bodies {
+                let id = format!("{thread_id}-{ordinal}");
+                tx.put(v1::TranscriptItem {
+                    r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                    thread_id: thread_id.clone(),
+                    ordinal,
+                    body: Some(body),
+                    ..Default::default()
+                });
+            }
+            tx.sql
+                .execute("UPDATE effect_ledger SET state = 'settled'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let mut row = get(&rig.daemon, &session).await;
+        row.checkpoint_ref = None;
+        store::write(&rig.daemon, move |tx| store::put_handle(tx, &row))
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(session.clone(), Reconciled::ReleasedViaHandoff)]
+        );
+        let attempt = TurnAttempt {
+            intent_key: "i".into(),
+            turn_id: "turn-next".into(),
+            turn_generation: 1,
+        };
+        let replay = store::write(&rig.daemon, move |tx| {
+            store::pending_replay(tx, &session, &attempt)
+        })
+        .await
+        .unwrap()
+        .expect("pending");
+        assert_eq!(
+            replay.messages,
+            vec![
+                ReplayMessage {
+                    ordinal: 2,
+                    role: ReplayRole::Owner,
+                    text: "please fix".into(),
+                },
+                ReplayMessage {
+                    ordinal: 3,
+                    role: ReplayRole::Agent,
+                    text: "[tool edit] edited a.rs".into(),
+                },
+                ReplayMessage {
+                    ordinal: 5,
+                    role: ReplayRole::Agent,
+                    text: "done".into(),
+                },
+            ]
+        );
     }
 }
 
@@ -2901,8 +3483,9 @@ mod dispatch_runner {
     use akort_daemon::fixture::ids;
     use akort_daemon::harness::hibernation::{DispatchGate, Hibernator};
     use akort_daemon::harness::pool::AdapterRegistry;
-    use akort_daemon::harness::runner::{self, NOT_WIRED_REASON, PoolRunner};
+    use akort_daemon::harness::runner::{self, PoolRunner};
     use akort_daemon::harness::session_store as store;
+    use akort_daemon::harness::workspace::WorkspaceResolver;
     use akort_daemon::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
     use common::{meta, open_seeded, owner, phase, rid};
     use tokio::sync::Notify;
@@ -3083,6 +3666,12 @@ mod dispatch_runner {
         }
     }
 
+    fn ledger(daemon: &Arc<AkortDaemon>) -> Arc<akort_daemon::harness::settle::TurnLedger> {
+        Arc::new(akort_daemon::harness::settle::TurnLedger::new(
+            daemon.clone(),
+        ))
+    }
+
     fn production(daemon: &Arc<AkortDaemon>) -> (AdapterRegistry, Arc<Hibernator>) {
         let registry = AdapterRegistry::production(Arc::new(akort_daemon::process::ProcfsHost));
         let hibernator = Arc::new(
@@ -3092,18 +3681,25 @@ mod dispatch_runner {
                 common::clock(),
                 Arc::new(akort_daemon::process::ProcfsHost),
             )
-            .with_registry(&registry),
+            .with_launch_specs(test_specs())
+            .with_registry(&registry)
+            .with_launch_specs(Arc::new(WorkspaceResolver::default())),
         );
         (registry, hibernator)
     }
 
     #[tokio::test]
-    async fn unwired_runtime_fails_the_send_with_a_reason_and_the_next_send_is_accepted() {
+    async fn unmapped_workspace_fails_the_send_with_a_reason_and_the_next_send_is_accepted() {
         let dir = TestDir::new("final-pool-runner");
         let daemon = open_seeded(&dir, common::clock());
         idle_coordinator(&daemon).await;
         let (registry, hibernator) = production(&daemon);
-        let runner = PoolRunner::new(daemon.clone(), &registry);
+        let runner = PoolRunner::new(
+            daemon.clone(),
+            &registry,
+            hibernator.clone(),
+            ledger(&daemon),
+        );
 
         let first = send(&daemon, "hello").await;
         assert_eq!(phase(&first), v1::ReceiptPhase::Accepted);
@@ -3116,7 +3712,7 @@ mod dispatch_runner {
         let issue = settled.issue.clone().expect("issue");
         assert_eq!(issue.code, Some(v1::IssueCode::ProviderFailure as i32));
         assert!(
-            format!("{:?}", issue.provider).contains(NOT_WIRED_REASON),
+            format!("{:?}", issue.provider).contains("launch spec"),
             "{issue:?}"
         );
 
@@ -3130,8 +3726,9 @@ mod dispatch_runner {
         let daemon = open_seeded(&dir, common::clock());
         idle_coordinator(&daemon).await;
         let (registry, hibernator) = production(&daemon);
-        let worker = runner::spawn_outbox_worker(&daemon, &registry, hibernator.clone())
-            .expect("worker starts");
+        let worker =
+            runner::spawn_outbox_worker(&daemon, &registry, hibernator.clone(), ledger(&daemon))
+                .expect("worker starts");
         let now = tokio::time::Instant::now();
         runner::shutdown_dispatch(
             &hibernator,
@@ -3144,7 +3741,15 @@ mod dispatch_runner {
         let queued = send(&daemon, "after shutdown").await;
         assert_eq!(phase(&queued), v1::ReceiptPhase::Accepted);
         let report = daemon
-            .drain_agent_outbox_gated(&PoolRunner::new(daemon.clone(), &registry), hibernator)
+            .drain_agent_outbox_gated(
+                &PoolRunner::new(
+                    daemon.clone(),
+                    &registry,
+                    hibernator.clone(),
+                    ledger(&daemon),
+                ),
+                hibernator,
+            )
             .await
             .expect("drain");
         assert_eq!(

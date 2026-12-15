@@ -18,6 +18,7 @@ pub const ENV_EGRESS_SOCK: &str = "AKORT_EGRESS_SOCK";
 pub const ENV_AGENT_TOKEN: &str = "AKORT_AGENT_TOKEN";
 
 const DEFAULT_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM", "TZ"];
+const AGENT_HOME_ROOT: &str = "agent-home";
 const FORBIDDEN_HOST_FILES: &[&str] = &[SESSION_TOKEN_FILE, UNIX_SOCKET_FILE, "akortd.sqlite3"];
 
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +116,7 @@ pub struct WorkerSandboxSpec {
     pub agent_id: String,
     pub worktree_path: PathBuf,
     pub allowed_ro_paths: Vec<PathBuf>,
+    pub rw_paths: Vec<PathBuf>,
     pub agent_socket_dir: PathBuf,
     pub mcp_sock_path: Option<PathBuf>,
     pub agent_bearer_token: Option<Zeroizing<String>>,
@@ -136,6 +138,7 @@ impl WorkerSandboxSpec {
             agent_id: agent_id.into(),
             worktree_path: worktree_path.into(),
             allowed_ro_paths: Vec::new(),
+            rw_paths: Vec::new(),
             agent_socket_dir: agent_socket_dir.into(),
             mcp_sock_path: None,
             agent_bearer_token: None,
@@ -153,6 +156,12 @@ impl WorkerSandboxSpec {
 
     pub fn with_allowed_ro_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.allowed_ro_paths.push(path.into());
+        self
+    }
+
+    /// Same-path rw bind; must lie inside [`agent_home_dir`] with no symlink components.
+    pub fn with_rw_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.rw_paths.push(path.into());
         self
     }
 
@@ -253,6 +262,23 @@ pub fn ensure_agent_socket_dir(
     Ok(dir)
 }
 
+pub fn agent_home_dir(state_dir: &Path, agent_id: &str) -> Result<PathBuf, ContainmentError> {
+    validate_agent_id(agent_id)?;
+    Ok(state_dir.join(AGENT_HOME_ROOT).join(agent_id))
+}
+
+/// Creates `$STATE_DIR/agent-home/<agent_id>` (0700, no symlinks) and returns it for `with_rw_path`.
+pub fn ensure_agent_home_dir(
+    state_dir: &Path,
+    agent_id: &str,
+) -> Result<PathBuf, ContainmentError> {
+    validate_agent_id(agent_id)?;
+    let state_dir = std::fs::canonicalize(state_dir)?;
+    let components = [OsStr::new(AGENT_HOME_ROOT), OsStr::new(agent_id)];
+    open_private_dir_chain(&state_dir, &components, DirChainMode::CreatePrivate)?;
+    agent_home_dir(&state_dir, agent_id)
+}
+
 fn validate_agent_id(agent_id: &str) -> Result<(), ContainmentError> {
     if agent_id.is_empty()
         || agent_id.contains(['/', '\\', '\0'])
@@ -343,6 +369,108 @@ fn reject_state_dir_overlap(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirChainMode {
+    CreatePrivate,
+    VerifyPrivate,
+}
+
+#[cfg(unix)]
+fn open_private_dir_chain(
+    base: &Path,
+    components: &[&OsStr],
+    mode: DirChainMode,
+) -> Result<(), ContainmentError> {
+    use rustix::fs::{CWD, Mode, OFlags, fchmod, fstat, mkdirat, openat};
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let daemon_uid = rustix::process::geteuid().as_raw();
+    let mut current = base.to_path_buf();
+    let mut fd = openat(CWD, base, dir_flags, Mode::empty()).map_err(std::io::Error::from)?;
+    for component in components {
+        current.push(component);
+        let invalid = |reason: String| {
+            ContainmentError::InvalidSpec(format!(
+                "rw_path component {}: {reason}",
+                current.display()
+            ))
+        };
+        if mode == DirChainMode::CreatePrivate {
+            match mkdirat(&fd, *component, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(error) => return Err(std::io::Error::from(error).into()),
+            }
+        }
+        // O_NOFOLLOW refuses a symlinked component before anything is created or chmodded under it.
+        fd = openat(&fd, *component, dir_flags | OFlags::NOFOLLOW, Mode::empty()).map_err(
+            |error| invalid(format!("must be a real directory, not a symlink ({error})")),
+        )?;
+        let stat = fstat(&fd).map_err(std::io::Error::from)?;
+        if stat.st_uid != daemon_uid {
+            return Err(invalid(format!(
+                "owned by uid {}, not daemon uid {daemon_uid}",
+                stat.st_uid
+            )));
+        }
+        match mode {
+            DirChainMode::CreatePrivate => {
+                fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(std::io::Error::from)?;
+            }
+            DirChainMode::VerifyPrivate if stat.st_mode & 0o022 != 0 => {
+                return Err(invalid(format!(
+                    "group/world writable (mode {:o})",
+                    stat.st_mode & 0o7777
+                )));
+            }
+            DirChainMode::VerifyPrivate => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn open_private_dir_chain(
+    base: &Path,
+    _components: &[&OsStr],
+    _mode: DirChainMode,
+) -> Result<(), ContainmentError> {
+    Err(ContainmentError::InvalidSpec(format!(
+        "private dir under {} cannot be verified on this platform",
+        base.display()
+    )))
+}
+
+fn validate_rw_path(
+    raw: &Path,
+    state_dir: &Path,
+    agent_id: &str,
+) -> Result<PathBuf, ContainmentError> {
+    let agent_home = agent_home_dir(state_dir, agent_id)?;
+    let components: Vec<&OsStr> = match raw.strip_prefix(state_dir) {
+        Ok(rest) if raw.starts_with(&agent_home) => rest
+            .components()
+            .map(|component| match component {
+                Component::Normal(name) => Ok(name),
+                _ => Err(()),
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|()| {
+                ContainmentError::InvalidSpec(format!(
+                    "rw_path {} must be a normalized path",
+                    raw.display()
+                ))
+            })?,
+        _ => {
+            return Err(ContainmentError::InvalidSpec(format!(
+                "rw_path {} must be inside {}",
+                raw.display(),
+                agent_home.display()
+            )));
+        }
+    };
+    open_private_dir_chain(state_dir, &components, DirChainMode::VerifyPrivate)?;
+    Ok(raw.to_path_buf())
+}
+
 fn verify_agent_socket(
     child: &Path,
     dir_canon: &Path,
@@ -391,6 +519,7 @@ fn is_unix_socket(_path: &Path) -> bool {
 struct ValidatedPaths {
     worktree: PathBuf,
     ro_paths: Vec<PathBuf>,
+    rw_paths: Vec<PathBuf>,
     mcp_sock_path: Option<PathBuf>,
     egress_sock_path: Option<PathBuf>,
     state_dir: PathBuf,
@@ -465,9 +594,18 @@ fn validate_spec(
         }
     }
 
+    let mut rw_paths = Vec::new();
+    for raw in &spec.rw_paths {
+        let path = validate_rw_path(raw, &state_dir, &spec.agent_id)?;
+        if !rw_paths.contains(&path) {
+            rw_paths.push(path);
+        }
+    }
+
     Ok(ValidatedPaths {
         worktree,
         ro_paths,
+        rw_paths,
         mcp_sock_path,
         egress_sock_path,
         state_dir,
@@ -738,12 +876,18 @@ fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError>
     let mut mounts = os_ro_mounts();
     mounts.extend(paths.ro_paths.iter().cloned().map(Mount::RoBind));
     mounts.push(Mount::Bind(paths.worktree.clone()));
+    mounts.extend(paths.rw_paths.iter().cloned().map(Mount::Bind));
     let sockets: Vec<&PathBuf> = [&paths.mcp_sock_path, &paths.egress_sock_path]
         .into_iter()
         .flatten()
         .collect();
     mounts.extend(sockets.iter().map(|socket| Mount::Bind((*socket).clone())));
-    validate_mounts(&mounts, &paths.state_dir, &sockets)?;
+    let state_dir_grants: Vec<&PathBuf> = sockets
+        .iter()
+        .copied()
+        .chain(paths.rw_paths.iter())
+        .collect();
+    validate_mounts(&mounts, &paths.state_dir, &state_dir_grants)?;
     Ok(mounts)
 }
 
@@ -751,7 +895,7 @@ fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError>
 fn validate_mounts(
     mounts: &[Mount],
     state_dir: &Path,
-    agent_sockets: &[&PathBuf],
+    state_dir_grants: &[&PathBuf],
 ) -> Result<(), ContainmentError> {
     for mount in mounts {
         let (Mount::RoBind(source) | Mount::Bind(source)) = mount else {
@@ -763,7 +907,7 @@ fn validate_mounts(
                 source.display()
             ))
         })?;
-        if agent_sockets.iter().any(|socket| **socket == canon) {
+        if state_dir_grants.iter().any(|granted| **granted == canon) {
             continue;
         }
         reject_state_dir_overlap(&canon, state_dir, "mount source")?;
@@ -1174,6 +1318,162 @@ mod tests {
         ));
         let unrelated = std::env::temp_dir().join("akort-not-mounted");
         assert!(validate_mounts(&mounts, &unrelated, &[]).is_ok());
+    }
+
+    fn private_dir(path: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(path).expect("private dir");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::canonicalize(path).expect("canon")
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[test]
+    fn binds_per_agent_home_read_write_at_same_path() {
+        let fx = Fixture::new();
+        assert!(agent_home_dir(&fx.state_dir, "../x").is_err());
+        assert!(ensure_agent_home_dir(&fx.state_dir, "..").is_err());
+        let state = std::fs::canonicalize(&fx.state_dir).expect("canon");
+        set_mode(&private_dir(&state.join("agent-home")), 0o755);
+        let home = ensure_agent_home_dir(&fx.state_dir, "agent-w1").expect("agent home");
+        assert_eq!(home, state.join("agent-home").join("agent-w1"));
+        assert_eq!(mode_of(&home), 0o700);
+        assert_eq!(mode_of(home.parent().expect("parent")), 0o700);
+        set_mode(&home, 0o777);
+        assert_eq!(
+            ensure_agent_home_dir(&fx.state_dir, "agent-w1").expect("re-ensure"),
+            home
+        );
+        assert_eq!(mode_of(&home), 0o700);
+
+        let mcp_sock = fx.sock_dir.join("mcp.sock");
+        let _mcp = std::os::unix::net::UnixListener::bind(&mcp_sock).expect("bind mcp");
+        let nested = private_dir(&home.join("projects"));
+        let spec = fx
+            .spec(&fx.worktree)
+            .with_mcp_sock_path(&mcp_sock)
+            .with_rw_path(&home)
+            .with_rw_path(&nested);
+        let mounts = plan(&ContainmentPolicy::new(), &spec).expect("valid rw spec");
+        let mut args = Vec::new();
+        append_mounts(&mut args, &mounts);
+        for path in [&home, &nested] {
+            assert!(args.windows(3).any(|w| w[0] == "--bind"
+                && w[1].as_os_str() == path.as_os_str()
+                && w[2].as_os_str() == path.as_os_str()));
+        }
+    }
+
+    #[test]
+    fn refuses_rw_path_outside_own_agent_home() {
+        let fx = Fixture::new();
+        let state = std::fs::canonicalize(&fx.state_dir).expect("canon");
+        let other_home = ensure_agent_home_dir(&fx.state_dir, "agent-w2").expect("other home");
+        let outside_state = private_dir(&fx.root.join("outside-state"));
+        let worktree = std::fs::canonicalize(&fx.worktree).expect("canon");
+        let inner_worktree = private_dir(&fx.worktree.join("inner"));
+        let root = std::fs::canonicalize(&fx.root).expect("canon");
+        let sock_dir = std::fs::canonicalize(&fx.sock_dir).expect("canon");
+        for bad in [
+            &outside_state,
+            &worktree,
+            &inner_worktree,
+            &root,
+            &state,
+            &state.join("agent-home"),
+            &other_home,
+            &private_dir(&state.join("stray")),
+            &sock_dir,
+            &state.join("agent-sockets"),
+            &state.join(SESSION_TOKEN_FILE),
+            &PathBuf::from("/tmp"),
+        ] {
+            assert_invalid(&fx.spec(&fx.worktree).with_rw_path(bad));
+        }
+    }
+
+    #[test]
+    fn refuses_symlinked_agent_home_without_touching_target() {
+        let fx = Fixture::new();
+        let state = std::fs::canonicalize(&fx.state_dir).expect("canon");
+        let target = private_dir(&fx.root.join("victim"));
+        set_mode(&target, 0o755);
+        let home_root = private_dir(&state.join("agent-home"));
+        std::os::unix::fs::symlink(&target, home_root.join("agent-w1")).expect("symlink");
+        assert!(ensure_agent_home_dir(&fx.state_dir, "agent-w1").is_err());
+        assert_eq!(mode_of(&target), 0o755);
+        assert_invalid(
+            &fx.spec(&fx.worktree)
+                .with_rw_path(home_root.join("agent-w1")),
+        );
+    }
+
+    #[test]
+    fn refuses_symlinked_agent_home_parent_without_touching_target() {
+        let fx = Fixture::new();
+        let state = std::fs::canonicalize(&fx.state_dir).expect("canon");
+        let target = private_dir(&fx.root.join("victim-root"));
+        set_mode(&target, 0o755);
+        std::os::unix::fs::symlink(&target, state.join("agent-home")).expect("symlink");
+        assert!(ensure_agent_home_dir(&fx.state_dir, "agent-w1").is_err());
+        assert_eq!(mode_of(&target), 0o755);
+        assert!(!target.join("agent-w1").exists());
+        assert_invalid(
+            &fx.spec(&fx.worktree)
+                .with_rw_path(state.join("agent-home/agent-w1")),
+        );
+    }
+
+    #[test]
+    fn refuses_rw_path_symlink_escape_and_non_normalized_forms() {
+        let fx = Fixture::new();
+        let home = ensure_agent_home_dir(&fx.state_dir, "agent-w1").expect("agent home");
+        let link = fx.root.join("home-link");
+        std::os::unix::fs::symlink(&home, &link).expect("symlink");
+        assert_invalid(&fx.spec(&fx.worktree).with_rw_path(&link));
+        let escape = home.join("escape");
+        std::os::unix::fs::symlink(&fx.state_dir, &escape).expect("symlink");
+        assert_invalid(&fx.spec(&fx.worktree).with_rw_path(&escape));
+        assert_invalid(&fx.spec(&fx.worktree).with_rw_path(home.join("../agent-w1")));
+        assert_invalid(&fx.spec(&fx.worktree).with_rw_path("relative/home"));
+        assert_invalid(&fx.spec(&fx.worktree).with_rw_path(home.join("missing")));
+        let file = home.join("file");
+        std::fs::write(&file, "x").expect("file");
+        assert_invalid(&fx.spec(&fx.worktree).with_rw_path(&file));
+    }
+
+    #[test]
+    fn refuses_group_or_world_writable_rw_path_chain() {
+        let fx = Fixture::new();
+        let home = ensure_agent_home_dir(&fx.state_dir, "agent-w1").expect("agent home");
+        let nested = private_dir(&home.join("nested"));
+        for dir in [home.parent().expect("parent"), &home, &nested] {
+            for mode in [0o777, 0o770, 0o702] {
+                set_mode(dir, mode);
+                assert_invalid(&fx.spec(&fx.worktree).with_rw_path(&nested));
+            }
+            set_mode(dir, 0o700);
+        }
+        assert!(
+            plan(
+                &ContainmentPolicy::new(),
+                &fx.spec(&fx.worktree).with_rw_path(&nested)
+            )
+            .is_ok()
+        );
     }
 
     #[test]

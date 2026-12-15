@@ -229,16 +229,35 @@ pub trait ProcessHost: Send + Sync {
     fn inspect(&self, pid: u32, start_identity: &str) -> Liveness;
 }
 
-/// Linux `/proc` identity: the kernel start time (field 22 of `/proc/<pid>/stat`).
+/// Linux `/proc` identity `procfs:<boot_id>:<start ticks>`; ticks (field 22 of `/proc/<pid>/stat`) alone repeat across reboots.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProcfsHost;
+
+const PROCFS_IDENTITY_PREFIX: &str = "procfs:";
 
 impl ProcfsHost {
     pub fn start_identity(pid: u32) -> Option<String> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let after_comm = stat.rsplit_once(')')?.1;
         let start = after_comm.split_whitespace().nth(19)?;
-        Some(format!("procfs:{start}"))
+        Some(format!(
+            "{PROCFS_IDENTITY_PREFIX}{}:{start}",
+            Self::boot_id()?
+        ))
+    }
+
+    /// This boot's `/proc/sys/kernel/random/boot_id`.
+    pub fn boot_id() -> Option<String> {
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+        Some(id.trim().to_owned()).filter(|id| !id.is_empty())
+    }
+
+    /// The boot a recorded identity was captured on; `None` for legacy tick-only or foreign identities.
+    fn recorded_boot(start_identity: &str) -> Option<&str> {
+        let (boot, ticks) = start_identity
+            .strip_prefix(PROCFS_IDENTITY_PREFIX)?
+            .split_once(':')?;
+        (!boot.is_empty() && !ticks.is_empty()).then_some(boot)
     }
 }
 
@@ -272,6 +291,14 @@ impl ProcfsHost {
 
 impl ProcessHost for ProcfsHost {
     fn inspect(&self, pid: u32, start_identity: &str) -> Liveness {
+        let Some(recorded_boot) = Self::recorded_boot(start_identity) else {
+            return Liveness::Unknown;
+        };
+        match Self::boot_id() {
+            Some(boot) if boot != recorded_boot => return Liveness::Exited,
+            Some(_) => {}
+            None => return Liveness::Unknown,
+        }
         let found = Self::start_identity(pid);
         let absent = found.is_none() && Self::pid_absent(pid);
         Self::classify(found, start_identity, absent)
@@ -334,5 +361,48 @@ mod liveness_tests {
             ProcfsHost::classify(None, &found, ProcfsHost::pid_absent(pid)),
             Liveness::Unknown
         );
+    }
+
+    /// Own pid's identity rewritten with another boot id or without one.
+    #[cfg(target_os = "linux")]
+    fn own_identity_variants() -> (u32, String, String, String) {
+        let pid = std::process::id();
+        let found = ProcfsHost::start_identity(pid).expect("own identity");
+        let ticks = found
+            .rsplit_once(':')
+            .expect("boot-bound identity")
+            .1
+            .to_owned();
+        let other_boot =
+            format!("{PROCFS_IDENTITY_PREFIX}00000000-0000-0000-0000-000000000000:{ticks}");
+        let legacy = format!("{PROCFS_IDENTITY_PREFIX}{ticks}");
+        (pid, found, other_boot, legacy)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_is_bound_to_the_boot_it_was_captured_on() {
+        let (pid, found, other_boot, legacy) = own_identity_variants();
+        assert_eq!(
+            ProcfsHost::recorded_boot(&found),
+            ProcfsHost::boot_id().as_deref()
+        );
+        assert_eq!(
+            ProcfsHost.inspect(pid, &found),
+            Liveness::Alive,
+            "same boot, same start"
+        );
+        assert_eq!(
+            ProcfsHost.inspect(pid, &other_boot),
+            Liveness::Exited,
+            "a process recorded on another boot cannot exist now, even if pid and ticks match"
+        );
+        assert_eq!(
+            ProcfsHost.inspect(pid, &legacy),
+            Liveness::Unknown,
+            "a tick-only identity proves nothing"
+        );
+        let other_ticks = format!("{}:0", found.rsplit_once(':').unwrap().0);
+        assert_eq!(ProcfsHost.inspect(pid, &other_ticks), Liveness::Reused);
     }
 }
