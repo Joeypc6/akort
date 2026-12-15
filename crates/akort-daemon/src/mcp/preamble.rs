@@ -231,6 +231,12 @@ impl RoleInstructions {
         }
     }
 
+    /// Turn-1 assembly: session context plus doc pointers for the session's owned files.
+    pub fn for_turn_one(&self, ctx: &RoleInstructionContext, docs: &dyn DocHintSource) -> Self {
+        self.with_session_context(ctx)
+            .with_doc_hints(&docs.matching_doc_ids(&ctx.agent_id, &ctx.owned_files))
+    }
+
     /// Turn-1 `matching_doc_ids` pointer section; adds nothing when no docs match.
     pub fn with_doc_hints(&self, hints: &[DocHint]) -> Self {
         let mut sections = self.sections.clone();

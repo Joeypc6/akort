@@ -140,7 +140,14 @@ async fn main() -> ExitCode {
     let mcp_pool = akort_daemon::mcp::ExternalMcpPool::with_config(
         akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon),
     );
-    let mcp_gateway = akort_daemon::mcp::McpGateway::new(daemon.clone(), mcp_authority, mcp_pool);
+    let mcp_gateway = akort_daemon::mcp::McpGateway::with_seams(
+        daemon.clone(),
+        std::sync::Arc::new(mcp_authority),
+        std::sync::Arc::new(mcp_pool),
+        akort_daemon::mcp::McpGatewayConfig::new(),
+        std::sync::Arc::new(akort_daemon::mcp::advisories::AdvisoryTracker::new()),
+        std::sync::Arc::new(akort_daemon::docs::DocHints::new(daemon.clone())),
+    );
     let rotation_sink = std::sync::Arc::new(akort_daemon::mission::rotation::RotationSink::new(
         daemon.clone(),
     ));

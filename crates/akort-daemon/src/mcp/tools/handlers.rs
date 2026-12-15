@@ -70,6 +70,7 @@ const DOCS_ACTIONS: &[ActionSpec] = &[
     full_read_action("list_stale"),
     write_action("upsert"),
     write_action("mark_verified"),
+    write_action("rebuild_index"),
 ];
 const WAVE_ACTIONS: &[ActionSpec] = &[
     read_action("list"),
@@ -289,11 +290,12 @@ pub(super) async fn dispatch_mcp_tool(
         McpTool::PlanManage => {
             dispatch_plan_manage(daemon, actor, spec.name, &args, &request_id).await?
         }
-        McpTool::ScopeManage | McpTool::Docs => {
-            return Err(McpError::Unsupported(format!(
-                "{} is available in Wave 3C (migration 0008)",
-                tool.name()
-            )));
+        McpTool::ScopeManage => {
+            wave3c::scope::dispatch_scope_manage(daemon, actor, spec.name, &args, &request_id)
+                .await?
+        }
+        McpTool::Docs => {
+            wave3c::docs::dispatch_docs(daemon, actor, spec.name, &args, &request_id).await?
         }
         McpTool::FileGrant => dispatch_file_grant(daemon, actor, &args, &request_id).await?,
         McpTool::ContractManage => match spec.name {
