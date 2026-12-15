@@ -387,6 +387,13 @@ pub(crate) fn install_pin(
     );
     if let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() {
         agent.pin_ref = pin.r#ref.clone();
+        if agent.overlay.as_ref().is_some_and(|overlay| {
+            overlay.error.as_ref().is_some_and(|error| {
+                error.reason_code == review_gates::WAITING_ON_CROSS_FAMILY_QUOTA
+            })
+        }) {
+            agent.overlay = None;
+        }
         bump(&mut agent.r#ref);
         tx.put(agent);
     }
@@ -465,6 +472,29 @@ fn cross_family_ok(
     })
 }
 
+/// The typed wait for a reviewer that has no admitting cross-family route; `None` when its author has no pinned route to differ from.
+fn cross_family_wait(state: &DaemonState, author: Option<&str>) -> Option<crate::error::Rejection> {
+    let author = author.filter(|author| {
+        state
+            .get::<v1::Pin>(author)
+            .is_some_and(|pin| pin.route.is_some())
+    })?;
+    Some(crate::error::gate_blocked(
+        v1::Ref {
+            kind: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+            id: author.to_owned(),
+            ..Default::default()
+        },
+        1,
+    ))
+}
+
+/// A route with no admitting account: the typed cross-family wait for a reviewer, a plain `GATE_BLOCKED` otherwise.
+fn no_account(state: &DaemonState, agent_id: &str) -> crate::error::Rejection {
+    cross_family_wait(state, reviewer_author(state, agent_id).as_deref())
+        .unwrap_or_else(|| issue(IssueCode::GateBlocked))
+}
+
 fn resolve_route_account(
     tx: &Tx,
     agent_id: &str,
@@ -494,7 +524,7 @@ fn resolve_route_account(
                 return Err(invalid());
             }
             if !account_admits(tx.state(), key, now_ms(tx)) {
-                return Err(issue(IssueCode::GateBlocked));
+                return Err(no_account(tx.state(), agent_id));
             }
             Ok(key.to_owned())
         }
@@ -504,7 +534,7 @@ fn resolve_route_account(
                 tx.get::<v1::Account>(key)
                     .is_some_and(|a| a.harness_key == target_route.harness_key)
             })
-            .ok_or_else(|| issue(IssueCode::GateBlocked)),
+            .ok_or_else(|| no_account(tx.state(), agent_id)),
     }
 }
 
@@ -568,6 +598,18 @@ fn settle_pending_route_rejected(
     current_revision: u64,
     winner: Option<v1::Ref>,
 ) -> Result<(), crate::error::Rejection> {
+    settle_pending_route_blocked(tx, agent_id, pending, code, current_revision, winner, None)
+}
+
+fn settle_pending_route_blocked(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: PendingRouteSwitch,
+    code: IssueCode,
+    current_revision: u64,
+    winner: Option<v1::Ref>,
+    blockers: Option<v1::Ref>,
+) -> Result<(), crate::error::Rejection> {
     let Some(device_id) = resolve_pending_route_device(tx, &pending)? else {
         return Ok(());
     };
@@ -584,6 +626,8 @@ fn settle_pending_route_rejected(
                 code: Some(code as i32),
                 current_revision: (code == IssueCode::RevisionConflict).then_some(current_revision),
                 winner,
+                blocker_count: blockers.as_ref().map(|_| 1),
+                blockers,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1144,7 +1188,8 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         return Err(invalid());
     }
     if chosen.is_none()
-        && let Some(rejection) = family_blocked
+        && let Some(rejection) =
+            family_blocked.or_else(|| cross_family_wait(tx.state(), author.as_deref()))
     {
         return Err(rejection);
     }
@@ -1443,6 +1488,7 @@ fn resolve_review(
         plan_id,
         structural_revision: subject.structural_revision,
         review_generation: subject.review_generation,
+        admitted_review_id: None,
     };
     Ok(Some((binding, live_holder)))
 }
@@ -1695,6 +1741,18 @@ pub(crate) fn rollover(
         }
     }
     set_agent_state(tx, agent_id, AgentState::Queued);
+    if cross_family_wait(tx.state(), author.as_deref()).is_some() {
+        // The queue write stays so the account cooldown commits; the overlay makes the wait readable on the agent row.
+        set_overlay(
+            tx,
+            agent_id,
+            &v1::ProviderError {
+                class: Some(ErrorClass::MacroQuotaExhausted as i32),
+                reason_code: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+                ..Default::default()
+            },
+        );
+    }
     Ok(None)
 }
 
@@ -1742,8 +1800,8 @@ pub(crate) fn report_provider_error(
                     .unwrap_or(i64::MAX)
                     .saturating_mul(1_000);
                 if now.saturating_sub(since) >= threshold_ms {
-                    next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
                     clear_overlay(tx, agent_id);
+                    next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
                 }
             }
         }
@@ -1769,8 +1827,8 @@ pub(crate) fn report_provider_error(
                 bump(&mut account.r#ref);
                 tx.put(account);
             }
-            next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
             clear_overlay(tx, agent_id);
+            next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
         }
         ErrorClass::SessionLost => {
             let turn = tx
@@ -1935,7 +1993,7 @@ fn move_to_primary(
     let account = ranked_accounts(tx.state(), &primary.pool_key, now_ms(tx))
         .into_iter()
         .next()
-        .ok_or_else(|| issue(IssueCode::GateBlocked))?;
+        .ok_or_else(|| no_account(tx.state(), agent_id))?;
     if let Some(lease) = pin.inference_slot_lease_id.clone() {
         crate::remote::enqueue_slot_release(tx, agent_id, &lease);
     }
@@ -2010,6 +2068,7 @@ pub(crate) fn turn_boundary(
                 .map(|agent| agent.execution_environment_id.clone())
                 .filter(|env| !env.is_empty())
                 .unwrap_or_else(|| tx.env.to_owned());
+            let mut blocked_on = None;
             let resolved = v1::RouteTarget::decode(pending.route_bytes.as_slice())
                 .ok()
                 .filter(|route| !route.model_key.is_empty())
@@ -2021,6 +2080,7 @@ pub(crate) fn turn_boundary(
                         &target_route,
                         pending.account_key.as_deref(),
                     )
+                    .map_err(|rejection| blocked_on = rejection.issue().blockers.clone())
                     .ok()?;
                     Some((target_route, mode, account_key))
                 });
@@ -2041,13 +2101,14 @@ pub(crate) fn turn_boundary(
                 settle_pending_route_completed(tx, agent_id, pending, &next)?;
                 return Ok(Some(next));
             }
-            settle_pending_route_rejected(
+            settle_pending_route_blocked(
                 tx,
                 agent_id,
                 pending,
                 IssueCode::GateBlocked,
                 pin_generation,
                 existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
+                blocked_on,
             )?;
         }
     }

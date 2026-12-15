@@ -233,8 +233,54 @@ fn rejection_step(
                 args,
             ))
         }
+        v1::IssueCode::GateBlocked => {
+            let node_id = blockers("id").unwrap_or_default();
+            // A gate rejection names `lane_blockers`; the PR gap behind it is plan data, so it needs `plan_read`.
+            let gap = match blockers("kind") {
+                Some(kind @ (plan_engine::review_gates::CI_EVIDENCE_MISSING | NO_LINKED_PR)) => {
+                    Some(kind)
+                }
+                Some("lane_blockers") if view.can(BuiltInTool::PlanRead) => {
+                    pr_gap(state, node_id)
+                }
+                _ => None,
+            };
+            match gap {
+                Some(NO_LINKED_PR) => Some(view.step(
+                    format!("no_linked_pr: node {node_id} has no linked PR; link its PR before land_lane"),
+                    None,
+                    None,
+                )),
+                Some(_) => Some(view.step(
+                    "ci_evidence_missing: no CI observed at head; wait for checks or set requires_pr=false".into(),
+                    None,
+                    None,
+                )),
+                None => None,
+            }
+        }
         _ => None,
     }
+}
+
+const NO_LINKED_PR: &str = "no_linked_pr";
+
+/// The PR gap that blocks a PR-requiring lane: no linked PR, or a PR with no check observed at its head.
+fn pr_gap(state: &DaemonState, node_id: &str) -> Option<&'static str> {
+    let node = state.get::<v1::PlanNode>(node_id)?;
+    if !plan_engine::review_gates::requires_pr(node) {
+        return None;
+    }
+    let Some(pr) = plan_engine::lane_pr(state, node_id) else {
+        return Some(NO_LINKED_PR);
+    };
+    let pr_id = ref_id(&pr.r#ref);
+    let observed = state
+        .tables
+        .pr_checks
+        .values()
+        .any(|check| check.pr_id == pr_id && check.head_sha == pr.head_sha);
+    (!observed).then_some(plan_engine::review_gates::CI_EVIDENCE_MISSING)
 }
 
 fn error_step(view: &RailView<'_>, tool: Option<McpTool>, err: &McpError) -> Option<NextStep> {
@@ -420,8 +466,28 @@ fn approved_at(lane: &v1::PlanNode, head_sha: &str) -> bool {
 }
 
 fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, String)> {
-    plan_engine::review_gates::unmet_stage_checks(state, agent_id)
-        .into_iter()
+    let stage_ids: Vec<String> = state
+        .tables
+        .stages
+        .values()
+        .filter(|stage| {
+            stage
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.id == agent_id)
+        })
+        .map(|stage| ref_id(&stage.r#ref))
+        .collect();
+    state
+        .tables
+        .stage_checks
+        .values()
+        .filter(|check| {
+            stage_ids.contains(&check.stage_id)
+                && check.required
+                && !check.satisfied
+                && check.waiver.is_none()
+        })
         .min_by(|a, b| (&a.stage_id, a.ordinal).cmp(&(&b.stage_id, b.ordinal)))
         .map(|check| (ref_id(&check.r#ref), check.name.clone()))
 }
@@ -832,6 +898,151 @@ mod tests {
         let step = rail_for(&daemon, WORKER, CanonicalRole::Implementer, Some(&blocked));
         assert_eq!(step.hint, "GATE_BLOCKED: re-read state before retrying");
         assert_eq!(step.recommended_tool.as_deref(), Some("akort.plan_manage"));
+        daemon.shutdown();
+    }
+
+    fn gate_blocked_payload(kind: &str, id: &str) -> Value {
+        json!({
+            "phase": "rejected",
+            "issue": {
+                "code": v1::IssueCode::GateBlocked.as_str_name(),
+                "blockers": { "kind": kind, "id": id },
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn rail_escalates_a_cross_family_quota_wait() {
+        let (_dir, daemon) = open();
+        seed(&daemon, v1::AgentState::Running, vec![]).await;
+        let payload = gate_blocked_payload(
+            plan_engine::review_gates::WAITING_ON_CROSS_FAMILY_QUOTA,
+            "agent-author",
+        );
+        let step = rail_payload(&daemon, LEAD, CanonicalRole::Lead, &payload);
+        assert!(
+            step.hint.starts_with("waiting_on_cross_family_quota")
+                && step.hint.ends_with("escalate"),
+            "{}",
+            step.hint
+        );
+        assert_eq!(
+            step.recommended_tool, None,
+            "escalate is not served until Wave 3C, so the rail names it in the hint only"
+        );
+        assert_eq!(step.recommended_args, None);
+        let other = gate_blocked_payload("not_a_known_blocker", "agent-author");
+        let step = rail_payload(&daemon, LEAD, CanonicalRole::Lead, &other);
+        assert!(!step.hint.contains("escalate"), "{}", step.hint);
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rail_routes_use_land_lane_to_land_lane() {
+        let (_dir, daemon) = open();
+        seed(
+            &daemon,
+            v1::AgentState::Running,
+            vec![(lane("lane-ns-pr", WORKER), meta(false, true, None))],
+        )
+        .await;
+        daemon
+            .host(|tx| {
+                tx.put(v1::PullRequest {
+                    r#ref: Some(tx.make_ref("prs", "pr-ns-1", 1)),
+                    lane_id: "lane-ns-pr".into(),
+                    head_sha: "sha-pr-1".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let payload = gate_blocked_payload(plan_engine::review_gates::USE_LAND_LANE, "lane-ns-pr");
+        let step = rail_payload(&daemon, LEAD, CanonicalRole::Lead, &payload);
+        assert!(step.hint.starts_with("use_land_lane"), "{}", step.hint);
+        assert!(step.hint.contains("lane-ns-pr"), "{}", step.hint);
+        assert_eq!(
+            step.recommended_tool.as_deref(),
+            Some("akort.lane_complete")
+        );
+        assert_eq!(
+            step.recommended_args,
+            Some(json!({ "action": "land_lane", "node_id": "lane-ns-pr", "head_sha": "sha-pr-1" }))
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rail_names_the_pr_gap_behind_a_gate_rejection() {
+        let (_dir, daemon) = open();
+        let mut pr_lane = lane("lane-ns-pr", WORKER);
+        pr_lane.requires_pr = Some(true);
+        let mut plain = lane("lane-ns-plain", WORKER);
+        plain.requires_pr = Some(false);
+        seed(
+            &daemon,
+            v1::AgentState::Running,
+            vec![
+                (pr_lane, meta(false, true, None)),
+                (plain, meta(false, true, None)),
+            ],
+        )
+        .await;
+        let ci =
+            "ci_evidence_missing: no CI observed at head; wait for checks or set requires_pr=false";
+        let step = |payload: &Value| rail_payload(&daemon, LEAD, CanonicalRole::Lead, payload);
+
+        let direct = step(&gate_blocked_payload("no_linked_pr", "lane-ns-pr"));
+        assert!(direct.hint.starts_with("no_linked_pr"), "{}", direct.hint);
+        assert_eq!(direct.recommended_tool, None);
+        let direct = step(&gate_blocked_payload("ci_evidence_missing", "lane-ns-pr"));
+        assert_eq!(direct.hint, ci);
+        assert_eq!(direct.recommended_tool, None);
+
+        let gate = gate_blocked_payload("lane_blockers", "lane-ns-pr");
+        assert!(step(&gate).hint.starts_with("no_linked_pr"));
+        daemon
+            .host(|tx| {
+                tx.put(v1::PullRequest {
+                    r#ref: Some(tx.make_ref("prs", "pr-ns-1", 1)),
+                    lane_id: "lane-ns-pr".into(),
+                    head_sha: "sha-pr-1".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(step(&gate).hint, ci);
+        daemon
+            .host(|tx| {
+                tx.put(v1::PrCheck {
+                    r#ref: Some(tx.make_ref("pr_checks", "check-ns-1", 1)),
+                    pr_id: "pr-ns-1".into(),
+                    head_sha: "sha-pr-1".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let observed = step(&gate);
+        assert!(
+            !observed.hint.starts_with("ci_evidence_missing")
+                && !observed.hint.starts_with("no_linked_pr"),
+            "{}",
+            observed.hint
+        );
+        let plain_node = step(&gate_blocked_payload("lane_blockers", "lane-ns-plain"));
+        assert!(
+            !plain_node.hint.starts_with("no_linked_pr"),
+            "a node that needs no PR is never told to link one: {}",
+            plain_node.hint
+        );
         daemon.shutdown();
     }
 
