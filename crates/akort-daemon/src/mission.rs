@@ -26,6 +26,8 @@ use crate::scheduler;
 use crate::state::{AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
+pub(crate) mod waves;
+
 pub const OUTBOX_KIND_STEER: &str = "steer_agent";
 pub const OUTBOX_KIND_RESTART_AGENT: &str = "restart_agent";
 pub const OUTBOX_KIND_SEND: &str = "send_agent";
@@ -1219,11 +1221,23 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
 
 pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> Decision {
     let agent_id = agent_target(&request.meta)?;
+    // Unknown agent wins over a bad policy, as before the restart_in_tx split.
+    tx.get::<v1::Agent>(&agent_id).ok_or_else(not_found)?;
+    let policy: v1::ContextPolicy = enum_field("context_policy", request.context_policy)?;
+    restart_in_tx(tx, agent_id, policy, None, request.meta.as_ref())
+}
+
+pub(crate) fn restart_in_tx(
+    tx: &mut Tx,
+    agent_id: String,
+    policy: v1::ContextPolicy,
+    _seed: Option<v1::Ref>,
+    meta: Option<&v1::CommandMeta>,
+) -> Decision {
     let agent = tx
         .get::<v1::Agent>(&agent_id)
         .cloned()
         .ok_or_else(not_found)?;
-    let policy: v1::ContextPolicy = enum_field("context_policy", request.context_policy)?;
     let mission_id = mission_of_agent(tx.state(), &agent_id).unwrap_or_default();
     if tx
         .get::<v1::Mission>(&mission_id)
@@ -1279,9 +1293,7 @@ pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> D
         .request_id
         .map(str::to_owned)
         .unwrap_or_else(|| tx.next_id("restart"));
-    let target_bytes = request
-        .meta
-        .as_ref()
+    let target_bytes = meta
         .and_then(|m| m.target.as_ref())
         .map(Message::encode_to_vec)
         .unwrap_or_default();
@@ -1292,7 +1304,7 @@ pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> D
     let actor = tx.actor.to_owned();
     let device_id = (!tx.device.is_empty())
         .then(|| tx.device.to_owned())
-        .or_else(|| request.meta.as_ref().map(|m| m.device_id.clone()))
+        .or_else(|| meta.map(|m| m.device_id.clone()))
         .unwrap_or_default();
     let intent_key = restart_intent_key(&agent_id, &actor, &device_id, &command_id);
     let payload = AgentOutboxPayload::RestartAgent {

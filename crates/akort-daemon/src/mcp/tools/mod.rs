@@ -18,6 +18,7 @@ pub(crate) mod next_step;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod wave3c;
 
 use handlers::*;
 use schema::tool_definition;

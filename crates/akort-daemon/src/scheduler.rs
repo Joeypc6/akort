@@ -999,7 +999,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         .filter(|r| !r.id.is_empty())
         .or_else(|| parent.stage_ref.clone())
         .unwrap_or_else(|| tx.make_ref("stages", "guided", 1));
-    validate_wave_placement(tx, request)?;
+    crate::mission::waves::validate_placement(tx, request)?;
     let review = resolve_review(tx, request, &mission_id)?;
     let task = match &review {
         Some((binding, _)) => task.with_review_binding(binding)?,
@@ -1299,30 +1299,6 @@ fn agent_target(env: &str, agent_id: &str, thread_id: &str) -> v1::Target {
         entity_id: Some(agent_id.to_owned()),
         ..Default::default()
     }
-}
-
-/// A wave placement must name an open wave opened under the spawning parent, at the expected generation.
-fn validate_wave_placement(
-    tx: &Tx,
-    request: &v1::SpawnRequest,
-) -> Result<(), crate::error::Rejection> {
-    let Some(wave_id) = &request.wave_id else {
-        return Ok(());
-    };
-    let wave = tx.get::<v1::Wave>(wave_id).ok_or_else(not_found)?;
-    if wave.parent_id != request.parent_id {
-        return Err(issue(IssueCode::PermissionDenied));
-    }
-    if request
-        .expected_wave_generation
-        .is_some_and(|expected| expected != wave.generation)
-    {
-        return Err(revision_conflict(wave.generation));
-    }
-    if wave.sealed {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    Ok(())
 }
 
 /// Review spawns bind `(lane|plan, head_sha, slot, round)`; `Some(agent_id)` names a live same-slot reviewer to reuse.

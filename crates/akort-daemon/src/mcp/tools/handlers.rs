@@ -1,5 +1,6 @@
 //! Per-tool dispatch handlers for built-in MCP tools.
 
+use super::wave3c;
 use super::*;
 use crate::mcp::catalog::{Access, McpTool};
 
@@ -195,14 +196,14 @@ pub(super) fn is_wave3c_gated(tool: McpTool, action: &str) -> bool {
 }
 
 /// Validated entry points call this just before their service call.
-fn require_served(tool: McpTool, action: &str) -> Result<(), McpError> {
+pub(super) fn require_served(tool: McpTool, action: &str) -> Result<(), McpError> {
     if is_wave3c_gated(tool, action) {
         return Err(wave3c_error(tool, action));
     }
     Ok(())
 }
 
-fn wave3c_error(tool: McpTool, action: &str) -> McpError {
+pub(super) fn wave3c_error(tool: McpTool, action: &str) -> McpError {
     let name = tool.name();
     let label = if tool_actions(tool).is_some() {
         format!("{name}/{action}")
@@ -251,10 +252,16 @@ pub(super) async fn dispatch_mcp_tool(
     let read_args = without(&args, &["action", "client_request_id"]);
     let command_args = without(&args, &["action"]);
     let (payload, _) = match tool {
-        McpTool::StageUpdate => dispatch_stage_update(daemon, actor, &args, &request_id).await?,
+        McpTool::StageUpdate => {
+            wave3c::mission::dispatch_stage_update(daemon, actor, &args, &request_id).await?
+        }
         McpTool::TodoUpdate => dispatch_todo_update(daemon, actor, &args, &request_id).await?,
-        McpTool::AskParent => dispatch_ask_parent(daemon, actor, &args, &request_id).await?,
-        McpTool::Escalate => dispatch_escalate(daemon, actor, &args, &request_id).await?,
+        McpTool::AskParent => {
+            wave3c::mission::dispatch_ask_parent(daemon, actor, &args, &request_id).await?
+        }
+        McpTool::Escalate => {
+            wave3c::mission::dispatch_escalate(daemon, actor, &args, &request_id).await?
+        }
         McpTool::SpawnCoordinator
         | McpTool::SpawnLead
         | McpTool::Implement
@@ -266,15 +273,15 @@ pub(super) async fn dispatch_mcp_tool(
         | McpTool::RunTests => {
             super::actions::dispatch_spawn_action(daemon, actor, tool, &args, &request_id).await?
         }
-        McpTool::WaveManage => dispatch_wave_manage(daemon, actor, &args).await?,
+        McpTool::WaveManage => wave3c::waves::dispatch_wave_manage(daemon, actor, &args).await?,
         McpTool::AgentControl => dispatch_agent_control(daemon, actor, &args, &request_id).await?,
         McpTool::SubtreeRead => {
             let mut forwarded = read_args;
             forwarded.insert("action".into(), json!(spec.name));
-            dispatch_subtree_read(daemon, actor, &forwarded).await?
+            wave3c::waves::dispatch_subtree_read(daemon, actor, &forwarded).await?
         }
         McpTool::WatcherSet => dispatch_watcher_set(daemon, actor, &args, &request_id).await?,
-        McpTool::WatcherNotify => dispatch_watcher_notify(&args)?,
+        McpTool::WatcherNotify => wave3c::waves::dispatch_watcher_notify(&args)?,
         McpTool::PlanManage => {
             dispatch_plan_manage(daemon, actor, spec.name, &args, &request_id).await?
         }
@@ -295,7 +302,9 @@ pub(super) async fn dispatch_mcp_tool(
             forwarded.insert("action".into(), json!(spec.name));
             dispatch_lane_verify(daemon, actor, &forwarded, &request_id).await?
         }
-        McpTool::ReviewSubmit => dispatch_review_submit(daemon, actor, &args, &request_id).await?,
+        McpTool::ReviewSubmit => {
+            wave3c::review::dispatch_review_submit(daemon, actor, &args, &request_id).await?
+        }
         McpTool::FindingManage => match spec.name {
             "triage" => dispatch_finding_triage(daemon, actor, &command_args, &request_id).await?,
             _ => dispatch_finding_update(daemon, actor, &command_args, &request_id).await?,
@@ -328,150 +337,12 @@ async fn dispatch_plan_manage(
         return dispatch_plan_read(daemon, actor, &forwarded).await;
     }
     match action {
-        "lane_inspect" => plan_lane_inspect(daemon, actor, args).await,
+        "lane_inspect" => wave3c::scope::plan_lane_inspect(daemon, actor, args).await,
         "compact_plan" => {
             dispatch_plan_compact(daemon, actor, &without(args, &["action"]), request_id).await
         }
         _ => dispatch_plan_edit(daemon, actor, args, request_id).await,
     }
-}
-
-/// Compact lane state for leads: gate, review, verification and finding counts. There is no diffstat source in daemon state yet, so `diffstat` is always null.
-async fn plan_lane_inspect(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    args: &Map<String, Value>,
-) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(
-        args,
-        &["action", "node_id", "mission_id", "client_request_id"],
-    )?;
-    let node_id = req_str(args, "node_id")?.to_owned();
-    let mission_id = opt_str(args, "mission_id")?.map(str::to_owned);
-    let env_id = daemon.environment_id().to_owned();
-    let target = default_target(
-        daemon,
-        actor,
-        mission_id.as_deref(),
-        Some(&node_id),
-        None,
-        None,
-        None,
-    );
-    let scope = ReadScope::Plan {
-        mission_id,
-        node_id: Some(node_id.clone()),
-    };
-    let payload = daemon
-        .read_visible(actor, scope, move |state, viewer| {
-            let node = state
-                .get::<v1::PlanNode>(&node_id)
-                .filter(|_| authz::agent_can_see_node(state, viewer, &node_id))?;
-            let gate = plan_engine::lane_gate(state, &env_id, &target)?;
-            let meta = state.internal.nodes.get(&node_id);
-            let mut reasons: Vec<String> = gate
-                .blockers_ref
-                .as_ref()
-                .map(|bref| plan_engine::blockers_for(state, &env_id, bref))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|b| b.reason_code)
-                .collect();
-            reasons.sort();
-            reasons.dedup();
-            let (mut open, mut resolved, mut deferred, mut p0_open) = (0u32, 0u32, 0u32, 0u32);
-            for finding in state
-                .tables
-                .findings
-                .values()
-                .filter(|f| f.lane_id == node_id)
-            {
-                match finding_state_label(finding.state) {
-                    Some("resolved") => resolved += 1,
-                    Some("deferred") => deferred += 1,
-                    _ => {
-                        open += 1;
-                        p0_open += u32::from(severity_label(finding.severity) == Some("p0"));
-                    }
-                }
-            }
-            Some(json!({
-                "node_id": node_id,
-                "revision": node.revision,
-                "title": node.title,
-                "done": meta.is_some_and(|m| m.done),
-                "running": meta.is_some_and(|m| m.running),
-                "diffstat": null,
-                "verification": meta.and_then(|m| m.attestation.as_ref()).map(|a| json!({
-                    "head_sha": a.head_sha,
-                    "passed": a.passed,
-                    "evidence_revision": a.evidence_revision,
-                })),
-                "review": {
-                    "verdict": verdict_label(node.verdict),
-                    "reviewed_sha": node.reviewed_sha,
-                    "review_count": node.review_count,
-                    "review_slot_id": node.review_slot_id,
-                },
-                "gate": {
-                    "eligible": gate.eligible,
-                    "head_sha": gate.head_sha,
-                    "blocker_count": gate.blocker_count,
-                    "blocker_reasons": reasons,
-                },
-                "findings": {
-                    "open": open,
-                    "p0_open": p0_open,
-                    "untriaged": plan_engine::untriaged(state, &node_id).len(),
-                    "deferred": deferred,
-                    "resolved": resolved,
-                },
-                "pr": plan_engine::lane_pr(state, &node_id).map(|pr| json!({
-                    "pr_id": ref_id(&pr.r#ref),
-                    "head_sha": pr.head_sha,
-                    "unresolved_count": pr.unresolved_count,
-                })),
-            }))
-        })
-        .await?
-        .ok_or_else(|| McpError::NotFound("lane not found".into()))?;
-    Ok((payload, false))
-}
-
-pub(super) async fn dispatch_stage_update(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    args: &Map<String, Value>,
-    request_id: &str,
-) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(
-        args,
-        &[
-            "check_id",
-            "evidence_ref",
-            "waive_reason",
-            "expected_revision",
-            "client_request_id",
-        ],
-    )?;
-    let check_id = req_str(args, "check_id")?.to_owned();
-    let evidence_ref = opt_ref(args, "evidence_ref")?;
-    let waive_reason = opt_str(args, "waive_reason")?.map(str::to_owned);
-    let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
-    require_served(McpTool::StageUpdate, "")?;
-    let target = default_target(daemon, actor, None, None, None, None, Some(&check_id));
-    let receipt = daemon
-        .submit(
-            actor,
-            v1::UpdateStageRequest {
-                meta: build_meta(request_id, actor, target, expected_revision),
-                check_id,
-                evidence_ref,
-                waive_reason,
-            },
-        )
-        .await?;
-    Ok(receipt_to_json(&receipt))
 }
 
 pub(super) async fn dispatch_todo_update(
@@ -510,211 +381,6 @@ pub(super) async fn dispatch_todo_update(
         )
         .await?;
     Ok(receipt_to_json(&receipt))
-}
-
-pub(super) async fn dispatch_ask_parent(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    args: &Map<String, Value>,
-    request_id: &str,
-) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(args, &["context_ref", "client_request_id"])?;
-    let context_ref = opt_ref(args, "context_ref")?;
-    require_served(McpTool::AskParent, "")?;
-    let self_agent = match &actor.kind {
-        ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
-        ActorKind::Owner | ActorKind::Device => None,
-    };
-    let target = default_target(daemon, actor, None, None, None, None, self_agent);
-    let receipt = daemon
-        .submit(
-            actor,
-            v1::AskParentRequest {
-                meta: build_meta(request_id, actor, target, 0),
-                context_ref,
-            },
-        )
-        .await?;
-    Ok(receipt_to_json(&receipt))
-}
-
-pub(super) async fn dispatch_escalate(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    args: &Map<String, Value>,
-    request_id: &str,
-) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(args, &["request_id", "entity_id", "client_request_id"])?;
-    let escalate_request_id = req_str(args, "request_id")?.to_owned();
-    let entity_id = opt_str(args, "entity_id")?;
-    require_served(McpTool::Escalate, "")?;
-    let target = default_target(daemon, actor, None, None, None, None, entity_id);
-    let receipt = daemon
-        .submit(
-            actor,
-            v1::EscalateRequest {
-                meta: build_meta(request_id, actor, target, 0),
-                request_id: escalate_request_id,
-            },
-        )
-        .await?;
-    Ok(receipt_to_json(&receipt))
-}
-
-/// Parses every supplied wave write field so malformed input is INVALID_ARGUMENT, not UNSUPPORTED.
-fn validate_wave_write_args(args: &Map<String, Value>) -> Result<(), McpError> {
-    if let Some(rule) = opt_str(args, "rule")? {
-        match rule {
-            "all" | "any" | "quorum" => {}
-            other => {
-                return Err(McpError::InvalidArgument(format!(
-                    "unknown wave rule {other:?}"
-                )));
-            }
-        }
-    }
-    if let Some(policy) = opt_str(args, "failure_policy")? {
-        match policy {
-            "fail_fast" | "wait_all_terminal" | "require_excuse" => {}
-            other => {
-                return Err(McpError::InvalidArgument(format!(
-                    "unknown wave failure_policy {other:?}"
-                )));
-            }
-        }
-    }
-    opt_u64(args, "expected_count")?;
-    opt_u64(args, "expected_generation")?;
-    Ok(())
-}
-
-pub(super) async fn dispatch_wave_manage(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    args: &Map<String, Value>,
-) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(
-        args,
-        &[
-            "action",
-            "wave_id",
-            "parent_id",
-            "rule",
-            "expected_count",
-            "expected_generation",
-            "failure_policy",
-            "client_request_id",
-        ],
-    )?;
-    let action = req_str(args, "action")?;
-    let wave_id = opt_str(args, "wave_id")?.map(str::to_owned);
-    let parent_id = opt_str(args, "parent_id")?.map(str::to_owned);
-    match action {
-        "list_members" => {
-            let wid = wave_id
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| McpError::InvalidArgument("wave_id is required".into()))?;
-            let wid_clone = wid.clone();
-            let payload = daemon
-                .read_visible(
-                    actor,
-                    ReadScope::Waves {
-                        parent_id: None,
-                        wave_id: Some(wid),
-                    },
-                    move |state, viewer| {
-                        let members: Vec<Value> = state
-                            .tables
-                            .agents
-                            .iter()
-                            .filter(|(_, agent)| {
-                                agent.wave_id.as_deref() == Some(wid_clone.as_str())
-                                    && authz::agent_can_see_wave_member(state, viewer, &wid_clone)
-                            })
-                            .map(|(id, agent)| {
-                                json!({
-                                    "agent_id": id,
-                                    "wave_id": wid_clone,
-                                    "state": agent_state_label(agent.state),
-                                    "finished": matches!(
-                                        crate::state::agent_state(agent),
-                                        Some(v1::AgentState::Done)
-                                    ),
-                                })
-                            })
-                            .collect();
-                        let wave = state.get::<v1::Wave>(&wid_clone).map(|w| {
-                            json!({
-                                "wave_id": wid_clone,
-                                "parent_id": w.parent_id,
-                                "generation": w.generation,
-                                "finished_count": w.finished_count,
-                                "required_count": w.required_count,
-                                "sealed": w.sealed,
-                                "woken": w.wake_receipt.is_some(),
-                            })
-                        });
-                        json!({ "wave": wave, "members": members })
-                    },
-                )
-                .await?;
-            Ok((payload, false))
-        }
-        "list" => {
-            let parent_filter = parent_id.clone();
-            let wave_filter = wave_id.clone();
-            let payload = daemon
-                .read_visible(
-                    actor,
-                    ReadScope::Waves { parent_id, wave_id },
-                    move |state, viewer| {
-                        let waves: Vec<Value> = state
-                            .tables
-                            .waves
-                            .values()
-                            .filter(|w| {
-                                parent_filter.as_deref().is_none_or(|p| w.parent_id == p)
-                                    && wave_filter
-                                        .as_deref()
-                                        .is_none_or(|id| ref_id(&w.r#ref) == id)
-                                    && authz::agent_can_see_agent(state, viewer, &w.parent_id)
-                            })
-                            .map(|w| {
-                                json!({
-                                    "wave_id": ref_id(&w.r#ref),
-                                    "parent_id": w.parent_id,
-                                    "generation": w.generation,
-                                    "finished_count": w.finished_count,
-                                    "required_count": w.required_count,
-                                    "sealed": w.sealed,
-                                    "woken": w.wake_receipt.is_some(),
-                                })
-                            })
-                            .collect();
-                        json!({ "waves": waves })
-                    },
-                )
-                .await?;
-            Ok((payload, false))
-        }
-        "open" => {
-            parent_id
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| McpError::InvalidArgument("parent_id is required".into()))?;
-            validate_wave_write_args(args)?;
-            Err(wave3c_error(McpTool::WaveManage, action))
-        }
-        "seal" => {
-            wave_id
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| McpError::InvalidArgument("wave_id is required".into()))?;
-            validate_wave_write_args(args)?;
-            Err(wave3c_error(McpTool::WaveManage, action))
-        }
-        other => Err(McpError::InvalidArgument(format!(
-            "unknown wave_manage action {other:?}"
-        ))),
-    }
 }
 
 pub(super) async fn dispatch_agent_control(
@@ -863,104 +529,6 @@ pub(super) async fn dispatch_agent_control(
     Ok(receipt_to_json(&receipt))
 }
 
-pub(super) async fn dispatch_subtree_read(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    args: &Map<String, Value>,
-) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(
-        args,
-        &["action", "root_id", "agent_id", "min_depth", "max_depth"],
-    )?;
-    let action = opt_str(args, "action")?.unwrap_or("subtree");
-    let default_self = match &actor.kind {
-        ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
-        ActorKind::Owner | ActorKind::Device => None,
-    };
-    match action {
-        "subtree" => {
-            let root_id = opt_str(args, "root_id")?
-                .or(default_self)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| McpError::InvalidArgument("root_id is required".into()))?
-                .to_owned();
-            let min_depth = opt_u32(args, "min_depth")?.unwrap_or(0);
-            let max_depth = opt_u32(args, "max_depth")?.unwrap_or(0);
-            let root_for_read = root_id.clone();
-            let payload = daemon
-                .read_visible(
-                    actor,
-                    ReadScope::Subtree { root_id },
-                    move |state, viewer| {
-                        let mut rows: Vec<(u32, u64, String, Value)> =
-                            mission::descendants(state, &root_for_read)
-                                .into_iter()
-                                .filter(|(_, depth)| {
-                                    *depth >= min_depth && (max_depth == 0 || *depth <= max_depth)
-                                })
-                                .filter(|(id, _)| authz::agent_can_see_agent(state, viewer, id))
-                                .filter_map(|(id, depth)| {
-                                    let ordinal = state
-                                        .internal
-                                        .agents
-                                        .get(&id)
-                                        .map(|m| m.ordinal)
-                                        .unwrap_or(0);
-                                    state.get::<v1::Agent>(&id).map(|agent| {
-                                        (depth, ordinal, id, serialize_agent(agent, Some(depth)))
-                                    })
-                                })
-                                .collect();
-                        rows.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-                        let agents: Vec<Value> = rows.into_iter().map(|(_, _, _, v)| v).collect();
-                        json!({ "root_id": root_for_read, "agents": agents })
-                    },
-                )
-                .await?;
-            Ok((payload, false))
-        }
-        "ancestors" => {
-            let agent_id = opt_str(args, "agent_id")?
-                .or(default_self)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| McpError::InvalidArgument("agent_id is required".into()))?
-                .to_owned();
-            let target_agent = agent_id.clone();
-            let payload = daemon
-                .read_visible(
-                    actor,
-                    ReadScope::Ancestors { agent_id },
-                    move |state, viewer| {
-                        let mut ancestors = Vec::new();
-                        let mut cursor = state
-                            .get::<v1::Agent>(&target_agent)
-                            .and_then(|a| a.parent_id.clone());
-                        let mut depth = 0u32;
-                        while let Some(parent_id) = cursor {
-                            let Some(parent) = state.get::<v1::Agent>(&parent_id) else {
-                                break;
-                            };
-                            depth += 1;
-                            if authz::agent_can_see_agent(state, viewer, &parent_id) {
-                                ancestors.push(serialize_agent(parent, Some(depth)));
-                            }
-                            cursor = parent.parent_id.clone();
-                            if depth > 10_000 {
-                                break;
-                            }
-                        }
-                        json!({ "agent_id": target_agent, "ancestors": ancestors })
-                    },
-                )
-                .await?;
-            Ok((payload, false))
-        }
-        other => Err(McpError::InvalidArgument(format!(
-            "unknown subtree_read action {other:?}"
-        ))),
-    }
-}
-
 pub(super) async fn dispatch_watcher_set(
     daemon: &AkortDaemon,
     actor: &Actor,
@@ -986,26 +554,6 @@ pub(super) async fn dispatch_watcher_set(
         )
         .await?;
     Ok(receipt_to_json(&receipt))
-}
-
-fn dispatch_watcher_notify(args: &Map<String, Value>) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(
-        args,
-        &[
-            "watcher_id",
-            "watcher_generation",
-            "trigger_key",
-            "notification_idempotency_key",
-            "result_ref",
-            "client_request_id",
-        ],
-    )?;
-    req_str(args, "watcher_id")?;
-    req_u64(args, "watcher_generation")?;
-    req_str(args, "trigger_key")?;
-    opt_str(args, "notification_idempotency_key")?;
-    opt_ref(args, "result_ref")?;
-    Err(wave3c_error(McpTool::WatcherNotify, "notify"))
 }
 
 pub(super) async fn dispatch_plan_read(
@@ -1685,119 +1233,6 @@ pub(super) async fn dispatch_lane_verify(
     }
 }
 
-pub(super) async fn dispatch_review_submit(
-    daemon: &AkortDaemon,
-    actor: &Actor,
-    args: &Map<String, Value>,
-    request_id: &str,
-) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(
-        args,
-        &[
-            "node_id",
-            "expected_revision",
-            "reviewed_sha",
-            "review_slot_id",
-            "review_generation",
-            "review_round",
-            "verdict",
-            "blocking_findings",
-            "follow_ups",
-            "batch_ref",
-            "client_request_id",
-        ],
-    )?;
-    let node_id = req_str(args, "node_id")?;
-    let expected_revision = req_u64(args, "expected_revision")?;
-    let reviewed_sha = req_str(args, "reviewed_sha")?.to_owned();
-    let review_slot_id = req_str(args, "review_slot_id")?.to_owned();
-    let review_generation = req_u64(args, "review_generation")?;
-    let review_round = u32::try_from(req_u64(args, "review_round")?)
-        .map_err(|_| McpError::InvalidArgument("review_round out of range".into()))?;
-    let verdict = parse_verdict(req_str(args, "verdict")?)?;
-    let batch_ref = opt_ref(args, "batch_ref")?;
-
-    let blocking_findings: Vec<v1::FindingInput> = match args.get("blocking_findings") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(raw) => {
-            let parsed: Vec<BlockingFindingInput> =
-                serde_json::from_value(raw.clone()).map_err(|err| {
-                    McpError::InvalidArgument(format!("invalid blocking_findings: {err}"))
-                })?;
-            parsed
-                .into_iter()
-                .map(|item| {
-                    let severity = parse_severity(&item.severity)?;
-                    if item.summary.trim().is_empty() || item.affected_node_id.is_empty() {
-                        return Err(McpError::InvalidArgument(
-                            "blocking finding requires non-empty summary and affected_node_id"
-                                .into(),
-                        ));
-                    }
-                    Ok(v1::FindingInput {
-                        severity: Some(severity as i32),
-                        summary: item.summary,
-                        affected_node_id: item.affected_node_id,
-                        evidence_ref: item.evidence_ref.map(JsonRef::into_proto),
-                        anchors: vec![],
-                        code_kind: None,
-                        silent_false_pass: false,
-                    })
-                })
-                .collect::<Result<Vec<_>, McpError>>()?
-        }
-    };
-
-    let follow_ups: Vec<v1::FollowUp> = match args.get("follow_ups") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(raw) => {
-            let parsed: Vec<FollowUpInput> = serde_json::from_value(raw.clone())
-                .map_err(|err| McpError::InvalidArgument(format!("invalid follow_ups: {err}")))?;
-            parsed
-                .into_iter()
-                .map(|item| {
-                    let kind = parse_follow_up_kind(&item.kind)?;
-                    if item.summary.trim().is_empty() || item.affected_node_id.is_empty() {
-                        return Err(McpError::InvalidArgument(
-                            "follow_up requires non-empty summary and affected_node_id".into(),
-                        ));
-                    }
-                    Ok(v1::FollowUp {
-                        kind: Some(kind as i32),
-                        summary: item.summary,
-                        affected_node_id: item.affected_node_id,
-                        evidence_ref: item.evidence_ref.map(JsonRef::into_proto),
-                        anchors: vec![],
-                        code_kind: None,
-                        silent_false_pass: false,
-                    })
-                })
-                .collect::<Result<Vec<_>, McpError>>()?
-        }
-    };
-
-    let target = default_target(daemon, actor, None, Some(node_id), None, None, None);
-    let receipt = daemon
-        .submit(
-            actor,
-            v1::ReviewSubmitRequest {
-                meta: build_meta(request_id, actor, target, expected_revision),
-                reviewed_sha,
-                review_slot_id,
-                review_generation,
-                review_round,
-                verdict: Some(v1::ReviewVerdict {
-                    verdict: Some(verdict as i32),
-                    blocking_findings,
-                    follow_ups,
-                    batch_ref,
-                }),
-            },
-        )
-        .await?;
-    Ok(receipt_to_json(&receipt))
-}
-
 pub(super) async fn dispatch_finding_triage(
     daemon: &AkortDaemon,
     actor: &Actor,
@@ -2102,7 +1537,7 @@ pub(super) async fn dispatch_pr_manage(
 }
 
 #[cfg(test)]
-mod dispatch_tests {
+pub(super) mod dispatch_tests {
     use std::sync::Arc;
 
     use super::*;
@@ -2110,7 +1545,7 @@ mod dispatch_tests {
     use crate::daemon::DaemonConfig;
     use crate::fixture::{at, ids};
 
-    fn open_daemon(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
+    pub(crate) fn open_daemon(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "akort-mcp-dispatch-{label}-{}",
             uuid::Uuid::now_v7()
@@ -2247,187 +1682,6 @@ mod dispatch_tests {
         assert!(payload_is_error(&json!({ "phase": "failed" })));
         assert!(!payload_is_error(&json!({ "phase": "completed" })));
         assert!(!payload_is_error(&json!({ "nodes": [] })));
-    }
-
-    #[tokio::test]
-    async fn scope_manage_and_docs_return_typed_unsupported() {
-        let (daemon, dir) = open_daemon("unsupported");
-        let owner = Actor::owner();
-        for (tool, action) in [
-            (McpTool::ScopeManage, "get"),
-            (McpTool::Docs, "search"),
-            (McpTool::Docs, "index"),
-        ] {
-            let err = dispatch_mcp_tool(
-                &daemon,
-                &owner,
-                tool,
-                Access::Full,
-                &json!({ "action": action }),
-            )
-            .await
-            .expect_err("unsupported");
-            assert_eq!(err.code(), "UNSUPPORTED", "{}", tool.name());
-            assert!(err.to_string().contains("Wave 3C (migration 0008)"));
-        }
-        let denied = dispatch_mcp_tool(
-            &daemon,
-            &owner,
-            McpTool::Docs,
-            Access::ReadOnlyGrantable,
-            &json!({ "action": "upsert" }),
-        )
-        .await
-        .expect_err("writes denied before the stub");
-        assert_eq!(denied.code(), "PERMISSION_DENIED");
-        daemon.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[tokio::test]
-    async fn not_served_backends_return_unsupported_after_validation_and_before_the_service() {
-        let (daemon, dir) = open_daemon("wave3c");
-        let owner = Actor::owner();
-        let cases = [
-            (
-                McpTool::StageUpdate,
-                json!({ "check_id": "c" }),
-                "akort.stage_update",
-            ),
-            (McpTool::AskParent, json!({}), "akort.ask_parent"),
-            (
-                McpTool::Escalate,
-                json!({ "request_id": "r" }),
-                "akort.escalate",
-            ),
-            (
-                McpTool::PlanManage,
-                json!({
-                    "action": "review_delta",
-                    "structural_revision": 1,
-                    "review_generation": 1,
-                    "decision": "approve"
-                }),
-                "akort.plan_manage/review_delta",
-            ),
-            (
-                McpTool::ContractManage,
-                json!({
-                    "action": "publish",
-                    "node_id": ids::NODE_MAP_VIEW,
-                    "name": "c",
-                    "expected_version": 1,
-                    "signature_ref": { "kind": "stages", "id": "s" }
-                }),
-                "akort.contract_manage/publish",
-            ),
-            (
-                McpTool::WaveManage,
-                json!({
-                    "action": "open",
-                    "parent_id": ids::AGENT_COORDINATOR,
-                    "rule": "quorum",
-                    "expected_count": 2,
-                    "failure_policy": "fail_fast"
-                }),
-                "akort.wave_manage/open",
-            ),
-            (
-                McpTool::WaveManage,
-                json!({ "action": "seal", "wave_id": "w", "expected_generation": 1 }),
-                "akort.wave_manage/seal",
-            ),
-            (
-                McpTool::WatcherNotify,
-                json!({
-                    "watcher_id": "w",
-                    "watcher_generation": 1,
-                    "trigger_key": "k",
-                    "result_ref": { "kind": "artifacts", "id": "a" }
-                }),
-                "akort.watcher_notify",
-            ),
-        ];
-        for (tool, args, label) in &cases {
-            let err = dispatch_mcp_tool(&daemon, &owner, *tool, Access::Full, args)
-                .await
-                .expect_err("not served");
-            assert_eq!(err.code(), "UNSUPPORTED", "{label}");
-            assert!(
-                err.to_string()
-                    .contains(&format!("{label} is not available until Wave 3C")),
-                "{err}"
-            );
-            let action = args.get("action").and_then(Value::as_str).unwrap_or("");
-            assert!(is_wave3c_gated(*tool, action), "{label}");
-            let invalid = match args.get("action") {
-                Some(action) => json!({ "action": action }),
-                None => json!({ "unexpected_key": true }),
-            };
-            let err = dispatch_mcp_tool(&daemon, &owner, *tool, Access::Full, &invalid)
-                .await
-                .expect_err("invalid arguments");
-            assert_eq!(err.code(), "INVALID_ARGUMENT", "{label} validates first");
-        }
-        let open = |extra: Value| {
-            let mut args = json!({ "action": "open", "parent_id": ids::AGENT_COORDINATOR });
-            args.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            args
-        };
-        let notify = |result_ref: Value| {
-            json!({
-                "watcher_id": "w",
-                "watcher_generation": 1,
-                "trigger_key": "k",
-                "result_ref": result_ref
-            })
-        };
-        let malformed = [
-            (McpTool::WaveManage, open(json!({ "rule": "most" }))),
-            (McpTool::WaveManage, open(json!({ "expected_count": -1 }))),
-            (
-                McpTool::WaveManage,
-                open(json!({ "failure_policy": "retry" })),
-            ),
-            (
-                McpTool::WaveManage,
-                json!({ "action": "seal", "wave_id": "w", "expected_generation": "one" }),
-            ),
-            (
-                McpTool::WatcherNotify,
-                notify(json!({ "kind": "artifacts" })),
-            ),
-            (McpTool::WatcherNotify, notify(json!("not-a-ref"))),
-        ];
-        for (tool, args) in &malformed {
-            let err = dispatch_mcp_tool(&daemon, &owner, *tool, Access::Full, args)
-                .await
-                .expect_err("malformed");
-            assert_eq!(err.code(), "INVALID_ARGUMENT", "{} {args}", tool.name());
-        }
-        for (tool, action) in [
-            (McpTool::PlanManage, "list_nodes"),
-            (McpTool::ContractManage, "list"),
-            (McpTool::WaveManage, "list"),
-        ] {
-            let outcome = dispatch_mcp_tool(
-                &daemon,
-                &owner,
-                tool,
-                Access::ReadOnly,
-                &json!({ "action": action }),
-            )
-            .await;
-            assert!(
-                !matches!(&outcome, Err(McpError::Unsupported(_))),
-                "{} {action} stays served: {outcome:?}",
-                tool.name()
-            );
-        }
-        daemon.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
