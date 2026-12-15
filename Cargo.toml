@@ -4,6 +4,7 @@ members = [
     "crates/akort-proto",
     "crates/akort-client",
     "crates/akort-daemon",
+    "crates/akort-mcp-bridge",
     "crates/akort-test-alloc",
     "crates/akort-mobile-ffi",
     "crates/akort-gpui",

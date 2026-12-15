@@ -230,6 +230,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-mcp-bridge"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "akort-mobile-ffi"
 version = "0.1.0"
 dependencies = [

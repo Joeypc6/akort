@@ -1,0 +1,25 @@
+[package]
+name = "akort-mcp-bridge"
+description = "In-sandbox bridge: MCP stdio to the daemon gateway socket, and an HTTPS_PROXY CONNECT forwarder over egress.sock."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "akort-mcp-bridge"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+# Direct dep: IgnoredAny and a typed id probe validate JSON without building a Value tree.
+serde.workspace = true
+# raw_value keeps request ids as exact JSON text; arbitrary_precision would change every workspace crate.
+serde_json = { workspace = true, features = ["raw_value"] }
+zeroize.workspace = true
+# Safe O_TMPFILE for staging large responses (the crate forbids unsafe).
+rustix.workspace = true
