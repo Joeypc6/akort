@@ -158,6 +158,7 @@ name = "akort-daemon"
 version = "0.1.0"
 dependencies = [
  "akort-proto",
+ "akort-test-alloc",
  "axum",
  "base64 0.22.1",
  "bytes",
@@ -246,6 +247,10 @@ dependencies = [
  "tonic-prost-build",
  "uuid",
 ]
+
+[[package]]
+name = "akort-test-alloc"
+version = "0.1.0"
 
 [[package]]
 name = "aligned"

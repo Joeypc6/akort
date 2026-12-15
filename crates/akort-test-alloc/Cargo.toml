@@ -1,0 +1,10 @@
+[package]
+name = "akort-test-alloc"
+description = "Dev-only counting global allocator for heap-budget tests."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
