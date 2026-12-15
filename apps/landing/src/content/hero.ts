@@ -1,8 +1,8 @@
 export const HERO_COPY = {
   pill: "Open source · AGPL-3.0",
-  titleLine1: "Run a team of coding agents.",
-  titleLine2: "Step in only when it matters",
-  sub: "Akort plans the mission, gives every parallel agent its own files, and interrupts you only when one needs your call.",
+  titleLine1: "Write higher-quality software.",
+  titleLine2: "Cheaper, and faster",
+  sub: "Akort turns one coding mission into parallel scoped agents — enforced cross-family reviews for quality, small role-routed contexts for cost, and file-locked Plan DAGs for speed.",
   primaryCta: { label: "Get Akort", href: "#install" },
   githubCta: "View on GitHub",
   harnesses: "Claude Code · Codex · Antigravity (Gemini) · OpenCode · Local /v1",
