@@ -3177,9 +3177,16 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
     );
     let failed_receipt = lookup_receipt(&reopened, &perm_receipt.client_request_id).await;
     assert_eq!(phase(&failed_receipt), v1::ReceiptPhase::Failed);
+    assert_eq!(failed_receipt.client_request_id, perm_receipt.client_request_id);
+    let failed_issue = failed_receipt.issue.expect("failed receipt carries issue");
+    assert_eq!(failed_issue.code, Some(v1::IssueCode::ProviderFailure as i32));
     assert_eq!(
-        failed_receipt.issue.and_then(|i| i.code),
-        Some(v1::IssueCode::ProviderFailure as i32)
+        failed_issue
+            .provider
+            .as_ref()
+            .map(|p| p.reason_code.as_str()),
+        Some("provider rejected"),
+        "issue detail must carry the runner's permanent-failure reason"
     );
     let failed_promote = lookup_receipt(&reopened, &perm_promote_receipt.client_request_id).await;
     assert_eq!(phase(&failed_promote), v1::ReceiptPhase::Failed);
