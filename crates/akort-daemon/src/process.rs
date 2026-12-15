@@ -513,13 +513,24 @@ const PROCFS_IDENTITY_PREFIX: &str = "procfs:";
 
 impl ProcfsHost {
     pub fn start_identity(pid: u32) -> Option<String> {
+        Self::stat(pid).map(|(identity, _)| identity)
+    }
+
+    /// The pid's identity and its `/proc/<pid>/stat` fields after `comm` (index 0 is field 3).
+    fn stat(pid: u32) -> Option<(String, Vec<String>)> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let after_comm = stat.rsplit_once(')')?.1;
-        let start = after_comm.split_whitespace().nth(19)?;
-        Some(format!(
-            "{PROCFS_IDENTITY_PREFIX}{}:{start}",
-            Self::boot_id()?
-        ))
+        let fields: Vec<String> = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let identity = format!(
+            "{PROCFS_IDENTITY_PREFIX}{}:{}",
+            Self::boot_id()?,
+            fields.get(19)?
+        );
+        Some((identity, fields))
     }
 
     /// This boot's `/proc/sys/kernel/random/boot_id`.
@@ -582,9 +593,8 @@ impl ProcessHost for ProcfsHost {
     }
 
     fn topology(&self, pid: u32, start_identity: &str) -> Option<Topology> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-        if format!("procfs:{}", fields.get(19)?) != start_identity {
+        let (identity, fields) = Self::stat(pid)?;
+        if identity != start_identity {
             return None;
         }
         let leads_group = fields.get(2)?.parse::<u32>().ok()? == pid;

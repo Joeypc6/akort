@@ -1245,15 +1245,15 @@ fn signal_verified_refuses_a_mismatched_identity_and_kills_the_verified_process(
     let identity = ProcfsHost::start_identity(pid).expect("identity");
     let tree = ProcfsHost.topology(pid, &identity).expect("readable tree");
     assert!(tree.leads_group && !tree.has_children, "{tree:?}");
+    let reused = format!("procfs:{}:1", ProcfsHost::boot_id().expect("boot id"));
     assert_eq!(
-        ProcfsHost.topology(pid, "procfs:1"),
+        ProcfsHost.topology(pid, &reused),
         None,
         "only for the verified identity"
     );
 
-    let reused = "procfs:1";
     assert_eq!(
-        signal_verified(pid, reused, rustix::process::Signal::KILL),
+        signal_verified(pid, &reused, rustix::process::Signal::KILL),
         SignalOutcome::NotRunning
     );
     assert_eq!(
