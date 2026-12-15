@@ -13,7 +13,7 @@ use akort_daemon::harness::pool::{
     AdvisoryBridge, LaunchSpec, LocalOpenAiV1, Prepared, RuntimeAdapter, SessionBinding,
     SessionKey, SessionLaunch, TurnAttempt, TurnObserver, TurnOutcome, TurnRequest, UsageRecorder,
 };
-use akort_daemon::harness::settle::FanOut;
+use akort_daemon::harness::settle::{FanOut, SettlementBridge, TurnLedger};
 use akort_daemon::mcp::advisories::{AdvisoryTracker, CommandSample, UsageSample};
 use akort_daemon::mission::rotation::RotationSink;
 use akort_daemon::state::AgentMeta;
@@ -275,13 +275,13 @@ struct Rig {
     _dir: TestDir,
     daemon: Arc<AkortDaemon>,
     adapter: LocalOpenAiV1,
+    ledger: Arc<TurnLedger>,
     settled: mpsc::UnboundedReceiver<String>,
-    usage_written: mpsc::UnboundedReceiver<String>,
     turns: u32,
 }
 
 impl Rig {
-    /// The production observer chain from `akortd`: advisories (with the rotation sink) and the H1 usage recorder.
+    /// The production observer chain from `akortd`: advisories, the turn ledger owning attempt usage, and the H1 recorder.
     async fn new(script: Vec<(u64, u64)>) -> Self {
         let dir = TestDir::new("hooks-usage");
         let daemon = open_plain(&dir, ids::ENV_LOCAL, clock());
@@ -289,12 +289,13 @@ impl Rig {
         let tracker = Arc::new(AdvisoryTracker::new());
         tracker.set_context_sink(Arc::new(RotationSink::new(daemon.clone())));
         let (tx, settled) = mpsc::unbounded_channel();
-        let (written, usage_written) = mpsc::unbounded_channel();
+        let ledger = Arc::new(TurnLedger::manual(daemon.clone()));
         let observer = FanOut(vec![
             Arc::new(AdvisoryBridge::new(daemon.clone(), tracker)),
+            Arc::new(SettlementBridge::new(ledger.clone())),
             Arc::new(UsageRecorder::new(
                 daemon.clone(),
-                Arc::new(UsageCallWriter::new(daemon.clone()).with_completion(written)),
+                Arc::new(UsageCallWriter::new(daemon.clone())),
             )),
             Arc::new(Settled(tx)),
         ]);
@@ -309,8 +310,8 @@ impl Rig {
             _dir: dir,
             daemon,
             adapter,
+            ledger,
             settled,
-            usage_written,
             turns: 0,
         }
     }
@@ -326,16 +327,19 @@ impl Rig {
             .expect("spawn")
     }
 
-    /// Delivers one turn on `launch` and waits until the adapter settled it and its one usage call write committed.
+    /// Delivers one turn on `launch`, waits until the adapter settled it, then ticks the ledger that commits its usage call.
     async fn turn(&mut self, launch: &SessionLaunch) {
         self.turns += 1;
         let turn_id = format!("turn-{}", self.turns);
+        let attempt = TurnAttempt {
+            intent_key: format!("intent-{}", self.turns),
+            turn_id: turn_id.clone(),
+            turn_generation: 1,
+        };
+        self.ledger.expect(LEAD, &attempt, 1);
+        self.ledger.started(&attempt.intent_key).await;
         let request = TurnRequest {
-            attempt: TurnAttempt {
-                intent_key: format!("intent-{}", self.turns),
-                turn_id: turn_id.clone(),
-                turn_generation: 1,
-            },
+            attempt: attempt.clone(),
             thread_id: "thread-hooks-lead".into(),
             text: "go".into(),
             replay: None,
@@ -345,7 +349,9 @@ impl Rig {
             .await
             .expect("deliver");
         assert_eq!(self.settled.recv().await.as_deref(), Some(turn_id.as_str()));
-        self.usage_written.recv().await.expect("usage call written");
+        let ticket = self.ledger.ticket(&attempt.intent_key).expect("in ledger");
+        self.ledger.tick().await;
+        ticket.wait().await.expect("settled in this tick");
     }
 
     fn rotation(&self) -> Option<akort_daemon::state::RotationIntent> {

@@ -109,6 +109,33 @@ fn intent_source<'a>(state: &'a DaemonState, intent: &RotationIntent) -> Option<
     Some(record.source_revision.as_str())
 }
 
+/// The seed record's `source_revision` for `key`'s session at `session_gen`; `None` for a negative gen.
+pub fn session_source_tag(
+    key: &crate::harness::pool::SessionKey,
+    session_gen: i64,
+) -> Option<String> {
+    Some(source_tag(&SampleSession {
+        harness_key: key.harness_key.clone(),
+        provider_key: key.provider_key.clone(),
+        account_key: key.account_key.clone(),
+        session_gen: u64::try_from(session_gen).ok()?,
+    }))
+}
+
+/// Whether `key` at `session_gen` is the exact session `rotation` was recorded from (harness, provider, account and gen).
+pub(crate) fn is_rotation_source(
+    tx: &Tx,
+    rotation: &RestartRotation,
+    key: &crate::harness::pool::SessionKey,
+    session_gen: i64,
+) -> bool {
+    let Some(tag) = session_source_tag(key, session_gen) else {
+        return false;
+    };
+    tx.get::<v1::Artifact>(&rotation.seed_ref)
+        .is_some_and(|record| record.source_revision == tag)
+}
+
 /// Token budget for a seed so that, with the critical envelope and a worst-case overflow pointer, it
 /// always fits the preamble's critical meter and the critical cursor can advance past it.
 pub fn seed_budget_tokens() -> usize {
@@ -610,7 +637,7 @@ fn load_scope(
 }
 
 /// Seed text (objective, locked decisions, open criteria) within `seed_budget_tokens`, else a pointer.
-fn render_seed(
+pub(crate) fn render_seed(
     tx: &Tx,
     mission_id: &str,
     agent_id: &str,
@@ -1451,6 +1478,38 @@ mod tests {
             meta(&daemon).rotation.unwrap().state,
             RotationState::Pending
         );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rotation_source_matches_full_identity_not_generation_alone() {
+        let (_dir, daemon) = setup("ship").await;
+        let intent = observe(&daemon, 195_000).await.recorded.unwrap();
+        let rotation = restart_rotation(&intent, 0).unwrap();
+        let key = |account: &str| crate::harness::pool::SessionKey {
+            agent_id: LEAD.into(),
+            harness_key: "claude".into(),
+            provider_key: "anthropic".into(),
+            account_key: account.into(),
+        };
+        let gen_ = LIVE_SESSION as i64;
+        let (same, other_account, other_gen) = daemon
+            .host(move |tx| {
+                Ok((
+                    is_rotation_source(tx, &rotation, &key(ACCOUNT_A), gen_),
+                    is_rotation_source(tx, &rotation, &key(ACCOUNT_B), gen_),
+                    is_rotation_source(tx, &rotation, &key(ACCOUNT_A), gen_ + 1),
+                ))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(same);
+        assert!(
+            !other_account,
+            "an old account's handle at the same gen is not the source"
+        );
+        assert!(!other_gen);
         daemon.shutdown();
     }
 

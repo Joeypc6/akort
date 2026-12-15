@@ -19,7 +19,10 @@ use tokio::time::Instant;
 
 use super::Observed;
 use super::replay::render_replay;
-use super::shared_host::{HostBinding, HostLauncher, SharedHostSupervisor, StartedHost};
+use super::shared_host::{
+    HostBinding, HostLauncher, HostLookup, HostProof, SharedHostSupervisor, StartedHost,
+    UnbindProof,
+};
 use crate::Io;
 use crate::harness::pool::{
     CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
@@ -564,7 +567,7 @@ impl AcpLauncher {
         })
     }
 
-    /// SIGTERMs the identity-verified agent, then SIGKILLs a child of ours that outlives `term_grace`.
+    /// SIGTERMs the identity-verified agent, then SIGKILLs a child of ours that outlives `term_grace`; Ok only once its exit is confirmed.
     async fn stop_host(&self, host: &AcpHost) -> Result<(), PoolError> {
         host.conn.close("host stopped".into());
         let launch = SessionLaunch {
@@ -572,15 +575,35 @@ impl AcpLauncher {
             start_identity: Some(host.record.start_identity.clone()),
             ..in_process_launch("host".into(), &SessionBinding::fresh(Prepared::default()))
         };
-        terminate_verified(self.process_host.as_ref(), &launch)?;
+        let signaled = terminate_verified(self.process_host.as_ref(), &launch)?;
         let child = host.child.lock().take();
-        if let Some(mut child) = child
-            && tokio::time::timeout(self.config.term_grace, child.wait())
+        let exited = match child {
+            Some(mut child) => {
+                match tokio::time::timeout(self.config.term_grace, child.wait()).await {
+                    Ok(waited) => waited.is_ok(),
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        child.wait().await.is_ok()
+                    }
+                }
+            }
+            None if signaled == TerminateOutcome::NotRunning => true,
+            None => {
+                HostProof {
+                    host: self.process_host.clone(),
+                    pid: host.record.pid,
+                    start_identity: host.record.start_identity.clone(),
+                    grace: self.config.term_grace,
+                }
+                .exited()
                 .await
-                .is_err()
-        {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            }
+        };
+        if !exited {
+            return Err(PoolError::Unverified(format!(
+                "acp: host pid {} did not exit after SIGTERM",
+                host.record.pid
+            )));
         }
         let _ = std::fs::remove_dir_all(&host.dir);
         Ok(())
@@ -666,28 +689,33 @@ impl HostLauncher for AcpLauncher {
         })
     }
 
-    fn bindings<'a>(
+    /// `bindings.json` is akortd's own record and ACP has no session close, so a missing token proves nothing.
+    fn lookup<'a>(
         &'a self,
         handle: &'a Arc<AcpHost>,
-    ) -> Io<'a, Result<Vec<HostBinding>, PoolError>> {
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<HostLookup, PoolError>> {
         Box::pin(async move {
             Ok(handle
                 .conn
                 .read_bindings()?
                 .iter()
-                .map(BindingRecord::host_binding)
-                .collect())
+                .find(|record| record.session_bind_token == binding.session_bind_token)
+                .map_or(HostLookup::Unknown, |record| {
+                    HostLookup::Held(record.host_binding())
+                }))
         })
     }
 
     fn remove_binding<'a>(
         &'a self,
         handle: &'a Arc<AcpHost>,
-        session_bind_token: &'a str,
+        binding: &'a SessionBinding,
+        _proof: &'a UnbindProof,
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
             handle.conn.update_bindings(|records| {
-                records.retain(|record| record.session_bind_token != session_bind_token);
+                records.retain(|record| record.session_bind_token != binding.session_bind_token);
             })
         })
     }
@@ -1450,24 +1478,27 @@ impl RuntimeAdapter for AcpRuntime {
         })
     }
 
-    /// Stops a single-session host; on a multiplexing host only unbinds, since ACP has no session close.
+    /// Stops a single-session host and confirms its exit (`NotRunning`); on a multiplexing host only unbinds (`Unbound`), since ACP has no session close.
+    /// Local records alone prove nothing, so a session whose exact binding this akortd cannot drop is an error, never `NotRunning`.
     fn terminate<'a>(
         &'a self,
         launch: &'a SessionLaunch,
     ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
         Box::pin(async move {
-            let Some(host) = launch
+            let unproven = || {
+                PoolError::BindingMismatch(format!(
+                    "acp: no live binding {} to drop",
+                    launch.session_bind_token
+                ))
+            };
+            let host = launch
                 .control_channel_uri
                 .as_deref()
                 .and_then(|uri| self.hosts.lock().get(uri).cloned())
-            else {
-                return Ok(TerminateOutcome::NotRunning);
-            };
-            let Some(slot) = dir_of(&host.uri())
+                .ok_or_else(unproven)?;
+            let slot = dir_of(&host.uri())
                 .and_then(|dir| Some(dir.parent()?.file_name()?.to_str()?.to_owned()))
-            else {
-                return Ok(TerminateOutcome::NotRunning);
-            };
+                .ok_or_else(unproven)?;
             let session = host
                 .conn
                 .sessions
@@ -1478,26 +1509,29 @@ impl RuntimeAdapter for AcpRuntime {
             }
             if !host.capabilities().multiplex_sessions {
                 self.hosts.lock().remove(&host.uri());
-                return Ok(match self.supervisor.remove(&slot).await? {
-                    true => TerminateOutcome::Signaled,
-                    false => TerminateOutcome::NotRunning,
-                });
+                return match self.supervisor.remove(&slot).await? {
+                    true => Ok(TerminateOutcome::NotRunning),
+                    false => Err(unproven()),
+                };
             }
-            let held = self
-                .supervisor
-                .launcher()
-                .bindings(&host)
-                .await?
-                .into_iter()
-                .find(|held| held.binding.session_bind_token == launch.session_bind_token);
+            let held = host
+                .conn
+                .read_bindings()?
+                .iter()
+                .find(|record| record.session_bind_token == launch.session_bind_token)
+                .map(BindingRecord::host_binding);
             let unbound = match held {
-                Some(held) => self.supervisor.unbind(&slot, &held.binding).await?,
+                Some(held) => {
+                    self.supervisor
+                        .unbind(&slot, &held.binding, &launch.external_session_id)
+                        .await?
+                }
                 None => false,
             };
-            Ok(match unbound || session.is_some() {
-                true => TerminateOutcome::Signaled,
-                false => TerminateOutcome::NotRunning,
-            })
+            match unbound {
+                true => Ok(TerminateOutcome::Unbound),
+                false => Err(unproven()),
+            }
         })
     }
 

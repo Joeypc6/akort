@@ -314,7 +314,9 @@ async fn main() -> ExitCode {
             std::sync::Arc::new(akort_daemon::process::ProcfsHost),
         )
         .with_registry(&adapters)
-        .with_launch_specs(workspaces.clone()),
+        .with_launch_specs(workspaces.clone())
+        // Boot registers an adopted seed here so its terminal callback settles.
+        .with_ledger(turn_ledger.clone()),
     );
     let mcp_drain_consumer =
         akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), mcp_gateway.pool().clone());

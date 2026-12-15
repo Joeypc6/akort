@@ -2952,6 +2952,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 0,
             retryable: 2,
             failed: 1,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -3025,7 +3026,8 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
     assert_eq!(pending_after_restart, 1);
     assert_eq!(claimed_after_restart, 1);
 
-    // Pass 2 after restart: reconcile proves restart was NotExecuted, then both retry at claim_generation 2 and settle.
+    // Pass 2 after restart: reconcile proves the restart NotExecuted, so T10 finishes it and enqueues its one `:r1`
+    // retry; the promoted steer re-claims at generation 2 and the fresh `:r1` row claims at generation 1.
     let pass2_log = Arc::new(Mutex::new(Vec::new()));
     let pass2_runner = ScriptedRunner {
         dispatches: pass2_log.clone(),
@@ -3045,6 +3047,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 2,
             retryable: 0,
             failed: 0,
+            retried: 1,
             uncertain: 0,
         }
     );
@@ -3063,7 +3066,11 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             promoted_item_id: Some(queued_id),
         }
     );
-    assert_eq!(retried[1].claim_generation, 2);
+    assert_eq!(
+        retried[1].intent_key,
+        akort_daemon::harness::restart::retry_key(&outbox_rows[2].0)
+    );
+    assert_eq!(retried[1].claim_generation, 1);
     assert_eq!(
         retried[1].action,
         AgentDispatchAction::RestartAgent {
@@ -3088,7 +3095,10 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         })
         .await
         .expect("count done");
-    assert_eq!(done_count, 3);
+    assert_eq!(
+        done_count, 4,
+        "both steers, the restart and its `:r1` retry"
+    );
 
     // Pass 3 is a no-op once every intent settled.
     let report3 = reopened
@@ -3172,6 +3182,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 0,
             retryable: 0,
             failed: 2,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -3256,6 +3267,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 1,
             retryable: 0,
             failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -3358,6 +3370,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 1,
             retryable: 0,
             failed: 0,
+            retried: 0,
             uncertain: 1,
         }
     );
@@ -4347,6 +4360,7 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
             settled: 1,
             retryable: 1,
             failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -4373,6 +4387,7 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
             settled: 1,
             retryable: 0,
             failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );

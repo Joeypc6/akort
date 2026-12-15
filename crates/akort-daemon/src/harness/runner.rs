@@ -11,6 +11,8 @@ use super::pool::{
     AdapterRegistry, PoolError, RuntimeAdapter, SessionKey, SessionLaunch, TurnAttempt,
     TurnReconcile, TurnRequest,
 };
+use super::restart::{Restarter, release_attempt_in_tx};
+use super::session_store::OutboxClaim;
 use super::session_store::{
     self as store, DispatchBlock, HandleState, SessionHandle, StoreError, TurnFence,
 };
@@ -25,6 +27,7 @@ use crate::mission::{
     AgentDispatch, AgentDispatchAction, AgentRunner, DispatchAck, DispatchError, OutboxRetry,
     ReconcileOutcome,
 };
+use crate::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
 use crate::storage::Tx;
 
 /// Bounds the parent walk that derives an agent's depth.
@@ -73,8 +76,35 @@ fn dispatch_error(error: PoolError) -> DispatchError {
     }
 }
 
+/// One mapping of a launch or wake outcome to the warm `session_gen` or a dispatch error.
+pub(super) fn launched(
+    outcome: Result<WakeOutcome, HibernationError>,
+) -> Result<i64, DispatchError> {
+    let retry = |why: String| DispatchError::Transient(format!("session not launched: {why}"));
+    match outcome {
+        Ok(WakeOutcome::Resumed { session_gen, .. }) => Ok(session_gen),
+        Ok(WakeOutcome::AlreadyWarm) => Err(retry("another launch won".into())),
+        Ok(WakeOutcome::NotWakeable(state)) => Err(retry(format!("session is {state:?}"))),
+        Ok(WakeOutcome::Fenced(fence)) => Err(retry(format!("{fence:?}"))),
+        Ok(WakeOutcome::Superseded(block)) => Err(retry(format!("{block:?}"))),
+        Err(HibernationError::Pool(error)) => Err(dispatch_error(error)),
+        Err(error @ HibernationError::UnknownHarness(_)) => {
+            Err(DispatchError::NotExecuted(error.to_string()))
+        }
+        Err(error @ (HibernationError::Store(_) | HibernationError::ShuttingDown)) => {
+            Err(retry(error.to_string()))
+        }
+        Err(
+            error @ (HibernationError::Memory(_)
+            | HibernationError::Checkpoint(_)
+            | HibernationError::ExitTimeout
+            | HibernationError::ExitUnconfirmed),
+        ) => Err(DispatchError::Permanent(error.to_string())),
+    }
+}
+
 /// Why a claimed turn may not be delivered now: Stop settles it, a refused resume can never succeed, the rest requeue for the gate.
-fn block_error(block: DispatchBlock) -> DispatchError {
+pub(super) fn block_error(block: DispatchBlock) -> DispatchError {
     match block {
         DispatchBlock::Stopped => DispatchError::NotExecuted(format!("delivery fenced: {block:?}")),
         DispatchBlock::ResumeRefused { reason } => {
@@ -109,9 +139,27 @@ struct Warm {
 }
 
 /// What a session's first turn needs to build its role instructions, read in the delivery transaction.
-struct FirstTurn {
+pub(super) struct FirstTurn {
     role: CanonicalRole,
     ctx: RoleInstructionContext,
+}
+
+/// Turn-1 text: the role instructions with doc pointers for the agent's files, then the message.
+pub(super) async fn turn_one_text(
+    docs: &Arc<dyn DocHintSource>,
+    first: FirstTurn,
+    harness_key: &str,
+    text: String,
+) -> Result<String, DispatchError> {
+    let docs = docs.clone();
+    let harness_key = harness_key.to_owned();
+    let instructions = tokio::task::spawn_blocking(move || {
+        build_role_instructions(first.role, &[harness_key.as_str()])
+            .for_turn_one(&first.ctx, docs.as_ref())
+    })
+    .await
+    .map_err(|error| DispatchError::Transient(format!("turn-1 instructions failed: {error}")))?;
+    Ok(format!("{}\n\n## Message\n{text}", instructions.render()))
 }
 
 /// Delivers to the session the claim was authorized against; a session-less claim is first launched by the hibernator.
@@ -125,7 +173,7 @@ pub struct PoolRunner {
 }
 
 /// The agent's turn-1 instruction inputs; `None` when its role class cannot be resolved.
-fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn> {
+pub(super) fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn> {
     let agent = tx.get::<v1::Agent>(&key.agent_id)?;
     let role = effective_role_class(tx.sql, &agent.role_key)?;
     let mut depth = 0;
@@ -194,24 +242,30 @@ impl PoolRunner {
         self
     }
 
-    /// Turn-1 text: the role instructions with doc pointers for the agent's files, then the message.
-    async fn first_turn_text(
-        &self,
-        first: FirstTurn,
-        harness_key: &str,
-        text: String,
-    ) -> Result<String, DispatchError> {
-        let docs = self.docs.clone();
-        let harness_key = harness_key.to_owned();
-        let instructions = tokio::task::spawn_blocking(move || {
-            build_role_instructions(first.role, &[harness_key.as_str()])
-                .for_turn_one(&first.ctx, docs.as_ref())
+    fn restarter<'a>(
+        &'a self,
+        adapter: &'a (dyn Fn(&SessionKey) -> Option<Arc<dyn RuntimeAdapter>> + Sync),
+    ) -> Restarter<'a> {
+        Restarter {
+            daemon: &self.daemon,
+            launcher: &self.launcher,
+            ledger: &self.ledger,
+            docs: &self.docs,
+            adapter,
+        }
+    }
+
+    /// Clears the agent's Reserved attempt for `intent_key` once its delivery is proven never to have run.
+    async fn release_reserved(&self, agent_id: &str, intent_key: &str) {
+        let (agent_id, intent_key) = (agent_id.to_owned(), intent_key.to_owned());
+        let released = store::write(&self.daemon, move |tx| {
+            release_attempt_in_tx(tx, &agent_id, &intent_key);
+            Ok(())
         })
-        .await
-        .map_err(|error| {
-            DispatchError::Transient(format!("turn-1 instructions failed: {error}"))
-        })?;
-        Ok(format!("{}\n\n## Message\n{text}", instructions.render()))
+        .await;
+        if let Err(error) = released {
+            tracing::warn!(%error, "reserved attempt not released; the next settle or boot clears it");
+        }
     }
 
     /// The authorized session, else a new key on the live pin's `(harness, account)`; `None` without a pin.
@@ -244,31 +298,11 @@ impl PoolRunner {
 
     /// First launch of `key` through the hibernator's launch state machine; returns the warm `session_gen`.
     async fn launch(&self, key: &SessionKey, turn: TurnFence) -> Result<i64, DispatchError> {
-        let retry = |why: String| DispatchError::Transient(format!("session not launched: {why}"));
-        match self
-            .launcher
-            .launch_fresh_supervised(key.clone(), turn)
-            .await
-        {
-            Ok(WakeOutcome::Resumed { session_gen, .. }) => Ok(session_gen),
-            Ok(WakeOutcome::AlreadyWarm) => Err(retry("another launch won".into())),
-            Ok(WakeOutcome::NotWakeable(state)) => Err(retry(format!("session is {state:?}"))),
-            Ok(WakeOutcome::Fenced(fence)) => Err(retry(format!("{fence:?}"))),
-            Ok(WakeOutcome::Superseded(block)) => Err(retry(format!("{block:?}"))),
-            Err(HibernationError::Pool(error)) => Err(dispatch_error(error)),
-            Err(error @ HibernationError::UnknownHarness(_)) => {
-                Err(DispatchError::NotExecuted(error.to_string()))
-            }
-            Err(error @ (HibernationError::Store(_) | HibernationError::ShuttingDown)) => {
-                Err(retry(error.to_string()))
-            }
-            Err(
-                error @ (HibernationError::Memory(_)
-                | HibernationError::Checkpoint(_)
-                | HibernationError::ExitTimeout
-                | HibernationError::ExitUnconfirmed),
-            ) => Err(DispatchError::Permanent(error.to_string())),
-        }
+        launched(
+            self.launcher
+                .launch_fresh_supervised(key.clone(), turn)
+                .await,
+        )
     }
 
     /// The recorded launch of `key`'s session, which must still be warm at `session_gen`, plus `prepare` read in the same transaction.
@@ -310,7 +344,10 @@ impl PoolRunner {
                 return Err(DispatchError::NotExecuted("steer delivery not wired".into()).into());
             }
             AgentDispatchAction::RestartAgent { .. } => {
-                return Err(DispatchError::NotExecuted("restart delivery not wired".into()).into());
+                return Err(DispatchError::NotExecuted(
+                    "restart delivery belongs to the restart driver".into(),
+                )
+                .into());
             }
         };
         let Some((key, authorized)) = self.session_for(intent) else {
@@ -356,14 +393,38 @@ impl PoolRunner {
             .await?;
         let (prepared, first) = prepared;
         let text = match first {
-            Some(first) => {
-                self.first_turn_text(first, &warm.key.harness_key, text)
-                    .await?
-            }
+            Some(first) => turn_one_text(&self.docs, first, &warm.key.harness_key, text).await?,
             None => text,
         };
+        let reserved = ActiveAttempt {
+            intent_key: attempt.intent_key.clone(),
+            turn_id: attempt.turn_id.clone(),
+            turn_generation: attempt.turn_generation,
+            kind: AttemptKind::Send,
+            key: AttemptKey {
+                harness_key: warm.key.harness_key.clone(),
+                provider_key: warm.key.provider_key.clone(),
+                account_key: warm.key.account_key.clone(),
+            },
+            session_gen: warm.session_gen,
+            session_bind_token: warm.launch.session_bind_token.clone(),
+            pin_generation: auth.pin_gen,
+            phase: AttemptPhase::Reserved,
+        };
+        let claim = OutboxClaim {
+            intent_key: intent.intent_key.clone(),
+            claim_generation: intent.claim_generation,
+        };
         self.launcher
-            .revalidate_delivery(auth, &warm.key, warm.session_gen, &warm.launch)
+            .reserve_delivery(
+                auth,
+                &warm.key,
+                warm.session_gen,
+                &warm.launch,
+                &claim,
+                reserved.clone(),
+                None,
+            )
             .await
             .map_err(block_error)?;
         let delivery = Delivery {
@@ -382,7 +443,16 @@ impl PoolRunner {
             .expect(&intent.agent_id, &turn.attempt, auth.pin_gen);
         match adapter.deliver_turn(&warm.launch, &turn).await {
             Ok(accepted) => match self.commit_accepted(&delivery).await {
-                Ok(()) => Ok(DispatchAck::new(accepted.runtime_ack_id)),
+                Ok(()) => {
+                    let provider_turn_id = adapter.turn_identity(&warm.launch, &turn.attempt).await;
+                    Ok(DispatchAck {
+                        runtime_ack_id: accepted.runtime_ack_id,
+                        active: Some(ActiveAttempt {
+                            phase: AttemptPhase::Accepted { provider_turn_id },
+                            ..reserved
+                        }),
+                    })
+                }
                 Err(error) => Err(Failed {
                     error,
                     delivered: Some(Box::new(delivery)),
@@ -447,7 +517,11 @@ impl PoolRunner {
                     }
                     ReconcileOutcome::Confirmed(DispatchAck::new(accepted.runtime_ack_id))
                 }
-                TurnReconcile::NotExecuted => ReconcileOutcome::NotExecuted,
+                TurnReconcile::NotExecuted => {
+                    self.release_reserved(&delivery.key.agent_id, &delivery.attempt.intent_key)
+                        .await;
+                    ReconcileOutcome::NotExecuted
+                }
                 TurnReconcile::Unknown(reason) => ReconcileOutcome::Uncertain(reason),
             },
         )
@@ -458,6 +532,13 @@ impl AgentRunner for PoolRunner {
     fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
         Box::pin(async move {
             self.attempts.lock().remove(&intent.intent_key);
+            if let AgentDispatchAction::RestartAgent { context_policy } = intent.action {
+                let lookup = |key: &SessionKey| self.adapter(key);
+                return self
+                    .restarter(&lookup)
+                    .dispatch(&intent, context_policy)
+                    .await;
+            }
             let failed = match self.deliver(&intent).await {
                 Ok(ack) => return Ok(ack),
                 Err(failed) => failed,
@@ -470,21 +551,31 @@ impl AgentRunner for PoolRunner {
                 }
                 (DispatchError::Transient(_), None) => {
                     self.ledger.forget(&intent.intent_key);
+                    self.release_reserved(&intent.agent_id, &intent.intent_key)
+                        .await;
                     self.attempts
                         .lock()
                         .insert(intent.intent_key, Attempted::Undelivered);
                 }
-                _ => self.ledger.forget(&intent.intent_key),
+                _ => {
+                    self.ledger.forget(&intent.intent_key);
+                    self.release_reserved(&intent.agent_id, &intent.intent_key)
+                        .await;
+                }
             }
             Err(failed.error)
         })
     }
 
-    /// Answers only for intents this runner left `Transient`; anything else (e.g. after a restart) stays uncertain.
+    /// A restart answers from its durable progress; any other intent only if this runner left it `Transient`.
     fn reconcile(&self, intent_key: &str) -> Io<'_, Result<ReconcileOutcome, DispatchError>> {
         let attempted = self.attempts.lock().remove(intent_key);
         let intent_key = intent_key.to_owned();
         Box::pin(async move {
+            let lookup = |key: &SessionKey| self.adapter(key);
+            if let Some(outcome) = self.restarter(&lookup).reconcile(&intent_key).await {
+                return outcome;
+            }
             let outcome = match attempted {
                 Some(Attempted::Undelivered) => Ok(ReconcileOutcome::NotExecuted),
                 Some(Attempted::Delivered(delivery)) => self.reconcile_delivered(*delivery).await,
@@ -893,6 +984,20 @@ mod tests {
             })
             .await
             .unwrap();
+            self.daemon
+                .host(|tx| {
+                    tx.sql
+                        .execute(
+                            "INSERT OR IGNORE INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
+                             VALUES ('intent-1', ?1, x'7B7D', 'claimed', 1, 0, 'agents', 'a1')",
+                            [crate::mission::OUTBOX_KIND_SEND],
+                        )
+                        .unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap()
+                .unwrap();
             AgentDispatch {
                 intent_key: "intent-1".into(),
                 claim_generation: 1,
@@ -988,7 +1093,7 @@ mod tests {
 
         let ack = rig.runner.dispatch(rig.dispatch(send("hi")).await).await;
 
-        assert_eq!(ack, Ok(DispatchAck::new("rt-ack")));
+        assert_eq!(ack.map(|ack| ack.runtime_ack_id), Ok("rt-ack".to_owned()));
         let specs = rig.adapter.inner.launch_specs();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].1.cwd, dir.0);
@@ -1017,25 +1122,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn steer_and_restart_are_not_executed_and_launch_nothing() {
+    async fn steer_is_not_executed_and_an_unclaimed_restart_touches_nothing() {
         let rig = rig("runner-steer", no_spec()).await;
         rig.warm().await;
-        for action in [
-            AgentDispatchAction::Steer {
-                method: v1::SteerMethod::SendNow,
-                payload_text: "x".into(),
-                promoted_item_id: None,
-            },
-            AgentDispatchAction::RestartAgent {
-                context_policy: v1::ContextPolicy::default(),
-            },
-        ] {
-            let result = rig.runner.dispatch(rig.dispatch(action).await).await;
-            assert!(
-                matches!(result, Err(DispatchError::NotExecuted(_))),
-                "{result:?}"
-            );
-        }
+        let steer = AgentDispatchAction::Steer {
+            method: v1::SteerMethod::SendNow,
+            payload_text: "x".into(),
+            promoted_item_id: None,
+        };
+        let result = rig.runner.dispatch(rig.dispatch(steer).await).await;
+        assert!(
+            matches!(result, Err(DispatchError::NotExecuted(_))),
+            "{result:?}"
+        );
+        let restart = AgentDispatch {
+            intent_key: "restart-unclaimed".into(),
+            ..rig
+                .dispatch(AgentDispatchAction::RestartAgent {
+                    context_policy: v1::ContextPolicy::default(),
+                })
+                .await
+        };
+        let result = rig.runner.dispatch(restart).await;
+        assert!(
+            matches!(result, Err(DispatchError::Transient(_))),
+            "a restart without its claimed row is fenced, never planned: {result:?}"
+        );
         assert!(rig.adapter.turns().is_empty());
         assert!(rig.adapter.inner.calls().is_empty());
     }
@@ -1114,7 +1226,7 @@ mod tests {
             Ok(ReconcileOutcome::Confirmed(DispatchAck::new("rt-ack")))
         );
         let again = rig.runner.dispatch(rig.dispatch(send("hi")).await).await;
-        assert_eq!(again, Ok(DispatchAck::new("rt-ack")));
+        assert_eq!(again.map(|ack| ack.runtime_ack_id), Ok("rt-ack".to_owned()));
         assert_eq!(
             rig.adapter.turns().len(),
             1,
@@ -1321,27 +1433,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_settle_for_a_superseded_attempt_leaves_the_new_turn_alone() {
+    async fn a_second_send_waits_for_the_open_attempt_and_a_superseded_settle_is_dropped() {
         let rig = rig("runner-settle-stale", no_spec()).await;
         rig.warm().await;
         rig.enqueue_command("cmd-1", "one").await;
-        rig.drain().await;
-        rig.enqueue_command("cmd-2", "two").await;
         assert_eq!(rig.drain().await.settled, 1);
         let first = rig.adapter.turns()[0].1.attempt.clone();
 
-        SettlementBridge::new(rig.ledger.clone())
+        rig.enqueue_command("cmd-2", "two").await;
+        for _ in 0..2 {
+            let report = rig.drain().await;
+            assert_eq!(
+                (report.settled, report.retryable),
+                (0, 1),
+                "LD2: one open attempt per agent; the second Send is requeued once per drain: {report:?}"
+            );
+        }
+        assert_eq!(rig.adapter.turns().len(), 1);
+
+        let bridge = SettlementBridge::new(rig.ledger.clone());
+        let ticket = rig.ledger.ticket(&first.intent_key).expect("first attempt");
+        bridge
             .on_turn_settled("a1", &first, TurnOutcome::Completed)
             .await;
-        let ticket = rig
-            .ledger
-            .ticket(&first.intent_key)
-            .expect("first attempt in the ledger");
+        assert_eq!(
+            ticket.wait().await,
+            Some(crate::harness::settle::Settled::Settled)
+        );
+        assert_eq!(rig.drain().await.settled, 1, "the waiting Send delivers");
+        assert_eq!(rig.adapter.turns().len(), 2);
+
+        // A settle for an attempt whose turn has since moved on is dropped and leaves the new turn alone.
+        let stale = TurnAttempt {
+            intent_key: "superseded".into(),
+            ..first
+        };
+        rig.ledger.expect("a1", &stale, 1);
+        rig.ledger.started(&stale.intent_key).await;
+        let ticket = rig.ledger.ticket(&stale.intent_key).expect("stale attempt");
+        bridge
+            .on_turn_settled("a1", &stale, TurnOutcome::Completed)
+            .await;
         assert_eq!(
             ticket.wait().await,
             Some(crate::harness::settle::Settled::Dropped)
         );
-
         assert_eq!(
             turn_state(&rig.daemon),
             (Some(v1::AgentState::Running), "turn-a1-2".into(), false)

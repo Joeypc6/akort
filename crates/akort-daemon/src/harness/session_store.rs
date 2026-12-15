@@ -12,7 +12,8 @@ use super::pool::{
     TurnAttempt, new_bind_token,
 };
 use crate::daemon::AkortDaemon;
-use crate::state::ref_id;
+use crate::mission::{RestartEnvelopes, RestartPhase, RestartProgress};
+use crate::state::{ActiveAttempt, AttemptPhase, ref_id};
 use crate::storage::Tx;
 
 /// `OwnedProcess` ids for harness session processes; other agent processes are background commands.
@@ -786,6 +787,341 @@ pub fn revalidate_dispatch(tx: &Tx, auth: &DispatchAuthorization) -> Result<(), 
     }
 }
 
+/// An outbox row as the worker holds it: `intent_key` claimed at `claim_generation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxClaim {
+    pub intent_key: String,
+    pub claim_generation: u64,
+}
+
+/// A restart row's outbox state, claim generation and envelopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartRow {
+    pub state: String,
+    pub claim_generation: u64,
+    pub envelopes: RestartEnvelopes,
+    /// The exact handle `commit_retired` left behind; only it may be relaunched.
+    pub retired_source: Option<RetiredSource>,
+}
+
+const ENVELOPE_RETIRED_SOURCE: &str = "retired_source";
+
+/// The `hibernated` row a restart's retire committed, stored beside the restart payload.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetiredSource {
+    pub harness_key: String,
+    pub provider_key: String,
+    pub account_key: String,
+    pub session_gen: i64,
+    pub process_gen: i64,
+}
+
+impl RetiredSource {
+    fn of(handle: &SessionHandle) -> Self {
+        Self {
+            harness_key: handle.key.harness_key.clone(),
+            provider_key: handle.key.provider_key.clone(),
+            account_key: handle.key.account_key.clone(),
+            session_gen: handle.session_gen,
+            process_gen: handle.process_gen,
+        }
+    }
+
+    /// Whether `handle` is still exactly this retired source: same session, generations, and no native context.
+    pub fn is(&self, handle: &SessionHandle) -> bool {
+        handle.state == HandleState::Hibernated
+            && handle.external_session_id.is_none()
+            && *self == Self::of(handle)
+    }
+}
+
+impl RestartRow {
+    fn is_open(&self) -> bool {
+        matches!(self.state.as_str(), "pending" | "claimed")
+    }
+
+    fn progress(&self) -> RestartProgress {
+        self.envelopes.progress.clone().unwrap_or_default()
+    }
+}
+
+pub fn restart_row(tx: &Tx, intent_key: &str) -> Result<Option<RestartRow>, StoreError> {
+    let row = tx.sql.query_row(
+        "SELECT state, claim_generation, payload FROM outbox WHERE intent_key = ?1",
+        params![intent_key],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+            ))
+        },
+    );
+    let (state, claim_generation, payload) = match row {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let envelopes = serde_json::from_slice(&payload)
+        .map_err(|error| StoreError::Corrupt(format!("restart {intent_key}: {error}")))?;
+    Ok(Some(RestartRow {
+        state,
+        claim_generation: claim_generation.max(0) as u64,
+        envelopes,
+        retired_source: crate::mission::envelope(&payload, ENVELOPE_RETIRED_SOURCE),
+    }))
+}
+
+/// The retired source a `resuming` reservation was taken from: some restart of its agent recorded exactly its key and process gen one session gen below it.
+pub fn reserved_retired_source(
+    tx: &Tx,
+    reserved: &SessionHandle,
+) -> Result<Option<RetiredSource>, StoreError> {
+    if reserved.state != HandleState::Resuming {
+        return Ok(None);
+    }
+    let source = RetiredSource {
+        session_gen: reserved.session_gen - 1,
+        ..RetiredSource::of(reserved)
+    };
+    let keys: Vec<String> = {
+        let mut stmt = tx.sql.prepare(
+            "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2",
+        )?;
+        stmt.query_map(
+            params![
+                crate::mission::OUTBOX_KIND_RESTART_AGENT,
+                reserved.key.agent_id
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    };
+    for intent_key in keys {
+        if restart_row(tx, &intent_key)?.and_then(|row| row.retired_source) == Some(source.clone())
+        {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
+}
+
+/// A reservation that provably launched nothing: `pre_spawn` (so `spawning`, the only point the bind token leaves the daemon, never committed), no recorded launch, no process.
+fn proven_unstarted(tx: &Tx, handle: &SessionHandle) -> bool {
+    handle.state == HandleState::Resuming
+        && handle.launch_marker == LaunchMarker::PreSpawn
+        && handle.external_session_id.is_none()
+        && handle.process_group_token.is_none()
+        && session_process(tx, &handle.key).is_none()
+}
+
+fn stamp_progress_in(
+    tx: &Tx,
+    claim: &OutboxClaim,
+    progress: &RestartProgress,
+    states: &[&str],
+) -> Result<(), StoreError> {
+    stamp_envelope_in(
+        tx,
+        claim,
+        crate::mission::ENVELOPE_PROGRESS,
+        progress,
+        states,
+    )
+}
+
+/// Writes envelope `field` onto the restart row only while it is in one of `states` at `claim.claim_generation`.
+fn stamp_envelope_in<T: serde::Serialize>(
+    tx: &Tx,
+    claim: &OutboxClaim,
+    field: &str,
+    entry: &T,
+    states: &[&str],
+) -> Result<(), StoreError> {
+    let moved = || StoreError::Blocked(DispatchBlock::FenceMoved);
+    let row = restart_row(tx, &claim.intent_key)?.ok_or_else(moved)?;
+    if row.claim_generation != claim.claim_generation || !states.contains(&row.state.as_str()) {
+        return Err(moved());
+    }
+    let payload: Vec<u8> = tx.sql.query_row(
+        "SELECT payload FROM outbox WHERE intent_key = ?1",
+        params![claim.intent_key],
+        |row| row.get(0),
+    )?;
+    let bytes = crate::mission::with_envelope(&payload, field, entry).map_err(|rejection| {
+        StoreError::Corrupt(format!("restart {}: {rejection:?}", claim.intent_key))
+    })?;
+    let changed = tx.sql.execute(
+        "UPDATE outbox SET payload = ?3 WHERE intent_key = ?1 AND claim_generation = ?2",
+        params![claim.intent_key, claim.claim_generation as i64, bytes],
+    )?;
+    match changed {
+        0 => Err(moved()),
+        _ => Ok(()),
+    }
+}
+
+/// Persists `progress` on the restart row; refused unless the row is still `claimed` at `claim.claim_generation`.
+pub fn stamp_progress(
+    tx: &Tx,
+    claim: &OutboxClaim,
+    progress: &RestartProgress,
+) -> Result<(), StoreError> {
+    stamp_progress_in(tx, claim, progress, &["claimed"])
+}
+
+fn advance_phase(
+    tx: &Tx,
+    claim: &OutboxClaim,
+    phase: RestartPhase,
+    states: &[&str],
+) -> Result<(), StoreError> {
+    let current = restart_row(tx, &claim.intent_key)?
+        .map(|row| row.progress())
+        .unwrap_or_default();
+    stamp_progress_in(tx, claim, &RestartProgress { phase, ..current }, states)
+}
+
+/// The final gate before `deliver_turn`, in one tx: `revalidate_delivery`, the claim still held, `attempt` recorded `Reserved`, and an optional restart progress stamp.
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_delivery(
+    tx: &mut Tx,
+    auth: &DispatchAuthorization,
+    key: &SessionKey,
+    session_gen: i64,
+    launch: &SessionLaunch,
+    claim: &OutboxClaim,
+    attempt: ActiveAttempt,
+    progress: Option<&RestartProgress>,
+) -> Result<(), StoreError> {
+    revalidate_delivery(tx, auth, key, session_gen, launch).map_err(StoreError::Blocked)?;
+    let names_this_session = attempt.intent_key == claim.intent_key
+        && attempt.phase == AttemptPhase::Reserved
+        && attempt.session_gen == session_gen
+        && attempt.session_bind_token == launch.session_bind_token
+        && attempt.key.harness_key == key.harness_key
+        && attempt.key.provider_key == key.provider_key
+        && attempt.key.account_key == key.account_key;
+    if !names_this_session {
+        return Err(StoreError::Corrupt(format!(
+            "reserved attempt {:?} does not name the delivery it guards",
+            attempt.intent_key
+        )));
+    }
+    let claimed: bool = tx.sql.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
+        params![claim.intent_key, claim.claim_generation as i64],
+        |row| row.get(0),
+    )?;
+    let other_open = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .and_then(|meta| meta.active_attempt.as_ref())
+        .is_some_and(|open| open.intent_key != attempt.intent_key);
+    if !claimed || other_open {
+        return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
+    }
+    if let Some(progress) = progress {
+        stamp_progress(tx, claim, progress)?;
+    }
+    let meta = tx
+        .internal()
+        .agents
+        .get_mut(&key.agent_id)
+        .ok_or_else(|| StoreError::Corrupt(format!("agent {} has no meta", key.agent_id)))?;
+    meta.active_attempt = Some(attempt);
+    Ok(())
+}
+
+/// The agent's open attempt if it was delivered to `handle`'s session at its current `session_gen`.
+pub fn open_attempt_on(tx: &Tx, handle: &SessionHandle) -> Option<ActiveAttempt> {
+    tx.internal_ref()
+        .agents
+        .get(&handle.key.agent_id)?
+        .active_attempt
+        .clone()
+        .filter(|attempt| {
+            attempt.session_gen == handle.session_gen
+                && attempt.key.harness_key == handle.key.harness_key
+                && attempt.key.provider_key == handle.key.provider_key
+                && attempt.key.account_key == handle.key.account_key
+        })
+}
+
+/// Whether the restart `intent_key` may still discard native context at boot (#4): open, its origin is the agent's live turn and pin, its rotation (if any) is the applied one, and no Stop or Pause.
+pub fn restart_still_current(
+    tx: &Tx,
+    agent_id: &str,
+    intent_key: &str,
+) -> Result<bool, StoreError> {
+    let Some(row) = restart_row(tx, intent_key)? else {
+        return Ok(false);
+    };
+    if !row.is_open() || row.envelopes.origin != Some(turn_fence(tx, agent_id)) {
+        return Ok(false);
+    }
+    if matches!(
+        resume_fence(tx, agent_id),
+        Some(ResumeFence::Stopped | ResumeFence::Paused)
+    ) {
+        return Ok(false);
+    }
+    let Some(rotation) = &row.envelopes.rotation else {
+        return Ok(true);
+    };
+    Ok(tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.rotation.as_ref())
+        .is_some_and(|intent| {
+            intent.rotation_gen == rotation.rotation_gen
+                && intent.state == crate::state::RotationState::Applied
+        }))
+}
+
+/// The open rotation restart whose recorded source is exactly `handle` (full identity, not generation alone) and has not retired it yet.
+pub fn pending_retire_of(tx: &Tx, handle: &SessionHandle) -> Result<Option<String>, StoreError> {
+    let keys: Vec<String> = {
+        let mut stmt = tx.sql.prepare(
+            "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state IN ('pending', 'claimed') ORDER BY created_cursor ASC",
+        )?;
+        stmt.query_map(
+            params![
+                crate::mission::OUTBOX_KIND_RESTART_AGENT,
+                handle.key.agent_id
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    };
+    for intent_key in keys {
+        let Some(row) = restart_row(tx, &intent_key)? else {
+            continue;
+        };
+        let targets_next = row.envelopes.rotation.as_ref().is_some_and(|rotation| {
+            crate::mission::rotation::is_rotation_source(
+                tx,
+                rotation,
+                &handle.key,
+                handle.session_gen,
+            )
+        });
+        let unretired = matches!(
+            row.progress().phase,
+            RestartPhase::Planned | RestartPhase::Retiring
+        );
+        if targets_next
+            && unretired
+            && restart_still_current(tx, &handle.key.agent_id, &intent_key)?
+        {
+            return Ok(Some(intent_key));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether `key` may be (re)launched now: no Stop/Pause, the turn unmoved since `turn`, and `key` is the live pin's.
 pub fn launch_fence(tx: &Tx, key: &SessionKey, turn: TurnFence) -> Result<(), DispatchBlock> {
     if let Some(fence) = resume_fence(tx, &key.agent_id) {
@@ -904,6 +1240,169 @@ pub fn release_warm(
     let released = cas(tx, key, expected, None, &set)?;
     forget_process(tx, key);
     Ok(released)
+}
+
+/// The boot marker a retire leaves on the source row; `checkpoint_ref` = `retire:<intent_key>`.
+pub const RETIRE_CHECKPOINT_PREFIX: &str = "retire:";
+
+/// The restart a `retire:`-marked row belongs to.
+pub fn retiring_intent(handle: &SessionHandle) -> Option<&str> {
+    handle
+        .checkpoint_ref
+        .as_deref()?
+        .strip_prefix(RETIRE_CHECKPOINT_PREFIX)
+}
+
+/// `warm → hibernating` for a restart's retire: CAS on the source gen and the restart's `origin` fence, no quiescence (the restart's own claim holds the session); stamps `Retiring`.
+pub fn begin_retire(
+    tx: &Tx,
+    key: &SessionKey,
+    expected: Fence,
+    origin: TurnFence,
+    claim: &OutboxClaim,
+) -> Result<SessionHandle, StoreError> {
+    check_state(key, expected, HandleState::Warm)?;
+    if let Some(fence) = resume_fence(tx, &key.agent_id) {
+        return Err(StoreError::Blocked(fence.into()));
+    }
+    check_turn_fence(tx, &key.agent_id, origin)?;
+    require_fence(tx, key, expected)?;
+    advance_phase(tx, claim, RestartPhase::Retiring, &["claimed"])?;
+    cas(
+        tx,
+        key,
+        expected,
+        None,
+        &[
+            ("state", state(HandleState::Hibernating)),
+            ("process_gen", Value::Integer(expected.process_gen + 1)),
+            (
+                "checkpoint_ref",
+                Value::Text(format!("{RETIRE_CHECKPOINT_PREFIX}{}", claim.intent_key)),
+            ),
+        ],
+    )
+}
+
+/// `→ hibernated` with the native session, binding and process dropped and `Retired` stamped in the same tx, so only a retired source's descendant is fresh.
+/// Accepts a `retire:`-marked `hibernating`/`recovery_hold` row after proven exit, a dead `warm` row at boot, or a cold `hibernated` row.
+/// The worker's commit is fenced on the restart's `origin` turn and pin and the Stop/Pause/lease gate, like `begin_retire`.
+pub fn commit_retired(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    origin: TurnFence,
+    claim: &OutboxClaim,
+) -> Result<SessionHandle, StoreError> {
+    if let Some(fence) = resume_fence(tx, &key.agent_id) {
+        return Err(StoreError::Blocked(fence.into()));
+    }
+    check_turn_fence(tx, &key.agent_id, origin)?;
+    commit_retired_in(tx, key, expected, claim, &["claimed"])
+}
+
+/// `commit_retired` at boot, where the restart row may be `pending` or `claimed` at whatever generation it now has.
+pub fn commit_retired_on_boot(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    intent_key: &str,
+) -> Result<SessionHandle, StoreError> {
+    let row = restart_row(tx, intent_key)?.ok_or(StoreError::Blocked(DispatchBlock::FenceMoved))?;
+    let claim = OutboxClaim {
+        intent_key: intent_key.to_owned(),
+        claim_generation: row.claim_generation,
+    };
+    commit_retired_in(tx, key, expected, &claim, &["pending", "claimed"])
+}
+
+fn commit_retired_in(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    claim: &OutboxClaim,
+    states: &[&str],
+) -> Result<SessionHandle, StoreError> {
+    let current = require_fence(tx, key, expected)?;
+    let marked = retiring_intent(&current) == Some(claim.intent_key.as_str());
+    let process_gen = match expected.state {
+        HandleState::Hibernating | HandleState::RecoveryHold if marked => expected.process_gen,
+        HandleState::Warm => expected.process_gen + 1,
+        HandleState::Hibernated => expected.process_gen,
+        _ => {
+            return Err(StoreError::StaleFence {
+                key: key.clone(),
+                expected,
+            });
+        }
+    };
+    advance_phase(tx, claim, RestartPhase::Retired, states)?;
+    if let Some(native) = &current.external_session_id
+        && let Some(account) = tx.internal().accounts.get_mut(&key.account_key)
+    {
+        account.codex_thread_totals.remove(native);
+    }
+    let retired = cas(
+        tx,
+        key,
+        expected,
+        None,
+        &[
+            ("state", state(HandleState::Hibernated)),
+            ("launch_marker_state", marker(LaunchMarker::Idle)),
+            ("process_gen", Value::Integer(process_gen)),
+            ("external_session_id", Value::Null),
+            ("resume_attempt_id", Value::Null),
+            ("control_channel_uri", Value::Null),
+            ("process_group_token", Value::Null),
+            ("session_bind_token", Value::Null),
+            ("checkpoint_ref", Value::Null),
+        ],
+    )?;
+    stamp_envelope_in(
+        tx,
+        claim,
+        ENVELOPE_RETIRED_SOURCE,
+        &RetiredSource::of(&retired),
+        states,
+    )?;
+    forget_process(tx, key);
+    Ok(retired)
+}
+
+/// A `retire:`-marked row whose restart is no longer current, after proven exit: `hibernated` keeping its native session for a later resume.
+pub fn abandon_retire(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+) -> Result<SessionHandle, StoreError> {
+    let current = require(tx.sql, key)?;
+    let marked = matches!(
+        expected.state,
+        HandleState::Hibernating | HandleState::RecoveryHold
+    ) && retiring_intent(&current).is_some();
+    if !marked {
+        return Err(StoreError::StaleFence {
+            key: key.clone(),
+            expected,
+        });
+    }
+    let kept = cas(
+        tx,
+        key,
+        expected,
+        None,
+        &[
+            ("state", state(HandleState::Hibernated)),
+            ("launch_marker_state", marker(LaunchMarker::Idle)),
+            ("resume_attempt_id", Value::Null),
+            ("control_channel_uri", Value::Null),
+            ("session_bind_token", Value::Null),
+            ("checkpoint_ref", Value::Null),
+        ],
+    )?;
+    forget_process(tx, key);
+    Ok(kept)
 }
 
 /// `hibernating`/`resuming`/`warm → recovery_hold`; the process identity is kept until exit is proven.
@@ -1160,6 +1659,32 @@ fn replay_before(
     if covered_to < covered_from {
         return Ok(None);
     }
+    let messages = replay_messages(
+        tx,
+        &key.agent_id,
+        thread_id,
+        items,
+        covered_from,
+        covered_to,
+    )?;
+    Ok(Some(HandoffReplay {
+        packet_id,
+        covered_from,
+        covered_to,
+        summary: None,
+        messages,
+    }))
+}
+
+/// The replayable messages of `items` in `[covered_from, covered_to]`, in ordinal order, without undelivered wakes.
+fn replay_messages(
+    tx: &Tx,
+    agent_id: &str,
+    thread_id: &str,
+    items: &[&v1::TranscriptItem],
+    covered_from: i64,
+    covered_to: i64,
+) -> Result<Vec<ReplayMessage>, StoreError> {
     let mut covered: Vec<&v1::TranscriptItem> = items
         .iter()
         .copied()
@@ -1169,17 +1694,34 @@ fn replay_before(
     covered.sort_by_key(|item| item.ordinal);
     let mut messages = Vec::with_capacity(covered.len());
     for item in covered {
-        if let Some(message) = replay_message(tx, &key.agent_id, thread_id, item)? {
+        if let Some(message) = replay_message(tx, agent_id, thread_id, item)? {
             messages.push(message);
         }
     }
-    Ok(Some(HandoffReplay {
-        packet_id,
+    Ok(messages)
+}
+
+/// `key`'s agent transcript in `[covered_from, covered_to]` as replay messages (Owner Keep restart).
+pub fn transcript_replay(
+    tx: &Tx,
+    key: &SessionKey,
+    covered_from: i64,
+    covered_to: i64,
+) -> Result<Vec<ReplayMessage>, StoreError> {
+    let thread_id = agent_thread(tx, &key.agent_id)?;
+    let items: Vec<&v1::TranscriptItem> = tx
+        .rows::<v1::TranscriptItem>()
+        .values()
+        .filter(|item| item.thread_id == thread_id)
+        .collect();
+    replay_messages(
+        tx,
+        &key.agent_id,
+        &thread_id,
+        &items,
         covered_from,
         covered_to,
-        summary: None,
-        messages,
-    }))
+    )
 }
 
 fn ordinal(raw: u64) -> i64 {
@@ -1357,6 +1899,45 @@ pub fn reserve_resume(
     reserve(tx, key, expected, Some(LaunchMarker::Idle), retry)
 }
 
+/// `reserve_resume` for a restart's relaunch of its retired source: fenced on the restart's `origin` turn and pin, and on `claim` still `claimed` at its generation with `Retired` stamped.
+/// Only the exact row `commit_retired` recorded relaunches (an unstarted cancel restores it); any other (e.g. a target a crash left behind and boot hibernated natively) is durably moved to `recovery_hold` in this tx.
+pub fn reserve_relaunch(
+    tx: &Tx,
+    key: &SessionKey,
+    expected: Fence,
+    origin: TurnFence,
+    claim: &OutboxClaim,
+) -> Result<SessionHandle, StoreError> {
+    check_state(key, expected, HandleState::Hibernated)?;
+    launch_fence(tx, key, origin).map_err(StoreError::Blocked)?;
+    let Some(row) = restart_row(tx, &claim.intent_key)?.filter(|row| {
+        row.state == "claimed"
+            && row.claim_generation == claim.claim_generation
+            && row
+                .envelopes
+                .origin
+                .is_none_or(|recorded| recorded == origin)
+            && row.progress().phase == RestartPhase::Retired
+    }) else {
+        return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
+    };
+    let current = require_fence(tx, key, expected)?;
+    if !row.retired_source.is_some_and(|source| source.is(&current)) {
+        cas(
+            tx,
+            key,
+            expected,
+            None,
+            &[
+                ("state", state(HandleState::RecoveryHold)),
+                ("launch_marker_state", marker(LaunchMarker::Idle)),
+            ],
+        )?;
+        return Err(StoreError::Blocked(DispatchBlock::RecoveryHold));
+    }
+    reserve(tx, key, expected, Some(LaunchMarker::Idle), false)
+}
+
 /// `hibernating → resuming` when a turn started before the hibernated commit: the turn (`turn`, now live) wins.
 pub fn resume_after_turn(
     tx: &Tx,
@@ -1431,27 +2012,62 @@ pub fn mark_spawning(
     .map(Spawn::Authorized)
 }
 
-/// `resuming`/`pre_spawn → hibernated`/`idle` (`closed` for a first launch): a reservation that never reached `spawning` launched nothing.
+/// `resuming`/`pre_spawn → hibernated`/`idle` (`closed` for a first launch); a relaunch of a retired source restores that exact row.
 pub fn cancel_reservation(
     tx: &mut Tx,
     key: &SessionKey,
     expected: Fence,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Resuming)?;
-    let unstarted = require(tx.sql, key)?.unstarted_state();
+    let current = require_fence(tx, key, expected)?;
+    if let Some(source) = reserved_retired_source(tx, &current)? {
+        return unreserve_relaunch(tx, &current, &source);
+    }
     let reverted = cas(
         tx,
         key,
         expected,
         Some(LaunchMarker::PreSpawn),
         &[
-            ("state", state(unstarted)),
+            ("state", state(current.unstarted_state())),
             ("launch_marker_state", marker(LaunchMarker::Idle)),
             ("resume_attempt_id", Value::Null),
         ],
     )?;
     forget_process(tx, key);
     Ok(reverted)
+}
+
+/// A relaunch reservation consumes no generation: proven unstarted, it becomes `source` again (its gen, no bind token or attempt), so a retry reserves the same target gen; else it holds.
+fn unreserve_relaunch(
+    tx: &mut Tx,
+    reserved: &SessionHandle,
+    source: &RetiredSource,
+) -> Result<SessionHandle, StoreError> {
+    let (key, expected) = (&reserved.key, reserved.fence());
+    if !proven_unstarted(tx, reserved) {
+        return hold_for_recovery(tx, key, expected);
+    }
+    let restored = cas(
+        tx,
+        key,
+        expected,
+        Some(LaunchMarker::PreSpawn),
+        &[
+            ("state", state(HandleState::Hibernated)),
+            ("launch_marker_state", marker(LaunchMarker::Idle)),
+            ("session_gen", Value::Integer(source.session_gen)),
+            ("resume_attempt_id", Value::Null),
+            ("control_channel_uri", Value::Null),
+            ("session_bind_token", Value::Null),
+        ],
+    )?;
+    if !source.is(&restored) {
+        return Err(StoreError::Corrupt(format!(
+            "{key:?}: unreserved relaunch is not its retired source"
+        )));
+    }
+    Ok(restored)
 }
 
 /// `resuming`/`spawning → recovery_hold`, keeping `spawning` and the attempt id: a launch whose identity is still unknown.
@@ -1573,9 +2189,12 @@ pub fn revert_unstarted(
     expected: Fence,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Resuming)?;
-    let current = require(tx.sql, key)?;
+    let current = require_fence(tx, key, expected)?;
     if current.is_retry_attempt() {
         return hold_for_recovery(tx, key, expected);
+    }
+    if let Some(source) = reserved_retired_source(tx, &current)? {
+        return unreserve_relaunch(tx, &current, &source);
     }
     let handle = cas(
         tx,
@@ -1589,6 +2208,18 @@ pub fn revert_unstarted(
     )?;
     forget_process(tx, key);
     Ok(handle)
+}
+
+/// The row, if it is still at `expected`; checked before a multi-write transition so a stale fence writes nothing.
+fn require_fence(tx: &Tx, key: &SessionKey, expected: Fence) -> Result<SessionHandle, StoreError> {
+    let current = require(tx.sql, key)?;
+    match current.fence() == expected {
+        true => Ok(current),
+        false => Err(StoreError::StaleFence {
+            key: key.clone(),
+            expected,
+        }),
+    }
 }
 
 fn check_state(key: &SessionKey, expected: Fence, required: HandleState) -> Result<(), StoreError> {
@@ -2306,5 +2937,261 @@ mod tests {
             apply(&daemon, move |tx| pending_replay(tx, &k, &next_turn())).await,
             Err(StoreError::Corrupt(_))
         ));
+    }
+
+    fn text_item(
+        thread_id: &str,
+        ordinal: u64,
+        turn_id: &str,
+        role: v1::TranscriptSpeakerRole,
+        text: &str,
+    ) -> v1::TranscriptItem {
+        v1::TranscriptItem {
+            thread_id: thread_id.into(),
+            ordinal,
+            turn_id: turn_id.into(),
+            body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                text: text.into(),
+                author_role: Some(role as i32),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_replay_honours_bounds_and_skips_undelivered_wakes() {
+        let dir = TempDir::new("store-transcript-replay");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "claude", "acct");
+        apply(&daemon, |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                thread_id: "th".into(),
+                ..Default::default()
+            });
+            use v1::TranscriptSpeakerRole::*;
+            let items = [
+                text_item("th", 1, "t1", TranscriptSpeakerOwner, "before"),
+                text_item("th", 2, "t1", TranscriptSpeakerAgent, "first"),
+                text_item("th", 3, "", TranscriptSpeakerSystem, "undelivered wake"),
+                text_item("th", 4, "t2", TranscriptSpeakerSystem, "delivered notice"),
+                text_item("th", 5, "t2", TranscriptSpeakerOwner, "last"),
+                text_item("th", 6, "t3", TranscriptSpeakerAgent, "after"),
+                text_item("other", 3, "t1", TranscriptSpeakerAgent, "other thread"),
+            ];
+            for (i, mut item) in items.into_iter().enumerate() {
+                item.r#ref = Some(tx.make_ref("transcript", &format!("item-{i}"), 1));
+                tx.put(item);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let replay = apply(&daemon, move |tx| transcript_replay(tx, &k, 2, 5))
+            .await
+            .unwrap();
+        let got: Vec<(i64, &str)> = replay
+            .iter()
+            .map(|m| (m.ordinal, m.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(2, "first"), (4, "delivered notice"), (5, "last")]
+        );
+        assert_eq!(replay[2].role, ReplayRole::Owner);
+    }
+
+    const RESTART: &str = "restart:a1";
+
+    /// A warm gen-1 session on the live pin, a claimed restart row at claim generation 3, and its launch.
+    async fn delivery_rig(
+        daemon: &AkortDaemon,
+        k: &SessionKey,
+    ) -> (DispatchAuthorization, SessionLaunch) {
+        let kk = k.clone();
+        apply(daemon, move |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", &kk.agent_id, 1)),
+                thread_id: "th".into(),
+                state: Some(v1::AgentState::Waiting as i32),
+                ..Default::default()
+            });
+            tx.internal()
+                .agents
+                .entry(kk.agent_id.clone())
+                .or_default()
+                .turn_generation = 1;
+            put_live_pin(tx, &kk);
+            put_handle(
+                tx,
+                &SessionHandle {
+                    session_bind_token: Some("bind-1".into()),
+                    ..handle(&kk, HandleState::Warm)
+                },
+            )?;
+            tx.enqueue(
+                RESTART,
+                crate::mission::OUTBOX_KIND_RESTART_AGENT,
+                ("agents", &kk.agent_id),
+                b"{\"kind\":\"restart_agent\"}".to_vec(),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        apply(daemon, |tx| {
+            tx.sql.execute(
+                "UPDATE outbox SET state = 'claimed', claim_generation = 3 WHERE intent_key = ?1",
+                [RESTART],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let auth = DispatchAuthorization {
+            agent_id: k.agent_id.clone(),
+            key: Some(k.clone()),
+            turn_gen: 1,
+            pin_gen: 1,
+            session_gen: 1,
+        };
+        let launch = SessionLaunch {
+            pid: None,
+            start_identity: None,
+            external_session_id: format!("ext-{}", k.account_key),
+            control_channel_uri: None,
+            session_bind_token: "bind-1".into(),
+            process_group_token: None,
+        };
+        (auth, launch)
+    }
+
+    fn seed_attempt(k: &SessionKey) -> ActiveAttempt {
+        ActiveAttempt {
+            intent_key: RESTART.into(),
+            turn_id: "t1".into(),
+            turn_generation: 1,
+            kind: crate::state::AttemptKind::Seed,
+            key: crate::state::AttemptKey {
+                harness_key: k.harness_key.clone(),
+                provider_key: k.provider_key.clone(),
+                account_key: k.account_key.clone(),
+            },
+            session_gen: 1,
+            session_bind_token: "bind-1".into(),
+            pin_generation: 1,
+            phase: AttemptPhase::Reserved,
+        }
+    }
+
+    fn seeding(k: &SessionKey) -> RestartProgress {
+        RestartProgress {
+            phase: RestartPhase::Seeding(crate::mission::SeedDelivery {
+                attempt: seed_attempt(k),
+                delivered_through: 4,
+            }),
+            seed_attempts: 1,
+        }
+    }
+
+    async fn reserve(
+        daemon: &AkortDaemon,
+        k: &SessionKey,
+        auth: &DispatchAuthorization,
+        launch: &SessionLaunch,
+        claim_generation: u64,
+    ) -> Result<(), StoreError> {
+        reserve_with(daemon, k, auth, launch, claim_generation, true).await
+    }
+
+    async fn reserve_with(
+        daemon: &AkortDaemon,
+        k: &SessionKey,
+        auth: &DispatchAuthorization,
+        launch: &SessionLaunch,
+        claim_generation: u64,
+        stamp: bool,
+    ) -> Result<(), StoreError> {
+        let (k, auth, launch) = (k.clone(), auth.clone(), launch.clone());
+        apply(daemon, move |tx| {
+            let claim = OutboxClaim {
+                intent_key: RESTART.into(),
+                claim_generation,
+            };
+            let progress = seeding(&k);
+            reserve_delivery(
+                tx,
+                &auth,
+                &k,
+                1,
+                &launch,
+                &claim,
+                seed_attempt(&k),
+                stamp.then_some(&progress),
+            )
+        })
+        .await
+    }
+
+    async fn reserved_state(
+        daemon: &AkortDaemon,
+    ) -> (Option<ActiveAttempt>, Option<RestartProgress>) {
+        apply(daemon, |tx| {
+            Ok((
+                tx.internal_ref().agents["a1"].active_attempt.clone(),
+                restart_row(tx, RESTART)?.and_then(|row| row.envelopes.progress),
+            ))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reserve_delivery_rejects_revoked_lease_and_stale_claim() {
+        let dir = TempDir::new("store-reserve-delivery");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        let (auth, launch) = delivery_rig(&daemon, &k).await;
+
+        assert_eq!(
+            reserve(&daemon, &k, &auth, &launch, 2).await,
+            Err(StoreError::Blocked(DispatchBlock::FenceMoved))
+        );
+        assert_eq!(
+            reserve_with(&daemon, &k, &auth, &launch, 2, false).await,
+            Err(StoreError::Blocked(DispatchBlock::FenceMoved)),
+            "without a progress stamp the claim check alone fences a stale claim"
+        );
+        assert_eq!(reserved_state(&daemon).await, (None, None));
+
+        apply(&daemon, |tx| {
+            tx.put(v1::Lease {
+                r#ref: Some(tx.make_ref("leases", "lease-1", 1)),
+                holder_id: "a1".into(),
+                revoking: true,
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reserve(&daemon, &k, &auth, &launch, 3).await,
+            Err(StoreError::Blocked(DispatchBlock::AdmissionFenced))
+        );
+        assert_eq!(reserved_state(&daemon).await, (None, None));
+
+        apply(&daemon, |tx| {
+            tx.remove::<v1::Lease>("lease-1");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        reserve(&daemon, &k, &auth, &launch, 3).await.unwrap();
+        assert_eq!(
+            reserved_state(&daemon).await,
+            (Some(seed_attempt(&k)), Some(seeding(&k)))
+        );
     }
 }

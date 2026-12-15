@@ -818,6 +818,10 @@ impl Inner {
         }
         drop(ledger);
         self.space.notify_waiters();
+        // A committed terminal may have cleared the attempt that gates an agent's queued Sends.
+        if !report.terminals.is_empty() {
+            self.daemon.outbox_notify.notify_one();
+        }
         report
     }
 }
@@ -915,13 +919,21 @@ fn settle_in_tx(
     terminal: &Terminal,
     outage: Option<&OutageTerminal>,
 ) -> Result<Settled, Rejection> {
-    if fence(tx, agent_id, attempt, pin_generation)? != Fence::Current {
-        tracing::warn!(
-            agent_id,
-            ?attempt,
-            "stale or ownership-uncertain settle; dropped"
-        );
-        return Ok(Settled::Dropped);
+    match fence(tx, agent_id, attempt, pin_generation)? {
+        Fence::Current => {}
+        Fence::Superseded => {
+            tracing::warn!(agent_id, ?attempt, "superseded settle; its attempt cleared");
+            clear_attempt_in_tx(tx, agent_id, |active| is_attempt(active, attempt));
+            return Ok(Settled::Dropped);
+        }
+        Fence::Unreconciled => {
+            tracing::warn!(
+                agent_id,
+                ?attempt,
+                "ownership-uncertain settle; dropped, attempt held"
+            );
+            return Ok(Settled::Dropped);
+        }
     }
     if let (Some(signal), Some(close)) = (&terminal.signal, outage) {
         close(
@@ -942,16 +954,9 @@ fn settle_in_tx(
         attempt.turn_generation,
         pin_generation,
     )?;
-    let active = tx
-        .internal_ref()
-        .agents
-        .get(agent_id)
-        .and_then(|meta| meta.active_attempt.clone())
-        .filter(|active| active.intent_key == attempt.intent_key);
-    if let Some(active) = active {
-        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
-            meta.active_attempt = None;
-        }
+    if let Some(active) = clear_attempt_in_tx(tx, agent_id, |active| {
+        active.intent_key == attempt.intent_key
+    }) {
         crate::mission::rotation::arm_on_settle_in_tx(
             tx,
             agent_id,
@@ -960,6 +965,45 @@ fn settle_in_tx(
         )?;
     }
     Ok(Settled::Settled)
+}
+
+/// True when `active` is exactly `attempt`: same intent and the same turn it was reserved for.
+fn is_attempt(active: &ActiveAttempt, attempt: &TurnAttempt) -> bool {
+    active.intent_key == attempt.intent_key
+        && active.turn_id == attempt.turn_id
+        && active.turn_generation == attempt.turn_generation
+}
+
+/// Clears `agent_id`'s active attempt when `owns` claims it, returning it; a newer attempt is never touched.
+pub(crate) fn clear_attempt_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    owns: impl FnOnce(&ActiveAttempt) -> bool,
+) -> Option<ActiveAttempt> {
+    let meta = tx.internal().agents.get_mut(agent_id)?;
+    match meta.active_attempt.as_ref().is_some_and(owns) {
+        true => meta.active_attempt.take(),
+        false => None,
+    }
+}
+
+/// Stamps a runtime's acceptance on the reservation it answers; any other attempt, or none, is left as is.
+pub(crate) fn accept_attempt_in_tx(tx: &mut Tx, agent_id: &str, accepted: &ActiveAttempt) {
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return;
+    };
+    let answers = |active: &ActiveAttempt| {
+        let reserved = ActiveAttempt {
+            phase: active.phase.clone(),
+            ..accepted.clone()
+        };
+        reserved == *active
+    };
+    if let Some(active) = meta.active_attempt.as_mut()
+        && answers(active)
+    {
+        active.phase = accepted.phase.clone();
+    }
 }
 
 /// Durable `SettleFailed` hold, fenced like the settle it replaces; `None` defers it to a later tick.
@@ -987,6 +1031,7 @@ fn hold_in_tx(
                 "turn moved on before its settle-failed hold; usage kept, tail discarded"
             );
             record_usage_in_tx(tx, agent_id, &hold.usage)?;
+            clear_attempt_in_tx(tx, agent_id, |active| is_attempt(active, attempt));
             return Ok(Some(Settled::Dropped));
         }
     }

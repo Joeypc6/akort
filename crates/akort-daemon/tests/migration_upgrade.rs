@@ -1945,6 +1945,7 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
             settled: 1,
             retryable: 1,
             failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -2022,6 +2023,23 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
         effort_key: None,
         execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
     };
+    // OD2 settled A's failed restart turn; reopen it so the next-turn route is deferred as before.
+    let reopen_a = agent_a.clone();
+    daemon
+        .host(move |tx| {
+            tx.internal()
+                .agents
+                .get_mut(&reopen_a)
+                .expect("meta a")
+                .turn_settled = false;
+            let mut agent = tx.get::<v1::Agent>(&reopen_a).cloned().expect("agent a");
+            agent.state = Some(v1::AgentState::Running as i32);
+            tx.put(agent);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("reopen a");
     let gen_a = daemon.read(|s| s.get::<v1::Pin>(&agent_a).expect("pin a").generation);
     let gen_b = daemon.read(|s| s.get::<v1::Pin>(&agent_b).expect("pin b").generation);
     let shared_route_rid = rid();

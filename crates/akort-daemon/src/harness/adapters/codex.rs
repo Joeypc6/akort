@@ -19,7 +19,8 @@ use tokio::task::JoinHandle;
 use super::Observed;
 use super::replay::render_replay;
 use super::shared_host::{
-    HostBinding, HostInstance, HostLauncher, SharedHostSupervisor, StartedHost,
+    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, HostProof,
+    SharedHostSupervisor, StartedHost, UnbindProof, terminate_detached,
 };
 use crate::Io;
 use crate::harness::pool::{
@@ -732,6 +733,9 @@ struct BindingRecord {
     session_bind_token: String,
     control_channel_uri: Option<String>,
     thread_id: Option<String>,
+    /// Kept after an exact unbind as durable proof the binding was dropped.
+    #[serde(default)]
+    unbound: bool,
 }
 
 impl BindingRecord {
@@ -815,14 +819,12 @@ impl CodexHost {
                 .conn
                 .request("thread/loaded/list", json!({ "cursor": cursor }))
                 .await?;
-            loaded.extend(
-                page.get("data")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned),
-            );
+            let ids = page
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|data| data.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .ok_or_else(|| RpcError::Lost("malformed thread/loaded/list reply".into()))?;
+            loaded.extend(ids.into_iter().map(str::to_owned));
             match page.get("nextCursor").filter(|next| !next.is_null()) {
                 Some(next) => cursor = next.clone(),
                 None => return Ok(loaded),
@@ -899,25 +901,6 @@ impl CodexLauncher {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(Duration::from_millis(250));
         }
-    }
-
-    /// Drops a binding record by URI when no live session object remains for it.
-    fn forget(&self, uri: &str, session_bind_token: &str) -> Result<(), PoolError> {
-        let Some(dir) = socket_path(uri).and_then(|path| path.parent().map(Path::to_path_buf))
-        else {
-            return Ok(());
-        };
-        remove_record(&dir.join(BINDINGS_DIR), session_bind_token)
-    }
-}
-
-fn remove_record(bindings_dir: &Path, session_bind_token: &str) -> Result<(), PoolError> {
-    match std::fs::remove_file(bindings_dir.join(binding_file(session_bind_token))) {
-        Ok(()) => std::fs::File::open(bindings_dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(|error| PoolError::Launch(format!("codex: bindings: {error}"))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(PoolError::Launch(format!("codex: bindings: {error}"))),
     }
 }
 
@@ -1048,64 +1031,94 @@ impl HostLauncher for CodexLauncher {
                 session_bind_token: binding.session_bind_token.clone(),
                 control_channel_uri: binding.control_channel_uri.clone(),
                 thread_id: None,
+                unbound: false,
             })
         })
     }
 
-    /// Only threads loaded in the live host count; an unconfirmed record is matched by its `threadSource` tag.
-    fn bindings<'a>(
+    /// Only a live binding record is ever held; its thread counts once loaded in the live host, and an unconfirmed one is matched against unconfirmed loaded threads' `threadSource` tags.
+    fn lookup<'a>(
         &'a self,
         handle: &'a CodexHost,
-    ) -> Io<'a, Result<Vec<HostBinding>, PoolError>> {
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<HostLookup, PoolError>> {
         Box::pin(async move {
-            let records = handle.records()?;
-            let rpc = |error: RpcError| error.into_pool("bindings");
+            let rpc = |error: RpcError| error.into_pool("lookup");
+            let token = &binding.session_bind_token;
+            let Some(mut record) = handle.read_record(token)?.filter(|record| !record.unbound)
+            else {
+                return Ok(HostLookup::Unknown);
+            };
             let loaded = handle.loaded_threads().await.map_err(rpc)?;
-            let confirmed: BTreeSet<&str> = records
-                .iter()
-                .filter_map(|record| record.thread_id.as_deref())
+            if let Some(thread_id) = &record.thread_id {
+                return Ok(HostLookup::Held(HostBinding {
+                    binding: record.binding(),
+                    external_session_id: loaded.contains(thread_id).then(|| thread_id.clone()),
+                }));
+            }
+            let confirmed: BTreeSet<String> = handle
+                .records()?
+                .into_iter()
+                .filter_map(|record| record.thread_id)
                 .collect();
-            let mut tagged = BTreeMap::new();
-            if records.iter().any(|record| record.thread_id.is_none()) {
-                for thread_id in loaded.iter().filter(|id| !confirmed.contains(id.as_str())) {
-                    let read = handle
-                        .conn
-                        .request("thread/read", json!({ "threadId": thread_id }))
-                        .await
-                        .map_err(rpc)?;
-                    if let Some(tag) = str_at(&read, "/thread/threadSource") {
-                        tagged.insert(tag.to_owned(), thread_id.clone());
-                    }
+            let tag = bind_tag(token);
+            let mut found = None;
+            for thread_id in loaded.iter().filter(|id| !confirmed.contains(*id)) {
+                let read = handle
+                    .conn
+                    .request("thread/read", json!({ "threadId": thread_id }))
+                    .await
+                    .map_err(rpc)?;
+                if str_at(&read, "/thread/threadSource") == Some(tag.as_str()) {
+                    found = Some(thread_id.clone());
+                    break;
                 }
             }
-            let mut held = Vec::with_capacity(records.len());
-            for mut record in records {
-                let external_session_id = match &record.thread_id {
-                    Some(thread_id) => loaded.contains(thread_id).then(|| thread_id.clone()),
-                    None => {
-                        let found = tagged.get(&bind_tag(&record.session_bind_token)).cloned();
-                        if let Some(thread_id) = &found {
-                            record.thread_id = Some(thread_id.clone());
-                            handle.write_record(&record)?;
-                        }
-                        found
-                    }
-                };
-                held.push(HostBinding {
-                    binding: record.binding(),
-                    external_session_id,
-                });
+            if let Some(thread_id) = &found {
+                record.thread_id = Some(thread_id.clone());
+                handle.write_record(&record)?;
             }
-            Ok(held)
+            Ok(HostLookup::Held(HostBinding {
+                binding: record.binding(),
+                external_session_id: found,
+            }))
+        })
+    }
+
+    fn stored_binding<'a>(
+        &'a self,
+        handle: &'a CodexHost,
+        session_bind_token: &'a str,
+    ) -> Io<'a, Result<Option<DurableBinding>, PoolError>> {
+        Box::pin(async move {
+            Ok(handle
+                .read_record(session_bind_token)?
+                .map(|record| DurableBinding {
+                    binding: record.binding(),
+                    unbound: record.unbound,
+                }))
         })
     }
 
     fn remove_binding<'a>(
         &'a self,
         handle: &'a CodexHost,
-        session_bind_token: &'a str,
+        binding: &'a SessionBinding,
+        _proof: &'a UnbindProof,
     ) -> Io<'a, Result<(), PoolError>> {
-        Box::pin(async move { remove_record(&handle.bindings_dir(), session_bind_token) })
+        Box::pin(async move {
+            let thread_id = handle
+                .read_record(&binding.session_bind_token)?
+                .and_then(|record| record.thread_id);
+            handle.write_record(&BindingRecord {
+                resume_attempt_id: binding.resume_attempt_id.clone(),
+                session_gen: binding.session_gen,
+                session_bind_token: binding.session_bind_token.clone(),
+                control_channel_uri: binding.control_channel_uri.clone(),
+                thread_id,
+                unbound: true,
+            })
+        })
     }
 }
 
@@ -1140,64 +1153,6 @@ struct Core {
     orphan_bytes_max: usize,
     thread_id: String,
     book: Mutex<Book>,
-}
-
-struct HostProof {
-    host: Arc<dyn ProcessHost>,
-    pid: u32,
-    start_identity: String,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    grace: Duration,
-}
-
-impl HostProof {
-    /// Whether the host process was seen exiting. Identity evidence (exited or pid reused) counts everywhere; on Linux a still-alive host is also watched through its pidfd for the grace period.
-    async fn exited(&self) -> bool {
-        match self.host.inspect(self.pid, &self.start_identity) {
-            Liveness::Exited | Liveness::Reused => true,
-            Liveness::Alive => self.watch_exit().await,
-            Liveness::Unknown => false,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn watch_exit(&self) -> bool {
-        use rustix::io::Errno;
-        use rustix::process::{Pid, PidfdFlags, pidfd_open};
-        use tokio::io::Interest;
-        use tokio::io::unix::AsyncFd;
-
-        let Some(pid) = i32::try_from(self.pid).ok().and_then(Pid::from_raw) else {
-            return false;
-        };
-        let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
-            Ok(pidfd) => pidfd,
-            Err(Errno::SRCH) => return true,
-            Err(_) => return false,
-        };
-        // The pidfd must name the recorded process, not a pid reused before it was opened.
-        match self.host.inspect(self.pid, &self.start_identity) {
-            Liveness::Alive => {}
-            Liveness::Exited | Liveness::Reused => return true,
-            Liveness::Unknown => return false,
-        }
-        // The pidfd is owned outright here, which is what the replacement `unsafe` constructor asks callers to promise.
-        #[allow(deprecated)]
-        let watch = AsyncFd::with_interest(pidfd, Interest::READABLE);
-        let Ok(watch) = watch else {
-            return false;
-        };
-        matches!(
-            tokio::time::timeout(self.grace, watch.readable()).await,
-            Ok(Ok(_))
-        )
-    }
-
-    /// Without pidfds an alive host is never assumed gone; its turns stay open for reattach.
-    #[cfg(not(target_os = "linux"))]
-    async fn watch_exit(&self) -> bool {
-        false
-    }
 }
 
 /// One codex thread bound to an akort session, keyed in [`CodexAppServer`] by its `session_bind_token`.
@@ -1307,14 +1262,8 @@ impl CodexAppServer {
         };
         let opened = match instance.handle.conn.request(method, params).await {
             Ok(opened) => opened,
-            Err(error) => {
-                if !matches!(error, RpcError::Lost(_))
-                    && let Err(unbind) = self.supervisor.unbind(&key.account_key, binding).await
-                {
-                    tracing::warn!(%unbind, "could not drop a codex binding whose session RPC failed");
-                }
-                return Err(error.into_pool(method));
-            }
+            // An error can follow thread creation, so the binding stays held for reattach to judge.
+            Err(error) => return Err(error.into_pool(method)),
         };
         let thread_id = str_at(&opened, "/thread/id")
             .filter(|id| resume.is_none_or(|wanted| wanted == *id))
@@ -1550,12 +1499,7 @@ impl RuntimeAdapter for CodexAppServer {
         Box::pin(async move {
             let owned = self.sessions.lock().remove(&launch.session_bind_token);
             let Some(session) = owned else {
-                if let Some(uri) = &launch.control_channel_uri {
-                    self.supervisor
-                        .launcher()
-                        .forget(uri, &launch.session_bind_token)?;
-                }
-                return Ok(TerminateOutcome::NotRunning);
+                return terminate_detached(&self.supervisor, launch, "codex").await;
             };
             self.detach(&session, "codex session terminated");
             let pump = session.pump.lock().take();
@@ -1567,10 +1511,21 @@ impl RuntimeAdapter for CodexAppServer {
             if let Err(error) = conn.request("thread/unsubscribe", unsubscribe).await {
                 tracing::debug!(?error, "codex thread/unsubscribe failed");
             }
-            self.supervisor
-                .unbind(&session.account_key, &session.binding)
-                .await?;
-            Ok(TerminateOutcome::NotRunning)
+            match self
+                .supervisor
+                .unbind(
+                    &session.account_key,
+                    &session.binding,
+                    &session.core.thread_id,
+                )
+                .await?
+            {
+                true => Ok(TerminateOutcome::NotRunning),
+                false => Err(PoolError::BindingMismatch(format!(
+                    "codex: no host proof that binding {} is gone",
+                    session.binding.session_bind_token
+                ))),
+            }
         })
     }
 

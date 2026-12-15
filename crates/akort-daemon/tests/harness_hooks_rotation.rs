@@ -487,6 +487,7 @@ async fn t5_mid_turn_drain_never_arms() {
 async fn t6_pin_change_arms_nothing() {
     let rig = rig("h3-t6").await;
     let attempt = rig.deliver("send:t6", LIVE).await;
+    let reserved = rig.meta().active_attempt.unwrap();
     rig.edit(|tx| {
         let mut pin = tx.get::<v1::Pin>(LEAD).cloned().unwrap();
         pin.generation += 1;
@@ -501,9 +502,13 @@ async fn t6_pin_change_arms_nothing() {
         .await;
     assert_eq!(settled, Settled::Dropped, "the pin moved before settlement");
     assert_eq!(rig.intent(), None);
+    assert_eq!(
+        rig.meta().active_attempt,
+        None,
+        "its terminal proof clears the superseded attempt"
+    );
 
     // A NEXT_TURN route commit inside the settle tx moves the pin between settle_turn and the arm.
-    let reserved = rig.meta().active_attempt.unwrap();
     let armed = rig
         .daemon
         .host(move |tx| {

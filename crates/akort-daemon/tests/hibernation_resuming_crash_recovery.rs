@@ -1292,3 +1292,1094 @@ mod live_warm {
         assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Alive);
     }
 }
+
+/// L4b: restart retire, its boot completion (H3b #3/#4), seed acks after a crash (#5) and open attempts at boot.
+mod retire {
+    use super::*;
+    use akort_daemon::harness::hibernation::{RetireOutcome, RetirePlan};
+    use akort_daemon::harness::pool::{CancelOutcome, TurnAttempt, TurnOutcome};
+    use akort_daemon::harness::session_store::{DispatchBlock, OutboxClaim, TurnFence};
+    use akort_daemon::harness::settle::TurnLedger;
+    use akort_daemon::mission::rotation::session_source_tag;
+    use akort_daemon::mission::{OUTBOX_KIND_RESTART_AGENT, RestartPhase, RestartRotation};
+    use akort_daemon::process::{Liveness, ProcessHost};
+    use akort_daemon::state::{
+        AccountMeta, ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase, RotationIntent,
+        RotationState,
+    };
+
+    const INTENT: &str = "restart:test";
+
+    struct UnknownHost;
+    impl ProcessHost for UnknownHost {
+        fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+            Liveness::Unknown
+        }
+    }
+
+    struct Rig {
+        env: Env,
+        daemon: Arc<AkortDaemon>,
+        session: SessionKey,
+        launch: SessionLaunch,
+        adapter: Arc<FakeAdapter>,
+        ledger: Arc<TurnLedger>,
+    }
+
+    impl Rig {
+        /// A Waiting agent on turn 1 whose live pin runs a warm gen-1 session with a full binding.
+        async fn warm(label: &str, adapter: Arc<FakeAdapter>) -> Self {
+            let env = Env::new(label);
+            let daemon = env.open();
+            let session = key("a1", adapter.adapter_key());
+            let spec = LaunchSpec::default();
+            let binding =
+                SessionBinding::fresh(adapter.prepare(&session, &spec).await.expect("prepare"));
+            let launch = adapter
+                .spawn(&session, &spec, &binding)
+                .await
+                .expect("launch");
+            let (k, l, attempt_id) = (session.clone(), launch.clone(), binding.resume_attempt_id);
+            store::write(&daemon, move |tx| {
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", &k.agent_id, 1)),
+                    thread_id: "th-a1".into(),
+                    state: Some(v1::AgentState::Waiting as i32),
+                    ..Default::default()
+                });
+                let meta = tx.internal().agents.entry(k.agent_id.clone()).or_default();
+                meta.turn_id = "t1".into();
+                meta.turn_generation = 1;
+                meta.turn_settled = true;
+                tx.internal().accounts.insert(
+                    k.account_key.clone(),
+                    AccountMeta {
+                        codex_thread_totals: [
+                            (l.external_session_id.clone(), 900),
+                            ("other-thread".to_owned(), 7),
+                        ]
+                        .into(),
+                        ..Default::default()
+                    },
+                );
+                store::put_live_pin(tx, &k);
+                store::put_handle(
+                    tx,
+                    &SessionHandle {
+                        key: k.clone(),
+                        external_session_id: Some(l.external_session_id.clone()),
+                        state: HandleState::Warm,
+                        process_gen: 1,
+                        session_gen: 1,
+                        resume_attempt_id: Some(attempt_id),
+                        launch_marker: LaunchMarker::Running,
+                        control_channel_uri: l.control_channel_uri.clone(),
+                        process_group_token: l.process_group_token.clone(),
+                        session_bind_token: Some(l.session_bind_token.clone()),
+                        last_delivered_ordinal: 0,
+                        last_activity_ms: 0,
+                        checkpoint_ref: None,
+                    },
+                )?;
+                store::put_session_process(tx, &k, &l, 1);
+                Ok(())
+            })
+            .await
+            .expect("seed warm session");
+            let ledger = Arc::new(TurnLedger::manual(daemon.clone()));
+            Self {
+                env,
+                daemon,
+                session,
+                launch,
+                adapter,
+                ledger,
+            }
+        }
+
+        fn hibernator(&self) -> Hibernator {
+            self.env
+                .hibernator(&self.daemon, self.adapter.clone())
+                .with_ledger(self.ledger.clone())
+        }
+
+        /// Reopens the daemon (a crash) and boots with `adapter` and a fresh ledger standing in for the restarted runtime.
+        async fn reboot(&mut self, adapter: Arc<FakeAdapter>) -> Vec<(SessionKey, Reconciled)> {
+            self.daemon.shutdown();
+            self.daemon = self.env.open();
+            self.adapter = adapter;
+            self.ledger = Arc::new(TurnLedger::manual(self.daemon.clone()));
+            self.hibernator().reconcile_on_boot().await.expect("boot")
+        }
+
+        /// A rotation restart row for gen 1 → 2 recorded from the rig's own session, claimed at generation 1.
+        async fn restart(&self, applied: bool) -> OutboxClaim {
+            self.restart_from(applied, Some(self.session.clone())).await
+        }
+
+        /// A restart row enqueued at the agent's current fence and claimed at generation 1: a rotation whose seed record names `source` at gen 1, or an Owner restart for `None`.
+        async fn restart_from(&self, applied: bool, source: Option<SessionKey>) -> OutboxClaim {
+            let agent = self.session.agent_id.clone();
+            store::write(&self.daemon, move |tx| {
+                let origin = store::turn_fence(tx, &agent);
+                let mut payload = serde_json::json!({
+                    "kind": "restart_agent",
+                    "origin": origin,
+                });
+                if let Some(source) = source {
+                    let rotation = RestartRotation {
+                        rotation_gen: 1,
+                        target_session_gen: 2,
+                        seed_ref: "rotation-seed:a1:1".into(),
+                        retry: 0,
+                    };
+                    tx.put(v1::Artifact {
+                        r#ref: Some(tx.make_ref("artifacts", &rotation.seed_ref, 1)),
+                        source_revision: session_source_tag(&source, 1).unwrap(),
+                        ..Default::default()
+                    });
+                    tx.internal().agents.get_mut(&agent).unwrap().rotation = Some(RotationIntent {
+                        rotation_gen: 1,
+                        target_session_gen: 2,
+                        seed_ref: Some(rotation.seed_ref.clone()),
+                        observed_tokens: 0,
+                        turn_generation: origin.turn_gen,
+                        pin_generation: origin.pin_gen,
+                        state: match applied {
+                            true => RotationState::Applied,
+                            false => RotationState::Pending,
+                        },
+                    });
+                    payload["rotation"] = serde_json::to_value(&rotation).unwrap();
+                }
+                tx.enqueue(
+                    INTENT,
+                    OUTBOX_KIND_RESTART_AGENT,
+                    ("agents", &agent),
+                    serde_json::to_vec(&payload).unwrap(),
+                );
+                Ok(())
+            })
+            .await
+            .expect("enqueue restart");
+            store::write(&self.daemon, |tx| {
+                tx.sql.execute(
+                    "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = ?1",
+                    [INTENT],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("claim restart");
+            OutboxClaim {
+                intent_key: INTENT.into(),
+                claim_generation: 1,
+            }
+        }
+
+        async fn plan(&self, claim: OutboxClaim) -> RetirePlan {
+            let agent = self.session.agent_id.clone();
+            let origin = store::write(&self.daemon, move |tx| Ok(store::turn_fence(tx, &agent)))
+                .await
+                .unwrap();
+            RetirePlan {
+                claim,
+                origin,
+                source: get(&self.daemon, &self.session).await.fence(),
+            }
+        }
+
+        async fn phase(&self) -> RestartPhase {
+            store::write(&self.daemon, |tx| {
+                Ok(store::restart_row(tx, INTENT)?
+                    .and_then(|row| row.envelopes.progress)
+                    .unwrap_or_default()
+                    .phase)
+            })
+            .await
+            .unwrap()
+        }
+
+        async fn totals(&self) -> Vec<String> {
+            self.daemon.read(|state| {
+                state.internal.accounts["acct"]
+                    .codex_thread_totals
+                    .keys()
+                    .cloned()
+                    .collect()
+            })
+        }
+
+        async fn set_attempt(&self, kind: AttemptKind, phase: AttemptPhase) -> ActiveAttempt {
+            let attempt = ActiveAttempt {
+                intent_key: "send:attempt".into(),
+                turn_id: "t2".into(),
+                turn_generation: 2,
+                kind,
+                key: AttemptKey {
+                    harness_key: self.session.harness_key.clone(),
+                    provider_key: self.session.provider_key.clone(),
+                    account_key: self.session.account_key.clone(),
+                },
+                session_gen: 1,
+                session_bind_token: self.launch.session_bind_token.clone(),
+                pin_generation: 1,
+                phase,
+            };
+            let (agent, recorded) = (self.session.agent_id.clone(), attempt.clone());
+            store::write(&self.daemon, move |tx| {
+                let meta = tx.internal().agents.get_mut(&agent).unwrap();
+                meta.turn_id = recorded.turn_id.clone();
+                meta.turn_generation = recorded.turn_generation;
+                meta.turn_settled = false;
+                meta.active_attempt = Some(recorded);
+                let mut agent_row = tx.get::<v1::Agent>(&agent).cloned().unwrap();
+                agent_row.state = Some(v1::AgentState::Running as i32);
+                tx.put(agent_row);
+                Ok(())
+            })
+            .await
+            .unwrap();
+            attempt
+        }
+
+        fn meta(&self) -> (Option<ActiveAttempt>, bool, Option<i32>) {
+            self.daemon.read(|state| {
+                let meta = &state.internal.agents["a1"];
+                (
+                    meta.active_attempt.clone(),
+                    meta.turn_settled,
+                    state.get::<v1::Agent>("a1").and_then(|agent| agent.state),
+                )
+            })
+        }
+
+        /// Crashes right after `begin_retire` committed: the row is `hibernating` with its `retire:` marker.
+        async fn crash_mid_retire(&self, claim: &OutboxClaim) {
+            let plan = self.plan(claim.clone()).await;
+            let (k, claim) = (self.session.clone(), claim.clone());
+            store::write(&self.daemon, move |tx| {
+                store::begin_retire(tx, &k, plan.source, plan.origin, &claim)
+            })
+            .await
+            .expect("begin retire");
+        }
+    }
+
+    fn calls_terminate(adapter: &FakeAdapter) -> bool {
+        adapter
+            .calls()
+            .iter()
+            .any(|call| matches!(call, FakeCall::Terminate(_)))
+    }
+
+    #[tokio::test]
+    async fn warm_retire_commits_without_native_session_and_prunes_thread_totals() {
+        let rig = Rig::warm("retire-warm", codex()).await;
+        let claim = rig.restart(true).await;
+        let outcome = rig
+            .hibernator()
+            .retire(&rig.session, rig.plan(claim).await)
+            .await;
+        let Ok(RetireOutcome::Retired(retired)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(retired.state, HandleState::Hibernated);
+        assert_eq!(
+            (
+                retired.external_session_id,
+                retired.session_bind_token,
+                retired.checkpoint_ref
+            ),
+            (None, None, None)
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Retired);
+        assert_eq!(rig.totals().await, vec!["other-thread".to_owned()]);
+        assert!(calls_terminate(&rig.adapter));
+    }
+
+    #[tokio::test]
+    async fn retire_cancels_the_provider_turn_before_terminate() {
+        let rig = Rig::warm("retire-cancel", codex()).await;
+        let claim = rig.restart(true).await;
+        rig.set_attempt(
+            AttemptKind::Send,
+            AttemptPhase::Accepted {
+                provider_turn_id: Some("pt-1".into()),
+            },
+        )
+        .await;
+        rig.adapter
+            .script_cancel_provider_turn(CancelOutcome::Cancelled);
+        let outcome = rig
+            .hibernator()
+            .retire(&rig.session, rig.plan(claim).await)
+            .await;
+        assert!(
+            matches!(outcome, Ok(RetireOutcome::Retired(_))),
+            "{outcome:?}"
+        );
+        let calls = rig.adapter.calls();
+        let cancel = calls
+            .iter()
+            .position(|call| matches!(call, FakeCall::CancelProviderTurn { provider_turn_id, .. } if provider_turn_id == "pt-1"))
+            .expect("cancelled by provider id");
+        let terminate = calls
+            .iter()
+            .position(|call| matches!(call, FakeCall::Terminate(_)))
+            .expect("terminated");
+        assert!(cancel < terminate, "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn retire_cancel_unknown_goes_recovery_hold_without_terminate() {
+        let rig = Rig::warm("retire-cancel-unknown", codex()).await;
+        let claim = rig.restart(true).await;
+        rig.set_attempt(
+            AttemptKind::Send,
+            AttemptPhase::Accepted {
+                provider_turn_id: Some("pt-1".into()),
+            },
+        )
+        .await;
+        let outcome = rig
+            .hibernator()
+            .retire(&rig.session, rig.plan(claim).await)
+            .await;
+        assert_eq!(outcome, Ok(RetireOutcome::RecoveryHold));
+        assert!(
+            !calls_terminate(&rig.adapter),
+            "a running shared-host turn is never unbound"
+        );
+        let held = get(&rig.daemon, &rig.session).await;
+        assert_eq!(held.state, HandleState::RecoveryHold);
+        assert_eq!(held.checkpoint_ref.as_deref(), Some("retire:restart:test"));
+        assert_eq!(rig.phase().await, RestartPhase::Retiring);
+    }
+
+    #[tokio::test]
+    async fn unproven_exit_recovery_hold_no_spawn() {
+        let rig = Rig::warm("retire-unproven", claude()).await;
+        let claim = rig.restart(true).await;
+        let hibernator = Hibernator::new(
+            rig.daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            rig.env.clock.clone(),
+            Arc::new(UnknownHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", rig.adapter.clone());
+        let outcome = hibernator.retire(&rig.session, rig.plan(claim).await).await;
+        assert_eq!(outcome, Ok(RetireOutcome::RecoveryHold));
+        let held = get(&rig.daemon, &rig.session).await;
+        assert_eq!(held.state, HandleState::RecoveryHold);
+        assert_eq!(
+            held.external_session_id,
+            Some(rig.launch.external_session_id.clone())
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Retiring);
+        assert_eq!(
+            launches(&rig.adapter),
+            1,
+            "only the original launch; retire never spawns"
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_with_a_moved_claim_or_turn_is_fenced_and_untouched() {
+        let rig = Rig::warm("retire-fenced", codex()).await;
+        let claim = rig.restart(true).await;
+        let stale = OutboxClaim {
+            claim_generation: 9,
+            ..claim.clone()
+        };
+        let outcome = rig
+            .hibernator()
+            .retire(&rig.session, rig.plan(stale).await)
+            .await;
+        assert_eq!(
+            outcome,
+            Ok(RetireOutcome::Fenced(DispatchBlock::FenceMoved))
+        );
+        let moved = RetirePlan {
+            origin: TurnFence {
+                turn_gen: 7,
+                pin_gen: 1,
+            },
+            ..rig.plan(claim).await
+        };
+        let outcome = rig.hibernator().retire(&rig.session, moved).await;
+        assert_eq!(
+            outcome,
+            Ok(RetireOutcome::Fenced(DispatchBlock::FenceMoved))
+        );
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::Warm
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Planned);
+        assert!(!calls_terminate(&rig.adapter));
+    }
+
+    /// Hibernates the warm rig natively (no restart), leaving `hibernated` with its native id.
+    async fn hibernate_natively(rig: &Rig) {
+        rig.hibernator()
+            .hibernate(&rig.session)
+            .await
+            .expect("hibernate");
+        let cold = get(&rig.daemon, &rig.session).await;
+        assert_eq!(cold.state, HandleState::Hibernated);
+        assert!(cold.external_session_id.is_some());
+    }
+
+    #[tokio::test]
+    async fn cold_retire_drops_native_session_in_one_tx() {
+        let rig = Rig::warm("retire-cold", codex()).await;
+        hibernate_natively(&rig).await;
+        let claim = rig.restart(true).await;
+        let before = rig.adapter.calls().len();
+        let outcome = rig
+            .hibernator()
+            .retire(&rig.session, rig.plan(claim).await)
+            .await;
+        let Ok(RetireOutcome::Retired(retired)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(
+            (retired.state, retired.external_session_id),
+            (HandleState::Hibernated, None)
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Retired);
+        assert_eq!(rig.totals().await, vec!["other-thread".to_owned()]);
+        assert_eq!(
+            rig.adapter.calls().len(),
+            before,
+            "a cold source needs no runtime call"
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_retire_with_a_moved_claim_is_fenced() {
+        let rig = Rig::warm("retire-cold-fenced", codex()).await;
+        hibernate_natively(&rig).await;
+        let claim = OutboxClaim {
+            claim_generation: 2,
+            ..rig.restart(true).await
+        };
+        let outcome = rig
+            .hibernator()
+            .retire(&rig.session, rig.plan(claim).await)
+            .await;
+        assert_eq!(
+            outcome,
+            Ok(RetireOutcome::Fenced(DispatchBlock::FenceMoved))
+        );
+        let cold = get(&rig.daemon, &rig.session).await;
+        assert_eq!(
+            cold.external_session_id,
+            Some(rig.launch.external_session_id.clone())
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Planned);
+        assert_eq!(rig.totals().await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn crash_mid_retire_boot_finishes_and_resumes() {
+        let mut rig = Rig::warm("retire-crash-mid", claude()).await;
+        let claim = rig.restart(true).await;
+        rig.crash_mid_retire(&claim).await;
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(outcomes, vec![(rig.session.clone(), Reconciled::Retired)]);
+        let retired = get(&rig.daemon, &rig.session).await;
+        assert_eq!(
+            (retired.state, retired.external_session_id),
+            (HandleState::Hibernated, None)
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Retired);
+        let woke = rig.hibernator().wake(&rig.session).await.expect("relaunch");
+        assert!(
+            matches!(woke, WakeOutcome::Resumed { session_gen: 2, .. }),
+            "{woke:?}"
+        );
+        assert!(
+            rig.adapter
+                .calls()
+                .iter()
+                .any(|call| matches!(call, FakeCall::Spawn(_)))
+                && !rig
+                    .adapter
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, FakeCall::Resume { .. })),
+            "the target generation starts a fresh native session: {:?}",
+            rig.adapter.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn relaunch_refuses_a_natively_hibernated_target_after_a_crash_before_seeding() {
+        let mut rig = Rig::warm("relaunch-retired-fence", claude()).await;
+        hibernate_natively(&rig).await;
+        let claim = rig.restart(true).await;
+        let plan = rig.plan(claim.clone()).await;
+        let origin = plan.origin;
+        let retired = rig.hibernator().retire(&rig.session, plan).await;
+        assert!(
+            matches!(retired, Ok(RetireOutcome::Retired(_))),
+            "{retired:?}"
+        );
+        let woke = rig
+            .hibernator()
+            .relaunch_retired(&rig.session, &claim, origin)
+            .await
+            .expect("relaunch");
+        assert!(
+            matches!(woke, WakeOutcome::Resumed { session_gen: 2, .. }),
+            "{woke:?}"
+        );
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::WarmReleased)]
+        );
+        let target = get(&rig.daemon, &rig.session).await;
+        assert_eq!(target.state, HandleState::Hibernated);
+        assert!(target.external_session_id.is_some());
+
+        let again = rig
+            .hibernator()
+            .relaunch_retired(&rig.session, &claim, origin)
+            .await
+            .expect("relaunch");
+        assert_eq!(again, WakeOutcome::Superseded(DispatchBlock::RecoveryHold));
+        assert!(
+            rig.adapter.calls().is_empty(),
+            "nothing spawns or wakes natively: {:?}",
+            rig.adapter.calls()
+        );
+        let held = get(&rig.daemon, &rig.session).await;
+        assert_eq!(
+            (held.state, held.session_gen, held.external_session_id),
+            (HandleState::RecoveryHold, 2, target.external_session_id),
+            "the refusal durably holds the unproven target"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_restart_at_boot_keeps_native_context() {
+        let mut rig = Rig::warm("retire-stale", claude()).await;
+        let claim = rig.restart(true).await;
+        rig.crash_mid_retire(&claim).await;
+        store::write(&rig.daemon, |tx| {
+            tx.internal().agents.get_mut("a1").unwrap().turn_generation += 1;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RetireAbandoned)]
+        );
+        let kept = get(&rig.daemon, &rig.session).await;
+        assert_eq!(kept.state, HandleState::Hibernated);
+        assert_eq!(
+            kept.external_session_id,
+            Some(rig.launch.external_session_id.clone())
+        );
+        assert_eq!(kept.checkpoint_ref, None);
+        assert_eq!(rig.phase().await, RestartPhase::Retiring);
+    }
+
+    #[tokio::test]
+    async fn stopped_agent_at_boot_keeps_native_context() {
+        let mut rig = Rig::warm("retire-stopped", claude()).await;
+        let claim = rig.restart(true).await;
+        rig.crash_mid_retire(&claim).await;
+        store::write(&rig.daemon, |tx| {
+            tx.internal().agents.get_mut("a1").unwrap().explicit_stop = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RetireAbandoned)]
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_rotation_at_boot_keeps_native_context() {
+        let mut rig = Rig::warm("retire-superseded", claude()).await;
+        let claim = rig.restart(false).await;
+        rig.crash_mid_retire(&claim).await;
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RetireAbandoned)]
+        );
+    }
+
+    /// A shared-host source crashed mid-retire, then booted against the adapter `host` scripts from the rig's live launch.
+    async fn shared_host_mid_retire(
+        label: &str,
+        adapter_key: &'static str,
+        host: impl FnOnce(&Rig, &FakeAdapter),
+    ) -> (Rig, Arc<FakeAdapter>, Vec<(SessionKey, Reconciled)>) {
+        let mut rig = Rig::warm(
+            label,
+            Arc::new(FakeAdapter::new(adapter_key, RuntimeClass::Multiplexed)),
+        )
+        .await;
+        let claim = rig.restart(true).await;
+        rig.crash_mid_retire(&claim).await;
+        let adapter = Arc::new(FakeAdapter::new(adapter_key, RuntimeClass::Multiplexed));
+        host(&rig, &adapter);
+        let outcomes = rig.reboot(adapter.clone()).await;
+        (rig, adapter, outcomes)
+    }
+
+    #[tokio::test]
+    async fn shared_host_crash_mid_retire_unbind_codex() {
+        let (rig, _, outcomes) = shared_host_mid_retire("retire-sh-codex", "codex", |_, host| {
+            host.script_reattach(Err(ReattachRefused::Absent));
+        })
+        .await;
+        assert_eq!(outcomes, vec![(rig.session.clone(), Reconciled::Retired)]);
+        assert_eq!(rig.phase().await, RestartPhase::Retired);
+    }
+
+    #[tokio::test]
+    async fn shared_host_crash_mid_retire_unbind_opencode() {
+        let (rig, host, outcomes) =
+            shared_host_mid_retire("retire-sh-opencode", "opencode", |rig, host| {
+                host.script_reattach(Ok(Reattached {
+                    launch: rig.launch.clone(),
+                    session_gen: 1,
+                }));
+            })
+            .await;
+        assert_eq!(outcomes, vec![(rig.session.clone(), Reconciled::Retired)]);
+        assert!(
+            calls_terminate(&host),
+            "reattach then unbind proves NotRunning"
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Retired);
+    }
+
+    #[tokio::test]
+    async fn shared_host_transport_error_holds() {
+        let (mut rig, _, outcomes) =
+            shared_host_mid_retire("retire-sh-transport", "codex", |_, host| {
+                host.script_reattach(Err(ReattachRefused::Mismatch));
+            })
+            .await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        let held = get(&rig.daemon, &rig.session).await;
+        assert_eq!(held.checkpoint_ref.as_deref(), Some("retire:restart:test"));
+        assert_eq!(rig.phase().await, RestartPhase::Retiring);
+        let recovered = Arc::new(FakeAdapter::new("codex", RuntimeClass::Multiplexed));
+        recovered.script_reattach(Err(ReattachRefused::Absent));
+        let outcomes = rig.reboot(recovered).await;
+        assert_eq!(outcomes, vec![(rig.session.clone(), Reconciled::Retired)]);
+    }
+
+    #[tokio::test]
+    async fn dead_source_of_current_restart_released_as_retire() {
+        let mut rig = Rig::warm("retire-dead-warm", claude()).await;
+        rig.restart(true).await;
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(outcomes, vec![(rig.session.clone(), Reconciled::Retired)]);
+        let retired = get(&rig.daemon, &rig.session).await;
+        assert_eq!(retired.external_session_id, None);
+        assert_eq!(rig.phase().await, RestartPhase::Retired);
+    }
+
+    #[tokio::test]
+    async fn dead_source_of_stale_restart_releases_natively() {
+        let mut rig = Rig::warm("retire-dead-warm-stale", claude()).await;
+        rig.restart(false).await;
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::WarmReleased)]
+        );
+        assert!(
+            get(&rig.daemon, &rig.session)
+                .await
+                .external_session_id
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn open_attempt_without_settle_boot_holds() {
+        let mut rig = Rig::warm("boot-open-attempt", claude()).await;
+        rig.set_attempt(AttemptKind::Send, AttemptPhase::Reserved)
+            .await;
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)],
+            "a proven exit never releases a session whose attempt is still open"
+        );
+        let (open, settled, _) = rig.meta();
+        assert!(open.is_some() && !settled);
+    }
+
+    fn seed_ack() -> AttemptPhase {
+        AttemptPhase::Accepted {
+            provider_turn_id: Some("pt-seed".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_ack_reattaches_tracking() {
+        let mut rig = Rig::warm("seed-ack-track", codex()).await;
+        let attempt = rig.set_attempt(AttemptKind::Seed, seed_ack()).await;
+        let adapter = codex();
+        adapter.script_reattach(Ok(Reattached {
+            launch: rig.launch.clone(),
+            session_gen: 1,
+        }));
+        adapter.script_resume_tracking(Ok(()));
+        let outcomes = rig.reboot(adapter.clone()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::SeedTracked)]
+        );
+        let turn = TurnAttempt {
+            intent_key: attempt.intent_key.clone(),
+            turn_id: attempt.turn_id.clone(),
+            turn_generation: attempt.turn_generation,
+        };
+        assert!(adapter.calls().contains(&FakeCall::ResumeTracking {
+            attempt: turn.clone(),
+            provider_turn_id: Some("pt-seed".into()),
+        }));
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::Warm
+        );
+        rig.ledger.settled("a1", &turn, TurnOutcome::Completed);
+        rig.ledger.tick().await;
+        let (open, settled, _) = rig.meta();
+        assert_eq!(
+            open, None,
+            "the adopted seed's terminal callback settles through the fresh ledger"
+        );
+        assert!(settled);
+    }
+
+    #[tokio::test]
+    async fn seed_exited_settles_interrupted() {
+        let mut rig = Rig::warm("seed-ack-exited", claude()).await;
+        rig.set_attempt(AttemptKind::Seed, seed_ack()).await;
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::SeedSettledInterrupted)]
+        );
+        let (open, settled, state) = rig.meta();
+        assert_eq!(open, None);
+        assert!(settled);
+        assert_eq!(state, Some(v1::AgentState::Waiting as i32));
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::Hibernated
+        );
+    }
+
+    #[tokio::test]
+    async fn seed_unbound_shared_host_settles_interrupted() {
+        let mut rig = Rig::warm("seed-ack-absent", codex()).await;
+        rig.set_attempt(AttemptKind::Seed, seed_ack()).await;
+        let adapter = codex();
+        adapter.script_reattach(Err(ReattachRefused::Absent));
+        let outcomes = rig.reboot(adapter).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::SeedSettledInterrupted)]
+        );
+        assert_eq!(rig.meta().0, None);
+    }
+
+    #[tokio::test]
+    async fn seed_live_untrackable_goes_recovery_hold() {
+        let mut rig = Rig::warm("seed-ack-untrackable", codex()).await;
+        rig.set_attempt(AttemptKind::Seed, seed_ack()).await;
+        let adapter = codex();
+        adapter.script_reattach(Ok(Reattached {
+            launch: rig.launch.clone(),
+            session_gen: 1,
+        }));
+        let outcomes = rig.reboot(adapter.clone()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        assert!(
+            !calls_terminate(&adapter),
+            "a live seed turn is never unbound"
+        );
+        let (open, settled, state) = rig.meta();
+        assert!(open.is_some() && !settled);
+        assert_eq!(state, Some(v1::AgentState::Running as i32));
+    }
+
+    async fn bump_turn(rig: &Rig) {
+        store::write(&rig.daemon, |tx| {
+            tx.internal().agents.get_mut("a1").unwrap().turn_generation += 1;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cold_retire_against_a_newer_turn_is_fenced_and_keeps_native_session() {
+        let rig = Rig::warm("retire-cold-newer-turn", codex()).await;
+        hibernate_natively(&rig).await;
+        let claim = rig.restart(true).await;
+        let plan = rig.plan(claim).await;
+        bump_turn(&rig).await;
+        let outcome = rig.hibernator().retire(&rig.session, plan).await;
+        assert_eq!(
+            outcome,
+            Ok(RetireOutcome::Fenced(DispatchBlock::FenceMoved))
+        );
+        let cold = get(&rig.daemon, &rig.session).await;
+        assert_eq!(
+            cold.external_session_id,
+            Some(rig.launch.external_session_id.clone())
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Planned);
+    }
+
+    #[tokio::test]
+    async fn cold_retire_under_a_revoking_lease_or_stop_is_fenced() {
+        let rig = Rig::warm("retire-cold-stopped", codex()).await;
+        hibernate_natively(&rig).await;
+        let claim = rig.restart(true).await;
+        let plan = rig.plan(claim).await;
+        store::write(&rig.daemon, |tx| {
+            tx.internal().agents.get_mut("a1").unwrap().explicit_stop = true;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let outcome = rig.hibernator().retire(&rig.session, plan).await;
+        assert_eq!(outcome, Ok(RetireOutcome::Fenced(DispatchBlock::Stopped)));
+        assert_eq!(rig.phase().await, RestartPhase::Planned);
+    }
+
+    #[tokio::test]
+    async fn relaunch_retired_reserves_only_under_its_claim_and_origin() {
+        let rig = Rig::warm("relaunch-retired", codex()).await;
+        hibernate_natively(&rig).await;
+        let claim = rig.restart(true).await;
+        let plan = rig.plan(claim.clone()).await;
+        let origin = plan.origin;
+        assert!(matches!(
+            rig.hibernator().retire(&rig.session, plan).await,
+            Ok(RetireOutcome::Retired(_))
+        ));
+        let before = launches(&rig.adapter);
+        let stale = OutboxClaim {
+            claim_generation: 9,
+            ..claim.clone()
+        };
+        let refused = rig
+            .hibernator()
+            .relaunch_retired(&rig.session, &stale, origin)
+            .await;
+        assert_eq!(
+            refused,
+            Ok(WakeOutcome::Superseded(DispatchBlock::FenceMoved))
+        );
+        let moved = TurnFence {
+            turn_gen: origin.turn_gen + 1,
+            ..origin
+        };
+        let refused = rig
+            .hibernator()
+            .relaunch_retired(&rig.session, &claim, moved)
+            .await;
+        assert_eq!(
+            refused,
+            Ok(WakeOutcome::Superseded(DispatchBlock::FenceMoved)),
+            "an origin other than the restart's own never authorizes"
+        );
+        assert_eq!(launches(&rig.adapter), before);
+        let woke = rig
+            .hibernator()
+            .relaunch_retired(&rig.session, &claim, origin)
+            .await
+            .expect("relaunch");
+        assert!(
+            matches!(woke, WakeOutcome::Resumed { session_gen: 2, .. }),
+            "{woke:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn relaunch_retired_against_a_newer_turn_never_launches() {
+        let rig = Rig::warm("relaunch-retired-newer", codex()).await;
+        hibernate_natively(&rig).await;
+        let claim = rig.restart(true).await;
+        let plan = rig.plan(claim.clone()).await;
+        let origin = plan.origin;
+        assert!(matches!(
+            rig.hibernator().retire(&rig.session, plan).await,
+            Ok(RetireOutcome::Retired(_))
+        ));
+        bump_turn(&rig).await;
+        let before = launches(&rig.adapter);
+        let refused = rig
+            .hibernator()
+            .relaunch_retired(&rig.session, &claim, origin)
+            .await;
+        assert_eq!(
+            refused,
+            Ok(WakeOutcome::Superseded(DispatchBlock::FenceMoved))
+        );
+        assert_eq!(launches(&rig.adapter), before);
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::Hibernated
+        );
+    }
+
+    #[tokio::test]
+    async fn old_account_handle_at_the_source_gen_never_consumes_the_retire() {
+        let mut rig = Rig::warm("retire-old-account", claude()).await;
+        let other_account = SessionKey {
+            account_key: "acct-b".into(),
+            ..rig.session.clone()
+        };
+        rig.restart_from(true, Some(other_account)).await;
+        let outcomes = rig.reboot(claude()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::WarmReleased)]
+        );
+        assert!(
+            get(&rig.daemon, &rig.session)
+                .await
+                .external_session_id
+                .is_some()
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Planned);
+    }
+
+    #[tokio::test]
+    async fn owner_restart_retires_a_source_boot_already_released() {
+        let mut rig = Rig::warm(
+            "retire-owner-released",
+            Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess)),
+        )
+        .await;
+        let outcomes = rig
+            .reboot(Arc::new(FakeAdapter::new(
+                "local-v1",
+                RuntimeClass::InProcess,
+            )))
+            .await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::WarmReleasedViaHandoff)]
+        );
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.external_session_id,
+            None
+        );
+        let claim = rig.restart_from(true, None).await;
+        let outcome = rig
+            .hibernator()
+            .retire(&rig.session, rig.plan(claim).await)
+            .await;
+        assert!(
+            matches!(outcome, Ok(RetireOutcome::Retired(_))),
+            "an already-released Owner source never stalls: {outcome:?}"
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Retired);
+    }
+
+    /// A shared-host adapter whose terminate signals a process without confirming exit.
+    struct SignalsOnly(Arc<FakeAdapter>);
+
+    impl RuntimeAdapter for SignalsOnly {
+        fn adapter_key(&self) -> &'static str {
+            self.0.adapter_key()
+        }
+
+        fn runtime_class(&self) -> RuntimeClass {
+            self.0.runtime_class()
+        }
+
+        fn prepare<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+        ) -> Io<'a, Result<Prepared, PoolError>> {
+            self.0.prepare(key, spec)
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.0.spawn(key, spec, binding)
+        }
+
+        fn resume<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            external_session_id: &'a str,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.0.resume(key, spec, external_session_id, binding)
+        }
+
+        fn reattach<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+            self.0.reattach(key, binding)
+        }
+
+        fn terminate<'a>(
+            &'a self,
+            _launch: &'a SessionLaunch,
+        ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+            Box::pin(async { Ok(TerminateOutcome::Signaled) })
+        }
+    }
+
+    #[tokio::test]
+    async fn retire_never_trusts_a_bare_signal_from_a_shared_host() {
+        let rig = Rig::warm("retire-bare-signal", codex()).await;
+        let claim = rig.restart(true).await;
+        let hibernator = rig
+            .env
+            .hibernator(&rig.daemon, Arc::new(SignalsOnly(rig.adapter.clone())));
+        let outcome = hibernator.retire(&rig.session, rig.plan(claim).await).await;
+        assert_eq!(outcome, Ok(RetireOutcome::RecoveryHold));
+        let held = get(&rig.daemon, &rig.session).await;
+        assert_eq!(held.state, HandleState::RecoveryHold);
+        assert_eq!(rig.phase().await, RestartPhase::Retiring);
+    }
+}

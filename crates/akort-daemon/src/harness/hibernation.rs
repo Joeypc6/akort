@@ -12,17 +12,21 @@ use tokio::sync::{Notify, watch};
 
 use super::memory::{MemoryError, MemorySampler};
 use super::pool::{
-    AdapterRegistry, LaunchSpec, PoolError, Prepared, RuntimeAdapter, RuntimeClass, SessionBinding,
-    SessionKey, SessionLaunch, terminate_verified,
+    AdapterRegistry, CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
+    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
+    TurnAttempt, terminate_verified,
 };
 use super::session_store::{
     self as store, Busy, DispatchCheck, HandleState, LaunchMarker, ResumeFence, SessionHandle,
     StoreError, TurnFence,
 };
+use super::settle::TurnLedger;
 use super::workspace::LaunchSpecSource;
 use crate::clock::Clock;
 use crate::daemon::AkortDaemon;
+use crate::mission::RestartProgress;
 use crate::process::{Liveness, ProcessHost};
+use crate::state::{ActiveAttempt, AttemptKind, AttemptPhase};
 
 pub const CHECKPOINT_DIR: &str = "harness-checkpoints";
 /// Sampling cadence while non-multiplexed warm sessions exist.
@@ -119,6 +123,17 @@ enum Unready {
     Failed(HibernationError),
 }
 
+/// Who a cold wake reserves for: the current turn, or a restart's `origin` under its held claim.
+enum Waking {
+    Wake {
+        retry: bool,
+    },
+    Relaunch {
+        claim: store::OutboxClaim,
+        origin: TurnFence,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reconciled {
     Hibernated,
@@ -140,6 +155,44 @@ pub enum Reconciled {
     WarmReleased,
     /// A warm in-process session lost with akortd: `hibernated` with a transcript handoff the next turn replays.
     WarmReleasedViaHandoff,
+    /// A restart's source proven not running and its restart still current: `hibernated` without its native session.
+    Retired,
+    /// A `retire:` row whose restart went stale: proven not running and `hibernated` keeping its native session.
+    RetireAbandoned,
+    /// An acknowledged seed turn on a reattached shared-host session whose terminal tracking resumed.
+    SeedTracked,
+    /// An acknowledged seed turn whose runtime provably ended with akortd: the turn settled as interrupted.
+    SeedSettledInterrupted,
+}
+
+/// What `Hibernator::retire` needs from the restart plan: the held claim, the restart's `origin` fence and the source row it matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetirePlan {
+    pub claim: store::OutboxClaim,
+    pub origin: TurnFence,
+    pub source: store::Fence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetireOutcome {
+    /// `hibernated` with no native session, and `Retired` stamped on the claim.
+    Retired(Box<SessionHandle>),
+    /// A fence or the claim moved before anything was stopped; the source is untouched.
+    Fenced(DispatchBlock),
+    /// Not-running could not be proven; the source holds its `retire:` marker for boot.
+    RecoveryHold,
+}
+
+/// A retire transition's refusal as an outcome; only errors that wrote nothing are mapped (the store checks fences before writing).
+fn fenced(result: Result<SessionHandle, StoreError>) -> Result<RetireOutcome, StoreError> {
+    match result {
+        Ok(retired) => Ok(RetireOutcome::Retired(Box::new(retired))),
+        Err(StoreError::Blocked(block)) => Ok(RetireOutcome::Fenced(block)),
+        Err(StoreError::StaleFence { .. } | StoreError::TurnMoved { .. }) => {
+            Ok(RetireOutcome::Fenced(DispatchBlock::FenceMoved))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// An eviction candidate with the turn fence observed when it was picked.
@@ -392,6 +445,8 @@ pub struct Hibernator {
     refusals: parking_lot::Mutex<BTreeMap<SessionKey, Refusal>>,
     /// Dispatch admission: once set, no new resume reserves or reaches `spawning`.
     closed: Arc<AtomicBool>,
+    /// The runner's ledger; boot registers an adopted seed in it so the seed's terminal callback settles. `None` holds instead.
+    ledger: Option<Arc<TurnLedger>>,
 }
 
 pub use super::session_store::DispatchBlock;
@@ -496,7 +551,14 @@ impl Hibernator {
             resumes: parking_lot::Mutex::new(BTreeMap::new()),
             refusals: parking_lot::Mutex::new(BTreeMap::new()),
             closed: Arc::new(AtomicBool::new(false)),
+            ledger: None,
         }
+    }
+
+    /// The ledger terminal callbacks settle through; required for boot to adopt an acknowledged seed.
+    pub fn with_ledger(mut self, ledger: Arc<TurnLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self
     }
 
     /// Runs `hook` after each durable resume step; tests use it to inject a crash between steps.
@@ -1036,21 +1098,9 @@ impl Hibernator {
         let launch = store::launch_of(&handle, process.as_ref());
         let fence = handle.fence();
         let checkpointed = self.checkpoint(&handle, turn).await;
-        let stopped = match adapter.terminate(&launch).await {
-            // Without a child process, the adapter's own terminate is what closes the logical session.
-            Ok(_)
-                if process.is_none()
-                    && adapter.runtime_class() != RuntimeClass::PerSessionSubprocess =>
-            {
-                Ok(())
-            }
-            Ok(_) => match self.await_exit(adapter.as_ref(), process.as_ref()).await {
-                Exit::Confirmed => Ok(()),
-                Exit::Alive => Err(HibernationError::ExitTimeout),
-                Exit::Unknown => Err(HibernationError::ExitUnconfirmed),
-            },
-            Err(error) => Err(error.into()),
-        };
+        let stopped = self
+            .stop_runtime(adapter.as_ref(), &launch, process.as_ref())
+            .await;
         match (checkpointed, stopped) {
             (Ok(checkpoint_ref), Ok(())) => {
                 let target = key.clone();
@@ -1076,6 +1126,163 @@ impl Hibernator {
                 Err(error)
             }
         }
+    }
+
+    /// Terminates `launch` and proves it stopped: `NotRunning` or a verified `Unbound` from a host-owned session, else a confirmed exit (a bare `Signaled` proves nothing).
+    async fn stop_runtime(
+        &self,
+        adapter: &dyn RuntimeAdapter,
+        launch: &SessionLaunch,
+        process: Option<&v1::OwnedProcess>,
+    ) -> Result<(), HibernationError> {
+        match adapter.terminate(launch).await {
+            Ok(TerminateOutcome::NotRunning | TerminateOutcome::Unbound)
+                if process.is_none()
+                    && adapter.runtime_class() != RuntimeClass::PerSessionSubprocess =>
+            {
+                Ok(())
+            }
+            Ok(_) => match self.await_exit(adapter, process).await {
+                Exit::Confirmed => Ok(()),
+                Exit::Alive => Err(HibernationError::ExitTimeout),
+                Exit::Unknown => Err(HibernationError::ExitUnconfirmed),
+            },
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Retires a restart's source session so its descendant starts fresh; a warm source cancels its open turn by provider identity, stops, and commits, a cold one commits directly.
+    pub async fn retire(
+        &self,
+        key: &SessionKey,
+        plan: RetirePlan,
+    ) -> Result<RetireOutcome, HibernationError> {
+        let adapter = self.adapter(key)?;
+        let outcome = self.retire_once(adapter, key, plan).await;
+        self.transitioned(key);
+        outcome
+    }
+
+    async fn retire_once(
+        &self,
+        adapter: Arc<dyn RuntimeAdapter>,
+        key: &SessionKey,
+        plan: RetirePlan,
+    ) -> Result<RetireOutcome, HibernationError> {
+        let target = key.clone();
+        let RetirePlan {
+            claim,
+            origin,
+            source,
+        } = plan;
+        if source.state == HandleState::Hibernated {
+            return store::write(&self.daemon, move |tx| {
+                fenced(store::commit_retired(tx, &target, source, origin, &claim))
+            })
+            .await
+            .map_err(Into::into);
+        }
+        let begin_claim = claim.clone();
+        let begun = store::write(&self.daemon, move |tx| {
+            let open = store::load(tx.sql, &target)?
+                .and_then(|handle| store::open_attempt_on(tx, &handle));
+            match store::begin_retire(tx, &target, source, origin, &begin_claim) {
+                Ok(handle) => Ok(Ok((handle, store::session_process(tx, &target), open))),
+                Err(error) => fenced(Err(error)).map(Err),
+            }
+        })
+        .await?;
+        let (handle, process, open) = match begun {
+            Ok(begun) => begun,
+            Err(outcome) => return Ok(outcome),
+        };
+        let fence = handle.fence();
+        let launch = store::launch_of(&handle, process.as_ref());
+        let cancelled = match &open {
+            Some(attempt) => self.cancel_open(adapter.as_ref(), &launch, attempt).await,
+            None => true,
+        };
+        let stopped = match cancelled {
+            true => self
+                .stop_runtime(adapter.as_ref(), &launch, process.as_ref())
+                .await
+                .is_ok(),
+            false => false,
+        };
+        if stopped {
+            let target = key.clone();
+            let committed = store::write(&self.daemon, move |tx| {
+                match fenced(store::commit_retired(tx, &target, fence, origin, &claim))? {
+                    // The restart went stale while its source stopped: keep the native session for a later resume.
+                    RetireOutcome::Fenced(block) => store::abandon_retire(tx, &target, fence)
+                        .map(|_| RetireOutcome::Fenced(block)),
+                    outcome => Ok(outcome),
+                }
+            })
+            .await;
+            match committed {
+                Ok(outcome) => return Ok(outcome),
+                Err(error) => {
+                    tracing::warn!(?key, %error, "retire stopped its source but could not commit; held")
+                }
+            }
+        }
+        self.hold(key.clone(), fence).await?;
+        Ok(RetireOutcome::RecoveryHold)
+    }
+
+    /// Cancels an open attempt before terminate, since a shared host keeps running a turn past its session's unbind; true only when the turn is proven over or dies with the process.
+    async fn cancel_open(
+        &self,
+        adapter: &dyn RuntimeAdapter,
+        launch: &SessionLaunch,
+        attempt: &ActiveAttempt,
+    ) -> bool {
+        let turn = turn_of(attempt);
+        match provider_turn_id_of(attempt) {
+            Some(id) => !matches!(
+                adapter.cancel_provider_turn(launch, &turn, id).await,
+                CancelOutcome::Unknown
+            ),
+            None => adapter.runtime_class() != RuntimeClass::Multiplexed,
+        }
+    }
+
+    /// `reserve_delivery`'s gate (revalidation, claim, `Reserved` attempt, optional progress) in one tx; any refusal rolls all of it back.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_delivery(
+        &self,
+        auth: &store::DispatchAuthorization,
+        key: &SessionKey,
+        session_gen: i64,
+        launch: &SessionLaunch,
+        claim: &store::OutboxClaim,
+        attempt: ActiveAttempt,
+        progress: Option<RestartProgress>,
+    ) -> Result<(), DispatchBlock> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(DispatchBlock::ShuttingDown);
+        }
+        let (auth, key, launch, claim) = (auth.clone(), key.clone(), launch.clone(), claim.clone());
+        store::write(&self.daemon, move |tx| {
+            store::reserve_delivery(
+                tx,
+                &auth,
+                &key,
+                session_gen,
+                &launch,
+                &claim,
+                attempt,
+                progress.as_ref(),
+            )
+        })
+        .await
+        .map_err(|error| match error {
+            StoreError::Blocked(block) => block,
+            error => DispatchBlock::ResumeFailed {
+                reason: error.to_string(),
+            },
+        })
     }
 
     /// Writes the manifest outside the writer, then records its ref on the still-`hibernating` row.
@@ -1131,13 +1338,25 @@ impl Hibernator {
 
     /// Atomic `hibernated → resuming` reservation then resume; concurrent wakes launch one session.
     pub async fn wake(&self, key: &SessionKey) -> Result<WakeOutcome, HibernationError> {
-        self.wake_attempt(key, false).await
+        self.wake_attempt(key, Waking::Wake { retry: false }).await
+    }
+
+    /// A restart's relaunch of its retired source: the reservation is fenced on the restart's `origin` and its still-held `claim`, never on whatever turn is current.
+    pub async fn relaunch_retired(
+        &self,
+        key: &SessionKey,
+        claim: &store::OutboxClaim,
+        origin: TurnFence,
+    ) -> Result<WakeOutcome, HibernationError> {
+        let claim = claim.clone();
+        self.wake_attempt(key, Waking::Relaunch { claim, origin })
+            .await
     }
 
     async fn wake_attempt(
         &self,
         key: &SessionKey,
-        retry: bool,
+        waking: Waking,
     ) -> Result<WakeOutcome, HibernationError> {
         let adapter = self.adapter(key)?;
         if self.closed.load(Ordering::SeqCst) {
@@ -1149,8 +1368,17 @@ impl Hibernator {
                 .ok_or_else(|| StoreError::NotFound(target.clone()))?;
             match handle.state {
                 HandleState::Hibernated => {
-                    let turn = store::turn_fence(tx, &target.agent_id);
-                    match store::reserve_resume(tx, &target, handle.fence(), retry) {
+                    let (turn, reserved) = match &waking {
+                        Waking::Wake { retry } => (
+                            store::turn_fence(tx, &target.agent_id),
+                            store::reserve_resume(tx, &target, handle.fence(), *retry),
+                        ),
+                        Waking::Relaunch { claim, origin } => (
+                            *origin,
+                            store::reserve_relaunch(tx, &target, handle.fence(), *origin, claim),
+                        ),
+                    };
+                    match reserved {
                         Ok(reserved) => Ok(Ok((reserved, turn))),
                         Err(StoreError::Blocked(block)) => Ok(Err(WakeOutcome::blocked(block))),
                         Err(error) => Err(error),
@@ -1598,21 +1826,30 @@ impl Hibernator {
                 .into_iter()
                 .map(|handle| {
                     let process = store::session_process(tx, &handle.key);
-                    (handle, process)
+                    let open = store::open_attempt_on(tx, &handle);
+                    (handle, process, open)
                 })
                 .collect::<Vec<_>>())
         })
         .await?;
         let mut outcomes = Vec::new();
-        for (handle, process) in warm {
+        for (handle, process, open) in warm {
             let Ok(adapter) = self.adapter(&handle.key) else {
                 continue;
             };
             let key = handle.key.clone();
-            let outcome = match adapter.runtime_class() {
-                RuntimeClass::Multiplexed if handle.control_channel_uri.is_none() => continue,
-                RuntimeClass::Multiplexed => self.reattach_warm(handle, adapter).await?,
-                RuntimeClass::PerSessionSubprocess | RuntimeClass::InProcess => {
+            let outcome = match (open, adapter.runtime_class()) {
+                (Some(attempt), _) if is_acknowledged_seed(&attempt) => {
+                    self.seed_after_ack(handle, adapter, process, attempt)
+                        .await?
+                }
+                // An attempt open with no settle (a crash before terminal, a quarantined ledger entry) is never released or resumed.
+                (Some(_), _) => self.hold(key.clone(), handle.fence()).await?,
+                (None, RuntimeClass::Multiplexed) if handle.control_channel_uri.is_none() => {
+                    continue;
+                }
+                (None, RuntimeClass::Multiplexed) => self.reattach_warm(handle, adapter).await?,
+                (None, RuntimeClass::PerSessionSubprocess | RuntimeClass::InProcess) => {
                     self.release_dead_warm(handle, adapter, process).await?
                 }
             };
@@ -1629,23 +1866,133 @@ impl Hibernator {
         adapter: Arc<dyn RuntimeAdapter>,
     ) -> Result<Reconciled, HibernationError> {
         let (key, fence) = (handle.key.clone(), handle.fence());
-        let verified = match handle.binding() {
-            Some(binding) => match adapter.reattach(&key, &binding).await {
+        match self.reattach_verified(&handle, adapter.as_ref()).await {
+            Ok(_) => Ok(Reconciled::WarmReattached),
+            Err(_) => self.hold(key, fence).await,
+        }
+    }
+
+    /// Reattaches `handle`'s exact binding on the live host; a reattach naming another generation or session is `Mismatch`.
+    async fn reattach_verified(
+        &self,
+        handle: &SessionHandle,
+        adapter: &dyn RuntimeAdapter,
+    ) -> Result<Reattached, ReattachRefused> {
+        let binding = handle.binding().ok_or(ReattachRefused::Mismatch)?;
+        let reattached = adapter.reattach(&handle.key, &binding).await?;
+        let verified = reattached.session_gen == handle.session_gen
+            && handle
+                .external_session_id
+                .as_ref()
+                .is_none_or(|external| *external == reattached.launch.external_session_id)
+            && binding
+                .check(adapter.runtime_class(), &reattached.launch)
+                .is_ok();
+        match verified {
+            true => Ok(reattached),
+            false => Err(ReattachRefused::Mismatch),
+        }
+    }
+
+    /// Proves a session's runtime is gone: a subprocess by exit, a shared-host session by `Absent` (only from a durable exact-unbind record) or a reattach then unbind reporting `NotRunning`.
+    async fn prove_not_running(
+        &self,
+        adapter: &dyn RuntimeAdapter,
+        handle: &SessionHandle,
+        process: Option<&v1::OwnedProcess>,
+    ) -> bool {
+        if adapter.runtime_class() != RuntimeClass::Multiplexed {
+            return self.fence_and_confirm_exit(adapter, handle, process).await == Exit::Confirmed;
+        }
+        match self.reattach_verified(handle, adapter).await {
+            Ok(reattached) => matches!(
+                adapter.terminate(&reattached.launch).await,
+                Ok(TerminateOutcome::NotRunning | TerminateOutcome::Unbound)
+            ),
+            Err(ReattachRefused::Absent) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// #5: an acknowledged seed resumes terminal tracking on its live session, settles as interrupted once its runtime is proven gone, else holds with the turn open.
+    async fn seed_after_ack(
+        &self,
+        handle: SessionHandle,
+        adapter: Arc<dyn RuntimeAdapter>,
+        process: Option<v1::OwnedProcess>,
+        attempt: ActiveAttempt,
+    ) -> Result<Reconciled, HibernationError> {
+        let (key, fence) = (handle.key.clone(), handle.fence());
+        let gone = match adapter.runtime_class() {
+            RuntimeClass::Multiplexed => match self
+                .reattach_verified(&handle, adapter.as_ref())
+                .await
+            {
                 Ok(reattached) => {
-                    reattached.session_gen == handle.session_gen
-                        && reattached.launch.external_session_id
-                            == handle.external_session_id.clone().unwrap_or_default()
-                        && binding
-                            .check(adapter.runtime_class(), &reattached.launch)
-                            .is_ok()
+                    let Some(ledger) = &self.ledger else {
+                        return self.hold(key, fence).await;
+                    };
+                    let turn = turn_of(&attempt);
+                    // Registered before adoption: a terminal callback for an unknown attempt is dropped, leaving the seed open forever.
+                    ledger.expect(&key.agent_id, &turn, attempt.pin_generation);
+                    ledger.started(&turn.intent_key).await;
+                    return match adapter
+                        .resume_tracking(&reattached.launch, &turn, provider_turn_id_of(&attempt))
+                        .await
+                    {
+                        Ok(()) => Ok(Reconciled::SeedTracked),
+                        Err(_) => {
+                            ledger.forget(&turn.intent_key);
+                            self.hold(key, fence).await
+                        }
+                    };
                 }
+                Err(ReattachRefused::Absent) => true,
                 Err(_) => false,
             },
-            None => false,
+            _ => {
+                self.fence_and_confirm_exit(adapter.as_ref(), &handle, process.as_ref())
+                    .await
+                    == Exit::Confirmed
+            }
         };
-        match verified {
-            true => Ok(Reconciled::WarmReattached),
-            false => self.hold(key, fence).await,
+        if !gone {
+            return self.hold(key, fence).await;
+        }
+        let via_handoff = adapter.runtime_class() == RuntimeClass::InProcess;
+        let observation_id = Self::observation_id(&handle);
+        let target = key.clone();
+        let settled = store::write(&self.daemon, move |tx| {
+            if store::settle_interrupted_effects(tx, &target, &observation_id)?.is_none() {
+                return Ok(false);
+            }
+            crate::mission::settle_turn(
+                tx,
+                &target.agent_id,
+                &attempt.turn_id,
+                attempt.turn_generation,
+                attempt.pin_generation,
+            )
+            .map_err(|rejection| StoreError::Effect(format!("seed settle: {rejection:?}")))?;
+            if let Some(meta) = tx.internal().agents.get_mut(&target.agent_id)
+                && meta
+                    .active_attempt
+                    .as_ref()
+                    .is_some_and(|open| open.intent_key == attempt.intent_key)
+            {
+                meta.active_attempt = None;
+            }
+            store::release_warm(tx, &target, fence, via_handoff)?;
+            Ok(true)
+        })
+        .await;
+        match settled {
+            Ok(true) => Ok(Reconciled::SeedSettledInterrupted),
+            Ok(false) => self.hold(key, fence).await,
+            Err(error) => {
+                tracing::warn!(?key, %error, "seed settle at boot failed; held with the turn open");
+                self.hold(key, fence).await
+            }
         }
     }
 
@@ -1670,6 +2017,11 @@ impl Hibernator {
             if settled.is_none() {
                 store::hold_for_recovery(tx, &key, fence)?;
                 return Ok(Reconciled::RecoveryHold);
+            }
+            // A dead source of a current restart is retired, never left natively resumable at the target gen.
+            if let Some(intent_key) = store::pending_retire_of(tx, &handle)? {
+                store::commit_retired_on_boot(tx, &key, fence, &intent_key)?;
+                return Ok(Reconciled::Retired);
             }
             store::release_warm(tx, &key, fence, via_handoff)?;
             Ok(match via_handoff {
@@ -1730,6 +2082,9 @@ impl Hibernator {
         handle: SessionHandle,
         process: Option<v1::OwnedProcess>,
     ) -> Result<Reconciled, HibernationError> {
+        if store::retiring_intent(&handle).is_some() {
+            return self.finish_retire(handle, process).await;
+        }
         let adapter = self.adapter(&handle.key)?;
         let exit = self
             .fence_and_confirm_exit(adapter.as_ref(), &handle, process.as_ref())
@@ -1799,16 +2154,24 @@ impl Hibernator {
             return Ok(Reconciled::Reattached);
         }
         if handle.launch_marker == LaunchMarker::PreSpawn && process.is_none() {
-            let reverted = store::write(&self.daemon, move |tx| {
-                store::revert_unstarted(tx, &key, fence)
+            let (reverted, restart_owned) = store::write(&self.daemon, move |tx| {
+                let current =
+                    store::load(tx.sql, &key)?.ok_or(StoreError::NotFound(key.clone()))?;
+                let restart_owned = store::reserved_retired_source(tx, &current)?.is_some();
+                Ok((store::revert_unstarted(tx, &key, fence)?, restart_owned))
             })
             .await?;
             match reverted.state {
+                // Restart planning relaunches it under its own origin and claim, or a newer restart supersedes it.
+                HandleState::Hibernated if restart_owned => return Ok(Reconciled::Hibernated),
                 HandleState::Hibernated => {}
                 HandleState::Closed => return Ok(Reconciled::FreshLaunchReverted),
                 _ => return Ok(Reconciled::RecoveryHold),
             }
-            return match self.wake_attempt(&handle.key, true).await {
+            return match self
+                .wake_attempt(&handle.key, Waking::Wake { retry: true })
+                .await
+            {
                 Ok(outcome) => Ok(Reconciled::Retried(outcome)),
                 Err(HibernationError::Pool(_)) => self.settled_outcome(&handle.key).await,
                 Err(error) => Err(error),
@@ -1826,6 +2189,9 @@ impl Hibernator {
         handle: SessionHandle,
         process: Option<v1::OwnedProcess>,
     ) -> Result<Reconciled, HibernationError> {
+        if store::retiring_intent(&handle).is_some() {
+            return self.finish_retire(handle, process).await;
+        }
         let adapter = self.adapter(&handle.key)?;
         let exit = self
             .fence_and_confirm_exit(adapter.as_ref(), &handle, process.as_ref())
@@ -1838,6 +2204,7 @@ impl Hibernator {
         let observation_id = Self::observation_id(&handle);
         store::write(&self.daemon, move |tx| {
             if exit != Exit::Confirmed
+                || store::open_attempt_on(tx, &handle).is_some()
                 || store::settle_interrupted_effects(tx, &key, &observation_id)?.is_none()
             {
                 return Ok(Reconciled::RecoveryHold);
@@ -1857,6 +2224,52 @@ impl Hibernator {
         .map_err(Into::into)
     }
 
+    /// Boot completion of a `retire:` row: proven not running, then retired if its restart is still current (#4), else released keeping native context.
+    async fn finish_retire(
+        &self,
+        handle: SessionHandle,
+        process: Option<v1::OwnedProcess>,
+    ) -> Result<Reconciled, HibernationError> {
+        let adapter = self.adapter(&handle.key)?;
+        let (key, fence) = (handle.key.clone(), handle.fence());
+        let intent_key = store::retiring_intent(&handle)
+            .unwrap_or_default()
+            .to_owned();
+        let probe = handle.clone();
+        let open = store::write(&self.daemon, move |tx| {
+            Ok(store::open_attempt_on(tx, &probe))
+        })
+        .await?;
+        let proven = open.is_none()
+            && self
+                .prove_not_running(adapter.as_ref(), &handle, process.as_ref())
+                .await;
+        let observation_id = Self::observation_id(&handle);
+        let target = key.clone();
+        let decided = store::write(&self.daemon, move |tx| {
+            if !proven || store::settle_interrupted_effects(tx, &target, &observation_id)?.is_none()
+            {
+                return Ok(None);
+            }
+            match store::restart_still_current(tx, &target.agent_id, &intent_key)? {
+                true => {
+                    store::commit_retired_on_boot(tx, &target, fence, &intent_key)?;
+                    Ok(Some(Reconciled::Retired))
+                }
+                false => {
+                    store::abandon_retire(tx, &target, fence)?;
+                    Ok(Some(Reconciled::RetireAbandoned))
+                }
+            }
+        })
+        .await?;
+        match (decided, fence.state) {
+            (Some(outcome), _) => Ok(outcome),
+            (None, HandleState::RecoveryHold) => Ok(Reconciled::RecoveryHold),
+            (None, _) => self.hold(key, fence).await,
+        }
+    }
+
     async fn hold(
         &self,
         key: SessionKey,
@@ -1868,6 +2281,26 @@ impl Hibernator {
         .await?;
         Ok(Reconciled::RecoveryHold)
     }
+}
+
+fn provider_turn_id_of(attempt: &ActiveAttempt) -> Option<&str> {
+    match &attempt.phase {
+        AttemptPhase::Accepted { provider_turn_id } => provider_turn_id.as_deref(),
+        AttemptPhase::Reserved => None,
+    }
+}
+
+fn turn_of(attempt: &ActiveAttempt) -> TurnAttempt {
+    TurnAttempt {
+        intent_key: attempt.intent_key.clone(),
+        turn_id: attempt.turn_id.clone(),
+        turn_generation: attempt.turn_generation,
+    }
+}
+
+/// A seed the provider accepted: the only open attempt boot may resume tracking for instead of holding.
+fn is_acknowledged_seed(attempt: &ActiveAttempt) -> bool {
+    attempt.kind == AttemptKind::Seed && matches!(attempt.phase, AttemptPhase::Accepted { .. })
 }
 
 /// `Done` first, then `Stopped`/`Failed`, then `Waiting`; every other state is never evicted.

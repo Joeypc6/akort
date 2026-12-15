@@ -417,7 +417,11 @@ async fn negotiated_multiplexing_runs_two_sessions_on_one_host() {
         "ACP cannot prove an agent never received a prompt"
     );
 
-    assert_eq!(adapter.terminate(&a).await, Ok(TerminateOutcome::Signaled));
+    assert_eq!(adapter.terminate(&a).await, Ok(TerminateOutcome::Unbound));
+    assert!(
+        adapter.terminate(&a).await.is_err(),
+        "an already-dropped binding proves nothing a second time"
+    );
     let host = &world.host_records()[0];
     assert!(alive(
         host["pid"].as_u64().unwrap(),
@@ -471,9 +475,27 @@ async fn non_multiplexing_agents_get_one_host_per_session() {
     assert_eq!(pids(&world.received_method("session/new")).len(), 2);
     assert_eq!(world.host_records().len(), 2);
 
-    assert_eq!(adapter.terminate(&a).await, Ok(TerminateOutcome::Signaled));
+    assert_eq!(
+        adapter.terminate(&a).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
     assert_eq!(world.host_records().len(), 1);
     assert!(adapter.deliver_turn(&a, &turn("late", "x")).await.is_err());
+}
+
+#[tokio::test]
+async fn an_adopted_single_session_host_is_not_running_only_after_its_exit_is_seen() {
+    let world = World::new("solo-adopted");
+    let first = world.adapter(&[]);
+    let (binding, _) = launch(&first, &world, "agent-a").await;
+    drop(first);
+    let fresh = world.adapter(&[]);
+    let reattached = fresh.reattach(&key("agent-a"), &binding).await.unwrap();
+    assert_eq!(
+        fresh.terminate(&reattached.launch).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    assert!(world.host_records().is_empty());
 }
 
 #[tokio::test]
@@ -530,7 +552,7 @@ async fn load_session_resumes_natively_on_a_fresh_host() {
     let (_, first) = launch(&adapter, &world, "agent-a").await;
     assert_eq!(
         adapter.terminate(&first).await,
-        Ok(TerminateOutcome::Signaled)
+        Ok(TerminateOutcome::NotRunning)
     );
     assert!(world.host_records().is_empty());
 
@@ -694,11 +716,32 @@ async fn a_fresh_supervisor_reattaches_the_live_host_and_refuses_mismatches() {
     drop(first);
 
     let fresh = world.adapter(&["--multiplex"]);
+    assert_eq!(
+        fresh
+            .reattach(
+                &key("agent-a"),
+                &SessionBinding {
+                    session_bind_token: new_bind_token(),
+                    ..binding.clone()
+                }
+            )
+            .await,
+        Err(ReattachRefused::Mismatch),
+        "ACP keeps bindings akortd-side, so an unknown token never proves absence"
+    );
+    let silent_host = SessionBinding {
+        control_channel_uri: binding
+            .control_channel_uri
+            .as_ref()
+            .map(|uri| format!("{uri}-gone")),
+        ..binding.clone()
+    };
+    assert_ne!(
+        fresh.reattach(&key("agent-a"), &silent_host).await,
+        Err(ReattachRefused::Absent),
+        "a host that does not answer never proves absence"
+    );
     let mismatched = [
-        SessionBinding {
-            session_bind_token: new_bind_token(),
-            ..binding.clone()
-        },
         SessionBinding {
             session_gen: binding.session_gen + 1,
             ..binding.clone()

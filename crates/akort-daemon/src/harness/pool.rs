@@ -444,10 +444,13 @@ pub struct Reattached {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminateOutcome {
+    /// A process was signalled; its exit is not confirmed.
     Signaled,
     /// Only the pidfd-verified leader was signalled; its descendants were not verified or signalled.
     SignaledLeaderOnly,
     NotRunning,
+    /// The live host held this exact binding and dropped it; no process was signalled.
+    Unbound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -484,8 +487,8 @@ pub enum ReattachRefused {
     NotWired(&'static str),
     #[error("live session does not match the resume attempt")]
     Mismatch,
-    /// The live host runs no session with this bind token.
-    #[error("no live session carries the resume attempt's bind token")]
+    /// The host durably recorded the unbind of this exact binding; host listings never prove it.
+    #[error("the resume attempt's binding was durably unbound")]
     Absent,
 }
 
@@ -1214,6 +1217,7 @@ impl RuntimeAdapter for FakeAdapter {
                 .calls
                 .push(FakeCall::Terminate(launch.external_session_id.clone()));
             Ok(match state.live.remove(&launch.external_session_id) {
+                Some(_) if self.class == RuntimeClass::Multiplexed => TerminateOutcome::Unbound,
                 Some(_) => TerminateOutcome::Signaled,
                 None => TerminateOutcome::NotRunning,
             })

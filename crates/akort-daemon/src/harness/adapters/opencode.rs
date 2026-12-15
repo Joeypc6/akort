@@ -23,7 +23,8 @@ use tokio::task::AbortHandle;
 use super::Observed;
 use super::acp::{Failure, provider_signal, wait_ms};
 use super::shared_host::{
-    HostBinding, HostInstance, HostLauncher, SharedHostSupervisor, StartedHost,
+    DurableBinding, HostBinding, HostInstance, HostLauncher, HostLookup, SharedHostSupervisor,
+    StartedHost, UnbindProof, terminate_detached,
 };
 use crate::Io;
 use crate::harness::ProviderSignal;
@@ -238,6 +239,9 @@ struct StoredBinding {
     session_gen: i64,
     session_bind_token: String,
     control_channel_uri: Option<String>,
+    /// Kept after an exact unbind as durable proof the binding was dropped.
+    #[serde(default)]
+    unbound: bool,
 }
 
 impl From<&SessionBinding> for StoredBinding {
@@ -247,6 +251,7 @@ impl From<&SessionBinding> for StoredBinding {
             session_gen: binding.session_gen,
             session_bind_token: binding.session_bind_token.clone(),
             control_channel_uri: binding.control_channel_uri.clone(),
+            unbound: false,
         }
     }
 }
@@ -683,6 +688,8 @@ pub struct OpenCodeLauncher {
     config: OpenCodeConfig,
     backend: Arc<dyn ServeBackend>,
     client: HttpClient,
+    /// Serialises sidecar read-modify-writes, since detached unbinds bypass the supervisor's slot lock.
+    sidecar: Mutex<()>,
 }
 
 impl OpenCodeLauncher {
@@ -808,6 +815,7 @@ impl HostLauncher for OpenCodeLauncher {
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
             let stored = StoredBinding::from(binding);
+            let _sidecar = self.sidecar.lock();
             let mut held = handle.read_bindings()?;
             if held.contains(&stored) {
                 return Ok(());
@@ -818,45 +826,72 @@ impl HostLauncher for OpenCodeLauncher {
         })
     }
 
-    fn bindings<'a>(
+    /// Only a live sidecar binding is ever held; the live host then names the session tagged with it.
+    fn lookup<'a>(
         &'a self,
         handle: &'a Arc<OpenCodeHost>,
-    ) -> Io<'a, Result<Vec<HostBinding>, PoolError>> {
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<HostLookup, PoolError>> {
         Box::pin(async move {
-            let mut out = Vec::new();
-            for stored in handle.read_bindings()? {
-                let binding = SessionBinding::from(stored);
-                let path = format!(
-                    "/api/session?limit=50&search={}",
-                    binding.session_bind_token.replace(':', "%3A")
-                );
-                let found = handle
-                    .call(Method::GET, &path, None)
-                    .await?
-                    .ok("search sessions")?;
-                let external_session_id = found["data"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|session| tag_matches(session, &binding))
-                    .and_then(|session| session["id"].as_str().map(str::to_owned));
-                out.push(HostBinding {
-                    binding,
-                    external_session_id,
-                });
-            }
-            Ok(out)
+            let token = &binding.session_bind_token;
+            let Some(stored) = handle
+                .read_bindings()?
+                .into_iter()
+                .find(|stored| stored.session_bind_token == *token && !stored.unbound)
+            else {
+                return Ok(HostLookup::Unknown);
+            };
+            let path = format!("/api/session?limit=50&search={}", token.replace(':', "%3A"));
+            let found = handle
+                .call(Method::GET, &path, None)
+                .await?
+                .ok("search sessions")?;
+            let sessions = found["data"].as_array().ok_or_else(|| {
+                PoolError::Launch("opencode: session search reply has no data list".into())
+            })?;
+            let binding = SessionBinding::from(stored);
+            let external_session_id = sessions
+                .iter()
+                .find(|session| tag_matches(session, &binding))
+                .and_then(|session| session["id"].as_str().map(str::to_owned));
+            Ok(HostLookup::Held(HostBinding {
+                binding,
+                external_session_id,
+            }))
+        })
+    }
+
+    fn stored_binding<'a>(
+        &'a self,
+        handle: &'a Arc<OpenCodeHost>,
+        session_bind_token: &'a str,
+    ) -> Io<'a, Result<Option<DurableBinding>, PoolError>> {
+        Box::pin(async move {
+            Ok(handle
+                .read_bindings()?
+                .into_iter()
+                .find(|stored| stored.session_bind_token == session_bind_token)
+                .map(|stored| DurableBinding {
+                    unbound: stored.unbound,
+                    binding: stored.into(),
+                }))
         })
     }
 
     fn remove_binding<'a>(
         &'a self,
         handle: &'a Arc<OpenCodeHost>,
-        session_bind_token: &'a str,
+        binding: &'a SessionBinding,
+        _proof: &'a UnbindProof,
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
+            let _sidecar = self.sidecar.lock();
             let mut held = handle.read_bindings()?;
-            held.retain(|held| held.session_bind_token != session_bind_token);
+            held.retain(|held| held.session_bind_token != binding.session_bind_token);
+            held.push(StoredBinding {
+                unbound: true,
+                ..StoredBinding::from(binding)
+            });
             handle.write_bindings(&held)
         })
     }
@@ -1280,6 +1315,7 @@ impl OpenCodeServe {
                 config,
                 backend,
                 client: new_client(),
+                sidecar: Mutex::new(()),
             }),
             shared: Arc::new(Shared::default()),
             streams: Mutex::new(BTreeMap::new()),
@@ -1625,7 +1661,7 @@ impl RuntimeAdapter for OpenCodeServe {
                 .lock()
                 .remove(&launch.external_session_id)
             else {
-                return Ok(TerminateOutcome::NotRunning);
+                return terminate_detached(&self.supervisor, launch, "opencode").await;
             };
             if let Some(effect) = slot.settle_now(TurnOutcome::Cancelled) {
                 let path = format!("/api/session/{}/interrupt", launch.external_session_id);
@@ -1634,10 +1670,21 @@ impl RuntimeAdapter for OpenCodeServe {
                 }
                 self.shared.report(&slot.agent_id, effect).await;
             }
-            self.supervisor
-                .unbind(&slot.account_key, &slot.binding)
-                .await?;
-            Ok(TerminateOutcome::NotRunning)
+            match self
+                .supervisor
+                .unbind(
+                    &slot.account_key,
+                    &slot.binding,
+                    &launch.external_session_id,
+                )
+                .await?
+            {
+                true => Ok(TerminateOutcome::NotRunning),
+                false => Err(PoolError::BindingMismatch(format!(
+                    "opencode: no host proof that binding {} is gone",
+                    slot.binding.session_bind_token
+                ))),
+            }
         })
     }
 

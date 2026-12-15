@@ -2,11 +2,15 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
 use crate::Io;
-use crate::harness::pool::{PoolError, ReattachRefused, SessionBinding};
+use crate::harness::pool::{
+    PoolError, ReattachRefused, SessionBinding, SessionLaunch, TerminateOutcome,
+};
+use crate::process::{Liveness, ProcessHost};
 
 /// A freshly started host process and the reconnectable endpoint that names it.
 pub struct StartedHost<H> {
@@ -50,17 +54,48 @@ pub trait HostLauncher: Send + Sync {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<(), PoolError>>;
 
-    /// Every binding the live host holds, with the external id of the session tagged by each token.
-    fn bindings<'a>(
+    /// What the live host answers for `binding`'s token alone; never proves absence, which only `stored_binding` can.
+    fn lookup<'a>(
         &'a self,
         handle: &'a Self::Handle,
-    ) -> Io<'a, Result<Vec<HostBinding>, PoolError>>;
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<HostLookup, PoolError>>;
 
+    /// The binding the host durably stores under `session_bind_token`, unbound or not; `None` when it keeps none or cannot prove its records.
+    fn stored_binding<'a>(
+        &'a self,
+        _handle: &'a Self::Handle,
+        _session_bind_token: &'a str,
+    ) -> Io<'a, Result<Option<DurableBinding>, PoolError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Drops `binding` once `prove_unbound` confirmed it; a launcher with `stored_binding` keeps a durable record of this exact unbind.
     fn remove_binding<'a>(
         &'a self,
         handle: &'a Self::Handle,
-        session_bind_token: &'a str,
+        binding: &'a SessionBinding,
+        proof: &'a UnbindProof,
     ) -> Io<'a, Result<(), PoolError>>;
+}
+
+/// Minted only by `prove_unbound`, so no other path can write a durable unbind.
+pub struct UnbindProof(());
+
+/// A binding record kept host-side; `unbound` is the only proof that a session is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DurableBinding {
+    pub binding: SessionBinding,
+    pub unbound: bool,
+}
+
+/// A host's answer about one bind token; host listings never prove absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostLookup {
+    /// A live binding under this token, with the session tagged by it once the host created one.
+    Held(HostBinding),
+    /// Nothing proves a live binding: no record, an unbound record, or akortd-side records only.
+    Unknown,
 }
 
 /// One live host instance; its bindings live on the host, not here.
@@ -106,6 +141,19 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
 
     pub fn launcher(&self) -> &L {
         &self.launcher
+    }
+
+    /// True only on the host's durable record that this exact binding was unbound.
+    async fn durably_unbound(
+        &self,
+        handle: &L::Handle,
+        binding: &SessionBinding,
+    ) -> Result<bool, PoolError> {
+        Ok(self
+            .launcher
+            .stored_binding(handle, &binding.session_bind_token)
+            .await?
+            .is_some_and(|stored| stored.unbound && stored.binding == *binding))
     }
 
     fn slot(&self, account_key: &str) -> Arc<Slot<L::Handle>> {
@@ -207,15 +255,24 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
                 (instance, true)
             }
         };
-        let external_session_id = self
-            .launcher
-            .bindings(&instance.handle)
+        if self
+            .durably_unbound(&instance.handle, binding)
             .await
             .map_err(|_| ReattachRefused::Mismatch)?
-            .into_iter()
-            .find(|held| held.binding == *binding)
-            .and_then(|held| held.external_session_id)
-            .ok_or(ReattachRefused::Mismatch)?;
+        {
+            return Err(ReattachRefused::Absent);
+        }
+        let answer = self
+            .launcher
+            .lookup(&instance.handle, binding)
+            .await
+            .map_err(|_| ReattachRefused::Mismatch)?;
+        let external_session_id = match answer {
+            HostLookup::Held(held) if held.binding == *binding => {
+                held.external_session_id.ok_or(ReattachRefused::Mismatch)?
+            }
+            HostLookup::Held(_) | HostLookup::Unknown => return Err(ReattachRefused::Mismatch),
+        };
         if connected {
             *current = Some(instance.clone());
         }
@@ -225,28 +282,69 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
         })
     }
 
-    /// Drops `binding` from the live host only if the host holds that exact token at that generation.
+    /// The only path to a durable unbind: true on an exact prior unbind record, or once the host confirms this exact binding and session and the unbind is written.
+    async fn prove_unbound(
+        &self,
+        handle: &L::Handle,
+        binding: &SessionBinding,
+        external_session_id: &str,
+    ) -> Result<bool, PoolError> {
+        if self.durably_unbound(handle, binding).await? {
+            return Ok(true);
+        }
+        match self.launcher.lookup(handle, binding).await? {
+            HostLookup::Held(held)
+                if held.binding == *binding
+                    && held.external_session_id.as_deref() == Some(external_session_id) =>
+            {
+                self.launcher
+                    .remove_binding(handle, binding, &UnbindProof(()))
+                    .await?;
+                Ok(true)
+            }
+            HostLookup::Held(_) | HostLookup::Unknown => Ok(false),
+        }
+    }
+
+    /// Unbinds an attached session from the host its binding names; true only via `prove_unbound`.
     pub async fn unbind(
         &self,
         account_key: &str,
         binding: &SessionBinding,
+        external_session_id: &str,
     ) -> Result<bool, PoolError> {
         let slot = self.slot(account_key);
         let current = slot.lock.lock().await;
-        let Some(instance) = current.as_ref() else {
+        let Some(instance) = current.as_ref().filter(|instance| {
+            binding.control_channel_uri.as_deref() == Some(&instance.control_channel_uri)
+        }) else {
             return Ok(false);
         };
-        let held = self.launcher.bindings(&instance.handle).await?;
-        let matches = held.iter().any(|held| {
-            held.binding.session_bind_token == binding.session_bind_token
-                && held.binding.session_gen == binding.session_gen
-        });
-        if matches {
-            self.launcher
-                .remove_binding(&instance.handle, &binding.session_bind_token)
-                .await?;
-        }
-        Ok(matches)
+        self.prove_unbound(&instance.handle, binding, external_session_id)
+            .await
+    }
+
+    /// Unbinds a session this daemon never attached; true only via `prove_unbound` on the host's record for exactly this token and URI.
+    pub async fn unbind_detached(
+        &self,
+        uri: &str,
+        session_bind_token: &str,
+        external_session_id: &str,
+    ) -> Result<bool, PoolError> {
+        let handle = self.launcher.connect(uri).await?;
+        let Some(stored) = self
+            .launcher
+            .stored_binding(&handle, session_bind_token)
+            .await?
+            .filter(|stored| {
+                stored.binding.session_bind_token == session_bind_token
+                    && stored.binding.control_channel_uri.as_deref() == Some(uri)
+            })
+        else {
+            return Ok(false);
+        };
+        self.prove_unbound(&handle, &stored.binding, external_session_id)
+            .await
     }
 
     /// Stops and detaches the account's host while holding its slot, so no `ensure` or reattach interleaves.
@@ -265,6 +363,88 @@ impl<L: HostLauncher> SharedHostSupervisor<L> {
 
     pub fn restarts(&self, account_key: &str) -> u32 {
         self.restarts.lock().get(account_key).copied().unwrap_or(0)
+    }
+}
+
+/// Terminate for a session this daemon holds no live object for: `NotRunning` only on its host's durable unbind, else an error that holds it.
+pub async fn terminate_detached<L: HostLauncher>(
+    supervisor: &SharedHostSupervisor<L>,
+    launch: &SessionLaunch,
+    adapter: &str,
+) -> Result<TerminateOutcome, PoolError> {
+    let unproven = || {
+        PoolError::BindingMismatch(format!(
+            "{adapter}: no host proof that binding {} is gone",
+            launch.session_bind_token
+        ))
+    };
+    let uri = launch.control_channel_uri.as_deref().ok_or_else(unproven)?;
+    let unbound = supervisor
+        .unbind_detached(uri, &launch.session_bind_token, &launch.external_session_id)
+        .await
+        .map_err(|_| unproven())?;
+    match unbound {
+        true => Ok(TerminateOutcome::NotRunning),
+        false => Err(unproven()),
+    }
+}
+
+/// A host process identity that can be watched for exit.
+pub struct HostProof {
+    pub host: Arc<dyn ProcessHost>,
+    pub pid: u32,
+    pub start_identity: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub grace: Duration,
+}
+
+impl HostProof {
+    /// Whether the host process was seen exiting. Identity evidence (exited or pid reused) counts everywhere; on Linux a still-alive host is also watched through its pidfd for the grace period.
+    pub async fn exited(&self) -> bool {
+        match self.host.inspect(self.pid, &self.start_identity) {
+            Liveness::Exited | Liveness::Reused => true,
+            Liveness::Alive => self.watch_exit().await,
+            Liveness::Unknown => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn watch_exit(&self) -> bool {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        use tokio::io::Interest;
+        use tokio::io::unix::AsyncFd;
+
+        let Some(pid) = i32::try_from(self.pid).ok().and_then(Pid::from_raw) else {
+            return false;
+        };
+        let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
+            Ok(pidfd) => pidfd,
+            Err(Errno::SRCH) => return true,
+            Err(_) => return false,
+        };
+        // The pidfd must name the recorded process, not a pid reused before it was opened.
+        match self.host.inspect(self.pid, &self.start_identity) {
+            Liveness::Alive => {}
+            Liveness::Exited | Liveness::Reused => return true,
+            Liveness::Unknown => return false,
+        }
+        // The pidfd is owned outright here, which is what the replacement `unsafe` constructor asks callers to promise.
+        #[allow(deprecated)]
+        let watch = AsyncFd::with_interest(pidfd, Interest::READABLE);
+        let Ok(watch) = watch else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(self.grace, watch.readable()).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Without pidfds an alive host is never assumed gone; its turns stay open for reattach.
+    #[cfg(not(target_os = "linux"))]
+    async fn watch_exit(&self) -> bool {
+        false
     }
 }
 
@@ -287,6 +467,7 @@ mod tests {
     struct FakeHost {
         alive: AtomicBool,
         bindings: Mutex<Vec<HostBinding>>,
+        unbound: Mutex<Vec<SessionBinding>>,
     }
 
     impl World {
@@ -312,6 +493,9 @@ mod tests {
         stops: AtomicU32,
         fail_next: AtomicBool,
         empty_uri: AtomicBool,
+        fail_bindings: AtomicBool,
+        /// Bindings come from akortd-side records, like ACP's, with no durable host records.
+        local_records: bool,
         stop_gate: Option<Arc<Notify>>,
     }
 
@@ -394,23 +578,72 @@ mod tests {
             })
         }
 
-        fn bindings<'a>(
+        fn lookup<'a>(
             &'a self,
             handle: &'a Arc<FakeHost>,
-        ) -> Io<'a, Result<Vec<HostBinding>, PoolError>> {
-            Box::pin(async move { Ok(handle.bindings.lock().clone()) })
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<HostLookup, PoolError>> {
+            Box::pin(async move {
+                if self.fail_bindings.load(Ordering::SeqCst) {
+                    return Err(PoolError::Launch("host did not answer".into()));
+                }
+                let held = handle
+                    .bindings
+                    .lock()
+                    .iter()
+                    .find(|held| held.binding.session_bind_token == binding.session_bind_token)
+                    .cloned();
+                Ok(held.map_or(HostLookup::Unknown, HostLookup::Held))
+            })
+        }
+
+        fn stored_binding<'a>(
+            &'a self,
+            handle: &'a Arc<FakeHost>,
+            session_bind_token: &'a str,
+        ) -> Io<'a, Result<Option<DurableBinding>, PoolError>> {
+            Box::pin(async move {
+                if self.local_records {
+                    return Ok(None);
+                }
+                if self.fail_bindings.load(Ordering::SeqCst) {
+                    return Err(PoolError::Launch("host did not answer".into()));
+                }
+                let held = handle
+                    .bindings
+                    .lock()
+                    .iter()
+                    .find(|held| held.binding.session_bind_token == session_bind_token)
+                    .map(|held| DurableBinding {
+                        binding: held.binding.clone(),
+                        unbound: false,
+                    });
+                Ok(held.or_else(|| {
+                    handle
+                        .unbound
+                        .lock()
+                        .iter()
+                        .find(|binding| binding.session_bind_token == session_bind_token)
+                        .map(|binding| DurableBinding {
+                            binding: binding.clone(),
+                            unbound: true,
+                        })
+                }))
+            })
         }
 
         fn remove_binding<'a>(
             &'a self,
             handle: &'a Arc<FakeHost>,
-            token: &'a str,
+            binding: &'a SessionBinding,
+            _proof: &'a UnbindProof,
         ) -> Io<'a, Result<(), PoolError>> {
             Box::pin(async move {
                 handle
                     .bindings
                     .lock()
-                    .retain(|held| held.binding.session_bind_token != token);
+                    .retain(|held| held.binding.session_bind_token != binding.session_bind_token);
+                handle.unbound.lock().push(binding.clone());
                 Ok(())
             })
         }
@@ -522,11 +755,19 @@ mod tests {
         );
 
         let fresh = supervisor(&world);
+        assert!(matches!(
+            fresh
+                .reattach(
+                    "acct",
+                    &SessionBinding {
+                        session_bind_token: new_bind_token(),
+                        ..accepted.clone()
+                    }
+                )
+                .await,
+            Err(ReattachRefused::Mismatch)
+        ));
         let refused = [
-            SessionBinding {
-                session_bind_token: new_bind_token(),
-                ..accepted.clone()
-            },
             SessionBinding {
                 session_gen: 3,
                 ..accepted.clone()
@@ -566,6 +807,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn absent_only_after_a_durably_recorded_exact_unbind() {
+        let world = Arc::default();
+        let first = supervisor(&world);
+        let host = first.ensure("acct").await.unwrap();
+        let accepted = binding_on(&host, 2);
+        first.reserve_binding("acct", &accepted).await.unwrap();
+        world.accept_session(
+            &host.control_channel_uri,
+            &accepted.session_bind_token,
+            "s1",
+        );
+
+        let fresh = supervisor(&world);
+        fresh.launcher().fail_bindings.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            fresh.reattach("acct", &accepted).await,
+            Err(ReattachRefused::Mismatch)
+        ));
+        fresh
+            .launcher()
+            .fail_bindings
+            .store(false, Ordering::SeqCst);
+        assert!(fresh.reattach("acct", &accepted).await.is_ok());
+        assert!(fresh.unbind("acct", &accepted, "s1").await.unwrap());
+        assert!(matches!(
+            fresh.reattach("acct", &accepted).await,
+            Err(ReattachRefused::Absent)
+        ));
+        assert!(matches!(
+            fresh
+                .reattach(
+                    "acct",
+                    &SessionBinding {
+                        resume_attempt_id: "other".into(),
+                        ..accepted.clone()
+                    }
+                )
+                .await,
+            Err(ReattachRefused::Mismatch)
+        ));
+        let never_bound = SessionBinding {
+            session_bind_token: new_bind_token(),
+            ..accepted.clone()
+        };
+        assert!(matches!(
+            fresh.reattach("acct", &never_bound).await,
+            Err(ReattachRefused::Mismatch)
+        ));
+        assert_eq!(
+            fresh
+                .unbind_detached(
+                    &host.control_channel_uri,
+                    &accepted.session_bind_token,
+                    "s1"
+                )
+                .await,
+            Ok(true)
+        );
+        assert_eq!(
+            fresh
+                .unbind_detached(
+                    &host.control_channel_uri,
+                    &never_bound.session_bind_token,
+                    "s1"
+                )
+                .await,
+            Ok(false)
+        );
+
+        world.crash(&host.control_channel_uri);
+        assert!(matches!(
+            supervisor(&world).reattach("acct", &accepted).await,
+            Err(ReattachRefused::Mismatch)
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_only_binding_records_never_prove_absence() {
+        let world = Arc::default();
+        let first = supervisor(&world);
+        let host = first.ensure("acct").await.unwrap();
+        let accepted = binding_on(&host, 2);
+        first.reserve_binding("acct", &accepted).await.unwrap();
+        world.accept_session(
+            &host.control_channel_uri,
+            &accepted.session_bind_token,
+            "s1",
+        );
+        let fresh = SharedHostSupervisor::new(FakeLauncher {
+            local_records: true,
+            ..FakeLauncher::on(&world)
+        });
+        let unknown = SessionBinding {
+            session_bind_token: new_bind_token(),
+            ..accepted.clone()
+        };
+        assert!(matches!(
+            fresh.reattach("acct", &unknown).await,
+            Err(ReattachRefused::Mismatch)
+        ));
+        assert!(fresh.reattach("acct", &accepted).await.is_ok());
+        assert!(fresh.unbind("acct", &accepted, "s1").await.unwrap());
+        assert!(matches!(
+            fresh.reattach("acct", &accepted).await,
+            Err(ReattachRefused::Mismatch)
+        ));
+    }
+
+    #[tokio::test]
     async fn reserve_binding_refuses_a_host_that_is_not_current() {
         let world = Arc::default();
         let supervisor = supervisor(&world);
@@ -582,8 +932,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unbind_requires_token_and_generation() {
-        let world = Arc::default();
+    async fn unbind_requires_the_exact_binding_and_a_host_confirmed_session() {
+        let world: Arc<World> = Arc::default();
         let supervisor = supervisor(&world);
         let host = supervisor.ensure("acct").await.unwrap();
         let binding = binding_on(&host, 2);
@@ -596,10 +946,22 @@ mod tests {
             session_bind_token: new_bind_token(),
             ..binding.clone()
         };
-        assert_eq!(supervisor.unbind("acct", &older).await, Ok(false));
-        assert_eq!(supervisor.unbind("acct", &other).await, Ok(false));
+        assert_eq!(
+            supervisor.unbind("acct", &binding, "s1").await,
+            Ok(false),
+            "a held binding with no confirmed session is never proof of absence"
+        );
+        world.accept_session(&host.control_channel_uri, &binding.session_bind_token, "s1");
+        assert_eq!(supervisor.unbind("acct", &older, "s1").await, Ok(false));
+        assert_eq!(
+            supervisor.unbind("acct", &other, "s1").await,
+            Ok(false),
+            "an unknown token is never proof of absence"
+        );
+        assert_eq!(supervisor.unbind("acct", &binding, "s2").await, Ok(false));
         assert_eq!(host.handle.bindings.lock().len(), 1);
-        assert_eq!(supervisor.unbind("acct", &binding).await, Ok(true));
+        assert!(host.handle.unbound.lock().is_empty());
+        assert_eq!(supervisor.unbind("acct", &binding, "s1").await, Ok(true));
         assert!(host.handle.bindings.lock().is_empty());
     }
 

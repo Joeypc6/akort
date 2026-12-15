@@ -3,14 +3,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon::Io;
+use akort_daemon::harness::ProviderSignal;
 use akort_daemon::harness::pool::{
     AdapterRegistry, HandoffReplay, LaunchSpec, LocalOpenAiV1, LocalV1Config, PoolError, Prepared,
-    ReattachRefused, ReplayMessage, ReplayRole, RuntimeAdapter, SessionBinding, SessionKey,
-    SessionLaunch, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest,
+    ProbeOutcome, ReattachRefused, ReplayMessage, ReplayRole, RuntimeAdapter, SessionBinding,
+    SessionKey, SessionLaunch, ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome,
+    TurnReconcile, TurnRequest,
 };
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::process::ProcfsHost;
+use akort_daemon::state::{AccountEndpoint, SecretRef};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
@@ -23,7 +25,11 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
-use akort_daemon::harness::adapters::local_v1::{ApiKey, ApiKeySource};
+#[cfg(unix)]
+use akort_daemon::harness::adapters::local_v1::secret_ref;
+use akort_daemon::harness::adapters::local_v1::{
+    ApiKey, ApiKeySource, EndpointSource, StaticEndpoints,
+};
 
 #[test]
 fn registered_in_production() {
@@ -228,17 +234,25 @@ async fn completions(
         .unwrap()
 }
 
-async fn serve(scripts: Vec<Script>) -> (String, Arc<Server>) {
-    let server = Arc::new(Server {
+fn server_state(scripts: Vec<Script>) -> Arc<Server> {
+    Arc::new(Server {
         scripts: Mutex::new(scripts),
         requests: Mutex::default(),
         disconnected: Notify::new(),
         disconnects: Mutex::new(0),
         arrived: Notify::new(),
-    });
-    let app = Router::new()
+    })
+}
+
+fn completions_app(server: &Arc<Server>) -> Router {
+    Router::new()
         .route("/v1/chat/completions", post(completions))
-        .with_state(server.clone());
+        .with_state(server.clone())
+}
+
+async fn serve(scripts: Vec<Script>) -> (String, Arc<Server>) {
+    let server = server_state(scripts);
+    let app = completions_app(&server);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -643,16 +657,20 @@ async fn non_200_maps_to_classified_errors_without_touching_the_transcript() {
         .deliver_turn(&h.launch, &request)
         .await
         .unwrap_err();
-    for (err, detail) in [(&unavailable, "model loading"), (&limited, "slow down")] {
+    for (err, status) in [(&unavailable, "503"), (&limited, "429")] {
         let PoolError::Launch(message) = err else {
             panic!("unexpected error {err:?}");
         };
-        assert!(message.contains(detail), "{message}");
+        assert_eq!(message.split_whitespace().nth(1), Some(status), "{message}");
+        assert!(!message.contains("model loading") && !message.contains("slow down"));
     }
     let PoolError::TurnRejected(message) = &denied else {
         panic!("unexpected error {denied:?}");
     };
-    assert!(message.contains("bad key"), "{message}");
+    assert!(
+        message.contains("401") && !message.contains("bad key"),
+        "{message}"
+    );
     h.adapter.deliver_turn(&h.launch, &request).await.unwrap();
     h.recorder.settled("turn-1").await;
     let requests = server.requests.lock();
@@ -680,7 +698,7 @@ async fn mid_stream_error_and_truncation_settle_failed() {
         .unwrap();
     assert_eq!(
         h.recorder.settled("turn-1").await,
-        TurnOutcome::Failed("out of memory".into())
+        TurnOutcome::Failed("provider stream error".into())
     );
     h.adapter
         .deliver_turn(&h.launch, &turn(2, "y"))
@@ -1008,9 +1026,9 @@ async fn busy_session_rejects_a_second_turn_as_transient() {
 }
 
 #[tokio::test]
-async fn https_base_url_is_refused_at_spawn() {
+async fn plaintext_non_loopback_base_url_is_refused_at_spawn() {
     let adapter = LocalOpenAiV1::new(LocalV1Config {
-        base_url: "https://example.invalid".into(),
+        base_url: "http://example.invalid".into(),
         ..LocalV1Config::default()
     });
     let key = SessionKey {
@@ -1028,5 +1046,740 @@ async fn https_base_url_is_refused_at_spawn() {
             )
             .await,
         Err(PoolError::LaunchRefused(_))
+    ));
+}
+
+struct TestPki {
+    ca_der: Vec<u8>,
+    server: Arc<tokio_rustls::rustls::ServerConfig>,
+}
+
+// rustls deprecates its implicit-provider builder; the ring feature is the only provider here.
+#[allow(deprecated)]
+fn test_pki() -> TestPki {
+    use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate().unwrap()).unwrap();
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .signed_by(&leaf_key, &ca)
+        .unwrap();
+    let server = tokio_rustls::rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf.der().to_vec())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        )
+        .unwrap();
+    TestPki {
+        ca_der: ca.der().to_vec(),
+        server: Arc::new(server),
+    }
+}
+
+/// Serves `app` over TLS on a loopback port; returns its `https://127.0.0.1:port` base.
+async fn serve_tls(app: Router, pki: &TestPki) -> String {
+    use hyper_util::rt::TokioIo;
+    use tower::ServiceExt;
+
+    let acceptor = tokio_rustls::TlsAcceptor::from(pki.server.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("https://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (acceptor, app) = (acceptor.clone(), app.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = hyper::service::service_fn(move |request| {
+                    app.clone().oneshot(request.map(axum::body::Body::new))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    base_url
+}
+
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("akort-local-v1-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    #[cfg(unix)]
+    fn file(&self, name: &str, contents: &str, mode: u32) -> String {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = self.0.join(name);
+        std::fs::write(&path, contents).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn routes(entries: &[(&str, &str, Option<SecretRef>)]) -> Arc<StaticEndpoints> {
+    Arc::new(StaticEndpoints(
+        entries
+            .iter()
+            .map(|(account, url, secret)| {
+                (
+                    (*account).to_owned(),
+                    AccountEndpoint {
+                        url: (*url).to_owned(),
+                        secret: secret.clone(),
+                    },
+                )
+            })
+            .collect(),
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Seen {
+    AttemptUsage {
+        turn_id: String,
+        call_key: Option<String>,
+        output_tokens: Option<u64>,
+    },
+    PlainUsage,
+    ProviderError(String, ProviderSignal),
+    Settled(String, TurnOutcome),
+}
+
+#[derive(Default)]
+struct Ledger {
+    seen: Mutex<Vec<Seen>>,
+    changed: Notify,
+}
+
+impl Ledger {
+    fn push(&self, seen: Seen) {
+        self.seen.lock().push(seen);
+        self.changed.notify_waiters();
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().clone()
+    }
+
+    async fn settled(&self, turn_id: &str) -> TurnOutcome {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let found = self.seen.lock().iter().find_map(|seen| match seen {
+                Seen::Settled(id, outcome) if id == turn_id => Some(outcome.clone()),
+                _ => None,
+            });
+            if let Some(outcome) = found {
+                return outcome;
+            }
+            tokio::time::timeout(Duration::from_secs(10), notified)
+                .await
+                .expect("turn never settled");
+        }
+    }
+}
+
+impl TurnObserver for Ledger {
+    fn on_usage<'a>(&'a self, _: &'a str, _: UsageSample) -> Io<'a, ()> {
+        Box::pin(async move { self.push(Seen::PlainUsage) })
+    }
+
+    fn on_attempt_usage<'a>(
+        &'a self,
+        _: &'a str,
+        attempt: &'a TurnAttempt,
+        sample: UsageSample,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            self.push(Seen::AttemptUsage {
+                turn_id: attempt.turn_id.clone(),
+                call_key: sample.call.as_ref().map(|call| call.call_key.clone()),
+                output_tokens: sample.call.as_ref().map(|call| call.output_tokens),
+            })
+        })
+    }
+
+    fn on_provider_error<'a>(
+        &'a self,
+        _: &'a str,
+        attempt: &'a TurnAttempt,
+        signal: ProviderSignal,
+    ) -> Io<'a, ()> {
+        Box::pin(async move { self.push(Seen::ProviderError(attempt.turn_id.clone(), signal)) })
+    }
+
+    fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_command<'a>(&'a self, _: &'a str, _: CommandSample) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_turn_settled<'a>(
+        &'a self,
+        _: &'a str,
+        attempt: &'a TurnAttempt,
+        outcome: TurnOutcome,
+    ) -> Io<'a, ()> {
+        Box::pin(async move { self.push(Seen::Settled(attempt.turn_id.clone(), outcome)) })
+    }
+}
+
+async fn open(adapter: &LocalOpenAiV1) -> Result<SessionLaunch, PoolError> {
+    adapter
+        .spawn(
+            &session_key(),
+            &LaunchSpec::default(),
+            &SessionBinding::fresh(Prepared::default()),
+        )
+        .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn route_endpoint_https_bearer_from_file_secret() {
+    let pki = test_pki();
+    let server = server_state(vec![Script::Chunks(vec![
+        delta("secure"),
+        finish("stop"),
+        usage(7, 2),
+        done(),
+    ])]);
+    let base = serve_tls(completions_app(&server), &pki).await;
+    let scratch = ScratchDir::new();
+    let secret = scratch.file("key", "sk-file-secret\n", 0o600);
+    let ledger = Arc::new(Ledger::default());
+    let adapter = LocalOpenAiV1::new(LocalV1Config {
+        extra_root_certs_der: vec![pki.ca_der.clone()],
+        request_timeout: Duration::from_secs(10),
+        ..LocalV1Config::default()
+    })
+    .with_endpoints(routes(&[("acct", &base, Some(SecretRef::File(secret)))]))
+    .with_observer(ledger.clone());
+    let launch = open(&adapter).await.unwrap();
+    adapter.deliver_turn(&launch, &turn(1, "hi")).await.unwrap();
+    assert_eq!(ledger.settled("turn-1").await, TurnOutcome::Completed);
+    let requests = server.requests.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].0.get("authorization").unwrap(),
+        "Bearer sk-file-secret"
+    );
+}
+
+#[tokio::test]
+async fn untrusted_tls_certificate_is_refused_before_any_request() {
+    let pki = test_pki();
+    let server = server_state(vec![]);
+    let base = serve_tls(completions_app(&server), &pki).await;
+    let ledger = Arc::new(Ledger::default());
+    let adapter = LocalOpenAiV1::new(LocalV1Config {
+        request_timeout: Duration::from_secs(10),
+        ..LocalV1Config::default()
+    })
+    .with_endpoints(routes(&[("acct", &base, None)]))
+    .with_observer(ledger);
+    let launch = open(&adapter).await.unwrap();
+    let err = adapter
+        .deliver_turn(&launch, &turn(1, "hi"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PoolError::Launch(_)), "{err:?}");
+    assert!(server.requests.lock().is_empty());
+    assert_eq!(
+        adapter.reconcile_turn(&launch, "intent-1").await,
+        TurnReconcile::NotExecuted
+    );
+    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Unreachable);
+}
+
+#[tokio::test]
+async fn unusable_extra_root_refuses_the_launch() {
+    let adapter = LocalOpenAiV1::new(LocalV1Config {
+        extra_root_certs_der: vec![b"not a certificate".to_vec()],
+        ..LocalV1Config::default()
+    });
+    assert!(matches!(
+        open(&adapter).await,
+        Err(PoolError::LaunchRefused(message)) if message.contains("extra root certificate")
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_secret_rejects_symlink_mode_owner() {
+    let scratch = ScratchDir::new();
+    let good = scratch.file("good", "sk-leak-canary\n", 0o600);
+    std::fs::create_dir(scratch.path("real")).unwrap();
+    scratch.file("real/key", "sk-leak-canary\n", 0o600);
+    std::os::unix::fs::symlink(scratch.path("real"), scratch.path("via")).unwrap();
+    assert!(secret_ref::read_file(&scratch.path("real/key")).is_ok());
+    let through_ancestor = secret_ref::read_file(&scratch.path("via/key")).unwrap_err();
+    assert!(!through_ancestor.contains("sk-leak-canary"));
+    assert_eq!(
+        secret_ref::read_file(&good).unwrap().as_str(),
+        "sk-leak-canary"
+    );
+    assert_eq!(
+        secret_ref::resolve(&SecretRef::File(good.clone()))
+            .unwrap()
+            .as_str(),
+        "sk-leak-canary"
+    );
+
+    let link = scratch.path("link");
+    std::os::unix::fs::symlink(&good, &link).unwrap();
+    let mut rejected = vec![
+        ("symlink", link),
+        ("group-readable", scratch.file("g", "sk-leak-canary", 0o640)),
+        ("world-readable", scratch.file("w", "sk-leak-canary", 0o604)),
+        ("empty", scratch.file("empty", "\n", 0o600)),
+        ("relative", "relative/secret".to_owned()),
+        ("missing", scratch.path("missing")),
+        ("directory", scratch.0.to_str().unwrap().to_owned()),
+    ];
+    let fifo = scratch.path("fifo");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &fifo,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .unwrap();
+    rejected.push(("fifo", fifo));
+    for (what, path) in rejected {
+        let err = secret_ref::read_file(&path).expect_err(what);
+        assert!(!err.contains("sk-leak-canary"), "{what}: {err}");
+    }
+
+    let euid = rustix::process::geteuid().as_raw();
+    let stat = |uid, mode| secret_ref::Stat {
+        regular: true,
+        uid,
+        mode,
+        len: 1,
+    };
+    assert!(secret_ref::check_stat(&stat(euid, 0o100600), euid).is_ok());
+    assert!(
+        secret_ref::check_stat(&stat(euid + 1, 0o100600), euid)
+            .unwrap_err()
+            .contains("not owned")
+    );
+    assert!(secret_ref::check_stat(&stat(euid, 0o100660), euid).is_err());
+
+    let adapter = LocalOpenAiV1::new(LocalV1Config::default()).with_endpoints(routes(&[(
+        "acct",
+        "https://127.0.0.1:1",
+        Some(SecretRef::File(scratch.file(
+            "loose",
+            "sk-leak-canary",
+            0o644,
+        ))),
+    )]));
+    assert!(matches!(
+        open(&adapter).await,
+        Err(PoolError::LaunchRefused(message)) if !message.contains("sk-leak-canary")
+    ));
+}
+
+#[tokio::test]
+async fn route_without_endpoint_or_with_unsafe_url_is_refused() {
+    let none = LocalOpenAiV1::new(config("http://127.0.0.1:1")).with_endpoints(routes(&[]));
+    assert!(matches!(
+        open(&none).await,
+        Err(PoolError::LaunchRefused(message)) if message.contains("no route endpoint")
+    ));
+    for url in [
+        "http://example.invalid",
+        "http://localhost:8000",
+        "http://LOCALHOST",
+        "http://[::ffff:127.0.0.1]:8000",
+        "https://user:pw@example.invalid",
+        "https://example.invalid?x=1",
+        "https://example.invalid/#frag",
+        "https://example.invalid#frag",
+        "https://example.invalid:",
+        "https://example.invalid:0",
+        "https://example.invalid:80a",
+        "https://example.invalid:99999",
+        "https://[::1]:",
+    ] {
+        let adapter = LocalOpenAiV1::new(LocalV1Config::default())
+            .with_endpoints(routes(&[("acct", url, None)]));
+        assert!(
+            matches!(open(&adapter).await, Err(PoolError::LaunchRefused(_))),
+            "{url}"
+        );
+        assert_eq!(adapter.probe("acct").await, ProbeOutcome::Unsupported);
+    }
+    for url in [
+        "http://127.0.0.1:8000",
+        "http://127.0.0.2",
+        "http://[::1]:8000/prefix/",
+        "https://example.invalid:8443/prefix",
+    ] {
+        let adapter = LocalOpenAiV1::new(LocalV1Config::default())
+            .with_endpoints(routes(&[("acct", url, None)]));
+        assert!(open(&adapter).await.is_ok(), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn usage_is_attempt_keyed_and_provider_errors_are_classified() {
+    let (base, _server) = serve(vec![
+        Script::Chunks(vec![delta("ok"), finish("stop"), usage(10, 4), done()]),
+        Script::Chunks(vec![sse(
+            json!({"error":{"type":"insufficient_quota","code":"insufficient_quota","message":"out"}}),
+        )]),
+        Script::Chunks(vec![delta("cut")]),
+        Script::Chunks(vec![sse(
+            json!({"error":{"type":"invalid_request_error","code":"invalid_api_key","message":"no"}}),
+        )]),
+        Script::Chunks(vec![sse(
+            json!({"error":{"type":"server_error","message":"odd"}}),
+        )]),
+    ])
+    .await;
+    let ledger = Arc::new(Ledger::default());
+    let adapter = LocalOpenAiV1::new(config(&base)).with_observer(ledger.clone());
+    let launch = open(&adapter).await.unwrap();
+    for n in 1..=5 {
+        adapter.deliver_turn(&launch, &turn(n, "go")).await.unwrap();
+        ledger.settled(&format!("turn-{n}")).await;
+    }
+    let seen = ledger.seen();
+    assert!(!seen.contains(&Seen::PlainUsage));
+    assert_eq!(
+        seen.iter()
+            .filter(|seen| matches!(seen, Seen::AttemptUsage { .. }))
+            .collect::<Vec<_>>(),
+        vec![&Seen::AttemptUsage {
+            turn_id: "turn-1".into(),
+            call_key: Some("intent-1".into()),
+            output_tokens: Some(4),
+        }]
+    );
+    let signal_of = |turn_id: &str| {
+        let position = seen
+            .iter()
+            .position(|seen| matches!(seen, Seen::ProviderError(id, _) if id == turn_id));
+        let settled = seen
+            .iter()
+            .position(|seen| matches!(seen, Seen::Settled(id, _) if id == turn_id))
+            .unwrap();
+        position.map(|position| {
+            assert!(position < settled, "{turn_id}: error must precede settle");
+            let Seen::ProviderError(_, signal) = &seen[position] else {
+                unreachable!()
+            };
+            signal.clone()
+        })
+    };
+    let quota = signal_of("turn-2").expect("quota evidence");
+    assert_eq!(quota.http_status, Some(429));
+    assert!(!quota.credential_rejected && !quota.network_failure);
+    let truncated = signal_of("turn-3").expect("truncation evidence");
+    assert!(truncated.network_failure);
+    let credential = signal_of("turn-4").expect("credential evidence");
+    assert!(credential.credential_rejected);
+    let outage = signal_of("turn-5").expect("server_error evidence");
+    assert_eq!(
+        akort_daemon::harness::classify(&outage),
+        akort_proto::v1::ErrorClass::ProviderOutage
+    );
+}
+
+#[tokio::test]
+async fn provider_text_and_a_reflected_bearer_never_reach_evidence() {
+    let canary = "sk-reflect-canary";
+    let reflecting = |type_: &str| {
+        sse(json!({"error":{
+            "type": type_,
+            "code": format!("code-{canary}"),
+            "message": format!("rejected Bearer {canary}"),
+        }}))
+    };
+    let (base, _server) = serve(vec![
+        Script::Chunks(vec![reflecting("invalid_api_key")]),
+        Script::Chunks(vec![reflecting("server_error")]),
+        Script::Chunks(vec![sse(json!({"error": format!("Bearer {canary}")}))]),
+        Script::Chunks(vec![format!("data: Bearer {canary}\n\n")]),
+        Script::Status(StatusCode::UNAUTHORIZED, "Bearer sk-reflect-canary"),
+        Script::Status(StatusCode::BAD_GATEWAY, "Bearer sk-reflect-canary"),
+    ])
+    .await;
+    let ledger = Arc::new(Ledger::default());
+    let adapter = LocalOpenAiV1::new(LocalV1Config {
+        api_key: Some(ApiKeySource::Secret(ApiKey::new(canary))),
+        ..config(&base)
+    })
+    .with_observer(ledger.clone());
+    let launch = open(&adapter).await.unwrap();
+    let mut rendered = Vec::new();
+    for n in 1..=4 {
+        adapter.deliver_turn(&launch, &turn(n, "go")).await.unwrap();
+        ledger.settled(&format!("turn-{n}")).await;
+    }
+    for n in 5..=6 {
+        let err = adapter
+            .deliver_turn(&launch, &turn(n, "go"))
+            .await
+            .unwrap_err();
+        rendered.push(format!("{err:?} {err}"));
+    }
+    rendered.push(format!("{:?}", ledger.seen()));
+    assert!(ledger.seen().iter().any(|seen| matches!(
+        seen,
+        Seen::ProviderError(_, signal) if signal.credential_rejected
+    )));
+    for text in rendered {
+        assert!(!text.contains(canary), "{text}");
+    }
+}
+
+struct ModelsServer {
+    status: Option<StatusCode>,
+    hits: Mutex<Vec<HeaderMap>>,
+    on_hit: Box<dyn Fn() + Send + Sync>,
+}
+
+async fn models(State(server): State<Arc<ModelsServer>>, headers: HeaderMap) -> StatusCode {
+    server.hits.lock().push(headers);
+    (server.on_hit)();
+    match server.status {
+        Some(status) => status,
+        None => std::future::pending().await,
+    }
+}
+
+async fn serve_models(
+    status: Option<StatusCode>,
+    on_hit: impl Fn() + Send + Sync + 'static,
+) -> (String, Arc<ModelsServer>) {
+    let server = Arc::new(ModelsServer {
+        status,
+        hits: Mutex::default(),
+        on_hit: Box::new(on_hit),
+    });
+    let app = Router::new()
+        .route("/v1/models", axum::routing::get(models))
+        .with_state(server.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base_url, server)
+}
+
+async fn dead_endpoint() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+#[derive(Default)]
+struct SwappableEndpoints {
+    routes: Mutex<std::collections::BTreeMap<String, AccountEndpoint>>,
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+impl SwappableEndpoints {
+    fn set(&self, account: &str, url: &str) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.routes.lock().insert(
+            account.to_owned(),
+            AccountEndpoint {
+                url: url.to_owned(),
+                secret: None,
+            },
+        );
+    }
+}
+
+impl EndpointSource for SwappableEndpoints {
+    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint> {
+        self.routes.lock().get(account_key).cloned()
+    }
+
+    fn route_epoch(&self, _account_key: &str) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[tokio::test]
+async fn probe_counts_any_http_answer_below_500_as_reachable_and_sends_no_bearer() {
+    let pki = test_pki();
+    let scratch = ScratchDir::new();
+    #[cfg(unix)]
+    let secret = Some(SecretRef::File(scratch.file(
+        "key",
+        "sk-probe-secret",
+        0o600,
+    )));
+    #[cfg(not(unix))]
+    let secret = Some(SecretRef::Env("AKORT_LOCAL_V1_E2E_UNSET_KEY".into()));
+    for (status, expected) in [
+        (StatusCode::OK, ProbeOutcome::Reachable),
+        (StatusCode::UNAUTHORIZED, ProbeOutcome::Reachable),
+        (StatusCode::NOT_FOUND, ProbeOutcome::Reachable),
+        (StatusCode::TOO_MANY_REQUESTS, ProbeOutcome::Unreachable),
+        (StatusCode::BAD_GATEWAY, ProbeOutcome::Unreachable),
+        (
+            StatusCode::from_u16(600).expect("hyper accepts 600-999"),
+            ProbeOutcome::Unreachable,
+        ),
+    ] {
+        let state = Arc::new(ModelsServer {
+            status: Some(status),
+            hits: Mutex::default(),
+            on_hit: Box::new(|| {}),
+        });
+        let app = Router::new()
+            .route("/v1/models", axum::routing::get(models))
+            .with_state(state.clone());
+        let base = serve_tls(app, &pki).await;
+        let adapter = LocalOpenAiV1::new(LocalV1Config {
+            extra_root_certs_der: vec![pki.ca_der.clone()],
+            request_timeout: Duration::from_secs(10),
+            ..LocalV1Config::default()
+        })
+        .with_endpoints(routes(&[("acct", &base, secret.clone())]));
+        assert_eq!(adapter.probe("acct").await, expected, "{status}");
+        let hits = state.hits.lock();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].get("authorization").is_none());
+    }
+}
+
+#[tokio::test]
+async fn probe_is_account_specific_and_bounded() {
+    let (alive, alive_server) = serve_models(Some(StatusCode::OK), || {}).await;
+    let dead = dead_endpoint().await;
+    let (stalled, stalled_server) = serve_models(None, || {}).await;
+    let adapter = LocalOpenAiV1::new(LocalV1Config {
+        request_timeout: Duration::from_millis(200),
+        ..LocalV1Config::default()
+    })
+    .with_endpoints(routes(&[
+        ("alive", &alive, None),
+        ("dead", &dead, None),
+        ("stalled", &stalled, None),
+    ]));
+    assert_eq!(adapter.probe("alive").await, ProbeOutcome::Reachable);
+    assert_eq!(adapter.probe("dead").await, ProbeOutcome::Unreachable);
+    assert_eq!(adapter.probe("stalled").await, ProbeOutcome::Unreachable);
+    assert_eq!(adapter.probe("unrouted").await, ProbeOutcome::Unsupported);
+    assert_eq!(alive_server.hits.lock().len(), 1);
+    assert_eq!(stalled_server.hits.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn probe_result_is_stale_when_the_route_moves_underneath_it() {
+    let endpoints = Arc::new(SwappableEndpoints::default());
+    let dead = dead_endpoint().await;
+    let (live, live_server) = serve_models(Some(StatusCode::OK), {
+        let (endpoints, dead) = (endpoints.clone(), dead.clone());
+        move || endpoints.set("acct", &dead)
+    })
+    .await;
+    endpoints.set("acct", &live);
+    let adapter = LocalOpenAiV1::new(config(&live)).with_endpoints(endpoints.clone());
+    // The old route answered 200, but the account now routes to a dead endpoint: not recovery.
+    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Unreachable);
+    assert_eq!(live_server.hits.lock().len(), 1);
+
+    let (next, next_server) = serve_models(Some(StatusCode::OK), || {}).await;
+    let (first, first_server) = serve_models(Some(StatusCode::OK), {
+        let (endpoints, next) = (endpoints.clone(), next.clone());
+        move || endpoints.set("acct", &next)
+    })
+    .await;
+    endpoints.set("acct", &first);
+    // A moved route is re-probed once against its new endpoint.
+    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Reachable);
+    assert_eq!(
+        (
+            first_server.hits.lock().len(),
+            next_server.hits.lock().len()
+        ),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn probe_detects_a_route_that_moved_away_and_back() {
+    let endpoints = Arc::new(SwappableEndpoints::default());
+    let (other, _) = serve_models(Some(StatusCode::OK), || {}).await;
+    let url = Arc::new(Mutex::new(String::new()));
+    let (live, live_server) = serve_models(Some(StatusCode::OK), {
+        let (endpoints, other, url) = (endpoints.clone(), other.clone(), url.clone());
+        let hits = std::sync::atomic::AtomicU32::new(0);
+        move || {
+            // Only the first answer sees the route move A→B→A; the re-probe sees it stable.
+            if hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                endpoints.set("acct", &other);
+                endpoints.set("acct", &url.lock());
+            }
+        }
+    })
+    .await;
+    *url.lock() = live.clone();
+    endpoints.set("acct", &live);
+    let adapter = LocalOpenAiV1::new(config(&live)).with_endpoints(endpoints);
+    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Reachable);
+    assert_eq!(live_server.hits.lock().len(), 2, "A→B→A forces a re-probe");
+}
+
+#[tokio::test]
+async fn probe_of_a_route_that_keeps_moving_fails_closed() {
+    let endpoints = Arc::new(SwappableEndpoints::default());
+    let (a, b) = (
+        Arc::new(Mutex::new(String::new())),
+        Arc::new(Mutex::new(String::new())),
+    );
+    let flip = |other: Arc<Mutex<String>>| {
+        let endpoints = endpoints.clone();
+        move || endpoints.set("acct", &other.lock())
+    };
+    let (url_a, _) = serve_models(Some(StatusCode::OK), flip(b.clone())).await;
+    let (url_b, _) = serve_models(Some(StatusCode::OK), flip(a.clone())).await;
+    *a.lock() = url_a.clone();
+    *b.lock() = url_b.clone();
+    endpoints.set("acct", &url_a);
+    let adapter = LocalOpenAiV1::new(config(&url_a)).with_endpoints(endpoints);
+    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Unreachable);
+}
+
+#[tokio::test]
+async fn steer_is_unsupported() {
+    let (base, _server) = serve(vec![]).await;
+    let h = harness(config(&base)).await;
+    assert!(matches!(
+        h.adapter.steer_turn(&h.launch, &attempt(1), "more").await,
+        Err(PoolError::Unsupported(_))
     ));
 }

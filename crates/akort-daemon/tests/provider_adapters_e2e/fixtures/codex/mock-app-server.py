@@ -203,13 +203,17 @@ def handle(conn, message):
         thread = Thread(str(uuid.uuid4()), params.get("threadSource"), params.get("cwd"))
         threads[thread.id] = thread
         thread.subscribers.add(conn)
+        if os.environ.get("MOCK_START_ERROR_AFTER_CREATE"):
+            with open("omit-thread-list", "w") as marker:
+                marker.write(thread.id)
+            return error(-32603, "internal error after registration")
         reply({"thread": thread.json(), "model": params.get("model") or "mock", "modelProvider": "mock",
                "cwd": thread.cwd, "approvalPolicy": params.get("approvalPolicy"), "approvalsReviewer": "user",
                "sandbox": {"type": "workspaceWrite"}})
         return notify(thread, "thread/started", {"thread": thread.json()})
     thread = threads.get(params.get("threadId"))
     if method == "thread/loaded/list":
-        return reply({"data": list(threads), "nextCursor": None})
+        return reply({"data": [] if os.path.exists("omit-thread-list") else list(threads), "nextCursor": None})
     if thread is None:
         return error(-32600, f"thread not found: {params.get('threadId')}")
     if method == "thread/resume":

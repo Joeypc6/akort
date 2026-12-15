@@ -3,6 +3,7 @@ pub mod agent_sockets;
 pub mod hibernation;
 pub mod memory;
 pub mod pool;
+pub mod restart;
 pub mod runner;
 pub mod session_store;
 pub mod settle;

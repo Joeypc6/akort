@@ -327,6 +327,25 @@ impl Rig {
         text: &str,
     ) -> Result<(), DispatchError> {
         self.transcript(turn).await;
+        let intent_key = format!("intent-{turn}");
+        // LD2: delivery reserves against a claimed row, and the earlier turn counts as settled by now.
+        self.daemon
+            .host(move |tx| {
+                tx.sql
+                    .execute(
+                        "INSERT OR IGNORE INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
+                         VALUES (?1, 'send_agent', x'7B7D', 'claimed', 1, 0, 'agents', 'a1')",
+                        [&intent_key],
+                    )
+                    .unwrap();
+                if let Some(meta) = tx.internal().agents.get_mut("a1") {
+                    meta.active_attempt = None;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
         self.runner
             .dispatch(AgentDispatch {
                 intent_key: format!("intent-{turn}"),

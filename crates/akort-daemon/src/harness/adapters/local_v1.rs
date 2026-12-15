@@ -2,8 +2,12 @@
 //!
 //! A session is a message transcript keyed by `external_session_id`. Each turn POSTs the transcript to
 //! `{base_url}/v1/chat/completions` with `stream=true`; HTTP 200 headers are the acceptance point and a
-//! spawned task then reports the SSE stream to the [`TurnObserver`]. Plain `http://` only: there is no TLS
-//! connector in the dependency set, so h2 (ALPN) is unavailable and HTTP/1.1 keep-alive is pooled instead.
+//! spawned task then reports the SSE stream to the [`TurnObserver`].
+//!
+//! The endpoint and bearer come from the session account's route ([`EndpointSource`], keyed explicitly by
+//! account); without a source the single `LocalV1Config` endpoint is used. Routes speak `https://` over
+//! rustls (ring provider, webpki roots plus `extra_root_certs_der`); `http://` is accepted only for a loopback
+//! host so a bearer never crosses the network in clear. HTTP/1.1 keep-alive is pooled.
 //!
 //! Tool results arrive as ordinary user turn text, so an assistant message that made tool calls is followed
 //! by placeholder `tool` messages to keep the transcript valid for strict servers.
@@ -21,6 +25,7 @@ use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
@@ -32,17 +37,178 @@ use zeroize::Zeroizing;
 
 use super::Observed;
 use crate::Io;
+use crate::harness::ProviderSignal;
 use crate::harness::pool::{
-    HandoffReplay, LaunchSpec, PoolError, ReattachRefused, Reattached, ReplayRole, RuntimeAdapter,
-    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
-    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
-    in_process_launch,
+    HandoffReplay, LaunchSpec, PoolError, ProbeOutcome, ReattachRefused, Reattached, ReplayRole,
+    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
+    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+    TurnRequest, in_process_launch,
 };
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
+use crate::state::{AccountEndpoint, SecretRef};
 
 const ACCEPTED_INTENTS_KEPT: usize = 256;
 const TOOL_RESULT_PLACEHOLDER: &str =
     "The result of this tool call is delivered in the next user message.";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A probe whose endpoint changed while it ran is stale; one re-probe of the new endpoint, then it fails closed.
+const PROBE_ROUNDS: usize = 2;
+
+/// Resolution of a route's [`SecretRef`]; `file:` goes through one descriptor and fails closed.
+pub mod secret_ref {
+    use std::io::Read;
+
+    use zeroize::{Zeroize, Zeroizing};
+
+    use super::SecretRef;
+
+    const MAX_SECRET_BYTES: u64 = 64 * 1024;
+
+    /// The secret text with trailing newlines trimmed; errors never carry secret bytes.
+    pub fn resolve(secret: &SecretRef) -> Result<Zeroizing<String>, String> {
+        match secret {
+            SecretRef::Env(name) => match std::env::var(name) {
+                Ok(value) => non_empty(Zeroizing::new(value), &format!("env var {name}")),
+                Err(_) => Err(format!("secret env var {name} is not set")),
+            },
+            SecretRef::File(path) => read_file(path),
+        }
+    }
+
+    fn non_empty(mut secret: Zeroizing<String>, origin: &str) -> Result<Zeroizing<String>, String> {
+        let trimmed = secret.trim_end_matches(['\r', '\n']).len();
+        secret.truncate(trimmed);
+        if secret.is_empty() {
+            return Err(format!("secret in {origin} is empty"));
+        }
+        if secret.chars().any(char::is_control) {
+            return Err(format!("secret in {origin} contains control characters"));
+        }
+        Ok(secret)
+    }
+
+    /// The `fstat` fields a secret file is judged on.
+    pub struct Stat {
+        pub regular: bool,
+        pub uid: u32,
+        pub mode: u32,
+        pub len: u64,
+    }
+
+    /// Regular file, owned by `euid`, no group/other access, within the size cap.
+    pub fn check_stat(stat: &Stat, euid: u32) -> Result<(), String> {
+        if !stat.regular {
+            return Err("is not a regular file".into());
+        }
+        if stat.uid != euid {
+            return Err("is not owned by the daemon user".into());
+        }
+        if stat.mode & 0o077 != 0 {
+            return Err(format!(
+                "must not be accessible by group or others (mode {:o})",
+                stat.mode & 0o777
+            ));
+        }
+        if stat.len > MAX_SECRET_BYTES {
+            return Err(format!("exceeds {MAX_SECRET_BYTES} bytes"));
+        }
+        Ok(())
+    }
+
+    /// Walks `path` from `/` one `openat(O_NOFOLLOW)` at a time, so a symlink in any component fails the open.
+    #[cfg(unix)]
+    fn open_no_symlinks(path: &str) -> Result<std::fs::File, String> {
+        use std::path::Component;
+
+        use rustix::fs::{Mode, OFlags, openat};
+
+        let path = std::path::Path::new(path);
+        if !path.is_absolute() {
+            return Err("must be an absolute path".into());
+        }
+        let names: Vec<_> = path
+            .components()
+            .skip(1)
+            .map(|component| match component {
+                Component::Normal(name) => Ok(name),
+                _ => Err("must not contain `.` or `..` components"),
+            })
+            .collect::<Result<_, _>>()?;
+        let (file_name, ancestors) = names.split_last().ok_or("must name a file")?;
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut dir = openat(rustix::fs::CWD, "/", dir_flags, Mode::empty())
+            .map_err(|err| format!("cannot open /: {err}"))?;
+        for name in ancestors {
+            dir = openat(&dir, *name, dir_flags, Mode::empty())
+                .map_err(|err| format!("cannot open directory {name:?} without symlinks: {err}"))?;
+        }
+        // O_NONBLOCK keeps a FIFO from blocking the open; the type check rejects it afterwards.
+        let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        openat(&dir, *file_name, file_flags, Mode::empty())
+            .map(std::fs::File::from)
+            .map_err(|err| format!("cannot open file {file_name:?} without symlinks: {err}"))
+    }
+
+    /// Opens `path` without following a symlink in any component, then checks regular file, owner == euid, mode and size on that one descriptor and reads from it.
+    #[cfg(unix)]
+    pub fn read_file(path: &str) -> Result<Zeroizing<String>, String> {
+        use std::os::unix::fs::MetadataExt;
+
+        let mut file =
+            open_no_symlinks(path).map_err(|reason| format!("secret file {path} {reason}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("cannot stat secret file {path}: {err}"))?;
+        let stat = Stat {
+            regular: meta.is_file(),
+            uid: meta.uid(),
+            mode: meta.mode(),
+            len: meta.len(),
+        };
+        check_stat(&stat, rustix::process::geteuid().as_raw())
+            .map_err(|reason| format!("secret file {path} {reason}"))?;
+        let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize + 1));
+        (&mut file)
+            .take(MAX_SECRET_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("cannot read secret file {path}: {err}"))?;
+        if bytes.len() as u64 > MAX_SECRET_BYTES {
+            return Err(format!(
+                "secret file {path} exceeds {MAX_SECRET_BYTES} bytes"
+            ));
+        }
+        let text = String::from_utf8(std::mem::take(&mut *bytes)).map_err(|err| {
+            err.into_bytes().zeroize();
+            format!("secret file {path} is not UTF-8")
+        })?;
+        non_empty(Zeroizing::new(text), &format!("file {path}"))
+    }
+
+    #[cfg(not(unix))]
+    pub fn read_file(path: &str) -> Result<Zeroizing<String>, String> {
+        Err(format!("secret file {path}: file secrets need a unix host"))
+    }
+}
+
+/// The route endpoint of an account, keyed explicitly by the account; `None` means the account has no route.
+pub trait EndpointSource: Send + Sync {
+    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint>;
+
+    /// Bumped on every route change of `account_key`, so a probe can tell A→B→A from no change; back it with `AccountMeta.probe_epoch` or a route counter.
+    fn route_epoch(&self, _account_key: &str) -> u64 {
+        0
+    }
+}
+
+/// A fixed account → endpoint map, such as the one built from the daemon's `--route-endpoint` flags.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StaticEndpoints(pub BTreeMap<String, AccountEndpoint>);
+
+impl EndpointSource for StaticEndpoints {
+    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint> {
+        self.0.get(account_key).cloned()
+    }
+}
 
 /// A bearer secret that never prints: `Debug` is redacted and the bytes are zeroed on drop.
 #[derive(Clone)]
@@ -91,13 +257,16 @@ impl ApiKeySource {
 /// Endpoint settings for the in-process `/v1` client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalV1Config {
-    /// `http://host:port`, optionally with a path prefix; the adapter appends `/v1/chat/completions`.
+    /// Endpoint used only when no [`EndpointSource`] is installed: `https://host[:port]` (or loopback `http://`), optionally with a path prefix; the adapter appends `/v1/chat/completions`.
     pub base_url: String,
     /// Used when the launch spec names no model.
     pub model: String,
+    /// Bearer for the `base_url` endpoint; a route's own `secret` replaces it.
     pub api_key: Option<ApiKeySource>,
     /// Bounds the wait for response headers and each gap between stream frames.
     pub request_timeout: Duration,
+    /// DER certificates trusted in addition to the webpki roots, such as a private CA.
+    pub extra_root_certs_der: Vec<Vec<u8>>,
 }
 
 impl Default for LocalV1Config {
@@ -107,11 +276,104 @@ impl Default for LocalV1Config {
             model: "default".into(),
             api_key: None,
             request_timeout: Duration::from_secs(120),
+            extra_root_certs_der: Vec::new(),
         }
     }
 }
 
-type HttpClient = Client<HttpConnector, Full<Bytes>>;
+type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// A rustls client config over the webpki roots plus `extra_der`; the error names the first unusable extra root.
+// rustls deprecates the ring provider constructor only for lacking post-quantum groups, which ring cannot offer.
+#[allow(deprecated)]
+fn tls_client_config(extra_der: &[Vec<u8>]) -> (rustls::ClientConfig, Option<String>) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut error = None;
+    for (index, der) in extra_der.iter().enumerate() {
+        if let Err(err) = roots.add(rustls::pki_types::CertificateDer::from(der.clone())) {
+            error.get_or_insert(format!(
+                "extra root certificate #{index} is unusable: {err}"
+            ));
+        }
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring supports the default protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    (config, error)
+}
+
+/// The URLs and bearer source one account's turns use.
+struct Route {
+    completions: Uri,
+    models: Uri,
+    epoch: u64,
+    auth: RouteAuth,
+}
+
+enum RouteAuth {
+    Anonymous,
+    Config(ApiKeySource),
+    Ref(SecretRef),
+}
+
+impl RouteAuth {
+    /// The bearer, re-read on every call so rotation needs no restart.
+    async fn bearer(&self) -> Result<Option<Zeroizing<String>>, String> {
+        match self {
+            Self::Anonymous => Ok(None),
+            Self::Config(source) => source.resolve(),
+            Self::Ref(secret @ SecretRef::Env(_)) => secret_ref::resolve(secret).map(Some),
+            Self::Ref(secret @ SecretRef::File(_)) => {
+                let secret = secret.clone();
+                tokio::task::spawn_blocking(move || secret_ref::resolve(&secret).map(Some))
+                    .await
+                    .map_err(|err| format!("secret read aborted: {err}"))?
+            }
+        }
+    }
+}
+
+/// `base` with `/v1/{leaf}` appended; only `https`, or `http` to a loopback IP literal, with a well-formed port and no userinfo, query or fragment.
+fn route_uri(base: &str, leaf: &str) -> Result<Uri, String> {
+    if base.contains(['#', '?']) {
+        return Err("endpoint url must not carry a fragment or query".into());
+    }
+    let base = base.trim_end_matches('/');
+    let uri: Uri = format!("{base}/v1/{leaf}")
+        .parse()
+        .map_err(|err| format!("invalid endpoint url: {err}"))?;
+    let authority = uri
+        .authority()
+        .ok_or_else(|| "endpoint url has no host".to_owned())?;
+    if authority.as_str().contains('@') {
+        return Err("endpoint url must not carry userinfo".into());
+    }
+    let host = authority.host();
+    let port = &authority.as_str()[host.len()..];
+    let port_ok = port.is_empty()
+        || port.strip_prefix(':').is_some_and(|digits| {
+            digits.bytes().all(|byte| byte.is_ascii_digit())
+                && digits.parse::<u16>().is_ok_and(|port| port != 0)
+        });
+    if !port_ok {
+        return Err("endpoint url has a malformed port".into());
+    }
+    // A name can resolve to a non-loopback address, so only an IP literal proves loopback.
+    let loopback = host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    match uri.scheme_str() {
+        Some("https") => Ok(uri),
+        Some("http") if loopback => Ok(uri),
+        _ => Err("endpoint url must be https:// (http:// only for a loopback host)".into()),
+    }
+}
 
 struct SessionState {
     transcript: Vec<Value>,
@@ -135,6 +397,7 @@ struct UncertainIntents {
 
 struct Session {
     agent_id: String,
+    account_key: String,
     /// The binding the session was last opened under; a turn keeps the one it was delivered under.
     identity: Mutex<SampleSession>,
     model: Option<String>,
@@ -189,9 +452,10 @@ enum PostFailure {
 }
 
 impl Session {
-    fn new(agent_id: &str, identity: SampleSession, model: Option<String>) -> Arc<Self> {
+    fn new(key: &SessionKey, identity: SampleSession, model: Option<String>) -> Arc<Self> {
         Arc::new(Self {
-            agent_id: agent_id.to_owned(),
+            agent_id: key.agent_id.clone(),
+            account_key: key.account_key.clone(),
             identity: Mutex::new(identity),
             model,
             started: Instant::now(),
@@ -228,18 +492,28 @@ impl Session {
 pub struct LocalOpenAiV1 {
     config: LocalV1Config,
     client: HttpClient,
+    tls_error: Option<String>,
+    endpoints: Option<Arc<dyn EndpointSource>>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
     observer: Option<Arc<dyn TurnObserver>>,
 }
 
 impl LocalOpenAiV1 {
     pub fn new(config: LocalV1Config) -> Self {
+        let (tls, tls_error) = tls_client_config(&config.extra_root_certs_der);
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(tls)
+            .https_or_http()
+            .enable_http1()
+            .build();
         let client = Client::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
-            .build(HttpConnector::new());
+            .build(connector);
         Self {
             config,
             client,
+            tls_error,
+            endpoints: None,
             sessions: Mutex::new(BTreeMap::new()),
             observer: None,
         }
@@ -250,22 +524,48 @@ impl LocalOpenAiV1 {
         self
     }
 
+    /// Routes each account to its own endpoint and secret; an account the source does not know is refused rather than sent to the config endpoint.
+    pub fn with_endpoints(mut self, endpoints: Arc<dyn EndpointSource>) -> Self {
+        self.endpoints = Some(endpoints);
+        self
+    }
+
     pub fn observer(&self) -> Option<&Arc<dyn TurnObserver>> {
         self.observer.as_ref()
     }
 
-    fn completions_uri(&self) -> Result<Uri, PoolError> {
-        let base = self.config.base_url.trim_end_matches('/');
-        let uri: Uri = format!("{base}/v1/chat/completions")
-            .parse()
-            .map_err(|err| PoolError::LaunchRefused(format!("invalid base_url: {err}")))?;
-        match uri.scheme_str() {
-            Some("http") if uri.authority().is_some() => Ok(uri),
-            _ => Err(PoolError::LaunchRefused(
-                "local-v1 base_url must be http://host[:port] (no TLS connector is available)"
-                    .into(),
-            )),
+    fn route(&self, account_key: &str) -> Result<Route, PoolError> {
+        let refused = |message: String| PoolError::LaunchRefused(format!("local-v1 {message}"));
+        if let Some(message) = &self.tls_error {
+            return Err(refused(message.clone()));
         }
+        let epoch = self
+            .endpoints
+            .as_ref()
+            .map_or(0, |endpoints| endpoints.route_epoch(account_key));
+        let (base, auth) = match &self.endpoints {
+            Some(endpoints) => {
+                let endpoint = endpoints.endpoint(account_key).ok_or_else(|| {
+                    refused(format!("account {account_key} has no route endpoint"))
+                })?;
+                let auth = endpoint.secret.map_or(RouteAuth::Anonymous, RouteAuth::Ref);
+                (endpoint.url, auth)
+            }
+            None => {
+                let auth = self
+                    .config
+                    .api_key
+                    .clone()
+                    .map_or(RouteAuth::Anonymous, RouteAuth::Config);
+                (self.config.base_url.clone(), auth)
+            }
+        };
+        Ok(Route {
+            completions: route_uri(&base, "chat/completions").map_err(&refused)?,
+            models: route_uri(&base, "models").map_err(&refused)?,
+            epoch,
+            auth,
+        })
     }
 
     fn session(&self, external_session_id: &str) -> Result<Arc<Session>, PoolError> {
@@ -278,7 +578,7 @@ impl LocalOpenAiV1 {
             })
     }
 
-    fn open_session(
+    async fn open_session(
         &self,
         external_session_id: String,
         key: &SessionKey,
@@ -286,10 +586,11 @@ impl LocalOpenAiV1 {
         binding: &SessionBinding,
         keep_existing: bool,
     ) -> Result<SessionLaunch, PoolError> {
-        self.completions_uri()?;
-        if let Some(source) = &self.config.api_key {
-            source.resolve().map_err(PoolError::LaunchRefused)?;
-        }
+        self.route(&key.account_key)?
+            .auth
+            .bearer()
+            .await
+            .map_err(PoolError::LaunchRefused)?;
         let launch = in_process_launch(external_session_id, binding);
         binding.check(RuntimeClass::InProcess, &launch)?;
         let identity = key.sample_session(binding.session_gen);
@@ -299,7 +600,7 @@ impl LocalOpenAiV1 {
             _ => {
                 sessions.insert(
                     launch.external_session_id.clone(),
-                    Session::new(&key.agent_id, identity, spec.model.clone()),
+                    Session::new(key, identity, spec.model.clone()),
                 );
             }
         }
@@ -308,28 +609,33 @@ impl LocalOpenAiV1 {
 
     async fn post(
         &self,
-        uri: &Uri,
+        route: &Route,
         body: Vec<u8>,
     ) -> Result<http::Response<Incoming>, PostFailure> {
         let not_sent = PostFailure::NotSent;
         let mut request = Request::builder()
             .method(Method::POST)
-            .uri(uri)
+            .uri(&route.completions)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "text/event-stream")
             .body(Full::new(Bytes::from(body)))
             .map_err(|err| not_sent(PoolError::Launch(format!("building request: {err}"))))?;
-        if let Some(source) = &self.config.api_key
-            && let Some(secret) = source
-                .resolve()
-                .map_err(|err| not_sent(PoolError::TurnRejected(err)))?
+        if let Some(secret) = route
+            .auth
+            .bearer()
+            .await
+            .map_err(|err| not_sent(PoolError::TurnRejected(err)))?
         {
-            let mut value =
-                HeaderValue::from_str(&format!("Bearer {}", secret.as_str())).map_err(|_| {
-                    not_sent(PoolError::TurnRejected(
-                        "api key is not a valid header value".into(),
-                    ))
-                })?;
+            let mut line = Zeroizing::new(String::with_capacity(secret.len() + 7));
+            line.push_str("Bearer ");
+            line.push_str(&secret);
+            drop(secret);
+            // hyper keeps its own copy of the header value, which cannot be zeroized.
+            let mut value = HeaderValue::from_str(&line).map_err(|_| {
+                not_sent(PoolError::TurnRejected(
+                    "api key is not a valid header value".into(),
+                ))
+            })?;
             value.set_sensitive(true);
             request.headers_mut().insert(AUTHORIZATION, value);
         }
@@ -349,15 +655,37 @@ impl LocalOpenAiV1 {
     }
 }
 
+impl LocalOpenAiV1 {
+    /// One unauthenticated `GET /v1/models`; an HTTP answer below 500 other than 429 proves the path, including a 401.
+    async fn probe_once(&self, models: &Uri, deadline: tokio::time::Instant) -> ProbeOutcome {
+        let Ok(request) = Request::builder()
+            .method(Method::GET)
+            .uri(models)
+            .body(Full::new(Bytes::new()))
+        else {
+            return ProbeOutcome::Unsupported;
+        };
+        match tokio::time::timeout_at(deadline, self.client.request(request)).await {
+            Ok(Ok(response))
+                if response.status().as_u16() < 500
+                    && response.status() != StatusCode::TOO_MANY_REQUESTS =>
+            {
+                ProbeOutcome::Reachable
+            }
+            _ => ProbeOutcome::Unreachable,
+        }
+    }
+}
+
 impl Observed for LocalOpenAiV1 {
     fn with_observer(self, observer: Arc<dyn TurnObserver>) -> Self {
         LocalOpenAiV1::with_observer(self, observer)
     }
 }
 
-fn classify_status(status: StatusCode, body: &str) -> PoolError {
-    let snippet: String = body.chars().take(300).collect();
-    let detail = format!("HTTP {status}: {snippet}");
+/// The status alone: the response body is provider-controlled and may reflect the bearer.
+fn classify_status(status: StatusCode) -> PoolError {
+    let detail = format!("HTTP {status}");
     if status.is_server_error()
         || matches!(
             status,
@@ -473,6 +801,74 @@ struct TurnStream {
     done: bool,
     usage: Option<StreamUsage>,
     error: Option<String>,
+    error_signal: Option<ProviderSignal>,
+}
+
+/// The only provider-error reasons local-v1 reports; fixed codes, so provider text never reaches evidence or logs.
+#[derive(Clone, Copy)]
+enum ErrorReason {
+    Credential,
+    UnknownModel,
+    RateLimited,
+    ServerError,
+}
+
+impl ErrorReason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Credential => "local-v1:credential-rejected",
+            Self::UnknownModel => "local-v1:unknown-model",
+            Self::RateLimited => "local-v1:rate-limited",
+            Self::ServerError => "local-v1:server-error",
+        }
+    }
+}
+
+/// Classifies an in-stream `error` object into a fixed reason and its status; the object's text is only matched, never copied.
+fn stream_error_reason(error: &Value) -> Option<(ErrorReason, u16)> {
+    let tag = format!(
+        "{} {}",
+        error["type"].as_str().unwrap_or_default(),
+        error["code"].as_str().unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| tag.contains(needle));
+    let status = [&error["status"], &error["code"]]
+        .into_iter()
+        .find_map(|value| value.as_u64())
+        .and_then(|status| u16::try_from(status).ok());
+    if matches!(status, Some(401 | 403)) || has(&["invalid_api_key", "authentication"]) {
+        Some((ErrorReason::Credential, status.unwrap_or(401)))
+    } else if has(&["model_not_found"]) {
+        Some((ErrorReason::UnknownModel, status.unwrap_or(404)))
+    } else if status == Some(429) || has(&["rate_limit", "insufficient_quota"]) {
+        Some((ErrorReason::RateLimited, 429))
+    } else if let Some(status) = status.filter(|status| (500..600).contains(status)) {
+        Some((ErrorReason::ServerError, status))
+    } else if has(&["server_error", "overloaded"]) {
+        Some((ErrorReason::ServerError, 500))
+    } else {
+        None
+    }
+}
+
+fn stream_error_signal(reason: ErrorReason, status: u16) -> ProviderSignal {
+    ProviderSignal {
+        http_status: Some(status),
+        credential_rejected: matches!(reason, ErrorReason::Credential),
+        unknown_model: matches!(reason, ErrorReason::UnknownModel),
+        reason_code: reason.code().to_owned(),
+        ..ProviderSignal::default()
+    }
+}
+
+/// A transport failure of an accepted stream: nothing the provider said, so only the network class applies.
+fn network_signal(reason: &str) -> ProviderSignal {
+    ProviderSignal {
+        network_failure: true,
+        reason_code: format!("local-v1:{reason}"),
+        ..ProviderSignal::default()
+    }
 }
 
 impl TurnStream {
@@ -483,15 +879,16 @@ impl TurnStream {
             return (None, false);
         }
         let Ok(chunk) = serde_json::from_str::<Value>(payload) else {
-            self.error = Some(format!("malformed stream chunk: {payload}"));
+            self.error = Some("malformed stream chunk".into());
             return (None, false);
         };
         if let Some(error) = chunk.get("error") {
-            self.error = Some(
-                error["message"]
-                    .as_str()
-                    .map_or_else(|| error.to_string(), str::to_owned),
-            );
+            let reason = stream_error_reason(error);
+            self.error_signal = reason.map(|(reason, status)| stream_error_signal(reason, status));
+            self.error = Some(match reason {
+                Some((reason, status)) => format!("provider error {status} ({})", reason.code()),
+                None => "provider stream error".into(),
+            });
             return (None, false);
         }
         if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
@@ -600,6 +997,7 @@ impl TurnTask {
         let mut stream = TurnStream::default();
         let mut tool_events = Vec::new();
         let mut outcome = TurnOutcome::Completed;
+        let mut signal = None;
         let mut response = self.response.take().expect("turn task runs once");
         let body = response.body_mut();
         'frames: loop {
@@ -615,11 +1013,13 @@ impl TurnTask {
                 Err(_) => {
                     outcome =
                         TurnOutcome::Failed(format!("stream stalled for {:?}", self.idle_timeout));
+                    signal = Some(network_signal("stream-stalled"));
                     break;
                 }
                 Ok(None) => break,
                 Ok(Some(Err(err))) => {
                     outcome = TurnOutcome::Failed(format!("stream read failed: {err}"));
+                    signal = Some(network_signal("stream-read-failed"));
                     break;
                 }
                 Ok(Some(Ok(frame))) => match frame.into_data() {
@@ -631,6 +1031,7 @@ impl TurnTask {
                 let (text, finishes) = stream.apply(&payload);
                 if let Some(error) = stream.error.take() {
                     outcome = TurnOutcome::Failed(error);
+                    signal = stream.error_signal.take();
                     break 'frames;
                 }
                 if let (Some(text), Some(observer)) = (text, &self.observer) {
@@ -662,8 +1063,9 @@ impl TurnTask {
         drop(response);
         if outcome == TurnOutcome::Completed && !stream.finished {
             outcome = TurnOutcome::Failed("stream ended before a finish reason".into());
+            signal = Some(network_signal("stream-truncated"));
         }
-        self.settle(stream, tool_events, outcome).await;
+        self.settle(stream, tool_events, outcome, signal).await;
     }
 
     async fn settle(
@@ -671,6 +1073,7 @@ impl TurnTask {
         stream: TurnStream,
         tool_events: Vec<ToolCallEvent>,
         outcome: TurnOutcome,
+        signal: Option<ProviderSignal>,
     ) {
         let usage = stream.usage;
         let (cumulative, elapsed) = {
@@ -710,8 +1113,9 @@ impl TurnTask {
                 ..CallUsage::default()
             };
             observer
-                .on_usage(
+                .on_attempt_usage(
                     agent_id,
+                    &self.attempt,
                     UsageSample {
                         context_tokens: usage.prompt + usage.completion,
                         cumulative_input_tokens: cumulative,
@@ -720,6 +1124,11 @@ impl TurnTask {
                         call: Some(call),
                     },
                 )
+                .await;
+        }
+        if let Some(signal) = signal {
+            observer
+                .on_provider_error(agent_id, &self.attempt, signal)
                 .await;
         }
         observer
@@ -745,6 +1154,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
             self.open_session(uuid::Uuid::now_v7().to_string(), key, spec, binding, false)
+                .await
         })
     }
 
@@ -757,6 +1167,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
             self.open_session(external_session_id.to_owned(), key, spec, binding, true)
+                .await
         })
     }
 
@@ -788,8 +1199,8 @@ impl RuntimeAdapter for LocalOpenAiV1 {
     ) -> Io<'a, Result<TurnAccepted, PoolError>> {
         Box::pin(async move {
             let attempt = &turn.attempt;
-            let uri = self.completions_uri()?;
             let session = self.session(&launch.external_session_id)?;
+            let route = self.route(&session.account_key)?;
             let mut state = session.state.lock().await;
             if let Some((_, accepted)) = state
                 .accepted
@@ -829,7 +1240,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             .map_err(|err| PoolError::Launch(format!("encoding request: {err}")))?;
 
             let mut in_flight = InFlightPost::new(&session, &attempt.intent_key);
-            let mut response = match self.post(&uri, body).await {
+            let response = match self.post(&route, body).await {
                 Ok(response) => response,
                 Err(PostFailure::NotSent(err)) => {
                     in_flight.disarm();
@@ -840,17 +1251,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             in_flight.disarm();
             drop(in_flight);
             if response.status() != StatusCode::OK {
-                let status = response.status();
-                let text = tokio::time::timeout(
-                    self.config.request_timeout,
-                    response.body_mut().collect(),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|collected| String::from_utf8_lossy(&collected.to_bytes()).into_owned())
-                .unwrap_or_default();
-                return Err(classify_status(status, &text));
+                return Err(classify_status(response.status()));
             }
 
             let accepted = TurnAccepted {
@@ -931,6 +1332,29 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             Ok(())
         })
     }
+
+    fn probe<'a>(&'a self, account_key: &'a str) -> Io<'a, ProbeOutcome> {
+        Box::pin(async move {
+            let deadline =
+                tokio::time::Instant::now() + self.config.request_timeout.min(PROBE_TIMEOUT);
+            let target = || {
+                self.route(account_key)
+                    .ok()
+                    .map(|route| (route.models, route.epoch))
+            };
+            for _ in 0..PROBE_ROUNDS {
+                let Some(before) = target() else {
+                    return ProbeOutcome::Unsupported;
+                };
+                let outcome = self.probe_once(&before.0, deadline).await;
+                // A route that moved (even A→B→A) while the probe ran makes its answer stale.
+                if target().is_some_and(|now| now == before) {
+                    return outcome;
+                }
+            }
+            ProbeOutcome::Unreachable
+        })
+    }
 }
 
 #[cfg(test)]
@@ -979,12 +1403,12 @@ mod tests {
         );
         assert!(stream.tool_call_events("t").is_err());
         stream.apply(r#"{"error":{"message":"overloaded"}}"#);
-        assert_eq!(stream.error.as_deref(), Some("overloaded"));
+        assert_eq!(stream.error.as_deref(), Some("provider stream error"));
     }
 
     #[test]
     fn status_classification_separates_transient_from_permanent() {
-        let class = |status| classify_status(status, "x");
+        let class = classify_status;
         assert!(matches!(
             class(StatusCode::TOO_MANY_REQUESTS),
             PoolError::Launch(_)

@@ -539,7 +539,7 @@ pub struct AkortDaemon {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) outbox_notify: Arc<Notify>,
-    /// Signalled each time the outbox worker parks with no retry pending, waiting only on `outbox_notify`.
+    /// Signalled each time the outbox worker blocks (parked or in backoff) with no `outbox_notify` wake pending.
     pub(crate) outbox_parked: Arc<Notify>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) active_outbox_workers: Arc<AtomicUsize>,

@@ -13,8 +13,8 @@ use akort_daemon::harness::adapters::opencode::{
 };
 use akort_daemon::harness::pool::{
     AdapterRegistry, CancelOutcome, LaunchSpec, PoolError, ReattachRefused, RuntimeAdapter,
-    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, ToolCallEvent, TurnAttempt,
-    TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
+    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
 };
 use akort_daemon::harness::{ProviderSignal, classify};
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
@@ -139,6 +139,8 @@ struct MockHost {
     auto_deliver: AtomicBool,
     /// A nonzero HTTP status makes prompt and interrupt fail with it.
     refuse_with: AtomicU16,
+    /// Replaces the 200 body of the session listing.
+    list_reply: Mutex<Option<Value>>,
     state: Mutex<HostState>,
     events: broadcast::Sender<String>,
     dead: watch::Sender<bool>,
@@ -292,6 +294,9 @@ async fn list_sessions(
 ) -> Response {
     if let Err(denied) = authorized(&host, &headers) {
         return denied;
+    }
+    if let Some(reply) = host.list_reply.lock().clone() {
+        return ok(reply);
     }
     let search = query.get("search").map(|s| s.to_lowercase());
     let data: Vec<Value> = host
@@ -637,6 +642,7 @@ impl ServeBackend for MockBackend {
                 alive: AtomicBool::new(true),
                 auto_deliver: AtomicBool::new(true),
                 refuse_with: AtomicU16::new(0),
+                list_reply: Mutex::new(None),
                 state: Mutex::default(),
                 events: broadcast::channel(1024).0,
                 dead: watch::channel(false).0,
@@ -1184,11 +1190,31 @@ async fn a_fresh_adapter_reattaches_and_refuses_mismatched_bindings() {
 
     let recorder = Arc::new(Recorder::default());
     let fresh = fixture.adapter(&recorder);
+    assert!(matches!(
+        fresh
+            .reattach(
+                &key("agent-a"),
+                &SessionBinding {
+                    session_bind_token: "bind:other".into(),
+                    ..binding.clone()
+                }
+            )
+            .await,
+        Err(ReattachRefused::Mismatch)
+    ));
+    assert!(matches!(
+        fresh
+            .reattach(
+                &key("agent-a"),
+                &SessionBinding {
+                    control_channel_uri: Some("http://127.0.0.1:1".into()),
+                    ..binding.clone()
+                }
+            )
+            .await,
+        Err(ReattachRefused::Mismatch)
+    ));
     for refused in [
-        SessionBinding {
-            session_bind_token: "bind:other".into(),
-            ..binding.clone()
-        },
         SessionBinding {
             session_gen: binding.session_gen + 1,
             ..binding.clone()
@@ -1245,6 +1271,147 @@ async fn a_fresh_adapter_reattaches_and_refuses_mismatched_bindings() {
     let after_terminate = fixture.adapter(&recorder);
     assert!(matches!(
         after_terminate.reattach(&key("agent-a"), &binding).await,
+        Err(ReattachRefused::Absent)
+    ));
+}
+
+#[tokio::test]
+async fn a_detached_terminate_is_not_running_only_on_the_hosts_proof() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (binding_a, la) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let (_, lb) = open(&adapter, &fixture, "agent-b", "ws-b").await;
+
+    let detached = fixture.adapter(&recorder);
+    assert_eq!(
+        detached.terminate(&la).await,
+        Ok(TerminateOutcome::NotRunning)
+    );
+    assert!(matches!(
+        fixture
+            .adapter(&recorder)
+            .reattach(&key("agent-a"), &binding_a)
+            .await,
+        Err(ReattachRefused::Absent)
+    ));
+    for instance in std::fs::read_dir(fixture.root.join("state"))
+        .unwrap()
+        .flatten()
+    {
+        let _ = std::fs::remove_file(instance.path().join("bindings.json"));
+    }
+    assert!(
+        matches!(
+            detached.terminate(&lb).await,
+            Err(PoolError::BindingMismatch(_))
+        ),
+        "a tagged session missing from the sidecar is never NotRunning"
+    );
+}
+
+#[tokio::test]
+async fn host_listings_never_prove_absence() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (binding, launch) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+    let unknown = SessionBinding {
+        session_bind_token: "bind:never".into(),
+        ..binding.clone()
+    };
+    for reply in [
+        json!({}),
+        json!({ "data": "sessions" }),
+        json!({ "data": [] }),
+    ] {
+        *host.list_reply.lock() = Some(reply.clone());
+        let fresh = fixture.adapter(&recorder);
+        for probe in [&binding, &unknown] {
+            assert_eq!(
+                fresh.reattach(&key("agent-a"), probe).await,
+                Err(ReattachRefused::Mismatch),
+                "{reply} {probe:?}"
+            );
+        }
+        assert!(
+            matches!(
+                fresh.terminate(&launch).await,
+                Err(PoolError::BindingMismatch(_))
+            ),
+            "{reply}"
+        );
+    }
+    *host.list_reply.lock() = None;
+    let fresh = fixture.adapter(&recorder);
+    assert!(fresh.reattach(&key("agent-a"), &binding).await.is_ok());
+}
+
+#[tokio::test]
+async fn an_attached_terminate_never_turns_a_host_listing_into_absence() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (binding, launch) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+    for reply in [
+        json!({ "data": [] }),
+        json!({}),
+        json!({ "data": "sessions" }),
+    ] {
+        let attached = fixture.adapter(&recorder);
+        attached.reattach(&key("agent-a"), &binding).await.unwrap();
+        *host.list_reply.lock() = Some(reply.clone());
+        assert!(attached.terminate(&launch).await.is_err(), "{reply}");
+        *host.list_reply.lock() = None;
+        assert!(
+            fixture
+                .adapter(&recorder)
+                .reattach(&key("agent-a"), &binding)
+                .await
+                .is_ok(),
+            "{reply}"
+        );
+    }
+    *host.list_reply.lock() = Some(json!({ "data": [] }));
+    assert!(matches!(
+        adapter.terminate(&launch).await,
+        Err(PoolError::BindingMismatch(_))
+    ));
+    *host.list_reply.lock() = None;
+    assert!(
+        fixture
+            .adapter(&recorder)
+            .reattach(&key("agent-a"), &binding)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_tagged_session_missing_from_the_sidecar_is_never_absent() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (binding, launch) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    for instance in std::fs::read_dir(fixture.root.join("state"))
+        .unwrap()
+        .flatten()
+    {
+        let _ = std::fs::remove_file(instance.path().join("bindings.json"));
+    }
+
+    assert!(
+        matches!(
+            adapter.terminate(&launch).await,
+            Err(PoolError::BindingMismatch(_))
+        ),
+        "an empty sidecar on the cached host proves nothing"
+    );
+    let fresh = fixture.adapter(&recorder);
+    assert!(matches!(
+        fresh.reattach(&key("agent-a"), &binding).await,
         Err(ReattachRefused::Mismatch)
     ));
 }
