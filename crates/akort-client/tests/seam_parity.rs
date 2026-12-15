@@ -5864,7 +5864,6 @@ async fn shadow_plan_verify_lane_result_id_is_a_fresh_uuid_v7_attempt() {
 }
 
 #[tokio::test]
-#[ignore = "needs Track C merge: the pre-C daemon returns <lane>@<head> as the attempt id"]
 async fn daemon_plan_verify_lane_result_id_is_a_fresh_uuid_v7_attempt() {
     uuid_v7_attempts(Kind::Grpc).await;
 }
@@ -5878,7 +5877,6 @@ async fn shadow_plan_verify_lane_rejects_non_full_lowercase_sha_pairs() {
 }
 
 #[tokio::test]
-#[ignore = "needs Track C merge: the pre-C daemon accepts any non-empty head"]
 async fn daemon_plan_verify_lane_rejects_non_full_lowercase_sha_pairs() {
     assert_eq!(
         non_full_sha_issues(Kind::Grpc).await,

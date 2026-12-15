@@ -670,7 +670,6 @@ async fn lane_gate_and_mark_done_both_report_open_scope_criteria() {
 }
 
 #[tokio::test]
-#[ignore = "needs track E: telemetry::record_rejected_guardrail is a stub"]
 async fn rejected_mark_done_leaves_an_untriaged_guardrail_row() {
     let dir = TestDir::new("gates-guardrail");
     let daemon = open_seeded(&dir, clock());

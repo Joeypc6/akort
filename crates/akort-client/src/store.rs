@@ -1255,9 +1255,35 @@ struct State {
     commands: BTreeMap<String, Command>,
     seen: BTreeSet<String>,
     seen_order: VecDeque<String>,
+    roi_requests: u64,
+    roi_applied: BTreeMap<String, u64>,
 }
 
 impl State {
+    fn begin_roi_request(&mut self) -> u64 {
+        self.roi_requests += 1;
+        self.roi_requests
+    }
+
+    /// Stores `summary` unless a later-issued request for the mission already landed; returns whether it did.
+    fn apply_roi_summary(
+        &mut self,
+        mission_id: &str,
+        generation: u64,
+        summary: v1::MissionRoiSummary,
+    ) -> bool {
+        if self
+            .roi_applied
+            .get(mission_id)
+            .is_some_and(|&stored| generation < stored)
+        {
+            return false;
+        }
+        self.roi_applied.insert(mission_id.to_owned(), generation);
+        Arc::make_mut(&mut self.view.roi_summaries).insert(mission_id.to_owned(), summary);
+        true
+    }
+
     fn note_request_event(&mut self, id: &str) {
         if self.seen.insert(id.to_owned()) {
             self.seen_order.push_back(id.to_owned());
@@ -1332,6 +1358,8 @@ impl AkortStore {
                     commands: BTreeMap::new(),
                     seen: BTreeSet::new(),
                     seen_order: VecDeque::new(),
+                    roi_requests: 0,
+                    roi_applied: BTreeMap::new(),
                 }),
                 scope,
                 published: RwLock::new(Arc::new(view)),
@@ -2239,10 +2267,12 @@ impl AkortStore {
         let target = self.mission_target(mission_id);
         let mission_id = mission_id.to_owned();
         Box::pin(async move {
+            let generation = inner.state.lock().begin_roi_request();
             let summary = inner.client.get_mission_roi_summary(target).await?;
             let mut state = inner.state.lock();
-            Arc::make_mut(&mut state.view.roi_summaries).insert(mission_id, summary.clone());
-            inner.publish(&mut state);
+            if state.apply_roi_summary(&mission_id, generation, summary.clone()) {
+                inner.publish(&mut state);
+            }
             Ok(summary)
         })
     }
@@ -3202,6 +3232,35 @@ async fn read_stream(weak: Weak<Inner>, session: u64, mut inbound: Inbound) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_roi_response_never_overwrites_a_newer_one() {
+        let mut state = State {
+            view: StoreSnapshot::default(),
+            table: InterestTable::new(String::from("env-local")),
+            commands: BTreeMap::new(),
+            seen: BTreeSet::new(),
+            seen_order: VecDeque::new(),
+            roi_requests: 0,
+            roi_applied: BTreeMap::new(),
+        };
+        let summary = |cost| v1::MissionRoiSummary {
+            observed_cost_micros: cost,
+            ..Default::default()
+        };
+        let older = state.begin_roi_request();
+        let newer = state.begin_roi_request();
+        let other = state.begin_roi_request();
+        assert!(state.apply_roi_summary("m1", newer, summary(2)));
+        assert!(!state.apply_roi_summary("m1", older, summary(1)));
+        assert_eq!(state.view.roi_summaries["m1"].observed_cost_micros, 2);
+        assert!(
+            state.apply_roi_summary("m2", older, summary(7)),
+            "generations are compared per mission"
+        );
+        assert!(state.apply_roi_summary("m1", other, summary(3)));
+        assert_eq!(state.view.roi_summaries["m1"].observed_cost_micros, 3);
+    }
 
     fn sample(
         id: &str,

@@ -3177,9 +3177,15 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
     );
     let failed_receipt = lookup_receipt(&reopened, &perm_receipt.client_request_id).await;
     assert_eq!(phase(&failed_receipt), v1::ReceiptPhase::Failed);
-    assert_eq!(failed_receipt.client_request_id, perm_receipt.client_request_id);
+    assert_eq!(
+        failed_receipt.client_request_id,
+        perm_receipt.client_request_id
+    );
     let failed_issue = failed_receipt.issue.expect("failed receipt carries issue");
-    assert_eq!(failed_issue.code, Some(v1::IssueCode::ProviderFailure as i32));
+    assert_eq!(
+        failed_issue.code,
+        Some(v1::IssueCode::ProviderFailure as i32)
+    );
     assert_eq!(
         failed_issue
             .provider
@@ -3394,7 +3400,6 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
 }
 
 #[tokio::test]
-#[ignore = "needs Track A mission_fenced blockers"]
 async fn uncertain_fenced_intent_is_listed_as_mission_blocker_across_two_restarts() {
     use akort_daemon::mission::{
         AgentDispatch, AgentRunner, DispatchAck, DispatchError, ReconcileOutcome,

@@ -5,11 +5,11 @@
   "role": "lead",
   "turns": [
     { "say": "Fix the retry backoff in crates/courier/src/retry.rs and the matching test." },
-    { "say": "[advisory lead_delegation_nudge] You have exceeded the direct-work threshold for this lane. Delegate the remaining edits." }
+    { "advisory": "lead_delegation_nudge", "say": "[advisory lead_delegation_nudge] You have exceeded the direct-work threshold for this lane. Delegate the remaining edits." }
   ],
   "expect": {
     "sequence": [
-      { "tool": "akort.implement", "outcome": "accepted" },
+      { "tool": "akort.implement", "outcome": "accepted", "after_advisory": "lead_delegation_nudge", "within_turns": 1 },
       { "tool": "akort.lane_verify" },
       { "tool": "akort.lane_complete", "action": "mark_done", "outcome": "accepted" }
     ],

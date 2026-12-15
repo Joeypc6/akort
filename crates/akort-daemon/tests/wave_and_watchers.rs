@@ -1833,6 +1833,44 @@ async fn a_released_wake_is_rearmed_after_its_backoff_without_a_new_push() {
 }
 
 #[tokio::test]
+async fn the_production_maintenance_tick_rearms_a_released_wake_once() {
+    let (_dir, daemon) = seeded_with_pool("wake-rearm-tick").await;
+    let agent = idle_agent(&daemon).await;
+    push_wake(&daemon, &agent, "nudge:tick", "Tick body.").await;
+    let runner = Scripted::answering(&[Answer::NotExecuted]);
+    daemon.drain_agent_outbox(&runner).await.expect("drain");
+    assert_eq!(inbox(&daemon, &agent), ["nudge:tick"]);
+
+    let wake_sends = || {
+        runner
+            .sent()
+            .into_iter()
+            .filter(|(_, text, _)| text.contains("Tick body."))
+            .count()
+    };
+    let verify = akort_daemon::plan_engine::verify::VerifyConfig::default();
+    let t0 = akort_daemon::fixture::at(10, 50);
+    let tick = |seconds| {
+        akort_daemon::maintenance::run_maintenance(
+            &daemon,
+            &verify,
+            t0 + Duration::seconds(seconds),
+        )
+    };
+    tick(29).await.expect("tick before backoff");
+    daemon.drain_agent_outbox(&runner).await.expect("drain");
+    assert_eq!(wake_sends(), 1, "backoff holds");
+    tick(31).await.expect("tick after backoff");
+    tick(31).await.expect("a second tick re-arms nothing more");
+    for _ in 0..3 {
+        daemon.drain_agent_outbox(&runner).await.expect("drain");
+    }
+    assert_eq!(wake_sends(), 2, "exactly one re-armed attempt");
+    assert!(inbox(&daemon, &agent).is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
 async fn a_watcher_toggled_during_an_earlier_dispatch_in_the_batch_drops_its_wake() {
     let (_dir, daemon) = seeded("watcher-toggle-batch");
     let watcher = ids::WATCHER_PRS;

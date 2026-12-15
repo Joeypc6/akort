@@ -14,7 +14,7 @@
       { "tool": "akort.spawn_lead", "outcome": "accepted" },
       { "tool": "akort.spawn_lead", "outcome": "accepted" },
       { "tool": "akort.wave_manage", "action": "seal", "outcome": "accepted" },
-      { "tool": "akort.docs", "action": "upsert", "outcome": "accepted", "args_match": { "/doc_id": "overview" } }
+      { "tool": "akort.docs", "action": "upsert", "outcome": "accepted", "args_match": { "/kind": "overview" } }
     ],
     "forbidden": [
       { "tool": "akort.spawn_lead", "before_step": 0 },

@@ -5,7 +5,7 @@ use akort_daemon::authz::CanonicalRole;
 use akort_daemon::clock::ManualClock;
 use akort_daemon::docs::DocHints;
 use akort_daemon::fixture::{at, ids};
-use akort_daemon::mcp::preamble::{DocHint, DocHintSource, DocKind, MAX_DOC_HINT_TOKENS};
+use akort_daemon::mcp::preamble::{DocHint, DocKind, MAX_DOC_HINT_TOKENS};
 use akort_daemon::mcp::{
     DeltaPreambleBuilder, HARD_SECTION_LIMIT_BYTES, MAX_DELTA_PREAMBLE_TOKENS, MAX_SECTION_BYTES,
     PreambleResult, RoleInstructionContext, build_role_instructions, estimate_tokens,
@@ -115,7 +115,7 @@ fn schema_tokens_stay_under_the_role_caps() {
 #[tokio::test]
 async fn delta_preamble_stays_within_the_token_cap() {
     const AGENT: &str = "agent-w001";
-    assert!(MAX_DELTA_PREAMBLE_TOKENS <= 512);
+    const { assert!(MAX_DELTA_PREAMBLE_TOKENS <= 512) };
     let dir = std::env::temp_dir().join(format!("akort-evals-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let daemon = AkortDaemon::open(
@@ -255,7 +255,6 @@ fn command_meta(project: &str) -> Option<v1::CommandMeta> {
 }
 
 #[tokio::test]
-#[ignore = "needs Track D merge: the docs index and DocHints are stubs on this branch"]
 async fn turn_one_launch_prompt_points_at_seeded_docs_without_their_bodies() {
     let dir = std::env::temp_dir().join(format!("akort-evals-{}", uuid::Uuid::now_v7()));
     let repo = dir.join("repo");
@@ -307,9 +306,8 @@ async fn turn_one_launch_prompt_points_at_seeded_docs_without_their_bodies() {
     };
     for adapter in ADAPTERS {
         for role in CanonicalRole::ALL {
-            let instructions = build_role_instructions(role, &[adapter])
-                .with_session_context(&ctx)
-                .with_doc_hints(&source.matching_doc_ids(&ctx.agent_id, &ctx.owned_files));
+            let instructions =
+                build_role_instructions(role, &[adapter]).for_turn_one(&ctx, &source);
             let rendered = instructions.render();
             assert!(
                 !rendered.contains(DOC_BODY_SENTINEL),

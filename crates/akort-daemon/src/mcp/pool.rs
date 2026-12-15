@@ -2497,6 +2497,7 @@ impl ExternalMcpPool {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_tool_with_spec_in_session(
         &self,
         daemon: &Arc<AkortDaemon>,

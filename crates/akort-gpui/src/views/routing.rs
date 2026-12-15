@@ -4462,8 +4462,6 @@ struct UsageBreakdown {
     cache_write_1h: u64,
     uncached: u64,
     output: u64,
-    paired_calls: u64,
-    paired_cost_micros: u64,
 }
 
 impl UsageBreakdown {
@@ -4528,10 +4526,6 @@ fn mission_usage_breakdown(snapshot: &StoreSnapshot, mission_id: &str) -> UsageB
             .saturating_add(sample.cache_write_1h_tokens);
         out.uncached = out.uncached.saturating_add(sample.input_tokens);
         out.output = out.output.saturating_add(sample.output_tokens);
-        if let (Some(cost), Some(_)) = (sample.cost_micros, sample.root_model_cost_micros) {
-            out.paired_calls += 1;
-            out.paired_cost_micros = out.paired_cost_micros.saturating_add(cost);
-        }
     }
     out
 }
@@ -4556,6 +4550,11 @@ fn roi_fingerprint(snapshot: &StoreSnapshot, mission_id: &str) -> RoiFingerprint
         .map_or(0, |m| ref_revision(&m.r#ref))
         .hash(&mut h);
     snapshot.usage_samples.len().hash(&mut h);
+    snapshot
+        .usage_samples
+        .values()
+        .fold(0u64, |acc, u| acc.wrapping_add(ref_revision(&u.r#ref)))
+        .hash(&mut h);
     snapshot.usage_pages_complete.hash(&mut h);
     snapshot.findings.len().hash(&mut h);
     snapshot.receipts.len().hash(&mut h);
@@ -4563,7 +4562,7 @@ fn roi_fingerprint(snapshot: &StoreSnapshot, mission_id: &str) -> RoiFingerprint
     snapshot
         .plan_nodes
         .values()
-        .fold(0u64, |acc, n| acc.wrapping_add(n.review_count.into()))
+        .fold(0u64, |acc, n| acc.wrapping_add(n.review_count))
         .hash(&mut h);
     snapshot
         .prs
@@ -4712,16 +4711,14 @@ fn roi_cards(
         },
     };
 
-    let savings = match summary.filter(|s| s.routing_savings_micros != 0 || usage.paired_calls > 0)
-    {
+    let savings = match summary.filter(|s| s.routing_savings_micros != 0) {
         Some(s) => {
             let delta = s.routing_savings_micros.unsigned_abs();
-            // Root-model cost of the calls priced on both models only, as in the ROI study.
-            let paired_root_cost =
-                i128::from(usage.paired_cost_micros) + i128::from(s.routing_savings_micros);
-            let pct = u64::try_from(paired_root_cost)
+            let root_cost =
+                i128::from(s.observed_cost_micros) + i128::from(s.routing_savings_micros);
+            let pct = u64::try_from(root_cost)
                 .ok()
-                .filter(|r| usage.paired_calls > 0 && !partial && *r > 0)
+                .filter(|r| *r > 0)
                 .map(|r| format!(" ({})", format_pct(delta, r)))
                 .unwrap_or_default();
             let verb = if s.routing_savings_micros < 0 {
@@ -4779,7 +4776,7 @@ fn roi_cards(
                 _ => format!("Est. vs 1-thread (367k): {ROI_NO_DATA}"),
             };
             let fix_p50 = format!(
-                "Repo fix P50: {} (n={})",
+                "Mission fix P50: {} (n={})",
                 s.repo_median_fix_round_micros
                     .map_or_else(|| ROI_NO_DATA.to_owned(), format_cost_micros),
                 s.repo_fix_round_sample_count
@@ -4884,7 +4881,7 @@ fn roi_drawer(summary: Option<&v1::MissionRoiSummary>) -> RoiDrawer {
         None => {
             for label in [
                 "Spec pre-code catches",
-                "Repo fix-round median",
+                "Mission fix-round median",
                 "Warm delta-review savings",
                 "File-lock collisions prevented",
             ] {
@@ -4901,7 +4898,7 @@ fn roi_drawer(summary: Option<&v1::MissionRoiSummary>) -> RoiDrawer {
                 ),
             ));
             guardrails.push((
-                "Repo fix-round median".to_owned(),
+                "Mission fix-round median".to_owned(),
                 format!(
                     "{} (n={})",
                     s.repo_median_fix_round_micros
@@ -6515,8 +6512,6 @@ mod tests {
             cache_write_1h: 1_000_000,
             uncached: 3_100_000,
             output: 1_900_000,
-            paired_calls: 40,
-            paired_cost_micros: 56_000_000,
         }
     }
 
@@ -6544,7 +6539,7 @@ mod tests {
             [
                 "22 compactions avoided (est.)",
                 "Est. vs 1-thread (367k): +33%",
-                "Repo fix P50: $3.51 (n=7)",
+                "Mission fix P50: $3.51 (n=7)",
             ]
         );
     }
@@ -6569,15 +6564,7 @@ mod tests {
         single_model.context_counterfactual_mid_micros = 0;
         single_model.context_counterfactual_high_micros = 0;
         single_model.compactions_avoided_200k = 0;
-        let cards = roi_cards(
-            Some(&single_model),
-            &UsageBreakdown {
-                paired_calls: 0,
-                paired_cost_micros: 0,
-                ..populated_usage()
-            },
-            false,
-        );
+        let cards = roi_cards(Some(&single_model), &populated_usage(), false);
         assert_eq!(cards[1].value, "$56.45");
         assert_eq!(cards[2].value, "—");
         assert_eq!(
@@ -6585,7 +6572,7 @@ mod tests {
             [
                 "Compactions avoided: —",
                 "Est. vs 1-thread (367k): —",
-                "Repo fix P50: $3.51 (n=7)",
+                "Mission fix P50: $3.51 (n=7)",
             ]
         );
         let drawer = roi_drawer(Some(&single_model));
@@ -6601,48 +6588,29 @@ mod tests {
     }
 
     #[test]
-    fn routing_savings_percent_divides_by_paired_root_cost_only() {
-        let mut usage = populated_usage();
-        usage.paired_cost_micros = 22_170_000;
-        // $17.83 saved on calls that would have cost $40.00 on the root model; the other $34.28 of spend is unpaired.
+    fn routing_savings_percent_divides_by_the_summary_root_cost() {
+        // $17.83 saved against $56.45 observed: the same calls on the root model would cost $74.28.
         assert_eq!(
-            savings_value(&populated_roi(), &usage, false),
-            "$17.83 saved (45%)"
+            savings_value(&populated_roi(), &populated_usage(), false),
+            "$17.83 saved (24%)"
         );
         let mut costlier = populated_roi();
+        costlier.observed_cost_micros = 25_000_000;
         costlier.routing_savings_micros = -5_000_000;
-        usage.paired_cost_micros = 25_000_000;
-        assert_eq!(savings_value(&costlier, &usage, false), "$5.00 more (25%)");
-    }
-
-    #[test]
-    fn routing_savings_renders_a_genuine_zero_delta_but_dashes_missing_pairs() {
-        let mut summary = populated_roi();
-        summary.routing_savings_micros = 0;
-        let paired = UsageBreakdown {
-            paired_calls: 3,
-            paired_cost_micros: 5_000_000,
-            ..populated_usage()
-        };
-        assert_eq!(savings_value(&summary, &paired, false), "$0.00 saved (0%)");
-        let unpaired = UsageBreakdown {
-            paired_calls: 0,
-            paired_cost_micros: 0,
-            ..paired
-        };
-        assert_eq!(savings_value(&summary, &unpaired, false), "—");
         assert_eq!(
-            savings_value(&populated_roi(), &unpaired, false),
-            "$17.83 saved",
-            "a delta without client-side paired spend has no honest denominator"
+            savings_value(&costlier, &populated_usage(), false),
+            "$5.00 more (25%)"
         );
+        let mut zero = populated_roi();
+        zero.routing_savings_micros = 0;
+        assert_eq!(savings_value(&zero, &populated_usage(), false), "—");
     }
 
     #[test]
-    fn routing_savings_percent_is_withheld_while_usage_pages_are_partial() {
+    fn routing_savings_percent_ignores_client_usage_paging() {
         assert_eq!(
-            savings_value(&populated_roi(), &populated_usage(), true),
-            "$17.83 saved"
+            savings_value(&populated_roi(), &UsageBreakdown::default(), true),
+            savings_value(&populated_roi(), &populated_usage(), false),
         );
     }
 
@@ -6721,6 +6689,23 @@ mod tests {
             });
         }));
         assert!(moved(&|s| s.usage_pages_complete = true));
+        let usage_at = |revision| v1::UsageSample {
+            r#ref: Some(v1::Ref {
+                revision,
+                ..Default::default()
+            }),
+            agent_id: "a1".to_owned(),
+            ..Default::default()
+        };
+        let mut with_usage = base.clone();
+        Arc::make_mut(&mut with_usage.usage_samples).insert("u0".to_owned(), usage_at(1));
+        let mut edited = with_usage.clone();
+        Arc::make_mut(&mut edited.usage_samples).insert("u0".to_owned(), usage_at(2));
+        assert_ne!(
+            roi_fingerprint(&with_usage, "m1"),
+            roi_fingerprint(&edited, "m1"),
+            "a same-count usage edit must move the fingerprint"
+        );
         assert!(!moved(&|s| {
             s.revision += 5;
             Arc::make_mut(&mut s.transcript).insert("t1".to_owned(), v1::TranscriptItem::default());
@@ -6927,8 +6912,6 @@ mod tests {
                 cache_write_1h: 3,
                 uncached: 10,
                 output: 5,
-                paired_calls: 0,
-                paired_cost_micros: 0,
             }
         );
         assert_eq!(

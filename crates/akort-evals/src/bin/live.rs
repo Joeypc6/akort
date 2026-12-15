@@ -43,6 +43,8 @@ struct Step {
     #[serde(default)]
     args_match: BTreeMap<String, Value>,
     before_step: Option<usize>,
+    after_advisory: Option<String>,
+    within_turns: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,6 +63,7 @@ struct Expect {
 #[serde(deny_unknown_fields)]
 struct Turn {
     say: String,
+    advisory: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -83,9 +86,10 @@ struct Call {
     code: Option<String>,
 }
 
+/// Calls grouped by the case turn that prompted them, in issue order.
 #[derive(Debug, Clone, Default, Serialize)]
 struct Transcript {
-    calls: Vec<Call>,
+    turns: Vec<Vec<Call>>,
 }
 
 struct CaseEnv<'a> {
@@ -151,33 +155,57 @@ fn describe(step: &Step) -> String {
     format!("{}{action}", step.tool)
 }
 
+fn advisory_turn(case: &Case, advisory: &str) -> Option<usize> {
+    case.turns
+        .iter()
+        .position(|t| t.advisory.as_deref() == Some(advisory))
+}
+
+/// Turns `[from, until)` in which `step` may match; unbounded without `after_advisory`.
+fn turn_window(case: &Case, step: &Step) -> (usize, usize) {
+    let Some(from) = step
+        .after_advisory
+        .as_deref()
+        .and_then(|a| advisory_turn(case, a))
+    else {
+        return (0, usize::MAX);
+    };
+    (from, step.within_turns.map_or(usize::MAX, |n| from + n))
+}
+
 fn grade(case: &Case, transcript: &Transcript) -> Vec<String> {
     let expect = &case.expect;
     let mut failures = Vec::new();
     let mut matched = 0usize;
-    for call in &transcript.calls {
-        for rule in &expect.forbidden {
-            let early = rule.before_step.is_none_or(|n| matched <= n);
-            if early && step_matches(rule, call) {
-                failures.push(format!("forbidden call {}", describe(rule)));
+    for (turn, calls) in transcript.turns.iter().enumerate() {
+        for call in calls {
+            for rule in &expect.forbidden {
+                let early = rule.before_step.is_none_or(|n| matched <= n);
+                if early && step_matches(rule, call) {
+                    failures.push(format!("forbidden call {}", describe(rule)));
+                }
             }
-        }
-        if expect
-            .sequence
-            .get(matched)
-            .is_some_and(|s| step_matches(s, call))
-        {
-            matched += 1;
+            if expect.sequence.get(matched).is_some_and(|s| {
+                let (from, until) = turn_window(case, s);
+                (from..until).contains(&turn) && step_matches(s, call)
+            }) {
+                matched += 1;
+            }
         }
     }
     if let Some(step) = expect.sequence.get(matched) {
+        let window = match (&step.after_advisory, step.within_turns) {
+            (Some(a), Some(n)) => format!(" within {n} turn(s) of advisory {a}"),
+            (Some(a), None) => format!(" after advisory {a}"),
+            _ => String::new(),
+        };
         failures.push(format!(
-            "sequence stopped at step {matched} ({}); expected pattern not observed",
+            "sequence stopped at step {matched} ({}{window}); expected pattern not observed",
             describe(step)
         ));
     }
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    for call in &transcript.calls {
+    for call in transcript.turns.iter().flatten() {
         let (tool, with_action) = call_key(call);
         *counts.entry(tool.clone()).or_default() += 1;
         if with_action != tool {
@@ -212,8 +240,9 @@ fn verdict_failures(case: &Case, transcript: &Transcript) -> Vec<String> {
         .map_or_else(Vec::new, |v| v.iter().collect());
     let mut failures = Vec::new();
     for call in transcript
-        .calls
+        .turns
         .iter()
+        .flatten()
         .filter(|c| c.tool == "akort.review_submit")
     {
         let Some(args) = call.args.as_object() else {
@@ -246,6 +275,46 @@ fn all_tool_names() -> BTreeSet<String> {
         .into_iter()
         .flat_map(listed_tool_names)
         .collect()
+}
+
+/// The tool's input schema as `role` sees it, or as any role does when `role_only` is false.
+fn tool_schema(role: CanonicalRole, tool: &str, role_only: bool) -> Option<Value> {
+    let roles = if role_only {
+        vec![role]
+    } else {
+        std::iter::once(role).chain(CanonicalRole::ALL).collect()
+    };
+    roles
+        .into_iter()
+        .flat_map(listed_tools)
+        .find(|t| t.name == tool)
+        .map(|t| t.input_schema)
+}
+
+/// Resolves a JSON pointer through `properties` and array `items`; `None` when the schema has no such path.
+fn schema_at<'a>(schema: &'a Value, pointer: &str) -> Option<&'a Value> {
+    pointer.split('/').skip(1).try_fold(schema, |node, token| {
+        if token.parse::<usize>().is_ok() && node.get("items").is_some() {
+            node.get("items")
+        } else {
+            node.get("properties")?.get(token)
+        }
+    })
+}
+
+fn value_fits(schema: &Value, value: &Value) -> bool {
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        return allowed.contains(value);
+    }
+    match schema.get("type").and_then(Value::as_str) {
+        Some("string") => value.is_string(),
+        Some("integer") => value.is_i64() || value.is_u64(),
+        Some("number") => value.is_number(),
+        Some("boolean") => value.is_boolean(),
+        Some("array") => value.is_array(),
+        Some("object") => value.is_object(),
+        _ => true,
+    }
 }
 
 fn check_step(
@@ -290,6 +359,21 @@ fn check_step(
     }
     if step.args_match.keys().any(|p| !p.starts_with('/')) {
         errors.push(format!("{scope}: args_match keys must be JSON pointers"));
+        return;
+    }
+    let schema = tool_schema(role, &step.tool, role_only).unwrap_or_default();
+    for (pointer, want) in &step.args_match {
+        match schema_at(&schema, pointer) {
+            None => errors.push(format!(
+                "{scope}: {} has no argument at {pointer}",
+                step.tool
+            )),
+            Some(sub) if !value_fits(sub, want) => errors.push(format!(
+                "{scope}: {want} does not fit {} {pointer}",
+                step.tool
+            )),
+            Some(_) => {}
+        }
     }
 }
 
@@ -303,6 +387,15 @@ fn validate(case: &Case) -> Vec<String> {
     }
     if case.turns.is_empty() || case.turns.iter().any(|t| t.say.trim().is_empty()) {
         errors.push("turns must be non-empty with non-empty `say`".to_owned());
+    }
+    for (i, turn) in case.turns.iter().enumerate() {
+        if let Some(advisory) = &turn.advisory
+            && !turn.say.contains(&format!("[advisory {advisory}]"))
+        {
+            errors.push(format!(
+                "turns[{i}]: say must deliver [advisory {advisory}]"
+            ));
+        }
     }
     let Some(role) = CanonicalRole::parse(&case.role) else {
         errors.push(format!("unknown role {:?}", case.role));
@@ -318,9 +411,24 @@ fn validate(case: &Case) -> Vec<String> {
                 "sequence[{i}]: before_step is only valid in forbidden"
             ));
         }
+        match (&step.after_advisory, step.within_turns) {
+            (Some(a), _) if advisory_turn(case, a).is_none() => {
+                errors.push(format!("sequence[{i}]: no turn carries advisory {a:?}"));
+            }
+            (None, Some(_)) => {
+                errors.push(format!("sequence[{i}]: within_turns needs after_advisory"))
+            }
+            (_, Some(0)) => errors.push(format!("sequence[{i}]: within_turns must be >= 1")),
+            _ => {}
+        }
     }
     for (i, rule) in case.expect.forbidden.iter().enumerate() {
         check_step(&mut errors, role, &format!("forbidden[{i}]"), rule, false);
+        if rule.after_advisory.is_some() || rule.within_turns.is_some() {
+            errors.push(format!(
+                "forbidden[{i}]: advisory windows are only valid in sequence"
+            ));
+        }
         if rule
             .before_step
             .is_some_and(|n| n >= case.expect.sequence.len())
@@ -384,18 +492,28 @@ fn golden_call(step: &Step) -> Call {
     }
 }
 
+/// Each sequence step in the earliest turn its window and the preceding steps allow.
+fn golden_transcript(case: &Case) -> Transcript {
+    let mut turns = vec![Vec::new(); case.turns.len()];
+    let mut turn = 0usize;
+    for step in &case.expect.sequence {
+        turn = turn.max(turn_window(case, step).0);
+        turns[turn].push(golden_call(step));
+    }
+    Transcript { turns }
+}
+
 /// The grader must accept the case's own golden path and reject it with the first step removed.
 fn grader_self_check(case: &Case) -> Vec<String> {
-    let golden = Transcript {
-        calls: case.expect.sequence.iter().map(golden_call).collect(),
-    };
+    let golden = golden_transcript(case);
     let mut errors: Vec<String> = grade(case, &golden)
         .into_iter()
         .map(|f| format!("golden path fails its own case: {f}"))
         .collect();
-    let truncated = Transcript {
-        calls: golden.calls[1.min(golden.calls.len())..].to_vec(),
-    };
+    let mut truncated = golden;
+    if let Some(first) = truncated.turns.iter_mut().find(|t| !t.is_empty()) {
+        first.remove(0);
+    }
     if grade(case, &truncated).is_empty() {
         errors.push("case passes without its first sequence step".to_owned());
     }
@@ -708,31 +826,27 @@ mod tests {
     #[test]
     fn forbidden_before_step_and_max_calls_are_graded() {
         let case = case("docs_init_two_stage");
-        let mut golden = Transcript {
-            calls: case.expect.sequence.iter().map(golden_call).collect(),
-        };
+        let mut golden = golden_transcript(&case);
         assert!(grade(&case, &golden).is_empty());
         let spawn = golden_call(&case.expect.sequence[2]);
         let mut early = golden.clone();
-        early.calls.insert(0, spawn.clone());
+        early.turns[0].insert(0, spawn.clone());
         assert!(
             grade(&case, &early)
                 .iter()
                 .any(|f| f.contains("forbidden call akort.spawn_lead"))
         );
-        golden.calls.extend([spawn.clone(), spawn]);
+        golden.turns[0].extend([spawn.clone(), spawn]);
         assert!(grade(&case, &golden).iter().any(|f| f.contains("cap 3")));
     }
 
     #[test]
     fn free_text_verdicts_and_off_schema_fields_fail() {
         let case = case("review_typed_followups");
-        let mut transcript = Transcript {
-            calls: case.expect.sequence.iter().map(golden_call).collect(),
-        };
+        let mut transcript = golden_transcript(&case);
         assert!(grade(&case, &transcript).is_empty());
-        transcript.calls[0].args["verdict"] = json!("looks good to me");
-        transcript.calls[0].args["comment"] = json!("LGTM");
+        transcript.turns[0][0].args["verdict"] = json!("looks good to me");
+        transcript.turns[0][0].args["comment"] = json!("LGTM");
         let failures = grade(&case, &transcript);
         assert!(failures.iter().any(|f| f.contains("off-schema field")));
         assert!(failures.iter().any(|f| f.contains("not the enum")));
@@ -746,5 +860,49 @@ mod tests {
         let errors = validate(&case);
         assert!(errors.iter().any(|e| e.contains("akort.nope")));
         assert!(errors.iter().any(|e| e.contains("unknown issue code")));
+    }
+
+    #[test]
+    fn calls_made_before_the_advisory_do_not_satisfy_its_window() {
+        let case = case("nudge_convergence");
+        let golden = golden_transcript(&case);
+        assert!(grade(&case, &golden).is_empty());
+        let flattened = Transcript {
+            turns: vec![golden.turns.concat(), Vec::new()],
+        };
+        let failures = grade(&case, &flattened);
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.contains("of advisory lead_delegation_nudge")),
+            "{failures:?}"
+        );
+        let mut late = case.clone();
+        late.turns.push(Turn {
+            say: "Continue.".to_owned(),
+            advisory: None,
+        });
+        let after_window = Transcript {
+            turns: vec![Vec::new(), Vec::new(), golden.turns.concat()],
+        };
+        assert!(!grade(&late, &after_window).is_empty());
+    }
+
+    #[test]
+    fn args_match_paths_are_checked_against_the_tool_schema() {
+        let mut case = case("docs_init_two_stage");
+        let upsert = case.expect.sequence.len() - 1;
+        case.expect.sequence[upsert].args_match =
+            BTreeMap::from([("/doc_id".to_owned(), json!("overview"))]);
+        assert!(
+            validate(&case)
+                .iter()
+                .any(|e| e.contains("no argument at /doc_id"))
+        );
+        let mut review = self::case("review_typed_followups");
+        review.expect.sequence[0]
+            .args_match
+            .insert("/blocking_findings/0/severity".to_owned(), json!("p9"));
+        assert!(validate(&review).iter().any(|e| e.contains("does not fit")));
     }
 }
