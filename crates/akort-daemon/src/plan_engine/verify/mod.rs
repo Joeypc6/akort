@@ -17,6 +17,41 @@ mod git;
 mod parser;
 mod worker;
 
+/// One `git diff --raw -z` record, surfaced before its hunks are scanned.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RawEntry {
+    /// Raw status letter: A, C, D, M, R, T, U, X.
+    pub status: u8,
+    pub similarity: Option<u8>,
+    pub src_mode: u32,
+    pub dst_mode: u32,
+    pub src_path: String,
+    pub dst_path: String,
+}
+
+/// Whole-attempt diffstat persisted into the manifest and attestation (read by `lane_inspect`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DiffCounts {
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// Why a streaming diff attempt stopped; every abort discards all emitted entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum VerifyAbort {
+    Status(v1::VerificationEntryStatus),
+    /// A raw path failed the FileLock grant check.
+    OutOfScope(String),
+}
+
+/// Consumer of one attempt's diff stream (C3 implements it; C2 drives it).
+pub(crate) trait DiffSink {
+    fn on_raw_entry(&mut self, entry: &RawEntry) -> Result<(), VerifyAbort>;
+    fn on_added(&mut self, path: &str, bytes: &[u8]);
+    fn on_entry(&mut self, entry: v1::VerificationEntry) -> Result<(), VerifyAbort>;
+}
+
 /// Verify worker limits and locations; `DaemonConfig.verify`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyConfig {
