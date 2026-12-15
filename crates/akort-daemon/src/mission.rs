@@ -1057,28 +1057,23 @@ pub(crate) fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) ->
         })
     {
         set_agent_state(tx, &source, AgentState::Running)?;
-        if waves::wake_deliverable(tx, &source) {
-            let summary = match request.answer.as_ref().and_then(|a| a.answer.as_ref()) {
-                Some(v1::request_answer::Answer::OptionKey(key)) => format!("option {key}"),
-                Some(v1::request_answer::Answer::CustomRef(r)) => {
-                    format!("{} {}", r.kind, r.id)
-                }
-                Some(v1::request_answer::Answer::Approval(raw)) => {
-                    format!("approval decision {raw}")
-                }
-                None => "no answer".to_owned(),
-            };
-            waves::enqueue_system_wake(
-                tx,
-                &source,
-                &format!("request_answer:{}", request.request_id),
-                format!(
-                    "Your request {} was answered: {summary}.",
-                    request.request_id
-                ),
-                None,
-            )?;
-        }
+        let summary = match request.answer.as_ref().and_then(|a| a.answer.as_ref()) {
+            Some(v1::request_answer::Answer::OptionKey(key)) => format!("option {key}"),
+            Some(v1::request_answer::Answer::CustomRef(r)) => format!("{} {}", r.kind, r.id),
+            Some(v1::request_answer::Answer::Approval(raw)) => format!("approval decision {raw}"),
+            None => "no answer".to_owned(),
+        };
+        // The inbox holds the continuation through a pause; resume schedules it.
+        waves::enqueue_system_wake(
+            tx,
+            &source,
+            &format!("request_answer:{}", request.request_id),
+            format!(
+                "Your request {} was answered: {summary}.",
+                request.request_id
+            ),
+            None,
+        )?;
     }
     if let Some(mission_id) = mission_of_agent(tx.state(), &source) {
         refresh_mission(tx, &mission_id);
@@ -1125,15 +1120,17 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
         return Ok(false);
     };
     crate::mcp::auth::revoke_agent_tokens_in_tx(tx, agent_id)?;
-    close_unsettled_sends(tx, agent_id, "stop")?;
-    if matches!(
+    let live = !matches!(
         agent_state(&agent),
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
-    ) {
-        return Ok(false);
-    }
-    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+    );
+    // Marked before its Sends close, so neither their retirement nor the terminal hook sees a deliverable agent.
+    if live && let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.explicit_stop = true;
+    }
+    close_unsettled_sends(tx, agent_id, "stop")?;
+    if !live {
+        return Ok(false);
     }
     set_agent_state(tx, agent_id, AgentState::Stopped)?;
     let held: Vec<v1::QueueItem> = tx
@@ -1734,6 +1731,11 @@ fn claim_intent(
         )?;
         return Ok(IntentClaim::Stale);
     }
+    if !waves::attach_inbox(tx, &mut intent)? {
+        finish_claim(tx, intent_key, next_gen, "done")?;
+        waves::on_send_retired(tx, intent_key, waves::SendRetired::NotDelivered)?;
+        return Ok(IntentClaim::Gone);
+    }
     intent.dispatch.authorization = Some(auth.clone());
     Ok(IntentClaim::Claimed(Box::new(intent), auth))
 }
@@ -1855,7 +1857,11 @@ fn requeue_claim(
     intent_key: &str,
     claim_generation: u64,
 ) -> Result<bool, crate::error::Rejection> {
-    finish_claim(tx, intent_key, claim_generation, "pending")
+    let requeued = finish_claim(tx, intent_key, claim_generation, "pending")?;
+    if requeued {
+        waves::release_inbox_claim(tx, intent_key)?;
+    }
+    Ok(requeued)
 }
 
 /// The runtime owns the intent: mark it done, consume its promoted item, start a Send's turn, complete the receipt.
@@ -1878,7 +1884,7 @@ fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::err
     }
     if let Some((agent_id, turn_id)) = s.started_turn {
         start_turn(tx, &agent_id, turn_id)?;
-        waves::on_send_started(tx, &agent_id, &s.intent_key)?;
+        waves::on_send_retired(tx, &s.intent_key, waves::SendRetired::Started)?;
     }
     settle_outbox_receipt(
         tx,
@@ -1921,6 +1927,7 @@ fn fail_claim(
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
         return Ok(false);
     }
+    waves::on_send_retired(tx, &s.intent_key, waves::SendRetired::NotDelivered)?;
     if let Some(qid) = s.promoted_item_id
         && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
         && q.claim_id.as_deref() == Some(s.command_id.as_str())
@@ -2062,6 +2069,11 @@ fn close_send(
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
     tx.internal().uncertain_outbox_intents.remove(intent_key);
+    let retired = match claimed {
+        true => waves::SendRetired::Uncertain,
+        false => waves::SendRetired::NotDelivered,
+    };
+    waves::on_send_retired(tx, intent_key, retired)?;
     let s = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?.settlement();
     let (code, label) = match claimed {
         true => (

@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 use tonic::Status;
 
-use super::waves::{enqueue_system_wake, outbox_live};
+use super::waves::{enqueue_system_wake, inbox_holds};
 use super::{bump, mission_of_agent};
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
@@ -378,20 +378,18 @@ fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
                 continue;
             }
             let key = claim_wake_key(&run_id, outcome.as_deref());
-            let effect_over = !outbox_live(tx, &key)?
-                || tx
-                    .internal_ref()
-                    .uncertain_outbox_intents
-                    .contains_key(&key);
-            let agent_gone = tx
+            let root = tx
                 .get::<v1::Watcher>(&watcher_id)
-                .and_then(|w| tx.get::<v1::Agent>(&w.root_id))
-                .is_none_or(|agent| {
-                    matches!(
-                        agent_state(agent),
-                        Some(AgentState::Stopped | AgentState::Failed)
-                    )
-                });
+                .map(|w| w.root_id.clone())
+                .unwrap_or_default();
+            // The wake left the inbox: delivered with a turn, or dropped as an uncertain dispatch.
+            let effect_over = !inbox_holds(tx, &root, &key);
+            let agent_gone = tx.get::<v1::Agent>(&root).is_none_or(|agent| {
+                matches!(
+                    agent_state(agent),
+                    Some(AgentState::Stopped | AgentState::Failed)
+                )
+            });
             if !effect_over && !agent_gone {
                 continue;
             }
@@ -579,8 +577,8 @@ pub(crate) fn run_trigger(
             "Watcher {watcher_id} trigger {trigger_key} (generation {}): state changed; check and notify your parent if needed.",
             cursor.generation
         );
-        let wake_key =
-            enqueue_system_wake(tx, &watcher.root_id, &run_intent_key(&run_id), text, None)?;
+        let wake_key = run_intent_key(&run_id);
+        enqueue_system_wake(tx, &watcher.root_id, &wake_key, text, None)?;
         tx.sql
             .execute(
                 "UPDATE watcher_cursors SET consecutive_quiet = 0, last_fingerprint = ?2 WHERE watcher_id = ?1",

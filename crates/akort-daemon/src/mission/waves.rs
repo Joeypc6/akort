@@ -2,14 +2,13 @@
 
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
-use prost::Message;
 use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 
 use super::{AgentOutboxPayload, OUTBOX_KIND_SEND, bump, encode_intent, pause_phase};
 use crate::clock::ts;
 use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
-use crate::state::{WakeRecord, WaveMeta, agent_state, ref_id};
+use crate::state::{InboxClaim, SystemWake, WaveMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
 const RESULTS_CHUNK_BYTES: usize = 64 * 1024;
@@ -151,37 +150,17 @@ pub fn on_member_terminal(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> 
     evaluate_barrier(tx, &wave_id)
 }
 
-/// Resume/restart hook: re-evaluates the parent's sealed waves, then delivers every undelivered wake in one continuation.
+/// Resume/restart hook: re-evaluates a parent's sealed waves, then schedules the continuation for any held inbox.
 pub fn on_parent_resumed(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
-    if !is_parent(tx, agent_id) || !wake_deliverable(tx, agent_id) {
+    if !wake_deliverable(tx, agent_id) {
         return Ok(());
     }
-    let waves = parent_waves(tx, agent_id);
-    for wave_id in &waves {
-        evaluate_barrier(tx, wave_id)?;
-    }
-    deliver_undelivered(tx, agent_id, &waves)
-}
-
-/// Send-settlement hook, after its turn started: clears the wakes that turn carried and re-fences queued system wakes.
-pub fn on_send_started(tx: &mut Tx, agent_id: &str, intent_key: &str) -> Result<(), Rejection> {
     if is_parent(tx, agent_id) {
         for wave_id in parent_waves(tx, agent_id) {
-            if let Some(meta) = tx.internal().wave_meta.get_mut(&wave_id)
-                && meta
-                    .wake_pending
-                    .as_ref()
-                    .is_some_and(|record| record.receipt_ref == intent_key)
-            {
-                meta.wake_pending = None;
-            }
+            evaluate_barrier(tx, &wave_id)?;
         }
     }
-    for (key, payload) in pending_system_sends(tx, agent_id)? {
-        let bytes = restamp(tx, agent_id, &payload, None)?;
-        update_pending_payload(tx, &key, &bytes)?;
-    }
-    Ok(())
+    schedule_continuation(tx, agent_id)
 }
 
 fn is_parent(tx: &Tx, agent_id: &str) -> bool {
@@ -262,22 +241,21 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
     bump(&mut wave.r#ref);
     tx.put(wave.clone());
     let parent = wave.parent_id.clone();
-    {
-        let meta = tx
-            .internal()
-            .wave_meta
-            .entry(wave_id.to_owned())
-            .or_default();
-        meta.retired = true;
-        meta.wake_pending = Some(WakeRecord {
-            generation: wave.generation,
-            receipt_ref: String::new(),
-            child_results_ref: results_ref.id.clone(),
-        });
-    }
-    if wake_deliverable(tx, &parent) {
-        deliver_undelivered(tx, &parent, &[wave_id.to_owned()])?;
-    }
+    tx.internal()
+        .wave_meta
+        .entry(wave_id.to_owned())
+        .or_default()
+        .retired = true;
+    enqueue_system_wake(
+        tx,
+        &parent,
+        &format!("wave_wake:{wave_id}:{}", wave.generation),
+        format!(
+            "Wave {wave_id} finished (generation {}). Child results: artifact {}.",
+            wave.generation, results_ref.id
+        ),
+        Some(results_ref),
+    )?;
     super::control::nudge_unmet(tx, &parent)?;
     Ok(())
 }
@@ -386,12 +364,17 @@ fn sha256_prefixed(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
 }
 
-/// A Stopped, Done or Failed parent, or one in a paused mission, parks the wake until resume.
+/// A Stopped, Done, Failed or stopping agent, or one in a paused mission, holds its inbox until resume.
 pub(crate) fn wake_deliverable(tx: &Tx, agent_id: &str) -> bool {
     let Some(agent) = tx.get::<v1::Agent>(agent_id) else {
         return false;
     };
-    if is_terminal(agent_state(agent)) {
+    let stopping = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.explicit_stop);
+    if stopping || is_terminal(agent_state(agent)) {
         return false;
     }
     let mission_id = super::mission_of_agent(tx.state(), agent_id).unwrap_or_default();
@@ -399,153 +382,47 @@ pub(crate) fn wake_deliverable(tx: &Tx, agent_id: &str) -> bool {
         .is_none_or(|mission| pause_phase(mission) == v1::PausePhase::Live)
 }
 
-/// Enqueues one continuation for every fired wake whose carrier is not live; each record keeps its carrier key.
-fn deliver_undelivered(tx: &mut Tx, parent: &str, waves: &[String]) -> Result<(), Rejection> {
-    let mut lines = Vec::new();
-    let mut carried = Vec::new();
-    let mut attachment = None;
-    for wave_id in waves {
-        let Some(record) = tx
-            .internal_ref()
-            .wave_meta
-            .get(wave_id)
-            .and_then(|meta| meta.wake_pending.clone())
-        else {
-            continue;
-        };
-        if !record.receipt_ref.is_empty() && outbox_live(tx, &record.receipt_ref)? {
-            continue;
-        }
-        lines.push(format!(
-            "Wave {wave_id} finished (generation {}). Child results: artifact {}.",
-            record.generation, record.child_results_ref
-        ));
-        attachment.get_or_insert_with(|| tx.make_ref("artifacts", &record.child_results_ref, 1));
-        carried.push(wave_id.clone());
-    }
-    let Some(first) = carried.first() else {
-        return Ok(());
-    };
-    let key = enqueue_system_wake(
-        tx,
-        parent,
-        &format!("wave_wake:{first}"),
-        lines.join("\n"),
-        attachment,
-    )?;
-    for wave_id in carried {
-        if let Some(record) = tx
-            .internal()
-            .wave_meta
-            .get_mut(&wave_id)
-            .and_then(|meta| meta.wake_pending.as_mut())
-        {
-            record.receipt_ref = key.clone();
-        }
-    }
-    Ok(())
-}
-
 fn sql_err(_: rusqlite::Error) -> Rejection {
     issue(IssueCode::Unsupported)
 }
 
-/// True while the outbox row for `intent_key` is pending or claimed.
-pub(crate) fn outbox_live(tx: &Tx, intent_key: &str) -> Result<bool, Rejection> {
-    let state: Option<String> = tx
-        .sql
-        .query_row(
-            "SELECT state FROM outbox WHERE intent_key = ?1",
-            [intent_key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_err)?;
-    Ok(state.is_some_and(|s| s != "done"))
+/// How a Send that may carry inbox entries ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendRetired {
+    /// Its turn started, so the runtime has the attached entries.
+    Started,
+    /// The runtime may have run it; attached entries count as delivered (at most once).
+    Uncertain,
+    /// Proven never executed; attached entries stay queued.
+    NotDelivered,
 }
 
-/// Pending system-authored Sends (empty actor) for `agent_id`, oldest first.
-fn pending_system_sends(tx: &Tx, agent_id: &str) -> Result<Vec<(String, Vec<u8>)>, Rejection> {
-    let mut stmt = tx
-        .sql
-        .prepare(
-            "SELECT intent_key, payload FROM outbox
-             WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state = 'pending'
-             ORDER BY created_cursor ASC, intent_key ASC",
-        )
-        .map_err(sql_err)?;
-    let rows = stmt
-        .query_map(params![OUTBOX_KIND_SEND, agent_id], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })
-        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
-        .map_err(sql_err)?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, payload)| {
-            matches!(
-                serde_json::from_slice::<AgentOutboxPayload>(payload),
-                Ok(AgentOutboxPayload::Send { ref actor, .. }) if actor.is_empty()
-            )
-        })
-        .collect())
+/// The one continuation carrier a given inbox generation may ever use.
+fn continuation_key(agent_id: &str, generation: u64) -> String {
+    format!("system_continuation:{agent_id}:{generation}")
 }
 
-/// Re-encodes a pending Send for the agent's live turn fence, appending `extra` to its text.
-fn restamp(
-    tx: &Tx,
-    agent_id: &str,
-    payload: &[u8],
-    extra: Option<&str>,
-) -> Result<Vec<u8>, Rejection> {
-    let mut send: AgentOutboxPayload =
-        serde_json::from_slice(payload).map_err(|_| issue(IssueCode::Unsupported))?;
-    if let AgentOutboxPayload::Send {
-        payload_text,
-        turn_generation,
-        revision,
-        ..
-    } = &mut send
-    {
-        if let Some(extra) = extra {
-            payload_text.push_str("\n\n");
-            payload_text.push_str(extra);
-        }
-        let next = tx
-            .internal_ref()
-            .agents
-            .get(agent_id)
-            .map_or(1, |meta| meta.turn_generation + 1);
-        *turn_generation = next;
-        *revision = next;
-    }
-    encode_intent(tx, agent_id, &send)
-}
-
-fn update_pending_payload(tx: &Tx, intent_key: &str, payload: &[u8]) -> Result<(), Rejection> {
-    tx.sql
-        .execute(
-            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1 AND state = 'pending'",
-            params![intent_key, payload],
-        )
-        .map_err(sql_err)?;
-    Ok(())
-}
-
-/// Queues a system-authored turn on `agent_id` and returns the carrying intent key.
-/// At most one system Send per agent is pending: a later wake merges into it under the live fence,
-/// so two wakes never race one turn fence.
-pub(crate) fn enqueue_system_wake(
+/// Pushes a system wake into the agent's durable inbox; it is appended to the input of the agent's next turn.
+/// `key` makes the push idempotent; `attachment` is linked from the transcript notice.
+pub fn enqueue_system_wake(
     tx: &mut Tx,
     agent_id: &str,
-    intent_key: &str,
+    key: &str,
     text: String,
     attachment: Option<v1::Ref>,
-) -> Result<String, Rejection> {
+) -> Result<(), Rejection> {
     let agent = tx
         .get::<v1::Agent>(agent_id)
         .cloned()
         .ok_or_else(not_found)?;
+    let queued = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.system_inbox.iter().any(|wake| wake.key == key));
+    if queued {
+        return Ok(());
+    }
     let ordinal = tx
         .rows::<v1::TranscriptItem>()
         .values()
@@ -554,12 +431,11 @@ pub(crate) fn enqueue_system_wake(
         .max()
         .unwrap_or(0)
         + 1;
-    let turn_id = format!("turn-{agent_id}-{ordinal}");
     let id = tx.next_id("transcript");
-    let item = v1::TranscriptItem {
+    tx.put(v1::TranscriptItem {
         r#ref: Some(tx.make_ref("transcript", &id, 1)),
         thread_id: agent.thread_id.clone(),
-        turn_id: turn_id.clone(),
+        turn_id: String::new(),
         ordinal,
         occurred_at: Some(ts(tx.now)),
         body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
@@ -570,57 +446,198 @@ pub(crate) fn enqueue_system_wake(
             author_label: Some("System".to_owned()),
         })),
         ..Default::default()
+    });
+    tx.internal()
+        .agents
+        .entry(agent_id.to_owned())
+        .or_default()
+        .system_inbox
+        .push(SystemWake {
+            key: key.to_owned(),
+            text,
+        });
+    schedule_continuation(tx, agent_id)
+}
+
+/// Whether `key` is still waiting in the agent's inbox (not yet delivered or dropped as uncertain).
+pub(crate) fn inbox_holds(tx: &Tx, agent_id: &str, key: &str) -> bool {
+    tx.internal_ref()
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.system_inbox.iter().any(|wake| wake.key == key))
+}
+
+/// Mints the generation's continuation when the inbox is non-empty, deliverable and no Send could carry it.
+fn schedule_continuation(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    let Some(meta) = tx.internal_ref().agents.get(agent_id).cloned() else {
+        return Ok(());
     };
-    let result = item.r#ref.clone();
-    tx.put(item);
-    if let Some((key, payload)) = pending_system_sends(tx, agent_id)?.into_iter().next() {
-        let bytes = restamp(tx, agent_id, &payload, Some(&text))?;
-        update_pending_payload(tx, &key, &bytes)?;
-        return Ok(key);
+    if meta.system_inbox.is_empty() || meta.inbox_claim.is_some() {
+        return Ok(());
     }
-    let taken: bool = tx
+    if !wake_deliverable(tx, agent_id) || super::unsettled_send(tx, agent_id)? {
+        return Ok(());
+    }
+    let key = continuation_key(agent_id, meta.inbox_generation);
+    let minted: bool = tx
         .sql
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1)",
-            [intent_key],
+            [&key],
             |row| row.get::<_, i64>(0).map(|v| v != 0),
         )
         .map_err(sql_err)?;
-    let key = if taken {
-        format!("{intent_key}:{}", tx.next_id("wake"))
-    } else {
-        intent_key.to_owned()
-    };
-    let turn_generation = tx
-        .internal_ref()
-        .agents
-        .get(agent_id)
-        .map_or(1, |meta| meta.turn_generation + 1);
+    if minted {
+        return Ok(());
+    }
+    let agent = tx
+        .get::<v1::Agent>(agent_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let turn_generation = meta.turn_generation + 1;
     let payload = AgentOutboxPayload::Send {
         agent_id: agent_id.to_owned(),
         thread_id: agent.thread_id,
-        turn_id,
+        turn_id: format!("turn-{agent_id}-inbox-{}", meta.inbox_generation),
         turn_generation,
-        payload_text: text,
+        payload_text: String::new(),
         command_id: key.clone(),
         actor: String::new(),
         device_id: String::new(),
         target_bytes: Vec::new(),
-        result_ref_bytes: result
-            .as_ref()
-            .map(Message::encode_to_vec)
-            .unwrap_or_default(),
+        result_ref_bytes: Vec::new(),
         revision: turn_generation,
     };
     let bytes = encode_intent(tx, agent_id, &payload)?;
-    // Written now so a later wake in this same tx finds and merges into it; the staged copy only wakes the worker.
-    tx.sql
-        .execute(
-            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
-             VALUES (?1, ?2, 'agents', ?3, ?4, 'pending', ?5)",
-            params![key, OUTBOX_KIND_SEND, agent_id, bytes, tx.next_cursor as i64],
+    tx.enqueue(key, OUTBOX_KIND_SEND, ("agents", agent_id), bytes);
+    Ok(())
+}
+
+const ENVELOPE_INBOX_BASE: &str = "inbox_base";
+
+/// Claim-tx hook for a Send: appends the inbox to its input and records the claim.
+/// Returns false for a continuation with nothing left to say, which the caller retires unsent.
+pub(super) fn attach_inbox(
+    tx: &mut Tx,
+    intent: &mut super::ClaimedAgentIntent,
+) -> Result<bool, Rejection> {
+    let super::AgentDispatchAction::Send { payload_text } = &mut intent.dispatch.action else {
+        return Ok(true);
+    };
+    let agent_id = intent.dispatch.agent_id.clone();
+    let intent_key = intent.dispatch.intent_key.clone();
+    let row: Vec<u8> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            [&intent_key],
+            |row| row.get(0),
         )
         .map_err(sql_err)?;
-    tx.enqueue(key.clone(), OUTBOX_KIND_SEND, ("agents", agent_id), bytes);
-    Ok(key)
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&row).map_err(|_| issue(IssueCode::Unsupported))?;
+    let base = value
+        .get(ENVELOPE_INBOX_BASE)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| payload_text.clone());
+    let meta = tx
+        .internal_ref()
+        .agents
+        .get(&agent_id)
+        .cloned()
+        .unwrap_or_default();
+    let entries: &[SystemWake] = match &meta.inbox_claim {
+        Some(claim) if claim.intent_key != intent_key => &[],
+        _ => &meta.system_inbox,
+    };
+    let full = std::iter::once(base.as_str())
+        .chain(entries.iter().map(|wake| wake.text.as_str()))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if full.is_empty() {
+        return Ok(false);
+    }
+    if !entries.is_empty() {
+        let count = entries.len();
+        if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
+            meta.inbox_claim = Some(InboxClaim {
+                intent_key: intent_key.clone(),
+                count,
+            });
+        }
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| issue(IssueCode::Unsupported))?;
+        object.insert(ENVELOPE_INBOX_BASE.to_owned(), base.into());
+        object.insert("payload_text".to_owned(), full.clone().into());
+        let bytes = serde_json::to_vec(&value).map_err(|_| issue(IssueCode::Unsupported))?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
+                params![intent_key, bytes],
+            )
+            .map_err(sql_err)?;
+    }
+    *payload_text = full;
+    Ok(true)
+}
+
+/// A claim returned to `pending` undispatched: its entries are released and re-attached at the next claim.
+pub(crate) fn release_inbox_claim(tx: &mut Tx, intent_key: &str) -> Result<(), Rejection> {
+    let Some(agent_id) = send_target(tx, intent_key)? else {
+        return Ok(());
+    };
+    if let Some(meta) = tx.internal().agents.get_mut(&agent_id)
+        && meta
+            .inbox_claim
+            .as_ref()
+            .is_some_and(|claim| claim.intent_key == intent_key)
+    {
+        meta.inbox_claim = None;
+    }
+    Ok(())
+}
+
+fn send_target(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> {
+    tx.sql
+        .query_row(
+            "SELECT target_id FROM outbox WHERE intent_key = ?1 AND kind = ?2 AND target_kind = 'agents'",
+            params![intent_key, OUTBOX_KIND_SEND],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
+}
+
+/// Settles a retired Send against the inbox, then schedules the next continuation if entries remain.
+pub(crate) fn on_send_retired(
+    tx: &mut Tx,
+    intent_key: &str,
+    outcome: SendRetired,
+) -> Result<(), Rejection> {
+    let Some(agent_id) = send_target(tx, intent_key)? else {
+        return Ok(());
+    };
+    {
+        let Some(meta) = tx.internal().agents.get_mut(&agent_id) else {
+            return Ok(());
+        };
+        let current = continuation_key(&agent_id, meta.inbox_generation) == intent_key;
+        let held = meta
+            .inbox_claim
+            .take_if(|claim| claim.intent_key == intent_key);
+        let delivered = matches!(outcome, SendRetired::Started | SendRetired::Uncertain);
+        if let Some(claim) = &held
+            && delivered
+        {
+            let count = claim.count.min(meta.system_inbox.len());
+            meta.system_inbox.drain(..count);
+        }
+        if current || (held.is_some() && delivered) {
+            meta.inbox_generation += 1;
+        }
+    }
+    schedule_continuation(tx, &agent_id)
 }

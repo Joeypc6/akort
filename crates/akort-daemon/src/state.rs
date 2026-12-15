@@ -183,6 +183,28 @@ pub struct AgentMeta {
     /// Runtime-mode override set by `SetPermissions` at AGENT or SUBTREE scope.
     #[serde(default)]
     pub runtime_mode: Option<ScopedMode>,
+    /// System wakes (wave wakes, nudges, answers) awaiting the agent's next turn.
+    #[serde(default)]
+    pub system_inbox: Vec<SystemWake>,
+    /// Advances each time a continuation carrier retires; keys the one continuation per generation.
+    #[serde(default)]
+    pub inbox_generation: u64,
+    /// The claimed Send currently carrying the first `count` inbox entries.
+    #[serde(default)]
+    pub inbox_claim: Option<InboxClaim>,
+}
+
+/// One queued system wake; `key` makes pushes idempotent.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemWake {
+    pub key: String,
+    pub text: String,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboxClaim {
+    pub intent_key: String,
+    pub count: usize,
 }
 
 /// Lifecycle of a [`RotationIntent`].
@@ -247,6 +269,9 @@ impl Default for AgentMeta {
             last_context_tokens: 0,
             rotation: None,
             runtime_mode: None,
+            system_inbox: Vec::new(),
+            inbox_generation: 0,
+            inbox_claim: None,
         }
     }
 }
