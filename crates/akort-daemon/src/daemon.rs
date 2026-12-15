@@ -20,6 +20,7 @@ use crate::{
 
 pub const SESSION_TOKEN_FILE: &str = "session.token";
 pub const LOCK_FILE: &str = "akortd.lock";
+const STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 pub const UNIX_SOCKET_FILE: &str = "akortd.sock";
 pub const DEFAULT_RAM_HIGH_WATERMARK_PCT: u32 = 75;
 pub const DEFAULT_RAM_LOW_WATERMARK_PCT: u32 = 65;
@@ -589,15 +590,24 @@ fn acquire_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
         opts.mode(0o600);
     }
     let file = opts.open(&lock_path)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => {
-            return Err(DaemonError::Invalid(format!(
-                "state directory {} is already locked by another akortd instance",
-                state_dir.display()
-            )));
+    // A child forked by this process keeps a dup of a released lock fd until its exec closes it.
+    let deadline = std::time::Instant::now() + STATE_LOCK_WAIT;
+    let mut backoff = std::time::Duration::from_millis(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(backoff);
+                backoff = (backoff * 2).min(std::time::Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(DaemonError::Invalid(format!(
+                    "state directory {} is already locked by another akortd instance",
+                    state_dir.display()
+                )));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
     }
     #[cfg(unix)]
     {
@@ -3523,6 +3533,34 @@ mod tests {
         }
 
         daemon.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reopen_waits_out_a_child_still_holding_the_released_lock_fd() {
+        let dir = TempDir::new("lock-child-holder");
+        let daemon = open_seeded(&dir);
+        daemon.shutdown();
+        drop(daemon);
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dir.0.join(LOCK_FILE))
+            .expect("open lock file");
+        held.try_lock().expect("lock is free after shutdown");
+        let mut child = std::process::Command::new("sleep")
+            .arg("0.3")
+            .stdin(std::process::Stdio::from(held))
+            .spawn()
+            .expect("spawn lock-holding child");
+
+        let reopened = AkortDaemon::open(
+            DaemonConfig::new(&dir.0).with_clock(Arc::new(ManualClock::new(at(11, 0)))),
+        )
+        .expect("reopen must wait out a transient inherited lock fd");
+        child.wait().expect("child exits");
+        reopened.shutdown();
     }
 
     #[tokio::test]
