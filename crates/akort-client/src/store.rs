@@ -2160,6 +2160,7 @@ impl AkortStore {
             reviewed_sha: reviewed_sha.to_owned(),
             review_slot_id: review_slot_id.to_owned(),
             review_generation: generation,
+            review_round: 0,
             verdict: Some(verdict),
         };
         self.submit(Command::ReviewSubmit(request))
@@ -2246,6 +2247,7 @@ impl AkortStore {
             wave_id: None,
             expected_wave_generation: None,
             stages: Vec::new(),
+            ..Default::default()
         };
         self.submit(Command::Spawn(request))
     }

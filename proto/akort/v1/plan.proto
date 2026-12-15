@@ -419,6 +419,8 @@ message ReviewSubmitRequest {
   string review_slot_id = 3;
   uint64 review_generation = 4;
   ReviewVerdict verdict = 5;
+  // The review_round from the reviewer's binding; a stale round is denied.
+  uint32 review_round = 6;
 }
 
 message TriageFindingRequest {

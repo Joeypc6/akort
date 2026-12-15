@@ -1,0 +1,733 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::*;
+use crate::clock::ManualClock;
+use crate::daemon::DaemonConfig;
+use crate::fixture::{at, ids};
+use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("akort-mcp-tools-{label}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_seeded(dir: &TempDir) -> Arc<AkortDaemon> {
+    AkortDaemon::open(
+        DaemonConfig::new(&dir.0)
+            .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+            .with_atlas_seed(),
+    )
+    .expect("open seeded daemon")
+}
+
+/// Token verification requires a live pin row for the acting agent.
+pub(super) fn install_pin(tx: &mut crate::storage::Tx, agent_id: &str) {
+    if tx.get::<v1::Pin>(agent_id).is_none() {
+        let route = tx
+            .get::<v1::Pin>(ids::AGENT_COORDINATOR)
+            .and_then(|pin| pin.route.clone());
+        tx.put(v1::Pin {
+            r#ref: Some(tx.make_ref("pins", agent_id, 1)),
+            agent_id: agent_id.to_owned(),
+            route,
+            generation: 1,
+            ..Default::default()
+        });
+    }
+}
+
+pub(super) async fn install_live_pin(daemon: &AkortDaemon, agent_id: &str) {
+    let agent_id = agent_id.to_owned();
+    daemon
+        .host(move |tx| {
+            install_pin(tx, &agent_id);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("install pin");
+}
+
+fn find<'a>(tools: &'a [ToolDefinition], name: &str) -> &'a ToolDefinition {
+    tools
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap_or_else(|| panic!("{name} not mounted"))
+}
+
+fn names(tools: &[ToolDefinition]) -> Vec<&str> {
+    tools.iter().map(|t| t.name.as_str()).collect()
+}
+
+fn enum_of(tool: &ToolDefinition, key: &str) -> Vec<String> {
+    tool.input_schema["properties"][key]["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{} has no {key} enum", tool.name))
+        .iter()
+        .map(|v| v.as_str().expect("enum string").to_owned())
+        .collect()
+}
+
+#[test]
+fn eleven_role_tool_counts_budgets_and_determinism_match_doc_07() {
+    let expected = [
+        (CanonicalRole::Root, 19usize, MAX_COORDINATOR_SCHEMA_TOKENS),
+        (
+            CanonicalRole::SubCoordinator,
+            18,
+            MAX_COORDINATOR_SCHEMA_TOKENS,
+        ),
+        (CanonicalRole::Lead, 23, MAX_COORDINATOR_SCHEMA_TOKENS),
+        (CanonicalRole::Implementer, 10, MAX_WORKER_SCHEMA_TOKENS),
+        (
+            CanonicalRole::HighReasoningImplementer,
+            10,
+            MAX_WORKER_SCHEMA_TOKENS,
+        ),
+        (CanonicalRole::Fanout, 11, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Researcher, 7, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Reviewer, 11, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::SpecReviewer, 9, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Tester, 10, MAX_WORKER_SCHEMA_TOKENS),
+        (CanonicalRole::Watcher, 7, MAX_WORKER_SCHEMA_TOKENS),
+    ];
+    assert_eq!(expected.map(|(role, ..)| role), CanonicalRole::ALL);
+    assert_eq!(MAX_COORDINATOR_SCHEMA_TOKENS, 2_800);
+    assert_eq!(MAX_WORKER_SCHEMA_TOKENS, 1_500);
+    for (role, count, max_tokens) in expected {
+        let tools_first = list_tools_for_role(role);
+        let tools_second = list_tools_for_role(role);
+        assert_eq!(
+            tools_first.len(),
+            count,
+            "role {} tool count mismatch",
+            role.as_str()
+        );
+        assert_eq!(
+            serde_json::to_string(&tools_first).expect("json 1"),
+            serde_json::to_string(&tools_second).expect("json 2"),
+            "role {} schemas must be byte-identical across turns",
+            role.as_str()
+        );
+        let tokens = estimate_schema_tokens(&tools_first);
+        assert!(
+            tokens <= max_tokens,
+            "role {} schema tokens {tokens} exceeded cap {max_tokens}",
+            role.as_str()
+        );
+        let catalog_names: Vec<_> = catalog::tools_for_role(role)
+            .iter()
+            .map(|(tool, _)| tool.name())
+            .collect();
+        assert_eq!(names(&tools_first), catalog_names);
+    }
+
+    let hidden = |role| list_tools_for_role(role);
+    for role in [CanonicalRole::Root, CanonicalRole::SubCoordinator] {
+        let listed = names(&hidden(role)).join(",");
+        for absent in [
+            "implement",
+            "fanout",
+            "request_review",
+            "run_tests",
+            "file_grant",
+            "lease_manage",
+            "lane_verify",
+        ] {
+            assert!(
+                !listed.contains(&format!("akort.{absent}")),
+                "{} lists {absent}",
+                role.as_str()
+            );
+        }
+    }
+    for role in [CanonicalRole::SubCoordinator, CanonicalRole::Lead] {
+        assert!(!names(&hidden(role)).contains(&"akort.spawn_coordinator"));
+    }
+    assert!(!names(&hidden(CanonicalRole::Lead)).contains(&"akort.spawn_lead"));
+    assert!(names(&hidden(CanonicalRole::Root)).contains(&"akort.spawn_coordinator"));
+
+    let custom = RoleSurface {
+        allowed_builtin_tools: None,
+        custom_roles: vec!["auditor".into()],
+    };
+    for role in CanonicalRole::ALL {
+        let base = list_tools_for_role(role);
+        assert!(!names(&base).contains(&DELEGATE_CUSTOM_TOOL_NAME));
+        let shown = project_tools_for_role(role, &custom);
+        let mounted = catalog::delegate_custom_mounted(role, true);
+        assert_eq!(
+            shown.len(),
+            base.len() + usize::from(mounted),
+            "{}",
+            role.as_str()
+        );
+        assert_eq!(names(&shown).contains(&DELEGATE_CUSTOM_TOOL_NAME), mounted);
+        assert_eq!(shown[..base.len()], base[..]);
+    }
+}
+
+#[test]
+fn spawn_tools_expose_typed_arguments() {
+    let tools = list_tools_for_role(CanonicalRole::Lead);
+    let root = list_tools_for_role(CanonicalRole::Root);
+    let props = |tool: &ToolDefinition| tool.input_schema["properties"].clone();
+    let required = |tool: &ToolDefinition| tool.input_schema["required"].clone();
+
+    let implement = find(&tools, "akort.implement");
+    assert_eq!(required(implement), json!(["owned_files", "task"]));
+    assert_eq!(props(implement)["owned_files"]["minItems"], json!(1));
+    assert_eq!(props(implement)["owned_files"]["maxItems"], json!(4));
+    assert_eq!(props(implement)["hard"]["type"], json!("boolean"));
+    assert_eq!(
+        required(find(&tools, "akort.fanout")),
+        json!(["recipe", "instances"])
+    );
+    assert_eq!(
+        required(find(&tools, "akort.research")),
+        json!(["question"])
+    );
+    assert_eq!(required(find(&tools, "akort.spec")), json!(["goal"]));
+    assert_eq!(
+        required(find(&tools, "akort.request_spec_review")),
+        json!(["plan_id"])
+    );
+    assert_eq!(
+        required(find(&tools, "akort.request_review")),
+        json!(["lane_id", "head_sha"])
+    );
+    let run_tests = find(&tools, "akort.run_tests");
+    assert_eq!(required(run_tests), json!(["commands", "targets"]));
+    assert!(props(run_tests).get("worktree_path").is_some());
+    assert_eq!(required(find(&root, "akort.spawn_lead")), json!(["task"]));
+    let coordinator = find(&root, "akort.spawn_coordinator");
+    assert_eq!(required(coordinator), json!(["task", "systems"]));
+    assert_eq!(props(coordinator)["systems"]["minItems"], json!(3));
+}
+
+#[test]
+fn merged_tool_action_enums_narrow_by_access() {
+    let lead = list_tools_for_role(CanonicalRole::Lead);
+    let sub = list_tools_for_role(CanonicalRole::SubCoordinator);
+    let root = list_tools_for_role(CanonicalRole::Root);
+    let implementer = list_tools_for_role(CanonicalRole::Implementer);
+
+    let plan = |tools: &[ToolDefinition]| enum_of(find(tools, "akort.plan_manage"), "action");
+    let root_plan = plan(&root);
+    assert!(root_plan.contains(&"lane_inspect".into()));
+    assert!(root_plan.contains(&"review_delta".into()));
+    assert!(root_plan.contains(&"compact_plan".into()));
+    let lead_plan = plan(&lead);
+    assert!(lead_plan.contains(&"edit_node".into()) && lead_plan.contains(&"lane_inspect".into()));
+    assert!(!lead_plan.contains(&"compact_plan".into()));
+    assert_eq!(lead_plan, plan(&sub));
+    let worker_plan = plan(&implementer);
+    assert!(worker_plan.contains(&"lane_inspect".into()));
+    assert!(
+        worker_plan
+            .iter()
+            .all(|a| a.starts_with("list_") || a.starts_with("get_") || a == "lane_inspect")
+    );
+
+    assert_eq!(
+        enum_of(find(&implementer, "akort.docs"), "action"),
+        ["index", "for_files", "search", "read"]
+    );
+    assert_eq!(
+        enum_of(find(&lead, "akort.docs"), "action"),
+        [
+            "index",
+            "for_files",
+            "search",
+            "read",
+            "upsert",
+            "mark_verified",
+            "list_stale"
+        ]
+    );
+    assert_eq!(
+        enum_of(find(&lead, "akort.scope_manage"), "action"),
+        ["get", "update", "check_criteria"]
+    );
+    let reviewer = list_tools_for_role(CanonicalRole::Reviewer);
+    assert_eq!(
+        enum_of(find(&reviewer, "akort.scope_manage"), "action"),
+        ["get", "check_criteria"]
+    );
+    assert_eq!(
+        enum_of(find(&reviewer, "akort.lane_verify"), "action"),
+        ["get_attestation"]
+    );
+    assert_eq!(
+        enum_of(find(&reviewer, "akort.finding_manage"), "action"),
+        ["update"]
+    );
+    assert_eq!(
+        enum_of(find(&implementer, "akort.contract_manage"), "action"),
+        ["list"]
+    );
+    assert!(!enum_of(find(&lead, "akort.agent_control"), "action").contains(&"stop_all".into()));
+    assert!(enum_of(find(&root, "akort.agent_control"), "action").contains(&"stop_all".into()));
+}
+
+#[test]
+fn advertised_actions_are_never_denied_by_the_handler_table() {
+    for role in CanonicalRole::ALL {
+        for &(tool, access) in catalog::tools_for_role(role) {
+            let Some(advertised) = schema::allowed_actions(tool, access) else {
+                continue;
+            };
+            let Some(table) = handlers::tool_actions(tool) else {
+                continue;
+            };
+            for action in advertised {
+                let Some(spec) = table.iter().find(|spec| spec.name == *action) else {
+                    panic!("{} advertises unknown action {action:?}", tool.name());
+                };
+                let denied = match access {
+                    Access::ReadOnly | Access::ReadOnlyGrantable => spec.mutating,
+                    other => spec.full_only && other != Access::Full,
+                };
+                assert!(
+                    !denied,
+                    "{} {action} advertised to {}",
+                    tool.name(),
+                    role.as_str()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn update_role_allowlist_only_narrows() {
+    let allow = |entries: &[&str]| RoleSurface {
+        allowed_builtin_tools: Some(entries.iter().map(|e| (*e).to_owned()).collect()),
+        custom_roles: Vec::new(),
+    };
+    let base = list_tools_for_role(CanonicalRole::Implementer);
+    let narrowed = project_tools_for_role(
+        CanonicalRole::Implementer,
+        &allow(&["stage_update", "plan_read"]),
+    );
+    assert_eq!(
+        names(&narrowed),
+        ["akort.stage_update", "akort.plan_manage"]
+    );
+    assert_eq!(narrowed[0], base[0]);
+    let by_tool_name = project_tools_for_role(
+        CanonicalRole::Implementer,
+        &allow(&["plan_manage", "akort.plan_manage"]),
+    );
+    assert!(
+        by_tool_name.is_empty(),
+        "allowlists hold capability names only"
+    );
+
+    let by_capability = project_tools_for_role(CanonicalRole::Implementer, &allow(&["plan_read"]));
+    assert_eq!(names(&by_capability), ["akort.plan_manage"]);
+
+    let widen = project_tools_for_role(
+        CanonicalRole::Implementer,
+        &allow(&["spawn_lead", "implement", "file_grant", "stage_update"]),
+    );
+    assert_eq!(names(&widen), ["akort.stage_update"]);
+    assert!(project_tools_for_role(CanonicalRole::Implementer, &allow(&[])).is_empty());
+
+    let mut custom = allow(&["stage_update"]);
+    custom.custom_roles = vec!["auditor".into()];
+    let lead = project_tools_for_role(CanonicalRole::Lead, &custom);
+    assert_eq!(names(&lead), ["akort.stage_update"]);
+    custom.allowed_builtin_tools = Some(vec!["delegate".into()]);
+    let lead = project_tools_for_role(CanonicalRole::Lead, &custom);
+    assert!(names(&lead).contains(&DELEGATE_CUSTOM_TOOL_NAME));
+    assert!(!names(&lead).contains(&"akort.stage_update"));
+}
+
+#[test]
+fn scope_and_docs_schemas_are_frozen_even_while_handlers_are_unsupported() {
+    let lead = list_tools_for_role(CanonicalRole::Lead);
+    let scope = find(&lead, "akort.scope_manage");
+    assert_eq!(
+        enum_of(scope, "action"),
+        ["get", "update", "check_criteria"]
+    );
+    let scope_props = &scope.input_schema["properties"];
+    for key in [
+        "objective",
+        "in_scope",
+        "non_goals",
+        "locked_decisions",
+        "invariants",
+        "acceptance_criteria",
+    ] {
+        assert!(scope_props.get(key).is_some(), "scope_manage lacks {key}");
+    }
+    let docs = find(&lead, "akort.docs");
+    for key in [
+        "kind",
+        "paths",
+        "query",
+        "limit",
+        "id",
+        "section",
+        "owns_paths",
+    ] {
+        assert!(
+            docs.input_schema["properties"].get(key).is_some(),
+            "docs lacks {key}"
+        );
+    }
+}
+
+#[test]
+fn review_submit_schema_requires_structured_verdict_and_findings() {
+    let reviewer_tools = list_tools_for_role(CanonicalRole::Reviewer);
+    let review = reviewer_tools
+        .iter()
+        .find(|t| t.name == "akort.review_submit")
+        .expect("reviewer has review_submit");
+    assert_eq!(review.input_schema["additionalProperties"], json!(false));
+    let required = review.input_schema["required"]
+        .as_array()
+        .expect("required array");
+    assert!(required.contains(&json!("verdict")));
+    assert!(required.contains(&json!("reviewed_sha")));
+    assert!(required.contains(&json!("review_slot_id")));
+    assert!(required.contains(&json!("review_generation")));
+    assert!(required.contains(&json!("review_round")));
+    assert_eq!(
+        review.input_schema["properties"]["verdict"]["enum"],
+        json!(["approve", "request_changes", "reject"])
+    );
+    let blocking_req = review.input_schema["properties"]["blocking_findings"]["items"]["required"]
+        .as_array()
+        .expect("blocking required");
+    assert!(blocking_req.contains(&json!("severity")));
+    assert!(blocking_req.contains(&json!("summary")));
+    assert!(blocking_req.contains(&json!("affected_node_id")));
+}
+
+#[tokio::test]
+async fn dispatch_enforces_role_scope_request_id_and_service_authz() {
+    let dir = TempDir::new("dispatch");
+    let daemon = open_seeded(&dir);
+    let authority = McpTokenAuthority::new().expect("authority");
+
+    let worker_tok = authority
+        .mint_agent_token(
+            &daemon,
+            MintTokenSpec {
+                agent_id: "agent-w001".into(),
+                role_key: "implementer".into(),
+                mission_id: ids::MISSION_LIVE.into(),
+                owner_epoch: 1,
+                pin_generation: 1,
+            },
+        )
+        .await
+        .expect("mint worker");
+    let worker = authority
+        .verify_agent_token(&daemon, worker_tok.bearer())
+        .await
+        .expect("verify worker");
+
+    let denied = dispatch_builtin_tool(
+        &daemon,
+        &worker,
+        "akort.plan_manage",
+        json!({ "action": "compact_plan", "milestone_id": "m1" }),
+    )
+    .await
+    .expect_err("implementer cannot compact the plan");
+    assert_eq!(denied.code(), "PERMISSION_DENIED");
+
+    install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+    let lead_tok = authority
+        .mint_agent_token(
+            &daemon,
+            MintTokenSpec {
+                agent_id: ids::AGENT_CLIENT.into(),
+                role_key: "lead".into(),
+                mission_id: ids::MISSION_LIVE.into(),
+                owner_epoch: 1,
+                pin_generation: daemon.read(|state| {
+                    state
+                        .get::<v1::Pin>(ids::AGENT_CLIENT)
+                        .map_or(0, |pin| pin.generation)
+                }),
+            },
+        )
+        .await
+        .expect("mint lead");
+    let lead = authority
+        .verify_agent_token(&daemon, lead_tok.bearer())
+        .await
+        .expect("verify lead");
+    for action in ["compact_plan", "review_delta"] {
+        let denied = dispatch_builtin_tool(
+            &daemon,
+            &lead,
+            "akort.plan_manage",
+            json!({ "action": action, "milestone_id": "m1" }),
+        )
+        .await
+        .expect_err("lead lacks compact capability and has only Subtree access");
+        assert_eq!(denied.code(), "PERMISSION_DENIED", "{action}");
+        assert!(denied.to_string().contains(action), "{denied}");
+    }
+
+    let not_mounted =
+        dispatch_builtin_tool(&daemon, &worker, "akort.spawn_lead", json!({ "task": "x" }))
+            .await
+            .expect_err("implementer has no spawn_lead");
+    assert_eq!(not_mounted.code(), "PERMISSION_DENIED");
+
+    let hidden_custom =
+        dispatch_builtin_tool(&daemon, &worker, DELEGATE_CUSTOM_TOOL_NAME, json!({}))
+            .await
+            .expect_err("delegate_custom is not mounted");
+    assert_eq!(hidden_custom.code(), "NOT_FOUND");
+
+    let cross_mission = dispatch_builtin_tool(
+        &daemon,
+        &worker,
+        "akort.plan_manage",
+        json!({ "action": "list_nodes", "mission_id": ids::MISSION_SEARCH }),
+    )
+    .await
+    .expect_err("cross-mission plan_read denied");
+    assert_eq!(cross_mission.code(), "PERMISSION_DENIED");
+
+    let read_res = dispatch_builtin_tool(
+        &daemon,
+        &worker,
+        "akort.plan_manage",
+        json!({ "action": "list_nodes" }),
+    )
+    .await
+    .expect("same-mission plan_read succeeds");
+    assert!(!read_res.is_error);
+    assert!(!read_res.spilled);
+    let parsed_id = akort_proto::parse_request_id("client_request_id", &read_res.client_request_id)
+        .expect("auto-minted UUIDv7");
+    assert_eq!(parsed_id.get_version_num(), 7);
+    assert!(
+        !read_res.payload["nodes"]
+            .as_array()
+            .expect("nodes")
+            .is_empty()
+    );
+
+    let bad_req_id = dispatch_builtin_tool(
+        &daemon,
+        &worker,
+        "akort.plan_manage",
+        json!({ "action": "list_nodes", "client_request_id": "not-a-uuidv7" }),
+    )
+    .await
+    .expect_err("non-UUIDv7 client_request_id rejected");
+    assert_eq!(bad_req_id.code(), "INVALID_ARGUMENT");
+
+    let lease_res = dispatch_builtin_tool(
+        &daemon,
+        &worker,
+        "akort.lease_manage",
+        json!({ "action": "acquire", "resource_key": "compile", "slots": 1 }),
+    )
+    .await
+    .expect("worker acquires own lease");
+    assert!(!lease_res.is_error);
+    assert_eq!(lease_res.payload["phase"], json!("completed"));
+
+    install_live_pin(&daemon, ids::AGENT_ROUTE_REPLAY).await;
+    let reviewer_tok = authority
+        .mint_agent_token(
+            &daemon,
+            MintTokenSpec {
+                agent_id: ids::AGENT_ROUTE_REPLAY.into(),
+                role_key: "reviewer".into(),
+                mission_id: ids::MISSION_LIVE.into(),
+                owner_epoch: 1,
+                pin_generation: daemon.read(|state| {
+                    state
+                        .get::<v1::Pin>(ids::AGENT_ROUTE_REPLAY)
+                        .map_or(0, |pin| pin.generation)
+                }),
+            },
+        )
+        .await
+        .expect("mint reviewer");
+    let reviewer = authority
+        .verify_agent_token(&daemon, reviewer_tok.bearer())
+        .await
+        .expect("verify reviewer");
+
+    let prose_only = dispatch_builtin_tool(
+        &daemon,
+        &reviewer,
+        "akort.review_submit",
+        json!({ "comment": "looks good to me" }),
+    )
+    .await
+    .expect_err("prose-only review_submit must be rejected");
+    assert_eq!(prose_only.code(), "INVALID_ARGUMENT");
+
+    let verify_write_denied = dispatch_builtin_tool(
+        &daemon,
+        &reviewer,
+        "akort.lane_verify",
+        json!({
+            "action": "verify",
+            "node_id": ids::NODE_MAP_VIEW,
+            "baseline_ref": { "kind": "refs", "id": "main" },
+            "head_sha": ids::HEAD_248
+        }),
+    )
+    .await
+    .expect_err("reviewer cannot trigger lane_verify mutation");
+    assert_eq!(verify_write_denied.code(), "PERMISSION_DENIED");
+
+    let att_read = dispatch_builtin_tool(
+        &daemon,
+        &reviewer,
+        "akort.lane_verify",
+        json!({ "action": "get_attestation", "node_id": ids::NODE_MAP_VIEW }),
+    )
+    .await
+    .expect("reviewer can read attestation");
+    assert!(!att_read.is_error);
+
+    daemon.shutdown();
+}
+
+#[tokio::test]
+async fn spill_over_32kib_persists_mission_authored_artifact_and_chunks() {
+    let dir = TempDir::new("spill");
+    let daemon = open_seeded(&dir);
+    let authority = McpTokenAuthority::new().expect("authority");
+
+    let worker_tok = authority
+        .mint_agent_token(
+            &daemon,
+            MintTokenSpec {
+                agent_id: "agent-w001".into(),
+                role_key: "implementer".into(),
+                mission_id: ids::MISSION_LIVE.into(),
+                owner_epoch: 1,
+                pin_generation: 1,
+            },
+        )
+        .await
+        .expect("mint worker");
+    let worker = authority
+        .verify_agent_token(&daemon, worker_tok.bearer())
+        .await
+        .expect("verify worker");
+
+    let small_payload = json!({ "data": "x".repeat(1024) });
+    let (out_small, art_small) = spill_payload_if_oversized(&daemon, &worker, small_payload)
+        .await
+        .expect("small payload");
+    assert!(art_small.is_none());
+    assert!(out_small.get("spilled").is_none());
+
+    let big_str = "α".repeat(20_000);
+    let big_payload = json!({ "data": big_str });
+    let original_bytes = serde_json::to_string(&big_payload)
+        .expect("serialize")
+        .len();
+    assert!(original_bytes > SPILL_THRESHOLD_BYTES);
+
+    let (envelope, art_ref) = spill_payload_if_oversized(&daemon, &worker, big_payload)
+        .await
+        .expect("spill oversized");
+    let art_ref = art_ref.expect("artifact ref returned");
+    assert_eq!(envelope["spilled"], json!(true));
+    assert_eq!(envelope["total_bytes"], json!(original_bytes));
+    let preview = envelope["preview"].as_str().expect("preview string");
+    assert!(preview.len() <= SPILL_PREVIEW_BYTES);
+    assert!(!preview.is_empty());
+
+    let same_mission_actor = Actor::agent(
+        "tok-lead",
+        ids::AGENT_MAP_VIEW,
+        "lead",
+        ids::MISSION_LIVE,
+        1,
+        2,
+    );
+    let other_mission_actor = Actor::agent(
+        "tok-other",
+        "agent-other",
+        "implementer",
+        ids::MISSION_SEARCH,
+        1,
+        0,
+    );
+
+    let (artifact_author, reconstructed, can_same, can_other, chunk_same, chunk_other) = daemon
+        .read(|state| {
+            let artifact = state
+                .get::<v1::Artifact>(&art_ref.id)
+                .expect("spilled artifact persisted");
+            let mut chunks: Vec<&v1::Chunk> = state
+                .tables
+                .chunks
+                .values()
+                .filter(|c| ref_id(&c.r#ref).starts_with(&format!("{}/", art_ref.id)))
+                .collect();
+            chunks.sort_by_key(|c| c.ordinal);
+            let mut joined = Vec::new();
+            for chunk in &chunks {
+                joined.extend_from_slice(&chunk.data);
+            }
+            let first_chunk = chunks.first().expect("at least one chunk");
+            (
+                artifact.author_id.clone(),
+                joined,
+                authz::agent_can_see_artifact(
+                    state,
+                    &authz::Viewer::canonical(&same_mission_actor),
+                    artifact,
+                ),
+                authz::agent_can_see_artifact(
+                    state,
+                    &authz::Viewer::canonical(&other_mission_actor),
+                    artifact,
+                ),
+                authz::chunk_readable(
+                    state,
+                    &authz::Viewer::canonical(&same_mission_actor),
+                    first_chunk,
+                ),
+                authz::chunk_readable(
+                    state,
+                    &authz::Viewer::canonical(&other_mission_actor),
+                    first_chunk,
+                ),
+            )
+        });
+
+    assert_eq!(artifact_author, "agent-w001");
+    assert_eq!(reconstructed.len(), original_bytes);
+    assert!(can_same);
+    assert!(chunk_same);
+    assert!(!can_other);
+    assert!(!chunk_other);
+
+    daemon.shutdown();
+}

@@ -574,7 +574,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
             "desktop-local",
             &desktop_rid,
             v1::QueueRequest::METHOD,
-            &desktop_req.ledger_bytes(),
+            &desktop_req.idempotency_bytes(),
             &desktop_receipt_bytes,
             2,
             RECEIPT_FORMAT_VERSION,
@@ -585,7 +585,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
             "desktop-local",
             &epoch1_rid,
             v1::QueueRequest::METHOD,
-            &epoch1_req.ledger_bytes(),
+            &epoch1_req.idempotency_bytes(),
             &epoch1_receipt_bytes,
             3,
             RECEIPT_FORMAT_VERSION,
@@ -596,7 +596,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
             DEVICE_A,
             &device_a_rid,
             v1::QueueRequest::METHOD,
-            &device_a_req.ledger_bytes(),
+            &device_a_req.idempotency_bytes(),
             &device_a_receipt_bytes,
             4,
             RECEIPT_FORMAT_VERSION,
@@ -607,7 +607,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
             "",
             &unknown_prov_rid,
             v1::QueueRequest::METHOD,
-            &unknown_prov_req.ledger_bytes(),
+            &unknown_prov_req.idempotency_bytes(),
             &unknown_prov_receipt_bytes,
             5,
             RECEIPT_FORMAT_VERSION,
@@ -1065,7 +1065,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         fresh_row.command_digest,
         Some(akort_daemon::storage::command_digest(
             v1::QueueRequest::METHOD,
-            &fresh_req.ledger_bytes(),
+            &fresh_req.idempotency_bytes(),
         ))
     );
 
@@ -1268,7 +1268,7 @@ async fn upgrade_preserves_whitespace_device_id_and_rejects_tampered_checksum() 
             "   ",
             &ws_rid,
             v1::QueueRequest::METHOD,
-            &ws_req.ledger_bytes(),
+            &ws_req.idempotency_bytes(),
             &ws_receipt.encode_to_vec(),
             1,
             RECEIPT_FORMAT_VERSION,
@@ -1279,7 +1279,7 @@ async fn upgrade_preserves_whitespace_device_id_and_rejects_tampered_checksum() 
             "",
             &empty_rid,
             v1::QueueRequest::METHOD,
-            &empty_req.ledger_bytes(),
+            &empty_req.idempotency_bytes(),
             &empty_receipt.encode_to_vec(),
             2,
             RECEIPT_FORMAT_VERSION,
@@ -1426,7 +1426,7 @@ async fn upgrade_0004_preserves_u64_max_owner_epoch_colliding_targets_and_stream
             DEVICE_A,
             &max_rid,
             v1::QueueRequest::METHOD,
-            &max_req.ledger_bytes(),
+            &max_req.idempotency_bytes(),
             &max_receipt.encode_to_vec(),
             1,
             RECEIPT_FORMAT_VERSION,
@@ -1437,7 +1437,7 @@ async fn upgrade_0004_preserves_u64_max_owner_epoch_colliding_targets_and_stream
             DEVICE_A,
             &injected_rid,
             v1::QueueRequest::METHOD,
-            &injected_req.ledger_bytes(),
+            &injected_req.idempotency_bytes(),
             &injected_receipt.encode_to_vec(),
             2,
             RECEIPT_FORMAT_VERSION,
@@ -1463,7 +1463,7 @@ async fn upgrade_0004_preserves_u64_max_owner_epoch_colliding_targets_and_stream
                 DEVICE_A,
                 &bulk_rid,
                 v1::QueueRequest::METHOD,
-                &bulk_req.ledger_bytes(),
+                &bulk_req.idempotency_bytes(),
                 &bulk_receipt.encode_to_vec(),
                 (idx + 3) as i64,
                 RECEIPT_FORMAT_VERSION,
@@ -1851,7 +1851,12 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
         })
         .await
         .expect("drain restart");
-    assert_eq!(restart_report.failed, 1);
+    // Stale-intent rule: device B's Steer, superseded by its later Restart, settles stale as a second failure.
+    assert_eq!(restart_report.failed, 2);
+    assert_eq!(
+        lookup_phase(&daemon, &device_b, &shared_steer_rid).await,
+        v1::ReceiptPhase::Failed
+    );
     assert_eq!(
         lookup_phase(&daemon, &device_a, &shared_restart_rid).await,
         v1::ReceiptPhase::Failed
@@ -3126,8 +3131,10 @@ async fn upgrade_0004_to_0007_settles_legacy_deferred_outbox_and_route_switch() 
         .await
         .expect("drain legacy outbox");
     assert_eq!(report.settled, 3);
-    assert_eq!(report.failed, 1);
-    assert_eq!(report.retryable, 4);
+    // Stale-intent rule: device B's Steer and two Restarts, superseded by its last Restart, settle stale.
+    assert_eq!(report.failed, 4);
+    // Stale-intent rule: only device B's last Restart is still deferred.
+    assert_eq!(report.retryable, 1);
 
     let applied_pin = daemon
         .turn_boundary(AGENT_WORKER, "turn-worker-1", 1, 1)
@@ -3203,21 +3210,55 @@ async fn upgrade_0004_to_0007_settles_legacy_deferred_outbox_and_route_switch() 
         "pre-0006 stopped PendingRouteSwitch receipt must settle to Rejected after 0004->0007 upgrade"
     );
 
-    assert_eq!(
-        receipt_phase(&daemon, &device_b, &legacy_steer_rid).await,
-        v1::ReceiptPhase::Accepted,
-        "legacy Steer settlement must never touch Device B's post-0006 receipt"
+    async fn receipt_issue(
+        daemon: &AkortDaemon,
+        actor: &Actor,
+        request_id: &str,
+    ) -> (v1::ReceiptPhase, Option<i32>) {
+        match daemon
+            .get_receipt(
+                actor,
+                v1::ReceiptQuery {
+                    environment_id: ENV.into(),
+                    device_id: actor.device.clone(),
+                    client_request_id: request_id.to_owned(),
+                },
+            )
+            .await
+            .expect("get_receipt")
+            .lookup
+        {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => {
+                (phase(&receipt), receipt.issue.and_then(|issue| issue.code))
+            }
+            other => panic!("expected receipt, got {other:?}"),
+        }
+    }
+
+    // Stale-intent rule: StaleTurn, not the legacy-settlement code, proves the legacy path never touched these receipts.
+    let stale = (
+        v1::ReceiptPhase::Failed,
+        Some(v1::IssueCode::StaleTurn as i32),
     );
-    assert_eq!(
-        receipt_phase(&daemon, &device_b, &legacy_restart_rid).await,
-        v1::ReceiptPhase::Accepted,
-        "legacy RestartAgent settlement must never touch Device B's post-0006 receipt"
-    );
-    assert_eq!(
-        receipt_phase(&daemon, &device_b, &legacy_fail_rid).await,
-        v1::ReceiptPhase::Accepted,
-        "legacy Failed outbox settlement must never touch Device B's post-0006 receipt"
-    );
+    let legacy_settlement_code = Some(v1::IssueCode::ProviderFailure as i32);
+    for (request_id, message) in [
+        (
+            &legacy_steer_rid,
+            "legacy Steer settlement must never touch Device B's post-0006 receipt",
+        ),
+        (
+            &legacy_restart_rid,
+            "legacy RestartAgent settlement must never touch Device B's post-0006 receipt",
+        ),
+        (
+            &legacy_fail_rid,
+            "legacy Failed outbox settlement must never touch Device B's post-0006 receipt",
+        ),
+    ] {
+        let seen = receipt_issue(&daemon, &device_b, request_id).await;
+        assert_eq!(seen, stale, "{message}");
+        assert_ne!(seen.1, legacy_settlement_code, "{message}");
+    }
     assert_eq!(
         receipt_phase(&daemon, &device_b, &legacy_route_rid).await,
         v1::ReceiptPhase::Accepted,

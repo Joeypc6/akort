@@ -5382,3 +5382,273 @@ async fn grpc_transport_and_store_reload_rotated_session_token_after_daemon_rest
         .expect("server 2 clean shutdown");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[derive(Debug, PartialEq)]
+struct PendingSend {
+    state_before: Option<i32>,
+    send_phase: v1::ReceiptPhase,
+    state_after: Option<i32>,
+    second_send_phase: v1::ReceiptPhase,
+    second_send_issue: Option<v1::IssueCode>,
+    transcript_texts: Vec<String>,
+}
+
+/// A paused tree never authorizes dispatch, so the daemon's Send stays before its runtime ack.
+async fn send_before_runtime_ack(b: Backend) -> PendingSend {
+    let thread = "thread-route-replay";
+    b.store
+        .open_interest(transcript_interest("tx-pending", thread));
+    until(&b.store, |s| live(s, "tx-pending")).await;
+    let paused = b.store.pause_tree(MISSION_LIVE).await.expect("pause tree");
+    assert_ne!(phase(&paused), v1::ReceiptPhase::Rejected, "{paused:?}");
+    let state_before = b
+        .store
+        .snapshot()
+        .agents
+        .get(AGENT_ROUTE_REPLAY)
+        .and_then(|a| a.state);
+    let send = b
+        .store
+        .send_message(thread, "pending hello")
+        .await
+        .expect("send");
+    let s = until(&b.store, move |s| {
+        s.thread_transcript(thread).iter().any(|item| {
+            matches!(&item.body, Some(v1::transcript_item::Body::Text(seg)) if seg.text == "pending hello")
+        })
+    })
+    .await;
+    let state_after = s.agents.get(AGENT_ROUTE_REPLAY).and_then(|a| a.state);
+    let second = b
+        .store
+        .send_message(thread, "second before ack")
+        .await
+        .expect("second send");
+    let transcript_texts = b
+        .store
+        .snapshot()
+        .thread_transcript(thread)
+        .iter()
+        .filter_map(|item| match &item.body {
+            Some(v1::transcript_item::Body::Text(seg)) => Some(seg.text.clone()),
+            _ => None,
+        })
+        .collect();
+    let out = PendingSend {
+        state_before,
+        send_phase: phase(&send),
+        state_after,
+        second_send_phase: phase(&second),
+        second_send_issue: issue_code(&second),
+        transcript_texts,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn send_before_runtime_ack_is_accepted_pending_in_shadow_and_daemon() {
+    let seen = parity(send_before_runtime_ack).await;
+    assert_eq!(seen.send_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(
+        seen.state_after, seen.state_before,
+        "no Running before the ack"
+    );
+    assert_eq!(seen.second_send_phase, v1::ReceiptPhase::Rejected);
+    assert_eq!(seen.second_send_issue, Some(v1::IssueCode::GateBlocked));
+    assert_eq!(seen.transcript_texts, ["pending hello"]);
+}
+
+#[derive(Debug, PartialEq)]
+struct CancelledSend {
+    stop_phase: v1::ReceiptPhase,
+    held_send_phase: v1::ReceiptPhase,
+    restart_phase: v1::ReceiptPhase,
+    send_phase: v1::ReceiptPhase,
+    send_issue: Option<v1::IssueCode>,
+    send_revision: u64,
+    send_has_result: bool,
+}
+
+/// A Send to a stopped agent is held undispatched; Restart voids it, failing its receipt with `StaleTurn`.
+async fn restart_cancels_unacked_send(b: Backend) -> CancelledSend {
+    let thread = "thread-route-replay";
+    let revived = b
+        .store
+        .restart_agent(AGENT_ROUTE_REPLAY, v1::ContextPolicy::Keep)
+        .await
+        .expect("revive the seeded terminal agent");
+    assert_ne!(phase(&revived), v1::ReceiptPhase::Rejected, "{revived:?}");
+    let target = v1::Target {
+        environment_id: ENV_LOCAL.into(),
+        mission_id: Some(MISSION_LIVE.into()),
+        thread_id: Some(thread.into()),
+        entity_id: Some(AGENT_ROUTE_REPLAY.into()),
+        ..Default::default()
+    };
+    let stop = b
+        .client
+        .stop_subtree(v1::StopSubtreeRequest {
+            meta: common::meta(target, 0),
+            scope_ref: Some(v1::Ref {
+                kind: "agents".into(),
+                id: AGENT_ROUTE_REPLAY.into(),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect("stop subtree");
+    let send = b
+        .store
+        .send_message(thread, "held by stop")
+        .await
+        .expect("send");
+    let restart = b
+        .store
+        .restart_agent(AGENT_ROUTE_REPLAY, v1::ContextPolicy::Keep)
+        .await
+        .expect("restart");
+    let settled = lookup_receipt_by_id(&b, &send.client_request_id).await;
+    let out = CancelledSend {
+        stop_phase: phase(&stop),
+        held_send_phase: phase(&send),
+        restart_phase: phase(&restart),
+        send_phase: phase(&settled),
+        send_issue: issue_code(&settled),
+        send_revision: settled.revision,
+        send_has_result: settled.result.is_some(),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn restart_fails_an_unacked_send_receipt_in_shadow_and_daemon() {
+    let seen = parity(restart_cancels_unacked_send).await;
+    assert_eq!(seen.stop_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.held_send_phase, v1::ReceiptPhase::Accepted);
+    assert_ne!(seen.restart_phase, v1::ReceiptPhase::Rejected);
+    assert_eq!(seen.send_phase, v1::ReceiptPhase::Failed);
+    assert_eq!(seen.send_issue, Some(v1::IssueCode::StaleTurn));
+    assert!(!seen.send_has_result);
+}
+
+#[derive(Debug, PartialEq)]
+struct McpServerCommands {
+    disabled_by_entity: (Option<i32>, Option<i32>),
+    staged_config_ref: String,
+    add_without_config: String,
+    config_on_disable: String,
+}
+
+async fn typed_set_mcp_server(b: Backend) -> McpServerCommands {
+    use v1::McpServerAction as A;
+    let github = v1::Target {
+        entity_id: Some("github".into()),
+        ..common::target()
+    };
+    let request = |action: A| v1::SetMcpServerRequest {
+        meta: common::meta(github.clone(), 0),
+        config_ref: None,
+        action: Some(action as i32),
+        config: None,
+    };
+    let disabled = b
+        .client
+        .set_mcp_server(request(A::Disable))
+        .await
+        .expect("disable addressed by meta.target.entity_id");
+    let state = b
+        .client
+        .list_mcp_servers(v1::ListMcpServersRequest {
+            window: window(20, ""),
+        })
+        .await
+        .expect("list mcp servers")
+        .rows
+        .into_iter()
+        .find(|row| row.server_key == "github")
+        .and_then(|row| row.state);
+    let refused = |result: Result<v1::Receipt, ClientError>| match result {
+        Err(ClientError::InvalidArgument(message)) => {
+            message.split(':').next().unwrap_or_default().to_owned()
+        }
+        other => panic!("expected INVALID_ARGUMENT, got {other:?}"),
+    };
+    let staged = v1::SetMcpServerRequest {
+        config_ref: Some(v1::Ref {
+            kind: "staged_batch".into(),
+            id: "mcp-legacy".into(),
+            ..Default::default()
+        }),
+        ..request(A::Add)
+    };
+    let config_on_disable = v1::SetMcpServerRequest {
+        config: Some(v1::McpServerConfig::default()),
+        ..request(A::Disable)
+    };
+    McpServerCommands {
+        disabled_by_entity: (disabled.phase, state),
+        staged_config_ref: refused(b.client.set_mcp_server(staged).await),
+        add_without_config: refused(b.client.set_mcp_server(request(A::Add)).await),
+        config_on_disable: refused(b.client.set_mcp_server(config_on_disable).await),
+    }
+}
+
+#[tokio::test]
+async fn typed_set_mcp_server_addresses_by_entity_and_refuses_untyped_config() {
+    let seen = parity(typed_set_mcp_server).await;
+    assert_eq!(
+        seen.disabled_by_entity,
+        (
+            Some(v1::ReceiptPhase::Completed as i32),
+            Some(v1::McpServerState::Disabled as i32)
+        )
+    );
+    assert_eq!(seen.staged_config_ref, "config_ref");
+    assert_eq!(seen.add_without_config, "config");
+    assert_eq!(seen.config_on_disable, "config");
+}
+
+#[derive(Debug, PartialEq)]
+struct AckedSend {
+    reply_phase: v1::ReceiptPhase,
+    settled_phase: v1::ReceiptPhase,
+    settled_revision: u64,
+    settled_has_result: bool,
+    settled_issue: Option<v1::IssueCode>,
+}
+
+/// An authorized Send is acked by the runtime; its stored receipt then reads Completed.
+async fn send_receipt_after_ack(b: Backend) -> AckedSend {
+    let send = b
+        .store
+        .send_message("thread-route-replay", "acked hello")
+        .await
+        .expect("send");
+    until(&b.store, |s| {
+        s.agents
+            .get(AGENT_ROUTE_REPLAY)
+            .is_some_and(|a| a.state == Some(v1::AgentState::Running as i32))
+    })
+    .await;
+    let settled = lookup_receipt_by_id(&b, &send.client_request_id).await;
+    let out = AckedSend {
+        reply_phase: phase(&send),
+        settled_phase: phase(&settled),
+        settled_revision: settled.revision,
+        settled_has_result: settled.result.is_some(),
+        settled_issue: issue_code(&settled),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn send_receipt_completes_after_ack_in_shadow_and_daemon() {
+    let seen = parity(send_receipt_after_ack).await;
+    assert_eq!(seen.reply_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.settled_phase, v1::ReceiptPhase::Completed);
+    assert!(seen.settled_has_result);
+    assert_eq!(seen.settled_issue, None);
+}

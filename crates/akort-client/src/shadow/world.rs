@@ -75,6 +75,14 @@ pub(crate) struct StoredReceipt {
 }
 
 #[derive(Debug, Clone)]
+pub(crate) struct UnackedSend {
+    /// The turn the Send starts once acked.
+    pub turn: String,
+    /// Key of its stored receipt, failed if Stop or Restart cancels the Send.
+    pub receipt_key: String,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct StagedBatch {
     pub purpose: Option<i32>,
     pub environment_id: String,
@@ -210,6 +218,10 @@ pub(crate) struct World {
     pub projects: BTreeMap<String, v1::Project>,
     pub missions: BTreeMap<String, MissionRec>,
     pub agents: BTreeMap<String, AgentRec>,
+    /// Agent → its accepted Send awaiting dispatch authorization and the runtime ack.
+    pub unacked_sends: BTreeMap<String, UnackedSend>,
+    /// Acked Sends' receipt keys and revisions, completed once the receipt is stored.
+    pub acked_receipts: Vec<(String, u64)>,
     pub waves: BTreeMap<String, v1::Wave>,
     pub wave_members: BTreeMap<String, v1::Member>,
     pub transcript: BTreeMap<String, v1::TranscriptItem>,

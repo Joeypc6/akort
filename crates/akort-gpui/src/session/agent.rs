@@ -341,6 +341,8 @@ pub fn format_receipt_issue(label: &str, receipt: &v1::Receipt) -> String {
         Some(v1::IssueCode::NotFound) => "target not found",
         Some(v1::IssueCode::OwnershipUncertain) => "ownership uncertain",
         Some(v1::IssueCode::ProviderFailure) => "provider failure",
+        Some(v1::IssueCode::SliceTooLarge) => "slice too large — split into 1-4 file lanes",
+        Some(v1::IssueCode::PlanUnreviewed) => "plan not reviewed",
         None => fallback,
     };
     if let Some(reason) = issue

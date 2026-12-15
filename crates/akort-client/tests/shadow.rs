@@ -1356,6 +1356,7 @@ async fn review_submit_follow_ups_gate_a_fresh_head() {
             reviewed_sha: "c4d1e2f".into(),
             review_slot_id: "slot-route-replay".into(),
             review_generation: node.review_generation,
+            review_round: 0,
             verdict: Some(v1::ReviewVerdict {
                 verdict: Some(v1::Verdict::Approve as i32),
                 blocking_findings: vec![],

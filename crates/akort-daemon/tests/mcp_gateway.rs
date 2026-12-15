@@ -1,0 +1,1384 @@
+#![cfg(unix)]
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use akort_daemon::authz::{CanonicalRole, ReadScope};
+use akort_daemon::fixture::ids;
+use akort_daemon::mcp::pool::MCP_SERVER_CONFIG_META_PREFIX;
+use akort_daemon::mcp::preamble::{DocHint, DocKind};
+use akort_daemon::mcp::tools::list_configured_tools_for_actor;
+use akort_daemon::mcp::{
+    DeltaPreambleBuilder, ExternalHttpClient, ExternalHttpFuture, ExternalHttpRequest,
+    ExternalHttpResponse, ExternalMcpPool, ExternalMcpServerSpec, ExternalMcpTransport,
+    ExternalPoolConfig, HARD_SECTION_LIMIT_BYTES, MAX_DELTA_PREAMBLE_BYTES, MAX_SECTION_BYTES,
+    McpGateway, McpGatewayConfig, McpTokenAuthority, MintTokenSpec, PoolKey, PreambleResult,
+    RoleInstructionContext, bind_mcp_uds, build_role_instructions, commit_delivered_cursors,
+    initialize_cursors_at_head, read_cursors, serve_mcp_uds_with_shutdown,
+};
+use akort_daemon::{Actor, AkortDaemon, v1};
+use bytes::Bytes;
+use common::{clock, owner};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+
+const COUNTS: [usize; 11] = [19, 18, 23, 10, 10, 11, 7, 11, 9, 10, 7];
+
+// Unix socket paths are capped near 108 bytes and the default temp dir can exceed that.
+struct ShortDir(PathBuf);
+
+impl ShortDir {
+    fn new() -> Self {
+        let suffix = &uuid::Uuid::now_v7().simple().to_string()[20..];
+        let path = PathBuf::from("/tmp").join(format!("akgw-{suffix}"));
+        std::fs::create_dir_all(&path).expect("mkdir");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ShortDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_in(dir: &ShortDir) -> Arc<AkortDaemon> {
+    AkortDaemon::open(
+        akort_daemon::DaemonConfig::new(dir.path())
+            .with_clock(clock())
+            .with_atlas_seed(),
+    )
+    .expect("open seeded daemon")
+}
+
+struct Rig {
+    dir: ShortDir,
+    daemon: Arc<AkortDaemon>,
+    gateway: Arc<McpGateway>,
+    socket: PathBuf,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    server: Option<tokio::task::JoinHandle<Result<(), akort_daemon::DaemonError>>>,
+}
+
+impl Rig {
+    async fn start(name: &str) -> Self {
+        let _ = name;
+        let dir = ShortDir::new();
+        let daemon = open_in(&dir);
+        Self::serve(dir, daemon, ExternalMcpPool::new()).await
+    }
+
+    async fn serve(dir: ShortDir, daemon: Arc<AkortDaemon>, pool: ExternalMcpPool) -> Self {
+        let authority = McpTokenAuthority::new().expect("authority");
+        let gateway = McpGateway::with_parts(
+            daemon.clone(),
+            Arc::new(authority),
+            Arc::new(pool),
+            McpGatewayConfig::new(),
+        );
+        let socket = dir.path().join(akort_daemon::mcp::MCP_SOCKET_FILE);
+        let listener = bind_mcp_uds(&socket).await.expect("bind mcp uds");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve_mcp_uds_with_shutdown(
+            listener,
+            gateway.clone(),
+            async move {
+                let _ = stopped.await;
+            },
+        ));
+        Self {
+            dir,
+            daemon,
+            gateway,
+            socket,
+            stop: Some(stop),
+            server: Some(server),
+        }
+    }
+
+    async fn mint(&self, agent_id: &str, role: &str, mission_id: &str) -> String {
+        mint_for(&self.gateway, agent_id, role, mission_id).await
+    }
+
+    async fn mint_role(&self, role: CanonicalRole) -> String {
+        self.mint(
+            &format!("agent-mcp-{}", role.as_str()),
+            role.as_str(),
+            ids::MISSION_LIVE,
+        )
+        .await
+    }
+
+    async fn post(&self, bearer: Option<&str>, extra: &[(&str, &str)], body: &Value) -> Reply {
+        let mut request = http::Request::post("/mcp")
+            .header("host", "akortd.local")
+            .header("content-type", "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", format!("Bearer {bearer}"));
+        }
+        for (name, value) in extra {
+            request = request.header(*name, *value);
+        }
+        send(
+            &self.socket,
+            request
+                .body(Full::new(Bytes::from(body.to_string())))
+                .expect("request"),
+        )
+        .await
+    }
+
+    async fn get(&self, bearer: &str, extra: &[(&str, &str)]) -> Reply {
+        let mut request = http::Request::get("/mcp")
+            .header("host", "akortd.local")
+            .header("accept", "text/event-stream")
+            .header("authorization", format!("Bearer {bearer}"));
+        for (name, value) in extra {
+            request = request.header(*name, *value);
+        }
+        send_headers_only(
+            &self.socket,
+            request.body(Full::new(Bytes::new())).expect("request"),
+        )
+        .await
+    }
+
+    async fn rpc(&self, bearer: &str, method: &str, params: Value) -> Value {
+        let reply = self
+            .post(
+                Some(bearer),
+                &[],
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{method}: {}", reply.text());
+        reply.json()
+    }
+
+    async fn tool_names(&self, bearer: &str) -> Vec<String> {
+        let body = self.rpc(bearer, "tools/list", json!({})).await;
+        body["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("tools/list: {body}"))
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("name").to_owned())
+            .collect()
+    }
+
+    async fn call(&self, bearer: &str, name: &str, arguments: Value) -> Value {
+        let body = self
+            .rpc(
+                bearer,
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
+            .await;
+        assert!(body.get("error").is_none(), "{name}: protocol error {body}");
+        body["result"].clone()
+    }
+
+    async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(server) = self.server.take() {
+            server.await.expect("join").expect("serve");
+        }
+        self.daemon.shutdown();
+        drop(self.dir);
+    }
+}
+
+struct Reply {
+    status: u16,
+    headers: http::HeaderMap,
+    body: Bytes,
+}
+
+impl Reply {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|e| panic!("json {e}: {}", self.text()))
+    }
+
+    fn session_id(&self) -> String {
+        self.headers
+            .get("mcp-session-id")
+            .expect("session id header")
+            .to_str()
+            .expect("ascii")
+            .to_owned()
+    }
+}
+
+async fn connect(socket: &Path) -> http1::SendRequest<Full<Bytes>> {
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .expect("connect mcp.sock");
+    let (sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    sender
+}
+
+use hyper::client::conn::http1;
+
+async fn send(socket: &Path, request: http::Request<Full<Bytes>>) -> Reply {
+    let mut sender = connect(socket).await;
+    let response = sender.send_request(request).await.expect("send");
+    let (parts, body) = response.into_parts();
+    Reply {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        body: body.collect().await.expect("body").to_bytes(),
+    }
+}
+
+// SSE responses never end; only the status line and headers are read.
+async fn send_headers_only(socket: &Path, request: http::Request<Full<Bytes>>) -> Reply {
+    let mut sender = connect(socket).await;
+    let response = sender.send_request(request).await.expect("send");
+    let (parts, body) = response.into_parts();
+    let body = if parts.status.is_success() {
+        Bytes::new()
+    } else {
+        body.collect().await.expect("body").to_bytes()
+    };
+    Reply {
+        status: parts.status.as_u16(),
+        headers: parts.headers,
+        body,
+    }
+}
+
+async fn ensure_agent(daemon: &AkortDaemon, agent_id: &str, role: &str, mission_id: &str) {
+    let (agent_id, role, mission_id) =
+        (agent_id.to_owned(), role.to_owned(), mission_id.to_owned());
+    daemon
+        .host(move |tx| {
+            if tx.get::<v1::Agent>(&agent_id).is_some() {
+                return Ok(());
+            }
+            let record = v1::Agent {
+                r#ref: Some(tx.make_ref("agents", &agent_id, 0)),
+                parent_id: None,
+                thread_id: format!("thread-{agent_id}"),
+                title: agent_id.clone(),
+                role_key: role,
+                state: Some(v1::AgentState::Running as i32),
+                overlay: None,
+                pin_ref: None,
+                stage_ref: None,
+                child_count: 0,
+                wave_id: None,
+                execution_environment_id: ids::ENV_LOCAL.into(),
+            };
+            tx.internal().agents.insert(
+                agent_id.clone(),
+                akort_daemon::state::AgentMeta {
+                    mission_id,
+                    turn_id: format!("turn-{agent_id}"),
+                    ..Default::default()
+                },
+            );
+            tx.put(record);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("insert agent");
+}
+
+async fn ensure_live_pin(daemon: &AkortDaemon, agent_id: &str) -> u64 {
+    let agent_id = agent_id.to_owned();
+    daemon
+        .host(move |tx| {
+            if let Some(pin) = tx.get::<v1::Pin>(&agent_id) {
+                return Ok(pin.generation);
+            }
+            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &agent_id, 1)?;
+            let pin_ref = tx.make_ref("pins", &agent_id, generation);
+            tx.put(v1::Pin {
+                r#ref: Some(pin_ref.clone()),
+                agent_id: agent_id.clone(),
+                generation,
+                ..Default::default()
+            });
+            if let Some(mut agent) = tx.get::<v1::Agent>(&agent_id).cloned() {
+                agent.pin_ref = Some(pin_ref);
+                tx.put(agent);
+            }
+            Ok(generation)
+        })
+        .await
+        .expect("host")
+        .expect("seed live pin")
+}
+
+async fn mint_for(gateway: &McpGateway, agent_id: &str, role: &str, mission_id: &str) -> String {
+    let daemon = gateway.daemon();
+    ensure_agent(daemon, agent_id, role, mission_id).await;
+    let pin_generation = ensure_live_pin(daemon, agent_id).await;
+    let owner_epoch = daemon.read(|s| {
+        s.internal
+            .missions
+            .get(mission_id)
+            .expect("mission")
+            .owner_epoch
+    });
+    gateway
+        .authority()
+        .mint_agent_token(
+            daemon,
+            MintTokenSpec {
+                agent_id: agent_id.into(),
+                role_key: role.into(),
+                mission_id: mission_id.into(),
+                owner_epoch,
+                pin_generation,
+            },
+        )
+        .await
+        .expect("mint token")
+        .bearer()
+        .to_owned()
+}
+
+async fn commit_external_server(daemon: &AkortDaemon, server_key: &str, generation: u64) {
+    let server_key = server_key.to_owned();
+    daemon
+        .host(move |tx| {
+            tx.put(v1::McpServer {
+                r#ref: Some(tx.make_ref("mcp_servers", &server_key, generation)),
+                server_key: server_key.clone(),
+                label: server_key.clone(),
+                transport_key: "streamable_http".into(),
+                state: Some(v1::McpServerState::Enabled as i32),
+                ..Default::default()
+            });
+            let config = json!({
+                "transport": {
+                    "kind": "streamable_http",
+                    "url": format!("http://127.0.0.1:1/{server_key}/ws"),
+                },
+                "allowed_roles": ["lead"],
+            });
+            tx.sql
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                    rusqlite::params![
+                        format!("{MCP_SERVER_CONFIG_META_PREFIX}{server_key}"),
+                        config.to_string()
+                    ],
+                )
+                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("commit external server");
+}
+
+fn name_set(names: &[String]) -> BTreeSet<&str> {
+    names.iter().map(String::as_str).collect()
+}
+
+// 1
+#[tokio::test]
+async fn unauthenticated_grpc_is_rejected_and_actor_authorized_read_and_submit_succeed() {
+    use tonic::metadata::MetadataValue;
+    let dir = ShortDir::new();
+    let daemon = open_in(&dir);
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = tcp.local_addr().expect("addr");
+    let (stop_tcp, stopped_tcp) = tokio::sync::oneshot::channel::<()>();
+    let tcp_server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        tcp,
+        daemon.clone(),
+        async move {
+            let _ = stopped_tcp.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let mut missions = v1::mission_service_client::MissionServiceClient::new(channel.clone());
+    let unary = missions
+        .list_missions(v1::ListMissionsRequest::default())
+        .await
+        .expect_err("unauthenticated loopback call");
+    assert_eq!(unary.code(), tonic::Code::Unauthenticated);
+    let (_tx, rx) = tokio::sync::mpsc::channel::<v1::ClientFrame>(1);
+    let stream = v1::event_stream_service_client::EventStreamServiceClient::new(channel)
+        .sync_events(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .expect_err("unauthenticated loopback stream");
+    assert_eq!(stream.code(), tonic::Code::Unauthenticated);
+    let _ = stop_tcp.send(());
+    tcp_server.await.expect("join").expect("serve");
+
+    let socket = dir.path().join(akort_daemon::daemon::UNIX_SOCKET_FILE);
+    let listener = akort_daemon::server::bind_uds(&socket).await.expect("uds");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::server::serve_unix_listener_with_shutdown(
+        listener,
+        daemon.clone(),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let path = socket.clone();
+    let uds = tonic::transport::Endpoint::try_from("http://[::]:50051")
+        .expect("endpoint")
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let path = path.clone();
+            async move {
+                Ok::<_, std::io::Error>(TokioIo::new(tokio::net::UnixStream::connect(path).await?))
+            }
+        }))
+        .await
+        .expect("connect uds");
+    let mut missions = v1::mission_service_client::MissionServiceClient::new(uds);
+    assert_eq!(
+        missions
+            .list_missions(v1::ListMissionsRequest::default())
+            .await
+            .expect_err("UDS without token")
+            .code(),
+        tonic::Code::Unauthenticated
+    );
+    let mut with_token = tonic::Request::new(v1::ListMissionsRequest::default());
+    with_token.metadata_mut().insert(
+        akort_daemon::server::CREDENTIAL_HEADER,
+        MetadataValue::try_from(daemon.owner_session_token()).expect("metadata"),
+    );
+    assert!(
+        !missions
+            .list_missions(with_token)
+            .await
+            .expect("UDS plus session token")
+            .into_inner()
+            .rows
+            .is_empty()
+    );
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
+
+    let gateway = McpGateway::new(
+        daemon.clone(),
+        McpTokenAuthority::new().expect("authority"),
+        ExternalMcpPool::new(),
+    );
+    let bearer = mint_for(
+        &gateway,
+        "agent-mcp-gw-w1",
+        "implementer",
+        ids::MISSION_LIVE,
+    )
+    .await;
+    let agent = gateway
+        .authority()
+        .verify_agent_token(&daemon, &bearer)
+        .await
+        .expect("verified agent actor");
+    let rows = daemon
+        .read_authorized(
+            &agent,
+            ReadScope::Plan {
+                mission_id: Some(ids::MISSION_LIVE.into()),
+                node_id: None,
+            },
+            |state| state.rows::<v1::PlanNode>().len(),
+        )
+        .await
+        .expect("actor-authorized read");
+    assert!(rows > 0);
+    assert_eq!(
+        daemon
+            .read_authorized(&agent, ReadScope::HostAdmin, |_| ())
+            .await
+            .expect_err("agent lacks HostAdmin read")
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+
+    let mission_rev = daemon.read(|s| {
+        s.get::<v1::Mission>(ids::MISSION_LIVE)
+            .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+            .expect("mission revision")
+    });
+    let pause = |actor: Actor, revision: u64| {
+        let daemon = daemon.clone();
+        async move {
+            daemon
+                .submit(
+                    &actor,
+                    v1::PauseTreeRequest {
+                        meta: common::meta(common::mission(ids::MISSION_LIVE), revision),
+                    },
+                )
+                .await
+        }
+    };
+    assert_eq!(
+        pause(agent.clone(), mission_rev)
+            .await
+            .expect_err("agent cannot pause the tree")
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    common::assert_accepted(&pause(owner(), mission_rev).await.expect("owner submit"));
+    common::shutdown(daemon);
+}
+
+// 2
+#[tokio::test]
+async fn tools_list_over_the_socket_has_exact_counts_for_all_eleven_roles() {
+    let rig = Rig::start("mcp-gw-counts").await;
+    let mut counts = Vec::new();
+    for role in CanonicalRole::ALL {
+        let bearer = rig.mint_role(role).await;
+        let names = rig.tool_names(&bearer).await;
+        assert!(names.iter().all(|n| n.starts_with("akort.")), "{names:?}");
+        assert_eq!(
+            names.len(),
+            names.iter().collect::<BTreeSet<_>>().len(),
+            "{role:?} duplicate tools"
+        );
+        counts.push(names.len());
+    }
+    assert_eq!(counts, COUNTS);
+    rig.stop().await;
+}
+
+// 3
+#[tokio::test]
+async fn coordinators_never_list_leaf_tools_and_spawn_tools_are_depth_scoped() {
+    let rig = Rig::start("mcp-gw-surface").await;
+    let listed = |role| {
+        let rig = &rig;
+        async move {
+            let bearer = rig.mint_role(role).await;
+            rig.tool_names(&bearer).await
+        }
+    };
+    let root = listed(CanonicalRole::Root).await;
+    let sub = listed(CanonicalRole::SubCoordinator).await;
+    let lead = listed(CanonicalRole::Lead).await;
+    for (label, names) in [("root", &root), ("sub_coordinator", &sub)] {
+        let set = name_set(names);
+        for tool in [
+            "implement",
+            "fanout",
+            "request_review",
+            "run_tests",
+            "file_grant",
+            "lease_manage",
+            "lane_verify",
+        ] {
+            assert!(
+                !set.contains(format!("akort.{tool}").as_str()),
+                "{label} has {tool}"
+            );
+        }
+    }
+    assert!(name_set(&root).contains("akort.spawn_coordinator"));
+    assert!(name_set(&root).contains("akort.spawn_lead"));
+    assert!(name_set(&sub).contains("akort.spawn_lead"));
+    assert!(!name_set(&sub).contains("akort.spawn_coordinator"));
+    assert!(!name_set(&lead).contains("akort.spawn_coordinator"));
+    assert!(!name_set(&lead).contains("akort.spawn_lead"));
+    for tool in ["implement", "fanout", "request_review", "run_tests"] {
+        assert!(
+            name_set(&lead).contains(format!("akort.{tool}").as_str()),
+            "lead {tool}"
+        );
+    }
+    rig.stop().await;
+}
+
+// 4
+#[tokio::test]
+async fn implement_slice_cap_rejects_five_files_with_next_step_and_passes_one() {
+    let rig = Rig::start("mcp-gw-slice").await;
+    let lead = rig.mint("agent-mcp-lead", "lead", ids::MISSION_LIVE).await;
+    let args = |n: usize| {
+        let files: Vec<String> = (0..n).map(|i| format!("src/slice_{i}.rs")).collect();
+        json!({ "parent_id": "agent-mcp-lead", "task": "slice cap probe", "owned_files": files })
+    };
+
+    let big = rig.call(&lead, "akort.implement", args(5)).await;
+    assert_eq!(big["isError"], json!(true), "{big}");
+    assert!(big.to_string().contains("SLICE_TOO_LARGE"), "{big}");
+    let structured = &big["structuredContent"];
+    assert!(structured["next_step"]["hint"].is_string(), "{big}");
+    assert_eq!(structured["next_call"], json!("akort.implement"), "{big}");
+    assert_eq!(
+        structured["args"]["owned_files"]
+            .as_array()
+            .expect("files")
+            .len(),
+        4,
+        "{big}"
+    );
+
+    let one = rig.call(&lead, "akort.implement", args(1)).await;
+    assert!(!one.to_string().contains("SLICE_TOO_LARGE"), "{one}");
+    assert!(one["structuredContent"]["next_step"].is_object(), "{one}");
+    rig.stop().await;
+}
+
+// 5
+#[tokio::test]
+async fn delegate_custom_is_hidden_until_a_custom_role_config_exists() {
+    let rig = Rig::start("mcp-gw-custom").await;
+    let lead = rig.mint_role(CanonicalRole::Lead).await;
+    let before = rig.tool_names(&lead).await;
+    assert!(!before.iter().any(|n| n == "akort.delegate_custom"));
+    assert_eq!(before.len(), 23);
+
+    rig.daemon
+        .host(|tx| {
+            tx.sql
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, '{}')",
+                    [format!(
+                        "{}auditor",
+                        akort_daemon::harness::ROLE_CONFIG_META_PREFIX
+                    )],
+                )
+                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("write custom role");
+
+    let after = rig.tool_names(&lead).await;
+    assert!(
+        after.iter().any(|n| n == "akort.delegate_custom"),
+        "{after:?}"
+    );
+    assert_eq!(after.len(), 24);
+    let direct = list_configured_tools_for_actor(
+        &rig.daemon,
+        &rig.gateway
+            .authority()
+            .verify_agent_token(&rig.daemon, &lead)
+            .await
+            .expect("lead actor"),
+    )
+    .await
+    .expect("configured list");
+    assert_eq!(direct.len(), 24);
+    rig.stop().await;
+}
+
+// 6
+#[test]
+fn turn_one_header_has_no_doc_bodies_and_every_section_is_under_the_limit() {
+    const BODY: &str = "ARCHITECTURE-DOC-BODY-SENTINEL-";
+    let hints = [
+        DocHint {
+            id: "doc-invariants".into(),
+            summary: "no shared mutable state".into(),
+            kind: DocKind::Invariant,
+        },
+        DocHint {
+            id: "doc-background".into(),
+            summary: "history".into(),
+            kind: DocKind::Background,
+        },
+    ];
+    let ctx = RoleInstructionContext {
+        mission_id: ids::MISSION_LIVE.into(),
+        agent_id: ids::AGENT_COORDINATOR.into(),
+        thread_id: "thread-1".into(),
+        depth: 1,
+        worktree_path: Some("/work/lane".into()),
+        owned_files: (0..400)
+            .map(|i| format!("crates/x/src/file_{i:03}.rs"))
+            .collect(),
+        stages: vec![],
+    };
+    const { assert!(MAX_SECTION_BYTES < HARD_SECTION_LIMIT_BYTES && HARD_SECTION_LIMIT_BYTES == 4_000) };
+    for role in CanonicalRole::ALL {
+        let instructions = build_role_instructions(role, &[])
+            .with_session_context(&ctx)
+            .with_doc_hints(&hints);
+        instructions.verify_bounds().expect("bounds");
+        for section in &instructions.sections {
+            assert!(
+                section.byte_len() < 4_000 && section.byte_len() <= MAX_SECTION_BYTES,
+                "{role:?}/{} is {} bytes",
+                section.id,
+                section.byte_len()
+            );
+        }
+        let rendered = instructions.render();
+        assert!(!rendered.contains(BODY));
+        assert!(
+            !rendered.contains("<roles>"),
+            "{role:?} dumps a role catalog"
+        );
+        let docs = instructions
+            .sections
+            .iter()
+            .find(|s| s.id == "matching_doc_ids")
+            .expect("doc pointer section");
+        assert!(docs.body.len() <= 60 * 4, "{}", docs.body.len());
+        assert!(docs.body.contains("[kind=invariant] doc-invariants"));
+        assert!(!instructions.static_prefix().contains("doc-invariants"));
+    }
+}
+
+// 7
+#[tokio::test]
+async fn bad_origin_gets_403_and_session_ids_are_bound_to_their_creator() {
+    let rig = Rig::start("mcp-gw-origin").await;
+    let alice = rig
+        .mint("agent-mcp-alice", "implementer", ids::MISSION_LIVE)
+        .await;
+    let bob = rig
+        .mint("agent-mcp-bob", "implementer", ids::MISSION_LIVE)
+        .await;
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+    for origin in [
+        "https://evil.example",
+        "http://evil.example",
+        "http://localhost.evil.example",
+        "null",
+    ] {
+        let reply = rig.post(Some(&alice), &[("origin", origin)], &list).await;
+        assert_eq!(reply.status, 403, "{origin}: {}", reply.text());
+        let anon = rig.post(None, &[("origin", origin)], &list).await;
+        assert_eq!(anon.status, 403, "origin is checked before auth: {origin}");
+    }
+    assert_eq!(
+        rig.get(&alice, &[("origin", "https://evil.example")])
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        rig.post(Some(&alice), &[("origin", "http://127.0.0.1:4321")], &list)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(rig.post(None, &[], &list).await.status, 401);
+
+    let init = rig
+        .post(
+            Some(&alice),
+            &[],
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        )
+        .await;
+    assert_eq!(init.status, 200);
+    let sid = init.session_id();
+    assert_eq!(rig.gateway.session_count(), 1);
+
+    let own = rig
+        .post(Some(&alice), &[("mcp-session-id", &sid)], &list)
+        .await;
+    assert_eq!(own.status, 200, "{}", own.text());
+    let stolen = rig
+        .post(Some(&bob), &[("mcp-session-id", &sid)], &list)
+        .await;
+    assert_eq!(stolen.status, 403, "{}", stolen.text());
+    assert_eq!(rig.get(&bob, &[("mcp-session-id", &sid)]).await.status, 403);
+    let delete = http::Request::delete("/mcp")
+        .header("host", "akortd.local")
+        .header("authorization", format!("Bearer {bob}"))
+        .header("mcp-session-id", &sid)
+        .body(Full::new(Bytes::new()))
+        .expect("request");
+    assert_eq!(send(&rig.socket, delete).await.status, 403);
+    assert_eq!(
+        rig.gateway.session_count(),
+        1,
+        "bob could not close alice's session"
+    );
+    assert_eq!(
+        rig.get(&alice, &[("mcp-session-id", &sid)]).await.status,
+        200
+    );
+    rig.stop().await;
+}
+
+// 8
+#[derive(Default)]
+struct FakeExternal {
+    initializes: parking_lot::Mutex<BTreeMap<String, usize>>,
+    calls: AtomicUsize,
+}
+
+impl ExternalHttpClient for FakeExternal {
+    fn send<'a>(&'a self, request: ExternalHttpRequest) -> ExternalHttpFuture<'a> {
+        Box::pin(async move {
+            let mut headers = BTreeMap::new();
+            let mut body = Bytes::new();
+            if let Some(sent) = request.body.as_deref() {
+                let sent: Value = serde_json::from_slice(sent)?;
+                let result = match sent["method"].as_str() {
+                    Some("initialize") => {
+                        *self
+                            .initializes
+                            .lock()
+                            .entry(request.url.clone())
+                            .or_default() += 1;
+                        headers.insert("mcp-session-id".to_owned(), "ext-session".to_owned());
+                        Some(json!({}))
+                    }
+                    Some("tools/list") if request.url.contains("/broken/") => Some(json!({})),
+                    Some("tools/list") => Some(json!({ "tools": [
+                        { "name": "lookup", "description": "d", "inputSchema": { "type": "object" } }
+                    ] })),
+                    Some("tools/call") => {
+                        self.calls.fetch_add(1, Ordering::AcqRel);
+                        Some(
+                            json!({ "content": [{ "type": "text", "text": request.url }], "isError": false }),
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(result) = result {
+                    body = Bytes::from(serde_json::to_vec(
+                        &json!({ "jsonrpc": "2.0", "id": sent["id"], "result": result }),
+                    )?);
+                }
+            }
+            Ok(ExternalHttpResponse {
+                status: http::StatusCode::OK,
+                headers,
+                body,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn external_pool_keys_workers_by_server_credential_and_workspace() {
+    let fake = Arc::new(FakeExternal::default());
+    let pool =
+        ExternalMcpPool::with_config(ExternalPoolConfig::new().with_http_client(fake.clone()));
+    let spec = |cred: &str, ws: &str| {
+        ExternalMcpServerSpec::new(
+            "docs",
+            ExternalMcpTransport::StreamableHttp {
+                url: format!("http://127.0.0.1:1/{cred}/{ws}"),
+                headers: BTreeMap::new(),
+            },
+            cred,
+            ws,
+        )
+        .with_allowed_roles(["lead"])
+    };
+    let key = |cred: &str, ws: &str| PoolKey {
+        server_key: "docs".into(),
+        credential_scope_digest: cred.into(),
+        workspace_scope: ws.into(),
+    };
+    for (cred, ws) in [("cred-a", "ws-1"), ("cred-a", "ws-2"), ("cred-b", "ws-1")] {
+        assert_eq!(
+            pool.register_server(spec(cred, ws)).expect("register"),
+            key(cred, ws)
+        );
+    }
+    for (agent, cred, ws) in [
+        ("agent-a1", "cred-a", "ws-1"),
+        ("agent-a2", "cred-a", "ws-1"),
+        ("agent-a3", "cred-a", "ws-2"),
+        ("agent-b1", "cred-b", "ws-1"),
+    ] {
+        pool.bind_agent_scope(agent, cred, ws).expect("bind");
+    }
+    let actor = |agent: &str| {
+        Actor::agent(
+            format!("tok-{agent}"),
+            agent,
+            "lead",
+            ids::MISSION_LIVE,
+            1,
+            1,
+        )
+    };
+
+    let daemon_dir = ShortDir::new();
+    let daemon = open_in(&daemon_dir);
+    // Agent discovery is fenced by committed state, so scope keying is listed per scope.
+    for (cred, ws) in [
+        ("cred-a", "ws-1"),
+        ("cred-a", "ws-1"),
+        ("cred-a", "ws-2"),
+        ("cred-b", "ws-1"),
+    ] {
+        let tools = pool
+            .list_tools_for_scope(&owner(), cred, ws)
+            .await
+            .expect("list scope");
+        assert_eq!(
+            tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            ["ext__docs__lookup"],
+            "{cred}/{ws}"
+        );
+    }
+    for agent in ["agent-a1", "agent-unbound"] {
+        assert!(
+            pool.list_tools_for_actor(&daemon, &actor(agent))
+                .await
+                .is_empty(),
+            "{agent} holds no committed server grant"
+        );
+    }
+    assert_eq!(
+        pool.active_pool_keys(),
+        [
+            key("cred-a", "ws-1"),
+            key("cred-a", "ws-2"),
+            key("cred-b", "ws-1")
+        ]
+    );
+    let initializes = fake.initializes.lock().clone();
+    assert_eq!(initializes.len(), 3, "{initializes:?}");
+    assert!(
+        initializes.values().all(|n| *n == 1),
+        "same scope shares one worker: {initializes:?}"
+    );
+
+    pool.bind_agent_scope("owner", "cred-b", "ws-1")
+        .expect("bind owner");
+    let result = pool
+        .call_tool(&daemon, &owner(), "ext__docs__lookup", json!({}))
+        .await
+        .expect("owner call");
+    assert!(
+        result.payload.to_string().contains("/cred-b/ws-1"),
+        "{}",
+        result.payload
+    );
+
+    pool.bind_agent_scope("agent-c1", "cred-c", "ws-1")
+        .expect("bind");
+    let denied = pool
+        .call_tool(&daemon, &actor("agent-c1"), "ext__docs__lookup", json!({}))
+        .await
+        .expect_err("a foreign credential cannot reach another scope's worker");
+    assert_eq!(denied.code(), "NOT_FOUND");
+    assert_eq!(fake.calls.load(Ordering::Acquire), 1);
+    assert_eq!(pool.active_pool_keys().len(), 3);
+    daemon.shutdown();
+}
+
+// 9
+async fn put_normal(daemon: &AkortDaemon, i: u64) {
+    daemon
+        .host(move |tx| {
+            let mut node = tx
+                .get::<v1::PlanNode>(ids::NODE_MAP_VIEW)
+                .cloned()
+                .expect("node");
+            node.revision += 1;
+            node.title = Some(format!(
+                "Map view update iteration {i:02} with extra detail"
+            ));
+            tx.put(node);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("normal event");
+}
+
+async fn emit_critical(daemon: &AkortDaemon) {
+    daemon
+        .host(|tx| {
+            let mut mission = tx
+                .get::<v1::Mission>(ids::MISSION_LIVE)
+                .cloned()
+                .expect("mission");
+            mission.pause_phase = Some(v1::PausePhase::Paused as i32);
+            tx.put(mission);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("critical event");
+}
+
+#[tokio::test]
+async fn dual_cursor_preamble_never_skips_normal_events_and_replays_after_a_crash() {
+    const AGENT: &str = "agent-w001";
+    let dir = ShortDir::new();
+    let daemon = open_in(&dir);
+    let builder = DeltaPreambleBuilder::new();
+
+    initialize_cursors_at_head(&daemon, AGENT)
+        .await
+        .expect("init");
+    let clean = builder
+        .build(&daemon, AGENT, Some(daemon.stream_epoch()))
+        .await
+        .expect("clean build");
+    assert!(clean.is_clean());
+    assert_eq!(
+        clean.as_str().len(),
+        0,
+        "empty state is a zero-byte preamble"
+    );
+    assert_eq!(clean.estimated_tokens(), 0);
+
+    for i in 0..45 {
+        put_normal(&daemon, i).await;
+    }
+    let normal_tail = daemon.head();
+    emit_critical(&daemon).await;
+    let head = daemon.head();
+    assert!(head > normal_tail);
+
+    let first = builder
+        .build(&daemon, AGENT, Some(daemon.stream_epoch()))
+        .await
+        .expect("first delta");
+    let PreambleResult::Delta {
+        ref text,
+        critical_count,
+        normal_count,
+        deferred_normal_count,
+        pending_cursors,
+        ..
+    } = first
+    else {
+        panic!("expected delta, got {first:?}");
+    };
+    assert!(text.len() <= MAX_DELTA_PREAMBLE_BYTES);
+    assert!(critical_count >= 1 && text.contains("[Pause]"), "{text}");
+    assert!(deferred_normal_count > 0 && normal_count > 0);
+    assert_eq!(pending_cursors.critical_cursor_seq, head);
+    assert!(
+        pending_cursors.normal_cursor_seq < normal_tail,
+        "a later critical event must not advance the normal cursor past unrendered normal events"
+    );
+    assert!(text.find("[DELTA CRITICAL]") < text.find("[DELTA NORMAL]"));
+    let before = read_cursors(&daemon, AGENT).await.expect("cursors");
+    assert!(
+        before.critical_cursor_seq < head,
+        "nothing committed before acceptance"
+    );
+
+    // Crash before commit: reopen the same ledger and rebuild.
+    let epoch = daemon.stream_epoch().to_owned();
+    common::shutdown(daemon);
+    let daemon = open_in(&dir);
+    assert_eq!(
+        daemon.stream_epoch(),
+        epoch,
+        "the stream epoch survives a restart"
+    );
+    let replay = builder
+        .build(&daemon, AGENT, Some(&epoch))
+        .await
+        .expect("replay after crash");
+    assert_eq!(
+        replay, first,
+        "an undelivered preamble replays byte-identically"
+    );
+
+    commit_delivered_cursors(&daemon, AGENT, pending_cursors)
+        .await
+        .expect("commit");
+    let mut delivered_normal = normal_count;
+    for turn in 0..20 {
+        match builder
+            .build(&daemon, AGENT, Some(&epoch))
+            .await
+            .expect("next delta")
+        {
+            PreambleResult::Clean { .. } => {
+                assert_eq!(
+                    delivered_normal, 45,
+                    "every normal event delivered exactly once"
+                );
+                let done = read_cursors(&daemon, AGENT).await.expect("cursors");
+                assert_eq!(done.critical_cursor_seq, head);
+                assert_eq!(done.normal_cursor_seq, head);
+                common::shutdown(daemon);
+                return;
+            }
+            PreambleResult::Delta {
+                critical_count,
+                normal_count,
+                pending_cursors,
+                ..
+            } => {
+                assert_eq!(
+                    critical_count, 0,
+                    "turn {turn}: committed critical events never replay"
+                );
+                delivered_normal += normal_count;
+                commit_delivered_cursors(&daemon, AGENT, pending_cursors)
+                    .await
+                    .expect("commit");
+            }
+            PreambleResult::SnapshotExpired { .. } => panic!("unexpected snapshot expiry"),
+        }
+    }
+    panic!("preamble drain did not converge");
+}
+
+// 10
+#[tokio::test]
+async fn every_tools_call_result_carries_next_step() {
+    let rig = Rig::start("mcp-gw-next-step").await;
+    let lead = rig.mint("agent-mcp-lead", "lead", ids::MISSION_LIVE).await;
+    let worker = rig
+        .mint("agent-mcp-worker", "implementer", ids::MISSION_LIVE)
+        .await;
+    let files = |n: usize| (0..n).map(|i| format!("src/n_{i}.rs")).collect::<Vec<_>>();
+    let cases = [
+        (
+            &lead,
+            "akort.plan_manage",
+            json!({ "action": "list_nodes" }),
+            false,
+        ),
+        (
+            &lead,
+            "akort.implement",
+            json!({ "parent_id": "agent-mcp-lead", "task": "t", "owned_files": files(5) }),
+            true,
+        ),
+        (
+            &lead,
+            "akort.implement",
+            json!({ "parent_id": "agent-mcp-lead", "task": "t", "owned_files": files(1) }),
+            false,
+        ),
+        (&worker, "akort.spawn_lead", json!({ "task": "x" }), true),
+        (&lead, "akort.stage_update", json!({}), true),
+    ];
+    let mut successes = 0;
+    for (bearer, tool, args, expect_error) in cases {
+        let result = rig.call(bearer, tool, args.clone()).await;
+        let step = &result["structuredContent"]["next_step"];
+        assert!(step.is_object(), "{tool} {args}: {result}");
+        assert!(
+            step["hint"].as_str().is_some_and(|h| !h.is_empty()),
+            "{tool}: {result}"
+        );
+        let text: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().expect("text"))
+                .expect("text is json");
+        assert_eq!(
+            &text["next_step"], step,
+            "{tool}: content mirrors structuredContent"
+        );
+        if expect_error {
+            assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+        } else if result["isError"] == json!(false) {
+            successes += 1;
+        }
+    }
+    assert!(
+        successes >= 1,
+        "at least one successful call carried next_step"
+    );
+    rig.stop().await;
+}
+
+// 11
+#[tokio::test]
+async fn malformed_tools_call_envelopes_and_unknown_builtin_names_are_jsonrpc_errors() {
+    let rig = Rig::start("mcp-gw-envelope").await;
+    let worker = rig
+        .mint("agent-mcp-worker", "implementer", ids::MISSION_LIVE)
+        .await;
+    for params in [
+        json!([]),
+        json!({}),
+        json!({ "name": 3 }),
+        json!({ "name": "akort.stage_update", "arguments": [] }),
+        json!({ "name": "akort.stage_update", "arguments": "x" }),
+        json!({ "name": "akort.stage_update", "arguments": null }),
+        json!({ "name": "akort.no_such_tool" }),
+        json!({ "name": "bogus", "arguments": {} }),
+    ] {
+        let body = rig.rpc(&worker, "tools/call", params.clone()).await;
+        assert_eq!(body["error"]["code"], json!(-32602), "{params}: {body}");
+        assert_eq!(
+            body["error"]["data"]["akort_code"],
+            json!("INVALID_ARGUMENT"),
+            "{params}: {body}"
+        );
+        assert!(body.get("result").is_none(), "{params}: {body}");
+    }
+    rig.stop().await;
+}
+
+// 12
+#[tokio::test]
+async fn unknown_external_tool_names_are_jsonrpc_errors_and_advertised_ones_dispatch() {
+    let fake = Arc::new(FakeExternal::default());
+    let pool =
+        ExternalMcpPool::with_config(ExternalPoolConfig::new().with_http_client(fake.clone()));
+    pool.register_server(
+        ExternalMcpServerSpec::new(
+            "docs",
+            ExternalMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:1/cred/ws".into(),
+                headers: BTreeMap::new(),
+            },
+            "cred",
+            "ws",
+        )
+        .with_allowed_roles(["lead"])
+        .with_generation(1),
+    )
+    .expect("register");
+    pool.bind_agent_scope("agent-mcp-lead", "cred", "ws")
+        .expect("bind");
+    let dir = ShortDir::new();
+    let daemon = open_in(&dir);
+    commit_external_server(&daemon, "docs", 1).await;
+    let rig = Rig::serve(dir, daemon, pool).await;
+    let lead = rig.mint("agent-mcp-lead", "lead", ids::MISSION_LIVE).await;
+
+    for name in ["ext__docs__missing", "ext__nosuch__lookup", "ext__"] {
+        let body = rig
+            .rpc(
+                &lead,
+                "tools/call",
+                json!({ "name": name, "arguments": {} }),
+            )
+            .await;
+        assert_eq!(body["error"]["code"], json!(-32602), "{name}: {body}");
+        assert!(body.get("result").is_none(), "{name}: {body}");
+    }
+    assert_eq!(fake.calls.load(Ordering::Acquire), 0);
+
+    let ok = rig.call(&lead, "ext__docs__lookup", json!({})).await;
+    assert_eq!(ok["isError"], json!(false), "{ok}");
+    assert!(ok["structuredContent"]["next_step"].is_object(), "{ok}");
+    assert_eq!(fake.calls.load(Ordering::Acquire), 1);
+    rig.stop().await;
+}
+
+// 13
+#[tokio::test]
+async fn genuine_tool_failures_stay_is_error_results_with_next_step() {
+    let rig = Rig::start("mcp-gw-tool-failure").await;
+    let lead = rig.mint("agent-mcp-lead", "lead", ids::MISSION_LIVE).await;
+    let worker = rig
+        .mint("agent-mcp-worker", "implementer", ids::MISSION_LIVE)
+        .await;
+    for (bearer, tool, args) in [
+        (&lead, "akort.stage_update", json!({})),
+        (&worker, "akort.spawn_lead", json!({ "task": "x" })),
+    ] {
+        let result = rig.call(bearer, tool, args).await;
+        assert_eq!(result["isError"], json!(true), "{tool}: {result}");
+        let hint = &result["structuredContent"]["next_step"]["hint"];
+        assert!(
+            hint.as_str().is_some_and(|h| !h.is_empty()),
+            "{tool}: {result}"
+        );
+    }
+    rig.stop().await;
+}
+
+// 14
+#[tokio::test]
+async fn an_unrelated_servers_listing_failure_does_not_change_unknown_tool_resolution() {
+    let fake = Arc::new(FakeExternal::default());
+    let pool =
+        ExternalMcpPool::with_config(ExternalPoolConfig::new().with_http_client(fake.clone()));
+    for server in ["docs", "broken"] {
+        pool.register_server(
+            ExternalMcpServerSpec::new(
+                server,
+                ExternalMcpTransport::StreamableHttp {
+                    url: format!("http://127.0.0.1:1/{server}/ws"),
+                    headers: BTreeMap::new(),
+                },
+                "cred",
+                "ws",
+            )
+            .with_allowed_roles(["lead"])
+            .with_generation(1),
+        )
+        .expect("register");
+    }
+    pool.bind_agent_scope("agent-mcp-lead", "cred", "ws")
+        .expect("bind");
+    let dir = ShortDir::new();
+    let daemon = open_in(&dir);
+    for server in ["docs", "broken"] {
+        commit_external_server(&daemon, server, 1).await;
+    }
+    let rig = Rig::serve(dir, daemon, pool).await;
+    let lead = rig.mint("agent-mcp-lead", "lead", ids::MISSION_LIVE).await;
+
+    for name in ["ext__docs__missing", "ext__nosuch__lookup"] {
+        let body = rig
+            .rpc(
+                &lead,
+                "tools/call",
+                json!({ "name": name, "arguments": {} }),
+            )
+            .await;
+        assert_eq!(body["error"]["code"], json!(-32602), "{name}: {body}");
+        assert!(body.get("result").is_none(), "{name}: {body}");
+    }
+
+    let broken = rig.call(&lead, "ext__broken__lookup", json!({})).await;
+    assert_eq!(broken["isError"], json!(true), "{broken}");
+    assert!(
+        broken["structuredContent"]["next_step"]["hint"]
+            .as_str()
+            .is_some_and(|h| !h.is_empty()),
+        "{broken}"
+    );
+
+    let ok = rig.call(&lead, "ext__docs__lookup", json!({})).await;
+    assert_eq!(ok["isError"], json!(false), "{ok}");
+    assert!(ok["structuredContent"]["next_step"].is_object(), "{ok}");
+    assert_eq!(fake.calls.load(Ordering::Acquire), 1);
+
+    let listed = rig.tool_names(&lead).await;
+    assert!(
+        listed.iter().any(|n| n == "ext__docs__lookup"),
+        "{listed:?}"
+    );
+    assert!(
+        listed.iter().all(|n| !n.starts_with("ext__broken__")),
+        "{listed:?}"
+    );
+    assert!(
+        listed.iter().any(|n| n.starts_with("akort.")),
+        "built-ins stay listed: {listed:?}"
+    );
+    rig.stop().await;
+}

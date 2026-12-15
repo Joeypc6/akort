@@ -29,7 +29,7 @@ use crate::{ClientError, staging, v1};
 
 const SESSION_CAPACITY: usize = 4096;
 
-fn receipt_key(device_id: &str, client_request_id: &str) -> String {
+pub(crate) fn receipt_key(device_id: &str, client_request_id: &str) -> String {
     format!("{device_id}\0{client_request_id}")
 }
 
@@ -432,6 +432,7 @@ impl Shared {
                 receipt: receipt.clone(),
             },
         );
+        world.complete_acked_receipts();
         if std::mem::take(&mut world.lose_next_reply) {
             return Err(ClientError::Transport("reply lost after commit".into()));
         }

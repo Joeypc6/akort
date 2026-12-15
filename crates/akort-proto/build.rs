@@ -28,6 +28,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_client(true)
         .build_server(true)
+        // Sorted maps keep re-encoded command bytes, and so idempotency digests, deterministic.
+        .btree_map(".")
         .file_descriptor_set_path(out_dir.join("akort_v1_descriptor.bin"))
         .compile_protos(&inputs, &[include_root])?;
     Ok(())

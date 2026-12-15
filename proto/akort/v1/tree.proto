@@ -321,6 +321,32 @@ message SpawnRequest {
   optional string wave_id = 6;
   optional uint64 expected_wave_generation = 7;
   repeated StageManifestEntry stages = 8;
+  repeated string owned_files = 9;
+  string lane_id = 10;
+  string head_sha = 11;
+  string review_slot_id = 12;
+  repeated string tail_items = 13;
+  repeated string commands = 14;
+  repeated string targets = 15;
+  string worktree_path = 16;
+  optional SpawnAction action = 17;
+  Ref task_ref = 18;
+  // Inline initial task; the scheduler stages and queues it in the spawn transaction (capped at 32 KiB).
+  optional string task_text = 19;
+}
+
+enum SpawnAction {
+  SPAWN_ACTION_UNSPECIFIED = 0;
+  SPAWN_ACTION_SPAWN_COORDINATOR = 1;
+  SPAWN_ACTION_SPAWN_LEAD = 2;
+  SPAWN_ACTION_IMPLEMENT = 3;
+  SPAWN_ACTION_FANOUT = 4;
+  SPAWN_ACTION_RESEARCH = 5;
+  SPAWN_ACTION_SPEC = 6;
+  SPAWN_ACTION_REQUEST_SPEC_REVIEW = 7;
+  SPAWN_ACTION_REQUEST_REVIEW = 8;
+  SPAWN_ACTION_RUN_TESTS = 9;
+  SPAWN_ACTION_DELEGATE_CUSTOM = 10;
 }
 
 message StopAgentRequest {

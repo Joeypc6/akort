@@ -134,9 +134,7 @@ macro_rules! service {
                     let cut = self.daemon.cut();
                     let auth_scope: ReadScope = $lauth;
                     let cut_for_read = cut.clone();
-                    let actor_for_read = actor.clone();
-                    let (rows, page) = self.daemon.read_authorized(&actor, auth_scope, move |$ls| {
-                        let $la = &actor_for_read;
+                    let (rows, page) = self.daemon.read_visible(&actor, auth_scope, move |$ls, $la| {
                         let scope: String = $lscope;
                         let rows = $lrows;
                         paging::page(&cut_for_read, $lr.window.as_ref(), &scope, rows)
@@ -152,9 +150,7 @@ macro_rules! service {
                     let $oenv = cut.env.clone();
                     let auth_scope: ReadScope = $oauth;
                     let cut_for_read = cut.clone();
-                    let actor_for_read = actor.clone();
-                    let (rows, page) = self.daemon.read_authorized(&actor, auth_scope, move |$os| {
-                        let $oa = &actor_for_read;
+                    let (rows, page) = self.daemon.read_visible(&actor, auth_scope, move |$os, $oa| {
                         let scope: String = $oscope;
                         let owned = $orows;
                         let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
@@ -325,14 +321,16 @@ service! {
                 })
                 .collect::<Vec<_>>())
         };
-        list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse |s, r, _actor| (ReadScope::Ancestors { agent_id: r.agent_id.clone() }) [format!("ancestors:{}", r.agent_id)] {
+        list_ancestors(ListAncestorsRequest) -> ListAncestorsResponse |s, r, actor| (ReadScope::Ancestors { agent_id: r.agent_id.clone() }) [format!("ancestors:{}", r.agent_id)] {
             let mut rows = Vec::new();
             let mut cursor = s.get::<v1::Agent>(&r.agent_id).and_then(|agent| agent.parent_id.clone());
             let mut depth = 0u32;
             while let Some(parent_id) = cursor {
                 let Some(parent) = s.get::<v1::Agent>(&parent_id) else { break };
                 depth += 1;
-                rows.push((format!("{depth:04}/{parent_id}"), parent));
+                if authz::agent_can_see_agent(s, actor, &parent_id) {
+                    rows.push((format!("{depth:04}/{parent_id}"), parent));
+                }
                 cursor = parent.parent_id.clone();
                 if depth > 10_000 { break; }
             }
@@ -365,7 +363,7 @@ service! {
     owned {
         list_wave_members(ListWaveMembersRequest) -> ListWaveMembersResponse |s, r, env, actor| (ReadScope::Waves { parent_id: None, wave_id: non_empty_owned(&r.wave_id) }) [format!("wave_members:{}", r.wave_id)] {
             s.tables.agents.iter()
-                .filter(|(id, agent)| agent.wave_id.as_deref() == Some(r.wave_id.as_str()) && authz::agent_can_see_agent(s, actor, id))
+                .filter(|(_, agent)| agent.wave_id.as_deref() == Some(r.wave_id.as_str()) && authz::agent_can_see_wave_member(s, actor, &r.wave_id))
                 .map(|(id, agent)| {
                     let finished = matches!(crate::state::agent_state(agent), Some(v1::AgentState::Done));
                     (id.clone(), v1::Member {
@@ -498,15 +496,14 @@ service! {
                 node_id: None,
             };
             let milestone_id = request.milestone_id.clone();
-            let actor_check = actor.clone();
             let allowed = self
                 .daemon
-                .read_authorized(&actor, scope, move |s| {
-                    if authz::agent_mission(&actor_check).is_none() {
+                .read_visible(&actor, scope, move |s, viewer| {
+                    if authz::agent_mission(viewer.actor).is_none() {
                         return true;
                     }
                     s.get::<v1::MilestoneSummary>(&milestone_id)
-                        .is_some_and(|ms| authz::agent_can_see_node(s, &actor_check, &ms.boundary_node_id))
+                        .is_some_and(|ms| authz::agent_can_see_node(s, viewer, &ms.boundary_node_id))
                 })
                 .await?;
             if !allowed {
@@ -736,14 +733,13 @@ impl SearchService for AkortService {
             mission_id: window_target(&request.window).mission_id,
         };
         let cut_for_read = cut.clone();
-        let actor_for_read = actor.clone();
         let (rows, page) = self
             .daemon
-            .read_authorized(&actor, scope, move |s| {
+            .read_visible(&actor, scope, move |s, viewer| {
                 let hits = mission::search(s, &env, &request.query, &kinds);
                 let rows = hits
                     .iter()
-                    .filter(|(_, hit)| authz::agent_can_see_search_hit(s, &actor_for_read, hit))
+                    .filter(|(_, hit)| authz::agent_can_see_search_hit(s, viewer, hit))
                     .map(|(key, hit)| (key.clone(), hit))
                     .collect();
                 paging::page(

@@ -1006,14 +1006,45 @@ impl Shared {
         })
     }
 
+    /// Mirrors the daemon: MCP config travels only in the typed `config` field, the server is addressed by
+    /// `meta.target.entity_id` (else `config_ref.id`), and the shadow hosts no MCP servers to add or update.
     pub(crate) fn set_mcp_server(&self, req: v1::SetMcpServerRequest) -> R<v1::Receipt> {
         use v1::McpServerAction as A;
-        self.command("set_mcp_server", &req, req.meta.as_ref(), |w, _| {
-            let action = req
-                .action
-                .and_then(|a| A::try_from(a).ok())
-                .ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
-            let key = ref_id(&req.config_ref).to_owned();
+        let action = req.action.and_then(|a| A::try_from(a).ok());
+        if req
+            .config_ref
+            .as_ref()
+            .is_some_and(|r| r.kind == "staged_batch")
+        {
+            return Err(ClientError::InvalidArgument(
+                "config_ref: MCP server config is not accepted as a staged batch; send it in the typed `config` field".into(),
+            ));
+        }
+        match (req.config.is_some(), action) {
+            (false, Some(A::Add | A::Update)) => {
+                return Err(ClientError::InvalidArgument(
+                    "config: is required for ADD and UPDATE".into(),
+                ));
+            }
+            (true, Some(A::Enable | A::Disable | A::Remove)) => {
+                return Err(ClientError::InvalidArgument(
+                    "config: is only accepted with ADD and UPDATE".into(),
+                ));
+            }
+            _ => {}
+        }
+        self.command("set_mcp_server", &req, req.meta.as_ref(), |w, ctx| {
+            let action = action.ok_or_else(|| issue(v1::IssueCode::InvalidArgument))?;
+            let key = ctx
+                .target
+                .entity_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| ref_id(&req.config_ref))
+                .to_owned();
+            if key.is_empty() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
             if action == A::Add || action == A::Update {
                 return Err(issue(v1::IssueCode::Unsupported));
             }

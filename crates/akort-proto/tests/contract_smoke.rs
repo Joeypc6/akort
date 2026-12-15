@@ -553,6 +553,54 @@ fn routing_uses_open_keys_and_typed_policies() {
 }
 
 #[test]
+fn set_mcp_server_carries_a_typed_config_whose_values_are_plain_or_secret_refs() {
+    let set = message("SetMcpServerRequest");
+    assert_field(&set, "config_ref", 2, Type::Message, Some(".akort.v1.Ref"));
+    assert_field(
+        &set,
+        "config",
+        4,
+        Type::Message,
+        Some(".akort.v1.McpServerConfig"),
+    );
+    let value = message("ConfigValue");
+    assert_eq!(value.oneof_decl.len(), 1);
+    assert_field(&value, "plain", 1, Type::String, None);
+    assert_field(&value, "secret_ref", 2, Type::String, None);
+    let config = message("McpServerConfig");
+    assert_eq!(config.oneof_decl.len(), 1);
+    assert_field(
+        &config,
+        "stdio",
+        1,
+        Type::Message,
+        Some(".akort.v1.McpStdioTransport"),
+    );
+    assert_field(
+        &config,
+        "http",
+        2,
+        Type::Message,
+        Some(".akort.v1.McpHttpTransport"),
+    );
+    assert_field(&config, "allowed_roles", 3, Type::String, None);
+    assert_field(&config, "require_tool_approval", 4, Type::Bool, None);
+    let stdio = message("McpStdioTransport");
+    assert_field(&stdio, "command", 1, Type::String, None);
+    assert_field(
+        &stdio,
+        "args",
+        2,
+        Type::Message,
+        Some(".akort.v1.ConfigValue"),
+    );
+    assert_field(&stdio, "env", 3, Type::Message, None);
+    let http = message("McpHttpTransport");
+    assert_field(&http, "url", 1, Type::String, None);
+    assert_field(&http, "headers", 2, Type::Message, None);
+}
+
+#[test]
 fn no_closed_provider_enum_exists() {
     const BRANDS: [&str; 12] = [
         "CLAUDE",

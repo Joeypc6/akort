@@ -399,8 +399,103 @@ impl World {
             .ok_or_else(|| issue(v1::IssueCode::NotFound))
     }
 
+    /// Mirrors the daemon's outbox with an always-acking runtime: an unfenced Send's turn starts at once.
+    fn ack_authorized_send(&mut self, agent_id: &str) {
+        let Some(rec) = self.agents.get(agent_id) else {
+            return;
+        };
+        let paused = self.missions.get(&rec.mission_id).is_some_and(|m| {
+            m.mission
+                .pause_phase
+                .is_some_and(|p| p != v1::PausePhase::Live as i32)
+        });
+        if paused || rec.explicit_stop || state_of(&rec.agent) == Some(v1::AgentState::Stopped) {
+            return;
+        }
+        let Some(super::world::UnackedSend { turn, receipt_key }) =
+            self.unacked_sends.remove(agent_id)
+        else {
+            return;
+        };
+        self.update_agent(agent_id, |rec| {
+            rec.current_turn = turn;
+            rec.turn_generation += 1;
+            rec.turn_settled = false;
+            rec.agent.state = Some(v1::AgentState::Running as i32);
+        });
+        let revision = self.agents[agent_id].turn_generation;
+        self.acked_receipts.push((receipt_key, revision));
+        self.complete_acked_receipts();
+    }
+
+    /// Completes each acked Send's stored receipt as the daemon's settlement does; unstored ones wait.
+    pub(crate) fn complete_acked_receipts(&mut self) {
+        let committed_at = self.cursor(self.head + 1);
+        let pending = std::mem::take(&mut self.acked_receipts);
+        for (key, revision) in pending {
+            let Some(stored) = self.receipts.get_mut(&key) else {
+                self.acked_receipts.push((key, revision));
+                continue;
+            };
+            let receipt = &mut stored.receipt;
+            receipt.phase = Some(v1::ReceiptPhase::Completed as i32);
+            receipt.revision = revision;
+            receipt.issue = None;
+            receipt.committed_at = Some(committed_at.clone());
+            let receipt = receipt.clone();
+            self.emit(Change::Receipt(receipt));
+        }
+    }
+
+    /// Mirrors the daemon voiding an unacked Send on Stop/Restart: a `send_cancelled:<cause>` marker.
+    fn cancel_unacked_send(&mut self, agent_id: &str, cause: &str) {
+        let Some(send) = self.unacked_sends.remove(agent_id) else {
+            return;
+        };
+        let committed_at = self.cursor(self.head + 1);
+        if let Some(stored) = self.receipts.get_mut(&send.receipt_key) {
+            let receipt = &mut stored.receipt;
+            receipt.phase = Some(v1::ReceiptPhase::Failed as i32);
+            receipt.revision = 0;
+            receipt.result = None;
+            receipt.issue = Some(*issue(v1::IssueCode::StaleTurn));
+            receipt.committed_at = Some(committed_at);
+            let receipt = receipt.clone();
+            self.emit(Change::Receipt(receipt));
+        }
+        let Some(rec) = self.agents.get(agent_id) else {
+            return;
+        };
+        let (thread_id, turn_id) = (rec.agent.thread_id.clone(), rec.current_turn.clone());
+        let wave_id = rec.agent.wave_id.clone().unwrap_or_default();
+        let ordinal = self
+            .transcript
+            .values()
+            .filter(|i| i.thread_id == thread_id)
+            .map(|i| i.ordinal)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let (item_id, marker_id) = (self.next_id("ti"), self.next_id("marker"));
+        let item = v1::TranscriptItem {
+            r#ref: Some(self.r("transcript_item", &item_id, 1)),
+            thread_id,
+            turn_id,
+            wave_id,
+            ordinal,
+            occurred_at: ts(self.now),
+            body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                marker_id,
+                label: format!("send_cancelled:{cause}"),
+            })),
+        };
+        self.transcript.insert(item_id, item.clone());
+        self.emit(Change::TranscriptItem(item));
+    }
+
     /// Stops an agent: holds its backlog and releases its pin.
     pub(crate) fn stop_agent_now(&mut self, agent_id: &str) {
+        self.cancel_unacked_send(agent_id, "stop");
         let thread = self
             .agents
             .get(agent_id)
@@ -742,7 +837,10 @@ impl Shared {
                 .any(|wave| wave.parent_id == agent_id && wave.wake_receipt.is_none());
             let idle = is_terminal(state_of(&rec.agent))
                 || (state_of(&rec.agent) == Some(v1::AgentState::Waiting) && !armed_barrier);
-            if !idle || !w.thread_queue(&thread).is_empty() {
+            if !idle
+                || !w.thread_queue(&thread).is_empty()
+                || w.unacked_sends.contains_key(&agent_id)
+            {
                 return Err(blocked(w, "busy", &agent_id, 1));
             }
             let body = w.body_of_scoped(
@@ -757,13 +855,13 @@ impl Shared {
                 "owner",
                 String::from_utf8_lossy(&body).into_owned(),
             );
-            w.update_agent(&agent_id, |rec| {
-                rec.current_turn = turn.clone();
-                rec.turn_generation += 1;
-                rec.turn_settled = false;
-                rec.agent.state = Some(v1::AgentState::Running as i32);
-            });
-            Ok(Committed::completed(r))
+            let receipt_key = super::receipt_key(&ctx.device_id, &ctx.request_id);
+            w.unacked_sends.insert(
+                agent_id.clone(),
+                super::world::UnackedSend { turn, receipt_key },
+            );
+            w.ack_authorized_send(&agent_id);
+            Ok(Committed::accepted(r))
         })
     }
 
@@ -1203,6 +1301,8 @@ impl Shared {
             {
                 return Err(blocked(w, "mission_paused", &mission_id, 1));
             }
+            w.cancel_unacked_send(&agent_id, "restart");
+            let rec = &w.agents[&agent_id];
             let thread_id = rec.agent.thread_id.clone();
             let wave_id = rec.agent.wave_id.clone().unwrap_or_default();
             let turn_id = w.next_id("turn");
@@ -1347,6 +1447,15 @@ impl Shared {
             let mission = rec.mission.clone();
             let r = mission.r#ref.clone().unwrap_or_default();
             w.emit(Change::Mission(mission));
+            let pending: Vec<String> = w
+                .unacked_sends
+                .keys()
+                .filter(|agent| w.agents.get(*agent).is_some_and(|a| a.mission_id == id))
+                .cloned()
+                .collect();
+            for agent in pending {
+                w.ack_authorized_send(&agent);
+            }
             Ok(Committed::completed(r))
         })
     }

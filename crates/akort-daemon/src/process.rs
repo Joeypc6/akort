@@ -220,6 +220,8 @@ pub enum Liveness {
     Exited,
     /// The PID now names a different process than the captured start identity.
     Reused,
+    /// The host could not prove either way (unreadable or malformed `/proc`, no procfs); never treat as exit.
+    Unknown,
 }
 
 /// Captured process identity seam; only verified handles may be quiesced or reaped.
@@ -240,13 +242,39 @@ impl ProcfsHost {
     }
 }
 
-impl ProcessHost for ProcfsHost {
-    fn inspect(&self, pid: u32, start_identity: &str) -> Liveness {
-        match Self::start_identity(pid) {
-            None => Liveness::Exited,
+impl ProcfsHost {
+    /// Only `ESRCH` from a signal-0 probe proves the PID is gone; every other answer is unproven.
+    #[cfg(unix)]
+    fn pid_absent(pid: u32) -> bool {
+        let Some(pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return false;
+        };
+        rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+    }
+
+    #[cfg(not(unix))]
+    fn pid_absent(_pid: u32) -> bool {
+        false
+    }
+
+    fn classify(found: Option<String>, start_identity: &str, pid_absent: bool) -> Liveness {
+        match found {
             Some(found) if found == start_identity => Liveness::Alive,
             Some(_) => Liveness::Reused,
+            None if pid_absent => Liveness::Exited,
+            None => Liveness::Unknown,
         }
+    }
+}
+
+impl ProcessHost for ProcfsHost {
+    fn inspect(&self, pid: u32, start_identity: &str) -> Liveness {
+        let found = Self::start_identity(pid);
+        let absent = found.is_none() && Self::pid_absent(pid);
+        Self::classify(found, start_identity, absent)
     }
 }
 
@@ -272,5 +300,39 @@ impl UmbrellaWorktree {
             return None;
         }
         Some(self.root.join(repo).join(lane))
+    }
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_identity_of_a_present_pid_is_unknown_not_exited() {
+        assert_eq!(
+            ProcfsHost::classify(None, "procfs:1", false),
+            Liveness::Unknown
+        );
+        assert_eq!(
+            ProcfsHost::classify(None, "procfs:1", true),
+            Liveness::Exited
+        );
+        assert_eq!(
+            ProcfsHost::classify(Some("procfs:2".into()), "procfs:1", false),
+            Liveness::Reused
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_pid_with_a_malformed_identity_is_never_reported_exited() {
+        let pid = std::process::id();
+        let found = ProcfsHost::start_identity(pid).expect("own identity");
+        assert_eq!(ProcfsHost.inspect(pid, &found), Liveness::Alive);
+        assert!(!ProcfsHost::pid_absent(pid));
+        assert_eq!(
+            ProcfsHost::classify(None, &found, ProcfsHost::pid_absent(pid)),
+            Liveness::Unknown
+        );
     }
 }

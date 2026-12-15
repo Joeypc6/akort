@@ -40,6 +40,7 @@ chrono.workspace = true
 parking_lot.workspace = true
 sha2.workspace = true
 subtle.workspace = true
+hmac.workspace = true
 rand.workspace = true
 hex.workspace = true
 base64.workspace = true
@@ -51,3 +52,6 @@ http-body-util.workspace = true
 tower.workspace = true
 bytes.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true

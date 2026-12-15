@@ -171,6 +171,19 @@ pub struct AgentMeta {
     pub turn_settled: bool,
     #[serde(default)]
     pub pending_route: Option<PendingRouteSwitch>,
+    /// Bound by `request_review`/`request_spec_review` in the spawn tx; `ReviewSubmit` authz enforces it.
+    #[serde(default)]
+    pub review_binding: Option<ReviewBinding>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBinding {
+    pub lane_id: String,
+    pub head_sha: String,
+    pub review_slot_id: String,
+    pub round: u32,
+    pub tail_items: Vec<String>,
+    pub plan_id: String,
 }
 
 impl Default for AgentMeta {
@@ -188,6 +201,7 @@ impl Default for AgentMeta {
             ordinal: 0,
             turn_settled: false,
             pending_route: None,
+            review_binding: None,
         }
     }
 }

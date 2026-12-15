@@ -921,6 +921,38 @@ fn decode_run_selection(
     Ok(BTreeSet::from([selection_ref.id.clone()]))
 }
 
+/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, prerequisites done.
+pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNode) -> bool {
+    let Some(node_meta) = state.internal.nodes.get(&node.id) else {
+        return false;
+    };
+    if node_meta.mission_id != mission_id || node_meta.done || node_meta.running {
+        return false;
+    }
+    let owner_running = !node.owner.is_empty()
+        && state
+            .get::<v1::Agent>(&node.owner)
+            .is_some_and(|a| agent_state(a) == Some(v1::AgentState::Running));
+    if owner_running {
+        return false;
+    }
+    state
+        .rows::<v1::Edge>()
+        .values()
+        .filter(|edge| edge.dependent_id == node.id)
+        .all(|edge| {
+            state
+                .get::<v1::PlanNode>(&edge.prerequisite_id)
+                .is_none_or(|_| {
+                    state
+                        .internal
+                        .nodes
+                        .get(&edge.prerequisite_id)
+                        .is_some_and(|meta| meta.done)
+                })
+        })
+}
+
 pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
     let consumer = target(&request.meta)?.clone();
     let mission_id = required(consumer.mission_id.as_ref())?;
@@ -947,36 +979,10 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
         .rows::<v1::PlanNode>()
         .values()
         .filter(|node| {
-            let Some(node_meta) = tx.internal_ref().nodes.get(&node.id) else {
-                return false;
-            };
-            if node_meta.mission_id != mission_id || node_meta.done || node_meta.running {
-                return false;
-            }
-            if let Some(filter) = &filter_ids
-                && !filter.contains(&node.id)
-            {
-                return false;
-            }
-            let owner_running = !node.owner.is_empty()
-                && tx
-                    .get::<v1::Agent>(&node.owner)
-                    .is_some_and(|a| agent_state(a) == Some(v1::AgentState::Running));
-            if owner_running {
-                return false;
-            }
-            tx.rows::<v1::Edge>()
-                .values()
-                .filter(|edge| edge.dependent_id == node.id)
-                .all(|edge| {
-                    tx.get::<v1::PlanNode>(&edge.prerequisite_id)
-                        .is_none_or(|_| {
-                            tx.internal_ref()
-                                .nodes
-                                .get(&edge.prerequisite_id)
-                                .is_some_and(|meta| meta.done)
-                        })
-                })
+            filter_ids
+                .as_ref()
+                .is_none_or(|filter| filter.contains(&node.id))
+                && node_launchable(tx.state(), &mission_id, node)
         })
         .cloned()
         .collect();

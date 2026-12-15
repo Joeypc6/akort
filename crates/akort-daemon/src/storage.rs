@@ -93,7 +93,10 @@ pub struct CommandEnvelope {
     pub device: String,
     pub request_id: String,
     pub target: Option<v1::Target>,
+    /// Feeds the idempotency digest exactly as earlier releases did.
     pub request: Vec<u8>,
+    /// Stored in `receipts.request` instead of `request` when the command redacts fields.
+    pub redacted_request: Option<Vec<u8>>,
 }
 
 type Undo = Box<dyn FnOnce(&mut Tables) + Send>;
@@ -380,10 +383,22 @@ impl Writer {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn command_with_guard(
         &mut self,
         envelope: &CommandEnvelope,
         guard: Option<PreReplayGuard>,
+        decide: impl FnOnce(&mut Tx) -> Decision,
+    ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
+        self.command_checked(envelope, guard, || Ok(()), decide)
+    }
+
+    /// `fresh` vets only a request that did not replay; its refusal is returned unrecorded.
+    pub(crate) fn command_checked(
+        &mut self,
+        envelope: &CommandEnvelope,
+        guard: Option<PreReplayGuard>,
+        fresh: impl FnOnce() -> Result<(), tonic::Status>,
         decide: impl FnOnce(&mut Tx) -> Decision,
     ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
         if envelope.device.is_empty() {
@@ -404,6 +419,10 @@ impl Writer {
         if let Some(receipt) = replay_receipt(&sql, &self.env, envelope)? {
             drop(sql);
             return Ok(Ok(receipt));
+        }
+        if let Err(status) = fresh() {
+            drop(sql);
+            return Ok(Err(status));
         }
         let raw_owner_epoch = request_owner_epoch(envelope.target.as_ref());
         let (owner_epoch, owner_epoch_raw) = encode_owner_epoch_columns(raw_owner_epoch);
@@ -458,12 +477,10 @@ impl Writer {
                 receipt.issue = Some(rejection.into_issue());
             }
         }
-        let notify_agent_outbox = staged.outbox.iter().any(|intent| {
-            matches!(
-                intent.kind.as_str(),
-                crate::mission::OUTBOX_KIND_STEER | crate::mission::OUTBOX_KIND_RESTART_AGENT
-            )
-        });
+        let notify_agent_outbox = staged
+            .outbox
+            .iter()
+            .any(|intent| crate::mission::is_agent_outbox_kind(&intent.kind));
         let flushed = flush(
             &sql,
             &self.env,
@@ -489,7 +506,7 @@ impl Writer {
                     envelope.device,
                     envelope.method,
                     digest_hex(&[envelope.method.as_bytes(), &envelope.request]),
-                    envelope.request,
+                    envelope.redacted_request.as_ref().unwrap_or(&envelope.request),
                     receipt.encode_to_vec(),
                     batch.head as i64,
                     RECEIPT_FORMAT_VERSION,
@@ -556,12 +573,10 @@ impl Writer {
                 return Ok(Err(rejection));
             }
         };
-        let notify_agent_outbox = staged.outbox.iter().any(|intent| {
-            matches!(
-                intent.kind.as_str(),
-                crate::mission::OUTBOX_KIND_STEER | crate::mission::OUTBOX_KIND_RESTART_AGENT
-            )
-        });
+        let notify_agent_outbox = staged
+            .outbox
+            .iter()
+            .any(|intent| crate::mission::is_agent_outbox_kind(&intent.kind));
         let flushed = flush(
             &sql,
             &self.env,
@@ -2099,6 +2114,7 @@ mod tests {
             request_id: rid_one.clone(),
             target: Some(target_one.clone()),
             request: b"payload-epoch-1".to_vec(),
+            redacted_request: None,
         };
         let committed_one = store
             .run({
@@ -2158,6 +2174,7 @@ mod tests {
             request_id: rid_zero.clone(),
             target: Some(target_zero.clone()),
             request: b"payload-epoch-0".to_vec(),
+            redacted_request: None,
         };
         let committed_zero = store
             .run({
@@ -2213,6 +2230,7 @@ mod tests {
             request_id: rid_max,
             target: Some(target_max.clone()),
             request: b"payload-epoch-max".to_vec(),
+            redacted_request: None,
         };
         let committed_max = store
             .run({
@@ -2294,6 +2312,7 @@ mod tests {
                 request_id: req_id.clone(),
                 target: Some(target.clone()),
                 request: format!("payload-{dev}").into_bytes(),
+                redacted_request: None,
             };
             let receipt = store
                 .run(move |w| w.command(&env, |_| Ok(Accepted::intent(1, None))))
@@ -2497,6 +2516,7 @@ mod tests {
                 ..Default::default()
             }),
             request: b"guarded-payload".to_vec(),
+            redacted_request: None,
         };
         let committed = store
             .run({

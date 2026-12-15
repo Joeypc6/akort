@@ -73,6 +73,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
                 reviewed_sha: "e0f1a2b".into(),
                 review_slot_id: "slot-location".into(),
                 review_generation: 1,
+                review_round: 0,
                 verdict: Some(v1::ReviewVerdict {
                     verdict: Some(v1::Verdict::Approve as i32),
                     blocking_findings: vec![],
@@ -100,6 +101,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
                 reviewed_sha: "e0f1a2b".into(),
                 review_slot_id: "slot-location".into(),
                 review_generation: 1,
+                review_round: 0,
                 verdict: Some(v1::ReviewVerdict {
                     verdict: Some(v1::Verdict::Approve as i32),
                     blocking_findings: vec![],

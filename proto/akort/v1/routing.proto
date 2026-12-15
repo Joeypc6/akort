@@ -457,8 +457,39 @@ message UpdateRoleRequest {
 
 message SetMcpServerRequest {
   CommandMeta meta = 1;
+  // Addresses the server only; MCP config never travels through a staged config_ref.
   Ref config_ref = 2;
   optional McpServerAction action = 3;
+  // Required for ADD and UPDATE.
+  McpServerConfig config = 4;
+}
+
+// A config value inline as plain text, or a reference to a host secret that is never sent inline.
+message ConfigValue {
+  oneof value {
+    string plain = 1;
+    string secret_ref = 2;
+  }
+}
+
+message McpStdioTransport {
+  string command = 1;
+  repeated ConfigValue args = 2;
+  map<string, ConfigValue> env = 3;
+}
+
+message McpHttpTransport {
+  string url = 1;
+  map<string, ConfigValue> headers = 2;
+}
+
+message McpServerConfig {
+  oneof transport {
+    McpStdioTransport stdio = 1;
+    McpHttpTransport http = 2;
+  }
+  repeated string allowed_roles = 3;
+  bool require_tool_approval = 4;
 }
 
 // Explicit recovery envelope: the authenticated context supplies environment, actor and device.

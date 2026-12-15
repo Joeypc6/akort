@@ -492,6 +492,7 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
                 reviewed_sha: "abc1234".into(),
                 review_slot_id: "slot-stage-b".into(),
                 review_generation: 0,
+                review_round: 0,
                 verdict: Some(v1::ReviewVerdict {
                     verdict: Some(v1::Verdict::RequestChanges as i32),
                     blocking_findings: vec![v1::FindingInput {

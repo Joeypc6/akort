@@ -1,0 +1,3159 @@
+//! Fenced LRU RAM-watermark hibernation of non-multiplexed harness sessions (docs/architecture/07).
+
+mod common;
+
+use std::sync::{Arc, Mutex, OnceLock};
+
+use akort_daemon::clock::{Clock, ManualClock};
+use akort_daemon::harness::hibernation::{
+    CheckpointManifest, DispatchBlock, HibernationError, Hibernator, Reconciled, Trigger,
+    WakeOutcome, read_checkpoint, write_checkpoint,
+};
+use akort_daemon::harness::memory::FakeSampler;
+use akort_daemon::harness::pool::{
+    FakeAdapter, FakeCall, LaunchSpec, PoolError, ReattachRefused, Reattached, RuntimeAdapter,
+    RuntimeClass, SessionKey, SessionLaunch, TerminateOutcome,
+};
+use akort_daemon::harness::session_store::{
+    self as store, Admission, Busy, HandleState, HoldReason, LaunchMarker, ResumeFence,
+    SessionHandle, StoreError,
+};
+use akort_daemon::process::{Liveness, ProcessHost};
+use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
+use common::TestDir;
+
+struct ExitedHost;
+
+impl ProcessHost for ExitedHost {
+    fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+        Liveness::Exited
+    }
+}
+
+fn key(agent: &str, account: &str) -> SessionKey {
+    SessionKey {
+        agent_id: agent.into(),
+        harness_key: "claude".into(),
+        provider_key: "anthropic".into(),
+        account_key: account.into(),
+    }
+}
+
+async fn seed_agent(daemon: &AkortDaemon, id: &str, state: v1::AgentState) {
+    let id = id.to_owned();
+    store::write(daemon, move |tx| {
+        let agent = v1::Agent {
+            r#ref: Some(tx.make_ref("agents", &id, 1)),
+            state: Some(state as i32),
+            ..Default::default()
+        };
+        tx.put(agent);
+        Ok(())
+    })
+    .await
+    .expect("seed agent");
+}
+
+async fn get(daemon: &AkortDaemon, key: &SessionKey) -> SessionHandle {
+    let key = key.clone();
+    daemon
+        .query_ledger(move |sql| Ok(store::load(sql, &key)))
+        .await
+        .expect("read")
+        .expect("load")
+        .expect("handle exists")
+}
+
+async fn admission(daemon: &AkortDaemon, agent: &str) -> Admission {
+    let agent = agent.to_owned();
+    store::write(daemon, move |tx| Ok(store::admission(tx, &agent)))
+        .await
+        .expect("admission")
+}
+
+fn resume_calls(adapter: &FakeAdapter) -> usize {
+    adapter
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, FakeCall::Resume { .. }))
+        .count()
+}
+
+fn spawn_calls(adapter: &FakeAdapter) -> usize {
+    adapter
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, FakeCall::Spawn(_)))
+        .count()
+}
+
+struct Rig {
+    _dir: TestDir,
+    daemon: Arc<AkortDaemon>,
+    clock: Arc<ManualClock>,
+    sampler: Arc<FakeSampler>,
+    claude: Arc<FakeAdapter>,
+    hibernator: Arc<Hibernator>,
+}
+
+impl Rig {
+    fn new(label: &str) -> Self {
+        let dir = TestDir::new(label);
+        let clock = common::clock();
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+            .expect("open daemon");
+        let sampler = Arc::new(FakeSampler::new(10.0));
+        let claude = Arc::new(FakeAdapter::new(
+            "claude",
+            RuntimeClass::PerSessionSubprocess,
+        ));
+        let hibernator = Arc::new(
+            Hibernator::new(
+                daemon.clone(),
+                sampler.clone(),
+                clock.clone(),
+                Arc::new(ExitedHost),
+            )
+            .with_adapter("claude", claude.clone()),
+        );
+        Self {
+            _dir: dir,
+            daemon,
+            clock,
+            sampler,
+            claude,
+            hibernator,
+        }
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.clock.now().timestamp_millis()
+    }
+
+    async fn warm(&self, key: &SessionKey, last_activity_ms: i64) -> SessionLaunch {
+        let launch = self
+            .claude
+            .spawn(key, &LaunchSpec::default())
+            .await
+            .expect("spawn");
+        let (key, stored) = (key.clone(), launch.clone());
+        store::write(&self.daemon, move |tx| {
+            store::put_live_pin(tx, &key);
+            store::create_warm(tx, &key, &stored, last_activity_ms)
+        })
+        .await
+        .expect("create warm");
+        launch
+    }
+
+    async fn pin(&self, key: &SessionKey) {
+        let key = key.clone();
+        store::write(&self.daemon, move |tx| {
+            store::put_live_pin(tx, &key);
+            Ok(())
+        })
+        .await
+        .expect("pin");
+    }
+
+    async fn agent_state(&self, id: &str) -> Option<i32> {
+        let id = id.to_owned();
+        self.daemon
+            .read(|s| s.get::<v1::Agent>(&id).and_then(|agent| agent.state))
+    }
+}
+
+#[tokio::test]
+async fn pressure_enters_at_75_holds_through_70_and_leaves_at_65() {
+    let rig = Rig::new("hib-pressure");
+    let config = rig.hibernator.config();
+    assert_eq!((config.high_pct, config.low_pct), (75.0, 65.0));
+    let now = rig.now_ms();
+    for agent in ["p0", "p1", "p2", "p3", "p4"] {
+        seed_agent(&rig.daemon, agent, v1::AgentState::Waiting).await;
+    }
+
+    rig.warm(&key("p0", "acct"), now).await;
+    for used in [60.0, 74.9] {
+        rig.sampler.set(used);
+        let report = rig.hibernator.tick().await.unwrap();
+        assert!(!report.pressure && report.hibernated.is_empty(), "{used}%");
+    }
+
+    rig.sampler.set(75.0);
+    let report = rig.hibernator.tick().await.unwrap();
+    assert!(report.pressure);
+    assert_eq!(
+        report.hibernated,
+        vec![(key("p0", "acct"), Trigger::Pressure)]
+    );
+
+    for (agent, used) in [("p1", 70.0), ("p2", 65.1)] {
+        let session = key(agent, "acct");
+        rig.warm(&session, now).await;
+        rig.sampler.set(used);
+        let report = rig.hibernator.tick().await.unwrap();
+        assert!(report.pressure, "still evicting at {used}%");
+        assert_eq!(
+            report.hibernated,
+            vec![(session.clone(), Trigger::Pressure)]
+        );
+        assert_eq!(
+            get(&rig.daemon, &session).await.state,
+            HandleState::Hibernated
+        );
+    }
+
+    let calm = key("p3", "acct");
+    rig.warm(&calm, now).await;
+    rig.sampler.set(64.0);
+    let report = rig.hibernator.tick().await.unwrap();
+    assert!(!report.pressure && report.hibernated.is_empty());
+    assert_eq!(get(&rig.daemon, &calm).await.state, HandleState::Warm);
+
+    let below_high = key("p4", "acct");
+    rig.warm(&below_high, now).await;
+    rig.sampler.set(70.0);
+    let report = rig.hibernator.tick().await.unwrap();
+    assert!(!report.pressure && report.hibernated.is_empty());
+    assert_eq!(rig.claude.live_sessions(&calm), 1);
+    assert_eq!(rig.claude.live_sessions(&below_high), 1);
+}
+
+#[tokio::test]
+async fn eviction_order_is_done_then_stopped_failed_then_oldest_waiting_never_running() {
+    let rig = Rig::new("hib-order");
+    let now = rig.now_ms();
+    let cases = [
+        ("waiting-old", v1::AgentState::Waiting, now - 50),
+        ("waiting-new", v1::AgentState::Waiting, now - 10),
+        ("failed", v1::AgentState::Failed, now - 5),
+        ("stopped", v1::AgentState::Stopped, now - 7),
+        ("done", v1::AgentState::Done, now - 1),
+        ("running", v1::AgentState::Running, now - 100),
+        ("needs-you", v1::AgentState::NeedsYou, now - 100),
+    ];
+    for (agent, state, at) in cases {
+        seed_agent(&rig.daemon, agent, state).await;
+        rig.warm(&key(agent, "acct"), at).await;
+    }
+
+    rig.sampler.set(80.0);
+    let report = rig.hibernator.tick().await.unwrap();
+    let order: Vec<_> = report
+        .hibernated
+        .iter()
+        .map(|(session, trigger)| (session.agent_id.as_str(), *trigger))
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            ("done", Trigger::Pressure),
+            ("stopped", Trigger::Pressure),
+            ("failed", Trigger::Pressure),
+            ("waiting-old", Trigger::Pressure),
+            ("waiting-new", Trigger::Pressure),
+        ]
+    );
+    for agent in ["running", "needs-you"] {
+        assert_eq!(
+            get(&rig.daemon, &key(agent, "acct")).await.state,
+            HandleState::Warm
+        );
+    }
+    assert_eq!(rig.claude.total_live_sessions(), 2);
+}
+
+#[tokio::test]
+async fn ten_minute_idle_hibernates_without_pressure_but_never_a_running_agent() {
+    let rig = Rig::new("hib-idle");
+    assert_eq!(rig.hibernator.config().idle_hibernate_ms, 600_000);
+    let (idle, running) = (key("idle", "acct"), key("busy", "acct"));
+    seed_agent(&rig.daemon, "idle", v1::AgentState::Waiting).await;
+    seed_agent(&rig.daemon, "busy", v1::AgentState::Running).await;
+    let start = rig.now_ms();
+    rig.warm(&idle, start).await;
+    rig.warm(&running, start).await;
+
+    rig.clock.advance(chrono::Duration::seconds(599));
+    let report = rig.hibernator.tick().await.unwrap();
+    assert!(!report.pressure && report.hibernated.is_empty());
+
+    rig.clock.advance(chrono::Duration::seconds(1));
+    let report = rig.hibernator.tick().await.unwrap();
+    assert!(!report.pressure);
+    assert_eq!(report.hibernated, vec![(idle.clone(), Trigger::Idle)]);
+    assert_eq!(get(&rig.daemon, &idle).await.state, HandleState::Hibernated);
+    assert_eq!(get(&rig.daemon, &running).await.state, HandleState::Warm);
+    assert_eq!(rig.claude.live_sessions(&running), 1);
+}
+
+#[derive(Debug)]
+struct Seen {
+    phase: &'static str,
+    state: Option<HandleState>,
+    admission: Admission,
+    concurrent_wake: Result<WakeOutcome, HibernationError>,
+}
+
+/// Runs inside the adapter's terminate/resume, i.e. exactly while the handle is fenced.
+struct Probe {
+    inner: Arc<FakeAdapter>,
+    daemon: Arc<AkortDaemon>,
+    key: SessionKey,
+    hibernator: OnceLock<Arc<Hibernator>>,
+    seen: Mutex<Vec<Seen>>,
+}
+
+impl Probe {
+    async fn observe(&self, phase: &'static str) {
+        let (agent, session) = (self.key.agent_id.clone(), self.key.clone());
+        let (state, admission) = store::write(&self.daemon, move |tx| {
+            let state = store::load(tx.sql, &session)?.map(|handle| handle.state);
+            let admission = store::admission(tx, &agent);
+            Ok((state, admission))
+        })
+        .await
+        .expect("probe write");
+        let hibernator = self.hibernator.get().expect("hibernator wired").clone();
+        let concurrent_wake = hibernator.wake(&self.key).await;
+        self.seen.lock().unwrap().push(Seen {
+            phase,
+            state,
+            admission,
+            concurrent_wake,
+        });
+    }
+}
+
+impl RuntimeAdapter for Probe {
+    fn adapter_key(&self) -> &'static str {
+        self.inner.adapter_key()
+    }
+
+    fn runtime_class(&self) -> RuntimeClass {
+        self.inner.runtime_class()
+    }
+
+    fn spawn<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        self.inner.spawn(key, spec)
+    }
+
+    fn resume<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        external_session_id: &'a str,
+        resume_attempt_id: &'a str,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        Box::pin(async move {
+            self.observe("resuming").await;
+            self.inner
+                .resume(key, external_session_id, resume_attempt_id)
+                .await
+        })
+    }
+
+    fn reattach<'a>(
+        &'a self,
+        control_channel_uri: &'a str,
+        resume_attempt_id: &'a str,
+        session_bind_token: &'a str,
+        expected_session_gen: i64,
+    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+        self.inner.reattach(
+            control_channel_uri,
+            resume_attempt_id,
+            session_bind_token,
+            expected_session_gen,
+        )
+    }
+
+    fn terminate<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+        Box::pin(async move {
+            self.observe("hibernating").await;
+            self.inner.terminate(launch).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn fenced_quiescence_holds_admission_until_the_session_settles() {
+    let rig = Rig::new("hib-fence");
+    let session = key("a1", "acct");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    rig.warm(&session, 0).await;
+    let probe = Arc::new(Probe {
+        inner: rig.claude.clone(),
+        daemon: rig.daemon.clone(),
+        key: session.clone(),
+        hibernator: OnceLock::new(),
+        seen: Mutex::new(Vec::new()),
+    });
+    let hibernator = Arc::new(
+        Hibernator::new(
+            rig.daemon.clone(),
+            rig.sampler.clone(),
+            rig.clock.clone(),
+            Arc::new(ExitedHost),
+        )
+        .with_adapter("claude", probe.clone()),
+    );
+    probe.hibernator.set(hibernator.clone()).ok();
+    assert_eq!(admission(&rig.daemon, "a1").await, Admission::Admit);
+
+    hibernator.hibernate(&session).await.unwrap();
+    assert_eq!(
+        resume_calls(&rig.claude),
+        0,
+        "no wake entered the dying process"
+    );
+    assert_eq!(
+        get(&rig.daemon, &session).await.state,
+        HandleState::Hibernated
+    );
+    assert_eq!(admission(&rig.daemon, "a1").await, Admission::Admit);
+    {
+        let seen = probe.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].phase, "hibernating");
+        assert_eq!(seen[0].state, Some(HandleState::Hibernating));
+        assert_eq!(
+            seen[0].admission,
+            Admission::Hold {
+                reason: HoldReason::Hibernating
+            }
+        );
+        assert_eq!(
+            seen[0].concurrent_wake,
+            Ok(WakeOutcome::NotWakeable(HandleState::Hibernating))
+        );
+    }
+
+    let outcome = hibernator.wake(&session).await.unwrap();
+    assert!(matches!(outcome, WakeOutcome::Resumed { .. }));
+    assert_eq!(get(&rig.daemon, &session).await.state, HandleState::Warm);
+    assert_eq!(admission(&rig.daemon, "a1").await, Admission::Admit);
+    let seen = probe.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[1].phase, "resuming");
+    assert_eq!(seen[1].state, Some(HandleState::Resuming));
+    assert_eq!(
+        seen[1].admission,
+        Admission::Hold {
+            reason: HoldReason::Resuming
+        }
+    );
+    assert_eq!(
+        seen[1].concurrent_wake,
+        Ok(WakeOutcome::NotWakeable(HandleState::Resuming))
+    );
+    assert_eq!(rig.claude.live_sessions(&session), 1);
+    assert_eq!(resume_calls(&rig.claude), 1);
+}
+
+#[tokio::test]
+async fn unsettled_mcp_claim_blocks_hibernation_until_settled() {
+    let rig = Rig::new("hib-claim");
+    let session = key("busy", "acct");
+    seed_agent(&rig.daemon, "busy", v1::AgentState::Waiting).await;
+    rig.warm(&session, 0).await;
+    store::write(&rig.daemon, |tx| {
+        tx.sql.execute(
+            "INSERT INTO effect_ledger (effect_key, mission_id, target_kind, target_id, claim_generation, state, claimed_cursor) VALUES ('mcp-ext:t:c', 'm', 'agents', 'busy', 1, 'claimed', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        rig.hibernator.hibernate(&session).await,
+        Err(HibernationError::Store(StoreError::Busy(
+            Busy::UnsettledEffects(1)
+        )))
+    ));
+    rig.sampler.set(90.0);
+    let report = rig.hibernator.tick().await.unwrap();
+    assert!(report.hibernated.is_empty() && report.skipped.len() == 1);
+    assert_eq!(get(&rig.daemon, &session).await.state, HandleState::Warm);
+    assert_eq!(rig.claude.live_sessions(&session), 1);
+    assert_eq!(admission(&rig.daemon, "busy").await, Admission::Admit);
+
+    store::write(&rig.daemon, |tx| {
+        tx.sql
+            .execute("UPDATE effect_ledger SET state = 'settled'", [])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let handle = rig.hibernator.hibernate(&session).await.unwrap();
+    assert_eq!(handle.state, HandleState::Hibernated);
+}
+
+#[tokio::test]
+async fn crash_before_checkpoint_commit_enters_recovery_hold_never_silent_hibernated() {
+    let dir = TestDir::new("hib-crash");
+    let clock = common::clock();
+    let open = || {
+        AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+            .expect("open daemon")
+    };
+    let daemon = open();
+    let (missing, corrupt, valid) = (
+        key("a-missing", "acct"),
+        key("a-corrupt", "acct"),
+        key("a-valid", "acct"),
+    );
+    let launch = SessionLaunch {
+        pid: Some(4_000_001),
+        start_identity: Some("fake:crash".into()),
+        external_session_id: "ext".into(),
+        control_channel_uri: None,
+        session_bind_token: "bind".into(),
+        process_group_token: None,
+    };
+    for session in [&missing, &corrupt, &valid] {
+        let (session, launch) = (session.clone(), launch.clone());
+        let state_dir = daemon.state_dir().to_owned();
+        let is_valid = session == valid;
+        let is_corrupt = session == corrupt;
+        store::write(&daemon, move |tx| {
+            let warm = store::create_warm(tx, &session, &launch, 0)?;
+            let hibernating = store::begin_hibernate(
+                tx,
+                &session,
+                warm.fence(),
+                store::turn_fence(tx, &session.agent_id),
+            )?;
+            if is_valid || is_corrupt {
+                let manifest = CheckpointManifest {
+                    agent_id: session.agent_id.clone(),
+                    harness_key: session.harness_key.clone(),
+                    provider_key: session.provider_key.clone(),
+                    account_key: session.account_key.clone(),
+                    external_session_id: hibernating.external_session_id.clone(),
+                    process_gen: hibernating.process_gen,
+                    session_gen: hibernating.session_gen,
+                    last_delivered_ordinal: hibernating.last_delivered_ordinal,
+                    written_at_ms: 0,
+                    turn: Default::default(),
+                };
+                let mut checkpoint_ref =
+                    write_checkpoint(&state_dir, &manifest).expect("write checkpoint");
+                if is_corrupt {
+                    let (path, _) = checkpoint_ref.rsplit_once('#').expect("hash tag");
+                    checkpoint_ref = format!("{path}#sha256:{}", "0".repeat(64));
+                }
+                store::record_checkpoint(tx, &session, hibernating.fence(), &checkpoint_ref)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    common::shutdown(daemon);
+
+    let daemon = open();
+    let claude = Arc::new(FakeAdapter::new(
+        "claude",
+        RuntimeClass::PerSessionSubprocess,
+    ));
+    let hibernator = Hibernator::new(
+        daemon.clone(),
+        Arc::new(FakeSampler::new(10.0)),
+        clock.clone(),
+        Arc::new(ExitedHost),
+    )
+    .with_adapter("claude", claude.clone());
+    let mut outcomes = hibernator.reconcile_on_boot().await.unwrap();
+    outcomes.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        outcomes,
+        vec![
+            (corrupt.clone(), Reconciled::RecoveryHold),
+            (missing.clone(), Reconciled::RecoveryHold),
+            (valid.clone(), Reconciled::Hibernated),
+        ]
+    );
+    for held in [&missing, &corrupt] {
+        let handle = get(&daemon, held).await;
+        assert_eq!(handle.state, HandleState::RecoveryHold);
+        assert_eq!(
+            admission(&daemon, &held.agent_id).await,
+            Admission::Hold {
+                reason: HoldReason::RecoveryHold
+            }
+        );
+        assert_eq!(
+            hibernator.wake(held).await,
+            Ok(WakeOutcome::NotWakeable(HandleState::RecoveryHold))
+        );
+    }
+    let handle = get(&daemon, &valid).await;
+    assert_eq!(handle.state, HandleState::Hibernated);
+    read_checkpoint(daemon.state_dir(), &handle.checkpoint_ref.unwrap()).expect("verified");
+    assert_eq!(admission(&daemon, &valid.agent_id).await, Admission::Admit);
+    assert!(
+        claude
+            .calls()
+            .iter()
+            .all(|call| !matches!(call, FakeCall::Spawn(_) | FakeCall::Resume { .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_wakes_reserve_atomically_and_launch_one_native_session() {
+    let rig = Rig::new("hib-wake-race");
+    let session = key("a1", "acct");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    rig.warm(&session, 0).await;
+    rig.hibernator.hibernate(&session).await.unwrap();
+    assert_eq!(rig.claude.live_sessions(&session), 0);
+
+    let wakers: Vec<_> = (0..8)
+        .map(|_| {
+            let (hibernator, session) = (rig.hibernator.clone(), session.clone());
+            tokio::spawn(async move { hibernator.wake(&session).await })
+        })
+        .collect();
+    let mut results = Vec::new();
+    for waker in wakers {
+        results.push(waker.await.unwrap());
+    }
+    let resumed = results
+        .iter()
+        .filter(|result| matches!(result, Ok(WakeOutcome::Resumed { .. })))
+        .count();
+    assert_eq!(resumed, 1, "{results:?}");
+    assert_eq!(rig.claude.live_sessions(&session), 1);
+    assert_eq!(resume_calls(&rig.claude), 1);
+    let handle = get(&rig.daemon, &session).await;
+    assert_eq!(
+        (handle.state, handle.launch_marker, handle.session_gen),
+        (HandleState::Warm, LaunchMarker::Running, 2)
+    );
+    assert_eq!(
+        rig.hibernator.wake(&session).await,
+        Ok(WakeOutcome::AlreadyWarm)
+    );
+}
+
+#[tokio::test]
+async fn wake_resumes_the_native_session_by_external_id_and_cycles_cleanly() {
+    let rig = Rig::new("hib-resume");
+    let session = key("a1", "acct");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    let first = rig.warm(&session, 0).await;
+    let process_id = store::session_process_id(&session);
+    assert!(
+        rig.daemon
+            .read(|s| s.get::<v1::OwnedProcess>(&process_id).is_some())
+    );
+
+    let hibernated = rig.hibernator.hibernate(&session).await.unwrap();
+    assert_eq!(
+        hibernated.external_session_id.as_deref(),
+        Some(first.external_session_id.as_str())
+    );
+    assert!(
+        rig.daemon
+            .read(|s| s.get::<v1::OwnedProcess>(&process_id).is_none())
+    );
+    assert_eq!(rig.claude.live_sessions(&session), 0);
+
+    rig.clock.advance(chrono::Duration::seconds(30));
+    let outcome = rig.hibernator.wake(&session).await.unwrap();
+    let WakeOutcome::Resumed {
+        launch,
+        session_gen,
+    } = outcome
+    else {
+        panic!("expected Resumed, got {outcome:?}");
+    };
+    assert_eq!(session_gen, 2);
+    assert_eq!(launch.external_session_id, first.external_session_id);
+    let handle = get(&rig.daemon, &session).await;
+    assert_eq!(
+        (
+            handle.state,
+            handle.launch_marker,
+            handle.checkpoint_ref.clone()
+        ),
+        (HandleState::Warm, LaunchMarker::Running, None)
+    );
+    assert_eq!(handle.last_activity_ms, rig.now_ms());
+    assert_eq!(
+        handle.external_session_id.as_deref(),
+        Some(first.external_session_id.as_str())
+    );
+    let attempt = handle.resume_attempt_id.clone().expect("attempt id");
+    assert!(rig.claude.calls().contains(&FakeCall::Resume {
+        key: session.clone(),
+        external_session_id: first.external_session_id.clone(),
+        resume_attempt_id: attempt,
+    }));
+    assert_eq!(
+        spawn_calls(&rig.claude),
+        1,
+        "wake resumes, never cold-spawns"
+    );
+    assert_eq!(rig.claude.live_sessions(&session), 1);
+    let process = rig
+        .daemon
+        .read(|s| s.get::<v1::OwnedProcess>(&process_id).cloned())
+        .expect("process recorded again");
+    assert_eq!(Some(process.pid), launch.pid);
+    assert_eq!(Some(process.start_identity), launch.start_identity);
+
+    let again = rig.hibernator.hibernate(&session).await.unwrap();
+    assert_eq!(
+        (again.state, again.process_gen, again.session_gen),
+        (HandleState::Hibernated, 3, 2)
+    );
+    let outcome = rig.hibernator.wake(&session).await.unwrap();
+    assert!(matches!(
+        outcome,
+        WakeOutcome::Resumed { session_gen: 3, .. }
+    ));
+    assert_eq!(resume_calls(&rig.claude), 2);
+    assert_eq!(rig.claude.live_sessions(&session), 1);
+}
+
+#[tokio::test]
+async fn file_locks_pause_stop_fences_and_agent_state_survive_hibernate_and_wake() {
+    let rig = Rig::new("hib-ownership");
+    let cases = [
+        ("w", v1::AgentState::Waiting),
+        ("d", v1::AgentState::Done),
+        ("s", v1::AgentState::Stopped),
+        ("p", v1::AgentState::Waiting),
+    ];
+    for (agent, state) in cases {
+        seed_agent(&rig.daemon, agent, state).await;
+        rig.warm(&key(agent, "acct"), 0).await;
+    }
+    store::write(&rig.daemon, |tx| {
+        for (id, holder) in [("lock-w", "w"), ("lock-s", "s")] {
+            let lock = v1::FileLock {
+                r#ref: Some(tx.make_ref("file_locks", id, 1)),
+                repo_id: "repo".into(),
+                canonical_path: format!("src/{id}.rs"),
+                holder_lane_id: holder.into(),
+                ownership_version: 7,
+                ..Default::default()
+            };
+            tx.put(lock);
+        }
+        let mission = v1::Mission {
+            r#ref: Some(tx.make_ref("missions", "m1", 1)),
+            pause_phase: Some(v1::PausePhase::Paused as i32),
+            ..Default::default()
+        };
+        tx.put(mission);
+        tx.internal()
+            .agents
+            .entry("p".into())
+            .or_default()
+            .mission_id = "m1".into();
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let snapshot = |rig: &Rig| {
+        rig.daemon.read(|s| {
+            (
+                ["w", "d", "s", "p"].map(|id| s.get::<v1::Agent>(id).cloned()),
+                ["lock-w", "lock-s"].map(|id| s.get::<v1::FileLock>(id).cloned()),
+                s.get::<v1::Mission>("m1").cloned(),
+            )
+        })
+    };
+    let before = snapshot(&rig);
+    assert!(before.1.iter().all(Option::is_some) && before.2.is_some());
+
+    for (agent, _) in cases {
+        let handle = rig.hibernator.hibernate(&key(agent, "acct")).await.unwrap();
+        assert_eq!(handle.state, HandleState::Hibernated);
+    }
+    assert_eq!(snapshot(&rig), before);
+    for (agent, state) in cases {
+        assert_eq!(rig.agent_state(agent).await, Some(state as i32));
+        let outcome = rig.hibernator.wake(&key(agent, "acct")).await.unwrap();
+        match agent {
+            "s" => assert_eq!(outcome, WakeOutcome::Fenced(ResumeFence::Stopped)),
+            "p" => assert_eq!(outcome, WakeOutcome::Fenced(ResumeFence::Paused)),
+            _ => assert!(matches!(outcome, WakeOutcome::Resumed { .. })),
+        }
+    }
+    for agent in ["s", "p"] {
+        assert_eq!(
+            get(&rig.daemon, &key(agent, "acct")).await.state,
+            HandleState::Hibernated,
+            "Stop and Pause beat resume: {agent} is never relaunched"
+        );
+        assert_eq!(rig.claude.live_sessions(&key(agent, "acct")), 0);
+    }
+    assert_eq!(snapshot(&rig), before);
+    for (agent, state) in cases {
+        assert_eq!(rig.agent_state(agent).await, Some(state as i32));
+    }
+}
+
+#[tokio::test]
+async fn sessions_keyed_by_agent_harness_provider_account_stay_separate() {
+    let rig = Rig::new("hib-accounts");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    let (a, b) = (key("a1", "acct-a"), key("a1", "acct-b"));
+    let other_provider = SessionKey {
+        provider_key: "openai".into(),
+        ..key("a1", "acct-a")
+    };
+    let launch_a = rig.warm(&a, 0).await;
+    rig.hibernator.hibernate(&a).await.unwrap();
+
+    let launch_b = rig.warm(&b, 0).await;
+    let launch_c = rig.warm(&other_provider, 0).await;
+    assert_eq!(get(&rig.daemon, &a).await.state, HandleState::Hibernated);
+    assert_eq!(
+        get(&rig.daemon, &a).await.external_session_id.as_deref(),
+        Some(launch_a.external_session_id.as_str())
+    );
+    let ids = [&launch_a, &launch_b, &launch_c].map(|l| l.external_session_id.clone());
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+
+    let hibernated_b = rig.hibernator.hibernate(&b).await.unwrap();
+    let hibernated_a = get(&rig.daemon, &a).await;
+    assert_ne!(hibernated_a.checkpoint_ref, hibernated_b.checkpoint_ref);
+    let manifest_a = read_checkpoint(
+        rig.daemon.state_dir(),
+        &hibernated_a.checkpoint_ref.unwrap(),
+    )
+    .unwrap();
+    let manifest_b = read_checkpoint(
+        rig.daemon.state_dir(),
+        &hibernated_b.checkpoint_ref.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            manifest_a.account_key.as_str(),
+            manifest_b.account_key.as_str()
+        ),
+        ("acct-a", "acct-b")
+    );
+    assert_eq!(
+        get(&rig.daemon, &other_provider).await.state,
+        HandleState::Warm
+    );
+    assert_eq!(rig.claude.live_sessions(&other_provider), 1);
+
+    rig.pin(&a).await;
+    assert_eq!(
+        rig.hibernator.wake(&a).await,
+        Ok(WakeOutcome::Superseded(DispatchBlock::AmbiguousSession)),
+        "a pin names no provider: two open providers for one (agent, harness, account) fail closed"
+    );
+    assert_eq!(resume_calls(&rig.claude), 0);
+    let mut closed = get(&rig.daemon, &other_provider).await;
+    closed.state = HandleState::Closed;
+    store::write(&rig.daemon, move |tx| store::put_handle(tx, &closed))
+        .await
+        .unwrap();
+    rig.hibernator.wake(&a).await.unwrap();
+    assert_eq!(get(&rig.daemon, &b).await.state, HandleState::Hibernated);
+    assert_eq!(rig.claude.live_sessions(&a), 1);
+    assert_eq!(rig.claude.live_sessions(&b), 0);
+    let resumed: Vec<_> = rig
+        .claude
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            FakeCall::Resume {
+                key,
+                external_session_id,
+                ..
+            } => Some((key, external_session_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resumed,
+        vec![(a.clone(), launch_a.external_session_id.clone())]
+    );
+
+    assert_eq!(
+        rig.hibernator.wake(&b).await,
+        Ok(WakeOutcome::Superseded(DispatchBlock::FenceMoved)),
+        "only the live pin's account resumes"
+    );
+    rig.pin(&b).await;
+    rig.hibernator.wake(&b).await.unwrap();
+    let all = rig
+        .daemon
+        .query_ledger(|sql| Ok(store::list_for_agent(sql, "a1")))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(
+        get(&rig.daemon, &b).await.external_session_id.as_deref(),
+        Some(launch_b.external_session_id.as_str())
+    );
+}
+
+// ---- D1: commands are accepted while cold; only the native turn dispatch is gated ----
+
+mod gated_dispatch {
+    use super::*;
+    use akort_daemon::fixture::ids;
+    use akort_daemon::harness::hibernation::{DispatchBlock, DispatchGate, DispatchGateDecision};
+    use akort_daemon::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
+    use common::{assert_accepted, entity, meta, mission, open_seeded, owner, phase, rid};
+
+    #[derive(Default)]
+    struct CountingRunner {
+        dispatches: Mutex<Vec<AgentDispatch>>,
+    }
+
+    impl CountingRunner {
+        fn seen(&self) -> Vec<AgentDispatch> {
+            self.dispatches.lock().unwrap().clone()
+        }
+    }
+
+    impl AgentRunner for CountingRunner {
+        fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async move {
+                let ack = DispatchAck::new(format!("ack-{}", intent.intent_key));
+                self.dispatches.lock().unwrap().push(intent);
+                Ok(ack)
+            })
+        }
+    }
+
+    /// The seeded coordinator with no queue backlog or armed wave, so a `SendRequest` is admissible.
+    async fn idle_coordinator(daemon: &AkortDaemon) {
+        store::write(daemon, |tx| {
+            let thread = ids::THREAD_COORDINATOR;
+            let backlog: Vec<String> = tx
+                .rows::<v1::QueueItem>()
+                .iter()
+                .filter(|(_, item)| item.thread_id == thread)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in backlog {
+                tx.remove::<v1::QueueItem>(&id);
+            }
+            let waves: Vec<String> = tx
+                .rows::<v1::Wave>()
+                .iter()
+                .filter(|(_, wave)| wave.parent_id == ids::AGENT_COORDINATOR)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in waves {
+                tx.remove::<v1::Wave>(&id);
+            }
+            Ok(())
+        })
+        .await
+        .expect("idle coordinator");
+    }
+
+    struct SeededRig {
+        _dir: TestDir,
+        daemon: Arc<AkortDaemon>,
+        claude: Arc<FakeAdapter>,
+        hibernator: Arc<Hibernator>,
+        session: SessionKey,
+    }
+
+    impl SeededRig {
+        async fn hibernated(label: &str) -> Self {
+            let dir = TestDir::new(label);
+            let clock = common::clock();
+            let daemon = open_seeded(&dir, clock.clone());
+            let claude = Arc::new(FakeAdapter::new(
+                "claude",
+                RuntimeClass::PerSessionSubprocess,
+            ));
+            let hibernator = Arc::new(
+                Hibernator::new(
+                    daemon.clone(),
+                    Arc::new(FakeSampler::new(10.0)),
+                    clock,
+                    Arc::new(ExitedHost),
+                )
+                .with_adapter("claude", claude.clone()),
+            );
+            let session = key(ids::AGENT_COORDINATOR, ids::ACCOUNT_CLAUDE_TEAM);
+            let launch = claude
+                .spawn(&session, &LaunchSpec::default())
+                .await
+                .expect("spawn");
+            let (stored_key, stored) = (session.clone(), launch);
+            store::write(&daemon, move |tx| {
+                store::create_warm(tx, &stored_key, &stored, 0)
+            })
+            .await
+            .expect("create warm");
+            hibernator.hibernate(&session).await.expect("hibernate");
+            assert_eq!(get(&daemon, &session).await.state, HandleState::Hibernated);
+            idle_coordinator(&daemon).await;
+            Self {
+                _dir: dir,
+                daemon,
+                claude,
+                hibernator,
+                session,
+            }
+        }
+
+        fn coordinator_target() -> v1::Target {
+            v1::Target {
+                environment_id: ids::ENV_LOCAL.into(),
+                mission_id: Some(ids::MISSION_LIVE.into()),
+                thread_id: Some(ids::THREAD_COORDINATOR.into()),
+                entity_id: Some(ids::AGENT_COORDINATOR.into()),
+                ..Default::default()
+            }
+        }
+
+        async fn stage(&self, text: &str) -> v1::Ref {
+            let target = Self::coordinator_target();
+            self.daemon
+                .submit(
+                    &owner(),
+                    v1::StageBatchRequest {
+                        meta: meta(target, 0),
+                        batch_id: rid(),
+                        purpose: Some(v1::StagePurpose::MessageBody as i32),
+                        ordinal: 0,
+                        digest: akort_daemon::staging::digest(text.as_bytes()),
+                        chunk: text.as_bytes().to_vec(),
+                        final_chunk: true,
+                    },
+                )
+                .await
+                .expect("stage")
+                .result
+                .expect("staged ref")
+        }
+
+        /// A real `SendRequest`, the ordinary owner message path.
+        async fn send(&self, text: &str) -> v1::Receipt {
+            let message_ref = self.stage(text).await;
+            let receipt = self
+                .daemon
+                .submit(
+                    &owner(),
+                    v1::SendRequest {
+                        meta: meta(Self::coordinator_target(), 0),
+                        message_ref: Some(message_ref),
+                    },
+                )
+                .await
+                .expect("send");
+            assert_accepted(&receipt);
+            assert_eq!(phase(&receipt), v1::ReceiptPhase::Accepted);
+            receipt
+        }
+
+        /// The coordinator's `(state, turn_id)`: what a started turn changes.
+        fn coordinator(&self) -> (Option<i32>, Option<String>) {
+            let state = self.daemon.read(|s| {
+                s.get::<v1::Agent>(ids::AGENT_COORDINATOR)
+                    .and_then(|agent| agent.state)
+            });
+            let turn = self
+                .daemon
+                .active_turn(ids::AGENT_COORDINATOR)
+                .map(|turn| turn.0);
+            (state, turn)
+        }
+
+        async fn stop_coordinator(&self) {
+            let stopped = self
+                .daemon
+                .submit(
+                    &owner(),
+                    v1::StopAgentRequest {
+                        meta: meta(entity(ids::AGENT_COORDINATOR), 0),
+                        turn_id: String::new(),
+                    },
+                )
+                .await
+                .expect("stop");
+            assert_accepted(&stopped);
+        }
+
+        async fn steer(&self, text: &str) -> v1::Receipt {
+            let target = Self::coordinator_target();
+            let message_ref = self
+                .daemon
+                .submit(
+                    &owner(),
+                    v1::StageBatchRequest {
+                        meta: meta(target.clone(), 0),
+                        batch_id: rid(),
+                        purpose: Some(v1::StagePurpose::MessageBody as i32),
+                        ordinal: 0,
+                        digest: akort_daemon::staging::digest(text.as_bytes()),
+                        chunk: text.as_bytes().to_vec(),
+                        final_chunk: true,
+                    },
+                )
+                .await
+                .expect("stage")
+                .result
+                .expect("staged ref");
+            let turn_id = self
+                .daemon
+                .active_turn(ids::AGENT_COORDINATOR)
+                .expect("active turn")
+                .0;
+            let receipt = self
+                .daemon
+                .submit(
+                    &owner(),
+                    v1::SteerRequest {
+                        meta: meta(target, 0),
+                        turn_id,
+                        method: Some(v1::SteerMethod::SendNow as i32),
+                        message_ref: Some(message_ref),
+                        promote_item_id: None,
+                    },
+                )
+                .await
+                .expect("steer");
+            assert_accepted(&receipt);
+            assert_eq!(phase(&receipt), v1::ReceiptPhase::Accepted);
+            receipt
+        }
+
+        fn pending_outbox(&self) -> i64 {
+            common::count(
+                &self.daemon,
+                "SELECT COUNT(*) FROM outbox WHERE state = 'pending'",
+            )
+        }
+
+        async fn drain(&self, runner: &CountingRunner) {
+            for _ in 0..2 {
+                self.daemon
+                    .drain_agent_outbox_gated(runner, self.hibernator.clone())
+                    .await
+                    .expect("drain");
+                self.hibernator.join_resumes().await;
+            }
+        }
+
+        async fn receipt(&self, id: &str) -> v1::Receipt {
+            match self
+                .daemon
+                .get_receipt(
+                    &owner(),
+                    v1::ReceiptQuery {
+                        environment_id: ids::ENV_LOCAL.into(),
+                        device_id: owner().device,
+                        client_request_id: id.to_owned(),
+                    },
+                )
+                .await
+                .expect("get_receipt")
+                .lookup
+            {
+                Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+                other => panic!("expected receipt, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn send_accepted_cold_then_pause_then_warm_session_starts_no_turn() {
+        let rig = SeededRig::hibernated("d1-pause").await;
+        let receipt = rig.send("queued while hibernated").await;
+        assert_eq!(rig.pending_outbox(), 1);
+
+        let mission_revision = rig.daemon.read(|s| {
+            s.get::<v1::Mission>(ids::MISSION_LIVE)
+                .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+                .expect("mission")
+        });
+        let paused = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::PauseTreeRequest {
+                    meta: meta(mission(ids::MISSION_LIVE), mission_revision),
+                },
+            )
+            .await
+            .expect("pause");
+        assert_accepted(&paused);
+
+        assert_eq!(
+            rig.hibernator.wake(&rig.session).await.unwrap(),
+            WakeOutcome::Fenced(ResumeFence::Paused)
+        );
+        let other = key(ids::AGENT_COORDINATOR, "acct-warm");
+        let launch = rig
+            .claude
+            .spawn(&other, &LaunchSpec::default())
+            .await
+            .unwrap();
+        let (stored_key, stored) = (other.clone(), launch);
+        store::write(&rig.daemon, move |tx| {
+            store::create_warm(tx, &stored_key, &stored, 0)
+        })
+        .await
+        .unwrap();
+        assert_eq!(get(&rig.daemon, &other).await.state, HandleState::Warm);
+
+        let runner = CountingRunner::default();
+        assert_eq!(
+            rig.hibernator
+                .await_dispatchable(ids::AGENT_COORDINATOR)
+                .await,
+            DispatchGateDecision::Blocked(DispatchBlock::Paused)
+        );
+        rig.drain(&runner).await;
+        assert!(runner.seen().is_empty());
+        assert_eq!(rig.pending_outbox(), 1, "the Send stays queued");
+        assert_eq!(resume_calls(&rig.claude), 0);
+        assert_eq!(
+            phase(&rig.receipt(&receipt.client_request_id).await),
+            v1::ReceiptPhase::Accepted
+        );
+    }
+
+    #[tokio::test]
+    async fn send_to_hibernated_agent_resumes_once_then_dispatches_once() {
+        let rig = SeededRig::hibernated("d1-resume-once").await;
+        rig.send("wake me").await;
+        assert_eq!(rig.pending_outbox(), 1);
+        assert_eq!(
+            resume_calls(&rig.claude),
+            0,
+            "accepting a Send does not wake"
+        );
+
+        let runner = CountingRunner::default();
+        rig.drain(&runner).await;
+        assert_eq!(resume_calls(&rig.claude), 1);
+        assert_eq!(spawn_calls(&rig.claude), 1, "only the original warm spawn");
+        assert_eq!(runner.seen().len(), 1);
+        assert_eq!(runner.seen()[0].agent_id, ids::AGENT_COORDINATOR);
+        assert_eq!(rig.pending_outbox(), 0);
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::Warm
+        );
+
+        rig.drain(&runner).await;
+        assert_eq!(runner.seen().len(), 1);
+        assert_eq!(resume_calls(&rig.claude), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn eight_concurrent_dispatch_attempts_launch_one_native_session() {
+        let rig = SeededRig::hibernated("d1-concurrent").await;
+        for n in 0..8 {
+            rig.steer(&format!("message {n}")).await;
+        }
+        assert_eq!(rig.pending_outbox(), 8);
+
+        let gates: Vec<_> = (0..8)
+            .map(|_| {
+                let hibernator = rig.hibernator.clone();
+                tokio::spawn(
+                    async move { hibernator.await_dispatchable(ids::AGENT_COORDINATOR).await },
+                )
+            })
+            .collect();
+        for gate in gates {
+            assert_eq!(gate.await.unwrap(), DispatchGateDecision::Ready);
+        }
+        assert_eq!(rig.claude.live_sessions(&rig.session), 1);
+        assert_eq!(resume_calls(&rig.claude), 1);
+
+        let runner = CountingRunner::default();
+        rig.drain(&runner).await;
+        assert_eq!(runner.seen().len(), 8);
+        assert_eq!(rig.claude.live_sessions(&rig.session), 1);
+        assert_eq!(resume_calls(&rig.claude), 1);
+        assert_eq!(spawn_calls(&rig.claude), 1);
+    }
+
+    #[tokio::test]
+    async fn recovery_hold_keeps_work_queued_and_never_spawns_or_dispatches() {
+        let rig = SeededRig::hibernated("d1-recovery").await;
+        let handle = get(&rig.daemon, &rig.session).await;
+        let session = rig.session.clone();
+        store::write(&rig.daemon, move |tx| {
+            let resuming = store::reserve_resume(tx, &session, handle.fence(), false)?;
+            store::hold_for_recovery(tx, &session, resuming.fence())?;
+            Ok(())
+        })
+        .await
+        .expect("enter recovery hold");
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::RecoveryHold
+        );
+        let (spawns, resumes) = (spawn_calls(&rig.claude), resume_calls(&rig.claude));
+
+        rig.send("held").await;
+        let runner = CountingRunner::default();
+        assert_eq!(
+            rig.hibernator
+                .await_dispatchable(ids::AGENT_COORDINATOR)
+                .await,
+            DispatchGateDecision::Blocked(DispatchBlock::RecoveryHold)
+        );
+        rig.drain(&runner).await;
+        assert!(runner.seen().is_empty());
+        assert_eq!(rig.pending_outbox(), 1);
+        assert_eq!(
+            (spawn_calls(&rig.claude), resume_calls(&rig.claude)),
+            (spawns, resumes)
+        );
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::RecoveryHold
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_agent_is_never_relaunched_or_dispatched() {
+        let rig = SeededRig::hibernated("d1-stopped").await;
+        rig.send("before stop").await;
+        let stopped = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::StopAgentRequest {
+                    meta: meta(entity(ids::AGENT_COORDINATOR), 0),
+                    turn_id: String::new(),
+                },
+            )
+            .await
+            .expect("stop");
+        assert_accepted(&stopped);
+        let (spawns, resumes) = (spawn_calls(&rig.claude), resume_calls(&rig.claude));
+
+        let runner = CountingRunner::default();
+        assert_eq!(
+            rig.hibernator
+                .await_dispatchable(ids::AGENT_COORDINATOR)
+                .await,
+            DispatchGateDecision::Blocked(DispatchBlock::Stopped)
+        );
+        rig.drain(&runner).await;
+        assert!(runner.seen().is_empty());
+        assert_eq!(
+            (spawn_calls(&rig.claude), resume_calls(&rig.claude)),
+            (spawns, resumes)
+        );
+        assert_eq!(rig.claude.live_sessions(&rig.session), 0);
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::Hibernated
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_send_keeps_its_receipt_and_command_identity_through_dispatch() {
+        let rig = SeededRig::hibernated("d1-identity").await;
+        let receipt = rig.send("identity").await;
+        let command_id = receipt.client_request_id.clone();
+        assert!(!command_id.is_empty());
+        let before = rig.receipt(&command_id).await;
+        assert_eq!(before.client_request_id, command_id);
+        assert_eq!(phase(&before), v1::ReceiptPhase::Accepted);
+
+        let runner = CountingRunner::default();
+        rig.drain(&runner).await;
+        let seen = runner.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].command_id, command_id);
+
+        let after = rig.receipt(&command_id).await;
+        assert_eq!(after.client_request_id, command_id);
+        assert_eq!(after.target, before.target);
+        assert_eq!(phase(&after), v1::ReceiptPhase::Completed);
+    }
+
+    /// Holds every `resume` until released, so a cold resume stays in flight across a drain.
+    struct SlowResume {
+        inner: Arc<FakeAdapter>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl RuntimeAdapter for SlowResume {
+        fn adapter_key(&self) -> &'static str {
+            self.inner.adapter_key()
+        }
+
+        fn runtime_class(&self) -> RuntimeClass {
+            self.inner.runtime_class()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.inner.spawn(key, spec)
+        }
+
+        fn resume<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            external_session_id: &'a str,
+            resume_attempt_id: &'a str,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.acquire().await.expect("release").forget();
+                self.inner
+                    .resume(key, external_session_id, resume_attempt_id)
+                    .await
+            })
+        }
+
+        fn reattach<'a>(
+            &'a self,
+            control_channel_uri: &'a str,
+            resume_attempt_id: &'a str,
+            session_bind_token: &'a str,
+            expected_session_gen: i64,
+        ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+            self.inner.reattach(
+                control_channel_uri,
+                resume_attempt_id,
+                session_bind_token,
+                expected_session_gen,
+            )
+        }
+
+        fn terminate<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+        ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+            self.inner.terminate(launch)
+        }
+    }
+
+    /// Records each dispatch with its agent's session state at the moment of dispatch.
+    struct StateRunner {
+        daemon: Arc<AkortDaemon>,
+        seen: Mutex<Vec<(String, Vec<HandleState>)>>,
+    }
+
+    impl AgentRunner for StateRunner {
+        fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async move {
+                let agent = intent.agent_id.clone();
+                let states = self
+                    .daemon
+                    .query_ledger(move |sql| Ok(store::list_for_agent(sql, &agent)))
+                    .await
+                    .expect("read")
+                    .expect("handles")
+                    .into_iter()
+                    .map(|handle| handle.state)
+                    .collect();
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((intent.agent_id.clone(), states));
+                Ok(DispatchAck::new(format!("ack-{}", intent.intent_key)))
+            })
+        }
+    }
+
+    async fn seed_pin(daemon: &AkortDaemon, agent_id: &str, account: &str) {
+        let pinned = key(agent_id, account);
+        store::write(daemon, move |tx| {
+            store::put_live_pin(tx, &pinned);
+            Ok(())
+        })
+        .await
+        .expect("seed pin");
+    }
+
+    async fn enqueue_steer(daemon: &AkortDaemon, agent_id: &str) {
+        let agent_id = agent_id.to_owned();
+        store::write(daemon, move |tx| {
+            let command_id = format!("cmd-{agent_id}");
+            let payload = akort_daemon::mission::AgentOutboxPayload::Steer {
+                agent_id: agent_id.clone(),
+                thread_id: format!("thread-{agent_id}"),
+                turn_id: format!("turn-{agent_id}-1"),
+                turn_generation: 1,
+                method: v1::SteerMethod::SendNow as i32,
+                payload_text: "go".into(),
+                promoted_item_id: None,
+                command_id: command_id.clone(),
+                actor: String::new(),
+                device_id: String::new(),
+                target_bytes: Vec::new(),
+                result_ref_bytes: Vec::new(),
+                revision: 0,
+            };
+            tx.enqueue(
+                akort_daemon::mission::steer_intent_key(&agent_id, "", "", &command_id),
+                akort_daemon::mission::OUTBOX_KIND_STEER,
+                ("agents", &agent_id),
+                serde_json::to_vec(&payload).expect("payload"),
+            );
+            Ok(())
+        })
+        .await
+        .expect("enqueue steer");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_cold_resume_never_blocks_a_warm_agents_dispatch() {
+        let rig = Rig::new("d1-head-of-line");
+        let slow = Arc::new(SlowResume {
+            inner: rig.claude.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let hibernator = Arc::new(
+            Hibernator::new(
+                rig.daemon.clone(),
+                rig.sampler.clone(),
+                rig.clock.clone(),
+                Arc::new(ExitedHost),
+            )
+            .with_adapter("claude", slow.clone()),
+        );
+        let (a, b) = (key("agent-a", "acct"), key("agent-b", "acct"));
+        for id in ["agent-a", "agent-b"] {
+            seed_agent(&rig.daemon, id, v1::AgentState::Waiting).await;
+            seed_pin(&rig.daemon, id, "acct").await;
+        }
+        rig.warm(&a, 0).await;
+        rig.warm(&b, 0).await;
+        hibernator.hibernate(&a).await.expect("hibernate a");
+        enqueue_steer(&rig.daemon, "agent-a").await;
+        enqueue_steer(&rig.daemon, "agent-b").await;
+
+        let runner = StateRunner {
+            daemon: rig.daemon.clone(),
+            seen: Mutex::new(Vec::new()),
+        };
+        let gate: Arc<dyn DispatchGate> = hibernator.clone();
+        let report = rig
+            .daemon
+            .drain_agent_outbox_gated(&runner, gate.clone())
+            .await
+            .expect("drain");
+        slow.entered.notified().await;
+        assert_eq!((report.claimed, report.retryable), (1, 1), "{report:?}");
+        assert_eq!(
+            runner.seen.lock().unwrap().clone(),
+            vec![("agent-b".to_owned(), vec![HandleState::Warm])]
+        );
+        assert_eq!(get(&rig.daemon, &a).await.state, HandleState::Resuming);
+
+        let again = rig
+            .daemon
+            .drain_agent_outbox_gated(&runner, gate.clone())
+            .await
+            .expect("drain while resuming");
+        assert_eq!((again.claimed, again.retryable), (0, 1), "{again:?}");
+        assert_eq!(
+            resume_calls(&rig.claude),
+            0,
+            "the in-flight resume was joined, not restarted"
+        );
+
+        slow.release.add_permits(1);
+        hibernator.join_resumes().await;
+        assert_eq!(get(&rig.daemon, &a).await.state, HandleState::Warm);
+        for _ in 0..2 {
+            rig.daemon
+                .drain_agent_outbox_gated(&runner, gate.clone())
+                .await
+                .expect("drain after warm");
+        }
+        assert_eq!(
+            runner.seen.lock().unwrap().clone(),
+            vec![
+                ("agent-b".to_owned(), vec![HandleState::Warm]),
+                ("agent-a".to_owned(), vec![HandleState::Warm]),
+            ]
+        );
+        assert_eq!(resume_calls(&rig.claude), 1);
+    }
+
+    struct SignalRunner {
+        seen: Mutex<Vec<String>>,
+        dispatched: tokio::sync::Notify,
+    }
+
+    impl AgentRunner for SignalRunner {
+        fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push(intent.agent_id.clone());
+                self.dispatched.notify_one();
+                Ok(DispatchAck::new(format!("ack-{}", intent.intent_key)))
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn warm_commit_notify_alone_wakes_the_outbox_worker() {
+        let rig = Rig::new("d1-warm-notify");
+        let slow = Arc::new(SlowResume {
+            inner: rig.claude.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let hibernator = Arc::new(
+            Hibernator::new(
+                rig.daemon.clone(),
+                rig.sampler.clone(),
+                rig.clock.clone(),
+                Arc::new(ExitedHost),
+            )
+            .with_adapter("claude", slow.clone()),
+        );
+        let a = key("agent-a", "acct");
+        seed_agent(&rig.daemon, "agent-a", v1::AgentState::Waiting).await;
+        seed_pin(&rig.daemon, "agent-a", "acct").await;
+        rig.warm(&a, 0).await;
+        hibernator.hibernate(&a).await.expect("hibernate a");
+        enqueue_steer(&rig.daemon, "agent-a").await;
+
+        let runner = Arc::new(SignalRunner {
+            seen: Mutex::new(Vec::new()),
+            dispatched: tokio::sync::Notify::new(),
+        });
+        let hour = std::time::Duration::from_secs(3600);
+        let worker = rig
+            .daemon
+            .spawn_gated_agent_outbox_worker(
+                runner.clone(),
+                hibernator.clone(),
+                akort_daemon::mission::OutboxRetry {
+                    initial: hour,
+                    max: hour,
+                },
+            )
+            .expect("worker");
+        slow.entered.notified().await;
+        assert!(runner.seen.lock().unwrap().is_empty());
+        assert_eq!(get(&rig.daemon, &a).await.state, HandleState::Resuming);
+
+        slow.release.add_permits(1);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runner.dispatched.notified(),
+        )
+        .await
+        .expect("only the warm-commit notify can wake a worker backed off for an hour");
+        hibernator.join_resumes().await;
+        worker.abort();
+        let _ = worker.await;
+        assert_eq!(
+            runner.seen.lock().unwrap().clone(),
+            vec!["agent-a".to_owned()]
+        );
+        assert_eq!(resume_calls(&rig.claude), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_between_intent_and_claim_is_never_claimed_even_behind_an_open_gate() {
+        let rig = SeededRig::hibernated("d1-stop-claim").await;
+        rig.hibernator.wake(&rig.session).await.expect("wake");
+        rig.steer("before stop").await;
+        rig.stop_coordinator().await;
+        let runner = CountingRunner::default();
+        let report = rig.daemon.drain_agent_outbox(&runner).await.expect("drain");
+        assert!(runner.seen().is_empty(), "{:?}", runner.seen());
+        assert_eq!(report.claimed, 0, "{report:?}");
+        assert_eq!(rig.pending_outbox(), 1);
+    }
+
+    /// Stops the agent from inside its first dispatch, between the later intents' claim and their dispatch.
+    struct StopOnFirstDispatch {
+        daemon: Arc<AkortDaemon>,
+        seen: Mutex<Vec<AgentDispatch>>,
+    }
+
+    impl AgentRunner for StopOnFirstDispatch {
+        fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async move {
+                let ack = DispatchAck::new(format!("ack-{}", intent.intent_key));
+                let first = {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push(intent);
+                    seen.len() == 1
+                };
+                if first {
+                    let stopped = self
+                        .daemon
+                        .submit(
+                            &owner(),
+                            v1::StopAgentRequest {
+                                meta: meta(entity(ids::AGENT_COORDINATOR), 0),
+                                turn_id: String::new(),
+                            },
+                        )
+                        .await
+                        .expect("stop");
+                    assert_accepted(&stopped);
+                }
+                Ok(ack)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fence_moving_between_claim_and_dispatch_is_never_dispatched() {
+        let rig = SeededRig::hibernated("d1-revalidate").await;
+        rig.hibernator.wake(&rig.session).await.expect("wake");
+        rig.steer("first").await;
+        rig.steer("second").await;
+        let runner = StopOnFirstDispatch {
+            daemon: rig.daemon.clone(),
+            seen: Mutex::new(Vec::new()),
+        };
+        let report = rig
+            .daemon
+            .drain_agent_outbox_gated(&runner, rig.hibernator.clone())
+            .await
+            .expect("drain");
+        assert_eq!(runner.seen.lock().unwrap().len(), 1);
+        assert_eq!(
+            (report.claimed, report.settled, report.retryable),
+            (2, 1, 1),
+            "{report:?}"
+        );
+        assert_eq!(
+            rig.pending_outbox(),
+            1,
+            "the revalidated intent is requeued, not dispatched"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_to_a_cold_agent_starts_no_turn_until_its_warm_dispatch() {
+        let rig = SeededRig::hibernated("d1-cold-send").await;
+        let before = rig.coordinator();
+        assert_eq!(before.0, Some(v1::AgentState::Waiting as i32));
+        rig.send("cold hello").await;
+        assert_eq!(rig.coordinator(), before, "accepting a Send starts no turn");
+
+        let runner = CountingRunner::default();
+        rig.daemon
+            .drain_agent_outbox_gated(&runner, rig.hibernator.clone())
+            .await
+            .expect("drain");
+        assert!(runner.seen().is_empty());
+        assert_eq!(
+            rig.coordinator(),
+            before,
+            "a cold claim attempt starts no turn"
+        );
+        rig.hibernator.join_resumes().await;
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::Warm
+        );
+        assert_eq!(rig.coordinator(), before, "warming alone starts no turn");
+
+        rig.daemon
+            .drain_agent_outbox_gated(&runner, rig.hibernator.clone())
+            .await
+            .expect("drain warm");
+        let seen = runner.seen();
+        assert_eq!(seen.len(), 1);
+        assert!(matches!(
+            &seen[0].action,
+            akort_daemon::mission::AgentDispatchAction::Send { payload_text } if payload_text == "cold hello"
+        ));
+        let after = rig.coordinator();
+        assert_eq!(after.0, Some(v1::AgentState::Running as i32));
+        assert_eq!(after.1.as_deref(), Some(seen[0].turn_id.as_str()));
+        assert_ne!(after.1, before.1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn committed_send_alone_wakes_an_idle_outbox_worker() {
+        let rig = SeededRig::hibernated("d1-send-notify").await;
+        rig.hibernator.wake(&rig.session).await.expect("wake");
+        enqueue_steer(&rig.daemon, "agent-b").await;
+        let runner = Arc::new(SignalRunner {
+            seen: Mutex::new(Vec::new()),
+            dispatched: tokio::sync::Notify::new(),
+        });
+        let hour = std::time::Duration::from_secs(3600);
+        let worker = rig
+            .daemon
+            .spawn_gated_agent_outbox_worker(
+                runner.clone(),
+                rig.hibernator.clone(),
+                akort_daemon::mission::OutboxRetry {
+                    initial: hour,
+                    max: hour,
+                },
+            )
+            .expect("worker");
+        let bound = std::time::Duration::from_secs(10);
+        tokio::time::timeout(bound, runner.dispatched.notified())
+            .await
+            .expect("first drain");
+        rig.send("wake the worker").await;
+        tokio::time::timeout(bound, runner.dispatched.notified())
+            .await
+            .expect("only the Send commit's notify can wake a worker backed off for an hour");
+        worker.abort();
+        let _ = worker.await;
+        assert_eq!(
+            runner.seen.lock().unwrap().clone(),
+            vec!["agent-b".to_owned(), ids::AGENT_COORDINATOR.to_owned()]
+        );
+    }
+
+    impl SeededRig {
+        /// A crash after claim: the Send row is `claimed` with no runtime acknowledgment.
+        async fn crash_send_claims(&self) {
+            store::write(&self.daemon, |tx| {
+                tx.sql.execute(
+                    "UPDATE outbox SET state = 'claimed', claim_generation = claim_generation + 1 WHERE kind = ?1 AND state = 'pending'",
+                    [akort_daemon::mission::OUTBOX_KIND_SEND],
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("crash claim");
+        }
+
+        fn unsettled_sends(&self) -> i64 {
+            common::count(
+                &self.daemon,
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'send_agent' AND state != 'done'",
+            )
+        }
+
+        fn has_marker(&self, label: &str) -> bool {
+            let label = label.to_owned();
+            self.daemon.read(move |s| {
+                s.tables.transcript.values().any(|item| {
+                    item.thread_id == ids::THREAD_COORDINATOR
+                        && matches!(&item.body, Some(v1::transcript_item::Body::Marker(m)) if m.label == label)
+                })
+            })
+        }
+
+        async fn assert_closed_unknown(&self, receipt: &v1::Receipt, cause: &str) {
+            assert_eq!(self.unsettled_sends(), 0);
+            let settled = self.receipt(&receipt.client_request_id).await;
+            assert_eq!(phase(&settled), v1::ReceiptPhase::Failed);
+            assert_eq!(
+                settled.issue.and_then(|issue| issue.code),
+                Some(v1::IssueCode::OwnershipUncertain as i32)
+            );
+            assert!(self.has_marker(&format!("send_outcome_unknown:{cause}")));
+        }
+
+        async fn set_coordinator_waiting(&self) {
+            store::write(&self.daemon, |tx| {
+                let mut agent = tx
+                    .get::<v1::Agent>(ids::AGENT_COORDINATOR)
+                    .cloned()
+                    .expect("coordinator");
+                agent.state = Some(v1::AgentState::Waiting as i32);
+                tx.put(agent);
+                Ok(())
+            })
+            .await
+            .expect("turn ended");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_closes_a_stuck_send_claim_and_the_next_send_succeeds() {
+        let rig = SeededRig::hibernated("d1-stop-send").await;
+        rig.hibernator.wake(&rig.session).await.expect("wake");
+        let receipt = rig.send("stuck").await;
+        rig.crash_send_claims().await;
+        rig.stop_coordinator().await;
+        rig.assert_closed_unknown(&receipt, "stop").await;
+        rig.send("after stop").await;
+        assert_eq!(rig.unsettled_sends(), 1);
+    }
+
+    #[tokio::test]
+    async fn restart_closes_a_stuck_send_claim_and_the_next_send_succeeds() {
+        let rig = SeededRig::hibernated("d1-restart-send").await;
+        rig.hibernator.wake(&rig.session).await.expect("wake");
+        let receipt = rig.send("stuck").await;
+        rig.crash_send_claims().await;
+        let restarted = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::RestartAgentRequest {
+                    meta: meta(entity(ids::AGENT_COORDINATOR), 0),
+                    context_policy: Some(v1::ContextPolicy::Keep as i32),
+                },
+            )
+            .await
+            .expect("restart");
+        assert_accepted(&restarted);
+        rig.assert_closed_unknown(&receipt, "restart").await;
+        rig.set_coordinator_waiting().await;
+        rig.send("after restart").await;
+        assert_eq!(rig.unsettled_sends(), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_closes_an_unknowable_send_without_redispatch_and_the_next_send_succeeds() {
+        let rig = SeededRig::hibernated("d1-reconcile-send").await;
+        rig.hibernator.wake(&rig.session).await.expect("wake");
+        let receipt = rig.send("stuck").await;
+        rig.crash_send_claims().await;
+        let runner = CountingRunner::default();
+        let report = rig
+            .daemon
+            .drain_agent_outbox_gated(&runner, rig.hibernator.clone())
+            .await
+            .expect("drain");
+        assert!(
+            runner.seen().is_empty(),
+            "an unknown Send is never re-dispatched"
+        );
+        assert_eq!(report.uncertain, 1, "{report:?}");
+        assert!(rig.daemon.uncertain_outbox_intents().is_empty());
+        rig.assert_closed_unknown(&receipt, "reconcile").await;
+        rig.send("after reconcile").await;
+        assert_eq!(rig.unsettled_sends(), 1);
+    }
+    type DispatchScript = Box<dyn Fn(&AgentDispatch) -> Result<(), DispatchError> + Send + Sync>;
+
+    /// A runner whose dispatch outcome and reconcile answer are scripted per test.
+    struct ScriptedRunner {
+        seen: Mutex<Vec<AgentDispatch>>,
+        outcome: DispatchScript,
+        reconcile: Mutex<Option<akort_daemon::ReconcileOutcome>>,
+    }
+
+    impl ScriptedRunner {
+        fn new(outcome: DispatchScript) -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+                outcome,
+                reconcile: Mutex::new(None),
+            }
+        }
+
+        fn seen(&self) -> Vec<AgentDispatch> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl AgentRunner for ScriptedRunner {
+        fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async move {
+                let ack = DispatchAck::new(format!("ack-{}", intent.intent_key));
+                let outcome = (self.outcome)(&intent);
+                self.seen.lock().unwrap().push(intent);
+                outcome.map(|()| ack)
+            })
+        }
+
+        fn reconcile(
+            &self,
+            _intent_key: &str,
+        ) -> Io<'_, Result<akort_daemon::ReconcileOutcome, DispatchError>> {
+            let answer = self.reconcile.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(answer.unwrap_or(akort_daemon::ReconcileOutcome::Uncertain(
+                    "reconciliation unsupported".into(),
+                )))
+            })
+        }
+    }
+
+    impl SeededRig {
+        async fn warm(label: &str) -> Self {
+            let rig = Self::hibernated(label).await;
+            rig.hibernator.wake(&rig.session).await.expect("wake");
+            rig
+        }
+
+        async fn drain_with(
+            &self,
+            runner: &dyn AgentRunner,
+        ) -> akort_daemon::mission::AgentOutboxReport {
+            self.daemon
+                .drain_agent_outbox_gated(runner, self.hibernator.clone())
+                .await
+                .expect("drain")
+        }
+
+        async fn set_coordinator_state(&self, state: v1::AgentState) {
+            store::write(&self.daemon, move |tx| {
+                let mut agent = tx
+                    .get::<v1::Agent>(ids::AGENT_COORDINATOR)
+                    .cloned()
+                    .expect("coordinator");
+                agent.state = Some(state as i32);
+                tx.put(agent);
+                Ok(())
+            })
+            .await
+            .expect("set state");
+        }
+
+        async fn issue_of(&self, receipt: &v1::Receipt) -> (v1::ReceiptPhase, Option<i32>) {
+            let settled = self.receipt(&receipt.client_request_id).await;
+            (phase(&settled), settled.issue.and_then(|issue| issue.code))
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_on_a_done_agent_voids_its_queued_send_before_returning() {
+        let rig = SeededRig::warm("d1-done-stop").await;
+        rig.set_coordinator_state(v1::AgentState::Done).await;
+        let receipt = rig.send("to a done agent").await;
+        rig.stop_coordinator().await;
+        assert_eq!(rig.unsettled_sends(), 0);
+        assert_eq!(
+            rig.issue_of(&receipt).await,
+            (
+                v1::ReceiptPhase::Failed,
+                Some(v1::IssueCode::StaleTurn as i32)
+            )
+        );
+        assert!(rig.has_marker("send_cancelled:stop"));
+        let runner = CountingRunner::default();
+        rig.drain(&runner).await;
+        assert!(
+            runner.seen().is_empty(),
+            "a voided Send never starts a turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn steer_queued_during_an_unacked_send_is_stale_once_the_send_turn_starts() {
+        let rig = SeededRig::warm("d1-stale-steer").await;
+        rig.send("new turn").await;
+        let steer = rig.steer("for the old turn").await;
+        let runner = ScriptedRunner::new(Box::new(|_| Ok(())));
+        rig.drain_with(&runner).await;
+        let report = rig.drain_with(&runner).await;
+        let seen = runner.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(matches!(
+            seen[0].action,
+            akort_daemon::mission::AgentDispatchAction::Send { .. }
+        ));
+        assert_eq!(report.failed, 1, "{report:?}");
+        assert_eq!(
+            rig.issue_of(&steer).await,
+            (
+                v1::ReceiptPhase::Failed,
+                Some(v1::IssueCode::StaleTurn as i32)
+            )
+        );
+        assert_eq!(rig.pending_outbox(), 0);
+    }
+
+    #[tokio::test]
+    async fn late_send_ack_after_the_turn_moved_starts_no_turn() {
+        let rig = SeededRig::warm("d1-late-ack").await;
+        let before = rig.coordinator();
+        let send = rig.send("ambiguous").await;
+        let runner = ScriptedRunner::new(Box::new(|intent| match intent.action {
+            akort_daemon::mission::AgentDispatchAction::Send { .. } => {
+                Err(DispatchError::Transient("response timed out".into()))
+            }
+            _ => Ok(()),
+        }));
+        rig.drain_with(&runner).await;
+        let turn_id = rig.coordinator().1.expect("turn");
+        let moved = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::SteerRequest {
+                    meta: meta(SeededRig::coordinator_target(), 0),
+                    turn_id,
+                    method: Some(v1::SteerMethod::SafeRestart as i32),
+                    message_ref: Some(rig.stage("move the turn").await),
+                    promote_item_id: None,
+                },
+            )
+            .await
+            .expect("safe restart steer");
+        assert_accepted(&moved);
+        *runner.reconcile.lock().unwrap() = Some(akort_daemon::ReconcileOutcome::Confirmed(
+            DispatchAck::new("late-ack"),
+        ));
+        rig.drain_with(&runner).await;
+        assert_eq!(
+            rig.coordinator(),
+            before,
+            "a late ack for a moved turn advances nothing"
+        );
+        assert_eq!(
+            rig.issue_of(&send).await,
+            (
+                v1::ReceiptPhase::Failed,
+                Some(v1::IssueCode::OwnershipUncertain as i32)
+            )
+        );
+        assert!(rig.has_marker("send_outcome_unknown:stale"));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_transient_send_is_reconciled_never_redispatched() {
+        let rig = SeededRig::warm("d1-transient-send").await;
+        let send = rig.send("maybe accepted").await;
+        let runner = ScriptedRunner::new(Box::new(|_| {
+            Err(DispatchError::Transient("response timed out".into()))
+        }));
+        rig.drain_with(&runner).await;
+        assert_eq!(
+            rig.pending_outbox(),
+            0,
+            "an ambiguous Send never goes back to pending"
+        );
+        assert_eq!(rig.unsettled_sends(), 1);
+        rig.drain_with(&runner).await;
+        rig.drain_with(&runner).await;
+        assert_eq!(runner.seen().len(), 1, "dispatched exactly once");
+        rig.assert_closed_unknown(&send, "reconcile").await;
+    }
+
+    #[tokio::test]
+    async fn not_executed_send_fails_at_once_and_the_next_send_is_accepted() {
+        let rig = SeededRig::warm("d1-not-executed").await;
+        let send = rig.send("no runtime").await;
+        let runner = ScriptedRunner::new(Box::new(|_| {
+            Err(DispatchError::NotExecuted(
+                "provider runtime not wired".into(),
+            ))
+        }));
+        let report = rig.drain_with(&runner).await;
+        assert_eq!(report.failed, 1, "{report:?}");
+        let settled = rig.receipt(&send.client_request_id).await;
+        assert_eq!(phase(&settled), v1::ReceiptPhase::Failed);
+        let failure = settled.issue.expect("issue");
+        assert_eq!(failure.code, Some(v1::IssueCode::ProviderFailure as i32));
+        assert_eq!(
+            failure.provider.map(|p| p.reason_code).as_deref(),
+            Some("provider runtime not wired")
+        );
+        assert_eq!(rig.coordinator().0, Some(v1::AgentState::Waiting as i32));
+        assert_eq!(rig.unsettled_sends(), 0);
+        rig.send("next").await;
+    }
+
+    #[tokio::test]
+    async fn legacy_intent_without_a_recorded_fence_is_unbound_and_still_dispatches() {
+        let rig = SeededRig::warm("d1-legacy-unbound").await;
+        enqueue_steer(&rig.daemon, ids::AGENT_COORDINATOR).await;
+        let restarted = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::RestartAgentRequest {
+                    meta: meta(entity(ids::AGENT_COORDINATOR), 0),
+                    context_policy: Some(v1::ContextPolicy::Keep as i32),
+                },
+            )
+            .await
+            .expect("restart moves the turn");
+        assert_accepted(&restarted);
+        let runner = CountingRunner::default();
+        let report = rig.drain_with(&runner).await;
+        let actions: Vec<_> = runner.seen().into_iter().map(|d| d.action).collect();
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, akort_daemon::mission::AgentDispatchAction::Steer { .. })),
+            "the pre-upgrade Steer is not settled stale: {actions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_admission_leaves_pending_work_unclaimed() {
+        let rig = SeededRig::warm("d1-admission").await;
+        rig.steer("during shutdown").await;
+        rig.hibernator.close_admission();
+        let runner = CountingRunner::default();
+        let report = rig.drain_with(&runner).await;
+        assert_eq!(report.claimed, 0, "{report:?}");
+        assert!(runner.seen().is_empty());
+        assert_eq!(rig.pending_outbox(), 1);
+    }
+}
+
+// ---- Round 3: the gate is an invariant of every launch, scoped to the live pin ----
+mod launch_fences {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use akort_daemon::harness::hibernation::{
+        DispatchBlock, DispatchGate, DispatchGateDecision, DispatchPoll, Hibernator, Reconciled,
+        ResumeStep, WakeOutcome, write_checkpoint,
+    };
+    use akort_daemon::harness::session_store::{
+        self as store, DispatchCheck, HandleState, LaunchMarker, TurnFence,
+    };
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    async fn stop_agent(daemon: &AkortDaemon, agent: &str) {
+        seed_agent(daemon, agent, v1::AgentState::Stopped).await;
+    }
+
+    fn hooked(rig: &Rig, hook: Arc<dyn Fn(ResumeStep) + Send + Sync>) -> Arc<Hibernator> {
+        Arc::new(
+            Hibernator::new(
+                rig.daemon.clone(),
+                rig.sampler.clone(),
+                rig.clock.clone(),
+                Arc::new(ExitedHost),
+            )
+            .with_adapter("claude", rig.claude.clone())
+            .with_resume_hook(hook),
+        )
+    }
+
+    /// Runs `write` to completion from inside the synchronous resume hook.
+    fn block_on_write(
+        daemon: Arc<AkortDaemon>,
+        agent: &'static str,
+        stop: bool,
+        repin: Option<SessionKey>,
+    ) {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                if stop {
+                    stop_agent(&daemon, agent).await;
+                }
+                if let Some(key) = repin {
+                    store::write(&daemon, move |tx| {
+                        store::put_live_pin(tx, &key);
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }
+            });
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_between_reservation_and_spawning_launches_nothing() {
+        let rig = Rig::new("r3-stop-race");
+        let session = key("a1", "acct");
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&session, 0).await;
+        rig.hibernator.hibernate(&session).await.unwrap();
+
+        let daemon = rig.daemon.clone();
+        let hibernator = hooked(
+            &rig,
+            Arc::new(move |step| {
+                if step == ResumeStep::Reserved {
+                    block_on_write(daemon.clone(), "a1", true, None);
+                }
+            }),
+        );
+        assert_eq!(
+            hibernator.wake(&session).await,
+            Ok(WakeOutcome::Fenced(store::ResumeFence::Stopped))
+        );
+        let handle = get(&rig.daemon, &session).await;
+        assert_eq!(
+            (handle.state, handle.launch_marker, handle.resume_attempt_id),
+            (HandleState::Hibernated, LaunchMarker::Idle, None)
+        );
+        assert_eq!(resume_calls(&rig.claude), 0, "Stop beat the launch");
+        assert_eq!(spawn_calls(&rig.claude), 1, "only the original warm spawn");
+        assert_eq!(rig.claude.live_sessions(&session), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pin_rollover_between_reservation_and_spawning_launches_nothing() {
+        let rig = Rig::new("r3-repin-race");
+        let (old, new) = (key("a1", "acct-a"), key("a1", "acct-b"));
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&old, 0).await;
+        rig.hibernator.hibernate(&old).await.unwrap();
+
+        let daemon = rig.daemon.clone();
+        let hibernator = hooked(
+            &rig,
+            Arc::new(move |step| {
+                if step == ResumeStep::Reserved {
+                    block_on_write(daemon.clone(), "a1", false, Some(new.clone()));
+                }
+            }),
+        );
+        assert_eq!(
+            hibernator.wake(&old).await,
+            Ok(WakeOutcome::Superseded(DispatchBlock::FenceMoved))
+        );
+        assert_eq!(get(&rig.daemon, &old).await.state, HandleState::Hibernated);
+        assert_eq!(resume_calls(&rig.claude), 0);
+    }
+
+    #[tokio::test]
+    async fn account_rollover_gates_and_resumes_only_the_live_pin_session() {
+        let rig = Rig::new("r3-rollover");
+        let (old, live) = (key("a1", "acct-a"), key("a1", "acct-b"));
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&old, 0).await;
+        rig.hibernator.hibernate(&old).await.unwrap();
+        rig.warm(&live, 0).await;
+
+        let mut held = get(&rig.daemon, &old).await;
+        held.state = HandleState::RecoveryHold;
+        store::write(&rig.daemon, move |tx| store::put_handle(tx, &held))
+            .await
+            .unwrap();
+        let checked = store::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&checked, DispatchCheck::Authorized(auth) if auth.key.as_ref() == Some(&live)),
+            "{checked:?}"
+        );
+        assert_eq!(
+            rig.hibernator.clone().poll_dispatchable("a1".into()).await,
+            DispatchPoll::Ready,
+            "an old account's recovery_hold never blocks the live account"
+        );
+        assert_eq!(
+            rig.hibernator.await_dispatchable("a1").await,
+            DispatchGateDecision::Ready
+        );
+
+        let mut hibernated = get(&rig.daemon, &old).await;
+        hibernated.state = HandleState::Hibernated;
+        store::write(&rig.daemon, move |tx| store::put_handle(tx, &hibernated))
+            .await
+            .unwrap();
+        rig.hibernator.hibernate(&live).await.unwrap();
+        assert_eq!(
+            rig.hibernator.clone().poll_dispatchable("a1".into()).await,
+            DispatchPoll::Pending
+        );
+        rig.hibernator.join_resumes().await;
+        let resumed: Vec<SessionKey> = rig
+            .claude
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                FakeCall::Resume { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            resumed,
+            vec![live.clone()],
+            "one dispatch resumes one session"
+        );
+        assert_eq!(get(&rig.daemon, &old).await.state, HandleState::Hibernated);
+        assert_eq!(get(&rig.daemon, &live).await.state, HandleState::Warm);
+    }
+
+    #[tokio::test]
+    async fn revalidate_rejects_any_move_after_the_claim() {
+        let rig = Rig::new("r3-revalidate");
+        let session = key("a1", "acct");
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&session, 0).await;
+        let auth = match store::write(&rig.daemon, |tx| Ok(store::check_dispatch(tx, "a1")))
+            .await
+            .unwrap()
+        {
+            DispatchCheck::Authorized(auth) => auth,
+            other => panic!("{other:?}"),
+        };
+        let a = auth.clone();
+        assert_eq!(
+            store::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
+                tx, &a
+            )))
+            .await
+            .unwrap(),
+            Ok(())
+        );
+        rig.pin(&session).await;
+        let a = auth.clone();
+        assert_eq!(
+            store::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
+                tx, &a
+            )))
+            .await
+            .unwrap(),
+            Err(DispatchBlock::FenceMoved)
+        );
+        stop_agent(&rig.daemon, "a1").await;
+        assert_eq!(
+            store::write(&rig.daemon, move |tx| Ok(store::revalidate_dispatch(
+                tx, &auth
+            )))
+            .await
+            .unwrap(),
+            Err(DispatchBlock::Stopped)
+        );
+    }
+
+    struct UnknownHost;
+    impl ProcessHost for UnknownHost {
+        fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+            Liveness::Unknown
+        }
+    }
+
+    /// A held session with a valid checkpoint, a recorded process and one claimed effect.
+    async fn held(daemon: &AkortDaemon, session: &SessionKey) {
+        let row = SessionHandle {
+            key: session.clone(),
+            external_session_id: Some("ext".into()),
+            state: HandleState::RecoveryHold,
+            process_gen: 2,
+            session_gen: 2,
+            resume_attempt_id: None,
+            launch_marker: LaunchMarker::Idle,
+            control_channel_uri: None,
+            process_group_token: None,
+            session_bind_token: None,
+            last_delivered_ordinal: 1,
+            last_activity_ms: 0,
+            checkpoint_ref: None,
+        };
+        let launch = SessionLaunch {
+            pid: Some(u32::MAX),
+            start_identity: Some("fake".into()),
+            external_session_id: "ext".into(),
+            control_channel_uri: None,
+            session_bind_token: "bind".into(),
+            process_group_token: None,
+        };
+        let (session, state_dir) = (session.clone(), daemon.state_dir().to_owned());
+        store::write(daemon, move |tx| {
+            let mut row = row;
+            row.checkpoint_ref = Some(
+                write_checkpoint(&state_dir, &CheckpointManifest::of(&row, TurnFence::default(), 0))
+                    .expect("checkpoint"),
+            );
+            store::put_handle(tx, &row)?;
+            store::put_session_process(tx, &session, &launch, 2);
+            tx.sql.execute(
+                "INSERT INTO effect_ledger (effect_key, mission_id, target_kind, target_id, claim_generation, state, claimed_cursor) VALUES ('tool:t:' || ?1, 'm', 'agents', ?1, 1, 'claimed', 1)",
+                [&session.agent_id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unknown_liveness_never_settles_claims_or_releases_a_hold() {
+        let dir = TestDir::new("r3-unknown");
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(common::clock()))
+            .expect("open daemon");
+        let session = key("a1", "acct");
+        held(&daemon, &session).await;
+        let hibernator = Hibernator::new(
+            daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            common::clock(),
+            Arc::new(UnknownHost),
+        )
+        .with_adapter(
+            "claude",
+            Arc::new(FakeAdapter::new(
+                "claude",
+                RuntimeClass::PerSessionSubprocess,
+            )),
+        );
+        assert_eq!(
+            hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(session.clone(), Reconciled::RecoveryHold)]
+        );
+        let state: String = daemon
+            .query_ledger(|sql| {
+                Ok(sql.query_row(
+                    "SELECT state FROM effect_ledger WHERE effect_key = 'tool:t:a1'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(state, "claimed");
+        let process_id = store::session_process_id(&session);
+        assert!(daemon.read(|s| s.get::<v1::OwnedProcess>(&process_id).is_some()));
+    }
+
+    /// Records each resume and parks it until released; terminate is observable.
+    struct Stalling {
+        inner: Arc<FakeAdapter>,
+        entered: Notify,
+        release: Notify,
+        terminated: Notify,
+    }
+
+    impl RuntimeAdapter for Stalling {
+        fn adapter_key(&self) -> &'static str {
+            self.inner.adapter_key()
+        }
+
+        fn runtime_class(&self) -> RuntimeClass {
+            self.inner.runtime_class()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.inner.spawn(key, spec)
+        }
+
+        fn resume<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            external_session_id: &'a str,
+            resume_attempt_id: &'a str,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                self.inner
+                    .resume(key, external_session_id, resume_attempt_id)
+                    .await
+            })
+        }
+
+        fn reattach<'a>(
+            &'a self,
+            control_channel_uri: &'a str,
+            resume_attempt_id: &'a str,
+            session_bind_token: &'a str,
+            expected_session_gen: i64,
+        ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+            self.inner.reattach(
+                control_channel_uri,
+                resume_attempt_id,
+                session_bind_token,
+                expected_session_gen,
+            )
+        }
+
+        fn terminate<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+        ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+            Box::pin(async move {
+                let outcome = self.inner.terminate(launch).await;
+                self.terminated.notify_one();
+                outcome
+            })
+        }
+    }
+
+    struct StuckLaunch {
+        rig: Rig,
+        stuck: SessionKey,
+        idle: SessionKey,
+        stalling: Arc<Stalling>,
+        fenced: Arc<Notify>,
+        hibernator: Arc<Hibernator>,
+    }
+
+    /// a1's resume is parked inside the adapter after `spawning` committed; a2 stays hibernated.
+    async fn stuck_launch(label: &str) -> StuckLaunch {
+        let rig = Rig::new(label);
+        let (stuck, idle) = (key("a1", "acct"), key("a2", "acct"));
+        for session in [&stuck, &idle] {
+            seed_agent(&rig.daemon, &session.agent_id, v1::AgentState::Waiting).await;
+            rig.warm(session, 0).await;
+            rig.hibernator.hibernate(session).await.unwrap();
+        }
+        let stalling = Arc::new(Stalling {
+            inner: rig.claude.clone(),
+            entered: Notify::new(),
+            release: Notify::new(),
+            terminated: Notify::new(),
+        });
+        let fenced = Arc::new(Notify::new());
+        let on_fence = fenced.clone();
+        let hibernator = Arc::new(
+            Hibernator::new(
+                rig.daemon.clone(),
+                rig.sampler.clone(),
+                rig.clock.clone(),
+                Arc::new(ExitedHost),
+            )
+            .with_adapter("claude", stalling.clone())
+            .with_resume_hook(Arc::new(move |step| {
+                if step == ResumeStep::ShutdownFenced {
+                    on_fence.notify_one();
+                }
+            })),
+        );
+        assert_eq!(
+            hibernator.clone().poll_dispatchable("a1".into()).await,
+            DispatchPoll::Pending
+        );
+        stalling.entered.notified().await;
+        assert_eq!(
+            get(&rig.daemon, &stuck).await.launch_marker,
+            LaunchMarker::Spawning
+        );
+        StuckLaunch {
+            rig,
+            stuck,
+            idle,
+            stalling,
+            fenced,
+            hibernator,
+        }
+    }
+
+    fn recorded_process(daemon: &AkortDaemon, key: &SessionKey) -> Option<v1::OwnedProcess> {
+        let id = store::session_process_id(key);
+        daemon.read(|s| s.get::<v1::OwnedProcess>(&id).cloned())
+    }
+
+    #[tokio::test]
+    async fn shutdown_holds_a_launch_that_never_returns_as_an_identity_unknown_orphan() {
+        let s = stuck_launch("r3-drain-unknown").await;
+        let attempt = get(&s.rig.daemon, &s.stuck).await.resume_attempt_id;
+        let now = tokio::time::Instant::now();
+        s.hibernator
+            .drain(
+                now + Duration::from_millis(20),
+                now + Duration::from_millis(40),
+            )
+            .await;
+        let held = get(&s.rig.daemon, &s.stuck).await;
+        assert_eq!(
+            (
+                held.state,
+                held.launch_marker,
+                held.resume_attempt_id.clone()
+            ),
+            (HandleState::RecoveryHold, LaunchMarker::Spawning, attempt),
+            "held with its attempt id and marked identity-unknown, never dropped"
+        );
+        assert!(recorded_process(&s.rig.daemon, &s.stuck).is_none());
+        assert!(!s.hibernator.admission_open());
+        assert_eq!(
+            s.hibernator.clone().poll_dispatchable("a2".into()).await,
+            DispatchPoll::Blocked(DispatchBlock::ShuttingDown)
+        );
+        assert_eq!(
+            s.hibernator.wake(&s.idle).await,
+            Err(HibernationError::ShuttingDown)
+        );
+        assert_eq!(
+            get(&s.rig.daemon, &s.idle).await.state,
+            HandleState::Hibernated
+        );
+        assert_eq!(
+            s.rig.hibernator.reconcile_on_boot().await.unwrap(),
+            vec![(s.stuck.clone(), Reconciled::RecoveryHold)],
+            "boot treats it as an ambiguous orphan"
+        );
+
+        s.stalling.release.notify_one();
+        s.stalling.terminated.notified().await;
+        assert!(
+            recorded_process(&s.rig.daemon, &s.stuck).is_some(),
+            "a late launch records its identity on the hold before it is terminated"
+        );
+        assert_eq!(s.rig.claude.live_sessions(&s.stuck), 0);
+        assert_eq!(resume_calls(&s.rig.claude), 1, "a2 never launched");
+    }
+
+    #[tokio::test]
+    async fn shutdown_records_a_late_launch_identity_before_drain_returns() {
+        let s = stuck_launch("r3-drain-late").await;
+        let draining = tokio::spawn({
+            let hibernator = s.hibernator.clone();
+            async move {
+                let now = tokio::time::Instant::now();
+                hibernator
+                    .drain(
+                        now + Duration::from_millis(20),
+                        now + Duration::from_secs(10),
+                    )
+                    .await
+            }
+        });
+        s.fenced.notified().await;
+        assert_eq!(
+            get(&s.rig.daemon, &s.stuck).await.state,
+            HandleState::RecoveryHold
+        );
+        s.stalling.release.notify_one();
+        draining.await.unwrap();
+        let process = recorded_process(&s.rig.daemon, &s.stuck).expect("identity recorded");
+        let held = get(&s.rig.daemon, &s.stuck).await;
+        assert_eq!(held.state, HandleState::RecoveryHold);
+        assert!(held.external_session_id.is_some() && process.pid > 0);
+        assert_eq!(s.rig.claude.live_sessions(&s.stuck), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_cancels_unstarted_resumes_and_waits_for_spawning_ones() {
+        let rig = Rig::new("r3-drain-warm");
+        let session = key("a1", "acct");
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&session, 0).await;
+        rig.hibernator.hibernate(&session).await.unwrap();
+        assert_eq!(
+            rig.hibernator.clone().poll_dispatchable("a1".into()).await,
+            DispatchPoll::Pending
+        );
+        let now = tokio::time::Instant::now();
+        rig.hibernator
+            .drain(now + Duration::from_secs(5), now + Duration::from_secs(5))
+            .await;
+        let cancelled = get(&rig.daemon, &session).await;
+        assert_eq!(
+            (cancelled.state, cancelled.launch_marker),
+            (HandleState::Hibernated, LaunchMarker::Idle),
+            "closed admission cancels a reservation that never reached spawning"
+        );
+        assert_eq!(resume_calls(&rig.claude), 0);
+
+        let stalling = Arc::new(Stalling {
+            inner: rig.claude.clone(),
+            entered: Notify::new(),
+            release: Notify::new(),
+            terminated: Notify::new(),
+        });
+        let hibernator = Arc::new(
+            Hibernator::new(
+                rig.daemon.clone(),
+                rig.sampler.clone(),
+                rig.clock.clone(),
+                Arc::new(ExitedHost),
+            )
+            .with_adapter("claude", stalling.clone()),
+        );
+        hibernator.clone().resume_cold(session.clone());
+        stalling.entered.notified().await;
+        let draining = tokio::spawn({
+            let hibernator = hibernator.clone();
+            async move {
+                let now = tokio::time::Instant::now();
+                hibernator
+                    .drain(now + Duration::from_secs(5), now + Duration::from_secs(5))
+                    .await
+            }
+        });
+        stalling.release.notify_one();
+        draining.await.unwrap();
+        assert_eq!(get(&rig.daemon, &session).await.state, HandleState::Warm);
+        assert_eq!(rig.claude.live_sessions(&session), 1);
+    }
+
+    async fn seed_thread(daemon: &AkortDaemon, agent: &str, ordinals: u64) {
+        let agent = agent.to_owned();
+        store::write(daemon, move |tx| {
+            let thread_id = format!("thread-{agent}");
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", &agent, 1)),
+                thread_id: thread_id.clone(),
+                state: Some(v1::AgentState::Waiting as i32),
+                ..Default::default()
+            });
+            for ordinal in 1..=ordinals {
+                let id = format!("{thread_id}-{ordinal}");
+                tx.put(v1::TranscriptItem {
+                    r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                    thread_id: thread_id.clone(),
+                    ordinal,
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmed_exit_without_a_usable_checkpoint_releases_via_handoff_packet() {
+        let rig = Rig::new("r3-handoff");
+        let (corrupt, missing) = (key("a1", "acct"), key("a2", "acct"));
+        for session in [&corrupt, &missing] {
+            seed_thread(&rig.daemon, &session.agent_id, 3).await;
+            rig.pin(session).await;
+            held(&rig.daemon, session).await;
+        }
+        let mut row = get(&rig.daemon, &corrupt).await;
+        let (path, _) = row
+            .checkpoint_ref
+            .clone()
+            .unwrap()
+            .rsplit_once('#')
+            .map(|(p, h)| (p.to_owned(), h.to_owned()))
+            .unwrap();
+        row.checkpoint_ref = Some(format!("{path}#sha256:{}", "0".repeat(64)));
+        let mut absent = get(&rig.daemon, &missing).await;
+        absent.checkpoint_ref = None;
+        store::write(&rig.daemon, move |tx| {
+            store::put_handle(tx, &row)?;
+            store::put_handle(tx, &absent)?;
+            tx.sql
+                .execute("UPDATE effect_ledger SET state = 'settled'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let mut outcomes = rig.hibernator.reconcile_on_boot().await.unwrap();
+        outcomes.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            outcomes,
+            vec![
+                (corrupt.clone(), Reconciled::ReleasedViaHandoff),
+                (missing.clone(), Reconciled::ReleasedViaHandoff),
+            ]
+        );
+        for session in [&corrupt, &missing] {
+            let released = get(&rig.daemon, session).await;
+            assert_eq!(released.state, HandleState::Hibernated);
+            assert_eq!(released.external_session_id, None);
+            let packet_id = released
+                .checkpoint_ref
+                .as_deref()
+                .and_then(|r| r.strip_prefix(store::HANDOFF_CHECKPOINT_PREFIX))
+                .expect("handoff checkpoint ref")
+                .to_owned();
+            let packet: (String, i64, i64, i64, i64) = rig
+                .daemon
+                .query_ledger(move |sql| {
+                    Ok(sql.query_row(
+                        "SELECT thread_id, from_generation, to_generation, covered_from, covered_to FROM handoff_packets WHERE packet_id = ?1",
+                        [&packet_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    )?)
+                })
+                .await
+                .unwrap();
+            assert_eq!(packet, (format!("thread-{}", session.agent_id), 2, 3, 2, 3));
+        }
+        let spawns = spawn_calls(&rig.claude);
+        assert!(matches!(
+            rig.hibernator.wake(&corrupt).await,
+            Ok(WakeOutcome::Resumed { .. })
+        ));
+        assert_eq!(
+            spawn_calls(&rig.claude),
+            spawns + 1,
+            "continues from the transcript, not native resume"
+        );
+        let (spawned, spec) = rig.claude.spawn_specs().pop().expect("spawn spec");
+        assert_eq!(spawned, corrupt);
+        let handoff = spec
+            .handoff
+            .expect("replacement launch carries the handoff");
+        assert_eq!(
+            (
+                handoff.thread_id.as_str(),
+                handoff.covered_from,
+                handoff.covered_to
+            ),
+            ("thread-a1", 2, 3)
+        );
+        assert_eq!(resume_calls(&rig.claude), 0);
+    }
+}
+
+// ---- Final pass: claimed dispatches block eviction; akortd's pool runner settles unwired runtimes ----
+mod dispatch_runner {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use akort_daemon::fixture::ids;
+    use akort_daemon::harness::hibernation::{DispatchGate, Hibernator};
+    use akort_daemon::harness::pool::AdapterRegistry;
+    use akort_daemon::harness::runner::{self, NOT_WIRED_REASON, PoolRunner};
+    use akort_daemon::harness::session_store as store;
+    use akort_daemon::mission::{AgentDispatch, AgentRunner, DispatchAck, DispatchError};
+    use common::{meta, open_seeded, owner, phase, rid};
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    /// Parks every dispatch until released.
+    #[derive(Default)]
+    struct ParkedRunner {
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl AgentRunner for ParkedRunner {
+        fn dispatch(&self, intent: AgentDispatch) -> Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async move {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(DispatchAck::new(format!("ack-{}", intent.intent_key)))
+            })
+        }
+    }
+
+    async fn enqueue_steer(daemon: &AkortDaemon, agent_id: &str) {
+        let agent_id = agent_id.to_owned();
+        store::write(daemon, move |tx| {
+            let command_id = format!("cmd-{agent_id}");
+            let payload = akort_daemon::mission::AgentOutboxPayload::Steer {
+                agent_id: agent_id.clone(),
+                thread_id: format!("thread-{agent_id}"),
+                turn_id: format!("turn-{agent_id}-1"),
+                turn_generation: 1,
+                method: v1::SteerMethod::SendNow as i32,
+                payload_text: "go".into(),
+                promoted_item_id: None,
+                command_id: command_id.clone(),
+                actor: String::new(),
+                device_id: String::new(),
+                target_bytes: Vec::new(),
+                result_ref_bytes: Vec::new(),
+                revision: 0,
+            };
+            tx.enqueue(
+                akort_daemon::mission::steer_intent_key(&agent_id, "", "", &command_id),
+                akort_daemon::mission::OUTBOX_KIND_STEER,
+                ("agents", &agent_id),
+                serde_json::to_vec(&payload).expect("payload"),
+            );
+            Ok(())
+        })
+        .await
+        .expect("enqueue steer");
+    }
+
+    #[tokio::test]
+    async fn eviction_is_refused_while_a_dispatch_is_claimed_for_the_session() {
+        let rig = Rig::new("final-claimed-evict");
+        let session = key("a1", "acct");
+        seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+        rig.warm(&session, 0).await;
+        enqueue_steer(&rig.daemon, "a1").await;
+        let parked = Arc::new(ParkedRunner::default());
+        let draining = tokio::spawn({
+            let (daemon, runner, gate) =
+                (rig.daemon.clone(), parked.clone(), rig.hibernator.clone());
+            async move { daemon.drain_agent_outbox_gated(runner.as_ref(), gate).await }
+        });
+        parked.entered.notified().await;
+
+        assert!(matches!(
+            rig.hibernator.hibernate(&session).await,
+            Err(HibernationError::Store(StoreError::Busy(
+                Busy::DispatchClaimed(1)
+            )))
+        ));
+        assert_eq!(get(&rig.daemon, &session).await.state, HandleState::Warm);
+        assert_eq!(rig.claude.live_sessions(&session), 1);
+
+        parked.release.notify_one();
+        draining.await.unwrap().expect("drain");
+        assert_eq!(
+            rig.hibernator.hibernate(&session).await.unwrap().state,
+            HandleState::Hibernated
+        );
+    }
+
+    fn coordinator_target() -> v1::Target {
+        v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            mission_id: Some(ids::MISSION_LIVE.into()),
+            thread_id: Some(ids::THREAD_COORDINATOR.into()),
+            entity_id: Some(ids::AGENT_COORDINATOR.into()),
+            ..Default::default()
+        }
+    }
+
+    async fn idle_coordinator(daemon: &AkortDaemon) {
+        store::write(daemon, |tx| {
+            let backlog: Vec<String> = tx
+                .rows::<v1::QueueItem>()
+                .iter()
+                .filter(|(_, item)| item.thread_id == ids::THREAD_COORDINATOR)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in backlog {
+                tx.remove::<v1::QueueItem>(&id);
+            }
+            let waves: Vec<String> = tx
+                .rows::<v1::Wave>()
+                .iter()
+                .filter(|(_, wave)| wave.parent_id == ids::AGENT_COORDINATOR)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in waves {
+                tx.remove::<v1::Wave>(&id);
+            }
+            store::put_live_pin(
+                tx,
+                &SessionKey {
+                    agent_id: ids::AGENT_COORDINATOR.into(),
+                    harness_key: "claude".into(),
+                    provider_key: "claude".into(),
+                    account_key: ids::ACCOUNT_CLAUDE_TEAM.into(),
+                },
+            );
+            Ok(())
+        })
+        .await
+        .expect("idle coordinator");
+    }
+
+    async fn send(daemon: &AkortDaemon, text: &str) -> v1::Receipt {
+        let staged = daemon
+            .submit(
+                &owner(),
+                v1::StageBatchRequest {
+                    meta: meta(coordinator_target(), 0),
+                    batch_id: rid(),
+                    purpose: Some(v1::StagePurpose::MessageBody as i32),
+                    ordinal: 0,
+                    digest: akort_daemon::staging::digest(text.as_bytes()),
+                    chunk: text.as_bytes().to_vec(),
+                    final_chunk: true,
+                },
+            )
+            .await
+            .expect("stage")
+            .result
+            .expect("staged ref");
+        daemon
+            .submit(
+                &owner(),
+                v1::SendRequest {
+                    meta: meta(coordinator_target(), 0),
+                    message_ref: Some(staged),
+                },
+            )
+            .await
+            .expect("send")
+    }
+
+    async fn receipt(daemon: &AkortDaemon, id: &str) -> v1::Receipt {
+        match daemon
+            .get_receipt(
+                &owner(),
+                v1::ReceiptQuery {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    device_id: owner().device,
+                    client_request_id: id.to_owned(),
+                },
+            )
+            .await
+            .expect("get_receipt")
+            .lookup
+        {
+            Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+            other => panic!("expected receipt, got {other:?}"),
+        }
+    }
+
+    fn production(daemon: &Arc<AkortDaemon>) -> (AdapterRegistry, Arc<Hibernator>) {
+        let registry = AdapterRegistry::production(Arc::new(akort_daemon::process::ProcfsHost));
+        let hibernator = Arc::new(
+            Hibernator::new(
+                daemon.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                common::clock(),
+                Arc::new(akort_daemon::process::ProcfsHost),
+            )
+            .with_registry(&registry),
+        );
+        (registry, hibernator)
+    }
+
+    #[tokio::test]
+    async fn unwired_runtime_fails_the_send_with_a_reason_and_the_next_send_is_accepted() {
+        let dir = TestDir::new("final-pool-runner");
+        let daemon = open_seeded(&dir, common::clock());
+        idle_coordinator(&daemon).await;
+        let (registry, hibernator) = production(&daemon);
+        let runner = PoolRunner::new(daemon.clone(), &registry);
+
+        let first = send(&daemon, "hello").await;
+        assert_eq!(phase(&first), v1::ReceiptPhase::Accepted);
+        daemon
+            .drain_agent_outbox_gated(&runner, hibernator.clone())
+            .await
+            .expect("drain");
+        let settled = receipt(&daemon, &first.client_request_id).await;
+        assert_eq!(phase(&settled), v1::ReceiptPhase::Failed, "{settled:?}");
+        let issue = settled.issue.clone().expect("issue");
+        assert_eq!(issue.code, Some(v1::IssueCode::ProviderFailure as i32));
+        assert!(
+            format!("{:?}", issue.provider).contains(NOT_WIRED_REASON),
+            "{issue:?}"
+        );
+
+        let second = send(&daemon, "again").await;
+        assert_eq!(phase(&second), v1::ReceiptPhase::Accepted, "{second:?}");
+    }
+
+    #[tokio::test]
+    async fn akortd_wiring_starts_a_gated_worker_and_shutdown_closes_claims_first() {
+        let dir = TestDir::new("final-shutdown-order");
+        let daemon = open_seeded(&dir, common::clock());
+        idle_coordinator(&daemon).await;
+        let (registry, hibernator) = production(&daemon);
+        let worker = runner::spawn_outbox_worker(&daemon, &registry, hibernator.clone())
+            .expect("worker starts");
+        let now = tokio::time::Instant::now();
+        runner::shutdown_dispatch(
+            &hibernator,
+            Some(worker),
+            now + Duration::from_secs(1),
+            now + Duration::from_secs(1),
+        )
+        .await;
+        assert!(!hibernator.admission_open());
+        let queued = send(&daemon, "after shutdown").await;
+        assert_eq!(phase(&queued), v1::ReceiptPhase::Accepted);
+        let report = daemon
+            .drain_agent_outbox_gated(&PoolRunner::new(daemon.clone(), &registry), hibernator)
+            .await
+            .expect("drain");
+        assert_eq!(
+            report.claimed, 0,
+            "closed admission claims nothing: {report:?}"
+        );
+        assert_eq!(
+            phase(&receipt(&daemon, &queued.client_request_id).await),
+            v1::ReceiptPhase::Accepted
+        );
+    }
+}

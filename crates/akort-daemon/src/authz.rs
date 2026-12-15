@@ -32,6 +32,7 @@ pub enum ActorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CanonicalRole {
     Root,
+    SubCoordinator,
     Lead,
     Implementer,
     HighReasoningImplementer,
@@ -71,6 +72,32 @@ pub enum BuiltInTool {
 }
 
 impl BuiltInTool {
+    pub const ALL: [Self; 23] = [
+        Self::StageUpdate,
+        Self::TodoUpdate,
+        Self::AskParent,
+        Self::Escalate,
+        Self::Delegate,
+        Self::WaveManage,
+        Self::AgentControl,
+        Self::SubtreeRead,
+        Self::WatcherSet,
+        Self::WatcherNotify,
+        Self::PlanRead,
+        Self::PlanEdit,
+        Self::PlanCompact,
+        Self::FileGrant,
+        Self::ContractRead,
+        Self::ContractPublish,
+        Self::LeaseManage,
+        Self::LaneVerify,
+        Self::ReviewSubmit,
+        Self::FindingTriage,
+        Self::FindingUpdate,
+        Self::LaneComplete,
+        Self::PrManage,
+    ];
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::StageUpdate => "stage_update",
@@ -100,143 +127,52 @@ impl BuiltInTool {
     }
 }
 
-const ROOT_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::TodoUpdate,
-    BuiltInTool::Escalate,
-    BuiltInTool::Delegate,
-    BuiltInTool::WaveManage,
-    BuiltInTool::AgentControl,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::WatcherSet,
-    BuiltInTool::PlanRead,
-    BuiltInTool::PlanEdit,
-    BuiltInTool::PlanCompact,
-    BuiltInTool::FileGrant,
-    BuiltInTool::ContractRead,
-    BuiltInTool::ContractPublish,
-    BuiltInTool::LeaseManage,
-    BuiltInTool::LaneVerify,
-    BuiltInTool::FindingTriage,
-    BuiltInTool::FindingUpdate,
-    BuiltInTool::LaneComplete,
-    BuiltInTool::PrManage,
-];
+/// The `UpdateRole.allowed_builtin_tools` entries for `role_key`; `None` means no narrowing. Unreadable config fails closed.
+pub fn role_allowlist(sql: &rusqlite::Connection, role_key: &str) -> Option<Vec<String>> {
+    let key = format!("{}{role_key}", crate::harness::ROLE_CONFIG_META_PREFIX);
+    let raw = match crate::storage::read_meta(sql, &key) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return None,
+        Err(_) => return Some(Vec::new()),
+    };
+    match serde_json::from_str::<crate::harness::RoleConfigOverride>(&raw) {
+        Ok(config) => config.allowed_builtin_tools,
+        Err(_) => Some(Vec::new()),
+    }
+}
 
-const LEAD_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::TodoUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::Escalate,
-    BuiltInTool::Delegate,
-    BuiltInTool::WaveManage,
-    BuiltInTool::AgentControl,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::PlanRead,
-    BuiltInTool::PlanEdit,
-    BuiltInTool::FileGrant,
-    BuiltInTool::ContractRead,
-    BuiltInTool::ContractPublish,
-    BuiltInTool::LeaseManage,
-    BuiltInTool::LaneVerify,
-    BuiltInTool::FindingTriage,
-    BuiltInTool::FindingUpdate,
-    BuiltInTool::LaneComplete,
-    BuiltInTool::PrManage,
-];
+/// Authorization class for a role key: canonical keys map to their role; a configured custom key (`role.config.<key>` row) is `Researcher`, narrowed only by `role_allowlist`.
+pub fn effective_role_class(sql: &rusqlite::Connection, role_key: &str) -> Option<CanonicalRole> {
+    if let Some(role) = CanonicalRole::parse(role_key) {
+        return Some(role);
+    }
+    let key = format!("{}{role_key}", crate::harness::ROLE_CONFIG_META_PREFIX);
+    matches!(crate::storage::read_meta(sql, &key), Ok(Some(_))).then_some(CanonicalRole::Researcher)
+}
 
-const IMPLEMENTER_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::TodoUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::PlanRead,
-    BuiltInTool::ContractRead,
-    BuiltInTool::LeaseManage,
-    BuiltInTool::LaneVerify,
-    BuiltInTool::FindingUpdate,
-];
+/// `UpdateRole` narrowing for the canonical agent row; no ledger means no narrowing is visible.
+fn agent_allowlist(
+    sql: Option<&rusqlite::Connection>,
+    state: &DaemonState,
+    agent_id: &str,
+) -> Option<Vec<String>> {
+    role_allowlist(sql?, &state.get::<v1::Agent>(agent_id)?.role_key)
+}
 
-const HIGH_REASONING_IMPLEMENTER_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::TodoUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::PlanRead,
-    BuiltInTool::ContractRead,
-    BuiltInTool::ContractPublish,
-    BuiltInTool::LeaseManage,
-    BuiltInTool::LaneVerify,
-    BuiltInTool::FindingUpdate,
-];
-
-const FANOUT_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::Delegate,
-    BuiltInTool::WaveManage,
-    BuiltInTool::AgentControl,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::PlanRead,
-    BuiltInTool::ContractRead,
-    BuiltInTool::LeaseManage,
-    BuiltInTool::LaneVerify,
-];
-
-const RESEARCHER_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::PlanRead,
-    BuiltInTool::ContractRead,
-    BuiltInTool::PrManage,
-];
-
-const REVIEWER_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::PlanRead,
-    BuiltInTool::ContractRead,
-    BuiltInTool::LaneVerify,
-    BuiltInTool::ReviewSubmit,
-    BuiltInTool::FindingUpdate,
-    BuiltInTool::PrManage,
-];
-
-const SPEC_REVIEWER_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::PlanRead,
-    BuiltInTool::ContractRead,
-    BuiltInTool::ReviewSubmit,
-    BuiltInTool::FindingUpdate,
-];
-
-const TESTER_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::StageUpdate,
-    BuiltInTool::TodoUpdate,
-    BuiltInTool::AskParent,
-    BuiltInTool::PlanRead,
-    BuiltInTool::ContractRead,
-    BuiltInTool::LeaseManage,
-    BuiltInTool::LaneVerify,
-    BuiltInTool::FindingUpdate,
-    BuiltInTool::PrManage,
-];
-
-const WATCHER_TOOLS: &[BuiltInTool] = &[
-    BuiltInTool::AskParent,
-    BuiltInTool::Escalate,
-    BuiltInTool::SubtreeRead,
-    BuiltInTool::WatcherNotify,
-    BuiltInTool::PlanRead,
-    BuiltInTool::ContractRead,
-    BuiltInTool::PrManage,
-];
+/// The single role ∩ `UpdateRole` intersection, used by gRPC authz and MCP `tools/list` + `tools/call`.
+pub fn capability_allowed(role: CanonicalRole, allow: Option<&[String]>, cap: BuiltInTool) -> bool {
+    role.has_tool(cap)
+        && allow.is_none_or(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.strip_prefix("akort.").unwrap_or(entry) == cap.name())
+        })
+}
 
 impl CanonicalRole {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Root,
+        Self::SubCoordinator,
         Self::Lead,
         Self::Implementer,
         Self::HighReasoningImplementer,
@@ -251,8 +187,11 @@ impl CanonicalRole {
     pub fn parse(role_key: &str) -> Option<Self> {
         match role_key {
             "root" | "coordinator" => Some(Self::Root),
+            "sub_coordinator" => Some(Self::SubCoordinator),
             "lead" => Some(Self::Lead),
-            "implementer" | "worker" => Some(Self::Implementer),
+            // DocsService (3C) may later grant speccer docs-write on top of the researcher surface.
+            "speccer" => Some(Self::Researcher),
+            "implementer" | "worker" | "mechanical" => Some(Self::Implementer),
             "high_reasoning_implementer" => Some(Self::HighReasoningImplementer),
             "fanout" => Some(Self::Fanout),
             "researcher" => Some(Self::Researcher),
@@ -267,6 +206,7 @@ impl CanonicalRole {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Root => "root",
+            Self::SubCoordinator => "sub_coordinator",
             Self::Lead => "lead",
             Self::Implementer => "implementer",
             Self::HighReasoningImplementer => "high_reasoning_implementer",
@@ -279,23 +219,17 @@ impl CanonicalRole {
         }
     }
 
-    pub const fn allowed_tools(self) -> &'static [BuiltInTool] {
-        match self {
-            Self::Root => ROOT_TOOLS,
-            Self::Lead => LEAD_TOOLS,
-            Self::Implementer => IMPLEMENTER_TOOLS,
-            Self::HighReasoningImplementer => HIGH_REASONING_IMPLEMENTER_TOOLS,
-            Self::Fanout => FANOUT_TOOLS,
-            Self::Researcher => RESEARCHER_TOOLS,
-            Self::Reviewer => REVIEWER_TOOLS,
-            Self::SpecReviewer => SPEC_REVIEWER_TOOLS,
-            Self::Tester => TESTER_TOOLS,
-            Self::Watcher => WATCHER_TOOLS,
-        }
+    pub fn allowed_tools(self) -> &'static [BuiltInTool] {
+        crate::mcp::catalog::role_capabilities(self)
     }
 
-    pub fn has_tool(self, tool: BuiltInTool) -> bool {
-        self.allowed_tools().contains(&tool)
+    pub const fn has_tool(self, tool: BuiltInTool) -> bool {
+        crate::mcp::catalog::role_has_capability(self, tool)
+    }
+
+    /// Coordinators whose mutations are confined to their own subtree.
+    pub const fn is_subtree_coordinator(self) -> bool {
+        matches!(self, Self::Lead | Self::SubCoordinator)
     }
 
     pub const fn is_leaf_worker(self) -> bool {
@@ -400,6 +334,8 @@ pub enum CommandAction {
         parent_id: String,
         child_role_key: String,
         wave_id: Option<String>,
+        action: Option<i32>,
+        task_ref: Option<v1::Ref>,
     },
     OpenWave {
         parent_id: String,
@@ -454,6 +390,9 @@ pub enum CommandAction {
     },
     PlanVerifyLane,
     ReviewSubmit {
+        reviewed_sha: String,
+        review_slot_id: String,
+        review_round: u32,
         verdict: Option<v1::ReviewVerdict>,
     },
     TriageFinding {
@@ -524,14 +463,218 @@ pub fn is_same_or_descendant(state: &DaemonState, ancestor_id: &str, candidate_i
     false
 }
 
-pub fn is_strict_descendant(state: &DaemonState, ancestor_id: &str, candidate_id: &str) -> bool {
-    ancestor_id != candidate_id && is_same_or_descendant(state, ancestor_id, candidate_id)
+/// Doc 07 footnote ² roles: `agent_control` / `subtree_read` reach only direct children in the `agents` table.
+pub const fn is_direct_scope_role(role: CanonicalRole) -> bool {
+    matches!(
+        role,
+        CanonicalRole::Lead | CanonicalRole::SubCoordinator | CanonicalRole::Fanout
+    )
+}
+
+pub fn is_direct_child(state: &DaemonState, parent_id: &str, candidate_id: &str) -> bool {
+    !parent_id.is_empty()
+        && state
+            .tables
+            .agents
+            .get(candidate_id)
+            .and_then(|agent| agent.parent_id.as_deref())
+            == Some(parent_id)
+}
+
+/// Footnote ² read boundary: the caller itself or one of its direct children.
+pub fn is_self_or_direct_child(state: &DaemonState, caller_id: &str, candidate_id: &str) -> bool {
+    caller_id == candidate_id || is_direct_child(state, caller_id, candidate_id)
+}
+
+/// Doc 07 spawn matrix: the child role keys `caller` may launch through each typed spawn action.
+pub const fn spawn_children(
+    caller: CanonicalRole,
+    action: v1::SpawnAction,
+) -> &'static [&'static str] {
+    use CanonicalRole as R;
+    use v1::SpawnAction as A;
+    match (caller, action) {
+        (R::Root, A::SpawnCoordinator) => &["sub_coordinator"],
+        (R::Root | R::SubCoordinator, A::SpawnLead) => &["lead"],
+        (R::Root | R::SubCoordinator | R::Lead, A::Research) => &["researcher"],
+        (R::Root | R::SubCoordinator | R::Lead, A::Spec) => &["speccer"],
+        (R::Root | R::SubCoordinator | R::Lead, A::RequestSpecReview) => &["spec_reviewer"],
+        (R::Lead, A::Implement) => &["implementer", "high_reasoning_implementer"],
+        (R::Lead, A::Fanout) => &["fanout", "mechanical"],
+        (R::Lead, A::RequestReview) => &["reviewer"],
+        (R::Lead | R::Implementer | R::HighReasoningImplementer, A::RunTests) => &["tester"],
+        (R::Fanout, A::Fanout) => &["mechanical"],
+        _ => &[],
+    }
+}
+
+const fn coordinator_rank(role: CanonicalRole) -> Option<u8> {
+    match role {
+        CanonicalRole::Root => Some(0),
+        CanonicalRole::SubCoordinator => Some(1),
+        CanonicalRole::Lead => Some(2),
+        CanonicalRole::Fanout => Some(3),
+        _ => None,
+    }
+}
+
+fn agent_role(state: &DaemonState, agent_id: &str) -> Option<CanonicalRole> {
+    CanonicalRole::parse(&state.tables.agents.get(agent_id)?.role_key)
+}
+
+/// Zero nesting; Fanout hosts only `mechanical` leaves; testers nest under non-mechanical, non-fanout implementers (`None` = custom).
+pub fn spawn_placement_allowed(
+    state: &DaemonState,
+    parent_id: &str,
+    child_key: Option<&str>,
+) -> bool {
+    let Some(parent) = state.tables.agents.get(parent_id) else {
+        return false;
+    };
+    let Some(parent_role) = CanonicalRole::parse(&parent.role_key) else {
+        return false;
+    };
+    let child = child_key.and_then(CanonicalRole::parse);
+    if parent_role == CanonicalRole::Fanout {
+        return child_key == Some("mechanical");
+    }
+    let Some(child_rank) = child.and_then(coordinator_rank) else {
+        if coordinator_rank(parent_role).is_some() {
+            return true;
+        }
+        let grandparent_role = parent
+            .parent_id
+            .as_deref()
+            .and_then(|gp| agent_role(state, gp));
+        return child == Some(CanonicalRole::Tester)
+            && matches!(
+                parent_role,
+                CanonicalRole::Implementer | CanonicalRole::HighReasoningImplementer
+            )
+            && parent.role_key != "mechanical"
+            && grandparent_role != Some(CanonicalRole::Fanout);
+    };
+    let mut cursor = Some(parent_id);
+    for _ in 0..10_000 {
+        let Some(current) = cursor else {
+            return true;
+        };
+        let Some(agent) = state.tables.agents.get(current) else {
+            return false;
+        };
+        let rank = CanonicalRole::parse(&agent.role_key).and_then(coordinator_rank);
+        if !rank.is_some_and(|rank| rank < child_rank) {
+            return false;
+        }
+        cursor = agent.parent_id.as_deref().filter(|id| !id.is_empty());
+    }
+    false
 }
 
 pub fn node_in_subtree(state: &DaemonState, ancestor_id: &str, node_id: &str) -> bool {
     state
         .get::<v1::PlanNode>(node_id)
         .is_some_and(|node| is_same_or_descendant(state, ancestor_id, &node.owner))
+}
+
+/// Footnote ⁵ scope: Root reaches any node of its mission; every other coordinator only nodes its subtree owns.
+pub fn coordinator_scopes_node(
+    state: &DaemonState,
+    agent_id: &str,
+    mission_id: &str,
+    node_id: &str,
+) -> bool {
+    if canonical_node_mission(state, node_id) != Some(mission_id) {
+        return false;
+    }
+    let root = state
+        .tables
+        .agents
+        .get(agent_id)
+        .and_then(|agent| CanonicalRole::parse(&agent.role_key))
+        == Some(CanonicalRole::Root);
+    root || node_in_subtree(state, agent_id, node_id)
+}
+
+/// The slot's current assignment under `parent_id`: the bound agent holding the highest round.
+pub fn review_slot_holder<'a>(
+    state: &'a DaemonState,
+    parent_id: &str,
+    slot: &str,
+) -> Option<(&'a str, &'a crate::state::ReviewBinding)> {
+    state
+        .tables
+        .agents
+        .iter()
+        .filter(|(_, agent)| agent.parent_id.as_deref() == Some(parent_id))
+        .filter_map(|(id, _)| {
+            let binding = state.internal.agents.get(id)?.review_binding.as_ref()?;
+            (binding.review_slot_id == slot).then_some((id.as_str(), binding))
+        })
+        .max_by_key(|(_, binding)| binding.round)
+}
+
+/// A reviewer may only submit for the `(lane_id | plan_id, head_sha, review_slot_id, round)` bound at `request_review` / `request_spec_review`, while it still holds the slot.
+fn check_review_binding(
+    state: &DaemonState,
+    agent_id: &str,
+    node_id: &str,
+    reviewed_sha: &str,
+    review_slot_id: &str,
+    review_round: u32,
+) -> Result<(), Status> {
+    let Some(binding) = state
+        .internal
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.review_binding.as_ref())
+    else {
+        return Err(Status::permission_denied(
+            "review_submit requires a reviewer bound by request_review or request_spec_review",
+        ));
+    };
+    let parent_id = state
+        .tables
+        .agents
+        .get(agent_id)
+        .and_then(|agent| agent.parent_id.as_deref())
+        .unwrap_or_default();
+    if review_slot_holder(state, parent_id, &binding.review_slot_id)
+        .is_none_or(|(holder, _)| holder != agent_id)
+    {
+        return Err(Status::permission_denied(
+            "review_submit from a reviewer superseded on its review slot",
+        ));
+    }
+    let bound_node = if binding.lane_id.is_empty() {
+        binding.plan_id.as_str()
+    } else {
+        binding.lane_id.as_str()
+    };
+    if bound_node.is_empty() || bound_node != node_id {
+        return Err(Status::permission_denied(format!(
+            "review_submit target {node_id} does not match bound review node {bound_node}"
+        )));
+    }
+    if !binding.head_sha.is_empty() && binding.head_sha != reviewed_sha {
+        return Err(Status::permission_denied(format!(
+            "review_submit reviewed_sha {reviewed_sha:?} does not match bound head_sha {:?}",
+            binding.head_sha
+        )));
+    }
+    if binding.review_slot_id != review_slot_id {
+        return Err(Status::permission_denied(format!(
+            "review_submit review_slot_id {review_slot_id:?} does not match bound slot {:?}",
+            binding.review_slot_id
+        )));
+    }
+    if binding.round != review_round {
+        return Err(Status::permission_denied(format!(
+            "review_submit review_round {review_round} is not the current round {}",
+            binding.round
+        )));
+    }
+    Ok(())
 }
 
 fn non_empty(value: Option<&String>) -> Option<&str> {
@@ -557,7 +700,7 @@ fn holder_authorized_for_agent(
         }
         return match role {
             CanonicalRole::Root => true,
-            CanonicalRole::Lead | CanonicalRole::Fanout => {
+            CanonicalRole::Lead | CanonicalRole::SubCoordinator | CanonicalRole::Fanout => {
                 is_same_or_descendant(state, caller_agent_id, holder_id)
             }
             _ => false,
@@ -569,7 +712,7 @@ fn holder_authorized_for_agent(
         }
         return match role {
             CanonicalRole::Root => true,
-            CanonicalRole::Lead | CanonicalRole::Fanout => {
+            CanonicalRole::Lead | CanonicalRole::SubCoordinator | CanonicalRole::Fanout => {
                 is_same_or_descendant(state, caller_agent_id, &node.owner)
             }
             CanonicalRole::Implementer
@@ -581,20 +724,26 @@ fn holder_authorized_for_agent(
     false
 }
 
+/// `role` is `effective_role_class(role_key)`, resolved by the caller where the ledger is readable.
 pub fn verify_agent_state_fences(
     state: &DaemonState,
     agent_id: &str,
     role_key: &str,
+    role: Option<CanonicalRole>,
     mission_id: &str,
     owner_epoch: u64,
     pin_generation: u64,
 ) -> Result<CanonicalRole, Status> {
-    let role = CanonicalRole::parse(role_key)
-        .ok_or_else(|| Status::permission_denied(format!("unknown agent role {role_key:?}")))?;
+    let role =
+        role.ok_or_else(|| Status::permission_denied(format!("unknown agent role {role_key:?}")))?;
     let agent = state
         .get::<v1::Agent>(agent_id)
         .ok_or_else(|| Status::permission_denied("agent not found in canonical registry"))?;
-    if CanonicalRole::parse(&agent.role_key) != Some(role) {
+    let row_matches = match CanonicalRole::parse(role_key) {
+        Some(_) => CanonicalRole::parse(&agent.role_key) == Some(role),
+        None => agent.role_key == role_key,
+    };
+    if !row_matches {
         return Err(Status::permission_denied(
             "agent token role does not match canonical agent role",
         ));
@@ -617,7 +766,7 @@ pub fn verify_agent_state_fences(
     let current_pin_gen = state
         .get::<v1::Pin>(agent_id)
         .map(|pin| pin.generation)
-        .unwrap_or(0);
+        .ok_or_else(|| Status::permission_denied("agent has no live pin"))?;
     if current_pin_gen != pin_generation {
         return Err(Status::permission_denied(
             "agent token pin_generation is stale",
@@ -697,6 +846,7 @@ pub fn verify_actor_active_in_tx(
             state,
             agent_id,
             role_key,
+            effective_role_class(conn, role_key),
             mission_id,
             *owner_epoch,
             *pin_generation,
@@ -705,8 +855,53 @@ pub fn verify_actor_active_in_tx(
     Ok(())
 }
 
-pub fn authorize_read(state: &DaemonState, actor: &Actor, scope: &ReadScope) -> Result<(), Status> {
-    match &actor.kind {
+/// Wave scope shared by request authorization and member row visibility: same mission, and leads/fanouts only reach their own descendants' waves.
+fn wave_parent_in_scope(
+    state: &DaemonState,
+    role: CanonicalRole,
+    agent_id: &str,
+    mission_id: &str,
+    wave_parent_id: &str,
+) -> Result<(), Status> {
+    if canonical_agent_mission(state, wave_parent_id) != Some(mission_id) {
+        return Err(Status::permission_denied("cross-mission wave read denied"));
+    }
+    if matches!(
+        role,
+        CanonicalRole::Lead | CanonicalRole::SubCoordinator | CanonicalRole::Fanout
+    ) && !is_same_or_descendant(state, agent_id, wave_parent_id)
+    {
+        return Err(Status::permission_denied(
+            "lead/fanout wave read restricted to own descendants",
+        ));
+    }
+    Ok(())
+}
+
+/// Wave member rows are visible iff the viewer holds `wave_manage` and the wave is within its wave scope; independent of `subtree_read`.
+pub fn agent_can_see_wave_member(state: &DaemonState, viewer: &Viewer<'_>, wave_id: &str) -> bool {
+    match &viewer.actor.kind {
+        ActorKind::Owner | ActorKind::Device => true,
+        ActorKind::Agent {
+            agent_id,
+            mission_id,
+            ..
+        } => viewer.role.is_some_and(|role| {
+            viewer.has(BuiltInTool::WaveManage)
+                && state.get::<v1::Wave>(wave_id).is_some_and(|wave| {
+                    wave_parent_in_scope(state, role, agent_id, mission_id, &wave.parent_id).is_ok()
+                })
+        }),
+    }
+}
+
+/// The viewer's caps must come from `effective_role_class` / `role_allowlist` for its key.
+pub fn authorize_read(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    scope: &ReadScope,
+) -> Result<(), Status> {
+    match &viewer.actor.kind {
         ActorKind::Owner => Ok(()),
         ActorKind::Device => match scope {
             ReadScope::OwnerOnly => Err(Status::permission_denied(
@@ -726,11 +921,19 @@ pub fn authorize_read(state: &DaemonState, actor: &Actor, scope: &ReadScope) -> 
                 state,
                 agent_id,
                 role_key,
+                viewer.role,
                 mission_id,
                 *owner_epoch,
                 *pin_generation,
             )?;
-            authorize_agent_read(state, role, agent_id, mission_id, scope)
+            authorize_agent_read(
+                state,
+                role,
+                viewer.allow.as_deref(),
+                agent_id,
+                mission_id,
+                scope,
+            )
         }
     }
 }
@@ -738,10 +941,12 @@ pub fn authorize_read(state: &DaemonState, actor: &Actor, scope: &ReadScope) -> 
 fn authorize_agent_read(
     state: &DaemonState,
     role: CanonicalRole,
+    allow: Option<&[String]>,
     agent_id: &str,
     mission_id: &str,
     scope: &ReadScope,
 ) -> Result<(), Status> {
+    let has = |cap| capability_allowed(role, allow, cap);
     match scope {
         ReadScope::OwnerOnly | ReadScope::HostAdmin => Err(Status::permission_denied(
             "host/admin read denied for agent actor",
@@ -750,7 +955,7 @@ fn authorize_agent_read(
             mission_id: req_mission,
             node_id,
         } => {
-            if !role.has_tool(BuiltInTool::PlanRead) {
+            if !has(BuiltInTool::PlanRead) {
                 return Err(Status::permission_denied("plan_read capability required"));
             }
             if non_empty(req_mission.as_ref()).is_some_and(|m| m != mission_id) {
@@ -767,7 +972,7 @@ fn authorize_agent_read(
         ReadScope::Contracts {
             mission_id: req_mission,
         } => {
-            if !role.has_tool(BuiltInTool::ContractRead) {
+            if !has(BuiltInTool::ContractRead) {
                 return Err(Status::permission_denied(
                     "contract_read capability required",
                 ));
@@ -780,7 +985,7 @@ fn authorize_agent_read(
             Ok(())
         }
         ReadScope::Subtree { root_id } => {
-            if !role.has_tool(BuiltInTool::SubtreeRead) {
+            if !has(BuiltInTool::SubtreeRead) {
                 return Err(Status::permission_denied(
                     "subtree_read capability required",
                 ));
@@ -795,11 +1000,9 @@ fn authorize_agent_read(
                     "cross-mission subtree read denied",
                 ));
             }
-            if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                && !is_same_or_descendant(state, agent_id, root_id)
-            {
+            if is_direct_scope_role(role) && !is_self_or_direct_child(state, agent_id, root_id) {
                 return Err(Status::permission_denied(
-                    "lead/fanout subtree read restricted to own descendants",
+                    "subtree_read restricted to self or direct children",
                 ));
             }
             Ok(())
@@ -807,7 +1010,7 @@ fn authorize_agent_read(
         ReadScope::Ancestors {
             agent_id: target_agent,
         } => {
-            if !role.has_tool(BuiltInTool::SubtreeRead) {
+            if !has(BuiltInTool::SubtreeRead) {
                 return Err(Status::permission_denied(
                     "subtree_read capability required",
                 ));
@@ -822,17 +1025,16 @@ fn authorize_agent_read(
                     "cross-mission ancestor read denied",
                 ));
             }
-            if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                && !is_same_or_descendant(state, agent_id, target_agent)
+            if is_direct_scope_role(role) && !is_self_or_direct_child(state, agent_id, target_agent)
             {
                 return Err(Status::permission_denied(
-                    "lead/fanout ancestor read restricted to own descendants",
+                    "ancestor read restricted to self or direct children",
                 ));
             }
             Ok(())
         }
         ReadScope::Waves { parent_id, wave_id } => {
-            if !role.has_tool(BuiltInTool::WaveManage) && !role.has_tool(BuiltInTool::SubtreeRead) {
+            if !has(BuiltInTool::WaveManage) && !has(BuiltInTool::SubtreeRead) {
                 return Err(Status::permission_denied(
                     "wave_manage or subtree_read capability required",
                 ));
@@ -840,28 +1042,10 @@ fn authorize_agent_read(
             if let Some(wid) = non_empty(wave_id.as_ref())
                 && let Some(wave) = state.get::<v1::Wave>(wid)
             {
-                if canonical_agent_mission(state, &wave.parent_id) != Some(mission_id) {
-                    return Err(Status::permission_denied("cross-mission wave read denied"));
-                }
-                if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                    && !is_same_or_descendant(state, agent_id, &wave.parent_id)
-                {
-                    return Err(Status::permission_denied(
-                        "lead/fanout wave read restricted to own descendants",
-                    ));
-                }
+                wave_parent_in_scope(state, role, agent_id, mission_id, &wave.parent_id)?;
             }
             if let Some(pid) = non_empty(parent_id.as_ref()) {
-                if canonical_agent_mission(state, pid) != Some(mission_id) {
-                    return Err(Status::permission_denied("cross-mission wave read denied"));
-                }
-                if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                    && !is_same_or_descendant(state, agent_id, pid)
-                {
-                    return Err(Status::permission_denied(
-                        "lead/fanout wave read restricted to own descendants",
-                    ));
-                }
+                wave_parent_in_scope(state, role, agent_id, mission_id, pid)?;
             }
             Ok(())
         }
@@ -883,16 +1067,14 @@ fn authorize_agent_read(
                     "cross-mission thread read denied",
                 ));
             }
-            if !role.has_tool(BuiltInTool::SubtreeRead) {
+            if !has(BuiltInTool::SubtreeRead) {
                 return Err(Status::permission_denied(
                     "cannot read another agent's thread",
                 ));
             }
-            if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                && !is_same_or_descendant(state, agent_id, owner)
-            {
+            if is_direct_scope_role(role) && !is_self_or_direct_child(state, agent_id, owner) {
                 return Err(Status::permission_denied(
-                    "lead/fanout thread read restricted to own descendants",
+                    "thread read restricted to self or direct children",
                 ));
             }
             Ok(())
@@ -907,16 +1089,14 @@ fn authorize_agent_read(
             if canonical_agent_mission(state, tid) != Some(mission_id) {
                 return Err(Status::permission_denied("cross-mission agent read denied"));
             }
-            if !role.has_tool(BuiltInTool::SubtreeRead) {
+            if !has(BuiltInTool::SubtreeRead) {
                 return Err(Status::permission_denied(
                     "cannot read another agent's records",
                 ));
             }
-            if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                && !is_same_or_descendant(state, agent_id, tid)
-            {
+            if is_direct_scope_role(role) && !is_self_or_direct_child(state, agent_id, tid) {
                 return Err(Status::permission_denied(
-                    "lead/fanout read restricted to own descendants",
+                    "agent read restricted to self or direct children",
                 ));
             }
             Ok(())
@@ -945,7 +1125,7 @@ fn authorize_agent_read(
             Ok(())
         }
         ReadScope::PullRequests { pr_id } => {
-            if !role.has_tool(BuiltInTool::PrManage) {
+            if !has(BuiltInTool::PrManage) {
                 return Err(Status::permission_denied("pr_manage capability required"));
             }
             if let Some(pid) = non_empty(pr_id.as_ref())
@@ -958,7 +1138,7 @@ fn authorize_agent_read(
             Ok(())
         }
         ReadScope::Leases { .. } => {
-            if !role.has_tool(BuiltInTool::LeaseManage) {
+            if !has(BuiltInTool::LeaseManage) {
                 return Err(Status::permission_denied(
                     "lease_manage capability required",
                 ));
@@ -966,7 +1146,7 @@ fn authorize_agent_read(
             Ok(())
         }
         ReadScope::Watchers { watcher_id } => {
-            if !matches!(role, CanonicalRole::Root | CanonicalRole::Watcher) {
+            if role != CanonicalRole::Watcher && !has(BuiltInTool::WatcherSet) {
                 return Err(Status::permission_denied(
                     "watcher read restricted to root or watcher role",
                 ));
@@ -990,7 +1170,7 @@ fn authorize_agent_read(
         ReadScope::Search {
             mission_id: req_mission,
         } => {
-            if !role.has_tool(BuiltInTool::SubtreeRead) && !role.has_tool(BuiltInTool::PlanRead) {
+            if !has(BuiltInTool::SubtreeRead) && !has(BuiltInTool::PlanRead) {
                 return Err(Status::permission_denied("search denied for agent role"));
             }
             if non_empty(req_mission.as_ref()).is_some_and(|m| m != mission_id) {
@@ -999,15 +1179,6 @@ fn authorize_agent_read(
             Ok(())
         }
     }
-}
-
-pub fn authorize_command(
-    state: &DaemonState,
-    actor: &Actor,
-    action: &CommandAction,
-    target: &v1::Target,
-) -> Result<(), Status> {
-    authorize_command_with_sql(None, state, actor, action, target)
 }
 
 pub fn authorize_command_with_sql(
@@ -1033,10 +1204,16 @@ pub fn authorize_command_with_sql(
             pin_generation,
             ..
         } => {
+            // Without a ledger only canonical keys resolve; custom keys fail closed.
+            let resolved = sql.map_or_else(
+                || CanonicalRole::parse(role_key),
+                |conn| effective_role_class(conn, role_key),
+            );
             let role = verify_agent_state_fences(
                 state,
                 agent_id,
                 role_key,
+                resolved,
                 mission_id,
                 *owner_epoch,
                 *pin_generation,
@@ -1409,6 +1586,8 @@ fn authorize_agent_command(
     action: &CommandAction,
     target: &v1::Target,
 ) -> Result<(), Status> {
+    let allow = agent_allowlist(sql, state, agent_id);
+    let has = |cap| capability_allowed(role, allow.as_deref(), cap);
     match action {
         CommandAction::StageBatch => {
             if let Some(nid) = non_empty(target.node_id.as_ref()) {
@@ -1480,7 +1659,7 @@ fn authorize_agent_command(
             waive,
             evidence_ref,
         } => {
-            if !role.has_tool(BuiltInTool::StageUpdate) {
+            if !has(BuiltInTool::StageUpdate) {
                 return Err(Status::permission_denied(
                     "stage_update capability required",
                 ));
@@ -1545,7 +1724,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::UpdateTodo { todo_id } => {
-            if !role.has_tool(BuiltInTool::TodoUpdate) {
+            if !has(BuiltInTool::TodoUpdate) {
                 return Err(Status::permission_denied("todo_update capability required"));
             }
             let Some(todo) = state.get::<v1::Todo>(todo_id) else {
@@ -1564,7 +1743,7 @@ fn authorize_agent_command(
             }
             match role {
                 CanonicalRole::Root => {}
-                CanonicalRole::Lead => {
+                CanonicalRole::Lead | CanonicalRole::SubCoordinator => {
                     if !is_same_or_descendant(state, agent_id, &todo.agent_id) {
                         return Err(Status::permission_denied(
                             "lead todo_update restricted to own subtree",
@@ -1582,7 +1761,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::AskParent { context_ref } => {
-            if !role.has_tool(BuiltInTool::AskParent) {
+            if !has(BuiltInTool::AskParent) {
                 return Err(Status::permission_denied("ask_parent capability required"));
             }
             if non_empty(target.entity_id.as_ref()).is_some_and(|eid| eid != agent_id) {
@@ -1603,7 +1782,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::Escalate => {
-            if !role.has_tool(BuiltInTool::Escalate) {
+            if !has(BuiltInTool::Escalate) {
                 return Err(Status::permission_denied("escalate capability required"));
             }
             if let Some(eid) = non_empty(target.entity_id.as_ref())
@@ -1617,7 +1796,7 @@ fn authorize_agent_command(
                         "watcher may only escalate on its own behalf",
                     ));
                 }
-                if role == CanonicalRole::Lead && !is_same_or_descendant(state, agent_id, eid) {
+                if role.is_subtree_coordinator() && !is_same_or_descendant(state, agent_id, eid) {
                     return Err(Status::permission_denied(
                         "lead escalate restricted to own subtree",
                     ));
@@ -1629,9 +1808,46 @@ fn authorize_agent_command(
             parent_id,
             child_role_key,
             wave_id,
+            action,
+            task_ref,
         } => {
-            if !role.has_tool(BuiltInTool::Delegate) {
+            if !has(BuiltInTool::Delegate) {
                 return Err(Status::permission_denied("delegate capability required"));
+            }
+            if let Some(task) = task_ref {
+                authorize_agent_artifact_ref(
+                    state,
+                    mission_id,
+                    agent_id,
+                    actor_principal,
+                    target,
+                    task,
+                )?;
+            }
+            let action = action
+                .and_then(|raw| v1::SpawnAction::try_from(raw).ok())
+                .ok_or_else(|| Status::permission_denied("spawn requires a typed SpawnAction"))?;
+            let custom = action == v1::SpawnAction::DelegateCustom;
+            if custom {
+                if !matches!(
+                    role,
+                    CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
+                ) {
+                    return Err(Status::permission_denied(
+                        "only root, sub_coordinator and lead may delegate custom roles",
+                    ));
+                }
+                if CanonicalRole::parse(child_role_key).is_some() {
+                    return Err(Status::invalid_argument(
+                        "delegate_custom requires a configured non-canonical role key",
+                    ));
+                }
+            } else if !spawn_children(role, action).contains(&child_role_key.as_str()) {
+                return Err(Status::permission_denied(format!(
+                    "{} may not spawn {child_role_key} via {}",
+                    role.as_str(),
+                    action.as_str_name()
+                )));
             }
             if canonical_agent_mission(state, parent_id) != Some(mission_id) {
                 return Err(Status::permission_denied(
@@ -1644,7 +1860,7 @@ fn authorize_agent_command(
                 if canonical_agent_mission(state, &wave.parent_id) != Some(mission_id) {
                     return Err(Status::permission_denied("cross-mission wave spawn denied"));
                 }
-                if role == CanonicalRole::Lead
+                if role.is_subtree_coordinator()
                     && !is_same_or_descendant(state, agent_id, &wave.parent_id)
                 {
                     return Err(Status::permission_denied(
@@ -1652,12 +1868,30 @@ fn authorize_agent_command(
                     ));
                 }
             }
+            if !is_same_or_descendant(state, agent_id, parent_id) {
+                return Err(Status::permission_denied(
+                    "spawn parent must be inside the caller's subtree",
+                ));
+            }
+            let child_key = if custom {
+                None
+            } else {
+                CanonicalRole::parse(child_role_key).ok_or_else(|| {
+                    Status::permission_denied("spawn requires a canonical child role")
+                })?;
+                Some(child_role_key.as_str())
+            };
+            if !spawn_placement_allowed(state, parent_id, child_key) {
+                return Err(Status::permission_denied(format!(
+                    "{child_role_key} may not nest under {parent_id}: zero-nesting rule"
+                )));
+            }
             match role {
-                CanonicalRole::Root => {}
-                CanonicalRole::Lead => {
-                    if !is_same_or_descendant(state, agent_id, parent_id) {
+                CanonicalRole::Root | CanonicalRole::Lead | CanonicalRole::SubCoordinator => {}
+                CanonicalRole::Implementer | CanonicalRole::HighReasoningImplementer => {
+                    if parent_id != agent_id {
                         return Err(Status::permission_denied(
-                            "lead may only spawn within its own subtree",
+                            "implementers may only offload tests to their own tester child",
                         ));
                     }
                 }
@@ -1665,14 +1899,6 @@ fn authorize_agent_command(
                     if parent_id != agent_id {
                         return Err(Status::permission_denied(
                             "fanout may only spawn direct children",
-                        ));
-                    }
-                    let child_role = CanonicalRole::parse(child_role_key).ok_or_else(|| {
-                        Status::permission_denied("fanout spawn requires a valid leaf worker role")
-                    })?;
-                    if !child_role.is_leaf_worker() {
-                        return Err(Status::permission_denied(
-                            "fanout may only spawn leaf workers, never nested leads or coordinators",
                         ));
                     }
                     let Some(wid) = non_empty(wave_id.as_ref()) else {
@@ -1693,7 +1919,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::OpenWave { parent_id } => {
-            if !role.has_tool(BuiltInTool::WaveManage) {
+            if !has(BuiltInTool::WaveManage) {
                 return Err(Status::permission_denied("wave_manage capability required"));
             }
             if canonical_agent_mission(state, parent_id) != Some(mission_id) {
@@ -1706,7 +1932,7 @@ fn authorize_agent_command(
                     "fanout may only open its own wave",
                 ));
             }
-            if role == CanonicalRole::Lead && !is_same_or_descendant(state, agent_id, parent_id) {
+            if role.is_subtree_coordinator() && !is_same_or_descendant(state, agent_id, parent_id) {
                 return Err(Status::permission_denied(
                     "lead may only open waves inside its own subtree",
                 ));
@@ -1714,7 +1940,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::SealWave { wave_id } => {
-            if !role.has_tool(BuiltInTool::WaveManage) {
+            if !has(BuiltInTool::WaveManage) {
                 return Err(Status::permission_denied("wave_manage capability required"));
             }
             let Some(wave) = state.get::<v1::Wave>(wave_id) else {
@@ -1728,7 +1954,7 @@ fn authorize_agent_command(
                     "fanout may only seal its own wave",
                 ));
             }
-            if role == CanonicalRole::Lead
+            if role.is_subtree_coordinator()
                 && !is_same_or_descendant(state, agent_id, &wave.parent_id)
             {
                 return Err(Status::permission_denied(
@@ -1741,7 +1967,7 @@ fn authorize_agent_command(
             queue_item_id,
             allow_thread_fallback,
         } => {
-            if !role.has_tool(BuiltInTool::AgentControl) {
+            if !has(BuiltInTool::AgentControl) {
                 return Err(Status::permission_denied(
                     "agent_control capability required",
                 ));
@@ -1802,17 +2028,15 @@ fn authorize_agent_command(
                     "cross-mission agent_control denied",
                 ));
             }
-            if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                && !is_strict_descendant(state, agent_id, target_agent)
-            {
+            if is_direct_scope_role(role) && !is_direct_child(state, agent_id, target_agent) {
                 return Err(Status::permission_denied(
-                    "lead/fanout agent_control restricted to direct descendants",
+                    "agent_control restricted to direct children",
                 ));
             }
             Ok(())
         }
         CommandAction::StopSubtree { scope_ref } => {
-            if !role.has_tool(BuiltInTool::AgentControl) {
+            if !has(BuiltInTool::AgentControl) {
                 return Err(Status::permission_denied(
                     "agent_control capability required",
                 ));
@@ -1853,11 +2077,9 @@ fn authorize_agent_command(
                     "cross-mission stop_subtree denied",
                 ));
             }
-            if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                && !is_strict_descendant(state, agent_id, &scope.id)
-            {
+            if is_direct_scope_role(role) && !is_direct_child(state, agent_id, &scope.id) {
                 return Err(Status::permission_denied(
-                    "lead/fanout stop_subtree restricted to own descendants",
+                    "stop_subtree restricted to direct children",
                 ));
             }
             for (member_id, _) in crate::mission::descendants(state, &scope.id) {
@@ -1870,7 +2092,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::StopAll { scope_ref } => {
-            if role != CanonicalRole::Root {
+            if role != CanonicalRole::Root || !has(BuiltInTool::AgentControl) {
                 return Err(Status::permission_denied(
                     "tree-wide stop/pause/resume requires root or owner",
                 ));
@@ -1906,7 +2128,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::RootTreeControl => {
-            if role != CanonicalRole::Root {
+            if role != CanonicalRole::Root || !has(BuiltInTool::AgentControl) {
                 return Err(Status::permission_denied(
                     "tree-wide stop/pause/resume requires root or owner",
                 ));
@@ -1921,7 +2143,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::SetWatcher { rule_ref, action } => {
-            if role != CanonicalRole::Root {
+            if role != CanonicalRole::Root || !has(BuiltInTool::WatcherSet) {
                 return Err(Status::permission_denied(
                     "set_watcher requires root or owner",
                 ));
@@ -1937,7 +2159,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::NotifyWatcherParent { watcher_id } => {
-            if !role.has_tool(BuiltInTool::WatcherNotify) {
+            if !has(BuiltInTool::WatcherNotify) {
                 return Err(Status::permission_denied(
                     "watcher_notify capability required",
                 ));
@@ -1955,7 +2177,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::PlanEdit { patch_ref } => {
-            if !role.has_tool(BuiltInTool::PlanEdit) {
+            if !has(BuiltInTool::PlanEdit) {
                 return Err(Status::permission_denied("plan_edit capability required"));
             }
             let Some(nid) = non_empty(target.node_id.as_ref()) else {
@@ -1964,7 +2186,7 @@ fn authorize_agent_command(
                 ));
             };
             require_live_node_in_mission(state, mission_id, nid)?;
-            if role == CanonicalRole::Lead && !node_in_subtree(state, agent_id, nid) {
+            if role.is_subtree_coordinator() && !node_in_subtree(state, agent_id, nid) {
                 return Err(Status::permission_denied(
                     "lead plan_edit restricted to own subtree",
                 ));
@@ -1978,7 +2200,8 @@ fn authorize_agent_command(
                         "plan_edit owner patch outside caller mission",
                     ));
                 }
-                if role == CanonicalRole::Lead && !is_same_or_descendant(state, agent_id, &patch.id)
+                if role.is_subtree_coordinator()
+                    && !is_same_or_descendant(state, agent_id, &patch.id)
                 {
                     return Err(Status::permission_denied(
                         "lead plan_edit owner patch restricted to own subtree",
@@ -1988,7 +2211,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::RunReady { selection_ref } => {
-            if !role.has_tool(BuiltInTool::PlanEdit) {
+            if !has(BuiltInTool::PlanEdit) {
                 return Err(Status::permission_denied("plan_edit capability required"));
             }
             if non_empty(target.mission_id.as_ref()) != Some(mission_id)
@@ -2054,7 +2277,7 @@ fn authorize_agent_command(
             }
         }
         CommandAction::ReviewDelta => {
-            if role != CanonicalRole::Root {
+            if role != CanonicalRole::Root || !has(BuiltInTool::PlanEdit) {
                 return Err(Status::permission_denied(
                     "review_delta requires root or owner",
                 ));
@@ -2065,7 +2288,7 @@ fn authorize_agent_command(
             selection,
             selection_ref,
         } => {
-            if !role.has_tool(BuiltInTool::PlanCompact) {
+            if !has(BuiltInTool::PlanCompact) {
                 return Err(Status::permission_denied(
                     "plan_compact requires root or owner",
                 ));
@@ -2146,7 +2369,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::GrantFiles => {
-            if !role.has_tool(BuiltInTool::FileGrant) {
+            if !has(BuiltInTool::FileGrant) {
                 return Err(Status::permission_denied("file_grant capability required"));
             }
             let Some(nid) = non_empty(target.node_id.as_ref()) else {
@@ -2155,7 +2378,7 @@ fn authorize_agent_command(
                 ));
             };
             require_live_node_in_mission(state, mission_id, nid)?;
-            if role == CanonicalRole::Lead && !node_in_subtree(state, agent_id, nid) {
+            if role.is_subtree_coordinator() && !node_in_subtree(state, agent_id, nid) {
                 return Err(Status::permission_denied(
                     "lead file_grant restricted to own subtree",
                 ));
@@ -2163,7 +2386,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::ReleaseFiles { grant_id } => {
-            if !role.has_tool(BuiltInTool::FileGrant) {
+            if !has(BuiltInTool::FileGrant) {
                 return Err(Status::permission_denied("file_grant capability required"));
             }
             let Some(gid) = non_empty(grant_id.as_ref()) else {
@@ -2181,7 +2404,7 @@ fn authorize_agent_command(
                         ));
                     }
                     require_live_node_in_mission(state, mission_id, &lock.holder_lane_id)?;
-                    if role == CanonicalRole::Lead
+                    if role.is_subtree_coordinator()
                         && !node_in_subtree(state, agent_id, &lock.holder_lane_id)
                     {
                         return Err(Status::permission_denied(
@@ -2193,7 +2416,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::PublishContract { signature_ref } => {
-            if !role.has_tool(BuiltInTool::ContractPublish) {
+            if !has(BuiltInTool::ContractPublish) {
                 return Err(Status::permission_denied(
                     "contract_publish capability required",
                 ));
@@ -2206,7 +2429,7 @@ fn authorize_agent_command(
             require_live_node_in_mission(state, mission_id, nid)?;
             match role {
                 CanonicalRole::Root => {}
-                CanonicalRole::Lead => {
+                CanonicalRole::Lead | CanonicalRole::SubCoordinator => {
                     if !node_in_subtree(state, agent_id, nid) {
                         return Err(Status::permission_denied(
                             "lead contract_publish restricted to own subtree",
@@ -2244,7 +2467,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::LeaseAcquire { holder_id } => {
-            if !role.has_tool(BuiltInTool::LeaseManage) {
+            if !has(BuiltInTool::LeaseManage) {
                 return Err(Status::permission_denied(
                     "lease_manage capability required",
                 ));
@@ -2257,7 +2480,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::LeaseRelease { lease_id } => {
-            if !role.has_tool(BuiltInTool::LeaseManage) {
+            if !has(BuiltInTool::LeaseManage) {
                 return Err(Status::permission_denied(
                     "lease_manage capability required",
                 ));
@@ -2272,7 +2495,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::LeaseCancelWait { waiter_id } => {
-            if !role.has_tool(BuiltInTool::LeaseManage) {
+            if !has(BuiltInTool::LeaseManage) {
                 return Err(Status::permission_denied(
                     "lease_manage capability required",
                 ));
@@ -2293,7 +2516,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::PlanVerifyLane => {
-            if !role.has_tool(BuiltInTool::LaneVerify) || role == CanonicalRole::Reviewer {
+            if !has(BuiltInTool::LaneVerify) || role == CanonicalRole::Reviewer {
                 return Err(Status::permission_denied(
                     "lane_verify mutation capability required",
                 ));
@@ -2306,7 +2529,7 @@ fn authorize_agent_command(
             require_live_node_in_mission(state, mission_id, nid)?;
             match role {
                 CanonicalRole::Root | CanonicalRole::Tester => {}
-                CanonicalRole::Lead | CanonicalRole::Fanout => {
+                CanonicalRole::Lead | CanonicalRole::SubCoordinator | CanonicalRole::Fanout => {
                     if !node_in_subtree(state, agent_id, nid) {
                         return Err(Status::permission_denied(
                             "lead/fanout lane_verify restricted to own subtree",
@@ -2331,8 +2554,13 @@ fn authorize_agent_command(
             }
             Ok(())
         }
-        CommandAction::ReviewSubmit { verdict } => {
-            if !role.has_tool(BuiltInTool::ReviewSubmit) {
+        CommandAction::ReviewSubmit {
+            reviewed_sha,
+            review_slot_id,
+            review_round,
+            verdict,
+        } => {
+            if !has(BuiltInTool::ReviewSubmit) {
                 return Err(Status::permission_denied(
                     "review_submit restricted to reviewer or spec_reviewer",
                 ));
@@ -2343,6 +2571,14 @@ fn authorize_agent_command(
                 ));
             };
             require_live_node_in_mission(state, mission_id, nid)?;
+            check_review_binding(
+                state,
+                agent_id,
+                nid,
+                reviewed_sha,
+                review_slot_id,
+                *review_round,
+            )?;
             let Some(verdict) = verdict.as_ref() else {
                 return Err(Status::permission_denied("review verdict is required"));
             };
@@ -2405,8 +2641,10 @@ fn authorize_agent_command(
             }
             for affected_id in &affected_nodes {
                 require_live_node_in_mission(state, mission_id, affected_id)?;
-                if matches!(role, CanonicalRole::Lead | CanonicalRole::Fanout)
-                    && !node_in_subtree(state, agent_id, affected_id)
+                if matches!(
+                    role,
+                    CanonicalRole::Lead | CanonicalRole::SubCoordinator | CanonicalRole::Fanout
+                ) && !node_in_subtree(state, agent_id, affected_id)
                 {
                     return Err(Status::permission_denied(
                         "review_submit affected node outside caller subtree",
@@ -2430,7 +2668,7 @@ fn authorize_agent_command(
             assignee,
             prerequisite,
         } => {
-            if !role.has_tool(BuiltInTool::FindingTriage) {
+            if !has(BuiltInTool::FindingTriage) {
                 return Err(Status::permission_denied(
                     "finding_triage restricted to root or lead",
                 ));
@@ -2449,14 +2687,15 @@ fn authorize_agent_command(
                 ));
             }
             require_live_node_in_mission(state, mission_id, &finding.lane_id)?;
-            if role == CanonicalRole::Lead && !node_in_subtree(state, agent_id, &finding.lane_id) {
+            if role.is_subtree_coordinator() && !node_in_subtree(state, agent_id, &finding.lane_id)
+            {
                 return Err(Status::permission_denied(
                     "lead finding_triage restricted to own subtree",
                 ));
             }
             if !finding.source_lane_id.is_empty() {
                 require_live_node_in_mission(state, mission_id, &finding.source_lane_id)?;
-                if role == CanonicalRole::Lead
+                if role.is_subtree_coordinator()
                     && !node_in_subtree(state, agent_id, &finding.source_lane_id)
                 {
                     return Err(Status::permission_denied(
@@ -2481,7 +2720,7 @@ fn authorize_agent_command(
                     ));
                 }
                 require_live_node_in_mission(state, mission_id, &prereq.id)?;
-                if role == CanonicalRole::Lead && !node_in_subtree(state, agent_id, &prereq.id) {
+                if role.is_subtree_coordinator() && !node_in_subtree(state, agent_id, &prereq.id) {
                     return Err(Status::permission_denied(
                         "lead finding_triage prerequisite outside own subtree",
                     ));
@@ -2502,7 +2741,7 @@ fn authorize_agent_command(
                         "finding_triage assignee outside caller mission",
                     ));
                 }
-                if role == CanonicalRole::Lead
+                if role.is_subtree_coordinator()
                     && !is_same_or_descendant(state, agent_id, assignee_id)
                 {
                     return Err(Status::permission_denied(
@@ -2513,7 +2752,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::UpdateFinding { evidence_ref } => {
-            if !role.has_tool(BuiltInTool::FindingUpdate) {
+            if !has(BuiltInTool::FindingUpdate) {
                 return Err(Status::permission_denied(
                     "finding_update capability required",
                 ));
@@ -2535,7 +2774,8 @@ fn authorize_agent_command(
             if !finding.source_lane_id.is_empty() {
                 require_live_node_in_mission(state, mission_id, &finding.source_lane_id)?;
             }
-            if role == CanonicalRole::Lead && !node_in_subtree(state, agent_id, &finding.lane_id) {
+            if role.is_subtree_coordinator() && !node_in_subtree(state, agent_id, &finding.lane_id)
+            {
                 return Err(Status::permission_denied(
                     "lead finding_update restricted to own subtree",
                 ));
@@ -2564,7 +2804,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::LaneComplete => {
-            if !role.has_tool(BuiltInTool::LaneComplete) {
+            if !has(BuiltInTool::LaneComplete) {
                 return Err(Status::permission_denied(
                     "lane_complete restricted to root or lead",
                 ));
@@ -2575,7 +2815,7 @@ fn authorize_agent_command(
                 ));
             };
             require_live_node_in_mission(state, mission_id, nid)?;
-            if role == CanonicalRole::Lead && !node_in_subtree(state, agent_id, nid) {
+            if role.is_subtree_coordinator() && !node_in_subtree(state, agent_id, nid) {
                 return Err(Status::permission_denied(
                     "lead lane_complete restricted to own subtree",
                 ));
@@ -2583,7 +2823,7 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::RetryLanding { stage_receipt } => {
-            if !role.has_tool(BuiltInTool::LaneComplete) {
+            if !has(BuiltInTool::LaneComplete) {
                 return Err(Status::permission_denied(
                     "lane_complete restricted to root or lead",
                 ));
@@ -2616,7 +2856,7 @@ fn authorize_agent_command(
                 ));
             }
             require_live_node_in_mission(state, mission_id, &stage.lane_id)?;
-            if role == CanonicalRole::Lead && !node_in_subtree(state, agent_id, &stage.lane_id) {
+            if role.is_subtree_coordinator() && !node_in_subtree(state, agent_id, &stage.lane_id) {
                 return Err(Status::permission_denied(
                     "lead retry_landing restricted to own subtree",
                 ));
@@ -2624,7 +2864,11 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::PrMutate { pr_id, thread_id } => {
-            if !matches!(role, CanonicalRole::Root | CanonicalRole::Lead) {
+            if !matches!(
+                role,
+                CanonicalRole::Root | CanonicalRole::Lead | CanonicalRole::SubCoordinator
+            ) || !has(BuiltInTool::PrManage)
+            {
                 return Err(Status::permission_denied(
                     "pr write actions restricted to root or lead",
                 ));
@@ -2651,7 +2895,7 @@ fn authorize_agent_command(
                 ));
             }
             require_live_node_in_mission(state, mission_id, &pr.lane_id)?;
-            if role == CanonicalRole::Lead && !node_in_subtree(state, agent_id, &pr.lane_id) {
+            if role.is_subtree_coordinator() && !node_in_subtree(state, agent_id, &pr.lane_id) {
                 return Err(Status::permission_denied(
                     "lead PR mutation restricted to own subtree",
                 ));
@@ -2674,12 +2918,44 @@ pub fn agent_mission(actor: &Actor) -> Option<&str> {
     }
 }
 
-pub fn agent_can_see_agent(state: &DaemonState, actor: &Actor, candidate_agent_id: &str) -> bool {
-    match &actor.kind {
+/// A read caller plus the effective capability set (`effective_role_class` ∩ `role_allowlist`) resolved once per read.
+pub struct Viewer<'a> {
+    pub actor: &'a Actor,
+    role: Option<CanonicalRole>,
+    allow: Option<Vec<String>>,
+}
+
+impl<'a> Viewer<'a> {
+    pub fn new(actor: &'a Actor, role: Option<CanonicalRole>, allow: Option<Vec<String>>) -> Self {
+        Self { actor, role, allow }
+    }
+
+    /// Canonical role key, no `UpdateRole` narrowing.
+    #[cfg(test)]
+    pub(crate) fn canonical(actor: &'a Actor) -> Self {
+        let role = match &actor.kind {
+            ActorKind::Agent { role_key, .. } => CanonicalRole::parse(role_key),
+            ActorKind::Owner | ActorKind::Device => None,
+        };
+        Self::new(actor, role, None)
+    }
+
+    /// Effective capability check for an agent viewer; owner/device have no role and predicates admit them first.
+    pub fn has(&self, cap: BuiltInTool) -> bool {
+        self.role
+            .is_some_and(|role| capability_allowed(role, self.allow.as_deref(), cap))
+    }
+}
+
+pub fn agent_can_see_agent(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    candidate_agent_id: &str,
+) -> bool {
+    match &viewer.actor.kind {
         ActorKind::Owner | ActorKind::Device => true,
         ActorKind::Agent {
             agent_id,
-            role_key,
             mission_id,
             ..
         } => {
@@ -2689,42 +2965,47 @@ pub fn agent_can_see_agent(state: &DaemonState, actor: &Actor, candidate_agent_i
             if canonical_agent_mission(state, candidate_agent_id) != Some(mission_id.as_str()) {
                 return false;
             }
-            match CanonicalRole::parse(role_key) {
-                Some(CanonicalRole::Lead | CanonicalRole::Fanout) => {
-                    is_same_or_descendant(state, agent_id, candidate_agent_id)
+            match viewer.role {
+                Some(_) if !viewer.has(BuiltInTool::SubtreeRead) => false,
+                Some(role) if is_direct_scope_role(role) => {
+                    is_direct_child(state, agent_id, candidate_agent_id)
                 }
-                Some(role) if role.has_tool(BuiltInTool::SubtreeRead) => true,
-                _ => false,
+                Some(_) => true,
+                None => false,
             }
         }
     }
 }
 
-pub fn agent_can_see_node(state: &DaemonState, actor: &Actor, node_id: &str) -> bool {
-    match agent_mission(actor) {
+pub fn agent_can_see_node(state: &DaemonState, viewer: &Viewer<'_>, node_id: &str) -> bool {
+    match agent_mission(viewer.actor) {
         None => true,
         Some(mission_id) => canonical_node_mission(state, node_id) == Some(mission_id),
     }
 }
 
-pub fn agent_can_see_thread(state: &DaemonState, actor: &Actor, thread_id: &str) -> bool {
-    match &actor.kind {
+pub fn agent_can_see_thread(state: &DaemonState, viewer: &Viewer<'_>, thread_id: &str) -> bool {
+    match &viewer.actor.kind {
         ActorKind::Owner | ActorKind::Device => true,
         ActorKind::Agent { .. } => canonical_thread_agent(state, thread_id)
-            .is_some_and(|owner| agent_can_see_agent(state, actor, owner)),
+            .is_some_and(|owner| agent_can_see_agent(state, viewer, owner)),
     }
 }
 
-pub fn agent_can_see_lease_holder(state: &DaemonState, actor: &Actor, holder_id: &str) -> bool {
-    match &actor.kind {
+pub fn agent_can_see_lease_holder(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    holder_id: &str,
+) -> bool {
+    match &viewer.actor.kind {
         ActorKind::Owner | ActorKind::Device => true,
         ActorKind::Agent {
             agent_id,
-            role_key,
             mission_id,
             ..
-        } => CanonicalRole::parse(role_key)
-            .filter(|role| role.has_tool(BuiltInTool::LeaseManage))
+        } => viewer
+            .role
+            .filter(|_| viewer.has(BuiltInTool::LeaseManage))
             .is_some_and(|role| {
                 holder_authorized_for_agent(state, role, agent_id, mission_id, holder_id)
             }),
@@ -2870,8 +3151,12 @@ pub(crate) fn artifact_readable_by_mission(
     artifact_linked_to_mission(state, mission_id, &artifact_id)
 }
 
-pub fn agent_can_see_artifact(state: &DaemonState, actor: &Actor, artifact: &v1::Artifact) -> bool {
-    match &actor.kind {
+pub fn agent_can_see_artifact(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    artifact: &v1::Artifact,
+) -> bool {
+    match &viewer.actor.kind {
         ActorKind::Owner | ActorKind::Device => true,
         ActorKind::Agent {
             agent_id,
@@ -2881,8 +3166,8 @@ pub fn agent_can_see_artifact(state: &DaemonState, actor: &Actor, artifact: &v1:
     }
 }
 
-pub fn agent_can_see_stage(state: &DaemonState, actor: &Actor, stage: &v1::Stage) -> bool {
-    let Some(mission_id) = agent_mission(actor) else {
+pub fn agent_can_see_stage(state: &DaemonState, viewer: &Viewer<'_>, stage: &v1::Stage) -> bool {
+    let Some(mission_id) = agent_mission(viewer.actor) else {
         return true;
     };
     let Some(owner) = stage.owner.as_ref() else {
@@ -2890,52 +3175,55 @@ pub fn agent_can_see_stage(state: &DaemonState, actor: &Actor, stage: &v1::Stage
     };
     match owner.kind.as_str() {
         "missions" => owner.id == mission_id,
-        "agents" => agent_can_see_agent(state, actor, &owner.id),
-        "plan_nodes" => agent_can_see_node(state, actor, &owner.id),
+        "agents" => agent_can_see_agent(state, viewer, &owner.id),
+        "plan_nodes" => agent_can_see_node(state, viewer, &owner.id),
         _ => false,
     }
 }
 
 pub fn agent_can_see_stage_check(
     state: &DaemonState,
-    actor: &Actor,
+    viewer: &Viewer<'_>,
     check: &v1::StageCheck,
 ) -> bool {
-    if agent_mission(actor).is_none() {
+    if agent_mission(viewer.actor).is_none() {
         return true;
     }
     state
         .get::<v1::Stage>(&check.stage_id)
-        .is_some_and(|stage| agent_can_see_stage(state, actor, stage))
+        .is_some_and(|stage| agent_can_see_stage(state, viewer, stage))
 }
 
-pub fn agent_can_see_pr(state: &DaemonState, actor: &Actor, pr: &v1::PullRequest) -> bool {
-    let Some(mission_id) = agent_mission(actor) else {
+pub fn agent_can_see_pr(state: &DaemonState, viewer: &Viewer<'_>, pr: &v1::PullRequest) -> bool {
+    let Some(mission_id) = agent_mission(viewer.actor) else {
         return true;
     };
     !pr.lane_id.is_empty() && canonical_node_mission(state, &pr.lane_id) == Some(mission_id)
 }
 
-pub fn agent_can_see_pr_id(state: &DaemonState, actor: &Actor, pr_id: &str) -> bool {
-    if agent_mission(actor).is_none() {
+pub fn agent_can_see_pr_id(state: &DaemonState, viewer: &Viewer<'_>, pr_id: &str) -> bool {
+    if agent_mission(viewer.actor).is_none() {
         return true;
     }
     state
         .get::<v1::PullRequest>(pr_id)
-        .is_some_and(|pr| agent_can_see_pr(state, actor, pr))
+        .is_some_and(|pr| agent_can_see_pr(state, viewer, pr))
 }
 
-pub fn agent_can_see_watcher(state: &DaemonState, actor: &Actor, watcher: &v1::Watcher) -> bool {
-    match &actor.kind {
+pub fn agent_can_see_watcher(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    watcher: &v1::Watcher,
+) -> bool {
+    match &viewer.actor.kind {
         ActorKind::Owner | ActorKind::Device => true,
         ActorKind::Agent {
             agent_id,
-            role_key,
             mission_id,
             ..
-        } => match CanonicalRole::parse(role_key) {
+        } => match viewer.role {
             Some(CanonicalRole::Watcher) => watcher.root_id == *agent_id,
-            Some(CanonicalRole::Root) => {
+            Some(_) if viewer.has(BuiltInTool::WatcherSet) => {
                 canonical_agent_mission(state, &watcher.root_id) == Some(mission_id.as_str())
             }
             _ => false,
@@ -2943,17 +3231,21 @@ pub fn agent_can_see_watcher(state: &DaemonState, actor: &Actor, watcher: &v1::W
     }
 }
 
-pub fn agent_can_see_watcher_run(state: &DaemonState, actor: &Actor, run: &v1::WatcherRun) -> bool {
-    if agent_mission(actor).is_none() {
+pub fn agent_can_see_watcher_run(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    run: &v1::WatcherRun,
+) -> bool {
+    if agent_mission(viewer.actor).is_none() {
         return true;
     }
     state
         .get::<v1::Watcher>(&run.watcher_id)
-        .is_some_and(|watcher| agent_can_see_watcher(state, actor, watcher))
+        .is_some_and(|watcher| agent_can_see_watcher(state, viewer, watcher))
 }
 
-pub fn agent_can_see_edge(state: &DaemonState, actor: &Actor, edge: &v1::Edge) -> bool {
-    let Some(mission_id) = agent_mission(actor) else {
+pub fn agent_can_see_edge(state: &DaemonState, viewer: &Viewer<'_>, edge: &v1::Edge) -> bool {
+    let Some(mission_id) = agent_mission(viewer.actor) else {
         return true;
     };
     let other_mission =
@@ -2961,36 +3253,35 @@ pub fn agent_can_see_edge(state: &DaemonState, actor: &Actor, edge: &v1::Edge) -
     if other_mission(&edge.dependent_id) || other_mission(&edge.prerequisite_id) {
         return false;
     }
-    agent_can_see_node(state, actor, &edge.dependent_id)
-        || agent_can_see_node(state, actor, &edge.prerequisite_id)
+    agent_can_see_node(state, viewer, &edge.dependent_id)
+        || agent_can_see_node(state, viewer, &edge.prerequisite_id)
 }
 
 pub fn agent_can_see_structural_change(
     state: &DaemonState,
-    actor: &Actor,
+    viewer: &Viewer<'_>,
     change: &v1::StructuralChange,
 ) -> bool {
-    let Some(mission_id) = agent_mission(actor) else {
+    let Some(mission_id) = agent_mission(viewer.actor) else {
         return true;
     };
     let Some(sub) = change.subject.as_ref() else {
         return false;
     };
     match sub.kind.as_str() {
-        "plan_nodes" => agent_can_see_node(state, actor, &sub.id),
+        "plan_nodes" => agent_can_see_node(state, viewer, &sub.id),
         "missions" => sub.id == mission_id,
-        "agents" => agent_can_see_agent(state, actor, &sub.id),
+        "agents" => agent_can_see_agent(state, viewer, &sub.id),
         _ => false,
     }
 }
 
-pub fn agent_can_see_search_hit(state: &DaemonState, actor: &Actor, hit: &v1::SearchHit) -> bool {
-    let ActorKind::Agent {
-        role_key,
-        mission_id,
-        ..
-    } = &actor.kind
-    else {
+pub fn agent_can_see_search_hit(
+    state: &DaemonState,
+    viewer: &Viewer<'_>,
+    hit: &v1::SearchHit,
+) -> bool {
+    let ActorKind::Agent { mission_id, .. } = &viewer.actor.kind else {
         return true;
     };
     let Some(r) = hit.r#ref.as_ref() else {
@@ -2998,40 +3289,40 @@ pub fn agent_can_see_search_hit(state: &DaemonState, actor: &Actor, hit: &v1::Se
     };
     match r.kind.as_str() {
         "missions" => r.id == *mission_id,
-        "agents" => agent_can_see_agent(state, actor, &r.id),
-        "plan_nodes" => agent_can_see_node(state, actor, &r.id),
+        "agents" => agent_can_see_agent(state, viewer, &r.id),
+        "plan_nodes" => agent_can_see_node(state, viewer, &r.id),
         "findings" => state
             .get::<v1::Finding>(&r.id)
-            .is_some_and(|f| agent_can_see_node(state, actor, &f.lane_id)),
+            .is_some_and(|f| agent_can_see_node(state, viewer, &f.lane_id)),
         "prs" => {
-            CanonicalRole::parse(role_key).is_some_and(|role| role.has_tool(BuiltInTool::PrManage))
+            viewer.has(BuiltInTool::PrManage)
                 && state
                     .get::<v1::PullRequest>(&r.id)
-                    .is_some_and(|pr| agent_can_see_pr(state, actor, pr))
+                    .is_some_and(|pr| agent_can_see_pr(state, viewer, pr))
         }
         "stages" => state
             .get::<v1::Stage>(&r.id)
-            .is_some_and(|st| agent_can_see_stage(state, actor, st)),
+            .is_some_and(|st| agent_can_see_stage(state, viewer, st)),
         _ => false,
     }
 }
 
-pub fn contract_in_mission(actor: &Actor, contract: &v1::Contract) -> bool {
-    match agent_mission(actor) {
+pub fn contract_in_mission(viewer: &Viewer<'_>, contract: &v1::Contract) -> bool {
+    match agent_mission(viewer.actor) {
         None => true,
         Some(mission_id) => contract.mission_id == mission_id,
     }
 }
 
-pub fn chunk_readable(state: &DaemonState, actor: &Actor, chunk: &v1::Chunk) -> bool {
-    if agent_mission(actor).is_none() {
+pub fn chunk_readable(state: &DaemonState, viewer: &Viewer<'_>, chunk: &v1::Chunk) -> bool {
+    if agent_mission(viewer.actor).is_none() {
         return true;
     }
     let id = ref_id(&chunk.r#ref);
     let source_id = id.split('/').next().unwrap_or(id.as_str());
     state
         .get::<v1::Artifact>(source_id)
-        .is_some_and(|artifact| agent_can_see_artifact(state, actor, artifact))
+        .is_some_and(|artifact| agent_can_see_artifact(state, viewer, artifact))
 }
 
 #[cfg(test)]
@@ -3039,36 +3330,928 @@ mod tests {
     use super::*;
 
     #[test]
-    fn canonical_role_tool_counts_match_spec() {
-        let expected = [
-            (CanonicalRole::Root, 20),
-            (CanonicalRole::Lead, 19),
-            (CanonicalRole::Implementer, 8),
-            (CanonicalRole::HighReasoningImplementer, 9),
-            (CanonicalRole::Fanout, 10),
-            (CanonicalRole::Researcher, 6),
-            (CanonicalRole::Reviewer, 9),
-            (CanonicalRole::SpecReviewer, 7),
-            (CanonicalRole::Tester, 9),
-            (CanonicalRole::Watcher, 7),
-        ];
-        for (role, count) in expected {
+    fn capability_allowed_intersects_role_and_allowlist() {
+        let allow = vec!["plan_read".to_owned()];
+        let lead = CanonicalRole::Lead;
+        assert!(capability_allowed(
+            lead,
+            Some(&allow),
+            BuiltInTool::PlanRead
+        ));
+        assert!(!capability_allowed(
+            lead,
+            Some(&allow),
+            BuiltInTool::PlanEdit
+        ));
+        let prefixed = vec!["akort.plan_read".to_owned()];
+        assert!(capability_allowed(
+            lead,
+            Some(&prefixed),
+            BuiltInTool::PlanRead
+        ));
+        for role in CanonicalRole::ALL {
+            for cap in BuiltInTool::ALL {
+                assert_eq!(capability_allowed(role, None, cap), role.has_tool(cap));
+            }
+        }
+    }
+
+    #[test]
+    fn capability_allowed_never_widens_beyond_role() {
+        let lacking = CanonicalRole::ALL
+            .into_iter()
+            .flat_map(|role| BuiltInTool::ALL.into_iter().map(move |cap| (role, cap)))
+            .find(|&(role, cap)| !role.has_tool(cap))
+            .expect("some role lacks some capability");
+        let allow = vec![lacking.1.name().to_owned()];
+        assert!(!capability_allowed(lacking.0, Some(&allow), lacking.1));
+    }
+
+    #[test]
+    fn role_allowlist_reads_config_row() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        assert_eq!(role_allowlist(&conn, "lead"), None);
+        let put = |key: &str, value: &str| {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                [key, value],
+            )
+            .unwrap();
+        };
+        put(
+            "role.config.lead",
+            r#"{"allowed_builtin_tools":["plan_read"]}"#,
+        );
+        put("role.config.tester", r#"{"label":"x"}"#);
+        put("role.config.bad", "not json");
+        assert_eq!(
+            role_allowlist(&conn, "lead"),
+            Some(vec!["plan_read".to_owned()])
+        );
+        assert_eq!(role_allowlist(&conn, "tester"), None);
+        assert_eq!(role_allowlist(&conn, "bad"), Some(Vec::new()));
+    }
+
+    #[test]
+    fn canonical_role_parse_covers_all_roles_and_aliases() {
+        for role in CanonicalRole::ALL {
+            assert_eq!(CanonicalRole::parse(role.as_str()), Some(role));
             assert_eq!(
-                role.allowed_tools().len(),
-                count,
-                "role {} tool count",
-                role.as_str()
+                role.allowed_tools(),
+                crate::mcp::catalog::role_capabilities(role)
             );
         }
-        assert_eq!(
-            CanonicalRole::parse("coordinator"),
-            Some(CanonicalRole::Root)
-        );
-        assert_eq!(
-            CanonicalRole::parse("worker"),
-            Some(CanonicalRole::Implementer)
-        );
+        for (alias, role) in [
+            ("coordinator", CanonicalRole::Root),
+            ("worker", CanonicalRole::Implementer),
+            ("mechanical", CanonicalRole::Implementer),
+            ("speccer", CanonicalRole::Researcher),
+        ] {
+            assert_eq!(CanonicalRole::parse(alias), Some(role), "{alias}");
+        }
         assert_eq!(CanonicalRole::parse("unknown"), None);
+        assert!(CanonicalRole::SubCoordinator.is_subtree_coordinator());
+        assert!(!CanonicalRole::SubCoordinator.is_leaf_worker());
+    }
+
+    #[test]
+    fn sub_coordinator_is_confined_to_its_own_subtree() {
+        let mut state = DaemonState::default();
+        for (id, parent) in [
+            ("root", None),
+            ("sub", Some("root")),
+            ("sub-lead", Some("sub")),
+            ("sibling-lead", Some("root")),
+        ] {
+            state.tables.agents.insert(
+                id.to_owned(),
+                v1::Agent {
+                    parent_id: parent.map(str::to_owned),
+                    ..Default::default()
+                },
+            );
+            state.internal.agents.insert(
+                id.to_owned(),
+                crate::state::AgentMeta {
+                    mission_id: "m1".to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        let role = CanonicalRole::SubCoordinator;
+        let read = |root_id: &str| {
+            authorize_agent_read(
+                &state,
+                role,
+                None,
+                "sub",
+                "m1",
+                &ReadScope::Subtree {
+                    root_id: root_id.to_owned(),
+                },
+            )
+        };
+        assert!(read("sub-lead").is_ok());
+        let denied = read("sibling-lead").unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        let actor = Actor {
+            kind: ActorKind::Agent {
+                token_id: "t".into(),
+                agent_id: "sub".into(),
+                role_key: "sub_coordinator".into(),
+                mission_id: "m1".into(),
+                owner_epoch: 0,
+                pin_generation: 0,
+            },
+            ..Actor::default()
+        };
+        assert!(agent_can_see_agent(
+            &state,
+            &Viewer::canonical(&actor),
+            "sub-lead"
+        ));
+        assert!(!agent_can_see_agent(
+            &state,
+            &Viewer::canonical(&actor),
+            "sibling-lead"
+        ));
+    }
+
+    const CHILD_KEYS: [&str; 16] = [
+        "custom_role",
+        "root",
+        "coordinator",
+        "sub_coordinator",
+        "lead",
+        "speccer",
+        "implementer",
+        "worker",
+        "mechanical",
+        "high_reasoning_implementer",
+        "fanout",
+        "researcher",
+        "reviewer",
+        "spec_reviewer",
+        "tester",
+        "watcher",
+    ];
+
+    fn spawn_tree(extra: &[(&str, &str, &str)]) -> DaemonState {
+        let mut state = DaemonState::default();
+        let base = [
+            ("root", "root", ""),
+            ("sub", "sub_coordinator", "root"),
+            ("lead", "lead", "sub"),
+            ("fanout", "fanout", "lead"),
+            ("implementer", "implementer", "lead"),
+            ("hri", "high_reasoning_implementer", "lead"),
+            ("other-lead", "lead", "root"),
+        ];
+        for &(id, role_key, parent) in base.iter().chain(extra) {
+            state.tables.agents.insert(
+                id.to_owned(),
+                v1::Agent {
+                    role_key: role_key.to_owned(),
+                    parent_id: (!parent.is_empty()).then(|| parent.to_owned()),
+                    ..Default::default()
+                },
+            );
+            state.internal.agents.insert(
+                id.to_owned(),
+                crate::state::AgentMeta {
+                    mission_id: "m1".to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        for (wave_id, parent) in [("w-fanout", "fanout"), ("w-lead", "lead")] {
+            state.tables.waves.insert(
+                wave_id.to_owned(),
+                v1::Wave {
+                    parent_id: parent.to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        state
+    }
+
+    fn authorize_spawn(
+        state: &DaemonState,
+        caller: (&str, CanonicalRole),
+        parent_id: &str,
+        child: &str,
+        action: Option<v1::SpawnAction>,
+        wave_id: Option<&str>,
+    ) -> Result<(), Status> {
+        authorize_agent_command(
+            None,
+            state,
+            caller.1,
+            caller.0,
+            "m1",
+            "",
+            &CommandAction::Spawn {
+                parent_id: parent_id.to_owned(),
+                child_role_key: child.to_owned(),
+                wave_id: wave_id.map(str::to_owned),
+                action: action.map(|a| a as i32),
+                task_ref: None,
+            },
+            &v1::Target::default(),
+        )
+    }
+
+    fn caller_id(role: CanonicalRole) -> &'static str {
+        match role {
+            CanonicalRole::Root => "root",
+            CanonicalRole::SubCoordinator => "sub",
+            CanonicalRole::Lead => "lead",
+            CanonicalRole::Fanout => "fanout",
+            CanonicalRole::Implementer => "implementer",
+            CanonicalRole::HighReasoningImplementer => "hri",
+            _ => "leaf",
+        }
+    }
+
+    #[test]
+    fn spawn_matrix_allows_exactly_the_doc07_pairs() {
+        use CanonicalRole as R;
+        use v1::SpawnAction as A;
+        let allowed: &[(R, A, &str)] = &[
+            (R::Root, A::SpawnCoordinator, "sub_coordinator"),
+            (R::Root, A::SpawnLead, "lead"),
+            (R::Root, A::Research, "researcher"),
+            (R::Root, A::Spec, "speccer"),
+            (R::Root, A::RequestSpecReview, "spec_reviewer"),
+            (R::SubCoordinator, A::SpawnLead, "lead"),
+            (R::SubCoordinator, A::Research, "researcher"),
+            (R::SubCoordinator, A::Spec, "speccer"),
+            (R::SubCoordinator, A::RequestSpecReview, "spec_reviewer"),
+            (R::Lead, A::Implement, "implementer"),
+            (R::Lead, A::Implement, "high_reasoning_implementer"),
+            (R::Lead, A::Fanout, "fanout"),
+            (R::Lead, A::Fanout, "mechanical"),
+            (R::Lead, A::Research, "researcher"),
+            (R::Lead, A::Spec, "speccer"),
+            (R::Lead, A::RequestSpecReview, "spec_reviewer"),
+            (R::Lead, A::RequestReview, "reviewer"),
+            (R::Lead, A::RunTests, "tester"),
+            (R::Implementer, A::RunTests, "tester"),
+            (R::HighReasoningImplementer, A::RunTests, "tester"),
+            (R::Fanout, A::Fanout, "mechanical"),
+            (R::Root, A::DelegateCustom, "custom_role"),
+            (R::SubCoordinator, A::DelegateCustom, "custom_role"),
+            (R::Lead, A::DelegateCustom, "custom_role"),
+        ];
+        let state = spawn_tree(&[("leaf", "researcher", "lead")]);
+        let mut seen = 0;
+        for caller in CanonicalRole::ALL {
+            for raw in 0..=10 {
+                let action = A::try_from(raw).expect("spawn action");
+                for child in CHILD_KEYS {
+                    let expected = allowed.contains(&(caller, action, child));
+                    seen += usize::from(expected);
+                    if action != A::DelegateCustom {
+                        assert_eq!(
+                            spawn_children(caller, action).contains(&child),
+                            expected,
+                            "matrix {caller:?} {action:?} {child}"
+                        );
+                    }
+                    let canonical_via_custom = action == A::DelegateCustom
+                        && matches!(caller, R::Root | R::SubCoordinator | R::Lead)
+                        && CanonicalRole::parse(child).is_some();
+                    let id = caller_id(caller);
+                    let wave = (caller == R::Fanout).then_some("w-fanout");
+                    let result =
+                        authorize_spawn(&state, (id, caller), id, child, Some(action), wave);
+                    match result {
+                        Ok(()) => assert!(expected, "allowed {caller:?} {action:?} {child}"),
+                        Err(status) => {
+                            assert!(
+                                !expected,
+                                "denied {caller:?} {action:?} {child}: {status:?}"
+                            );
+                            let code = if canonical_via_custom {
+                                tonic::Code::InvalidArgument
+                            } else {
+                                tonic::Code::PermissionDenied
+                            };
+                            assert_eq!(status.code(), code, "{caller:?} {action:?} {child}");
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen, allowed.len());
+    }
+
+    #[test]
+    fn spawn_requires_a_typed_action() {
+        let state = spawn_tree(&[]);
+        let root = ("root", CanonicalRole::Root);
+        for action in [None, Some(v1::SpawnAction::Unspecified)] {
+            let denied = authorize_spawn(&state, root, "root", "lead", action, None).unwrap_err();
+            assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        }
+        assert!(
+            authorize_spawn(
+                &state,
+                root,
+                "root",
+                "lead",
+                Some(v1::SpawnAction::SpawnLead),
+                None
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn spawn_enforces_subtree_and_zero_nesting() {
+        use CanonicalRole as R;
+        use v1::SpawnAction as A;
+        let state = spawn_tree(&[("tester", "tester", "implementer")]);
+        let denied =
+            |caller: (&str, R), parent: &str, child: &str, action: A, wave: Option<&str>| {
+                let status = authorize_spawn(&state, caller, parent, child, Some(action), wave)
+                    .expect_err(&format!("{caller:?} -> {parent}/{child}"));
+                assert_eq!(status.code(), tonic::Code::PermissionDenied);
+            };
+        let root = ("root", R::Root);
+        let lead = ("lead", R::Lead);
+        denied(root, "sub", "sub_coordinator", A::SpawnCoordinator, None);
+        denied(root, "lead", "lead", A::SpawnLead, None);
+        denied(root, "fanout", "lead", A::SpawnLead, None);
+        denied(
+            ("sub", R::SubCoordinator),
+            "lead",
+            "lead",
+            A::SpawnLead,
+            None,
+        );
+        denied(
+            ("sub", R::SubCoordinator),
+            "other-lead",
+            "researcher",
+            A::Research,
+            None,
+        );
+        denied(lead, "fanout", "fanout", A::Fanout, None);
+        denied(lead, "implementer", "implementer", A::Implement, None);
+        denied(lead, "other-lead", "implementer", A::Implement, None);
+        denied(
+            ("implementer", R::Implementer),
+            "lead",
+            "tester",
+            A::RunTests,
+            None,
+        );
+        denied(
+            ("implementer", R::Implementer),
+            "hri",
+            "tester",
+            A::RunTests,
+            None,
+        );
+        denied(("tester", R::Tester), "tester", "tester", A::RunTests, None);
+        denied(
+            ("fanout", R::Fanout),
+            "fanout",
+            "mechanical",
+            A::Fanout,
+            None,
+        );
+        denied(
+            ("fanout", R::Fanout),
+            "fanout",
+            "mechanical",
+            A::Fanout,
+            Some("w-lead"),
+        );
+        denied(
+            ("fanout", R::Fanout),
+            "lead",
+            "mechanical",
+            A::Fanout,
+            Some("w-fanout"),
+        );
+
+        let allowed = |caller: (&str, R), parent: &str, child: &str, action: A| {
+            authorize_spawn(&state, caller, parent, child, Some(action), None)
+                .unwrap_or_else(|status| panic!("{caller:?} -> {parent}/{child}: {status:?}"));
+        };
+        allowed(root, "sub", "lead", A::SpawnLead);
+        allowed(root, "lead", "researcher", A::Research);
+        allowed(lead, "fanout", "mechanical", A::Fanout);
+        allowed(lead, "implementer", "tester", A::RunTests);
+        allowed(
+            ("hri", R::HighReasoningImplementer),
+            "hri",
+            "tester",
+            A::RunTests,
+        );
+        allowed(
+            ("sub", R::SubCoordinator),
+            "lead",
+            "custom_role",
+            A::DelegateCustom,
+        );
+        denied(lead, "other-lead", "custom_role", A::DelegateCustom, None);
+        denied(root, "implementer", "custom_role", A::DelegateCustom, None);
+        denied(
+            ("fanout", R::Fanout),
+            "fanout",
+            "custom_role",
+            A::DelegateCustom,
+            Some("w-fanout"),
+        );
+    }
+
+    fn agent_command(
+        state: &DaemonState,
+        sql: Option<&rusqlite::Connection>,
+        caller: (&str, CanonicalRole),
+        action: &CommandAction,
+        target: &v1::Target,
+    ) -> Result<(), Status> {
+        authorize_agent_command(sql, state, caller.1, caller.0, "m1", "", action, target)
+    }
+
+    fn agent_actor(agent_id: &str, role_key: &str) -> Actor {
+        Actor {
+            kind: ActorKind::Agent {
+                token_id: "t".into(),
+                agent_id: agent_id.into(),
+                role_key: role_key.into(),
+                mission_id: "m1".into(),
+                owner_epoch: 0,
+                pin_generation: 0,
+            },
+            ..Actor::default()
+        }
+    }
+
+    #[test]
+    fn footnote2_roles_reach_only_direct_children() {
+        let state = spawn_tree(&[("grand", "tester", "implementer")]);
+        for (caller, role, role_key, child, grandchild) in [
+            ("lead", CanonicalRole::Lead, "lead", "implementer", "grand"),
+            (
+                "sub",
+                CanonicalRole::SubCoordinator,
+                "sub_coordinator",
+                "lead",
+                "implementer",
+            ),
+        ] {
+            let control = |id: &str| {
+                let target = v1::Target {
+                    entity_id: Some(id.to_owned()),
+                    ..Default::default()
+                };
+                agent_command(
+                    &state,
+                    None,
+                    (caller, role),
+                    &CommandAction::AgentControl {
+                        queue_item_id: None,
+                        allow_thread_fallback: false,
+                    },
+                    &target,
+                )
+            };
+            let stop = |id: &str| {
+                agent_command(
+                    &state,
+                    None,
+                    (caller, role),
+                    &CommandAction::StopSubtree {
+                        scope_ref: Some(v1::Ref {
+                            id: id.to_owned(),
+                            kind: "agents".to_owned(),
+                            ..Default::default()
+                        }),
+                    },
+                    &v1::Target::default(),
+                )
+            };
+            let read =
+                |scope: ReadScope| authorize_agent_read(&state, role, None, caller, "m1", &scope);
+            let subtree = |id: &str| ReadScope::Subtree {
+                root_id: id.to_owned(),
+            };
+            let scoped = |id: &str| ReadScope::AgentScoped {
+                target_agent_id: Some(id.to_owned()),
+            };
+            assert!(control(child).is_ok(), "{caller} control child");
+            assert!(stop(child).is_ok(), "{caller} stop child");
+            assert!(read(subtree(child)).is_ok(), "{caller} read child");
+            assert!(read(subtree(caller)).is_ok(), "{caller} read self");
+            assert!(read(scoped(child)).is_ok(), "{caller} scoped child");
+            for denied in [
+                control(grandchild),
+                stop(grandchild),
+                control(caller),
+                read(subtree(grandchild)),
+                read(scoped(grandchild)),
+                read(ReadScope::Ancestors {
+                    agent_id: grandchild.to_owned(),
+                }),
+            ] {
+                assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
+            }
+            let actor = agent_actor(caller, role_key);
+            assert!(agent_can_see_agent(
+                &state,
+                &Viewer::canonical(&actor),
+                child
+            ));
+            assert!(!agent_can_see_agent(
+                &state,
+                &Viewer::canonical(&actor),
+                grandchild
+            ));
+        }
+        let root = agent_actor("root", "root");
+        assert!(agent_can_see_agent(
+            &state,
+            &Viewer::canonical(&root),
+            "grand"
+        ));
+        assert!(
+            agent_command(
+                &state,
+                None,
+                ("root", CanonicalRole::Root),
+                &CommandAction::AgentControl {
+                    queue_item_id: None,
+                    allow_thread_fallback: false,
+                },
+                &v1::Target {
+                    entity_id: Some("grand".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn tester_placement_excludes_fanout_branches() {
+        use CanonicalRole as R;
+        use v1::SpawnAction as A;
+        let state = spawn_tree(&[("mech", "mechanical", "fanout")]);
+        let run = |caller: (&str, R), parent: &str, child: &str, action: A| {
+            authorize_spawn(&state, caller, parent, child, Some(action), None)
+        };
+        let mech = ("mech", R::Implementer);
+        let lead = ("lead", R::Lead);
+        for denied in [
+            run(mech, "mech", "tester", A::RunTests),
+            run(lead, "mech", "tester", A::RunTests),
+            run(lead, "fanout", "tester", A::RunTests),
+            run(lead, "fanout", "implementer", A::Implement),
+            run(lead, "fanout", "researcher", A::Research),
+        ] {
+            assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
+        }
+        assert!(
+            run(
+                ("implementer", R::Implementer),
+                "implementer",
+                "tester",
+                A::RunTests
+            )
+            .is_ok()
+        );
+        assert!(run(lead, "implementer", "tester", A::RunTests).is_ok());
+        assert!(run(lead, "fanout", "mechanical", A::Fanout).is_ok());
+    }
+
+    #[test]
+    fn review_submit_is_bound_to_lane_and_head_sha() {
+        let mut state = spawn_tree(&[
+            ("rev", "reviewer", "lead"),
+            ("spec-rev", "spec_reviewer", "lead"),
+            ("unbound", "reviewer", "lead"),
+        ]);
+        for node in ["lane-a", "lane-b", "plan-1"] {
+            state.tables.plan_nodes.insert(
+                node.to_owned(),
+                v1::PlanNode {
+                    id: node.to_owned(),
+                    ..Default::default()
+                },
+            );
+            state.internal.nodes.insert(
+                node.to_owned(),
+                crate::state::NodeMeta {
+                    mission_id: "m1".to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        let bind = |state: &mut DaemonState, id: &str, binding: crate::state::ReviewBinding| {
+            state.internal.agents.get_mut(id).unwrap().review_binding = Some(binding);
+        };
+        bind(
+            &mut state,
+            "rev",
+            crate::state::ReviewBinding {
+                lane_id: "lane-a".to_owned(),
+                head_sha: "sha-a".to_owned(),
+                review_slot_id: "slot-a".to_owned(),
+                round: 2,
+                ..Default::default()
+            },
+        );
+        bind(
+            &mut state,
+            "spec-rev",
+            crate::state::ReviewBinding {
+                plan_id: "plan-1".to_owned(),
+                review_slot_id: "slot-spec".to_owned(),
+                round: 1,
+                ..Default::default()
+            },
+        );
+        let submit = |caller: (&str, CanonicalRole), node: &str, sha: &str, slot: &str, round| {
+            agent_command(
+                &state,
+                None,
+                caller,
+                &CommandAction::ReviewSubmit {
+                    reviewed_sha: sha.to_owned(),
+                    review_slot_id: slot.to_owned(),
+                    review_round: round,
+                    verdict: Some(v1::ReviewVerdict::default()),
+                },
+                &v1::Target {
+                    node_id: Some(node.to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        let rev = ("rev", CanonicalRole::Reviewer);
+        let spec = ("spec-rev", CanonicalRole::SpecReviewer);
+        assert!(submit(rev, "lane-a", "sha-a", "slot-a", 2).is_ok());
+        assert!(submit(spec, "plan-1", "any", "slot-spec", 1).is_ok());
+        for denied in [
+            submit(rev, "lane-a", "sha-a", "slot-a", 1),
+            submit(rev, "lane-a", "sha-a", "slot-a", 3),
+            submit(rev, "lane-b", "sha-a", "slot-a", 2),
+            submit(rev, "lane-a", "sha-other", "slot-a", 2),
+            submit(rev, "lane-a", "sha-a", "slot-fresh", 2),
+            submit(rev, "lane-a", "sha-a", "", 2),
+            submit(spec, "plan-1", "any", "slot-fresh", 1),
+            submit(spec, "lane-a", "any", "slot-spec", 1),
+            submit(
+                ("unbound", CanonicalRole::Reviewer),
+                "lane-a",
+                "sha-a",
+                "slot-a",
+                1,
+            ),
+        ] {
+            assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
+        }
+    }
+
+    #[test]
+    fn update_role_allowlist_narrows_command_and_read_gates() {
+        let mut state = spawn_tree(&[]);
+        state.tables.plan_nodes.insert(
+            "lane".to_owned(),
+            v1::PlanNode {
+                id: "lane".to_owned(),
+                owner: "implementer".to_owned(),
+                ..Default::default()
+            },
+        );
+        state.internal.nodes.insert(
+            "lane".to_owned(),
+            crate::state::NodeMeta {
+                mission_id: "m1".to_owned(),
+                ..Default::default()
+            },
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let lead = ("lead", CanonicalRole::Lead);
+        let edit = |sql| {
+            agent_command(
+                &state,
+                sql,
+                lead,
+                &CommandAction::PlanEdit { patch_ref: None },
+                &v1::Target {
+                    node_id: Some("lane".to_owned()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(edit(Some(&conn)).is_ok());
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('role.config.lead', ?1)",
+            [r#"{"allowed_builtin_tools":["plan_read"]}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            edit(Some(&conn)).unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        let allow = agent_allowlist(Some(&conn), &state, "lead");
+        let read = |scope: &ReadScope| {
+            authorize_agent_read(
+                &state,
+                CanonicalRole::Lead,
+                allow.as_deref(),
+                "lead",
+                "m1",
+                scope,
+            )
+        };
+        assert!(
+            read(&ReadScope::Plan {
+                mission_id: None,
+                node_id: Some("lane".to_owned()),
+            })
+            .is_ok()
+        );
+        assert!(
+            read(&ReadScope::Subtree {
+                root_id: "implementer".to_owned(),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn update_role_allowlist_narrows_pr_watcher_and_row_visibility() {
+        let state = spawn_tree(&[]);
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let denial = |caller: (&str, CanonicalRole), action: &CommandAction| {
+            agent_command(&state, Some(&conn), caller, action, &v1::Target::default())
+                .unwrap_err()
+                .message()
+                .to_owned()
+        };
+        let pr = CommandAction::PrMutate {
+            pr_id: Some("missing".to_owned()),
+            thread_id: None,
+        };
+        let watcher_set = CommandAction::SetWatcher {
+            rule_ref: None,
+            action: None,
+        };
+        let lead = ("lead", CanonicalRole::Lead);
+        let root = ("root", CanonicalRole::Root);
+        assert!(!denial(lead, &pr).contains("restricted to root or lead"));
+        assert!(!denial(root, &watcher_set).contains("requires root or owner"));
+        for key in ["lead", "root"] {
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+                [
+                    format!("role.config.{key}"),
+                    r#"{"allowed_builtin_tools":["plan_read"]}"#.to_owned(),
+                ],
+            )
+            .unwrap();
+        }
+        assert!(denial(lead, &pr).contains("restricted to root or lead"));
+        assert!(denial(root, &watcher_set).contains("requires root or owner"));
+
+        let narrowed = || Some(vec!["plan_read".to_owned()]);
+        let lead_actor = agent_actor("lead", "lead");
+        let root_actor = agent_actor("root", "root");
+        let watcher = v1::Watcher {
+            root_id: "root".to_owned(),
+            ..Default::default()
+        };
+        let full_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), None);
+        let narrow_lead = Viewer::new(&lead_actor, Some(CanonicalRole::Lead), narrowed());
+        assert!(agent_can_see_agent(&state, &full_lead, "implementer"));
+        assert!(!agent_can_see_agent(&state, &narrow_lead, "implementer"));
+        assert!(agent_can_see_agent(&state, &narrow_lead, "lead"));
+        let full_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), None);
+        let narrow_root = Viewer::new(&root_actor, Some(CanonicalRole::Root), narrowed());
+        assert!(agent_can_see_watcher(&state, &full_root, &watcher));
+        assert!(!agent_can_see_watcher(&state, &narrow_root, &watcher));
+        assert!(!agent_can_see_thread(
+            &state,
+            &narrow_root,
+            "no-such-thread"
+        ));
+    }
+
+    #[test]
+    fn wave_members_follow_wave_manage_and_wave_scope_not_subtree_read() {
+        let mut state = spawn_tree(&[]);
+        state.tables.waves.insert(
+            "w-foreign".to_owned(),
+            v1::Wave {
+                parent_id: "other-lead".to_owned(),
+                ..Default::default()
+            },
+        );
+        let lead_actor = agent_actor("lead", "lead");
+        let allow = |caps: &[&str]| Some(caps.iter().map(|c| (*c).to_owned()).collect::<Vec<_>>());
+        let viewer =
+            |caps: Option<Vec<String>>| Viewer::new(&lead_actor, Some(CanonicalRole::Lead), caps);
+        let narrowed = viewer(allow(&["wave_manage"]));
+        assert!(!narrowed.has(BuiltInTool::SubtreeRead));
+        for own in ["w-lead", "w-fanout"] {
+            assert!(agent_can_see_wave_member(&state, &narrowed, own), "{own}");
+            let scope = ReadScope::Waves {
+                parent_id: None,
+                wave_id: Some(own.to_owned()),
+            };
+            authorize_agent_read(
+                &state,
+                CanonicalRole::Lead,
+                narrowed.allow.as_deref(),
+                "lead",
+                "m1",
+                &scope,
+            )
+            .unwrap();
+        }
+        assert!(!agent_can_see_wave_member(&state, &narrowed, "w-foreign"));
+        assert!(!agent_can_see_wave_member(&state, &narrowed, "w-missing"));
+        let foreign = ReadScope::Waves {
+            parent_id: None,
+            wave_id: Some("w-foreign".to_owned()),
+        };
+        assert!(
+            authorize_agent_read(
+                &state,
+                CanonicalRole::Lead,
+                narrowed.allow.as_deref(),
+                "lead",
+                "m1",
+                &foreign
+            )
+            .is_err()
+        );
+        let no_wave_manage = viewer(allow(&["subtree_read"]));
+        assert!(!agent_can_see_wave_member(
+            &state,
+            &no_wave_manage,
+            "w-lead"
+        ));
+        assert!(agent_can_see_wave_member(&state, &viewer(None), "w-lead"));
+    }
+
+    #[test]
+    fn token_without_live_pin_is_denied() {
+        let mut state = spawn_tree(&[]);
+        state.tables.agents.get_mut("lead").unwrap().r#ref = Some(v1::Ref {
+            id: "lead".to_owned(),
+            ..Default::default()
+        });
+        state
+            .internal
+            .missions
+            .insert("m1".to_owned(), crate::state::MissionMeta::default());
+        let denied = verify_agent_state_fences(
+            &state,
+            "lead",
+            "lead",
+            Some(CanonicalRole::Lead),
+            "m1",
+            0,
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+        assert!(denied.message().contains("no live pin"));
+        state.tables.pins.insert(
+            "lead".to_owned(),
+            v1::Pin {
+                agent_id: "lead".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert!(
+            verify_agent_state_fences(
+                &state,
+                "lead",
+                "lead",
+                Some(CanonicalRole::Lead),
+                "m1",
+                0,
+                0
+            )
+            .is_ok()
+        );
     }
 
     #[test]

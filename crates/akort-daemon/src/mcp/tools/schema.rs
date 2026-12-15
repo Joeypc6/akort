@@ -1,0 +1,604 @@
+//! `tools/list` projection: one compact, byte-stable JSON schema per `McpTool`, narrowed by `Access`.
+
+use super::*;
+use crate::mcp::catalog::{Access, DELEGATE_CUSTOM_TOOL_NAME, McpTool, SLICE_CAP_MAX_FILES};
+
+pub(super) fn ref_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["id"],
+        "properties": {
+            "kind": { "type": "string" },
+            "id": { "type": "string" }
+        }
+    })
+}
+
+fn string() -> Value {
+    json!({ "type": "string" })
+}
+
+fn integer() -> Value {
+    json!({ "type": "integer" })
+}
+
+fn strings() -> Value {
+    json!({ "type": "array", "items": { "type": "string" } })
+}
+
+fn choice(values: &[&str]) -> Value {
+    json!({ "type": "string", "enum": values })
+}
+
+fn object(required: &[&str], properties: Value) -> Value {
+    json!({ "type": "object", "required": required, "properties": properties })
+}
+
+fn merge(base: Value, extra: Value) -> Value {
+    let (Value::Object(mut base), Value::Object(extra)) = (base, extra) else {
+        unreachable!("schema fragments are objects");
+    };
+    base.extend(extra);
+    Value::Object(base)
+}
+
+const PLAN_READ: &[&str] = &[
+    "list_nodes",
+    "list_edges",
+    "list_findings",
+    "get_lane_gate",
+    "list_file_locks",
+    "list_milestones",
+    "lane_inspect",
+];
+const PLAN_SUBTREE: &[&str] = &[
+    "list_nodes",
+    "list_edges",
+    "list_findings",
+    "get_lane_gate",
+    "list_file_locks",
+    "list_milestones",
+    "lane_inspect",
+    "edit_node",
+    "run_ready",
+];
+const PLAN_FULL: &[&str] = &[
+    "list_nodes",
+    "list_edges",
+    "list_findings",
+    "get_lane_gate",
+    "list_file_locks",
+    "list_milestones",
+    "lane_inspect",
+    "edit_node",
+    "run_ready",
+    "review_delta",
+    "compact_plan",
+];
+const SCOPE_READ: &[&str] = &["get", "check_criteria"];
+const SCOPE_WRITE: &[&str] = &["get", "update", "check_criteria"];
+const DOCS_READ: &[&str] = &["index", "for_files", "search", "read"];
+const DOCS_FULL: &[&str] = &[
+    "index",
+    "for_files",
+    "search",
+    "read",
+    "upsert",
+    "mark_verified",
+    "list_stale",
+];
+const WAVE: &[&str] = &["open", "seal", "list_members", "list"];
+const AGENT_DESCENDANTS: &[&str] = &[
+    "send",
+    "queue",
+    "steer",
+    "resume",
+    "restart",
+    "stop",
+    "stop_subtree",
+    "pause_tree",
+    "resume_tree",
+];
+const AGENT_FULL: &[&str] = &[
+    "send",
+    "queue",
+    "steer",
+    "resume",
+    "restart",
+    "stop",
+    "stop_subtree",
+    "stop_all",
+    "pause_tree",
+    "resume_tree",
+];
+const SUBTREE: &[&str] = &["subtree", "ancestors"];
+const WATCHER: &[&str] = &["enable", "disable", "remove"];
+const FILE_GRANT: &[&str] = &["grant", "release"];
+const CONTRACT_READ: &[&str] = &["list"];
+const CONTRACT_FULL: &[&str] = &["list", "publish"];
+const LEASE: &[&str] = &["acquire", "release", "cancel_wait", "list"];
+const VERIFY_READ: &[&str] = &["get_attestation"];
+const VERIFY_FULL: &[&str] = &["verify", "get_attestation"];
+const FINDING_UPDATE: &[&str] = &["update"];
+const FINDING_FULL: &[&str] = &["triage", "update"];
+const LANE_COMPLETE: &[&str] = &["mark_done", "land_lane", "retry_landing"];
+const PR_READ: &[&str] = &["list_prs", "list_checks", "list_threads"];
+const PR_FULL: &[&str] = &[
+    "list_prs",
+    "list_checks",
+    "list_threads",
+    "reply",
+    "resolve_thread",
+];
+
+/// Every `action` value the tool accepts for any role; `None` when the tool has no `action` argument.
+pub(super) fn action_universe(tool: McpTool) -> Option<&'static [&'static str]> {
+    use McpTool as M;
+    match tool {
+        M::PlanManage => Some(PLAN_FULL),
+        M::ScopeManage => Some(SCOPE_WRITE),
+        M::Docs => Some(DOCS_FULL),
+        M::WaveManage => Some(WAVE),
+        M::AgentControl => Some(AGENT_FULL),
+        M::SubtreeRead => Some(SUBTREE),
+        M::WatcherSet => Some(WATCHER),
+        M::FileGrant => Some(FILE_GRANT),
+        M::ContractManage => Some(CONTRACT_FULL),
+        M::LeaseManage => Some(LEASE),
+        M::LaneVerify => Some(VERIFY_FULL),
+        M::FindingManage => Some(FINDING_FULL),
+        M::LaneComplete => Some(LANE_COMPLETE),
+        M::PrManage => Some(PR_FULL),
+        M::TodoUpdate => Some(TODO_ACTIONS),
+        _ => None,
+    }
+}
+
+const TODO_ACTIONS: &[&str] = &["start", "complete", "block", "unblock", "cancel", "reopen"];
+
+/// The `action` values `access` exposes on `tool`; the single source for `tools/list` and `tools/call`.
+pub(super) fn allowed_actions(tool: McpTool, access: Access) -> Option<&'static [&'static str]> {
+    use McpTool as M;
+    let readonly = matches!(access, Access::ReadOnly | Access::ReadOnlyGrantable);
+    Some(match tool {
+        M::PlanManage => match access {
+            Access::Full => PLAN_FULL,
+            Access::Subtree => PLAN_SUBTREE,
+            _ => PLAN_READ,
+        },
+        M::ScopeManage if readonly => SCOPE_READ,
+        M::ScopeManage => SCOPE_WRITE,
+        M::Docs if readonly => DOCS_READ,
+        M::Docs => DOCS_FULL,
+        M::AgentControl if access == Access::DirectDescendants => AGENT_DESCENDANTS,
+        M::ContractManage if access == Access::ReadOnly => CONTRACT_READ,
+        M::LaneVerify if access == Access::ReadOnly => VERIFY_READ,
+        M::FindingManage if access == Access::UpdateOnly => FINDING_UPDATE,
+        M::PrManage if access == Access::ReadOnly => PR_READ,
+        _ => return action_universe(tool),
+    })
+}
+
+fn writes(access: Access) -> bool {
+    !matches!(access, Access::ReadOnly | Access::ReadOnlyGrantable)
+}
+
+fn with_action(tool: McpTool, access: Access, mut schema: Value) -> Value {
+    let actions = allowed_actions(tool, access).expect("tool has an action argument");
+    schema["properties"]["action"] = choice(actions);
+    schema
+}
+
+fn plan_manage(access: Access) -> Value {
+    let mut properties = json!({
+        "mission_id": string(),
+        "node_id": string(),
+        "repo_id": string()
+    });
+    if matches!(access, Access::Subtree | Access::Full) {
+        properties = merge(
+            properties,
+            json!({
+                "expected_revision": integer(),
+                "patch_ref": ref_schema(),
+                "selection_ref": ref_schema()
+            }),
+        );
+    }
+    if access == Access::Full {
+        properties = merge(
+            properties,
+            json!({
+                "structural_revision": integer(),
+                "review_generation": integer(),
+                "decision": choice(&["approve", "reject"]),
+                "milestone_id": string(),
+                "selection": {
+                    "type": "array",
+                    "items": object(
+                        &["node_id", "expected_revision"],
+                        json!({ "node_id": string(), "expected_revision": integer() })
+                    )
+                }
+            }),
+        );
+    }
+    object(&["action"], properties)
+}
+
+fn scope_manage(access: Access) -> Value {
+    let mut properties = json!({ "mission_id": string() });
+    if writes(access) {
+        properties = merge(
+            properties,
+            json!({
+                "expected_revision": integer(),
+                "objective": string(),
+                "in_scope": strings(),
+                "non_goals": strings(),
+                "locked_decisions": strings(),
+                "invariants": strings(),
+                "wave_entry": string(),
+                "acceptance_criteria": {
+                    "type": "array",
+                    "items": object(
+                        &["id"],
+                        json!({
+                            "id": string(),
+                            "description": string(),
+                            "status": choice(&["open", "verified", "waived"]),
+                            "evidence_ref": ref_schema()
+                        })
+                    )
+                }
+            }),
+        );
+    }
+    object(&["action"], properties)
+}
+
+fn docs(access: Access) -> Value {
+    let mut properties = json!({
+        "kind": string(),
+        "domain": string(),
+        "stale_only": { "type": "boolean" },
+        "paths": strings(),
+        "query": string(),
+        "limit": integer(),
+        "id": string(),
+        "section": string()
+    });
+    if access == Access::Full {
+        properties = merge(
+            properties,
+            json!({
+                "title": string(),
+                "summary": string(),
+                "body": string(),
+                "owns_paths": strings(),
+                "tags": strings(),
+                "head_sha": string()
+            }),
+        );
+    }
+    object(&["action"], properties)
+}
+
+fn contract_manage(access: Access) -> Value {
+    let mut properties = json!({ "mission_id": string(), "name": string() });
+    if access != Access::ReadOnly {
+        properties = merge(
+            properties,
+            json!({
+                "node_id": string(),
+                "expected_version": integer(),
+                "signature_ref": ref_schema(),
+                "expected_revision": integer()
+            }),
+        );
+    }
+    object(&["action"], properties)
+}
+
+fn lane_verify(access: Access) -> Value {
+    let mut properties = json!({ "node_id": string() });
+    if access != Access::ReadOnly {
+        properties = merge(
+            properties,
+            json!({ "baseline_ref": ref_schema(), "head_sha": string() }),
+        );
+    }
+    object(&["action", "node_id"], properties)
+}
+
+fn finding_manage(access: Access) -> Value {
+    let mut properties = json!({
+        "finding_id": string(),
+        "expected_revision": integer(),
+        "state": choice(&["open", "assigned", "resolved", "deferred"]),
+        "node_id": string(),
+        "evidence_ref": ref_schema()
+    });
+    if access != Access::UpdateOnly {
+        properties = merge(
+            properties,
+            json!({
+                "disposition": choice(&["fix_now", "bound_lane", "deferred", "hotfix_spawned"]),
+                "assignee": string(),
+                "reason": string(),
+                "revisit_when": string(),
+                "prerequisite": ref_schema()
+            }),
+        );
+    }
+    object(&["action", "finding_id", "expected_revision"], properties)
+}
+
+fn review_submit() -> Value {
+    let item = |severity_key: &str, severities: Value| {
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": [severity_key, "summary", "affected_node_id"],
+                "additionalProperties": false,
+                "properties": {
+                    severity_key: severities,
+                    "summary": string(),
+                    "affected_node_id": string(),
+                    "evidence_ref": ref_schema()
+                }
+            }
+        })
+    };
+    json!({
+        "type": "object",
+        "required": ["node_id", "expected_revision", "reviewed_sha", "review_slot_id", "review_generation", "review_round", "verdict"],
+        "additionalProperties": false,
+        "properties": {
+            "node_id": string(),
+            "expected_revision": integer(),
+            "reviewed_sha": string(),
+            "review_slot_id": string(),
+            "review_generation": integer(),
+            "review_round": integer(),
+            "verdict": choice(&["approve", "request_changes", "reject"]),
+            "blocking_findings": item("severity", choice(&["p0", "p1", "p2"])),
+            "follow_ups": item("kind", choice(&["correctness_edge", "test_gap", "invariant", "cleanup"])),
+            "batch_ref": ref_schema()
+        }
+    })
+}
+
+fn input_schema(tool: McpTool, access: Access) -> Value {
+    use McpTool as M;
+    let schema = match tool {
+        M::StageUpdate => object(
+            &["check_id"],
+            json!({
+                "check_id": string(),
+                "evidence_ref": ref_schema(),
+                "waive_reason": string(),
+                "expected_revision": integer()
+            }),
+        ),
+        M::TodoUpdate => object(
+            &["todo_id", "action", "expected_revision"],
+            json!({
+                "todo_id": string(),
+                "expected_revision": integer(),
+                "reason": string(),
+                "unblock_when": string()
+            }),
+        ),
+        M::AskParent => object(&[], json!({ "context_ref": ref_schema() })),
+        M::Escalate => object(
+            &["request_id"],
+            json!({ "request_id": string(), "entity_id": string() }),
+        ),
+        M::SpawnCoordinator => object(
+            &["task", "systems"],
+            json!({
+                "task": string(),
+                "systems": { "type": "array", "minItems": 3, "items": { "type": "string" } }
+            }),
+        ),
+        M::SpawnLead => object(&["task"], json!({ "task": string() })),
+        M::Implement => object(
+            &["owned_files", "task"],
+            json!({
+                "owned_files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": SLICE_CAP_MAX_FILES,
+                    "items": { "type": "string" }
+                },
+                "task": string(),
+                "hard": { "type": "boolean" }
+            }),
+        ),
+        M::Fanout => object(
+            &["recipe", "instances"],
+            json!({
+                "recipe": string(),
+                "instances": { "type": "array", "minItems": 1, "items": { "type": "object" } }
+            }),
+        ),
+        M::Research => object(&["question"], json!({ "question": string() })),
+        M::Spec => object(&["goal"], json!({ "goal": string() })),
+        M::RequestSpecReview => object(&["plan_id"], json!({ "plan_id": string() })),
+        M::RequestReview => object(
+            &["lane_id", "head_sha"],
+            json!({ "lane_id": string(), "head_sha": string() }),
+        ),
+        M::RunTests => object(
+            &["commands", "targets"],
+            json!({
+                "commands": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+                "targets": strings(),
+                "worktree_path": string()
+            }),
+        ),
+        M::WaveManage => object(
+            &["action"],
+            json!({
+                "wave_id": string(),
+                "parent_id": string(),
+                "rule": choice(&["all", "any", "quorum"]),
+                "expected_count": integer(),
+                "expected_generation": integer(),
+                "failure_policy": choice(&["fail_fast", "wait_all_terminal", "require_excuse"])
+            }),
+        ),
+        M::AgentControl => object(
+            &["action"],
+            json!({
+                "agent_id": string(),
+                "thread_id": string(),
+                "turn_id": string(),
+                "message_ref": ref_schema(),
+                "checkpoint_ref": ref_schema(),
+                "scope_ref": ref_schema(),
+                "context_policy": choice(&["keep", "compact", "fresh"]),
+                "steer_method": choice(&["send_now", "safe_restart"]),
+                "promote_item_id": string(),
+                "mission_id": string()
+            }),
+        ),
+        M::SubtreeRead => object(
+            &[],
+            json!({
+                "root_id": string(),
+                "agent_id": string(),
+                "min_depth": integer(),
+                "max_depth": integer()
+            }),
+        ),
+        M::WatcherSet => object(
+            &["action"],
+            json!({ "watcher_id": string(), "rule_ref": ref_schema() }),
+        ),
+        M::WatcherNotify => object(
+            &["watcher_id", "watcher_generation", "trigger_key"],
+            json!({
+                "watcher_id": string(),
+                "watcher_generation": integer(),
+                "trigger_key": string(),
+                "notification_idempotency_key": string(),
+                "result_ref": ref_schema()
+            }),
+        ),
+        M::PlanManage => plan_manage(access),
+        M::ScopeManage => scope_manage(access),
+        M::Docs => docs(access),
+        M::FileGrant => object(
+            &["action"],
+            json!({
+                "node_id": string(),
+                "repo_id": string(),
+                "ownership_version": integer(),
+                "paths": strings(),
+                "batch_ref": ref_schema(),
+                "grant_ref": ref_schema(),
+                "expected_revision": integer()
+            }),
+        ),
+        M::ContractManage => contract_manage(access),
+        M::LeaseManage => object(
+            &["action"],
+            json!({
+                "resource_key": string(),
+                "holder_id": string(),
+                "slots": integer(),
+                "lease_id": string(),
+                "fence": integer(),
+                "waiter_id": string()
+            }),
+        ),
+        M::LaneVerify => lane_verify(access),
+        M::ReviewSubmit => review_submit(),
+        M::FindingManage => finding_manage(access),
+        M::LaneComplete => object(
+            &["action"],
+            json!({
+                "node_id": string(),
+                "expected_revision": integer(),
+                "head_sha": string(),
+                "attestation_ref": ref_schema(),
+                "stage_receipt": ref_schema()
+            }),
+        ),
+        M::PrManage => object(
+            &["action"],
+            json!({
+                "pr_id": string(),
+                "thread_id": string(),
+                "head_sha": string(),
+                "message_ref": ref_schema(),
+                "resolved": { "type": "boolean" }
+            }),
+        ),
+    };
+    if action_universe(tool).is_some() {
+        with_action(tool, access, schema)
+    } else {
+        schema
+    }
+}
+
+const fn description(tool: McpTool) -> &'static str {
+    use McpTool as M;
+    match tool {
+        M::StageUpdate => "Satisfy or waive a stage check.",
+        M::TodoUpdate => "Update todo state.",
+        M::AskParent => "Ask parent for a decision.",
+        M::Escalate => "Escalate request to owner.",
+        M::SpawnCoordinator => "Spawn a sub-coordinator for a multi-system initiative.",
+        M::SpawnLead => "Spawn a lead for one feature.",
+        M::Implement => "Spawn an implementer for a 1-4 file slice.",
+        M::Fanout => "Spawn mechanical workers from one recipe.",
+        M::Research => "Spawn a read-only researcher.",
+        M::Spec => "Spawn a speccer.",
+        M::RequestSpecReview => "Spawn a spec reviewer for a plan.",
+        M::RequestReview => "Spawn a reviewer for a lane at a head SHA.",
+        M::RunTests => "Spawn a tester and get a compact summary.",
+        M::WaveManage => "Open, seal, or list wave members.",
+        M::AgentControl => "Send, resume, restart, or stop agents.",
+        M::SubtreeRead => "List subtree or ancestors.",
+        M::WatcherSet => "Enable, disable, or remove watcher.",
+        M::WatcherNotify => "Notify watcher parent on trigger.",
+        M::PlanManage => "Read or edit the plan; inspect lanes.",
+        M::ScopeManage => "Read or update the lead scope ledger.",
+        M::Docs => "Query or maintain project docs.",
+        M::FileGrant => "Grant or release exclusive file locks.",
+        M::ContractManage => "List or publish seam contracts.",
+        M::LeaseManage => "Acquire, release, cancel wait, or list leases.",
+        M::LaneVerify => "Verify lane or read attestation.",
+        M::ReviewSubmit => "Submit typed review verdict and findings.",
+        M::FindingManage => "Triage or update review findings.",
+        M::LaneComplete => "Mark done, land lane, or retry landing.",
+        M::PrManage => "List PRs, checks, threads, or reply/resolve.",
+    }
+}
+
+pub(super) fn tool_definition(tool: McpTool, access: Access) -> ToolDefinition {
+    ToolDefinition {
+        name: tool.name().to_owned(),
+        description: description(tool).to_owned(),
+        input_schema: input_schema(tool, access),
+    }
+}
+
+pub(super) fn delegate_custom_definition(custom_roles: &[String]) -> ToolDefinition {
+    ToolDefinition {
+        name: DELEGATE_CUSTOM_TOOL_NAME.to_owned(),
+        description: "Spawn an owner-configured custom role.".to_owned(),
+        input_schema: object(
+            &["role_key", "task"],
+            json!({
+                "role_key": { "type": "string", "enum": custom_roles },
+                "task": string()
+            }),
+        ),
+    }
+}

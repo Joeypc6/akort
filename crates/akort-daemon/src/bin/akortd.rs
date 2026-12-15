@@ -1,8 +1,12 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use akort_daemon::{AkortDaemon, DaemonConfig};
+
+const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
+const SERVER_DRAIN: Duration = Duration::from_secs(5);
 
 #[cfg(feature = "dev-insecure-plaintext")]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
@@ -123,6 +127,41 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let mcp_authority = match akort_daemon::mcp::McpTokenAuthority::new() {
+        Ok(authority) => authority,
+        Err(error) => {
+            eprintln!("akortd: cannot initialize MCP token authority: {error}");
+            daemon.shutdown();
+            return ExitCode::FAILURE;
+        }
+    };
+    let mcp_pool = akort_daemon::mcp::ExternalMcpPool::with_config(
+        akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon),
+    );
+    let mcp_gateway = akort_daemon::mcp::McpGateway::new(daemon.clone(), mcp_authority, mcp_pool);
+    let turn_observer = std::sync::Arc::new(akort_daemon::harness::pool::AdvisoryBridge::new(
+        daemon.clone(),
+        mcp_gateway.advisories().clone(),
+    ));
+    let adapters = akort_daemon::harness::pool::AdapterRegistry::production_observed(
+        std::sync::Arc::new(akort_daemon::process::ProcfsHost),
+        turn_observer,
+    );
+    tracing::info!(
+        adapters = ?adapters.adapter_keys().collect::<Vec<_>>(),
+        "adapter turn events feed the gateway advisory tracker"
+    );
+    let hibernator = std::sync::Arc::new(
+        akort_daemon::harness::hibernation::Hibernator::new(
+            daemon.clone(),
+            akort_daemon::harness::memory::default_sampler(),
+            std::sync::Arc::new(akort_daemon::clock::SystemClock),
+            std::sync::Arc::new(akort_daemon::process::ProcfsHost),
+        )
+        .with_registry(&adapters),
+    );
+    let mcp_drain_consumer =
+        akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), mcp_gateway.pool().clone());
     #[cfg(unix)]
     let (socket_path, uds_listener) = {
         let path = args.state_dir.join(akort_daemon::daemon::UNIX_SOCKET_FILE);
@@ -138,6 +177,22 @@ async fn main() -> ExitCode {
             }
         }
     };
+    #[cfg(unix)]
+    let (mcp_socket_path, mcp_uds_listener) = {
+        let path = args.state_dir.join(akort_daemon::mcp::MCP_SOCKET_FILE);
+        match akort_daemon::mcp::bind_mcp_uds(&path).await {
+            Ok(listener) => (path, listener),
+            Err(error) => {
+                eprintln!(
+                    "akortd: cannot bind MCP unix socket {}: {error}",
+                    path.display()
+                );
+                let _ = std::fs::remove_file(&socket_path);
+                daemon.shutdown();
+                return ExitCode::FAILURE;
+            }
+        }
+    };
     let tcp_listener = match args.listen {
         Some(addr) => {
             let listener = match tokio::net::TcpListener::bind(addr).await {
@@ -145,7 +200,10 @@ async fn main() -> ExitCode {
                 Err(error) => {
                     eprintln!("akortd: cannot listen on {addr}: {error}");
                     #[cfg(unix)]
-                    let _ = std::fs::remove_file(&socket_path);
+                    {
+                        let _ = std::fs::remove_file(&socket_path);
+                        let _ = std::fs::remove_file(&mcp_socket_path);
+                    }
                     daemon.shutdown();
                     return ExitCode::FAILURE;
                 }
@@ -155,7 +213,10 @@ async fn main() -> ExitCode {
                 Err(error) => {
                     eprintln!("akortd: cannot read listener address: {error}");
                     #[cfg(unix)]
-                    let _ = std::fs::remove_file(&socket_path);
+                    {
+                        let _ = std::fs::remove_file(&socket_path);
+                        let _ = std::fs::remove_file(&mcp_socket_path);
+                    }
                     daemon.shutdown();
                     return ExitCode::FAILURE;
                 }
@@ -163,7 +224,10 @@ async fn main() -> ExitCode {
             if let Err(error) = daemon.check_plaintext_listener(bound) {
                 eprintln!("akortd: {error}");
                 #[cfg(unix)]
-                let _ = std::fs::remove_file(&socket_path);
+                {
+                    let _ = std::fs::remove_file(&socket_path);
+                    let _ = std::fs::remove_file(&mcp_socket_path);
+                }
                 daemon.shutdown();
                 return ExitCode::FAILURE;
             }
@@ -171,22 +235,50 @@ async fn main() -> ExitCode {
         }
         None => None,
     };
-    tracing::info!(
-        "no agent execution adapter configured; Steer and RestartAgent outbox intents remain durably pending until an execution adapter attaches"
-    );
+    let boot = async {
+        let adopted = mcp_gateway
+            .pool()
+            .reconcile_from_store(&daemon)
+            .await
+            .map_err(|error| format!("MCP pool reconciliation failed: {error}"))?;
+        let settled = hibernator
+            .reconcile_on_boot()
+            .await
+            .map_err(|error| format!("hibernation boot reconciliation failed: {error}"))?;
+        tracing::info!(adopted, settled = settled.len(), "boot reconciliation");
+        Ok::<(), String>(())
+    };
+    if let Err(message) = boot.await {
+        eprintln!("akortd: {message}");
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&socket_path);
+            let _ = std::fs::remove_file(&mcp_socket_path);
+        }
+        mcp_drain_consumer.stop().await;
+        daemon.shutdown();
+        return ExitCode::FAILURE;
+    }
+    let outbox_worker =
+        akort_daemon::harness::runner::spawn_outbox_worker(&daemon, &adapters, hibernator.clone());
+    if outbox_worker.is_none() {
+        tracing::warn!("agent outbox worker already active; not starting the pool runner");
+    }
     #[cfg(unix)]
     match &tcp_listener {
         Some((_, bound)) => println!(
-            "akortd ready environment={} epoch={} socket={} listen={bound}",
+            "akortd ready environment={} epoch={} socket={} mcp_socket={} listen={bound}",
             daemon.environment_id(),
             daemon.stream_epoch(),
-            socket_path.display()
+            socket_path.display(),
+            mcp_socket_path.display()
         ),
         None => println!(
-            "akortd ready environment={} epoch={} socket={}",
+            "akortd ready environment={} epoch={} socket={} mcp_socket={}",
             daemon.environment_id(),
             daemon.stream_epoch(),
-            socket_path.display()
+            socket_path.display(),
+            mcp_socket_path.display()
         ),
     }
     #[cfg(not(unix))]
@@ -199,57 +291,116 @@ async fn main() -> ExitCode {
     }
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let hibernation_task = hibernator.clone().spawn_until(stop_rx.clone());
     let signal_task = tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
         tracing::info!("shutdown requested");
         let _ = stop_tx.send(true);
     });
 
+    let mut stop_seen = stop_rx.clone();
     #[cfg(unix)]
-    let served = match tcp_listener {
-        Some((tcp, _)) => {
-            let mut rx_uds = stop_rx.clone();
-            let mut rx_tcp = stop_rx;
-            let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
-                uds_listener,
-                daemon.clone(),
-                async move {
-                    let _ = rx_uds.wait_for(|v| *v).await;
-                },
-            );
-            let tcp_fut = akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
-                let _ = rx_tcp.wait_for(|v| *v).await;
-            });
-            tokio::try_join!(uds_fut, tcp_fut).map(|((), ())| ())
-        }
-        None => {
-            let mut rx_uds = stop_rx;
-            akort_daemon::server::serve_unix_listener_with_shutdown(
-                uds_listener,
-                daemon.clone(),
-                async move {
-                    let _ = rx_uds.wait_for(|v| *v).await;
-                },
-            )
-            .await
+    let serve = async {
+        match tcp_listener {
+            Some((tcp, _)) => {
+                let mut rx_uds = stop_rx.clone();
+                let mut rx_mcp = stop_rx.clone();
+                let mut rx_tcp = stop_rx;
+                let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
+                    uds_listener,
+                    daemon.clone(),
+                    async move {
+                        let _ = rx_uds.wait_for(|v| *v).await;
+                    },
+                );
+                let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
+                    mcp_uds_listener,
+                    mcp_gateway.clone(),
+                    async move {
+                        let _ = rx_mcp.wait_for(|v| *v).await;
+                    },
+                );
+                let tcp_fut = akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
+                    let _ = rx_tcp.wait_for(|v| *v).await;
+                });
+                tokio::try_join!(uds_fut, mcp_fut, tcp_fut).map(|((), (), ())| ())
+            }
+            None => {
+                let mut rx_uds = stop_rx.clone();
+                let mut rx_mcp = stop_rx;
+                let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
+                    uds_listener,
+                    daemon.clone(),
+                    async move {
+                        let _ = rx_uds.wait_for(|v| *v).await;
+                    },
+                );
+                let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
+                    mcp_uds_listener,
+                    mcp_gateway.clone(),
+                    async move {
+                        let _ = rx_mcp.wait_for(|v| *v).await;
+                    },
+                );
+                tokio::try_join!(uds_fut, mcp_fut).map(|((), ())| ())
+            }
         }
     };
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&socket_path);
 
     #[cfg(not(unix))]
-    let served = match tcp_listener {
-        Some((tcp, _)) => {
-            let mut rx_tcp = stop_rx;
-            akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
-                let _ = rx_tcp.wait_for(|v| *v).await;
-            })
-            .await
+    let serve = async {
+        match tcp_listener {
+            Some((tcp, _)) => {
+                let mut rx_tcp = stop_rx;
+                akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
+                    let _ = rx_tcp.wait_for(|v| *v).await;
+                })
+                .await
+            }
+            None => Ok(()),
         }
-        None => Ok(()),
     };
+    tokio::pin!(serve);
+
+    let finished = tokio::select! {
+        served = &mut serve => Some(served),
+        _ = stop_seen.wait_for(|v| *v) => None,
+    };
+    let now = tokio::time::Instant::now();
+    akort_daemon::harness::runner::shutdown_dispatch(
+        &hibernator,
+        outbox_worker,
+        now + akort_daemon::harness::hibernation::RESUME_DRAIN,
+        now + 2 * akort_daemon::harness::hibernation::RESUME_DRAIN,
+    )
+    .await;
+    let pool_down = mcp_gateway
+        .pool()
+        .shutdown(tokio::time::Instant::now() + POOL_SHUTDOWN);
+    let served = match finished {
+        Some(served) => {
+            pool_down.await;
+            served
+        }
+        None => {
+            let (_, bounded) =
+                tokio::join!(pool_down, tokio::time::timeout(SERVER_DRAIN, &mut serve));
+            bounded.unwrap_or_else(|_| {
+                tracing::warn!("servers did not drain in time; shutting down anyway");
+                Ok(())
+            })
+        }
+    };
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(&socket_path);
+        let _ = std::fs::remove_file(&mcp_socket_path);
+    }
 
     signal_task.abort();
+    let _ = signal_task.await;
+    mcp_drain_consumer.stop().await;
+    let _ = hibernation_task.await;
     daemon.shutdown();
     match served {
         Ok(()) => ExitCode::SUCCESS,

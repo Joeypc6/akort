@@ -207,17 +207,62 @@ pub trait Command: Message + Clone + Send + Sync + 'static {
     fn auth_action(&self, _identity: &CommandIdentity) -> CommandAction {
         CommandAction::OwnerOrDeviceOnly(Self::METHOD)
     }
-    fn ledger_bytes(&self) -> Vec<u8> {
+    /// Vets a fresh mutation after idempotent replay, so pre-upgrade retries still return their receipt; refusals are not recorded.
+    fn validate(&self) -> Result<(), Status> {
+        Ok(())
+    }
+    /// Bytes the idempotency digest covers; must stay stable across releases so old receipts replay.
+    fn idempotency_bytes(&self) -> Vec<u8> {
         self.encode_to_vec()
+    }
+    /// Bytes stored in `receipts.request`; never feeds the digest.
+    fn ledger_bytes(&self) -> Option<Vec<u8>> {
+        None
     }
 }
 
-fn redact_identity(identity: &mut Option<v1::DeviceIdentity>) {
+/// Pairing has always digested and stored the verifier, never the raw public key.
+fn canonicalize_identity(identity: &mut Option<v1::DeviceIdentity>) {
     if let Some(identity) = identity.as_mut().filter(|i| !i.public_key.is_empty()) {
         identity.public_key = format!(
             "sha256:{}",
             credential_digest(&identity.device_id, &identity.public_key)
         );
+    }
+}
+
+/// A command field rewritten only in the stored copy of its request bytes.
+trait LedgerRedact {
+    fn redact(&mut self);
+}
+
+impl LedgerRedact for Vec<u8> {
+    fn redact(&mut self) {
+        *self = staging::digest(self).into_bytes();
+    }
+}
+
+impl LedgerRedact for v1::ConfigValue {
+    fn redact(&mut self) {
+        use v1::config_value::Value;
+        if let Some(Value::Plain(value) | Value::SecretRef(value)) = &mut self.value {
+            *value = staging::digest(value.as_bytes());
+        }
+    }
+}
+
+impl LedgerRedact for Option<v1::McpServerConfig> {
+    fn redact(&mut self) {
+        use v1::mcp_server_config::Transport;
+        match self.as_mut().and_then(|config| config.transport.as_mut()) {
+            Some(Transport::Stdio(stdio)) => stdio
+                .args
+                .iter_mut()
+                .chain(stdio.env.values_mut())
+                .for_each(LedgerRedact::redact),
+            Some(Transport::Http(http)) => http.headers.values_mut().for_each(LedgerRedact::redact),
+            None => {}
+        }
     }
 }
 
@@ -245,12 +290,15 @@ fn meta_identity(meta: Option<&v1::CommandMeta>, env: &str) -> Result<CommandIde
     })
 }
 
+/// Retryable refusal for any agent work, built-in or external, while its session is not admitting.
+pub(crate) const AGENT_NOT_ADMITTING: &str = "agent session is not admitting work; retry";
+
 fn not_served<R>(_tx: &mut Tx, _request: &R) -> Decision {
     Err(unsupported())
 }
 
 macro_rules! commands {
-    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, redact $secret:ident)?;)*) => {
+    ($($ty:ident => $decide:path $(, auth |$req:ident, $id:ident| $auth:expr)? $(, canonical $canon:ident)? $(, redact $secret:ident)? $(, validate $check:path)?;)*) => {
         $(
             impl Command for v1::$ty {
                 const METHOD: &'static str = stringify!($ty);
@@ -264,10 +312,18 @@ macro_rules! commands {
                     let $req = self;
                     $auth
                 })?
-                $(fn ledger_bytes(&self) -> Vec<u8> {
+                $(fn idempotency_bytes(&self) -> Vec<u8> {
+                    let mut canonical = self.clone();
+                    canonicalize_identity(&mut canonical.$canon);
+                    canonical.encode_to_vec()
+                })?
+                $(fn ledger_bytes(&self) -> Option<Vec<u8>> {
                     let mut redacted = self.clone();
-                    redact_identity(&mut redacted.$secret);
-                    redacted.encode_to_vec()
+                    LedgerRedact::redact(&mut redacted.$secret);
+                    Some(redacted.encode_to_vec())
+                })?
+                $(fn validate(&self) -> Result<(), Status> {
+                    $check(self)
                 })?
             }
         )*
@@ -275,7 +331,7 @@ macro_rules! commands {
 }
 
 commands! {
-    StageBatchRequest => staging::stage_batch, auth |_r, _id| CommandAction::StageBatch;
+    StageBatchRequest => staging::stage_batch, auth |_r, _id| CommandAction::StageBatch, redact chunk;
     CreateProjectRequest => mission::create_project;
     PreviewImportRequest => not_served;
     StageImportRequest => not_served;
@@ -317,6 +373,8 @@ commands! {
         parent_id: r.parent_id.clone(),
         child_role_key: r.role_key.clone(),
         wave_id: r.wave_id.clone(),
+        action: r.action,
+        task_ref: r.task_ref.clone(),
     };
     StopAgentRequest => mission::stop_agent, auth |_r, _id| CommandAction::AgentControl {
         queue_item_id: None,
@@ -360,6 +418,9 @@ commands! {
     };
     PlanVerifyLaneRequest => plan_engine::plan_verify_lane, auth |_r, _id| CommandAction::PlanVerifyLane;
     ReviewSubmitRequest => plan_engine::review_submit, auth |r, _id| CommandAction::ReviewSubmit {
+        reviewed_sha: r.reviewed_sha.clone(),
+        review_slot_id: r.review_slot_id.clone(),
+        review_round: r.review_round,
         verdict: r.verdict.clone(),
     };
     TriageFindingRequest => plan_engine::triage_finding, auth |r, _id| CommandAction::TriageFinding {
@@ -400,12 +461,12 @@ commands! {
     ConnectAccountRequest => scheduler::connect_account;
     SetFallbackPolicyRequest => scheduler::set_fallback_policy;
     FailbackRequest => scheduler::failback;
-    UpdateRoleRequest => not_served;
-    SetMcpServerRequest => harness::set_mcp_server;
+    UpdateRoleRequest => harness::update_role, auth |_r, _id| CommandAction::OwnerOnly("UpdateRoleRequest");
+    SetMcpServerRequest => harness::set_mcp_server, redact config, validate harness::admit_set_mcp_server;
     SetAgentRouteRequest => scheduler::set_agent_route;
 
-    BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), redact identity;
-    PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), redact identity;
+    BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
+    PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;
     RevokeDeviceRequest => remote::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
@@ -812,11 +873,12 @@ impl AkortDaemon {
         let token_id = token_id.to_owned();
         let query_token_id = token_id.clone();
         let presented_digest = authz::token_digest_hex(bearer_token);
-        let row: Option<(String, String, String, i64, i64, String, i64)> = self
+        type TokenRow = (String, String, String, i64, i64, String, i64);
+        let row: Option<(TokenRow, Option<authz::CanonicalRole>)> = self
             .store
             .read_sql(move |conn| {
                 use rusqlite::{OptionalExtension, params};
-                conn.query_row(
+                let row: Option<TokenRow> = conn.query_row(
                     "SELECT agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked
                      FROM agent_tokens
                      WHERE token_id = ?1",
@@ -834,17 +896,16 @@ impl AkortDaemon {
                     },
                 )
                 .optional()
-                .map_err(DaemonError::from)
+                .map_err(DaemonError::from)?;
+                Ok(row.map(|row| {
+                    let role = authz::effective_role_class(conn, &row.1);
+                    (row, role)
+                }))
             })
             .await?;
         let Some((
-            agent_id,
-            role_key,
-            mission_id,
-            owner_epoch,
-            pin_generation,
-            secret_digest,
-            revoked,
+            (agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked),
+            role,
         )) = row
         else {
             return Err(Status::unauthenticated("unknown agent token"));
@@ -876,6 +937,7 @@ impl AkortDaemon {
                 state,
                 &agent_id,
                 &role_key,
+                role,
                 &mission_id,
                 owner_epoch,
                 pin_generation,
@@ -910,10 +972,13 @@ impl AkortDaemon {
             let mid = mission_id.clone();
             let oe = *owner_epoch;
             let pg = *pin_generation;
-            let active = self
+            let (active, role) = self
                 .store
                 .read_sql(move |conn| {
-                    authz::check_agent_token_unrevoked_sql(conn, &tid, &aid, &rk, &mid, oe, pg)
+                    let active = authz::check_agent_token_unrevoked_sql(
+                        conn, &tid, &aid, &rk, &mid, oe, pg,
+                    )?;
+                    Ok((active, authz::effective_role_class(conn, &rk)))
                 })
                 .await?;
             if !active {
@@ -924,6 +989,7 @@ impl AkortDaemon {
                     state,
                     agent_id,
                     role_key,
+                    role,
                     mission_id,
                     *owner_epoch,
                     *pin_generation,
@@ -972,10 +1038,36 @@ impl AkortDaemon {
         scope: ReadScope,
         read: impl FnOnce(&DaemonState) -> R + Send + 'static,
     ) -> Result<R, Status> {
+        self.read_visible(actor, scope, move |state, _| read(state))
+            .await
+    }
+
+    /// `read_authorized` that also hands the read the caller's effective caps for row visibility.
+    pub async fn read_visible<R: Send + 'static>(
+        &self,
+        actor: &Actor,
+        scope: ReadScope,
+        read: impl FnOnce(&DaemonState, &authz::Viewer<'_>) -> R + Send + 'static,
+    ) -> Result<R, Status> {
         self.verify_actor_active(actor).await?;
+        let (role, allow) = match &actor.kind {
+            ActorKind::Agent { role_key, .. } => {
+                let role_key = role_key.clone();
+                self.store
+                    .read_sql(move |conn| {
+                        Ok((
+                            authz::effective_role_class(conn, &role_key),
+                            authz::role_allowlist(conn, &role_key),
+                        ))
+                    })
+                    .await?
+            }
+            _ => (None, None),
+        };
+        let viewer = authz::Viewer::new(actor, role, allow);
         let state = self.store.state.read();
-        authz::authorize_read(&state, actor, &scope)?;
-        Ok(read(&state))
+        authz::authorize_read(&state, &viewer, &scope)?;
+        Ok(read(&state, &viewer))
     }
 
     pub async fn submit<C: Command>(
@@ -1008,7 +1100,8 @@ impl AkortDaemon {
             device: actor.device.clone(),
             request_id: identity.request_id,
             target: Some(identity.target),
-            request: request.ledger_bytes(),
+            request: request.idempotency_bytes(),
+            redacted_request: request.ledger_bytes(),
         };
         let guard: storage::PreReplayGuard = Box::new(move |sql, state| {
             authz::verify_actor_active_in_tx(sql, state, &actor_for_guard)?;
@@ -1018,12 +1111,25 @@ impl AkortDaemon {
                 &actor_for_guard,
                 &action,
                 &target_for_guard,
-            )
+            )?;
+            // Runs inside the writer's IMMEDIATE tx before replay: retryable, never recorded.
+            if let ActorKind::Agent { agent_id, .. } = &actor_for_guard.kind
+                && crate::harness::session_store::admission_for(sql, agent_id)
+                    != crate::harness::session_store::Admission::Admit
+            {
+                return Err(Status::unavailable(AGENT_NOT_ADMITTING));
+            }
+            Ok(())
         });
         let receipt = self
             .store
             .run(move |writer| {
-                writer.command_with_guard(&envelope, Some(guard), |tx| C::decide(tx, &request))
+                writer.command_checked(
+                    &envelope,
+                    Some(guard),
+                    || request.validate(),
+                    |tx| C::decide(tx, &request),
+                )
             })
             .await???;
         Ok(receipt)
@@ -1069,9 +1175,10 @@ impl AkortDaemon {
         let device = actor.device.clone();
         let request_id = query.client_request_id.clone();
         let actor_for_sql = actor.clone();
-        let found = self
+        let (found, role) = self
             .store
             .read_sql(move |conn| {
+                let mut role = None;
                 if let ActorKind::Agent {
                     token_id,
                     agent_id,
@@ -1095,14 +1202,12 @@ impl AkortDaemon {
                             "agent token revoked or inactive",
                         )));
                     }
+                    role = authz::effective_role_class(conn, role_key);
                 }
-                Ok(Ok(storage::lookup_receipt(
-                    conn,
-                    &principal,
-                    &device,
-                    &env,
-                    &request_id,
-                )?))
+                Ok(Ok((
+                    storage::lookup_receipt(conn, &principal, &device, &env, &request_id)?,
+                    role,
+                )))
             })
             .await??;
         self.read(|state| {
@@ -1119,6 +1224,7 @@ impl AkortDaemon {
                     state,
                     agent_id,
                     role_key,
+                    role,
                     mission_id,
                     *owner_epoch,
                     *pin_generation,
@@ -1651,18 +1757,35 @@ mod tests {
         role_key: &str,
         mission_id: &str,
     ) -> (Actor, String) {
-        let (owner_epoch, pin_generation) = daemon.read(|s| {
-            let oe = s
-                .internal
+        let pin_agent = agent_id.to_owned();
+        let pin_generation = daemon
+            .host(move |tx| {
+                if let Some(pin) = tx.get::<v1::Pin>(&pin_agent) {
+                    return Ok(pin.generation);
+                }
+                let generation = crate::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+                let pin_ref = tx.make_ref("pins", &pin_agent, generation);
+                tx.put(v1::Pin {
+                    r#ref: Some(pin_ref.clone()),
+                    agent_id: pin_agent.clone(),
+                    generation,
+                    ..Default::default()
+                });
+                if let Some(mut agent) = tx.get::<v1::Agent>(&pin_agent).cloned() {
+                    agent.pin_ref = Some(pin_ref);
+                    tx.put(agent);
+                }
+                Ok(generation)
+            })
+            .await
+            .expect("host")
+            .expect("seed live pin");
+        let owner_epoch = daemon.read(|s| {
+            s.internal
                 .missions
                 .get(mission_id)
                 .map(|m| m.owner_epoch)
-                .unwrap_or(1);
-            let pg = s
-                .get::<v1::Pin>(agent_id)
-                .map(|p| p.generation)
-                .unwrap_or(0);
-            (oe, pg)
+                .unwrap_or(1)
         });
         let bearer = insert_agent_token(
             daemon,
@@ -1679,6 +1802,41 @@ mod tests {
             .await
             .expect("authenticate agent");
         (actor, bearer)
+    }
+
+    /// Stands in for the `request_review` spawn tx, which writes this binding in production.
+    async fn bind_reviewer(
+        daemon: &AkortDaemon,
+        agent_id: &str,
+        lane_id: &str,
+        head_sha: &str,
+        review_slot_id: &str,
+    ) {
+        let (agent_id, lane_id, head_sha, review_slot_id) = (
+            agent_id.to_owned(),
+            lane_id.to_owned(),
+            head_sha.to_owned(),
+            review_slot_id.to_owned(),
+        );
+        daemon
+            .host(move |tx| {
+                let meta = tx
+                    .internal()
+                    .agents
+                    .get_mut(&agent_id)
+                    .expect("reviewer agent meta");
+                meta.review_binding = Some(crate::state::ReviewBinding {
+                    lane_id,
+                    head_sha,
+                    review_slot_id,
+                    round: 1,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("bind reviewer");
     }
 
     fn cmd_meta(
@@ -2183,6 +2341,14 @@ mod tests {
             ids::MISSION_LIVE,
         )
         .await;
+        bind_reviewer(
+            &daemon,
+            ids::AGENT_ROUTE_REPLAY,
+            ids::NODE_MAP_VIEW,
+            ids::HEAD_248,
+            "slot-rev-staged-ok",
+        )
+        .await;
 
         assert_eq!(
             daemon
@@ -2364,6 +2530,7 @@ mod tests {
                         reviewed_sha: ids::HEAD_248.into(),
                         review_slot_id: "slot-rev-inline".into(),
                         review_generation: 2,
+                        review_round: 1,
                         verdict: Some(v1::ReviewVerdict {
                             verdict: Some(v1::Verdict::RequestChanges as i32),
                             blocking_findings: vec![v1::FindingInput {
@@ -2412,6 +2579,7 @@ mod tests {
                         reviewed_sha: ids::HEAD_248.into(),
                         review_slot_id: "slot-rev-staged".into(),
                         review_generation: 2,
+                        review_round: 1,
                         verdict: Some(v1::ReviewVerdict {
                             verdict: Some(v1::Verdict::RequestChanges as i32),
                             blocking_findings: vec![],
@@ -2454,6 +2622,7 @@ mod tests {
                     reviewed_sha: ids::HEAD_248.into(),
                     review_slot_id: "slot-rev-staged-ok".into(),
                     review_generation: 2,
+                    review_round: 1,
                     verdict: Some(v1::ReviewVerdict {
                         verdict: Some(v1::Verdict::RequestChanges as i32),
                         blocking_findings: vec![],
@@ -2597,11 +2766,25 @@ mod tests {
             ids::MISSION_LIVE,
         )
         .await;
-        let (_lead, lead_bearer) = auth_agent(
+        // Spec 07: lead holds no lease_manage; fanout is the subtree-scoped role that does.
+        daemon
+            .host(|tx| {
+                let mut agent = tx
+                    .get::<v1::Agent>(ids::AGENT_MAP_VIEW)
+                    .cloned()
+                    .expect("map view");
+                agent.role_key = "fanout".into();
+                tx.put(agent);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("make map view a fanout");
+        let (_fanout, fanout_bearer) = auth_agent(
             &daemon,
-            "tok-read-lead",
+            "tok-read-fanout",
             ids::AGENT_MAP_VIEW,
-            "lead",
+            "fanout",
             ids::MISSION_LIVE,
         )
         .await;
@@ -2748,29 +2931,35 @@ mod tests {
             .collect();
         assert_eq!(worker_waiter_holders, vec!["agent-w001"]);
 
-        let lead_leases = svc
-            .list_leases(with_bearer(v1::ListLeasesRequest::default(), &lead_bearer))
+        let fanout_leases = svc
+            .list_leases(with_bearer(
+                v1::ListLeasesRequest::default(),
+                &fanout_bearer,
+            ))
             .await
-            .expect("lead list_leases")
+            .expect("fanout list_leases")
             .into_inner()
             .rows;
-        let mut lead_lease_holders: Vec<&str> =
-            lead_leases.iter().map(|l| l.holder_id.as_str()).collect();
-        lead_lease_holders.sort();
+        let mut fanout_lease_holders: Vec<&str> =
+            fanout_leases.iter().map(|l| l.holder_id.as_str()).collect();
+        fanout_lease_holders.sort();
         assert_eq!(
-            lead_lease_holders,
+            fanout_lease_holders,
             vec![ids::AGENT_MAP_VIEW, ids::AGENT_ROUTE_REPLAY]
         );
 
-        let lead_waiters = svc
-            .list_waiters(with_bearer(v1::ListWaitersRequest::default(), &lead_bearer))
+        let fanout_waiters = svc
+            .list_waiters(with_bearer(
+                v1::ListWaitersRequest::default(),
+                &fanout_bearer,
+            ))
             .await
-            .expect("lead list_waiters")
+            .expect("fanout list_waiters")
             .into_inner()
             .rows;
         assert!(
-            lead_waiters.is_empty(),
-            "lead must not see sibling, cross-mission, or unresolvable waiters: {lead_waiters:?}"
+            fanout_waiters.is_empty(),
+            "fanout must not see sibling, cross-mission, or unresolvable waiters: {fanout_waiters:?}"
         );
 
         let worker_artifacts = svc
@@ -3341,6 +3530,14 @@ mod tests {
             ids::MISSION_LIVE,
         )
         .await;
+        bind_reviewer(
+            &daemon,
+            ids::AGENT_ROUTE_REPLAY,
+            ids::NODE_MAP_VIEW,
+            ids::HEAD_248,
+            "slot-legit-art",
+        )
+        .await;
         let (root_live, _) = auth_agent(
             &daemon,
             "tok-art-root-live",
@@ -3460,6 +3657,7 @@ mod tests {
                             reviewed_sha: ids::HEAD_248.into(),
                             review_slot_id: "slot-smuggle-inline".into(),
                             review_generation: 2,
+                            review_round: 1,
                             verdict: Some(v1::ReviewVerdict {
                                 verdict: Some(v1::Verdict::RequestChanges as i32),
                                 blocking_findings: vec![v1::FindingInput {
@@ -3542,6 +3740,7 @@ mod tests {
                         reviewed_sha: ids::HEAD_248.into(),
                         review_slot_id: "slot-smuggle-staged".into(),
                         review_generation: 2,
+                        review_round: 1,
                         verdict: Some(v1::ReviewVerdict {
                             verdict: Some(v1::Verdict::RequestChanges as i32),
                             blocking_findings: vec![],
@@ -3623,6 +3822,7 @@ mod tests {
                     reviewed_sha: ids::HEAD_248.into(),
                     review_slot_id: "slot-legit-art".into(),
                     review_generation: 2,
+                    review_round: 1,
                     verdict: Some(v1::ReviewVerdict {
                         verdict: Some(v1::Verdict::RequestChanges as i32),
                         blocking_findings: vec![v1::FindingInput {
@@ -4074,6 +4274,149 @@ mod tests {
             tonic::Code::PermissionDenied
         );
 
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn agent_claim_is_unavailable_while_its_session_is_not_admitting() {
+        use crate::harness::session_store::HandleState;
+        let dir = TempDir::new("agent-admission");
+        let daemon = open_seeded(&dir);
+        let (actor, _) = auth_agent(
+            &daemon,
+            "tok-admission",
+            ids::AGENT_COORDINATOR,
+            "root",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let request = v1::StageBatchRequest {
+            meta: cmd_meta(&actor, live_target(), 0),
+            batch_id: akort_proto::new_request_id(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            digest: crate::staging::digest(b"claim"),
+            chunk: b"claim".to_vec(),
+            final_chunk: true,
+        };
+        crate::scheduler::tests::put_session(&daemon, ids::AGENT_COORDINATOR, HandleState::Warm)
+            .await;
+        let committed = daemon
+            .submit(&actor, request.clone())
+            .await
+            .expect("warm session admits the original request");
+        assert_eq!(
+            committed.phase,
+            Some(v1::ReceiptPhase::Completed as i32),
+            "{committed:?}"
+        );
+        for state in [
+            HandleState::Hibernating,
+            HandleState::Resuming,
+            HandleState::RecoveryHold,
+        ] {
+            crate::scheduler::tests::put_session(&daemon, ids::AGENT_COORDINATOR, state).await;
+            let status = daemon
+                .submit(&actor, request.clone())
+                .await
+                .expect_err("held session rejects the retry before replay");
+            assert_eq!(status.code(), tonic::Code::Unavailable, "{state:?}");
+        }
+        crate::scheduler::tests::put_session(&daemon, ids::AGENT_COORDINATOR, HandleState::Warm)
+            .await;
+        let replayed = daemon
+            .submit(&actor, request)
+            .await
+            .expect("retry after warm replays");
+        assert_eq!(replayed, committed);
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn update_role_is_owner_only_and_only_narrows_builtin_tools() {
+        use crate::harness::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride, read_role_config};
+        let dir = TempDir::new("update-role");
+        let daemon = open_seeded(&dir);
+        let owner = Actor::owner();
+        let target = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            entity_id: Some("implementer".into()),
+            ..Default::default()
+        };
+        let update = |config_ref: v1::Ref| v1::UpdateRoleRequest {
+            meta: cmd_meta(&owner, target.clone(), 0),
+            config_ref: Some(config_ref),
+        };
+        let stage = |cfg: &RoleConfigOverride| {
+            stage_for_actor(
+                &daemon,
+                &owner,
+                target.clone(),
+                v1::StagePurpose::Config,
+                serde_json::to_vec(cfg).expect("json"),
+            )
+        };
+
+        let widen = stage(&RoleConfigOverride {
+            allowed_builtin_tools: Some(vec!["plan_compact".into()]),
+            ..Default::default()
+        })
+        .await;
+        let rejected = daemon
+            .submit(&owner, update(widen))
+            .await
+            .expect("widening is rejected through the receipt");
+        assert_eq!(
+            rejected.phase,
+            Some(v1::ReceiptPhase::Rejected as i32),
+            "{rejected:?}"
+        );
+        assert_eq!(
+            rejected.issue.and_then(|i| i.code),
+            Some(v1::IssueCode::PermissionDenied as i32)
+        );
+        assert!(
+            read_role_config(&daemon, "implementer")
+                .await
+                .expect("read")
+                .is_none(),
+            "{ROLE_CONFIG_META_PREFIX} row must not be written by a rejected override"
+        );
+
+        let narrow_cfg = RoleConfigOverride {
+            allowed_builtin_tools: Some(vec!["plan_read".into()]),
+            ..Default::default()
+        };
+        let narrow = stage(&narrow_cfg).await;
+        let receipt = daemon
+            .submit(&owner, update(narrow.clone()))
+            .await
+            .expect("owner narrows allowed_builtin_tools");
+        assert_eq!(
+            receipt.phase,
+            Some(v1::ReceiptPhase::Completed as i32),
+            "{receipt:?}"
+        );
+        assert_eq!(
+            read_role_config(&daemon, "implementer")
+                .await
+                .expect("read"),
+            Some(narrow_cfg)
+        );
+
+        let (agent, _) = auth_agent(
+            &daemon,
+            "tok-update-role",
+            ids::AGENT_COORDINATOR,
+            "coordinator",
+            ids::MISSION_LIVE,
+        )
+        .await;
+        let denied = daemon
+            .submit(&agent, update(narrow))
+            .await
+            .expect_err("agent actor cannot update roles");
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
         daemon.shutdown();
     }
 }

@@ -8,7 +8,7 @@ use std::time::Duration;
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 use prost::Message;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use tokio::sync::watch;
 use tonic::Status;
 
@@ -16,12 +16,27 @@ use crate::Io;
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
 use crate::error::{conflict_with, invalid, issue, issue_status, not_found, revision_conflict};
+use crate::harness::hibernation::{DispatchGate, OpenGate};
+use crate::harness::pool::SessionKey;
+use crate::harness::session_store::{
+    DispatchAuthorization, DispatchBlock, DispatchCheck, TurnFence, check_dispatch,
+    revalidate_dispatch, turn_fence,
+};
 use crate::scheduler;
 use crate::state::{AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
 pub const OUTBOX_KIND_STEER: &str = "steer_agent";
 pub const OUTBOX_KIND_RESTART_AGENT: &str = "restart_agent";
+pub const OUTBOX_KIND_SEND: &str = "send_agent";
+
+/// Whether an outbox kind is runtime work the gated agent outbox worker dispatches.
+pub fn is_agent_outbox_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        OUTBOX_KIND_STEER | OUTBOX_KIND_RESTART_AGENT | OUTBOX_KIND_SEND
+    )
+}
 
 fn format_agent_intent_key(
     prefix: &str,
@@ -47,6 +62,10 @@ pub fn steer_intent_key(agent_id: &str, actor: &str, device_id: &str, command_id
     format_agent_intent_key("steer", agent_id, actor, device_id, command_id)
 }
 
+pub fn send_intent_key(agent_id: &str, actor: &str, device_id: &str, command_id: &str) -> String {
+    format_agent_intent_key("send", agent_id, actor, device_id, command_id)
+}
+
 pub fn restart_intent_key(
     agent_id: &str,
     actor: &str,
@@ -67,6 +86,20 @@ pub enum AgentOutboxPayload {
         method: i32,
         payload_text: String,
         promoted_item_id: Option<String>,
+        command_id: String,
+        actor: String,
+        #[serde(default)]
+        device_id: String,
+        target_bytes: Vec<u8>,
+        result_ref_bytes: Vec<u8>,
+        revision: u64,
+    },
+    Send {
+        agent_id: String,
+        thread_id: String,
+        turn_id: String,
+        turn_generation: u64,
+        payload_text: String,
         command_id: String,
         actor: String,
         #[serde(default)]
@@ -101,6 +134,10 @@ pub enum AgentDispatchAction {
     RestartAgent {
         context_policy: v1::ContextPolicy,
     },
+    /// Starts the new turn `turn_id`; the agent is marked Running only once the runtime acknowledges.
+    Send {
+        payload_text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +150,10 @@ pub struct AgentDispatch {
     pub turn_generation: u64,
     pub command_id: String,
     pub action: AgentDispatchAction,
+    /// The `(turn_gen, pin_gen)` the intent was created for; `None` for intents written before it was recorded.
+    pub origin: Option<TurnFence>,
+    /// The claim transaction's gate authorization; set only on intents handed to the runner.
+    pub authorization: Option<DispatchAuthorization>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -121,6 +162,9 @@ pub enum DispatchError {
     Transient(String),
     #[error("permanent dispatch failure: {0}")]
     Permanent(String),
+    /// Proven never started and owned by no runtime; settled at once as failed, never retried.
+    #[error("dispatch not executed: {0}")]
+    NotExecuted(String),
 }
 
 /// Runtime acknowledgment proving a provider runtime accepted and owns an outbox dispatch.
@@ -161,8 +205,28 @@ pub trait AgentRunner: Send + Sync {
     }
 }
 
-const OUTBOX_RETRY_INITIAL: Duration = Duration::from_millis(50);
-const OUTBOX_RETRY_MAX: Duration = Duration::from_secs(5);
+/// Outbox worker retry backoff: doubles from `initial` up to `max` while intents stay retryable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxRetry {
+    pub initial: Duration,
+    pub max: Duration,
+}
+
+impl Default for OutboxRetry {
+    fn default() -> Self {
+        Self {
+            initial: Duration::from_millis(50),
+            max: Duration::from_secs(5),
+        }
+    }
+}
+
+impl OutboxRetry {
+    fn next(self, prev: Option<Duration>) -> Duration {
+        prev.map(|prev| prev.saturating_mul(2).min(self.max))
+            .unwrap_or(self.initial)
+    }
+}
 
 struct OutboxWorkerGuard {
     active: Arc<AtomicUsize>,
@@ -546,7 +610,7 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
         .rows::<v1::QueueItem>()
         .values()
         .any(|item| item.thread_id == agent.thread_id && item.claim_id.is_none());
-    if busy || backlog {
+    if busy || backlog || unsettled_send(tx, &agent_id)? {
         return Err(issue(IssueCode::GateBlocked));
     }
     let body_bytes =
@@ -558,7 +622,7 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
             Some(message),
         )
     } else {
-        (full_text, None)
+        (full_text.clone(), None)
     };
     let id = tx.next_id("transcript");
     let ordinal = tx
@@ -587,16 +651,61 @@ pub(crate) fn send(tx: &mut Tx, request: &v1::SendRequest) -> Decision {
     };
     let result = item.r#ref.clone();
     tx.put(item);
-    if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
-        meta.turn_id = turn_id;
-        meta.turn_generation += 1;
-        meta.turn_settled = false;
-    }
-    let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
-    if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
-        refresh_mission(tx, &mission_id);
-    }
-    Ok(Accepted::intent(rev, result))
+    let turn_generation = tx
+        .internal_ref()
+        .agents
+        .get(&agent_id)
+        .map(|meta| meta.turn_generation + 1)
+        .unwrap_or(1);
+    let command_id = tx
+        .request_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| tx.next_id("send"));
+    let actor = tx.actor.to_owned();
+    let device_id = (!tx.device.is_empty())
+        .then(|| tx.device.to_owned())
+        .or_else(|| request.meta.as_ref().map(|m| m.device_id.clone()))
+        .unwrap_or_default();
+    let payload = AgentOutboxPayload::Send {
+        agent_id: agent_id.clone(),
+        thread_id: agent.thread_id,
+        turn_id,
+        turn_generation,
+        payload_text: full_text,
+        command_id: command_id.clone(),
+        actor: actor.clone(),
+        device_id: device_id.clone(),
+        target_bytes: request
+            .meta
+            .as_ref()
+            .and_then(|m| m.target.as_ref())
+            .map(Message::encode_to_vec)
+            .unwrap_or_default(),
+        result_ref_bytes: result
+            .as_ref()
+            .map(Message::encode_to_vec)
+            .unwrap_or_default(),
+        revision: turn_generation,
+    };
+    let payload_bytes = encode_intent(tx, &agent_id, &payload)?;
+    tx.enqueue(
+        send_intent_key(&agent_id, &actor, &device_id, &command_id),
+        OUTBOX_KIND_SEND,
+        ("agents", &agent_id),
+        payload_bytes,
+    );
+    Ok(Accepted::intent(turn_generation, result))
+}
+
+/// A Send whose turn the runtime has not yet acknowledged; a second Send would start a competing turn.
+fn unsettled_send(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    tx.sql
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done')",
+            params![OUTBOX_KIND_SEND, agent_id],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))
 }
 
 pub(crate) fn queue(tx: &mut Tx, request: &v1::QueueRequest) -> Decision {
@@ -851,7 +960,7 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         result_ref_bytes,
         revision: turn_generation,
     };
-    let payload_bytes = serde_json::to_vec(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
+    let payload_bytes = encode_intent(tx, &agent_id, &payload)?;
     // Persist the promoted payload in the durable outbox and claim the queue item until runtime ack.
     tx.enqueue(
         intent_key,
@@ -966,6 +1075,8 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return Ok(false);
     };
+    crate::mcp::auth::revoke_agent_tokens_in_tx(tx, agent_id)?;
+    close_unsettled_sends(tx, agent_id, "stop")?;
     if matches!(
         agent_state(&agent),
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
@@ -1120,6 +1231,7 @@ pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> D
     {
         return Err(issue(IssueCode::GateBlocked));
     }
+    close_unsettled_sends(tx, &agent_id, "restart")?;
     let ordinal = tx
         .rows::<v1::TranscriptItem>()
         .values()
@@ -1196,7 +1308,7 @@ pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> D
         result_ref_bytes,
         revision: rev,
     };
-    let payload_bytes = serde_json::to_vec(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
+    let payload_bytes = encode_intent(tx, &agent_id, &payload)?;
     tx.enqueue(
         intent_key,
         OUTBOX_KIND_RESTART_AGENT,
@@ -1214,13 +1326,17 @@ fn load_claimed_agent_outbox(
             .sql
             .prepare(
                 "SELECT intent_key, payload, claim_generation FROM outbox
-                 WHERE kind IN (?1, ?2) AND state = 'claimed'
+                 WHERE kind IN (?1, ?2, ?3) AND state = 'claimed'
                  ORDER BY created_cursor ASC, intent_key ASC",
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let mapped = stmt
             .query_map(
-                params![OUTBOX_KIND_STEER, OUTBOX_KIND_RESTART_AGENT],
+                params![
+                    OUTBOX_KIND_STEER,
+                    OUTBOX_KIND_RESTART_AGENT,
+                    OUTBOX_KIND_SEND
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
@@ -1241,6 +1357,93 @@ fn load_claimed_agent_outbox(
 }
 
 fn decode_claimed_intent(
+    intent_key: String,
+    claim_generation: u64,
+    payload_bytes: &[u8],
+) -> Result<ClaimedAgentIntent, crate::error::Rejection> {
+    let mut intent = decode_outbox_payload(intent_key, claim_generation, payload_bytes)?;
+    intent.dispatch.origin = envelope::<TurnFence>(payload_bytes, ENVELOPE_ORIGIN);
+    Ok(intent)
+}
+
+const ENVELOPE_ORIGIN: &str = "origin";
+const ENVELOPE_CLAIM: &str = "claim";
+
+/// The claim's authorization persisted beside the payload, so quiescence can see which session it holds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ClaimRecord {
+    /// `(harness_key, provider_key, account_key)` of the authorized session; `None` when the agent had none.
+    session: Option<(String, String, String)>,
+    session_gen: i64,
+}
+
+/// Reads an envelope field stored beside the tagged payload; serde ignores it when decoding the payload.
+fn envelope<T: serde::de::DeserializeOwned>(payload: &[u8], field: &str) -> Option<T> {
+    let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+    serde_json::from_value(value.get(field)?.clone()).ok()
+}
+
+fn with_envelope<T: serde::Serialize>(
+    payload: &[u8],
+    field: &str,
+    entry: &T,
+) -> Result<Vec<u8>, crate::error::Rejection> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(payload).map_err(|_| issue(IssueCode::Unsupported))?;
+    let entry = serde_json::to_value(entry).map_err(|_| issue(IssueCode::Unsupported))?;
+    value
+        .as_object_mut()
+        .ok_or_else(|| issue(IssueCode::Unsupported))?
+        .insert(field.to_owned(), entry);
+    serde_json::to_vec(&value).map_err(|_| issue(IssueCode::Unsupported))
+}
+
+/// Serializes a new intent stamped with the agent's live turn and pin generations as its origin.
+fn encode_intent(
+    tx: &Tx,
+    agent_id: &str,
+    payload: &AgentOutboxPayload,
+) -> Result<Vec<u8>, crate::error::Rejection> {
+    let bytes = serde_json::to_vec(payload).map_err(|_| issue(IssueCode::Unsupported))?;
+    with_envelope(&bytes, ENVELOPE_ORIGIN, &turn_fence(tx, agent_id))
+}
+
+/// The session each claimed runtime intent of `agent_id` was authorized against; `None` entries hold no session.
+pub(crate) fn claimed_dispatch_keys(
+    sql: &rusqlite::Connection,
+    agent_id: &str,
+) -> rusqlite::Result<Vec<Option<SessionKey>>> {
+    let mut stmt = sql.prepare(
+        "SELECT payload FROM outbox
+         WHERE kind IN (?1, ?2, ?3) AND state = 'claimed' AND target_kind = 'agents' AND target_id = ?4",
+    )?;
+    let payloads = stmt
+        .query_map(
+            params![
+                OUTBOX_KIND_STEER,
+                OUTBOX_KIND_RESTART_AGENT,
+                OUTBOX_KIND_SEND,
+                agent_id
+            ],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(payloads
+        .iter()
+        .map(|payload| {
+            envelope::<ClaimRecord>(payload, ENVELOPE_CLAIM)
+                .and_then(|claim| claim.session)
+                .map(|(harness_key, provider_key, account_key)| SessionKey {
+                    agent_id: agent_id.to_owned(),
+                    harness_key,
+                    provider_key,
+                    account_key,
+                })
+        })
+        .collect())
+}
+
+fn decode_outbox_payload(
     intent_key: String,
     claim_generation: u64,
     payload_bytes: &[u8],
@@ -1283,6 +1486,8 @@ fn decode_claimed_intent(
                     turn_id,
                     turn_generation,
                     command_id,
+                    origin: None,
+                    authorization: None,
                     action: AgentDispatchAction::Steer {
                         method,
                         payload_text,
@@ -1296,6 +1501,37 @@ fn decode_claimed_intent(
                 revision,
             })
         }
+        AgentOutboxPayload::Send {
+            agent_id,
+            thread_id,
+            turn_id,
+            turn_generation,
+            payload_text,
+            command_id,
+            actor,
+            device_id,
+            target_bytes,
+            result_ref_bytes,
+            revision,
+        } => Ok(ClaimedAgentIntent {
+            dispatch: AgentDispatch {
+                intent_key,
+                claim_generation,
+                agent_id,
+                thread_id,
+                turn_id,
+                turn_generation,
+                command_id,
+                origin: None,
+                authorization: None,
+                action: AgentDispatchAction::Send { payload_text },
+            },
+            actor,
+            device_id,
+            target: decode_target(&target_bytes),
+            result_ref: decode_ref(&result_ref_bytes),
+            revision,
+        }),
         AgentOutboxPayload::RestartAgent {
             agent_id,
             thread_id,
@@ -1320,6 +1556,8 @@ fn decode_claimed_intent(
                     turn_id,
                     turn_generation,
                     command_id,
+                    origin: None,
+                    authorization: None,
                     action: AgentDispatchAction::RestartAgent { context_policy },
                 },
                 actor,
@@ -1332,21 +1570,24 @@ fn decode_claimed_intent(
     }
 }
 
-fn claim_pending_agent_outbox(
-    tx: &mut Tx,
-) -> Result<Vec<ClaimedAgentIntent>, crate::error::Rejection> {
+/// `(intent_key, agent_id)` of every pending runtime intent, oldest first.
+fn pending_agent_outbox(tx: &mut Tx) -> Result<Vec<(String, String)>, crate::error::Rejection> {
     let rows: Vec<(String, Vec<u8>, i64)> = {
         let mut stmt = tx
             .sql
             .prepare(
                 "SELECT intent_key, payload, claim_generation FROM outbox
-                 WHERE kind IN (?1, ?2) AND state = 'pending'
+                 WHERE kind IN (?1, ?2, ?3) AND state = 'pending'
                  ORDER BY created_cursor ASC, intent_key ASC",
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let mapped = stmt
             .query_map(
-                params![OUTBOX_KIND_STEER, OUTBOX_KIND_RESTART_AGENT],
+                params![
+                    OUTBOX_KIND_STEER,
+                    OUTBOX_KIND_RESTART_AGENT,
+                    OUTBOX_KIND_SEND
+                ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
@@ -1354,23 +1595,111 @@ fn claim_pending_agent_outbox(
             .collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    let mut claimed = Vec::with_capacity(rows.len());
-    for (intent_key, payload_bytes, current_gen) in rows {
-        let next_gen = (current_gen.max(0) as u64) + 1;
-        let updated = tx
-            .sql
-            .execute(
-                "UPDATE outbox SET state = 'claimed', claim_generation = ?2
-                 WHERE intent_key = ?1 AND state = 'pending'",
-                params![intent_key, next_gen as i64],
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        if updated == 0 {
-            continue;
-        }
-        claimed.push(decode_claimed_intent(intent_key, next_gen, &payload_bytes)?);
+    rows.into_iter()
+        .map(|(intent_key, payload, generation)| {
+            let agent_id =
+                decode_claimed_intent(intent_key.clone(), generation.max(0) as u64, &payload)?
+                    .dispatch
+                    .agent_id;
+            Ok((intent_key, agent_id))
+        })
+        .collect()
+}
+
+enum IntentClaim {
+    Claimed(Box<ClaimedAgentIntent>, DispatchAuthorization),
+    Cold(SessionKey),
+    Blocked(DispatchBlock),
+    /// Created for a turn or pin that has since moved: settled failed, never re-authorized.
+    Stale,
+    /// Another drain claimed or settled it first.
+    Gone,
+}
+
+/// Claims one pending intent only if `check_dispatch` authorizes its agent in this same transaction.
+fn claim_intent(
+    tx: &mut Tx,
+    intent_key: &str,
+    admission_open: bool,
+) -> Result<IntentClaim, crate::error::Rejection> {
+    let row: Option<(Vec<u8>, i64)> = tx
+        .sql
+        .query_row(
+            "SELECT payload, claim_generation FROM outbox WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some((payload, generation)) = row else {
+        return Ok(IntentClaim::Gone);
+    };
+    let next_gen = (generation.max(0) as u64) + 1;
+    let mut intent = decode_claimed_intent(intent_key.to_owned(), next_gen, &payload)?;
+    if !admission_open {
+        return Ok(IntentClaim::Blocked(DispatchBlock::ShuttingDown));
     }
-    Ok(claimed)
+    let auth = match check_dispatch(tx, &intent.dispatch.agent_id) {
+        DispatchCheck::Authorized(auth) => auth,
+        DispatchCheck::Cold(key) => return Ok(IntentClaim::Cold(key)),
+        DispatchCheck::Blocked(block) => return Ok(IntentClaim::Blocked(block)),
+    };
+    let record = ClaimRecord {
+        session: auth.key.as_ref().map(|key| {
+            (
+                key.harness_key.clone(),
+                key.provider_key.clone(),
+                key.account_key.clone(),
+            )
+        }),
+        session_gen: auth.session_gen,
+    };
+    let stamped = with_envelope(&payload, ENVELOPE_CLAIM, &record)?;
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'claimed', claim_generation = ?2, payload = ?3
+             WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key, next_gen as i64, stamped],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let created_for = intent.dispatch.origin;
+    if created_for
+        .is_some_and(|origin| origin.turn_gen != auth.turn_gen || origin.pin_gen != auth.pin_gen)
+    {
+        fail_claim(
+            tx,
+            intent.settlement(),
+            issue(IssueCode::StaleTurn).into_issue(),
+        )?;
+        return Ok(IntentClaim::Stale);
+    }
+    intent.dispatch.authorization = Some(auth.clone());
+    Ok(IntentClaim::Claimed(Box::new(intent), auth))
+}
+
+/// Re-checks a claim's authorization right before runtime dispatch; a moved fence requeues it undispatched.
+fn revalidate_claim(
+    tx: &mut Tx,
+    intent_key: &str,
+    claim_generation: u64,
+    auth: &DispatchAuthorization,
+) -> Result<Result<(), DispatchBlock>, crate::error::Rejection> {
+    let still_ours: bool = tx
+        .sql
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
+            params![intent_key, claim_generation as i64],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if !still_ours {
+        return Ok(Err(DispatchBlock::FenceMoved));
+    }
+    let checked = revalidate_dispatch(tx, auth);
+    if checked.is_err() {
+        requeue_claim(tx, intent_key, claim_generation)?;
+    }
+    Ok(checked)
 }
 
 fn settle_outbox_receipt(
@@ -1397,6 +1726,349 @@ fn settle_outbox_receipt(
     Ok(())
 }
 
+/// Settlement data copied off a claimed intent before its dispatch moves into the runner.
+struct ClaimSettlement {
+    intent_key: String,
+    claim_generation: u64,
+    command_id: String,
+    promoted_item_id: Option<String>,
+    started_turn: Option<(String, String)>,
+    origin: Option<TurnFence>,
+    actor: String,
+    device_id: String,
+    target: Option<v1::Target>,
+    result_ref: Option<v1::Ref>,
+    revision: u64,
+}
+
+impl ClaimedAgentIntent {
+    fn settlement(&self) -> ClaimSettlement {
+        let dispatch = &self.dispatch;
+        let (promoted_item_id, started_turn) = match &dispatch.action {
+            AgentDispatchAction::Steer {
+                promoted_item_id, ..
+            } => (promoted_item_id.clone(), None),
+            AgentDispatchAction::RestartAgent { .. } => (None, None),
+            AgentDispatchAction::Send { .. } => (
+                None,
+                Some((dispatch.agent_id.clone(), dispatch.turn_id.clone())),
+            ),
+        };
+        ClaimSettlement {
+            intent_key: dispatch.intent_key.clone(),
+            claim_generation: dispatch.claim_generation,
+            command_id: dispatch.command_id.clone(),
+            promoted_item_id,
+            started_turn,
+            origin: dispatch.origin,
+            actor: self.actor.clone(),
+            device_id: self.device_id.clone(),
+            target: self.target.clone(),
+            result_ref: self.result_ref.clone(),
+            revision: self.revision,
+        }
+    }
+}
+
+/// CAS `claimed → state` on the exact claim generation; false when the claim already moved.
+fn finish_claim(
+    tx: &mut Tx,
+    intent_key: &str,
+    claim_generation: u64,
+    state: &str,
+) -> Result<bool, crate::error::Rejection> {
+    let updated = tx
+        .sql
+        .execute(
+            "UPDATE outbox SET state = ?3
+             WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
+            params![intent_key, claim_generation as i64, state],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(updated == 1)
+}
+
+/// Returns an undispatched claim to `pending` so a later drain retries it.
+fn requeue_claim(
+    tx: &mut Tx,
+    intent_key: &str,
+    claim_generation: u64,
+) -> Result<bool, crate::error::Rejection> {
+    finish_claim(tx, intent_key, claim_generation, "pending")
+}
+
+/// The runtime owns the intent: mark it done, consume its promoted item, start a Send's turn, complete the receipt.
+fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::error::Rejection> {
+    if let Some((agent_id, _)) = &s.started_turn
+        && s.origin
+            .is_some_and(|origin| origin != turn_fence(tx, agent_id))
+    {
+        return close_send(tx, &s.intent_key, true, "stale");
+    }
+    if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
+        return Ok(false);
+    }
+    if let Some(qid) = s.promoted_item_id
+        && tx
+            .get::<v1::QueueItem>(&qid)
+            .is_some_and(|q| q.claim_id.as_deref() == Some(s.command_id.as_str()))
+    {
+        tx.remove::<v1::QueueItem>(&qid);
+    }
+    if let Some((agent_id, turn_id)) = s.started_turn {
+        start_turn(tx, &agent_id, turn_id);
+    }
+    settle_outbox_receipt(
+        tx,
+        s.actor,
+        s.device_id,
+        v1::Receipt {
+            client_request_id: s.command_id,
+            target: s.target,
+            phase: Some(v1::ReceiptPhase::Completed as i32),
+            revision: s.revision,
+            result: s.result_ref,
+            ..Default::default()
+        },
+    )?;
+    Ok(true)
+}
+
+/// Runtime rejection or proven non-execution: fails the claim with a provider issue carrying `reason`.
+fn fail_dispatched(
+    tx: &mut Tx,
+    s: ClaimSettlement,
+    reason: String,
+) -> Result<bool, crate::error::Rejection> {
+    let failure = v1::Issue {
+        provider: Some(v1::ProviderError {
+            reason_code: reason,
+            ..Default::default()
+        }),
+        ..issue(IssueCode::ProviderFailure).into_issue()
+    };
+    fail_claim(tx, s, failure)
+}
+
+/// Marks a claim done without running it: restores a promoted item's rank and fails the receipt with `failure`.
+fn fail_claim(
+    tx: &mut Tx,
+    s: ClaimSettlement,
+    failure: v1::Issue,
+) -> Result<bool, crate::error::Rejection> {
+    if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
+        return Ok(false);
+    }
+    if let Some(qid) = s.promoted_item_id
+        && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
+        && q.claim_id.as_deref() == Some(s.command_id.as_str())
+    {
+        let next_rev = revision(&q.r#ref) + 1;
+        q.r#ref = Some(tx.make_ref("queue", &qid, next_rev));
+        q.claim_id = None;
+        tx.put(q);
+    }
+    settle_outbox_receipt(
+        tx,
+        s.actor,
+        s.device_id,
+        v1::Receipt {
+            client_request_id: s.command_id,
+            target: s.target,
+            phase: Some(v1::ReceiptPhase::Failed as i32),
+            revision: 0,
+            result: None,
+            issue: Some(failure),
+            ..Default::default()
+        },
+    )?;
+    Ok(true)
+}
+
+/// Fences a still-claimed intent whose runtime outcome is unknowable; never blindly retried.
+fn fence_uncertain(
+    tx: &mut Tx,
+    intent_key: String,
+    claim_generation: u64,
+    reason: String,
+) -> Result<bool, crate::error::Rejection> {
+    let still_claimed: bool = tx
+        .sql
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
+            params![intent_key, claim_generation as i64],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if still_claimed {
+        tx.internal()
+            .uncertain_outbox_intents
+            .insert(intent_key, reason);
+    }
+    Ok(still_claimed)
+}
+
+/// An unknowable runtime outcome: a Send closes as `unknown` (never re-dispatched), other intents stay fenced.
+fn unknown_outcome(
+    tx: &mut Tx,
+    s: ClaimSettlement,
+    reason: String,
+) -> Result<bool, crate::error::Rejection> {
+    match s.started_turn {
+        Some(_) => close_send(tx, &s.intent_key, true, "reconcile"),
+        None => fence_uncertain(tx, s.intent_key, s.claim_generation, reason),
+    }
+}
+
+/// Closes Sends fenced as uncertain by earlier reconciliation, so none blocks the agent's next Send.
+fn close_fenced_sends(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
+    let fenced: Vec<String> = tx
+        .internal_ref()
+        .uncertain_outbox_intents
+        .keys()
+        .cloned()
+        .collect();
+    for intent_key in fenced {
+        let is_claimed_send: bool = tx
+            .sql
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND kind = ?2 AND state = 'claimed')",
+                params![intent_key, OUTBOX_KIND_SEND],
+                |row| row.get::<_, i64>(0).map(|v| v != 0),
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        if is_claimed_send {
+            close_send(tx, &intent_key, true, "reconcile")?;
+        }
+    }
+    Ok(())
+}
+
+/// Closes every unsettled Send of `agent_id` in the caller's tx: unclaimed ones are voided, claimed ones end `unknown`.
+fn close_unsettled_sends(
+    tx: &mut Tx,
+    agent_id: &str,
+    cause: &str,
+) -> Result<(), crate::error::Rejection> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key, state FROM outbox
+                 WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done'
+                 ORDER BY created_cursor ASC, intent_key ASC",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map(params![OUTBOX_KIND_SEND, agent_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    for (intent_key, state) in rows {
+        close_send(tx, &intent_key, state == "claimed", cause)?;
+    }
+    Ok(())
+}
+
+/// Marks one Send done without starting its turn, fails its receipt and leaves a transcript notice.
+fn close_send(
+    tx: &mut Tx,
+    intent_key: &str,
+    claimed: bool,
+    cause: &str,
+) -> Result<bool, crate::error::Rejection> {
+    let payload: Option<Vec<u8>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1 AND state != 'done'",
+            params![intent_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some(payload) = payload else {
+        return Ok(false);
+    };
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND state != 'done'",
+            params![intent_key],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    tx.internal().uncertain_outbox_intents.remove(intent_key);
+    let s = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?.settlement();
+    let (code, label) = match claimed {
+        true => (
+            IssueCode::OwnershipUncertain,
+            format!("send_outcome_unknown:{cause}"),
+        ),
+        false => (IssueCode::StaleTurn, format!("send_cancelled:{cause}")),
+    };
+    if let Some((agent_id, _)) = &s.started_turn
+        && let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned()
+    {
+        let ordinal = tx
+            .rows::<v1::TranscriptItem>()
+            .values()
+            .filter(|item| item.thread_id == agent.thread_id)
+            .map(|item| item.ordinal)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let turn_id = tx
+            .internal_ref()
+            .agents
+            .get(agent_id)
+            .map(|meta| meta.turn_id.clone())
+            .unwrap_or_default();
+        let (item_id, marker_id) = (tx.next_id("transcript"), tx.next_id("marker"));
+        tx.put(v1::TranscriptItem {
+            r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
+            thread_id: agent.thread_id,
+            turn_id,
+            wave_id: agent.wave_id.unwrap_or_default(),
+            ordinal,
+            occurred_at: Some(ts(tx.now)),
+            body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                marker_id,
+                label,
+            })),
+        });
+    }
+    settle_outbox_receipt(
+        tx,
+        s.actor,
+        s.device_id,
+        v1::Receipt {
+            client_request_id: s.command_id,
+            target: s.target,
+            phase: Some(v1::ReceiptPhase::Failed as i32),
+            revision: 0,
+            result: None,
+            issue: Some(issue(code).into_issue()),
+            ..Default::default()
+        },
+    )?;
+    Ok(true)
+}
+
+/// A dispatched Send's turn begins: the agent's turn advances and it is marked Running.
+fn start_turn(tx: &mut Tx, agent_id: &str, turn_id: String) {
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.turn_id = turn_id;
+        meta.turn_generation += 1;
+        meta.turn_settled = false;
+    }
+    set_agent_state(tx, agent_id, AgentState::Running);
+    if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
+        refresh_mission(tx, &mission_id);
+    }
+}
+
 impl AkortDaemon {
     /// Claimed agent outbox intents durably fenced as uncertain during recovery reconciliation.
     pub fn uncertain_outbox_intents(&self) -> BTreeMap<String, String> {
@@ -1408,6 +2080,16 @@ impl AkortDaemon {
         &self,
         runner: &dyn AgentRunner,
     ) -> Result<AgentOutboxReport, Status> {
+        self.drain_agent_outbox_gated(runner, Arc::new(OpenGate))
+            .await
+    }
+
+    /// `drain_agent_outbox` that dispatches only agents `gate` reports `Ready`; blocked intents stay pending.
+    pub async fn drain_agent_outbox_gated(
+        &self,
+        runner: &dyn AgentRunner,
+        gate: Arc<dyn DispatchGate>,
+    ) -> Result<AgentOutboxReport, Status> {
         self.active_outbox_workers
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| {
@@ -1418,138 +2100,62 @@ impl AkortDaemon {
         let _guard = OutboxWorkerGuard {
             active: self.active_outbox_workers.clone(),
         };
-        self.drain_agent_outbox_owned(runner).await
+        self.drain_agent_outbox_owned(runner, &gate).await
     }
 
     async fn drain_agent_outbox_owned(
         &self,
         runner: &dyn AgentRunner,
+        gate: &Arc<dyn DispatchGate>,
     ) -> Result<AgentOutboxReport, Status> {
         let mut report = AgentOutboxReport::default();
 
         // Step 1: reconcile any previously claimed intents by stable intent_key before re-dispatching.
+        self.settle(close_fenced_sends).await?;
         let existing_claimed = self
             .host(load_claimed_agent_outbox)
             .await?
             .map_err(issue_status)?;
         for item in existing_claimed {
-            let intent_key = item.dispatch.intent_key.clone();
-            let claim_generation = item.dispatch.claim_generation;
-            let command_id = item.dispatch.command_id.clone();
-            let promoted_item_id = match &item.dispatch.action {
-                AgentDispatchAction::Steer {
-                    promoted_item_id, ..
-                } => promoted_item_id.clone(),
-                AgentDispatchAction::RestartAgent { .. } => None,
-            };
-            let actor = item.actor;
-            let device_id = item.device_id;
-            let target = item.target;
-            let result_ref = item.result_ref;
-            let revision = item.revision;
+            let settlement = item.settlement();
+            let intent_key = settlement.intent_key.clone();
+            let claim_generation = settlement.claim_generation;
             match runner.reconcile(&intent_key).await {
                 Ok(ReconcileOutcome::Confirmed(ack)) if !ack.runtime_ack_id.trim().is_empty() => {
-                    let settled = self
-                        .host(move |tx| {
-                            let updated = tx
-                                .sql
-                                .execute(
-                                    "UPDATE outbox SET state = 'done'
-                                     WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
-                                    params![intent_key, claim_generation as i64],
-                                )
-                                .map_err(|_| issue(IssueCode::Unsupported))?;
-                            if updated == 1 {
-                                if let Some(qid) = promoted_item_id
-                                    && tx
-                                        .get::<v1::QueueItem>(&qid)
-                                        .is_some_and(|q| q.claim_id.as_deref() == Some(command_id.as_str()))
-                                {
-                                    tx.remove::<v1::QueueItem>(&qid);
-                                }
-                                settle_outbox_receipt(
-                                    tx,
-                                    actor,
-                                    device_id,
-                                    v1::Receipt {
-                                        client_request_id: command_id,
-                                        target,
-                                        phase: Some(v1::ReceiptPhase::Completed as i32),
-                                        revision,
-                                        result: result_ref,
-                                        ..Default::default()
-                                    },
-                                )?;
-                            }
-                            Ok(updated == 1)
-                        })
+                    if self
+                        .settle(move |tx| settle_dispatched(tx, settlement))
                         .await?
-                        .map_err(issue_status)?;
-                    if settled {
+                    {
                         report.settled += 1;
                     }
                 }
                 Ok(ReconcileOutcome::NotExecuted) => {
-                    self.host(move |tx| {
-                        tx.sql
-                            .execute(
-                                "UPDATE outbox SET state = 'pending'
-                                 WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
-                                params![intent_key, claim_generation as i64],
-                            )
-                            .map_err(|_| issue(IssueCode::Unsupported))?;
-                        Ok(())
-                    })
-                    .await?
-                    .map_err(issue_status)?;
+                    self.settle(move |tx| requeue_claim(tx, &intent_key, claim_generation))
+                        .await?;
                 }
                 Ok(ReconcileOutcome::Confirmed(_)) => {
-                    let fenced = self
-                        .host(move |tx| {
-                            let still_claimed: bool = tx
-                                .sql
-                                .query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
-                                    params![intent_key, claim_generation as i64],
-                                    |row| row.get::<_, i64>(0).map(|v| v != 0),
-                                )
-                                .map_err(|_| issue(IssueCode::Unsupported))?;
-                            if still_claimed {
-                                tx.internal().uncertain_outbox_intents.insert(
-                                    intent_key,
-                                    "reconciliation returned empty runtime acknowledgment".into(),
-                                );
-                            }
-                            Ok(still_claimed)
-                        })
+                    let reason = "reconciliation returned empty runtime acknowledgment".to_owned();
+                    if self
+                        .settle(move |tx| unknown_outcome(tx, settlement, reason))
                         .await?
-                        .map_err(issue_status)?;
-                    if fenced {
+                    {
                         report.uncertain += 1;
                     }
                 }
                 Ok(ReconcileOutcome::Uncertain(reason)) | Err(DispatchError::Permanent(reason)) => {
-                    let fenced = self
-                        .host(move |tx| {
-                            let still_claimed: bool = tx
-                                .sql
-                                .query_row(
-                                    "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
-                                    params![intent_key, claim_generation as i64],
-                                    |row| row.get::<_, i64>(0).map(|v| v != 0),
-                                )
-                                .map_err(|_| issue(IssueCode::Unsupported))?;
-                            if still_claimed {
-                                tx.internal()
-                                    .uncertain_outbox_intents
-                                    .insert(intent_key, reason);
-                            }
-                            Ok(still_claimed)
-                        })
+                    if self
+                        .settle(move |tx| unknown_outcome(tx, settlement, reason))
                         .await?
-                        .map_err(issue_status)?;
-                    if fenced {
+                    {
                         report.uncertain += 1;
+                    }
+                }
+                Err(DispatchError::NotExecuted(reason)) => {
+                    if self
+                        .settle(move |tx| fail_dispatched(tx, settlement, reason))
+                        .await?
+                    {
+                        report.failed += 1;
                     }
                 }
                 Err(DispatchError::Transient(_)) => {
@@ -1558,139 +2164,106 @@ impl AkortDaemon {
             }
         }
 
-        // Step 2: claim pending intents under a fresh generation and dispatch.
-        let claimed = self
-            .host(claim_pending_agent_outbox)
-            .await?
-            .map_err(issue_status)?;
-        report.claimed = claimed.len();
-        for item in claimed {
-            let intent_key = item.dispatch.intent_key.clone();
-            let claim_generation = item.dispatch.claim_generation;
-            let command_id = item.dispatch.command_id.clone();
-            let promoted_item_id = match &item.dispatch.action {
-                AgentDispatchAction::Steer {
-                    promoted_item_id, ..
-                } => promoted_item_id.clone(),
-                AgentDispatchAction::RestartAgent { .. } => None,
-            };
-            let actor = item.actor;
-            let device_id = item.device_id;
-            let target = item.target;
-            let result_ref = item.result_ref;
-            let revision = item.revision;
-            let dispatch_result = match runner.dispatch(item.dispatch).await {
-                Ok(ack) if !ack.runtime_ack_id.trim().is_empty() => Ok(ack),
-                Ok(_) => Err(DispatchError::Permanent(
-                    "runner returned empty runtime acknowledgment".into(),
-                )),
-                Err(error) => Err(error),
-            };
-            match dispatch_result {
-                Ok(_ack) => {
-                    let settled = self
-                        .host(move |tx| {
-                            let updated = tx
-                                .sql
-                                .execute(
-                                    "UPDATE outbox SET state = 'done'
-                                     WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
-                                    params![intent_key, claim_generation as i64],
-                                )
-                                .map_err(|_| issue(IssueCode::Unsupported))?;
-                            if updated == 1 {
-                                if let Some(qid) = promoted_item_id
-                                    && tx
-                                        .get::<v1::QueueItem>(&qid)
-                                        .is_some_and(|q| q.claim_id.as_deref() == Some(command_id.as_str()))
-                                {
-                                    tx.remove::<v1::QueueItem>(&qid);
-                                }
-                                settle_outbox_receipt(
-                                    tx,
-                                    actor,
-                                    device_id,
-                                    v1::Receipt {
-                                        client_request_id: command_id,
-                                        target,
-                                        phase: Some(v1::ReceiptPhase::Completed as i32),
-                                        revision,
-                                        result: result_ref,
-                                        ..Default::default()
-                                    },
-                                )?;
-                            }
-                            Ok(updated == 1)
-                        })
-                        .await?
-                        .map_err(issue_status)?;
-                    if settled {
-                        report.settled += 1;
-                    }
-                }
-                Err(DispatchError::Transient(_)) => {
-                    self.host(move |tx| {
-                        tx.sql
-                            .execute(
-                                "UPDATE outbox SET state = 'pending'
-                                 WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
-                                params![intent_key, claim_generation as i64],
-                            )
-                            .map_err(|_| issue(IssueCode::Unsupported))?;
-                        Ok(())
-                    })
-                    .await?
-                    .map_err(issue_status)?;
+        // Step 2: claim each intent in its own check_dispatch transaction; cold agents resume off this path.
+        let mut claimed = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        for (intent_key, agent_id) in self.settle(pending_agent_outbox).await? {
+            if skipped.contains(&agent_id) {
+                report.retryable += 1;
+                continue;
+            }
+            let admission_open = gate.admission_open();
+            match self
+                .settle(move |tx| claim_intent(tx, &intent_key, admission_open))
+                .await?
+            {
+                IntentClaim::Claimed(item, auth) => claimed.push((item, auth)),
+                IntentClaim::Gone => {}
+                IntentClaim::Stale => report.failed += 1,
+                IntentClaim::Cold(key) => {
+                    Arc::clone(gate).resume_cold(key);
+                    skipped.push(agent_id);
                     report.retryable += 1;
                 }
-                Err(DispatchError::Permanent(_)) => {
-                    let failed = self
-                        .host(move |tx| {
-                            let updated = tx
-                                .sql
-                                .execute(
-                                    "UPDATE outbox SET state = 'done'
-                                     WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
-                                    params![intent_key, claim_generation as i64],
-                                )
-                                .map_err(|_| issue(IssueCode::Unsupported))?;
-                            if updated == 1 {
-                                // Restore promoted queue item rank on permanent rejection/failure.
-                                if let Some(qid) = promoted_item_id
-                                    && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
-                                    && q.claim_id.as_deref() == Some(command_id.as_str())
-                                {
-                                    let next_rev = self::revision(&q.r#ref) + 1;
-                                    q.r#ref = Some(tx.make_ref("queue", &qid, next_rev));
-                                    q.claim_id = None;
-                                    tx.put(q);
-                                }
-                                settle_outbox_receipt(
-                                    tx,
-                                    actor,
-                                    device_id,
-                                    v1::Receipt {
-                                        client_request_id: command_id,
-                                        target,
-                                        phase: Some(v1::ReceiptPhase::Failed as i32),
-                                        revision: 0,
-                                        result: None,
-                                        issue: Some(issue(IssueCode::ProviderFailure).into_issue()),
-                                        ..Default::default()
-                                    },
-                                )?;
-                            }
-                            Ok(updated == 1)
-                        })
-                        .await?
-                        .map_err(issue_status)?;
-                    if failed {
-                        report.failed += 1;
-                    }
+                IntentClaim::Blocked(reason) => {
+                    tracing::debug!(%agent_id, ?reason, "agent dispatch gated; intents stay pending");
+                    skipped.push(agent_id);
+                    report.retryable += 1;
+                }
+            }
+        }
+        report.claimed = claimed.len();
+        for (item, auth) in claimed {
+            let (intent_key, claim_generation) = (
+                item.dispatch.intent_key.clone(),
+                item.dispatch.claim_generation,
+            );
+            let checked = self
+                .settle(move |tx| revalidate_claim(tx, &intent_key, claim_generation, &auth))
+                .await?;
+            match checked {
+                Ok(()) => self.dispatch_claimed(runner, *item, &mut report).await?,
+                Err(reason) => {
+                    tracing::debug!(?reason, "dispatch fence moved after claim; intent requeued");
+                    report.retryable += 1;
                 }
             }
         }
         Ok(report)
+    }
+
+    /// Hands one claimed intent to the runner and settles, requeues or fails its claim by the outcome.
+    async fn dispatch_claimed(
+        &self,
+        runner: &dyn AgentRunner,
+        item: ClaimedAgentIntent,
+        report: &mut AgentOutboxReport,
+    ) -> Result<(), Status> {
+        let settlement = item.settlement();
+        let dispatch_result = match runner.dispatch(item.dispatch).await {
+            Ok(ack) if !ack.runtime_ack_id.trim().is_empty() => Ok(ack),
+            Ok(_) => Err(DispatchError::Permanent(
+                "runner returned empty runtime acknowledgment".into(),
+            )),
+            Err(error) => Err(error),
+        };
+        match dispatch_result {
+            Ok(_ack) => {
+                if self
+                    .settle(move |tx| settle_dispatched(tx, settlement))
+                    .await?
+                {
+                    report.settled += 1;
+                }
+            }
+            Err(DispatchError::Transient(_)) if settlement.started_turn.is_some() => {
+                // The runtime may have accepted it: only reconcile's proof of non-execution may retry a Send.
+                report.retryable += 1;
+            }
+            Err(DispatchError::Transient(_)) => {
+                let (intent_key, claim_generation) =
+                    (settlement.intent_key, settlement.claim_generation);
+                self.settle(move |tx| requeue_claim(tx, &intent_key, claim_generation))
+                    .await?;
+                report.retryable += 1;
+            }
+            Err(DispatchError::Permanent(reason) | DispatchError::NotExecuted(reason)) => {
+                if self
+                    .settle(move |tx| fail_dispatched(tx, settlement, reason))
+                    .await?
+                {
+                    report.failed += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn settle<R: Send + 'static>(
+        &self,
+        decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
+    ) -> Result<R, Status> {
+        self.host(decide).await?.map_err(issue_status)
     }
 
     /// Spawns the exclusive background outbox worker for this daemon; returns `None` if one is already active.
@@ -1701,24 +2274,72 @@ impl AkortDaemon {
         self.active_outbox_workers
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
-        Some(self.spawn_agent_outbox_worker_inner(runner, None))
+        Some(self.spawn_agent_outbox_worker_inner(
+            runner,
+            Arc::new(OpenGate),
+            OutboxRetry::default(),
+            None,
+        ))
+    }
+
+    /// The gated worker with a caller-owned stop; the caller stops and joins it before storage closes.
+    pub fn spawn_stoppable_gated_outbox_worker(
+        self: &Arc<Self>,
+        runner: Arc<dyn AgentRunner>,
+        gate: Arc<dyn DispatchGate>,
+        retry: OutboxRetry,
+    ) -> Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
+        self.active_outbox_workers
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = self.spawn_agent_outbox_worker_inner(runner, gate, retry, Some(stop_rx));
+        Some((stop_tx, handle))
+    }
+
+    /// `spawn_agent_outbox_worker` behind `gate` with an explicit retry backoff.
+    pub fn spawn_gated_agent_outbox_worker(
+        self: &Arc<Self>,
+        runner: Arc<dyn AgentRunner>,
+        gate: Arc<dyn DispatchGate>,
+        retry: OutboxRetry,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.active_outbox_workers
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(self.spawn_agent_outbox_worker_inner(runner, gate, retry, None))
     }
 
     pub(crate) fn try_spawn_configured_outbox_worker(
         self: &Arc<Self>,
+    ) -> Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
+        self.spawn_configured_outbox_worker(Arc::new(OpenGate))
+    }
+
+    /// Spawns the configured runner's exclusive worker behind `gate`; `None` without a runner or if one is active.
+    pub fn spawn_configured_outbox_worker(
+        self: &Arc<Self>,
+        gate: Arc<dyn DispatchGate>,
     ) -> Option<(watch::Sender<bool>, tokio::task::JoinHandle<()>)> {
         let runner = self.agent_runner.clone()?;
         self.active_outbox_workers
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .ok()?;
         let (stop_tx, stop_rx) = watch::channel(false);
-        let handle = self.spawn_agent_outbox_worker_inner(runner, Some(stop_rx));
+        let handle = self.spawn_agent_outbox_worker_inner(
+            runner,
+            gate,
+            OutboxRetry::default(),
+            Some(stop_rx),
+        );
         Some((stop_tx, handle))
     }
 
     fn spawn_agent_outbox_worker_inner(
         self: &Arc<Self>,
         runner: Arc<dyn AgentRunner>,
+        gate: Arc<dyn DispatchGate>,
+        retry: OutboxRetry,
         mut local_stop: Option<watch::Receiver<bool>>,
     ) -> tokio::task::JoinHandle<()> {
         let daemon = Arc::clone(self);
@@ -1744,16 +2365,12 @@ impl AkortDaemon {
                 let drained = tokio::select! {
                     biased;
                     _ = wait_worker_stop(&mut daemon_shutdown, &mut local_stop) => break,
-                    result = daemon.drain_agent_outbox_owned(runner.as_ref()) => result,
+                    result = daemon.drain_agent_outbox_owned(runner.as_ref(), &gate) => result,
                 };
                 match drained {
                     Ok(report) => {
                         if report.retryable > 0 {
-                            retry_delay = Some(
-                                retry_delay
-                                    .map(|prev| (prev * 2).min(OUTBOX_RETRY_MAX))
-                                    .unwrap_or(OUTBOX_RETRY_INITIAL),
-                            );
+                            retry_delay = Some(retry.next(retry_delay));
                         } else {
                             retry_delay = None;
                         }
@@ -1763,11 +2380,7 @@ impl AkortDaemon {
                             break;
                         }
                         tracing::warn!(%status, "agent outbox drain failed; retrying");
-                        retry_delay = Some(
-                            retry_delay
-                                .map(|prev| (prev * 2).min(OUTBOX_RETRY_MAX))
-                                .unwrap_or(OUTBOX_RETRY_INITIAL),
-                        );
+                        retry_delay = Some(retry.next(retry_delay));
                     }
                 }
                 if worker_stopped(&daemon_shutdown, &local_stop) {

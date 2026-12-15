@@ -10,17 +10,21 @@ use akort_proto::v1::{
 use prost::Message;
 use rusqlite::{OptionalExtension, params};
 
+use crate::authz::CanonicalRole;
 use crate::clock::{digest_hex, from_ts, ts};
 use crate::error::{invalid, issue, not_found, revision_conflict};
+use crate::harness::ROLE_CONFIG_META_PREFIX;
+use crate::mcp::catalog::SLICE_CAP_MAX_FILES;
 use crate::mission::{
     bump, enum_field, expect_revision, mission_of_agent, pause_phase, refresh_mission, required,
     revision, set_agent_state, target,
 };
+use crate::staging::{STAGED_BATCH_KIND, read_sealed, target_key};
 use crate::state::{
-    AccountMeta, AgentMeta, DaemonState, PendingRouteSwitch, account_health, account_status,
-    agent_state, ref_id,
+    AccountMeta, AgentMeta, DaemonState, PendingRouteSwitch, ReviewBinding, account_health,
+    account_status, agent_state, ref_id,
 };
-use crate::storage::{Accepted, Decision, Tx};
+use crate::storage::{Accepted, Decision, Tx, read_meta};
 
 pub const DEFAULT_ACCOUNT_CAPACITY: u32 = 8;
 pub const MAX_RESUME_SELECTION: usize = 100;
@@ -560,12 +564,13 @@ fn apply_manual_route_switch(
     if let Some(lease) = existing_pin.and_then(|pin| pin.inference_slot_lease_id.clone()) {
         crate::remote::enqueue_slot_release(tx, agent_id, &lease);
     }
+    let generation = crate::mcp::auth::next_pin_generation(tx, agent_id, cur_gen + 1)?;
     let next = install_pin(
         tx,
         agent_id,
         target_route,
         account_key,
-        cur_gen + 1,
+        generation,
         RouteEventKind::ManualSwitch,
         None,
         reason,
@@ -613,12 +618,13 @@ pub(crate) fn pin_initial_route(
     }
     let mode = validate_route(route, &exec_env)?;
     let account_key = resolve_route_account(tx, route, None)?;
+    let generation = crate::mcp::auth::next_pin_generation(tx, agent_id, 1)?;
     let pin = install_pin(
         tx,
         agent_id,
         route.clone(),
         &account_key,
-        1,
+        generation,
         RouteEventKind::Pinned,
         None,
         "initial_route",
@@ -921,8 +927,36 @@ fn turn_safe(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
     Ok(settled && turn_reconciled(tx, agent_id)?)
 }
 
+/// `akort.implement` slice cap: 1..=4 owned files; larger work goes to `akort.fanout` or split lanes.
+pub fn implement_slice_fits(owned_files: usize) -> bool {
+    (1..=SLICE_CAP_MAX_FILES).contains(&owned_files)
+}
+
+/// `delegate_custom` children: non-canonical keys only (else INVALID_ARGUMENT), with a `role.config.*` row (else NOT_FOUND).
+pub(crate) fn require_configured_custom_role(
+    sql: &rusqlite::Connection,
+    role_key: &str,
+) -> Result<(), crate::error::Rejection> {
+    if role_key.is_empty() || CanonicalRole::parse(role_key).is_some() {
+        return Err(invalid());
+    }
+    read_meta(sql, &format!("{ROLE_CONFIG_META_PREFIX}{role_key}"))
+        .map_err(|_| issue(IssueCode::Unsupported))?
+        .map(|_| ())
+        .ok_or_else(not_found)
+}
+
 pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     let target = target(&request.meta)?.clone();
+    if request.action == Some(v1::SpawnAction::Implement as i32)
+        && !implement_slice_fits(request.owned_files.len())
+    {
+        return Err(issue(IssueCode::SliceTooLarge).with_count(request.owned_files.len() as u64));
+    }
+    if request.action == Some(v1::SpawnAction::DelegateCustom as i32) {
+        require_configured_custom_role(tx.sql, &request.role_key)?;
+    }
+    let task = spawn_task(tx, request, &target)?;
     let mut parent = tx
         .get::<v1::Agent>(&request.parent_id)
         .cloned()
@@ -965,11 +999,16 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         .filter(|r| !r.id.is_empty())
         .or_else(|| parent.stage_ref.clone())
         .unwrap_or_else(|| tx.make_ref("stages", "guided", 1));
-    if let Some(wave_id) = &request.wave_id
-        && tx.get::<v1::Wave>(wave_id).is_none()
-    {
-        return Err(not_found());
+    validate_wave_placement(tx, request)?;
+    let review = resolve_review(tx, request, &mission_id)?;
+    let task = match &review {
+        Some((binding, _)) => task.with_review_binding(binding)?,
+        None => task,
+    };
+    if let Some((binding, Some(reviewer_id))) = review.clone() {
+        return reuse_reviewer(tx, &reviewer_id, binding, task);
     }
+    let review_binding = review.map(|(binding, _)| binding);
     let pool_hint = request
         .route_ref
         .as_ref()
@@ -1060,6 +1099,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         execution_environment_id: exec_env,
     };
     let result = agent.r#ref.clone();
+    let child_target = agent_target(tx.env, &agent_id, &agent.thread_id);
     tx.internal().agent_ordinal += 1;
     let ordinal = tx.internal_ref().agent_ordinal;
     tx.internal().agents.insert(
@@ -1075,23 +1115,378 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         },
     );
     tx.put(agent);
+    let round = review_binding.as_ref().map_or(1, |binding| binding.round);
+    if let Some(binding) = review_binding {
+        bind_review_slot(tx, &agent_id, binding)?;
+    }
     parent.child_count += 1;
     bump(&mut parent.r#ref);
     tx.put(parent);
     if let Some((_, route, account)) = chosen {
+        let generation = crate::mcp::auth::next_pin_generation(tx, &agent_id, 1)?;
         install_pin(
             tx,
             &agent_id,
             route,
             &account,
-            1,
+            generation,
             RouteEventKind::Pinned,
             None,
             "launch",
         );
     }
+    deliver_task(tx, &agent_id, &child_target, round, task)?;
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(1, result))
+}
+
+/// The child's initial task: a pre-staged `task_ref` (CAS-rebound on delivery) or inline `task_text`.
+enum SpawnTask {
+    None,
+    Staged {
+        task: v1::Ref,
+        bound_key: Option<String>,
+        /// Review binding text queued after the sealed body, which cannot carry the footer.
+        binding_notice: Option<String>,
+    },
+    Inline(String),
+}
+
+/// Inline task cap; larger bodies must be pre-staged and passed as `task_ref`.
+pub const MAX_SPAWN_TASK_TEXT: usize = 32 * 1024;
+
+impl SpawnTask {
+    /// Appends the resolved review slot/round so the reviewer knows what to submit; a sealed staged body gets a separate notice message.
+    fn with_review_binding(self, binding: &ReviewBinding) -> Result<Self, crate::error::Rejection> {
+        let footer = review_binding_footer(binding);
+        let text = match self {
+            Self::None => footer.trim_start().to_owned(),
+            Self::Inline(text) => text + &footer,
+            Self::Staged {
+                task, bound_key, ..
+            } => {
+                return Ok(Self::Staged {
+                    task,
+                    bound_key,
+                    binding_notice: Some(footer.trim_start().to_owned()),
+                });
+            }
+        };
+        if text.len() > MAX_SPAWN_TASK_TEXT {
+            return Err(invalid());
+        }
+        Ok(Self::Inline(text))
+    }
+}
+
+fn review_binding_footer(binding: &ReviewBinding) -> String {
+    let subject = if binding.plan_id.is_empty() {
+        format!("lane_id={}, head_sha={}", binding.lane_id, binding.head_sha)
+    } else {
+        format!("plan_id={}", binding.plan_id)
+    };
+    format!(
+        "\n\nReview binding: {subject}, review_slot_id={}, review_round={}",
+        binding.review_slot_id, binding.round
+    )
+}
+
+fn spawn_task(
+    tx: &Tx,
+    request: &v1::SpawnRequest,
+    spawn_target: &v1::Target,
+) -> Result<SpawnTask, crate::error::Rejection> {
+    let task = request.task_ref.clone().filter(|r| !r.id.is_empty());
+    let text = request.task_text.clone().filter(|text| !text.is_empty());
+    match (task, text) {
+        (Some(_), Some(_)) => Err(invalid()),
+        (None, Some(text)) if text.len() > MAX_SPAWN_TASK_TEXT => Err(invalid()),
+        (None, Some(text)) => Ok(SpawnTask::Inline(text)),
+        (Some(task), None) => {
+            let bound_key = validate_task_ref(tx, &task, spawn_target)?;
+            Ok(SpawnTask::Staged {
+                task,
+                bound_key,
+                binding_notice: None,
+            })
+        }
+        (None, None) => Ok(SpawnTask::None),
+    }
+}
+
+/// Stages (inline) or rebinds (staged) the task onto `child` and queues it there, inside the spawn tx.
+fn deliver_task(
+    tx: &mut Tx,
+    agent_id: &str,
+    child: &v1::Target,
+    round: u32,
+    task: SpawnTask,
+) -> Result<(), crate::error::Rejection> {
+    match task {
+        SpawnTask::None => Ok(()),
+        SpawnTask::Staged {
+            task,
+            bound_key,
+            binding_notice,
+        } => {
+            if let Some(bound_key) = bound_key {
+                rebind_task(tx, &task.id, &bound_key, child)?;
+            }
+            queue_message(tx, child, task)?;
+            match binding_notice {
+                Some(notice) => stage_and_queue_text(
+                    tx,
+                    child,
+                    format!("spawn-task-{agent_id}-r{round}-binding"),
+                    notice,
+                ),
+                None => Ok(()),
+            }
+        }
+        SpawnTask::Inline(text) => {
+            stage_and_queue_text(tx, child, format!("spawn-task-{agent_id}-r{round}"), text)
+        }
+    }
+}
+
+fn stage_and_queue_text(
+    tx: &mut Tx,
+    child: &v1::Target,
+    batch_id: String,
+    text: String,
+) -> Result<(), crate::error::Rejection> {
+    crate::staging::stage_batch(
+        tx,
+        &v1::StageBatchRequest {
+            meta: Some(v1::CommandMeta {
+                target: Some(child.clone()),
+                ..Default::default()
+            }),
+            batch_id: batch_id.clone(),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            digest: crate::staging::digest(text.as_bytes()),
+            chunk: text.into_bytes(),
+            final_chunk: true,
+        },
+    )?;
+    let message = tx.make_ref(STAGED_BATCH_KIND, &batch_id, 1);
+    queue_message(tx, child, message)
+}
+
+fn queue_message(
+    tx: &mut Tx,
+    child: &v1::Target,
+    message: v1::Ref,
+) -> Result<(), crate::error::Rejection> {
+    crate::mission::queue(
+        tx,
+        &v1::QueueRequest {
+            meta: Some(v1::CommandMeta {
+                target: Some(child.clone()),
+                ..Default::default()
+            }),
+            message_ref: Some(message),
+        },
+    )?;
+    Ok(())
+}
+
+fn agent_target(env: &str, agent_id: &str, thread_id: &str) -> v1::Target {
+    v1::Target {
+        environment_id: env.to_owned(),
+        thread_id: Some(thread_id.to_owned()),
+        entity_id: Some(agent_id.to_owned()),
+        ..Default::default()
+    }
+}
+
+/// A wave placement must name an open wave opened under the spawning parent, at the expected generation.
+fn validate_wave_placement(
+    tx: &Tx,
+    request: &v1::SpawnRequest,
+) -> Result<(), crate::error::Rejection> {
+    let Some(wave_id) = &request.wave_id else {
+        return Ok(());
+    };
+    let wave = tx.get::<v1::Wave>(wave_id).ok_or_else(not_found)?;
+    if wave.parent_id != request.parent_id {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    if request
+        .expected_wave_generation
+        .is_some_and(|expected| expected != wave.generation)
+    {
+        return Err(revision_conflict(wave.generation));
+    }
+    if wave.sealed {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    Ok(())
+}
+
+/// Review spawns bind `(lane|plan, head_sha, slot, round)`; `Some(agent_id)` names a live same-slot reviewer to reuse.
+fn resolve_review(
+    tx: &Tx,
+    request: &v1::SpawnRequest,
+    mission_id: &str,
+) -> Result<Option<(ReviewBinding, Option<String>)>, crate::error::Rejection> {
+    let spec = match request
+        .action
+        .and_then(|raw| v1::SpawnAction::try_from(raw).ok())
+    {
+        Some(v1::SpawnAction::RequestReview) => false,
+        Some(v1::SpawnAction::RequestSpecReview) => true,
+        _ => return Ok(None),
+    };
+    if request.lane_id.is_empty() || (!spec && request.head_sha.is_empty()) {
+        return Err(invalid());
+    }
+    let subject = tx
+        .get::<v1::PlanNode>(&request.lane_id)
+        .ok_or_else(not_found)?;
+    if !crate::authz::coordinator_scopes_node(
+        tx.state(),
+        &request.parent_id,
+        mission_id,
+        &request.lane_id,
+    ) {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let lane_slot = (!spec)
+        .then(|| subject.review_slot_id.clone())
+        .flatten()
+        .filter(|slot| !slot.is_empty());
+    let slot = Some(request.review_slot_id.clone())
+        .filter(|slot| !slot.is_empty())
+        .or(lane_slot)
+        .unwrap_or_else(|| {
+            let kind = if spec { "spec-review" } else { "review" };
+            format!("{kind}:{}:{}", request.parent_id, request.lane_id)
+        });
+    // The holder keeps its binding until superseded, so rounds never repeat within a slot.
+    let holder = crate::authz::review_slot_holder(tx.state(), &request.parent_id, &slot);
+    let last_round = holder.map_or(0, |(_, binding)| binding.round);
+    let live_holder = holder
+        .map(|(id, _)| id)
+        .filter(|id| {
+            tx.get::<v1::Agent>(id).is_some_and(|agent| {
+                agent.role_key == request.role_key
+                    && !matches!(
+                        agent_state(agent),
+                        Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
+                    )
+            })
+        })
+        .map(str::to_owned);
+    let (plan_id, lane_id) = if spec {
+        (request.lane_id.clone(), String::new())
+    } else {
+        (String::new(), request.lane_id.clone())
+    };
+    let binding = ReviewBinding {
+        lane_id,
+        head_sha: request.head_sha.clone(),
+        review_slot_id: slot,
+        round: last_round + 1,
+        tail_items: request.tail_items.clone(),
+        plan_id,
+    };
+    Ok(Some((binding, live_holder)))
+}
+
+/// Re-dispatches a review round to the slot's live reviewer instead of spawning a second one.
+fn reuse_reviewer(
+    tx: &mut Tx,
+    reviewer_id: &str,
+    binding: ReviewBinding,
+    task: SpawnTask,
+) -> Decision {
+    let reviewer = tx
+        .get::<v1::Agent>(reviewer_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let round = binding.round;
+    bind_review_slot(tx, reviewer_id, binding)?;
+    let child = agent_target(tx.env, reviewer_id, &reviewer.thread_id);
+    deliver_task(tx, reviewer_id, &child, round, task)?;
+    Ok(Accepted::intent(1, reviewer.r#ref))
+}
+
+/// Binds `reviewer_id` to the slot and clears every other binding on it, so a replaced reviewer cannot submit.
+fn bind_review_slot(
+    tx: &mut Tx,
+    reviewer_id: &str,
+    binding: ReviewBinding,
+) -> Result<(), crate::error::Rejection> {
+    let parent_id = tx
+        .get::<v1::Agent>(reviewer_id)
+        .and_then(|agent| agent.parent_id.clone())
+        .unwrap_or_default();
+    let superseded: Vec<String> = tx
+        .rows::<v1::Agent>()
+        .iter()
+        .filter(|(id, agent)| {
+            id.as_str() != reviewer_id && agent.parent_id.as_deref() == Some(parent_id.as_str())
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let agents = &mut tx.internal().agents;
+    for id in superseded {
+        if let Some(meta) = agents.get_mut(&id)
+            && meta
+                .review_binding
+                .as_ref()
+                .is_some_and(|prior| prior.review_slot_id == binding.review_slot_id)
+        {
+            meta.review_binding = None;
+        }
+    }
+    agents
+        .get_mut(reviewer_id)
+        .ok_or_else(not_found)?
+        .review_binding = Some(binding);
+    Ok(())
+}
+
+/// A staged task must be the caller's own `MessageBody`, unbound or bound to this spawn's target; returns its current key.
+fn validate_task_ref(
+    tx: &Tx,
+    task: &v1::Ref,
+    spawn_target: &v1::Target,
+) -> Result<Option<String>, crate::error::Rejection> {
+    if task.kind != STAGED_BATCH_KIND {
+        return Ok(None);
+    }
+    read_sealed(tx, task, v1::StagePurpose::MessageBody, spawn_target)?;
+    let bound_key = tx
+        .internal_ref()
+        .staged_bindings
+        .get(&task.id)
+        .map(|binding| binding.target_key.clone())
+        .ok_or_else(|| issue(IssueCode::PermissionDenied))?;
+    if !bound_key.is_empty() && bound_key != target_key(spawn_target) {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    Ok(Some(bound_key))
+}
+
+/// CAS-rebinds the task batch from the spawn target to the child thread so later queue promotion can read it.
+fn rebind_task(
+    tx: &mut Tx,
+    batch_id: &str,
+    expected_key: &str,
+    child: &v1::Target,
+) -> Result<(), crate::error::Rejection> {
+    let child_key = target_key(child);
+    let binding = tx
+        .internal()
+        .staged_bindings
+        .get_mut(batch_id)
+        .filter(|binding| binding.target_key == expected_key)
+        .ok_or_else(|| issue(IssueCode::RevisionConflict))?;
+    binding.target_key = child_key;
+    Ok(())
 }
 
 fn set_overlay(tx: &mut Tx, agent_id: &str, error: &v1::ProviderError) {
@@ -2321,4 +2716,970 @@ pub(crate) fn load_attempt_remaining(
         )
         .optional()?;
     Ok(remaining.map(|r| r as u64))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::daemon::{AkortDaemon, DaemonConfig};
+    use crate::fixture::{at, ids};
+
+    fn spawn_request(role_key: &str, owned: usize, action: v1::SpawnAction) -> v1::SpawnRequest {
+        v1::SpawnRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: format!("spawn-{role_key}-{owned}-{}", action as i32),
+                target: Some(v1::Target {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    mission_id: Some(ids::MISSION_LIVE.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            parent_id: ids::AGENT_COORDINATOR.into(),
+            role_key: role_key.into(),
+            owned_files: (0..owned).map(|i| format!("src/f{i}.rs")).collect(),
+            action: Some(action as i32),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn implement_slice_cap_boundaries() {
+        let dir = std::env::temp_dir().join(format!("akort-slice-cap-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon");
+        for (owned, action, fits) in [
+            (0, v1::SpawnAction::Implement, false),
+            (1, v1::SpawnAction::Implement, true),
+            (4, v1::SpawnAction::Implement, true),
+            (5, v1::SpawnAction::Implement, false),
+            (5, v1::SpawnAction::Fanout, true),
+        ] {
+            assert_eq!(implement_slice_fits(owned), (1..=4).contains(&owned));
+            let request = spawn_request("implementer", owned, action);
+            let decision = daemon
+                .host(move |tx| spawn(tx, &request))
+                .await
+                .expect("host");
+            match decision {
+                Ok(_) => assert!(fits, "{owned} files via {action:?} must be rejected"),
+                Err(rejection) => {
+                    assert!(!fits, "{owned} files via {action:?}: {rejection:?}");
+                    assert_eq!(rejection.code(), Some(IssueCode::SliceTooLarge));
+                    assert_eq!(rejection.issue().blocker_count, Some(owned as u64));
+                }
+            }
+        }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delegate_custom_requires_a_configured_non_canonical_role() {
+        let dir = std::env::temp_dir().join(format!("akort-custom-role-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon");
+        let attempt = |role_key: &'static str| {
+            let request = spawn_request(role_key, 0, v1::SpawnAction::DelegateCustom);
+            let daemon = daemon.clone();
+            async move {
+                daemon
+                    .host(move |tx| spawn(tx, &request).map(|_| ()))
+                    .await
+                    .expect("host")
+                    .map_err(|rejection| rejection.code())
+            }
+        };
+        assert_eq!(attempt("custom_role").await, Err(Some(IssueCode::NotFound)));
+        assert_eq!(attempt("lead").await, Err(Some(IssueCode::InvalidArgument)));
+        daemon
+            .host(|tx| {
+                crate::storage::set_meta(tx.sql, "role.config.custom_role", "{}")
+                    .map_err(|_| issue(IssueCode::Unsupported))
+            })
+            .await
+            .expect("host")
+            .expect("configure custom role");
+        assert_eq!(attempt("custom_role").await, Ok(()));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn stage_task(target: v1::Target, text: &str) -> v1::StageBatchRequest {
+        v1::StageBatchRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: uuid::Uuid::now_v7().to_string(),
+                target: Some(target),
+                device_id: "desktop-local".into(),
+                ..Default::default()
+            }),
+            batch_id: format!("task-{}", uuid::Uuid::now_v7()),
+            purpose: Some(v1::StagePurpose::MessageBody as i32),
+            ordinal: 0,
+            digest: crate::staging::digest(text.as_bytes()),
+            chunk: text.as_bytes().to_vec(),
+            final_chunk: true,
+        }
+    }
+
+    fn phase(receipt: &v1::Receipt) -> Option<v1::ReceiptPhase> {
+        receipt
+            .phase
+            .and_then(|raw| v1::ReceiptPhase::try_from(raw).ok())
+    }
+
+    fn seeded_daemon(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon");
+        (daemon, dir)
+    }
+
+    fn fresh_spawn(role_key: &str, owned: usize, action: v1::SpawnAction) -> v1::SpawnRequest {
+        let mut request = spawn_request(role_key, owned, action);
+        let meta = request.meta.as_mut().expect("meta");
+        meta.client_request_id = uuid::Uuid::now_v7().to_string();
+        meta.device_id = "desktop-local".into();
+        request
+    }
+
+    async fn submit_spawn(daemon: &AkortDaemon, request: v1::SpawnRequest) -> v1::Receipt {
+        daemon
+            .submit(&crate::daemon::Actor::owner(), request)
+            .await
+            .expect("submit spawn")
+    }
+
+    fn rejected_with(receipt: &v1::Receipt) -> Option<IssueCode> {
+        (phase(receipt) == Some(v1::ReceiptPhase::Rejected))
+            .then(|| receipt.issue.as_ref().and_then(|i| i.code))
+            .flatten()
+            .and_then(|raw| IssueCode::try_from(raw).ok())
+    }
+
+    async fn staged_batch_count(daemon: &AkortDaemon) -> i64 {
+        daemon
+            .host(|tx| {
+                tx.sql
+                    .query_row("SELECT COUNT(*) FROM staged_batches", [], |row| row.get(0))
+                    .map_err(|_| issue(IssueCode::Unsupported))
+            })
+            .await
+            .expect("host")
+            .expect("count staged batches")
+    }
+
+    async fn put_wave(daemon: &AkortDaemon, id: &'static str, parent: &'static str, sealed: bool) {
+        daemon
+            .host(move |tx| {
+                let r#ref = Some(tx.make_ref("waves", id, 1));
+                tx.put(v1::Wave {
+                    r#ref,
+                    parent_id: parent.into(),
+                    generation: 7,
+                    sealed,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("put wave");
+    }
+
+    fn thread_queue(state: &DaemonState, agent_id: &str) -> Vec<String> {
+        let thread = &state.tables.agents[agent_id].thread_id;
+        state
+            .tables
+            .queue_items
+            .values()
+            .filter(|item| &item.thread_id == thread)
+            .map(|item| item.text_preview.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn denied_spawn_writes_nothing_and_wave_placement_is_guarded() {
+        let (daemon, dir) = seeded_daemon("spawn-denied");
+        put_wave(&daemon, "wave-open", ids::AGENT_COORDINATOR, false).await;
+        put_wave(&daemon, "wave-foreign", ids::AGENT_CLIENT, false).await;
+        let snapshot = || {
+            daemon.read(|s| {
+                (
+                    s.tables.agents.len(),
+                    s.tables.queue_items.len(),
+                    s.internal.staged_bindings.len(),
+                )
+            })
+        };
+        let with = |wave: Option<&str>, generation: Option<u64>, text: String| {
+            let mut request = fresh_spawn("implementer", 1, v1::SpawnAction::Implement);
+            request.wave_id = wave.map(str::to_owned);
+            request.expected_wave_generation = generation;
+            request.task_text = Some(text);
+            request
+        };
+        let mut both = with(None, None, "task".into());
+        both.task_ref = Some(v1::Ref {
+            kind: STAGED_BATCH_KIND.into(),
+            id: "task-x".into(),
+            ..Default::default()
+        });
+        let denied = [
+            (
+                with(Some("wave-missing"), None, "t".into()),
+                IssueCode::NotFound,
+            ),
+            (
+                with(Some("wave-foreign"), None, "t".into()),
+                IssueCode::PermissionDenied,
+            ),
+            (
+                with(Some("wave-open"), Some(6), "t".into()),
+                IssueCode::RevisionConflict,
+            ),
+            (
+                with(Some(ids::WAVE_03), None, "t".into()),
+                IssueCode::GateBlocked,
+            ),
+            (
+                with(None, None, "x".repeat(MAX_SPAWN_TASK_TEXT + 1)),
+                IssueCode::InvalidArgument,
+            ),
+            (both, IssueCode::InvalidArgument),
+        ];
+        let before = (snapshot(), staged_batch_count(&daemon).await);
+        for (request, code) in denied {
+            let receipt = submit_spawn(&daemon, request).await;
+            assert_eq!(rejected_with(&receipt), Some(code), "{receipt:?}");
+            assert_eq!((snapshot(), staged_batch_count(&daemon).await), before);
+        }
+        let placed = submit_spawn(&daemon, with(Some("wave-open"), Some(7), "t".into())).await;
+        assert_eq!(rejected_with(&placed), None, "{placed:?}");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn inline_task_text_is_staged_and_queued_to_the_child() {
+        let (daemon, dir) = seeded_daemon("spawn-inline");
+        let before = staged_batch_count(&daemon).await;
+        let mut request = fresh_spawn("implementer", 1, v1::SpawnAction::Implement);
+        request.task_text = Some("inline task body".into());
+        let receipt = submit_spawn(&daemon, request).await;
+        assert_eq!(rejected_with(&receipt), None, "{receipt:?}");
+        let child = receipt.result.expect("child ref").id;
+        assert_eq!(staged_batch_count(&daemon).await, before + 1);
+        let queued = daemon.read(|s| thread_queue(s, &child));
+        assert_eq!(queued, vec!["inline task body".to_owned()]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn request_review_reuses_the_slot_reviewer_and_requires_head_sha() {
+        let (daemon, dir) = seeded_daemon("spawn-review");
+        let review = |head_sha: &str, text: &str| {
+            let mut request = fresh_spawn("reviewer", 0, v1::SpawnAction::RequestReview);
+            request.lane_id = ids::NODE_MAP_VIEW.into();
+            request.head_sha = head_sha.into();
+            request.task_text = Some(text.into());
+            request
+        };
+        let missing = submit_spawn(&daemon, review("", "no sha")).await;
+        assert_eq!(rejected_with(&missing), Some(IssueCode::InvalidArgument));
+
+        let first = submit_spawn(&daemon, review("sha-1", "round one")).await;
+        let reviewer = first.result.expect("reviewer ref").id;
+        let agents = daemon.read(|s| s.tables.agents.len());
+        let second = submit_spawn(&daemon, review("sha-2", "round two")).await;
+        assert_eq!(rejected_with(&second), None, "{second:?}");
+        assert_eq!(second.result.expect("reviewer ref").id, reviewer);
+        let (count, binding, queued) = daemon.read(|s| {
+            (
+                s.tables.agents.len(),
+                s.internal.agents[&reviewer].review_binding.clone(),
+                thread_queue(s, &reviewer),
+            )
+        });
+        assert_eq!(count, agents, "second round must not spawn a new reviewer");
+        let binding = binding.expect("review binding");
+        assert_eq!((binding.round, binding.head_sha.as_str()), (2, "sha-2"));
+        assert_eq!(binding.lane_id, ids::NODE_MAP_VIEW);
+        let slot = binding.review_slot_id.as_str();
+        let lane = ids::NODE_MAP_VIEW;
+        assert_eq!(
+            queued,
+            vec![
+                format!(
+                    "round one\n\nReview binding: lane_id={lane}, head_sha=sha-1, review_slot_id={slot}, review_round=1"
+                ),
+                format!(
+                    "round two\n\nReview binding: lane_id={lane}, head_sha=sha-2, review_slot_id={slot}, review_round=2"
+                ),
+            ]
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn review_spawn(parent: &str, action: v1::SpawnAction, lane: &str) -> v1::SpawnRequest {
+        let role = if action == v1::SpawnAction::RequestSpecReview {
+            "spec_reviewer"
+        } else {
+            "reviewer"
+        };
+        let mut request = fresh_spawn(role, 0, action);
+        request.parent_id = parent.into();
+        request.lane_id = lane.into();
+        request.head_sha = "sha-1".into();
+        request
+    }
+
+    /// Fixture leads have no pin; launched agents always do, so copy the coordinator's route.
+    async fn pin_like_coordinator(daemon: &AkortDaemon, leads: &'static [&'static str]) {
+        daemon
+            .host(move |tx| {
+                let route = tx
+                    .get::<v1::Pin>(ids::AGENT_COORDINATOR)
+                    .and_then(|pin| pin.route.clone());
+                for lead in leads {
+                    let pin_ref = tx.make_ref("pins", lead, 1);
+                    tx.put(v1::Pin {
+                        r#ref: Some(pin_ref),
+                        agent_id: (*lead).to_owned(),
+                        generation: 1,
+                        route: route.clone(),
+                        ..Default::default()
+                    });
+                }
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("pin leads");
+    }
+
+    #[tokio::test]
+    async fn review_subject_must_sit_in_the_requesting_parents_subtree() {
+        let (daemon, dir) = seeded_daemon("spawn-review-subject");
+        pin_like_coordinator(&daemon, &[ids::AGENT_CLIENT, ids::AGENT_LOCATION_STREAM]).await;
+        for (parent, action, lane, code) in [
+            (
+                ids::AGENT_LOCATION_STREAM,
+                v1::SpawnAction::RequestReview,
+                ids::NODE_MAP_VIEW,
+                Some(IssueCode::PermissionDenied),
+            ),
+            (
+                ids::AGENT_LOCATION_STREAM,
+                v1::SpawnAction::RequestSpecReview,
+                ids::NODE_MAP_VIEW,
+                Some(IssueCode::PermissionDenied),
+            ),
+            (
+                ids::AGENT_CLIENT,
+                v1::SpawnAction::RequestReview,
+                "node-missing",
+                Some(IssueCode::NotFound),
+            ),
+            (
+                ids::AGENT_CLIENT,
+                v1::SpawnAction::RequestReview,
+                ids::NODE_MAP_VIEW,
+                None,
+            ),
+        ] {
+            let receipt = submit_spawn(&daemon, review_spawn(parent, action, lane)).await;
+            assert_eq!(
+                rejected_with(&receipt),
+                code,
+                "{parent} {lane}: {receipt:?}"
+            );
+        }
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reused_reviewer_only_submits_for_the_current_round() {
+        let (daemon, dir) = seeded_daemon("spawn-review-round");
+        pin_like_coordinator(&daemon, &[ids::AGENT_CLIENT]).await;
+        let spawn = || {
+            review_spawn(
+                ids::AGENT_CLIENT,
+                v1::SpawnAction::RequestReview,
+                ids::NODE_MAP_VIEW,
+            )
+        };
+        let reviewer = submit_spawn(&daemon, spawn())
+            .await
+            .result
+            .expect("reviewer")
+            .id;
+        let again = submit_spawn(&daemon, spawn()).await;
+        assert_eq!(again.result.expect("reused reviewer").id, reviewer);
+        assert_eq!(
+            submit_review_as(&daemon, &reviewer, 1),
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(submit_review_as(&daemon, &reviewer, 2), Ok(()));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Authorizes a `review_submit` from `reviewer` on the map-view slot, as the writer would.
+    fn submit_review_as(
+        daemon: &AkortDaemon,
+        reviewer: &str,
+        round: u32,
+    ) -> Result<(), tonic::Code> {
+        let reviewer = reviewer.to_owned();
+        daemon.read(move |s| {
+            let slot = s
+                .get::<v1::PlanNode>(ids::NODE_MAP_VIEW)
+                .and_then(|node| node.review_slot_id.clone())
+                .expect("lane slot");
+            let actor = crate::daemon::Actor::agent(
+                "tok-review-round",
+                reviewer.as_str(),
+                "reviewer",
+                ids::MISSION_LIVE,
+                s.internal.missions[ids::MISSION_LIVE].owner_epoch,
+                s.tables.pins.get(&reviewer).map_or(0, |pin| pin.generation),
+            );
+            crate::authz::authorize_command_with_sql(
+                None,
+                s,
+                &actor,
+                &crate::authz::CommandAction::ReviewSubmit {
+                    reviewed_sha: "sha-1".into(),
+                    review_slot_id: slot,
+                    review_round: round,
+                    verdict: Some(v1::ReviewVerdict::default()),
+                },
+                &v1::Target {
+                    node_id: Some(ids::NODE_MAP_VIEW.into()),
+                    ..Default::default()
+                },
+            )
+            .map_err(|status| status.code())
+        })
+    }
+
+    #[tokio::test]
+    async fn replaced_reviewer_cannot_submit_for_its_slot() {
+        let (daemon, dir) = seeded_daemon("spawn-review-replaced");
+        pin_like_coordinator(&daemon, &[ids::AGENT_CLIENT]).await;
+        let spawn = || {
+            review_spawn(
+                ids::AGENT_CLIENT,
+                v1::SpawnAction::RequestReview,
+                ids::NODE_MAP_VIEW,
+            )
+        };
+        let old = submit_spawn(&daemon, spawn()).await.result.expect("old").id;
+        let done = old.clone();
+        daemon
+            .host(move |tx| Ok(crate::mission::set_agent_state(tx, &done, AgentState::Done)))
+            .await
+            .expect("host")
+            .expect("mark done");
+        let new = submit_spawn(&daemon, spawn()).await.result.expect("new").id;
+        assert_ne!(new, old, "a done holder must be replaced, not reused");
+        assert_eq!(
+            submit_review_as(&daemon, &old, 1),
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(
+            submit_review_as(&daemon, &old, 2),
+            Err(tonic::Code::PermissionDenied)
+        );
+        assert_eq!(submit_review_as(&daemon, &new, 2), Ok(()));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn task_ref_review_spawn_queues_body_then_binding_notice() {
+        let (daemon, dir) = seeded_daemon("spawn-review-task-ref");
+        let stage_target = fresh_spawn("reviewer", 0, v1::SpawnAction::RequestReview)
+            .meta
+            .and_then(|meta| meta.target)
+            .expect("target");
+        let review = |task_ref: v1::Ref, head_sha: &str| {
+            let mut request = fresh_spawn("reviewer", 0, v1::SpawnAction::RequestReview);
+            request.lane_id = ids::NODE_MAP_VIEW.into();
+            request.head_sha = head_sha.into();
+            request.task_ref = Some(task_ref);
+            request
+        };
+        let stage = || async {
+            let request = stage_task(stage_target.clone(), "sealed body");
+            let task = v1::Ref {
+                kind: STAGED_BATCH_KIND.into(),
+                id: request.batch_id.clone(),
+                ..Default::default()
+            };
+            let receipt = daemon
+                .submit(&crate::daemon::Actor::owner(), request)
+                .await
+                .expect("stage");
+            assert_ne!(phase(&receipt), Some(v1::ReceiptPhase::Rejected));
+            task
+        };
+        let first = submit_spawn(&daemon, review(stage().await, "sha-1")).await;
+        assert_eq!(rejected_with(&first), None, "{first:?}");
+        let reviewer = first.result.expect("reviewer ref").id;
+        let second = submit_spawn(&daemon, review(stage().await, "sha-2")).await;
+        assert_eq!(rejected_with(&second), None, "{second:?}");
+        assert_eq!(second.result.expect("reviewer ref").id, reviewer);
+        let (binding, queued) = daemon.read(|s| {
+            (
+                s.internal.agents[&reviewer].review_binding.clone(),
+                thread_queue(s, &reviewer),
+            )
+        });
+        let slot = binding.expect("review binding").review_slot_id;
+        let lane = ids::NODE_MAP_VIEW;
+        assert_eq!(
+            queued,
+            vec![
+                "sealed body".to_owned(),
+                format!(
+                    "Review binding: lane_id={lane}, head_sha=sha-1, review_slot_id={slot}, review_round=1"
+                ),
+                "sealed body".to_owned(),
+                format!(
+                    "Review binding: lane_id={lane}, head_sha=sha-2, review_slot_id={slot}, review_round=2"
+                ),
+            ]
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn pin_generations_never_repeat_after_the_pin_is_recreated() {
+        use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
+        let (daemon, dir) = seeded_daemon("pin-generation");
+        let receipt = submit_spawn(
+            &daemon,
+            fresh_spawn("implementer", 1, v1::SpawnAction::Implement),
+        )
+        .await;
+        let child = receipt.result.expect("child ref").id;
+        let authority = McpTokenAuthority::from_key([0x5a; 32]);
+        let pin_of =
+            |child: String| daemon.read(move |s| s.tables.pins.get(&child).cloned().expect("pin"));
+        let mut generations = vec![pin_of(child.clone()).generation];
+        for step in 0..2 {
+            authority
+                .mint_agent_token(
+                    &daemon,
+                    MintTokenSpec {
+                        agent_id: child.clone(),
+                        role_key: "implementer".into(),
+                        mission_id: ids::MISSION_LIVE.into(),
+                        owner_epoch: 1,
+                        pin_generation: *generations.last().expect("generation"),
+                    },
+                )
+                .await
+                .expect("mint token");
+            let prior = pin_of(child.clone());
+            let agent = child.clone();
+            let pin = daemon
+                .host(move |tx| {
+                    tx.remove::<v1::Pin>(&agent);
+                    let route = prior.route.clone().expect("route");
+                    if step == 0 {
+                        pin_initial_route(tx, &agent, &route)
+                    } else {
+                        apply_manual_route_switch(
+                            tx,
+                            &agent,
+                            route,
+                            &prior.account_key,
+                            ContextPolicy::default(),
+                            RouteExecutionMode::LocalExecution,
+                            None,
+                            0,
+                            "test",
+                        )
+                    }
+                })
+                .await
+                .expect("host")
+                .expect("recreate pin");
+            generations.push(pin.generation);
+        }
+        let mut unique = generations.clone();
+        unique.dedup();
+        assert_eq!(
+            unique, generations,
+            "pin generation repeated: {generations:?}"
+        );
+        assert!(
+            generations.windows(2).all(|w| w[0] < w[1]),
+            "{generations:?}"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn spawn_task_ref_queues_one_initial_message_and_never_orphans() {
+        use crate::daemon::Actor;
+        let dir = std::env::temp_dir().join(format!("akort-task-ref-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon");
+        let owner = Actor::owner();
+        let spawn_target = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            mission_id: Some(ids::MISSION_LIVE.into()),
+            ..Default::default()
+        };
+        let stage = |actor: Actor, target: v1::Target| {
+            let daemon = daemon.clone();
+            async move {
+                let request = stage_task(target, "do the thing");
+                let task = v1::Ref {
+                    kind: STAGED_BATCH_KIND.into(),
+                    id: request.batch_id.clone(),
+                    ..Default::default()
+                };
+                let receipt = daemon.submit(&actor, request).await.expect("stage");
+                assert_ne!(
+                    phase(&receipt),
+                    Some(v1::ReceiptPhase::Rejected),
+                    "{receipt:?}"
+                );
+                task
+            }
+        };
+        let spawn_with = |task: v1::Ref, owned: usize, action: v1::SpawnAction| {
+            let mut request = spawn_request("implementer", owned, action);
+            request.meta.as_mut().expect("meta").client_request_id =
+                uuid::Uuid::now_v7().to_string();
+            request.meta.as_mut().expect("meta").device_id = "desktop-local".into();
+            request.task_ref = Some(task);
+            request
+        };
+        let snapshot = |task_id: String| {
+            daemon.read(move |s| {
+                (
+                    s.tables.agents.len(),
+                    s.tables.queue_items.len(),
+                    s.internal
+                        .staged_bindings
+                        .get(&task_id)
+                        .map(|b| b.target_key.clone()),
+                )
+            })
+        };
+
+        let other_target = v1::Target {
+            mission_id: Some(ids::MISSION_SEARCH.into()),
+            ..spawn_target.clone()
+        };
+        let denied = [
+            (
+                stage(owner.clone(), spawn_target.clone()).await,
+                5,
+                v1::SpawnAction::Implement,
+                v1::IssueCode::SliceTooLarge,
+            ),
+            (
+                stage(owner.clone(), other_target).await,
+                1,
+                v1::SpawnAction::Implement,
+                v1::IssueCode::PermissionDenied,
+            ),
+            (
+                stage(
+                    Actor::owner_with("someone-else", "desktop-local"),
+                    spawn_target.clone(),
+                )
+                .await,
+                1,
+                v1::SpawnAction::Implement,
+                v1::IssueCode::PermissionDenied,
+            ),
+        ];
+        for (task, owned, action, code) in denied {
+            let before = snapshot(task.id.clone());
+            let receipt = daemon
+                .submit(&owner, spawn_with(task.clone(), owned, action))
+                .await
+                .expect("submit");
+            assert_eq!(
+                phase(&receipt),
+                Some(v1::ReceiptPhase::Rejected),
+                "{receipt:?}"
+            );
+            assert_eq!(
+                receipt.issue.as_ref().and_then(|i| i.code),
+                Some(code as i32),
+                "{receipt:?}"
+            );
+            assert_eq!(snapshot(task.id), before, "denied spawn left an orphan");
+        }
+
+        let task = stage(owner.clone(), spawn_target.clone()).await;
+        let receipt = daemon
+            .submit(
+                &owner,
+                spawn_with(task.clone(), 1, v1::SpawnAction::Implement),
+            )
+            .await
+            .expect("spawn");
+        assert_ne!(
+            phase(&receipt),
+            Some(v1::ReceiptPhase::Rejected),
+            "{receipt:?}"
+        );
+        let child = receipt.result.expect("child ref").id;
+        let (thread, queued) = daemon.read({
+            let child = child.clone();
+            move |s| {
+                let thread = s.tables.agents[&child].thread_id.clone();
+                let queued: Vec<v1::QueueItem> = s
+                    .tables
+                    .queue_items
+                    .values()
+                    .filter(|item| item.thread_id == thread)
+                    .cloned()
+                    .collect();
+                (thread, queued)
+            }
+        });
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(
+            queued[0].message_ref.as_ref().map(|r| r.id.as_str()),
+            Some(task.id.as_str())
+        );
+        assert_eq!(queued[0].text_preview, "do the thing");
+        let child_target = v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            thread_id: Some(thread),
+            entity_id: Some(child.clone()),
+            ..Default::default()
+        };
+        assert_eq!(snapshot(task.id.clone()).2, Some(target_key(&child_target)));
+
+        let promoted = daemon
+            .submit(
+                &owner,
+                v1::SteerRequest {
+                    meta: Some(v1::CommandMeta {
+                        client_request_id: uuid::Uuid::now_v7().to_string(),
+                        target: Some(child_target),
+                        device_id: "desktop-local".into(),
+                        ..Default::default()
+                    }),
+                    turn_id: format!("turn-{child}-1"),
+                    method: Some(v1::SteerMethod::SendNow as i32),
+                    message_ref: None,
+                    promote_item_id: Some(ref_id(&queued[0].r#ref)),
+                },
+            )
+            .await
+            .expect("steer");
+        assert_ne!(
+            phase(&promoted),
+            Some(v1::ReceiptPhase::Rejected),
+            "{promoted:?}"
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(crate) async fn put_session(
+        daemon: &AkortDaemon,
+        agent_id: &str,
+        state: crate::harness::session_store::HandleState,
+    ) {
+        use crate::harness::session_store::{LaunchMarker, SessionHandle, put_handle};
+        let handle = SessionHandle {
+            key: crate::harness::pool::SessionKey {
+                agent_id: agent_id.into(),
+                harness_key: "codex".into(),
+                provider_key: "openai".into(),
+                account_key: "acct-admission".into(),
+            },
+            external_session_id: Some("ext-admission".into()),
+            state,
+            process_gen: 1,
+            session_gen: 1,
+            resume_attempt_id: None,
+            launch_marker: LaunchMarker::Idle,
+            control_channel_uri: None,
+            process_group_token: None,
+            session_bind_token: None,
+            last_delivered_ordinal: 0,
+            last_activity_ms: 0,
+            checkpoint_ref: None,
+        };
+        daemon
+            .host(move |tx| put_handle(tx, &handle).map_err(|_| issue(IssueCode::Unsupported)))
+            .await
+            .expect("host")
+            .expect("put handle");
+    }
+
+    struct Rig {
+        dir: std::path::PathBuf,
+        daemon: Arc<AkortDaemon>,
+        agent: String,
+        thread: String,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn idle_coordinator_rig(state: crate::harness::session_store::HandleState) -> Rig {
+        let dir = std::env::temp_dir().join(format!("akort-admission-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon");
+        let agent = ids::AGENT_COORDINATOR.to_owned();
+        let thread = daemon.read(|s| s.tables.agents[ids::AGENT_COORDINATOR].thread_id.clone());
+        let (a, t) = (agent.clone(), thread.clone());
+        daemon
+            .host(move |tx| {
+                let backlog: Vec<String> = tx
+                    .rows::<v1::QueueItem>()
+                    .iter()
+                    .filter(|(_, item)| item.thread_id == t)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in backlog {
+                    tx.remove::<v1::QueueItem>(&id);
+                }
+                let waves: Vec<String> = tx
+                    .rows::<v1::Wave>()
+                    .iter()
+                    .filter(|(_, wave)| wave.parent_id == a)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in waves {
+                    tx.remove::<v1::Wave>(&id);
+                }
+                set_agent_state(tx, &a, AgentState::Waiting);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("idle coordinator");
+        put_session(&daemon, &agent, state).await;
+        Rig {
+            dir,
+            daemon,
+            agent,
+            thread,
+        }
+    }
+
+    impl Rig {
+        fn target(&self) -> v1::Target {
+            v1::Target {
+                environment_id: ids::ENV_LOCAL.into(),
+                thread_id: Some(self.thread.clone()),
+                entity_id: Some(self.agent.clone()),
+                ..Default::default()
+            }
+        }
+
+        async fn send(&self, actor: &crate::daemon::Actor, text: &str) -> (v1::Receipt, String) {
+            let stage = stage_task(self.target(), text);
+            let batch_id = stage.batch_id.clone();
+            let staged = self.daemon.submit(actor, stage).await.expect("stage");
+            assert_ne!(
+                phase(&staged),
+                Some(v1::ReceiptPhase::Rejected),
+                "{staged:?}"
+            );
+            let receipt = self
+                .daemon
+                .submit(
+                    actor,
+                    v1::SendRequest {
+                        meta: Some(v1::CommandMeta {
+                            client_request_id: uuid::Uuid::now_v7().to_string(),
+                            target: Some(self.target()),
+                            device_id: "desktop-local".into(),
+                            ..Default::default()
+                        }),
+                        message_ref: Some(v1::Ref {
+                            kind: STAGED_BATCH_KIND.into(),
+                            id: batch_id.clone(),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .expect("send");
+            (receipt, batch_id)
+        }
+
+        fn delivered(&self) -> Vec<String> {
+            let thread = self.thread.clone();
+            self.daemon.read(move |s| {
+                s.tables
+                    .transcript
+                    .values()
+                    .filter(|item| item.thread_id == thread)
+                    .filter_map(|item| match &item.body {
+                        Some(v1::transcript_item::Body::Text(text)) => Some(text.text.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn send_while_hibernating_is_delivered_without_a_hold() {
+        use crate::harness::session_store::HandleState;
+        let rig = idle_coordinator_rig(HandleState::Hibernating).await;
+        let mut expected = rig.delivered();
+        let (receipt, _) = rig.send(&crate::daemon::Actor::owner(), "cold hello").await;
+        assert_ne!(
+            phase(&receipt),
+            Some(v1::ReceiptPhase::Rejected),
+            "{receipt:?}"
+        );
+        assert_ne!(
+            receipt.result.as_ref().map(|r| r.kind.as_str()),
+            Some("outbox")
+        );
+        expected.push("cold hello".into());
+        assert_eq!(rig.delivered(), expected);
+    }
 }

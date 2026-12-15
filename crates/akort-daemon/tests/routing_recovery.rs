@@ -33,6 +33,7 @@ async fn spawn(daemon: &AkortDaemon, role: &str, pool: Option<&str>) -> String {
                 wave_id: None,
                 expected_wave_generation: None,
                 stages: Vec::new(),
+                ..Default::default()
             },
         )
         .await

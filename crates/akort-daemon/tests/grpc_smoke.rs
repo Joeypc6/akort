@@ -1802,6 +1802,7 @@ async fn spawned_queued_child_reaches_mission_interest_live_and_on_replay() {
                 wave_id: None,
                 expected_wave_generation: None,
                 stages: Vec::new(),
+                ..Default::default()
             },
         )
         .await
@@ -2563,6 +2564,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
                 ..Default::default()
             }),
             action: Some(v1::McpServerAction::Disable as i32),
+            config: None,
         })
         .await
         .expect("disable mcp")
@@ -2942,13 +2944,14 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         .drain_agent_outbox(&pass1_runner)
         .await
         .expect("drain pass 1");
+    // Stale-intent rule: the inline steer's turn moved under the later SafeRestart, so it settles stale undispatched.
     assert_eq!(
         report1,
         AgentOutboxReport {
-            claimed: 3,
-            settled: 1,
+            claimed: 2,
+            settled: 0,
             retryable: 2,
-            failed: 0,
+            failed: 1,
             uncertain: 0,
         }
     );
@@ -2960,9 +2963,12 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         Some(promote_receipt.client_request_id.clone()),
         "transient failure keeps promoted queue item claimed rather than dropping it"
     );
+    // Stale-intent rule: the superseded inline steer's receipt fails with StaleTurn.
+    let inline_settled = lookup_receipt(&daemon, &inline_receipt.client_request_id).await;
+    assert_eq!(phase(&inline_settled), v1::ReceiptPhase::Failed);
     assert_eq!(
-        phase(&lookup_receipt(&daemon, &inline_receipt.client_request_id).await),
-        v1::ReceiptPhase::Completed
+        inline_settled.issue.and_then(|issue| issue.code),
+        Some(v1::IssueCode::StaleTurn as i32)
     );
     assert_eq!(
         phase(&lookup_receipt(&daemon, &promote_receipt.client_request_id).await),
@@ -4276,10 +4282,11 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
         })
         .await
         .expect("drain restarts");
-    assert_eq!(restart_pass.settled, 2);
+    // Stale-intent rule: device B's later restart moved the turn, so device A's earlier restart settles stale.
+    assert_eq!((restart_pass.settled, restart_pass.failed), (1, 1));
     assert_eq!(
         receipt_phase(&daemon, &device_a, &shared_restart_rid).await,
-        v1::ReceiptPhase::Completed
+        v1::ReceiptPhase::Failed
     );
     assert_eq!(
         receipt_phase(&daemon, &device_b, &shared_restart_rid).await,
@@ -4486,7 +4493,8 @@ async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
         .drain_agent_outbox(&AcceptAllRunner)
         .await
         .expect("drain colon outbox");
-    assert_eq!(drained.settled, 4);
+    // Stale-intent rule: device B's later restart supersedes device A's on the same agent.
+    assert_eq!((drained.settled, drained.failed), (3, 1));
     assert_eq!(
         receipt_phase(&daemon, &dev_a, &shared_steer_rid).await,
         v1::ReceiptPhase::Completed
@@ -4495,9 +4503,10 @@ async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
         receipt_phase(&daemon, &dev_b, &shared_steer_rid).await,
         v1::ReceiptPhase::Completed
     );
+    // Stale-intent rule: the superseded restart's receipt fails instead of completing.
     assert_eq!(
         receipt_phase(&daemon, &dev_a, &shared_restart_rid).await,
-        v1::ReceiptPhase::Completed
+        v1::ReceiptPhase::Failed
     );
     assert_eq!(
         receipt_phase(&daemon, &dev_b, &shared_restart_rid).await,

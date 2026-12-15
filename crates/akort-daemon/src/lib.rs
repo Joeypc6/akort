@@ -1,10 +1,12 @@
 pub mod authz;
 pub mod clock;
+pub mod containment;
 pub mod daemon;
 pub mod error;
 pub mod fixture;
 pub mod harness;
 mod host;
+pub mod mcp;
 pub mod mission;
 pub mod paging;
 pub mod plan_engine;
