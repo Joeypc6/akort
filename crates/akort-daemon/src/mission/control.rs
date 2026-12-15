@@ -6,7 +6,7 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode, PermissionScope, RuntimeMode};
 use rusqlite::params;
 
-use super::waves::{enqueue_system_wake, wake_deliverable};
+use super::waves::enqueue_system_wake;
 use super::{
     bump, enum_field, mission_of_agent, refresh_mission, required, revision, set_agent_state,
     target,
@@ -616,7 +616,7 @@ fn evaluate_stages(tx: &mut Tx, agent_id: &str) -> Result<StageGate, Rejection> 
     let Some(first_unmet) = unmet.first().cloned() else {
         return Ok(StageGate::Met);
     };
-    if !wake_deliverable(tx, agent_id) {
+    if tx.get::<v1::Agent>(agent_id).is_none() {
         return Ok(StageGate::Spent(first_unmet));
     }
     let turn_id = tx
