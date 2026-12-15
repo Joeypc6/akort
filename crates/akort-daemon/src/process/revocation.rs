@@ -1,11 +1,10 @@
 //! Process-effects worker: sole consumer of `lease_revocation` and `kill_process`, woken by `process_effects_notify`.
-//! Every intent carries a roster of full identities (env, ref, pid, start identity, pgid), each moving `Bound →
-//! Signaling(n) → Signaled(n) → Quiescent(n) | Orphaned(n) | Unknown(n)`; a lease fence and a direct kill run the same
-//! step: freeze each group to a fixpoint, SIGKILL the frozen set, re-check on the next attempt. Write-ahead: every
-//! identity is committed as `Signaling` to the claimed intent before it receives any signal, so a reclaim resumes from
-//! it. Identities never leave a roster; settle and Owner confirm both read the one pure `verdict`.
+//! Guarantee: a fence auto-releases only when its roster is one local process, observed alive as neither a group leader
+//! nor a parent, whose own pid is now proven gone (no task holds it, or it names another start identity). Zombies,
+//! groups, children, several identities and unreadable state are unproven: the fence stays REVOKING until the Owner's
+//! `ForceRelease{confirm_quiesced}`. Live identities get a best-effort pidfd SIGKILL, written ahead to the roster and
+//! never feeding a release. Group quiescence is deferred to the cgroup v2 post-merge hook H7.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +20,7 @@ use super::{
     holder_processes, is_revoking,
 };
 use crate::daemon::AkortDaemon;
-use crate::error::{GuardrailEvent, GuardrailKind, Rejection, issue};
+use crate::error::{Rejection, issue};
 use crate::state::ref_id;
 use crate::storage::Tx;
 
@@ -30,26 +29,20 @@ pub const KIND_KILL_PROCESS: &str = "kill_process";
 
 const RETRY_BASE: Duration = Duration::from_millis(250);
 const RETRY_CAP: Duration = Duration::from_secs(30);
-/// Scan → freeze rounds per group and attempt; hitting it leaves the group Unknown, never released.
-pub const MAX_FREEZE_ROUNDS: usize = 8;
-/// Full `/proc` scans per drain pass; intents past it wait for the next pass.
-pub const SCANS_PER_DRAIN: usize = 64;
-/// Identities one roster may hold; a group that would grow past it stays Unknown.
+/// New identities one roster may take; a fence that could not bind one stays unproven.
 pub const MAX_ROSTER: usize = 1024;
 
 pub fn is_process_effect_kind(kind: &str) -> bool {
     matches!(kind, KIND_LEASE_REVOCATION | KIND_KILL_PROCESS)
 }
 
-/// One process a roster must quiesce; every field is part of its proof key.
+/// One process a roster must prove gone; every field is part of its proof key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub process_ref: String,
     pub environment_id: String,
     pub pid: u32,
     pub start_identity: String,
-    /// Its own pid for a registered process; the leader's for a group member found by enumeration.
-    pub pgid: u32,
 }
 
 impl Identity {
@@ -59,44 +52,47 @@ impl Identity {
             environment_id: process.environment_id.clone(),
             pid: process.pid,
             start_identity: process.start_identity.clone(),
-            pgid: process.pid,
         }
-    }
-
-    fn target(&self) -> (u32, String) {
-        (self.pid, self.start_identity.clone())
-    }
-
-    fn is_leader(&self) -> bool {
-        self.pid == self.pgid
-    }
-
-    fn observation(&self, outcome: &str) -> String {
-        format!(
-            "{outcome}:{}:{}:{}",
-            self.process_ref, self.pid, self.start_identity
-        )
     }
 }
 
-/// Per-identity state; the number is the attempt that recorded it.
+/// Per-identity state; the number is the attempt that observed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     Bound,
-    /// Written ahead of its first signal (SIGSTOP, then SIGKILL); a reclaim finds it and signals again.
-    Signaling(u64),
-    /// SIGKILL was delivered or found it gone; the next attempt re-checks the group.
-    Signaled(u64),
-    Quiescent(u64),
-    /// Gone, but its PGID holds processes not provably its own: never signalled, the Owner attests.
-    Orphaned(u64),
+    /// Verified running (a zombie included); a SIGKILL was written ahead and sent.
+    Alive(u64),
+    /// Its pid is held by no task, or by another start identity.
+    Exited(u64),
+    /// Earlier roster shapes' phases are re-observed rather than trusted.
+    #[serde(
+        alias = "Signaling",
+        alias = "Signaled",
+        alias = "Quiescent",
+        alias = "Orphaned"
+    )]
     Unknown(u64),
+}
+
+/// What the live observations said about the identity's process tree; only `Single` can auto-release.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Shape {
+    #[default]
+    Unobserved,
+    Single,
+    /// Ever seen leading a group, with children, or with an unreadable tree.
+    Grouped,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub identity: Identity,
     pub phase: Phase,
+    #[serde(default)]
+    pub shape: Shape,
+    /// Holder-lane owner the latest complete observation of this identity ran under.
+    #[serde(default)]
+    pub owner: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,83 +100,57 @@ pub struct Member {
 pub struct Roster(pub Vec<Member>);
 
 impl Roster {
-    /// Adds `identity` as `Bound` unless the roster already holds exactly it.
-    fn bind(&mut self, identity: Identity) {
-        if !self.0.iter().any(|member| member.identity == identity) {
-            self.0.push(Member {
-                identity,
-                phase: Phase::Bound,
-            });
+    /// Adds `identity` as `Bound`; `false` only when it is new and the roster is full.
+    fn bind(&mut self, identity: Identity) -> bool {
+        if self.0.iter().any(|member| member.identity == identity) {
+            return true;
         }
+        if self.0.len() >= MAX_ROSTER {
+            return false;
+        }
+        self.0.push(Member {
+            identity,
+            phase: Phase::Bound,
+            shape: Shape::Unobserved,
+            owner: String::new(),
+        });
+        true
     }
 
-    fn bind_registered(&mut self, processes: &[v1::OwnedProcess]) {
+    fn bind_registered(&mut self, processes: &[v1::OwnedProcess]) -> bool {
+        let mut bound = true;
         for process in processes {
-            self.bind(Identity::registered(process));
+            bound &= self.bind(Identity::registered(process));
         }
-    }
-
-    fn local<'a>(&'a self, env: &'a str) -> impl Iterator<Item = &'a Member> + 'a {
-        self.0
-            .iter()
-            .filter(move |member| member.identity.environment_id == env)
-    }
-
-    fn orphan(&self, env: &str) -> Option<String> {
-        self.local(env)
-            .find(|member| matches!(member.phase, Phase::Orphaned(_)))
-            .map(|member| member.identity.observation("orphaned"))
-    }
-
-    /// Indices of the local identities bound under `pgid`.
-    fn group(&self, env: &str, pgid: u32) -> Vec<usize> {
-        (0..self.0.len())
-            .filter(|&i| {
-                let id = &self.0[i].identity;
-                id.environment_id == env && id.pgid == pgid
-            })
-            .collect()
+        bound
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// A local identity is Bound, Signaling or Unknown: nothing about it is proven.
+    /// A local identity is not proven gone, or an identity could not be bound.
     Unproven,
-    /// Every local identity was signalled or proven; a signalled one still needs its re-check.
-    Signaled,
-    /// The roster is non-empty, wholly local, and every identity is Quiescent.
-    Quiescent,
-    /// Every local identity is Quiescent or Orphaned, and an orphan, a remote identity or an empty roster is left
-    /// for the Owner to attest (D-11).
+    /// One local `Single` identity, proven gone: the worker may release.
+    Released,
+    /// Every local identity is gone, but the roster is not a single verified process: Owner attests (D-11).
     AwaitsOwner,
 }
 
-/// The one predicate: settle needs `Quiescent`; Owner confirm and a finished direct kill accept `AwaitsOwner` too.
-pub fn verdict(roster: &Roster, env: &str) -> Verdict {
-    let local: Vec<Phase> = roster.local(env).map(|member| member.phase).collect();
-    let unproven = |phase: &Phase| {
-        matches!(
-            phase,
-            Phase::Bound | Phase::Signaling(_) | Phase::Unknown(_)
-        )
-    };
-    if local.iter().any(unproven) {
+/// The one predicate for worker settle and Owner confirm.
+pub fn verdict(fence: &Fence, env: &str) -> Verdict {
+    let local: Vec<&Member> = fence
+        .roster
+        .0
+        .iter()
+        .filter(|member| member.identity.environment_id == env)
+        .collect();
+    let gone = |member: &&Member| matches!(member.phase, Phase::Exited(_));
+    if fence.overflow || !local.iter().all(gone) {
         return Verdict::Unproven;
     }
-    if local
-        .iter()
-        .any(|phase| matches!(phase, Phase::Signaled(_)))
-    {
-        return Verdict::Signaled;
-    }
-    let all_quiescent = local
-        .iter()
-        .all(|phase| matches!(phase, Phase::Quiescent(_)));
-    if !local.is_empty() && local.len() == roster.0.len() && all_quiescent {
-        Verdict::Quiescent
-    } else {
-        Verdict::AwaitsOwner
+    match local.as_slice() {
+        [only] if fence.roster.0.len() == 1 && only.shape == Shape::Single => Verdict::Released,
+        _ => Verdict::AwaitsOwner,
     }
 }
 
@@ -191,7 +161,7 @@ pub enum Kind {
     Kill,
 }
 
-/// One intent: a lease fence, or a kill of `roster[0]` (its group, or exactly it when `exact`).
+/// One intent: a lease fence, or a kill of exactly its roster.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fence {
     #[serde(skip)]
@@ -200,12 +170,14 @@ pub struct Fence {
     pub lease_id: String,
     pub fence: u64,
     pub holder_id: String,
-    /// Owner of the holder lane the roster was last observed under; a confirm against another owner is stale.
+    /// Holder-lane owner of the latest complete observation; a confirm against another owner is stale.
     pub holder_owner: String,
     pub attempt: u64,
-    /// Signal exactly the roster, never its groups (a legacy revocation member kill).
+    /// A retry waiting for the backoff timer (a fresh or re-armed attempt runs on notification).
     #[serde(default)]
-    pub exact: bool,
+    pub backoff: bool,
+    #[serde(default)]
+    pub overflow: bool,
     pub roster: Roster,
 }
 
@@ -217,12 +189,13 @@ impl Fence {
         processes: &[v1::OwnedProcess],
     ) -> Self {
         let mut roster = Roster::default();
-        roster.bind_registered(processes);
+        let overflow = !roster.bind_registered(processes);
         Self {
             lease_id: lease_id.to_owned(),
             fence: lease.fence,
             holder_id: lease.holder_id.clone(),
             holder_owner,
+            overflow,
             roster,
             ..Self::default()
         }
@@ -230,7 +203,7 @@ impl Fence {
 
     pub(crate) fn kill(process: &v1::OwnedProcess) -> Self {
         let mut roster = Roster::default();
-        roster.bind_registered(std::slice::from_ref(process));
+        roster.bind(Identity::registered(process));
         Self {
             kind: Kind::Kill,
             roster,
@@ -242,7 +215,6 @@ impl Fence {
         self.kind == Kind::Revocation
     }
 
-    /// Whether signalling is scoped to a lease fence that must still be REVOKING.
     fn guarded(&self) -> bool {
         !self.lease_id.is_empty()
     }
@@ -269,26 +241,34 @@ fn revocation_key(lease_id: &str, fence: u64) -> String {
     format!("{KIND_LEASE_REVOCATION}:{lease_id}:{fence}")
 }
 
-pub(crate) fn enqueue(tx: &mut Tx, fence: &Fence) {
-    let kind = match fence.kind {
+fn kind_name(fence: &Fence) -> &'static str {
+    match fence.kind {
         Kind::Revocation => KIND_LEASE_REVOCATION,
         Kind::Kill => KIND_KILL_PROCESS,
-    };
-    let body = serde_json::to_vec(fence).unwrap_or_default();
-    let (target_kind, target_id) = fence.target();
-    tx.enqueue(fence.intent_key(), kind, (target_kind, &target_id), body);
+    }
 }
 
-/// The one decode adapter: the current roster, the two earlier JSON revocation shapes, the JSON kill payloads
-/// (a member kill keeps its fence and exact scope), and the original binary kill (little-endian pid; its key
-/// `kill:<ref>:<start identity>` holds the identity).
+/// Stages the intent; the commit inserts it (or keeps an existing row) and wakes the worker.
+pub(crate) fn enqueue(tx: &mut Tx, fence: &Fence) {
+    let body = serde_json::to_vec(fence).unwrap_or_default();
+    let (target_kind, target_id) = fence.target();
+    tx.enqueue(
+        fence.intent_key(),
+        kind_name(fence),
+        (target_kind, &target_id),
+        body,
+    );
+}
+
+/// The one decode adapter: the current roster, the two earlier JSON revocation shapes, the JSON kill payloads (a
+/// member kill keeps its fence), and the original binary kill (little-endian pid; its key `kill:<ref>:<start>` holds
+/// the identity).
 pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) -> Option<Fence> {
-    let identity = |process_ref: &str, environment_id: &str, pid, start: &str, pgid| Identity {
+    let identity = |process_ref: &str, environment_id: &str, pid, start: &str| Identity {
         process_ref: process_ref.to_owned(),
         environment_id: environment_id.to_owned(),
         pid,
         start_identity: start.to_owned(),
-        pgid,
     };
     let fence_kind = match kind {
         KIND_LEASE_REVOCATION => Kind::Revocation,
@@ -305,9 +285,8 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
         if start.is_empty() {
             return None;
         }
-        let pid = u32::from_le_bytes(bytes);
         let mut roster = Roster::default();
-        roster.bind(identity(target_id, env, pid, start, pid));
+        roster.bind(identity(target_id, env, u32::from_le_bytes(bytes), start));
         return Some(Fence {
             kind: Kind::Kill,
             roster,
@@ -322,57 +301,54 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
         holder_id: wire.holder_id,
         holder_owner: wire.holder_owner,
         attempt: wire.attempt,
-        exact: wire.exact,
+        backoff: wire.backoff,
+        overflow: wire.overflow,
         roster: wire.roster,
     };
-    for bound in &wire.processes {
-        let (env_id, pid) = (&bound.environment_id, bound.pid);
-        let process_ref = &bound.process_ref;
-        fence.roster.bind(identity(
+    let mut bound = true;
+    for legacy in &wire.processes {
+        let (process_ref, env_id) = (&legacy.process_ref, &legacy.environment_id);
+        bound &= fence.roster.bind(identity(
             process_ref,
             env_id,
-            pid,
-            &bound.start_identity,
-            pid,
+            legacy.pid,
+            &legacy.start_identity,
         ));
-        for (member, start) in &bound.known_members {
-            fence
+        for (member, start) in &legacy.known_members {
+            bound &= fence
                 .roster
-                .bind(identity(process_ref, env_id, *member, start, pid));
+                .bind(identity(process_ref, env_id, *member, start));
         }
     }
     if let (Some(pid), Some(start)) = (wire.pid, wire.start_identity.as_deref()) {
         if fence_kind == Kind::Revocation {
             let process_ref = wire.holder_process_ref.as_deref().unwrap_or_default();
             let env_id = &wire.holder_environment_id;
-            fence
-                .roster
-                .bind(identity(process_ref, env_id, pid, start, pid));
+            bound &= fence.roster.bind(identity(process_ref, env_id, pid, start));
         } else {
-            fence.roster.bind(identity(target_id, env, pid, start, pid));
+            fence.roster.bind(identity(target_id, env, pid, start));
             match wire.origin {
-                Some(LegacyOrigin::Request { attempt }) => {
-                    fence.attempt = attempt;
-                    for (member, member_start) in &wire.known_members {
-                        let member = identity(target_id, env, *member, member_start, pid);
-                        fence.roster.bind(member);
-                    }
-                }
+                Some(LegacyOrigin::Request { attempt }) => fence.attempt = attempt,
                 Some(LegacyOrigin::Revocation {
                     lease_id,
                     fence: at,
                 }) => {
                     fence.lease_id = lease_id;
                     fence.fence = at;
-                    fence.exact = true;
                 }
                 None => {}
             }
+            for (member, member_start) in &wire.known_members {
+                bound &= fence
+                    .roster
+                    .bind(identity(target_id, env, *member, member_start));
+            }
         }
     }
+    fence.overflow |= !bound;
     let valid = match fence_kind {
         Kind::Revocation => fence.guarded(),
-        Kind::Kill => !fence.roster.0.is_empty() && (fence.guarded() || !fence.exact),
+        Kind::Kill => !fence.roster.0.is_empty(),
     };
     valid.then_some(fence)
 }
@@ -386,7 +362,8 @@ struct Wire {
     holder_id: String,
     holder_owner: String,
     attempt: u64,
-    exact: bool,
+    backoff: bool,
+    overflow: bool,
     roster: Roster,
     processes: Vec<LegacyBound>,
     holder_environment_id: String,
@@ -413,43 +390,30 @@ enum LegacyOrigin {
     Revocation { lease_id: String, fence: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProcessSignal {
-    Stop,
-    Kill,
-    Cont,
-}
-
 /// Signals exactly `(pid, start_identity)` or nothing; implementations must never signal by bare pid or PGID.
 pub trait ProcessSignaler: Send + Sync {
-    fn signal(&self, pid: u32, start_identity: &str, signal: ProcessSignal) -> SignalOutcome;
+    fn kill(&self, pid: u32, start_identity: &str) -> SignalOutcome;
 }
 
-/// Signals through `process::signal_verified` (pidfd-bound identity).
+/// SIGKILL through `process::signal_verified` (pidfd-bound identity).
 #[derive(Debug, Default, Clone, Copy)]
-pub struct PidfdSignaler;
+pub struct PidfdKill;
 
-impl ProcessSignaler for PidfdSignaler {
+impl ProcessSignaler for PidfdKill {
     #[cfg(unix)]
-    fn signal(&self, pid: u32, start_identity: &str, signal: ProcessSignal) -> SignalOutcome {
-        use rustix::process::Signal;
-        let signal = match signal {
-            ProcessSignal::Stop => Signal::STOP,
-            ProcessSignal::Kill => Signal::KILL,
-            ProcessSignal::Cont => Signal::CONT,
-        };
-        super::signal_verified(pid, start_identity, signal)
+    fn kill(&self, pid: u32, start_identity: &str) -> SignalOutcome {
+        super::signal_verified(pid, start_identity, rustix::process::Signal::KILL)
     }
 
     #[cfg(not(unix))]
-    fn signal(&self, _pid: u32, _start: &str, _signal: ProcessSignal) -> SignalOutcome {
+    fn kill(&self, _pid: u32, _start_identity: &str) -> SignalOutcome {
         SignalOutcome::Failed("identity-bound signalling needs Linux pidfds".to_owned())
     }
 }
 
 /// Starts the process-effects worker; it exits on daemon shutdown.
 pub fn spawn_revocation_worker(daemon: Arc<AkortDaemon>) -> tokio::task::JoinHandle<()> {
-    spawn_process_effects_worker(daemon, Arc::new(ProcfsHost), Arc::new(PidfdSignaler))
+    spawn_process_effects_worker(daemon, Arc::new(ProcfsHost), Arc::new(PidfdKill))
 }
 
 /// `spawn_revocation_worker` over an injected process host and signaler.
@@ -546,7 +510,6 @@ pub async fn drain_process_effects(
         })
         .await?;
     let env = daemon.environment_id().to_owned();
-    let mut budget = SCANS_PER_DRAIN;
     let mut report = DrainReport::default();
     for effect in pending {
         let target_kind = if effect.kind == KIND_KILL_PROCESS {
@@ -571,21 +534,14 @@ pub async fn drain_process_effects(
             }
             continue;
         };
-        if (fence.attempt > 0 && !include_retries) || budget == 0 {
+        if fence.backoff && !include_retries {
             report.retries_pending += 1;
             continue;
         }
         if !claim_effect(daemon, &effect.key, target_kind, &effect.target_id).await? {
             continue;
         }
-        let step = Step {
-            daemon,
-            host,
-            signaler,
-            key: effect.key,
-            env: &env,
-        };
-        let retry = step.run(fence, &mut budget).await?;
+        let retry = run(daemon, host, signaler, effect.key, fence, &env).await?;
         report.processed += 1;
         if retry {
             report.retries_pending += 1;
@@ -683,9 +639,10 @@ fn persist(tx: &mut Tx, key: &str, fence: &Fence) -> Result<(), Rejection> {
     Ok(())
 }
 
-/// Retries in place: the same row goes back to pending with the next attempt, so a fence keeps one row.
-fn retry(tx: &mut Tx, key: &str, mut fence: Fence) -> Result<bool, Rejection> {
+/// Puts the same row back to pending with the next attempt, so a fence keeps one row for its whole life.
+fn requeue(tx: &mut Tx, key: &str, mut fence: Fence, backoff: bool) -> Result<bool, Rejection> {
     fence.attempt += 1;
+    fence.backoff = backoff;
     persist(tx, key, &fence)?;
     set_state(tx, key, "pending")?;
     Ok(true)
@@ -720,265 +677,86 @@ fn still_revoking(tx: &Tx, fence: &Fence) -> bool {
         .is_some_and(|lease| lease.fence == fence.fence && is_revoking(lease))
 }
 
-struct Step<'a> {
-    daemon: &'a AkortDaemon,
-    host: &'a dyn ProcessHost,
-    signaler: &'a dyn ProcessSignaler,
-    key: String,
-    env: &'a str,
+/// Settles `key` as superseded when its lease fence moved on; `true` if it did.
+fn superseded(tx: &mut Tx, key: &str, fence: &Fence) -> Result<bool, Rejection> {
+    if !fence.guarded() || still_revoking(tx, fence) {
+        return Ok(false);
+    }
+    let (target_kind, target_id) = fence.target();
+    settle_effect(tx, key, target_kind, &target_id, "superseded")?;
+    Ok(true)
 }
 
-impl Step<'_> {
-    /// One attempt of the machine over a claimed intent; `true` when it is pending again for a retry.
-    async fn run(&self, mut fence: Fence, budget: &mut usize) -> Result<bool, Status> {
-        let mut observed_owner = String::new();
-        if fence.is_lease() {
-            let holder = fence.holder_id.clone();
-            let (current, owner) = self.daemon.read(|state| {
-                (
-                    holder_processes(state, &holder),
-                    holder_owner(state, &holder),
-                )
-            });
-            fence.roster.bind_registered(&current);
-            observed_owner = owner;
-        }
-        let mut frozen = Vec::new();
-        if fence.exact {
-            for member in &mut fence.roster.0 {
-                let id = &member.identity;
-                if id.environment_id != self.env {
-                    continue;
-                }
-                member.phase = match self.host.inspect(id.pid, &id.start_identity) {
-                    Liveness::Alive => Phase::Signaling(fence.attempt),
-                    Liveness::Exited | Liveness::Reused => Phase::Quiescent(fence.attempt),
-                    Liveness::Unknown => Phase::Unknown(fence.attempt),
-                };
-            }
-        } else {
-            let pgids: BTreeSet<u32> = fence
-                .roster
-                .local(self.env)
-                .map(|member| member.identity.pgid)
-                .collect();
-            for pgid in pgids {
-                if !self.freeze(&mut fence, pgid, budget, &mut frozen).await? {
-                    self.resume(&frozen);
-                    return Ok(false);
-                }
-            }
-        }
-        let signaling: Vec<(u32, String)> = fence
-            .roster
-            .local(self.env)
-            .filter(|member| matches!(member.phase, Phase::Signaling(_)))
-            .map(|member| member.identity.target())
-            .collect();
-        if !signaling.is_empty() {
-            if !self.write_ahead(&fence).await? {
-                self.resume(&frozen);
-                return Ok(false);
-            }
-            // SIGKILL ends a stopped process too, so nothing frozen is resumed on this path.
-            let attempt = fence.attempt;
-            for member in &mut fence.roster.0 {
-                let id = &member.identity;
-                if id.environment_id != self.env || !matches!(member.phase, Phase::Signaling(_)) {
-                    continue;
-                }
-                let outcome = self
-                    .signaler
-                    .signal(id.pid, &id.start_identity, ProcessSignal::Kill);
-                if !matches!(outcome, SignalOutcome::Failed(_)) {
-                    member.phase = Phase::Signaled(attempt);
-                }
-            }
-        }
-        let (key, env) = (self.key.clone(), self.env.to_owned());
-        host_tx(self.daemon, move |tx| {
-            conclude(tx, &key, fence, &observed_owner, &env)
-        })
-        .await
+/// One attempt over a claimed intent: observe every local identity, best-effort kill the live ones, conclude.
+/// `true` when the intent is pending again for a retry.
+async fn run(
+    daemon: &AkortDaemon,
+    host: &dyn ProcessHost,
+    signaler: &dyn ProcessSignaler,
+    key: String,
+    mut fence: Fence,
+    env: &str,
+) -> Result<bool, Status> {
+    let mut observed_owner = String::new();
+    if fence.is_lease() {
+        let holder = fence.holder_id.clone();
+        let (current, owner) = daemon.read(|state| {
+            (
+                holder_processes(state, &holder),
+                holder_owner(state, &holder),
+            )
+        });
+        fence.overflow |= !fence.roster.bind_registered(&current);
+        observed_owner = owner;
     }
-
-    /// Freezes group `pgid` to a fixpoint and records each member's phase; `false` if the fence was superseded.
-    ///
-    /// Convergence: each round stops (pidfd SIGSTOP) every unfrozen member the scan found. A pending stop makes
-    /// `fork` restart, so a frozen process adds no members; a later scan can only find processes created before
-    /// their parent froze, and the unfrozen set shrinks until a complete scan finds none. `MAX_FREEZE_ROUNDS`
-    /// bounds outside joiners: hitting it leaves the group Unknown.
-    async fn freeze(
-        &self,
-        fence: &mut Fence,
-        pgid: u32,
-        budget: &mut usize,
-        frozen: &mut Vec<(u32, String)>,
-    ) -> Result<bool, Status> {
-        let attempt = fence.attempt;
-        let inspect = |fence: &Fence, group: &[usize]| -> Vec<Liveness> {
-            group
-                .iter()
-                .map(|&i| {
-                    let id = &fence.roster.0[i].identity;
-                    self.host.inspect(id.pid, &id.start_identity)
-                })
-                .collect()
+    let attempt = fence.attempt;
+    let mut alive = Vec::new();
+    for member in &mut fence.roster.0 {
+        let id = &member.identity;
+        if id.environment_id != env {
+            continue;
+        }
+        member.phase = match host.inspect(id.pid, &id.start_identity) {
+            Liveness::Alive => {
+                let single = host
+                    .topology(id.pid, &id.start_identity)
+                    .is_some_and(|tree| !tree.leads_group && !tree.has_children);
+                member.shape = match member.shape {
+                    Shape::Unobserved | Shape::Single if single => Shape::Single,
+                    _ => Shape::Grouped,
+                };
+                alive.push((id.pid, id.start_identity.clone()));
+                Phase::Alive(attempt)
+            }
+            Liveness::Exited | Liveness::Reused => Phase::Exited(attempt),
+            Liveness::Unknown => Phase::Unknown(attempt),
         };
-        for _ in 0..MAX_FREEZE_ROUNDS {
-            if *budget == 0 {
-                break;
-            }
-            *budget -= 1;
-            let group = fence.roster.group(self.env, pgid);
-            let ids: Vec<Identity> = group
-                .iter()
-                .map(|&i| fence.roster.0[i].identity.clone())
-                .collect();
-            // Inspect, scan, inspect: an exit seen before the scan is proven by it; an anchor alive after the
-            // scan proves the scan saw a single generation of this PGID.
-            let pre = inspect(fence, &group);
-            let scan = self.host.group_members(pgid);
-            let post = inspect(fence, &group);
-            let Some(scan) = scan else {
-                // Not enumerable: our identities are still signalled by exact identity; nothing new is trusted.
-                for (k, &i) in group.iter().enumerate() {
-                    fence.roster.0[i].phase = match post[k] {
-                        Liveness::Alive => Phase::Signaling(attempt),
-                        Liveness::Exited | Liveness::Reused if !ids[k].is_leader() => {
-                            Phase::Quiescent(attempt)
-                        }
-                        _ => Phase::Unknown(attempt),
-                    };
-                }
-                return Ok(true);
-            };
-            let is_frozen = |id: &Identity| frozen.contains(&id.target());
-            // A reused leader pid proves its PGID emptied: whatever the scan found is another generation.
-            let leader_reused = ids.iter().zip(pre.iter().zip(&post)).any(|(id, (a, b))| {
-                id.is_leader() && (*a == Liveness::Reused || *b == Liveness::Reused)
-            });
-            // Anchors: the live leader (its pid pins the PGID number) or a member this loop froze (it cannot
-            // leave the group), each alive after the scan. Never a remote, foreign-pgid or unfrozen entry.
-            let anchored = !leader_reused
-                && ids.iter().zip(&post).any(|(id, live)| {
-                    *live == Liveness::Alive
-                        && (id.is_leader() || (is_frozen(id) && scan.contains(&id.target())))
-                });
-            let known = |entry: &(u32, String)| ids.iter().any(|id| id.target() == *entry);
-            let (trusted, untrusted): (Vec<_>, Vec<_>) =
-                scan.into_iter().partition(|entry| anchored || known(entry));
-            let stranger = !leader_reused && !untrusted.is_empty();
-            let mut targets: Vec<(u32, String)> = Vec::new();
-            let alive = ids
-                .iter()
-                .zip(&post)
-                .filter(|(_, live)| **live == Liveness::Alive)
-                .map(|(id, _)| id.target());
-            for target in trusted.into_iter().chain(alive) {
-                if !frozen.contains(&target) && !targets.contains(&target) {
-                    targets.push(target);
-                }
-            }
-            if !targets.is_empty() {
-                if fence.roster.0.len() + targets.len() > MAX_ROSTER {
-                    break;
-                }
-                let template = ids
-                    .iter()
-                    .find(|id| id.is_leader())
-                    .unwrap_or(&ids[0])
-                    .clone();
-                for (pid, start) in &targets {
-                    match group
-                        .iter()
-                        .find(|&&i| fence.roster.0[i].identity.is(*pid, start))
-                    {
-                        Some(&i) => fence.roster.0[i].phase = Phase::Signaling(attempt),
-                        None => fence.roster.0.push(Member {
-                            identity: Identity {
-                                pid: *pid,
-                                start_identity: start.clone(),
-                                pgid,
-                                ..template.clone()
-                            },
-                            phase: Phase::Signaling(attempt),
-                        }),
-                    }
-                }
-                if !self.write_ahead(fence).await? {
-                    return Ok(false);
-                }
-                let mut stuck = false;
-                for (pid, start) in targets {
-                    match self.signaler.signal(pid, &start, ProcessSignal::Stop) {
-                        SignalOutcome::Signaled => frozen.push((pid, start)),
-                        SignalOutcome::NotRunning => {}
-                        SignalOutcome::Failed(_) => stuck = true,
-                    }
-                }
-                if stuck {
-                    break;
-                }
-                continue;
-            }
-            // A complete scan found nothing unfrozen. An identity that died during this round has no scan after
-            // its verified exit yet, so it takes another round.
-            let raced = pre
-                .iter()
-                .zip(&post)
-                .any(|(a, b)| *a == Liveness::Alive && *b != Liveness::Alive);
-            if raced {
-                continue;
-            }
-            for (k, &i) in group.iter().enumerate() {
-                fence.roster.0[i].phase = match (pre[k], post[k]) {
-                    (_, Liveness::Alive) => Phase::Signaling(attempt),
-                    (Liveness::Unknown, _) | (_, Liveness::Unknown) => Phase::Unknown(attempt),
-                    _ if stranger => Phase::Orphaned(attempt),
-                    _ => Phase::Quiescent(attempt),
-                };
-            }
-            return Ok(true);
-        }
-        for &i in &fence.roster.group(self.env, pgid) {
-            if !matches!(fence.roster.0[i].phase, Phase::Signaling(_)) {
-                fence.roster.0[i].phase = Phase::Unknown(attempt);
-            }
-        }
-        Ok(true)
     }
-
-    /// Commits the roster before any signal; `false` (intent settled) if its lease fence moved on.
-    async fn write_ahead(&self, fence: &Fence) -> Result<bool, Status> {
-        let (ahead, key) = (fence.clone(), self.key.clone());
-        host_tx(self.daemon, move |tx| {
-            if ahead.guarded() && !still_revoking(tx, &ahead) {
-                let (target_kind, target_id) = ahead.target();
-                settle_effect(tx, &key, target_kind, &target_id, "superseded")?;
+    if !alive.is_empty() {
+        let (ahead, ahead_key) = (fence.clone(), key.clone());
+        let proceed = host_tx(daemon, move |tx| {
+            if superseded(tx, &ahead_key, &ahead)? {
                 return Ok(false);
             }
-            persist(tx, &key, &ahead)?;
+            persist(tx, &ahead_key, &ahead)?;
             Ok(true)
         })
-        .await
-    }
-
-    /// A superseded attempt never leaves what it froze stopped.
-    fn resume(&self, frozen: &[(u32, String)]) {
-        for (pid, start) in frozen {
-            self.signaler.signal(*pid, start, ProcessSignal::Cont);
+        .await?;
+        if !proceed {
+            return Ok(false);
+        }
+        for (pid, start) in &alive {
+            signaler.kill(*pid, start);
         }
     }
+    let env = env.to_owned();
+    host_tx(daemon, move |tx| {
+        conclude(tx, &key, fence, &observed_owner, &env)
+    })
+    .await
 }
 
-impl Identity {
-    fn is(&self, pid: u32, start_identity: &str) -> bool {
-        self.pid == pid && self.start_identity == start_identity
-    }
-}
-
-/// Records the attempt's roster and acts on its verdict.
+/// Records the attempt's observation and acts on its verdict.
 fn conclude(
     tx: &mut Tx,
     key: &str,
@@ -986,26 +764,34 @@ fn conclude(
     observed_owner: &str,
     env: &str,
 ) -> Result<bool, Rejection> {
-    let (target_kind, target_id) = fence.target();
-    if fence.guarded() && !still_revoking(tx, &fence) {
-        settle_effect(tx, key, target_kind, &target_id, "superseded")?;
+    if superseded(tx, key, &fence)? {
         return Ok(false);
     }
     if fence.is_lease() {
-        // Registrations committed since this attempt's read join unproven, so they force another attempt.
-        fence
+        // Registrations committed since this attempt's read join as Bound, so they force another attempt.
+        fence.overflow |= !fence
             .roster
             .bind_registered(&holder_processes(tx.state(), &fence.holder_id));
         let owner = holder_owner(tx.state(), &fence.holder_id);
         if owner != observed_owner {
-            // The roster was observed under another owner: never stamp it with this one.
-            fence.holder_owner = owner;
-            return retry(tx, key, fence);
+            // Observed under another owner: incomplete for this one, so nothing is stamped and it re-observes.
+            return requeue(tx, key, fence, false);
         }
         fence.holder_owner = owner;
     }
-    match verdict(&fence.roster, env) {
-        Verdict::Quiescent => {
+    for member in &mut fence.roster.0 {
+        member.owner.clone_from(&fence.holder_owner);
+    }
+    let (target_kind, target_id) = fence.target();
+    match verdict(&fence, env) {
+        Verdict::Unproven => requeue(tx, key, fence, true),
+        Verdict::AwaitsOwner if fence.is_lease() => {
+            persist(tx, key, &fence)?;
+            // The claimed ledger row awaits ForceRelease{confirm_quiesced}.
+            set_state(tx, key, "done")?;
+            Ok(false)
+        }
+        Verdict::Released | Verdict::AwaitsOwner => {
             persist(tx, key, &fence)?;
             if fence.is_lease() {
                 settle_revocation(tx, &fence.lease_id, fence.fence)?;
@@ -1013,44 +799,7 @@ fn conclude(
             settle_effect(tx, key, target_kind, &target_id, "quiescent")?;
             Ok(false)
         }
-        Verdict::AwaitsOwner if fence.is_lease() => {
-            persist(tx, key, &fence)?;
-            if let Some(observation) = fence.roster.orphan(env) {
-                record_orphan(tx, &fence.lease_id, observation)?;
-            }
-            // The claimed ledger row awaits ForceRelease{confirm_quiesced}.
-            set_state(tx, key, "done")?;
-            Ok(false)
-        }
-        Verdict::AwaitsOwner => {
-            persist(tx, key, &fence)?;
-            settle_effect(tx, key, target_kind, &target_id, "orphaned")?;
-            Ok(false)
-        }
-        Verdict::Unproven | Verdict::Signaled => retry(tx, key, fence),
     }
-}
-
-fn record_orphan(tx: &mut Tx, lease_id: &str, observation: String) -> Result<(), Rejection> {
-    let node = tx
-        .get::<v1::Lease>(lease_id)
-        .map(|lease| lease.plan_node_id.clone())
-        .unwrap_or_default();
-    let mission_id = tx
-        .internal_ref()
-        .nodes
-        .get(&node)
-        .map(|meta| meta.mission_id.clone())
-        .unwrap_or_default();
-    crate::telemetry::record_guardrail(
-        tx,
-        &GuardrailEvent {
-            kind: GuardrailKind::ExclusiveResourceQueued,
-            mission_id,
-            plan_node_id: (!node.is_empty()).then_some(node),
-            detail: Some(observation),
-        },
-    )
 }
 
 /// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node.
@@ -1104,31 +853,28 @@ fn latest(attempts: &[Attempt]) -> Option<&Attempt> {
     attempts.iter().max_by_key(|attempt| attempt.fence.attempt)
 }
 
-/// Owner attestation (D-11): the latest attempt must be bound to the current holder lane, and its roster plus every
-/// current registration must pass `verdict` as `Quiescent | AwaitsOwner`.
-pub(crate) fn confirm_quiesced(
-    tx: &mut Tx,
-    lease: &v1::Lease,
-) -> Result<Option<String>, Rejection> {
+/// Owner attestation (D-11): the latest attempt must be a complete observation under the current holder lane owner,
+/// every identity in it and every current registration must be proven gone, and `verdict` must not be `Unproven`.
+pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rejection> {
     if !is_revoking(lease) {
         return Err(issue(IssueCode::GateBlocked));
     }
     let lease_id = ref_id(&lease.r#ref);
     let attempts = revocation_attempts(tx, &lease_id, lease.fence)?;
     let latest = latest(&attempts).ok_or_else(|| issue(IssueCode::GateBlocked))?;
-    let current_owner = holder_owner(tx.state(), &lease.holder_id);
-    if latest.fence.holder_id != lease.holder_id || latest.fence.holder_owner != current_owner {
+    let owner = holder_owner(tx.state(), &lease.holder_id);
+    let mut fence = latest.fence.clone();
+    let observed_by_owner =
+        fence.holder_owner == owner && fence.roster.0.iter().all(|member| member.owner == owner);
+    if fence.holder_id != lease.holder_id || !observed_by_owner {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let mut roster = latest.fence.roster.clone();
-    roster.bind_registered(&holder_processes(tx.state(), &lease.holder_id));
-    if !matches!(
-        verdict(&roster, tx.env),
-        Verdict::Quiescent | Verdict::AwaitsOwner
-    ) {
+    fence.overflow |= !fence
+        .roster
+        .bind_registered(&holder_processes(tx.state(), &lease.holder_id));
+    if verdict(&fence, tx.env) == Verdict::Unproven {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let orphan = roster.orphan(tx.env);
     settle_revocation(tx, &lease_id, lease.fence)?;
     tx.sql
         .execute(
@@ -1164,10 +910,10 @@ pub(crate) fn confirm_quiesced(
     for key in open {
         settle_effect(tx, &key, "leases", &lease_id, "operator_quiesced")?;
     }
-    Ok(orphan)
+    Ok(())
 }
 
-/// Re-arms a parked revocation (no attempt pending or claimed) so it rebinds the current roster;
+/// Re-arms a parked revocation (no attempt pending or claimed) so it re-observes under the current owner;
 /// the way out after a confirm was rejected for a lane reassignment.
 pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, Rejection> {
     let lease_id = ref_id(&lease.r#ref);
@@ -1178,7 +924,12 @@ pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, R
     let Some(latest) = latest(&attempts) else {
         return Ok(false);
     };
-    retry(tx, &latest.key, latest.fence.clone())
+    let (key, fence) = (latest.key.clone(), latest.fence.clone());
+    requeue(tx, &key, fence, false)?;
+    // Staging the existing key inserts nothing, but it is what makes this commit wake the worker.
+    let target = lease_id.clone();
+    tx.enqueue(key, KIND_LEASE_REVOCATION, ("leases", &target), Vec::new());
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1187,65 +938,71 @@ mod tests {
 
     const ENV: &str = "env-local";
 
-    fn id(process_ref: &str, pid: u32, start: u64, pgid: u32) -> Identity {
+    fn id(process_ref: &str, pid: u32, start: u64) -> Identity {
         Identity {
             process_ref: process_ref.into(),
             environment_id: ENV.into(),
             pid,
             start_identity: format!("procfs:{start}"),
-            pgid,
         }
     }
 
-    fn member(identity: Identity, phase: Phase) -> Member {
-        Member { identity, phase }
-    }
-
-    fn owned(process_ref: &str, pid: u32, start: u64) -> v1::OwnedProcess {
-        v1::OwnedProcess {
-            r#ref: Some(v1::Ref {
-                id: process_ref.into(),
-                ..Default::default()
-            }),
-            environment_id: ENV.into(),
-            pid,
-            start_identity: format!("procfs:{start}"),
-            ..Default::default()
+    fn member(identity: Identity, phase: Phase, shape: Shape) -> Member {
+        Member {
+            identity,
+            phase,
+            shape,
+            owner: String::new(),
         }
     }
 
-    #[test]
-    fn a_proof_covers_only_its_own_full_identity() {
-        let mut roster = Roster(vec![member(id("p", 100, 1, 100), Phase::Quiescent(0))]);
-        assert_eq!(verdict(&roster, ENV), Verdict::Quiescent);
-        roster.bind_registered(&[owned("p", 100, 2)]);
-        assert_eq!(roster.0.len(), 2, "same ref and pid, new start");
-        assert_eq!(verdict(&roster, ENV), Verdict::Unproven);
-
-        let mut remote = id("p", 100, 1, 100);
-        remote.environment_id = "env-remote".into();
-        let mut other_group = id("p", 100, 1, 7);
-        other_group.pgid = 7;
-        for distinct in [remote, other_group] {
-            let mut roster = Roster(vec![member(id("p", 100, 1, 100), Phase::Quiescent(0))]);
-            roster.bind(distinct);
-            assert_eq!(roster.0.len(), 2, "env and pgid are part of the key");
+    fn fence(members: Vec<Member>) -> Fence {
+        Fence {
+            roster: Roster(members),
+            ..Fence::default()
         }
     }
 
     #[test]
-    fn signalled_unknown_and_remote_identities_never_settle() {
-        let quiescent = member(id("p", 1, 1, 1), Phase::Quiescent(0));
-        let with = |other: Member| Roster(vec![quiescent.clone(), other]);
-        let signaled = with(member(id("p", 2, 2, 2), Phase::Signaled(1)));
-        assert_eq!(verdict(&signaled, ENV), Verdict::Signaled);
-        let unknown = with(member(id("p", 2, 2, 2), Phase::Unknown(1)));
-        assert_eq!(verdict(&unknown, ENV), Verdict::Unproven);
-        let mut remote = id("p", 2, 2, 2);
-        remote.environment_id = "env-remote".into();
-        let remote = with(member(remote, Phase::Bound));
-        assert_eq!(verdict(&remote, ENV), Verdict::AwaitsOwner);
-        assert_eq!(verdict(&Roster::default(), ENV), Verdict::AwaitsOwner);
+    fn only_one_single_process_proven_gone_releases() {
+        let gone = |shape| member(id("p", 1, 1), Phase::Exited(1), shape);
+        assert_eq!(
+            verdict(&fence(vec![gone(Shape::Single)]), ENV),
+            Verdict::Released
+        );
+        for shape in [Shape::Grouped, Shape::Unobserved] {
+            assert_eq!(
+                verdict(&fence(vec![gone(shape)]), ENV),
+                Verdict::AwaitsOwner
+            );
+        }
+        let two = fence(vec![
+            gone(Shape::Single),
+            member(id("p", 2, 2), Phase::Exited(1), Shape::Single),
+        ]);
+        assert_eq!(verdict(&two, ENV), Verdict::AwaitsOwner);
+        for phase in [Phase::Bound, Phase::Alive(1), Phase::Unknown(1)] {
+            let unproven = fence(vec![member(id("p", 1, 1), phase, Shape::Single)]);
+            assert_eq!(verdict(&unproven, ENV), Verdict::Unproven);
+        }
+        let mut overflow = fence(vec![gone(Shape::Single)]);
+        overflow.overflow = true;
+        assert_eq!(verdict(&overflow, ENV), Verdict::Unproven);
+        assert_eq!(verdict(&fence(Vec::new()), ENV), Verdict::AwaitsOwner);
+    }
+
+    #[test]
+    fn the_roster_cap_counts_only_new_identities() {
+        let mut roster = Roster::default();
+        for pid in 0..u32::try_from(MAX_ROSTER).expect("cap fits") {
+            assert!(roster.bind(id("p", pid, 1)));
+        }
+        assert!(
+            roster.bind(id("p", 0, 1)),
+            "a known identity binds at the cap"
+        );
+        assert!(!roster.bind(id("p", 0, 2)), "a new one does not");
+        assert_eq!(roster.0.len(), MAX_ROSTER);
     }
 
     #[test]
@@ -1266,6 +1023,7 @@ mod tests {
 
     #[test]
     fn legacy_payloads_decode_through_one_adapter() {
+        let bound = |identity| member(identity, Phase::Bound, Shape::Unobserved);
         let binary = decode(
             KIND_KILL_PROCESS,
             "kill:proc-a:procfs:120",
@@ -1274,67 +1032,52 @@ mod tests {
             &903_000u32.to_le_bytes(),
         )
         .expect("binary kill");
-        assert_eq!(
-            binary.roster.0,
-            vec![member(id("proc-a", 903_000, 120, 903_000), Phase::Bound)]
-        );
+        assert_eq!(binary.roster.0, vec![bound(id("proc-a", 903_000, 120))]);
         assert_eq!(binary.intent_key(), "kill:proc-a:903000:procfs:120");
-        let foreign_key = decode(
+        let foreign = decode(
             KIND_KILL_PROCESS,
             "kill:x:procfs:1",
-            "proc-a",
+            "a",
             ENV,
             &[1, 0, 0, 0],
         );
-        assert!(foreign_key.is_none());
+        assert!(foreign.is_none());
 
         let kill = br#"{"pid":5,"start_identity":"procfs:50","origin":{"Request":{"attempt":2}},"known_members":[[6,"procfs:60"]]}"#;
         let kill = decode(KIND_KILL_PROCESS, "k", "proc-k", ENV, kill).expect("json kill");
-        assert_eq!(
-            (kill.attempt, kill.exact, kill.guarded()),
-            (2, false, false)
-        );
+        assert_eq!((kill.attempt, kill.guarded()), (2, false));
         assert_eq!(
             kill.roster.0,
-            vec![
-                member(id("proc-k", 5, 50, 5), Phase::Bound),
-                member(id("proc-k", 6, 60, 5), Phase::Bound),
-            ]
+            vec![bound(id("proc-k", 5, 50)), bound(id("proc-k", 6, 60))]
         );
         let member_kill = br#"{"pid":5,"start_identity":"procfs:50","origin":{"Revocation":{"lease_id":"l","fence":2,"attempt":1}}}"#;
         let member_kill =
             decode(KIND_KILL_PROCESS, "k", "proc-k", ENV, member_kill).expect("member");
-        assert_eq!(
-            (
-                member_kill.exact,
-                member_kill.lease_id.as_str(),
-                member_kill.fence
-            ),
-            (true, "l", 2),
-            "a member kill keeps its fence and exact scope"
-        );
+        assert_eq!((member_kill.lease_id.as_str(), member_kill.fence), ("l", 2));
 
         let r2 = br#"{"lease_id":"l","fence":4,"attempt":9,"holder_id":"h","processes":[{"process_ref":"p","environment_id":"env-local","pid":7,"start_identity":"procfs:70","known_members":[[8,"procfs:80"]]}]}"#;
         let r2 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r2).expect("r2 revocation");
-        assert_eq!((r2.fence, r2.attempt, r2.holder_owner.as_str()), (4, 9, ""));
+        assert_eq!((r2.fence, r2.attempt), (4, 9));
         assert_eq!(
             r2.roster.0,
-            vec![
-                member(id("p", 7, 70, 7), Phase::Bound),
-                member(id("p", 8, 80, 7), Phase::Bound)
-            ]
+            vec![bound(id("p", 7, 70)), bound(id("p", 8, 80))]
         );
         let r1 = br#"{"lease_id":"l","fence":4,"attempt":0,"holder_id":"h","holder_environment_id":"env-local","holder_process_ref":"p","pid":7,"start_identity":"procfs:70"}"#;
         let r1 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r1).expect("r1 revocation");
-        assert_eq!(r1.roster.0, vec![member(id("p", 7, 70, 7), Phase::Bound)]);
-        let no_process = br#"{"lease_id":"l","fence":4,"attempt":0,"holder_id":"h","holder_environment_id":"","holder_process_ref":null,"pid":null,"start_identity":null}"#;
-        let no_process = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, no_process);
-        assert!(no_process.is_some_and(|f| f.roster.0.is_empty()));
+        assert_eq!(r1.roster.0, vec![bound(id("p", 7, 70))]);
+        let r3 = br#"{"lease_id":"l","fence":4,"attempt":3,"holder_id":"h","holder_owner":"o","roster":[{"identity":{"process_ref":"p","environment_id":"env-local","pid":7,"start_identity":"procfs:70","pgid":7},"phase":{"Quiescent":2}}]}"#;
+        let r3 = decode(KIND_LEASE_REVOCATION, "k", "l", ENV, r3).expect("r3 roster");
+        assert_eq!(
+            r3.roster.0[0].phase,
+            Phase::Unknown(2),
+            "re-observed, never trusted"
+        );
 
         let current = Fence {
             lease_id: "l".into(),
             fence: 4,
             attempt: 10,
+            backoff: true,
             roster: r2.roster.clone(),
             ..Fence::default()
         };

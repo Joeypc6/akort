@@ -276,11 +276,8 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
     }
     let mut lease = fenced_lease(tx, &request.lease_id, request.fence)?;
     if request.confirm_quiesced {
-        let result = match revocation::confirm_quiesced(tx, &lease)? {
-            Some(orphaned) => Some(tx.make_ref("observations", &orphaned, lease.fence)),
-            None => lease.r#ref,
-        };
-        return Ok(Accepted::completed(lease.fence, result));
+        revocation::confirm_quiesced(tx, &lease)?;
+        return Ok(Accepted::completed(lease.fence, lease.r#ref));
     }
     if is_revoking(&lease) {
         revocation::rearm_revocation(tx, &lease)?;
@@ -381,7 +378,7 @@ pub fn declare_resource(tx: &mut Tx, request: &v1::DeclareResourceRequest) -> De
 }
 
 /// Records the kill intent only for a verified handle with a matching start identity; after commit the
-/// effect worker signals its continuity-verified group, member by member, never by name or bare PGID.
+/// effect worker SIGKILLs exactly that identity through its pidfd until it is proven gone.
 pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Decision {
     let process_ref = request.process_ref.clone().ok_or_else(invalid)?;
     let process = tx
@@ -400,7 +397,9 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
+    /// A task still holds the pid with the captured start identity (a zombie included).
     Alive,
+    /// No task holds the pid any more: the whole process exited and was reaped.
     Exited,
     /// The PID now names a different process than the captured start identity.
     Reused,
@@ -412,10 +411,17 @@ pub enum Liveness {
 pub trait ProcessHost: Send + Sync {
     fn inspect(&self, pid: u32, start_identity: &str) -> Liveness;
 
-    /// `(pid, start identity)` of every process in group `pgid`; `None` when the host cannot enumerate.
-    fn group_members(&self, _pgid: u32) -> Option<Vec<(u32, String)>> {
+    /// What a live, identity-verified process shows of its tree; `None` when unreadable.
+    fn topology(&self, _pid: u32, _start_identity: &str) -> Option<Topology> {
         None
     }
+}
+
+/// An indication only, never a proof: a fork after the read is invisible (group quiescence is hook H7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Topology {
+    pub leads_group: bool,
+    pub has_children: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -482,19 +488,20 @@ impl ProcfsHost {
 }
 
 impl ProcfsHost {
-    /// Only `ESRCH` from a signal-0 probe proves the PID is gone; every other answer is unproven.
-    #[cfg(unix)]
+    /// Only `ESRCH` from `pidfd_open` proves no task holds the pid; every other answer is unproven.
+    #[cfg(target_os = "linux")]
     fn pid_absent(pid: u32) -> bool {
-        let Some(pid) = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        else {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
             return false;
         };
-        rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+        matches!(
+            pidfd_open(pid, PidfdFlags::empty()),
+            Err(rustix::io::Errno::SRCH)
+        )
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     fn pid_absent(_pid: u32) -> bool {
         false
     }
@@ -509,57 +516,29 @@ impl ProcfsHost {
     }
 }
 
-impl ProcfsHost {
-    /// A zombie (`Z`) or dead (`X`) task can neither run nor fork; it only waits to be reaped.
-    fn is_dead_state(after_comm: &str) -> bool {
-        matches!(after_comm.split_whitespace().next(), Some("Z" | "X"))
-    }
-
-    fn exited(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| Some(Self::is_dead_state(stat.rsplit_once(')')?.1)))
-            .unwrap_or(false)
-    }
-}
-
 impl ProcessHost for ProcfsHost {
     fn inspect(&self, pid: u32, start_identity: &str) -> Liveness {
         let found = Self::start_identity(pid);
         let absent = found.is_none() && Self::pid_absent(pid);
-        match Self::classify(found, start_identity, absent) {
-            Liveness::Alive if Self::exited(pid) => Liveness::Exited,
-            liveness => liveness,
-        }
+        Self::classify(found, start_identity, absent)
     }
 
-    fn group_members(&self, pgid: u32) -> Option<Vec<(u32, String)>> {
-        let mut members = Vec::new();
-        for entry in std::fs::read_dir("/proc").ok()? {
-            let Some(pid) = entry
-                .ok()
-                .and_then(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some(fields) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
-                continue;
-            };
-            if Self::is_dead_state(fields) {
-                continue;
-            }
-            let mut fields = fields.split_whitespace();
-            if fields.nth(2).and_then(|group| group.parse::<u32>().ok()) != Some(pgid) {
-                continue;
-            }
-            if let Some(start) = fields.nth(16) {
-                members.push((pid, format!("procfs:{start}")));
-            }
+    fn topology(&self, pid: u32, start_identity: &str) -> Option<Topology> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        if format!("procfs:{}", fields.get(19)?) != start_identity {
+            return None;
         }
-        Some(members)
+        let leads_group = fields.get(2)?.parse::<u32>().ok()? == pid;
+        let mut has_children = false;
+        for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+            let children = std::fs::read_to_string(task.ok()?.path().join("children")).ok()?;
+            has_children |= !children.trim().is_empty();
+        }
+        Some(Topology {
+            leads_group,
+            has_children,
+        })
     }
 }
 
@@ -656,6 +635,46 @@ mod liveness_tests {
             ProcfsHost::classify(Some("procfs:2".into()), "procfs:1", false),
             Liveness::Reused
         );
+    }
+
+    /// The main thread exits (a `Z` leader in `/proc/<pid>/stat`) while another thread keeps the process alive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_leader_with_live_threads_is_alive_until_the_whole_process_is_reaped() {
+        let script = "import threading, time, ctypes\n\
+                      threading.Thread(target=time.sleep, args=(30,)).start()\n\
+                      ctypes.CDLL(None).pthread_exit(None)";
+        let Ok(mut child) = std::process::Command::new("python3")
+            .args(["-c", script])
+            .spawn()
+        else {
+            eprintln!("python3 unavailable; skipped");
+            return;
+        };
+        let pid = child.id();
+        let identity = ProcfsHost::start_identity(pid).expect("identity");
+        let zombie_leader = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| Some(stat.rsplit_once(')')?.1.split_whitespace().next()? == "Z"))
+                .unwrap_or(false)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !zombie_leader() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leader never became a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Alive);
+
+        assert_eq!(
+            signal_verified(pid, &identity, rustix::process::Signal::KILL),
+            SignalOutcome::Signaled
+        );
+        child.wait().expect("reap");
+        assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Exited);
     }
 
     #[cfg(target_os = "linux")]
