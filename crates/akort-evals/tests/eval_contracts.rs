@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use akort_daemon::authz::CanonicalRole;
 use akort_daemon::clock::ManualClock;
+use akort_daemon::docs::DocHints;
 use akort_daemon::fixture::{at, ids};
-use akort_daemon::mcp::preamble::{DocHint, DocKind, MAX_DOC_HINT_TOKENS};
+use akort_daemon::mcp::preamble::{DocHint, DocHintSource, DocKind, MAX_DOC_HINT_TOKENS};
 use akort_daemon::mcp::{
     DeltaPreambleBuilder, HARD_SECTION_LIMIT_BYTES, MAX_DELTA_PREAMBLE_TOKENS, MAX_SECTION_BYTES,
     PreambleResult, RoleInstructionContext, build_role_instructions, estimate_tokens,
@@ -82,7 +83,10 @@ fn every_instruction_section_is_under_the_hard_byte_limit() {
 
 #[test]
 fn schema_tokens_stay_under_the_role_caps() {
-    assert_eq!(schema_token_cap(CanonicalRole::Lead), COORDINATOR_SCHEMA_CAP);
+    assert_eq!(
+        schema_token_cap(CanonicalRole::Lead),
+        COORDINATOR_SCHEMA_CAP
+    );
     assert_eq!(schema_token_cap(CanonicalRole::Tester), NARROW_SCHEMA_CAP);
     eprintln!("role                         tools  tokens  cap   headroom");
     for role in CanonicalRole::ALL {
@@ -120,7 +124,9 @@ async fn delta_preamble_stays_within_the_token_cap() {
             .with_atlas_seed(),
     )
     .expect("open seeded daemon");
-    initialize_cursors_at_head(&daemon, AGENT).await.expect("init");
+    initialize_cursors_at_head(&daemon, AGENT)
+        .await
+        .expect("init");
     for i in 0..45u64 {
         daemon
             .host(move |tx| {
@@ -129,7 +135,9 @@ async fn delta_preamble_stays_within_the_token_cap() {
                     .cloned()
                     .expect("node");
                 node.revision += 1;
-                node.title = Some(format!("Map view update iteration {i:02} with extra detail"));
+                node.title = Some(format!(
+                    "Map view update iteration {i:02} with extra detail"
+                ));
                 tx.put(node);
                 Ok(())
             })
@@ -196,8 +204,11 @@ fn turn_one_header_carries_no_doc_bodies() {
                 .with_session_context(&ctx)
                 .with_doc_hints(&hints);
             let rendered = instructions.render();
-            assert!(!rendered.contains(DOC_BODY_SENTINEL));
-            assert!(!rendered.contains("<roles>"), "{} dumps a role catalog", role.as_str());
+            assert!(
+                !rendered.contains("<roles>"),
+                "{} dumps a role catalog",
+                role.as_str()
+            );
             let pointer = instructions
                 .sections
                 .iter()
@@ -214,6 +225,112 @@ fn turn_one_header_carries_no_doc_bodies() {
             assert!(!instructions.static_prefix().contains("Matching Docs"));
         }
     }
+}
+
+fn git(root: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn command_meta(project: &str) -> Option<v1::CommandMeta> {
+    Some(v1::CommandMeta {
+        client_request_id: uuid::Uuid::now_v7().to_string(),
+        target: Some(v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            project_id: Some(project.into()),
+            ..Default::default()
+        }),
+        expected_revision: 0,
+        device_id: "desktop-local".into(),
+    })
+}
+
+#[tokio::test]
+#[ignore = "needs Track D merge: the docs index and DocHints are stubs on this branch"]
+async fn turn_one_launch_prompt_points_at_seeded_docs_without_their_bodies() {
+    let dir = std::env::temp_dir().join(format!("akort-evals-{}", uuid::Uuid::now_v7()));
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    git(&repo, &["init", "-q"]);
+    let daemon = AkortDaemon::open(
+        DaemonConfig::new(dir.join("state"))
+            .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+            .with_atlas_seed(),
+    )
+    .expect("open seeded daemon");
+    let owner = akort_daemon::Actor::owner();
+    daemon
+        .submit(
+            &owner,
+            v1::SetProjectRepoRequest {
+                meta: command_meta(ids::PROJECT_ATLAS),
+                project_id: ids::PROJECT_ATLAS.into(),
+                repo_root: repo.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .expect("bind repo");
+    let sentinel = format!("{DOC_BODY_SENTINEL}{}", uuid::Uuid::now_v7());
+    let text = format!(
+        "---\nid: stream.inv\nkind: invariant\ntitle: Stream\nsummary: Stream invariants\nowns_paths: [crates/stream/]\ntags: [t]\nlast_verified_commit: \n---\n# Stream\n{sentinel}\n"
+    );
+    daemon
+        .submit(
+            &owner,
+            v1::DocsUpsertRequest {
+                meta: command_meta(ids::PROJECT_ATLAS),
+                rel_path: "invariant/stream.inv.md".into(),
+                body: text.into_bytes(),
+                expected_revision: 0,
+            },
+        )
+        .await
+        .expect("seed doc");
+    let source = DocHints::new(daemon.clone());
+    let ctx = RoleInstructionContext {
+        mission_id: ids::MISSION_LIVE.into(),
+        agent_id: ids::AGENT_LOCATION_STREAM.into(),
+        thread_id: "thread-lead".into(),
+        depth: 1,
+        worktree_path: None,
+        owned_files: vec!["crates/stream/src/lib.rs".into()],
+        stages: vec![],
+    };
+    for adapter in ADAPTERS {
+        for role in CanonicalRole::ALL {
+            let instructions = build_role_instructions(role, &[adapter])
+                .with_session_context(&ctx)
+                .with_doc_hints(&source.matching_doc_ids(&ctx.agent_id, &ctx.owned_files));
+            let rendered = instructions.render();
+            assert!(
+                !rendered.contains(DOC_BODY_SENTINEL),
+                "{}: doc body leaked",
+                role.as_str()
+            );
+            let pointer = instructions
+                .sections
+                .iter()
+                .find(|s| s.id == "matching_doc_ids")
+                .unwrap_or_else(|| panic!("{}: seeded doc produced no hint", role.as_str()));
+            assert!(
+                pointer.body.contains("stream.inv"),
+                "{}: {}",
+                role.as_str(),
+                pointer.body
+            );
+        }
+    }
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -252,11 +369,17 @@ fn review_submit_has_no_free_text_verdict() {
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert_eq!(allowed, BTreeSet::from(["approve", "request_changes", "reject"]));
+        assert_eq!(
+            allowed,
+            BTreeSet::from(["approve", "request_changes", "reject"])
+        );
         let mut names = Vec::new();
         walk(&tool.input_schema, &mut names);
         for name in names {
-            assert!(!FREE_TEXT_NAMES.contains(&name.as_str()), "free-text field {name}");
+            assert!(
+                !FREE_TEXT_NAMES.contains(&name.as_str()),
+                "free-text field {name}"
+            );
         }
     }
 }

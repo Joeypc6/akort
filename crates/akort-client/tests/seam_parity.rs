@@ -5759,15 +5759,18 @@ struct VerifyLaneObservation {
     missing_baseline_issue: Option<v1::IssueCode>,
 }
 
-fn verify_request(head_sha: &str, baseline: bool) -> v1::PlanVerifyLaneRequest {
+const VERIFY_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const VERIFY_BASELINE: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+fn verify_request(head_sha: &str, baseline: Option<&str>) -> v1::PlanVerifyLaneRequest {
     let mut target = roi_target(Some(MISSION_LIVE));
-    target.node_id = Some(NODE_MAP_VIEW.into());
+    target.node_id = Some(NODE_POSITION_EVENT.into());
     v1::PlanVerifyLaneRequest {
         meta: common::meta(target, 0),
         head_sha: head_sha.into(),
-        baseline_ref: baseline.then(|| v1::Ref {
+        baseline_ref: baseline.map(|id| v1::Ref {
             kind: "baselines".into(),
-            id: "main".into(),
+            id: id.into(),
             ..Default::default()
         }),
     }
@@ -5776,17 +5779,17 @@ fn verify_request(head_sha: &str, baseline: bool) -> v1::PlanVerifyLaneRequest {
 async fn verify_lane_observation(b: Backend) -> VerifyLaneObservation {
     let receipt = b
         .client
-        .plan_verify_lane(verify_request(HEAD_248, true))
+        .plan_verify_lane(verify_request(VERIFY_HEAD, Some(VERIFY_BASELINE)))
         .await
         .expect("verify lane");
     let missing_head = b
         .client
-        .plan_verify_lane(verify_request("", true))
+        .plan_verify_lane(verify_request("", Some(VERIFY_BASELINE)))
         .await
         .expect("verify lane without head");
     let missing_baseline = b
         .client
-        .plan_verify_lane(verify_request(HEAD_248, false))
+        .plan_verify_lane(verify_request(VERIFY_HEAD, None))
         .await
         .expect("verify lane without baseline");
     let out = VerifyLaneObservation {
@@ -5797,6 +5800,47 @@ async fn verify_lane_observation(b: Backend) -> VerifyLaneObservation {
     };
     b.close();
     out
+}
+
+async fn non_full_sha_issues(kind: Kind) -> Vec<Option<v1::IssueCode>> {
+    let b = backend(kind).await;
+    let upper_head = VERIFY_HEAD.to_uppercase();
+    let sha256_head = VERIFY_HEAD.repeat(2)[..64].to_owned();
+    let cases = [
+        (VERIFY_HEAD, "main"),
+        ("b21a4dc", VERIFY_BASELINE),
+        (upper_head.as_str(), VERIFY_BASELINE),
+        (sha256_head.as_str(), VERIFY_BASELINE),
+    ];
+    let mut issues = Vec::new();
+    for (head, baseline) in cases {
+        let receipt = b
+            .client
+            .plan_verify_lane(verify_request(head, Some(baseline)))
+            .await
+            .expect("verify lane");
+        issues.push(issue_code(&receipt));
+    }
+    b.close();
+    issues
+}
+
+async fn uuid_v7_attempts(kind: Kind) {
+    let b = backend(kind).await;
+    let mut attempts = Vec::new();
+    for _ in 0..2 {
+        let receipt = b
+            .client
+            .plan_verify_lane(verify_request(VERIFY_HEAD, Some(VERIFY_BASELINE)))
+            .await
+            .expect("verify lane");
+        let id = receipt.result.expect("attempt ref").id;
+        let parsed = uuid::Uuid::parse_str(&id).expect("attempt_id is a uuid");
+        assert_eq!(parsed.get_version_num(), 7);
+        attempts.push(id);
+    }
+    assert_ne!(attempts[0], attempts[1]);
+    b.close();
 }
 
 #[tokio::test]
@@ -5816,19 +5860,28 @@ async fn plan_verify_lane_is_an_intent_receipt_in_shadow_and_daemon() {
 
 #[tokio::test]
 async fn shadow_plan_verify_lane_result_id_is_a_fresh_uuid_v7_attempt() {
-    let b = backend(Kind::Shadow).await;
-    let mut attempts = Vec::new();
-    for _ in 0..2 {
-        let receipt = b
-            .client
-            .plan_verify_lane(verify_request(HEAD_248, true))
-            .await
-            .expect("verify lane");
-        let id = receipt.result.expect("attempt ref").id;
-        let parsed = uuid::Uuid::parse_str(&id).expect("attempt_id is a uuid");
-        assert_eq!(parsed.get_version_num(), 7);
-        attempts.push(id);
-    }
-    assert_ne!(attempts[0], attempts[1]);
-    b.close();
+    uuid_v7_attempts(Kind::Shadow).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Track C merge: the pre-C daemon returns <lane>@<head> as the attempt id"]
+async fn daemon_plan_verify_lane_result_id_is_a_fresh_uuid_v7_attempt() {
+    uuid_v7_attempts(Kind::Grpc).await;
+}
+
+#[tokio::test]
+async fn shadow_plan_verify_lane_rejects_non_full_lowercase_sha_pairs() {
+    assert_eq!(
+        non_full_sha_issues(Kind::Shadow).await,
+        [Some(v1::IssueCode::InvalidArgument); 4]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Track C merge: the pre-C daemon accepts any non-empty head"]
+async fn daemon_plan_verify_lane_rejects_non_full_lowercase_sha_pairs() {
+    assert_eq!(
+        non_full_sha_issues(Kind::Grpc).await,
+        [Some(v1::IssueCode::InvalidArgument); 4]
+    );
 }

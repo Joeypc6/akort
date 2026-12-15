@@ -15,6 +15,14 @@ type R<T> = Result<T, ClientError>;
 const MAX_CHUNK: usize = 1024 * 1024;
 const MAX_INLINE_EXCERPT: usize = 4096;
 
+/// Mirrors the daemon verify lane's input rule: full lowercase hex object ids of one length (sha1 or sha256).
+fn is_full_sha_pair(baseline: &str, head: &str) -> bool {
+    let full = |rev: &str| {
+        matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    full(baseline) && full(head) && baseline.len() == head.len()
+}
+
 fn truncate_preview(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut end = text.len().min(MAX_INLINE_EXCERPT);
@@ -1663,7 +1671,8 @@ impl Shared {
     pub(crate) fn plan_verify_lane(&self, req: v1::PlanVerifyLaneRequest) -> R<v1::Receipt> {
         self.command("plan_verify_lane", &req, req.meta.as_ref(), |w, ctx| {
             w.node_target(ctx)?;
-            if req.head_sha.is_empty() || req.baseline_ref.is_none() {
+            let baseline = req.baseline_ref.as_ref().map_or("", |r| r.id.as_str());
+            if !is_full_sha_pair(baseline, &req.head_sha) {
                 return Err(issue(v1::IssueCode::InvalidArgument));
             }
             let attempt_id = uuid::Uuid::now_v7().to_string();
