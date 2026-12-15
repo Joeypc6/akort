@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::authz::{CanonicalRole, is_same_or_descendant};
 use crate::error::{DaemonError, Rejection, invalid, issue, not_found, revision_conflict};
 use crate::mission::{required, target};
-use crate::state::DaemonState;
+use crate::state::{DaemonState, FailedEntry};
 use crate::storage::{Accepted, Decision, Tx};
 
 const MAX_LEDGER_BYTES: usize = 64 * 1024;
@@ -416,17 +416,23 @@ fn gate_for(
     Ok(Some((gate, blockers)))
 }
 
-/// Failed verification entries for a lane; daemon state keeps none yet (manifests belong to Track C), so this is empty.
-fn failed_entries_for(_state: &DaemonState, _node_id: &str) -> Vec<v1::VerificationEntry> {
-    Vec::new()
+fn verification_entry(entry: &FailedEntry) -> v1::VerificationEntry {
+    v1::VerificationEntry {
+        path: entry.path.clone(),
+        old_mode: entry.old_mode.clone(),
+        new_mode: entry.new_mode.clone(),
+        change_kind: entry.change_kind.clone(),
+        status: Some(entry.status),
+        reason: entry.reason.clone(),
+    }
 }
 
-fn inspection(
+/// `LaneInspect`: gate, verification, finding counts and review state of one lane; `None` when the lane is unknown.
+pub fn lane_inspect(
     state: &DaemonState,
     sql: &Connection,
     env: &str,
     target: &v1::Target,
-    mut failed_entries: Vec<v1::VerificationEntry>,
 ) -> Result<Option<v1::LaneInspection>, DaemonError> {
     let Some(node_id) = target.node_id.as_deref() else {
         return Ok(None);
@@ -438,16 +444,21 @@ fn inspection(
         return Ok(None);
     };
     let meta = state.internal.nodes.get(node_id);
-    let failed_entries_total = failed_entries.len() as u64;
-    failed_entries.truncate(MAX_INSPECT_FAILED_ENTRIES);
     let verification = meta
         .and_then(|m| m.attestation.as_ref())
         .map(|attestation| v1::LaneVerificationSummary {
             attempt_id: attestation.attempt_id.clone(),
             passed: attestation.passed == Some(true),
             evidence_revision: attestation.evidence_revision,
-            failed_entries,
-            failed_entries_total,
+            failed_entries: attestation
+                .failed_entries
+                .iter()
+                .take(MAX_INSPECT_FAILED_ENTRIES)
+                .map(verification_entry)
+                .collect(),
+            failed_entries_total: attestation
+                .failed_entries_total
+                .max(attestation.failed_entries.len() as u64),
         });
     Ok(Some(v1::LaneInspection {
         target: Some(target.clone()),
@@ -470,21 +481,6 @@ fn inspection(
         verdict: node.verdict,
         reviewed_sha: node.reviewed_sha.clone(),
     }))
-}
-
-/// `LaneInspect`: gate, verification, finding counts and review state of one lane; `None` when the lane is unknown.
-pub fn lane_inspect(
-    state: &DaemonState,
-    sql: &Connection,
-    env: &str,
-    target: &v1::Target,
-) -> Result<Option<v1::LaneInspection>, DaemonError> {
-    let failed = target
-        .node_id
-        .as_deref()
-        .map(|node_id| failed_entries_for(state, node_id))
-        .unwrap_or_default();
-    inspection(state, sql, env, target, failed)
 }
 
 #[cfg(test)]
@@ -893,6 +889,14 @@ mod tests {
                             added: 30,
                             removed: 7,
                         }),
+                        failed_entries: (0..25)
+                            .map(|i| FailedEntry {
+                                path: format!("f{i}.rs"),
+                                status: v1::VerificationEntryStatus::Failed as i32,
+                                ..Default::default()
+                            })
+                            .collect(),
+                        failed_entries_total: 31,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -903,13 +907,7 @@ mod tests {
                 node_id: Some("node-1".into()),
                 ..Default::default()
             };
-            let entries = (0..25)
-                .map(|i| v1::VerificationEntry {
-                    path: format!("f{i}.rs"),
-                    ..Default::default()
-                })
-                .collect();
-            let inspected = inspection(tx.state(), tx.sql, ENV, &target, entries)
+            let inspected = lane_inspect(tx.state(), tx.sql, ENV, &target)
                 .expect("inspect")
                 .expect("lane");
             let verification = inspected.verification.expect("verification");
@@ -917,8 +915,12 @@ mod tests {
                 verification.failed_entries.len(),
                 MAX_INSPECT_FAILED_ENTRIES
             );
-            assert_eq!(verification.failed_entries_total, 25);
+            assert_eq!(verification.failed_entries_total, 31);
             assert_eq!(verification.failed_entries[0].path, "f0.rs");
+            assert_eq!(
+                verification.failed_entries[0].status,
+                Some(v1::VerificationEntryStatus::Failed as i32)
+            );
             assert_eq!(verification.attempt_id, "node-1@abc");
             assert!(!verification.passed);
             assert_eq!(verification.evidence_revision, 3);
@@ -946,10 +948,9 @@ mod tests {
                 .expect("inspect")
                 .expect("lane");
             assert!(none.diffstat.is_none());
-            let public = lane_inspect(tx.state(), tx.sql, ENV, &target)
-                .expect("inspect")
-                .expect("lane");
-            assert_eq!(public.verification.expect("v").failed_entries_total, 0);
+            let empty = none.verification.expect("v");
+            assert!(empty.failed_entries.is_empty());
+            assert_eq!(empty.failed_entries_total, 0);
             let unknown = v1::Target {
                 node_id: Some("nope".into()),
                 ..target
