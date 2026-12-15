@@ -136,15 +136,65 @@ fn bad(reason: impl Into<String>) -> DocError {
     DocError::Invalid(reason.into())
 }
 
-/// A validated path relative to `<root>/.akort/docs/`.
+/// Where a doc file lives: writable `.akort/docs/` or the read-only external `docs/architecture/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocBase {
+    Local,
+    External,
+}
+
+/// Stored `rel_path` prefix of external docs; `DocPath::parse` rejects a leading `/`, so upsert can never name one.
+pub(crate) const EXTERNAL_PREFIX: &str = "/docs/architecture/";
+const EXTERNAL_DIR: [&str; 2] = ["docs", "architecture"];
+const MAX_EXTERNAL_BYTES: usize = 1024 * 1024;
+
+impl DocBase {
+    fn components(self) -> [&'static str; 2] {
+        match self {
+            Self::Local => DOCS_DIR,
+            Self::External => EXTERNAL_DIR,
+        }
+    }
+
+    fn max_bytes(self) -> usize {
+        match self {
+            Self::Local => MAX_BODY_BYTES,
+            Self::External => MAX_EXTERNAL_BYTES,
+        }
+    }
+
+    fn stored_prefix(self) -> &'static str {
+        match self {
+            Self::Local => "",
+            Self::External => EXTERNAL_PREFIX,
+        }
+    }
+}
+
+/// A validated doc path; `rel` is the stored `rel_path` (relative to `.akort/docs/`, or `EXTERNAL_PREFIX` + path).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DocPath {
     pub rel: String,
     pub parents: Vec<String>,
     pub name: String,
+    pub base: DocBase,
 }
 
 impl DocPath {
+    /// A stored `rel_path` of either base.
+    pub(crate) fn from_stored(stored: &str) -> Result<Self, DocError> {
+        match stored.strip_prefix(EXTERNAL_PREFIX) {
+            Some(rest) => {
+                let mut path = Self::parse(rest)?;
+                path.base = DocBase::External;
+                path.rel = stored.to_owned();
+                Ok(path)
+            }
+            None => Self::parse(stored),
+        }
+    }
+
+    /// A client `rel_path` under `.akort/docs/`.
     pub(crate) fn parse(raw: &str) -> Result<Self, DocError> {
         if raw.is_empty() || raw.len() > 512 {
             return Err(bad("rel_path must be 1..=512 bytes"));
@@ -167,6 +217,7 @@ impl DocPath {
             rel: raw.to_owned(),
             parents: parts,
             name,
+            base: DocBase::Local,
         })
     }
 }
@@ -366,7 +417,62 @@ pub(crate) fn validate_doc(bytes: &[u8]) -> Result<ValidDoc, DocError> {
         owns_paths,
         tags,
         last_verified_commit,
-        sections: parse_sections(body, title),
+        sections: parse_sections(body, title, 1),
+        body: body.to_owned(),
+        sha256: sha256_hex(bytes),
+    })
+}
+
+/// `arch.<path under docs/architecture without .md, '/' → '.'>`, other bytes → `-`.
+pub(crate) fn external_id(path: &DocPath) -> String {
+    let inner = path.rel.strip_prefix(EXTERNAL_PREFIX).unwrap_or(&path.rel);
+    let stem = inner.strip_suffix(".md").unwrap_or(inner);
+    let mapped: String = stem
+        .chars()
+        .map(|c| match c {
+            '/' => '.',
+            c if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') => c,
+            _ => '-',
+        })
+        .collect();
+    format!("arch.{mapped}")
+}
+
+/// Plain Markdown from a read-only external root: id from the path, title from the first H1 (else the file stem),
+/// summary from the first prose line; H2/H3 sections; no token cap.
+pub(crate) fn validate_external(bytes: &[u8], path: &DocPath) -> Result<ValidDoc, DocError> {
+    if bytes.len() > MAX_EXTERNAL_BYTES {
+        return Err(DocError::TooLarge(format!(
+            "external doc is {} bytes; max {MAX_EXTERNAL_BYTES}",
+            bytes.len()
+        )));
+    }
+    let body = std::str::from_utf8(bytes).map_err(|_| bad("body is not UTF-8"))?;
+    let id = external_id(path);
+    if !valid_id(&id) {
+        return Err(bad("external path does not map to a valid id"));
+    }
+    let stem = path.name.strip_suffix(".md").unwrap_or(&path.name);
+    let title = parse_sections(body, stem, 1)
+        .into_iter()
+        .find(|s| {
+            s.level == 1 && s.byte_start < body.len() && body[s.byte_start..].starts_with('#')
+        })
+        .map_or_else(|| stem.to_owned(), |s| s.heading);
+    let summary = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("```"))
+        .map_or_else(|| title.clone(), |line| line.chars().take(200).collect());
+    Ok(ValidDoc {
+        id,
+        kind: v1::DocKind::External,
+        sections: parse_sections(body, &title, 2),
+        title,
+        summary,
+        owns_paths: Vec::new(),
+        tags: vec!["external".into()],
+        last_verified_commit: None,
         body: body.to_owned(),
         sha256: sha256_hex(bytes),
     })
@@ -405,8 +511,8 @@ fn atx_heading(line: &str) -> Option<(u8, &str)> {
     (!text.is_empty()).then_some((hashes as u8, text))
 }
 
-/// H1–H3 ATX sections outside code fences; text before the first heading is an `intro` section titled by the doc.
-pub(crate) fn parse_sections(body: &str, title: &str) -> Vec<Section> {
+/// ATX sections at `min_level..=3` outside code fences; text before the first is an `intro` section titled by the doc.
+pub(crate) fn parse_sections(body: &str, title: &str, min_level: u8) -> Vec<Section> {
     let mut starts: Vec<(usize, u8, String)> = Vec::new();
     let mut fence: Option<&str> = None;
     let mut offset = 0;
@@ -420,7 +526,9 @@ pub(crate) fn parse_sections(body: &str, title: &str) -> Vec<Section> {
                 (None, Some(m)) => fence = Some(m),
                 (Some(open), Some(m)) if open == m => fence = None,
                 (None, None) if indented == 0 => {
-                    if let Some((level, text)) = atx_heading(trimmed) {
+                    if let Some((level, text)) = atx_heading(trimmed)
+                        && level >= min_level
+                    {
                         starts.push((offset, level, text.to_owned()));
                     }
                 }
@@ -674,15 +782,28 @@ pub(crate) fn reindex_path(
     if existing.as_ref().is_some_and(|row| row.sha256 == sha) {
         return Ok(Reindexed::Unchanged);
     }
-    let checked =
-        validate_doc(&bytes).and_then(|doc| match rel_of_doc(sql, &qualify(project_id, &doc.id)) {
-            Ok(Some(other)) if other != rel.rel => {
-                Err(bad(format!("id {:?} is already used by {other}", doc.id)))
-            }
-            _ => Ok(doc),
-        });
+    let validated = match rel.base {
+        DocBase::Local => validate_doc(&bytes),
+        DocBase::External => validate_external(&bytes, rel),
+    };
+    let checked = validated.and_then(|doc| match rel_of_doc(sql, &qualify(project_id, &doc.id)) {
+        Ok(Some(other)) if other != rel.rel => {
+            Err(bad(format!("id {:?} is already used by {other}", doc.id)))
+        }
+        _ => Ok(doc),
+    });
     match checked {
-        Ok(doc) => {
+        Ok(mut doc) => {
+            if rel.base == DocBase::External
+                && let Some(row) = &existing
+            {
+                // External files carry no frontmatter, so their verified commit lives only in the index.
+                doc.last_verified_commit = sql.query_row(
+                    "SELECT last_verified_commit FROM project_docs WHERE doc_id = ?1",
+                    params![row.doc_id],
+                    |r| r.get(0),
+                )?;
+            }
             let revision = existing.map_or(0, |row| row.revision) + 1;
             write_index(sql, project_id, &rel.rel, &doc, revision)?;
             clear_invalid(sql, project_id, &rel.rel)?;
@@ -710,17 +831,24 @@ fn indexed_paths(
     rows.collect()
 }
 
-/// Reindexes every `.akort/docs/**` file of the project and drops rows whose file is gone; returns indexed count.
+/// Both bases' doc files (stored rel paths) and the local temp files.
+pub(crate) fn walk_all(root: &Path) -> Walk {
+    let mut walk = disk::walk(root, DocBase::Local);
+    walk.docs.extend(disk::walk(root, DocBase::External).docs);
+    walk
+}
+
+/// Reindexes `.akort/docs/**` and read-only `docs/architecture/**`, dropping rows whose file is gone; returns indexed count.
 pub(crate) fn reindex_project(
     sql: &Connection,
     project_id: &str,
     root: &Path,
 ) -> Result<u64, rusqlite::Error> {
-    let walk = disk::walk(root);
+    let walk = walk_all(root);
     let mut seen = HashSet::new();
     let mut indexed = 0u64;
     for rel in &walk.docs {
-        let Ok(path) = DocPath::parse(rel) else {
+        let Ok(path) = DocPath::from_stored(rel) else {
             continue;
         };
         seen.insert(rel.clone());
@@ -812,7 +940,7 @@ pub fn mark_verified(tx: &mut Tx, request: &v1::DocsMarkVerifiedRequest) -> Deci
     let rel = rel_of_doc(tx.sql, &doc_id)
         .map_err(sql_failed)?
         .ok_or_else(not_found)?;
-    let path = DocPath::parse(&rel).map_err(|e| e.rejection())?;
+    let path = DocPath::from_stored(&rel).map_err(|e| e.rejection())?;
     match reindex_path(tx.sql, &project, &root, &path).map_err(sql_failed)? {
         Reindexed::Unchanged | Reindexed::Indexed { .. } => {}
         Reindexed::Removed => return Err(not_found()),
@@ -901,7 +1029,7 @@ fn scan_project(
     invalid: BTreeMap<String, (String, String)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> ProjectScan {
-    let walk = disk::walk(&root);
+    let walk = walk_all(&root);
     let cutoff = std::time::SystemTime::from(now - TMP_MAX_AGE);
     for (path, modified) in &walk.temps {
         if *modified < cutoff
@@ -913,7 +1041,7 @@ fn scan_project(
     let mut dirty = Vec::new();
     let mut seen = HashSet::new();
     for rel in walk.docs {
-        let Ok(path) = DocPath::parse(&rel) else {
+        let Ok(path) = DocPath::from_stored(&rel) else {
             continue;
         };
         let sha = match disk::read_doc(&root, &path) {
@@ -980,7 +1108,7 @@ pub async fn reconcile(daemon: &AkortDaemon) -> Result<(), Status> {
         daemon
             .host(move |tx| {
                 for rel in &scan.dirty {
-                    let Ok(path) = DocPath::parse(rel) else {
+                    let Ok(path) = DocPath::from_stored(rel) else {
                         continue;
                     };
                     reindex_path(tx.sql, &scan.project_id, &scan.root, &path)
@@ -1208,7 +1336,7 @@ mod disk {
     use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
     use rustix::io::Errno;
 
-    use super::{DOCS_DIR, DiskError, DocPath, MAX_BODY_BYTES, Walk, is_temp_name};
+    use super::{DiskError, DocBase, DocPath, Walk, is_temp_name};
 
     const DIR_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -1230,9 +1358,10 @@ mod disk {
                     other => io(other),
                 },
             )?;
-        let components = DOCS_DIR
-            .iter()
-            .copied()
+        let components = rel
+            .base
+            .components()
+            .into_iter()
             .chain(rel.parents.iter().map(String::as_str));
         for component in components {
             let next = match rustix::fs::openat(&dir, component, DIR_FLAGS, Mode::empty()) {
@@ -1281,7 +1410,7 @@ mod disk {
         }
         let mut bytes = Vec::new();
         std::fs::File::from(fd)
-            .take(MAX_BODY_BYTES as u64 + 1)
+            .take(rel.base.max_bytes() as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(DiskError::Io)?;
         Ok(Some(bytes))
@@ -1289,6 +1418,9 @@ mod disk {
 
     /// `.<name>.tmp-<uuid>` → fsync → rename over `<name>` → fsync the directory.
     pub(crate) fn atomic_write(root: &Path, rel: &DocPath, body: &[u8]) -> Result<(), DiskError> {
+        if rel.base != DocBase::Local {
+            return Err(DiskError::Escape("external docs are read-only".into()));
+        }
         let dir = open_parent(root, rel, true)?
             .ok_or_else(|| DiskError::Io(std::io::ErrorKind::NotFound.into()))?;
         let temp = format!(".{}.tmp-{}", rel.name, uuid::Uuid::now_v7());
@@ -1312,20 +1444,21 @@ mod disk {
         rustix::fs::fsync(&dir).map_err(io)
     }
 
-    /// Doc rel paths under `<root>/.akort/docs/` plus temp files with their mtimes; symlinks are never followed.
-    pub(crate) fn walk(root: &Path) -> Walk {
+    /// Stored rel paths of `base`'s docs plus temp files with their mtimes; symlinks are never followed.
+    pub(crate) fn walk(root: &Path, base_dir: DocBase) -> Walk {
         let mut walk = Walk {
             docs: Vec::new(),
             temps: Vec::new(),
         };
         let mut base = root.to_path_buf();
-        for component in DOCS_DIR {
+        for component in base_dir.components() {
             base.push(component);
             if !std::fs::symlink_metadata(&base).is_ok_and(|m| m.file_type().is_dir()) {
                 return walk;
             }
         }
         let mut stack = vec![(base, String::new(), 0usize)];
+        let stored = base_dir.stored_prefix();
         while let Some((dir, prefix, depth)) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -1349,7 +1482,7 @@ mod disk {
                 } else if kind.is_dir() && depth + 1 < super::MAX_PATH_DEPTH {
                     stack.push((entry.path(), rel, depth + 1));
                 } else if kind.is_file() && name.ends_with(".md") {
-                    walk.docs.push(rel);
+                    walk.docs.push(format!("{stored}{rel}"));
                 }
             }
         }
@@ -1380,7 +1513,7 @@ mod disk {
         Err(unsupported())
     }
 
-    pub(crate) fn walk(_root: &Path) -> Walk {
+    pub(crate) fn walk(_root: &Path, _base: super::DocBase) -> Walk {
         Walk {
             docs: Vec::new(),
             temps: Vec::new(),
@@ -1621,7 +1754,7 @@ mod tests {
     fn sections_skip_fences_and_dedupe_slugs() {
         let body =
             "intro text\n# One\na\n```\n# not a heading\n```\n## Two\nb\n### Two\nc\n#### deep\n";
-        let sections = parse_sections(body, "Doc");
+        let sections = parse_sections(body, "Doc", 1);
         let slugs: Vec<_> = sections
             .iter()
             .map(|s| (s.slug.as_str(), s.level))
@@ -2325,6 +2458,137 @@ mod tests {
             .expect("verify");
         assert_eq!(receipt.revision, 2);
         assert_eq!(search_ids(&daemon, PROJECT_ATLAS, "narwhal").await, ["a#a"]);
+    }
+
+    #[tokio::test]
+    async fn external_architecture_docs_are_indexed_read_only() {
+        let dir = TempDir::new("external");
+        let daemon = open(&dir);
+        let root = repo(&dir, "repo");
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
+        let arch = root.join("docs/architecture");
+        std::fs::create_dir_all(&arch).expect("arch dir");
+        let text = format!(
+            "# Storage Model\nHow state is kept.\n## Ledger\npelican {}\n## Projection\nmarmot\n### Undo\nquokka\n",
+            "long ".repeat(2_000)
+        );
+        std::fs::write(arch.join("a.md"), &text).expect("a.md");
+        let rebuild = v1::DocsRebuildIndexRequest {
+            meta: meta(PROJECT_ATLAS),
+        };
+        host(&daemon, move |tx| rebuild_index(tx, &rebuild))
+            .await
+            .expect("rebuild");
+
+        let rel = format!("{EXTERNAL_PREFIX}a.md");
+        let row_id = row(&daemon, PROJECT_ATLAS, &rel)
+            .await
+            .expect("external row")
+            .doc_id;
+        assert_eq!(row_id, "proj-atlas:arch.a");
+        let request = v1::DocsReadRequest {
+            target: Some(target(PROJECT_ATLAS)),
+            doc_id: "arch.a".into(),
+            toc_only: true,
+            section: None,
+        };
+        let read = ledger(&daemon, move |sql| index::read(sql, &request)).await;
+        let meta_row = read.meta.expect("meta");
+        assert_eq!(meta_row.kind, Some(v1::DocKind::External as i32));
+        assert_eq!(
+            (meta_row.title.as_str(), meta_row.summary.as_str()),
+            ("Storage Model", "How state is kept.")
+        );
+        assert!(
+            meta_row.token_estimate > LEAF_TOKEN_CAP,
+            "no token cap on external docs"
+        );
+        let Some(v1::docs_read_response::Content::Toc(toc)) = read.content else {
+            panic!("toc")
+        };
+        let outline: Vec<_> = toc
+            .entries
+            .iter()
+            .map(|e| (e.heading.as_str(), e.level))
+            .collect();
+        assert_eq!(
+            outline,
+            [
+                ("Storage Model", 1),
+                ("Ledger", 2),
+                ("Projection", 2),
+                ("Undo", 3)
+            ]
+        );
+        assert_eq!(
+            search_ids(&daemon, PROJECT_ATLAS, "quokka").await,
+            ["arch.a#undo"]
+        );
+        assert_eq!(
+            search_ids(&daemon, PROJECT_ATLAS, "pelican").await,
+            ["arch.a#ledger"]
+        );
+
+        let local = doc_text("arch.a", "domain", "src", "x");
+        assert_eq!(
+            code(put(&daemon, PROJECT_ATLAS, &rel, &local, 0).await),
+            Some(IssueCode::InvalidArgument)
+        );
+        assert_eq!(
+            code(
+                put(
+                    &daemon,
+                    PROJECT_ATLAS,
+                    "../../docs/architecture/a.md",
+                    &local,
+                    0
+                )
+                .await
+            ),
+            Some(IssueCode::InvalidArgument)
+        );
+        assert_eq!(
+            code(put(&daemon, PROJECT_ATLAS, "clash.md", &local, 0).await),
+            Some(IssueCode::InvalidArgument),
+            "id clash"
+        );
+        let verify = v1::DocsMarkVerifiedRequest {
+            meta: meta(PROJECT_ATLAS),
+            doc_id: "arch.a".into(),
+            commit: "abcdef1".into(),
+        };
+        host(&daemon, move |tx| mark_verified(tx, &verify))
+            .await
+            .expect("verify external");
+        assert_eq!(
+            std::fs::read(arch.join("a.md")).expect("bytes"),
+            text.as_bytes(),
+            "external file untouched"
+        );
+        assert!(temp_files(&arch).is_empty());
+
+        std::fs::write(arch.join("a.md"), text.replace("quokka", "wombat")).expect("edit");
+        reconcile(&daemon).await.expect("reconcile edit");
+        assert_eq!(
+            search_ids(&daemon, PROJECT_ATLAS, "wombat").await,
+            ["arch.a#undo"]
+        );
+        let commit = ledger(&daemon, |sql| {
+            Ok(sql.query_row(
+                "SELECT last_verified_commit FROM project_docs WHERE doc_id = 'proj-atlas:arch.a'",
+                [],
+                |r| r.get::<_, Option<String>>(0),
+            )?)
+        })
+        .await;
+        assert_eq!(
+            commit.as_deref(),
+            Some("abcdef1"),
+            "DB-only verification survives a reindex"
+        );
+        std::fs::remove_file(arch.join("a.md")).expect("rm");
+        reconcile(&daemon).await.expect("reconcile removal");
+        assert!(row(&daemon, PROJECT_ATLAS, &rel).await.is_none());
     }
 
     #[tokio::test]
