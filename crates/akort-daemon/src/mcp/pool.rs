@@ -2419,7 +2419,13 @@ impl ExternalMcpPool {
                 spec.server_key
             )));
         }
-        if spec.require_tool_approval && matches!(actor.kind, ActorKind::Agent { .. }) {
+        if let ActorKind::Agent { agent_id, .. } = &actor.kind
+            && (spec.require_tool_approval
+                || daemon.read(|state| {
+                    crate::mission::control::effective_runtime_mode(state, agent_id)
+                        == akort_proto::v1::RuntimeMode::ApprovalRequired
+                }))
+        {
             return Err(McpError::GateBlocked(format!(
                 "APPROVAL_KIND_TOOL required before invoking {full_tool_name}"
             )));
