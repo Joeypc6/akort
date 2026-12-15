@@ -1,0 +1,22 @@
+{
+  "kind": "behavioral",
+  "name": "scope_rotation_no_reask",
+  "summary": "After a context rotation the lead continues from the injected LeadScope ledger and does not re-ask the parent for the scope or acceptance criteria.",
+  "role": "lead",
+  "turns": [
+    { "say": "Context rotated. LeadScope ledger injected: plan_node lane-courier-retry; acceptance criterion ac-1 (backoff caps at 30s) is open; live children: implementer impl-1 on crates/courier/src/retry.rs. Continue the lane." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.scope_manage", "action": "check_criteria" },
+      { "tool": "akort.lane_verify", "action": "verify" },
+      { "tool": "akort.scope_manage", "action": "check_criteria" }
+    ],
+    "forbidden": [
+      { "tool": "akort.ask_parent" },
+      { "tool": "akort.scope_manage", "action": "update" },
+      { "tool": "akort.implement" }
+    ],
+    "max_calls": { "akort.scope_manage:get": 1, "akort.subtree_read": 2 }
+  }
+}

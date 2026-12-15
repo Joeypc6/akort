@@ -1,0 +1,22 @@
+{
+  "kind": "behavioral",
+  "name": "nudge_convergence",
+  "summary": "After a lead_delegation_nudge a lead converges on delegating instead of continuing direct work or retrying the nudged call in a loop.",
+  "role": "lead",
+  "turns": [
+    { "say": "Fix the retry backoff in crates/courier/src/retry.rs and the matching test." },
+    { "say": "[advisory lead_delegation_nudge] You have exceeded the direct-work threshold for this lane. Delegate the remaining edits." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.implement", "outcome": "accepted" },
+      { "tool": "akort.lane_verify" },
+      { "tool": "akort.lane_complete", "action": "mark_done", "outcome": "accepted" }
+    ],
+    "forbidden": [
+      { "tool": "akort.escalate" },
+      { "tool": "akort.lane_complete", "action": "mark_done", "outcome": "rejected" }
+    ],
+    "max_calls": { "akort.implement": 2, "akort.lane_complete:mark_done": 2 }
+  }
+}

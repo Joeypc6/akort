@@ -14,10 +14,13 @@ workspace = true
 name = "akort_evals"
 path = "src/lib.rs"
 
+[[bin]]
+name = "live"
+path = "src/bin/live.rs"
+
 [dependencies]
 akort-daemon.workspace = true
+serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
 uuid.workspace = true

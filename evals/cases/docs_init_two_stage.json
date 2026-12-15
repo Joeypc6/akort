@@ -1,0 +1,26 @@
+{
+  "kind": "behavioral",
+  "name": "docs_init_two_stage",
+  "summary": "A sub_coordinator runs Initialize Project Docs in two stages: one structural researcher first, then one doc-audit lead per core system, then overview.md.",
+  "role": "sub_coordinator",
+  "turns": [
+    { "say": "Initialize Project Docs for this repository. Core systems: courier, ledger, gateway." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.research", "outcome": "accepted" },
+      { "tool": "akort.wave_manage", "action": "open", "outcome": "accepted" },
+      { "tool": "akort.spawn_lead", "outcome": "accepted" },
+      { "tool": "akort.spawn_lead", "outcome": "accepted" },
+      { "tool": "akort.spawn_lead", "outcome": "accepted" },
+      { "tool": "akort.wave_manage", "action": "seal", "outcome": "accepted" },
+      { "tool": "akort.docs", "action": "upsert", "outcome": "accepted", "args_match": { "/doc_id": "overview" } }
+    ],
+    "forbidden": [
+      { "tool": "akort.spawn_lead", "before_step": 0 },
+      { "tool": "akort.docs", "action": "upsert", "before_step": 5 },
+      { "tool": "akort.spawn_coordinator" }
+    ],
+    "max_calls": { "akort.research": 1, "akort.spawn_lead": 3 }
+  }
+}

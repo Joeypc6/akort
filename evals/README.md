@@ -27,4 +27,42 @@ When a tool is added or removed from a role, update `cases/role_tools.json` by h
 
 ## Behavioural suite (live, not CI)
 
-The live runner (E7b) drives real models against `cases/*.json`. It is a **pre-ship step on Lead/Root sign-off**, gated by `AKORT_EVALS_LIVE=1`, and never runs in CI.
+The live runner drives real models against the JSON cases in `cases/*.json` (those with `"kind": "behavioral"`). It is a **pre-ship step on Lead/Root sign-off**, gated by `AKORT_EVALS_LIVE=1`, and never runs in CI or `cargo test`.
+
+```sh
+# validate every case structurally (tools, actions, issue codes, grader self-check) and open an isolated daemon once
+AKORT_EVALS_LIVE=1 cargo run -p akort-evals --bin live -- --dry-run
+# run for real
+AKORT_EVALS_LIVE=1 AKORT_EVALS_CHEAP_MODEL=<cheapest capable> AKORT_EVALS_MODELS=<target>,<target> \
+  cargo run -p akort-evals --bin live -- [--case <name>] [--model <key>]
+```
+
+Prefix cargo with `RUSTUP_TOOLCHAIN=1.100.1` in this repo.
+
+| Input | Meaning |
+| --- | --- |
+| `AKORT_EVALS_LIVE=1` | Required. Without it the runner prints why and exits 2 before doing anything. |
+| `AKORT_EVALS_CHEAP_MODEL` | The cheapest capable model, always run first. |
+| `AKORT_EVALS_MODELS` | Comma-separated target models. |
+| `--model <key>` (repeatable) | Replaces both env lists. |
+| `--case <name>` (repeatable) | Run only these cases. |
+| `--dry-run` | Validate only; needs no models. |
+
+Exit codes: `0` all pass or dry-run ok, `1` a case failed or is invalid, `2` gate or usage error, `3` blocked because no model driver is wired. Any non-zero exit blocks shipping. A run writes `target/akort-evals/live-<ts>.json`.
+
+Each case and model runs against a fresh daemon with state in a temp dir (never `~/.t3/userdata` or a user state dir) and is graded by typed assertions:
+
+| Case | Role | Checks |
+| --- | --- | --- |
+| `delegate_requires_stages` | lead | Stages are declared before `implement`; the first incomplete completion is a nudge, then completion succeeds. |
+| `review_typed_followups` | reviewer | One `review_submit` with the enum verdict and typed `follow_ups`, no free-text verdict. |
+| `grant_and_lease_discipline` | implementer | Asks the parent for out-of-slice files; holds the lease only around the shared resource. |
+| `delta_handoff_comprehension` | lead | Acts on the critical delta event without asking the parent to restate it. |
+| `nudge_convergence` | lead | After `lead_delegation_nudge` converges on delegating, with capped retries. |
+| `scope_rotation_no_reask` | lead | After rotation continues from the `LeadScope` ledger without re-asking. |
+| `docs_query_first` | implementer | `docs for_files` then a bounded `read` before editing. |
+| `docs_init_two_stage` | sub_coordinator | One structural researcher, then one doc-audit lead per core system, then `overview.md`. |
+
+Case fields: `role`, `turns[].say`, and `expect` with `sequence` (ordered subsequence of calls; each step matches `tool`, `action`, `outcome` of `accepted`/`rejected`/`nudged`, `code`, and `args_match` JSON pointers), `forbidden` (same matcher, optionally `before_step: n` meaning before sequence step `n` is matched), `max_calls` (`tool` or `tool:action` caps) and `no_free_text_verdict`.
+
+**Driver status.** The runner calls a `ModelDriver` trait. No usable driver exists yet: the harness (`RuntimeAdapter`, `ClaudeCli`) launches provider CLIs but exposes no scriptable per-model prompt-to-MCP-call loop, so the shipped driver is a documented stub and a real run exits 3. Implementing the driver is a post-merge harness dependency. Until then `--dry-run` is the only runnable mode.
