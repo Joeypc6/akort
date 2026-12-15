@@ -1,21 +1,36 @@
-//! Lane verification: queue an attestation for a head SHA and record the host's result.
+//! Lane verification: mint an attempt bound to its evidence tuple, and settle it strictly by `attempt_id`.
 
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
 use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tonic::Status;
 
-use super::{live_node, node_target};
+use super::{contracts, live_node, node_target};
 use crate::daemon::AkortDaemon;
-use crate::error::{Rejection, invalid, issue, not_found};
+use crate::error::{Rejection, gate_blocked, invalid, issue, not_found};
+use crate::state::{Attestation, DaemonState, FailedEntry};
 use crate::storage::{Accepted, Decision, Tx};
 
 mod git;
 mod parser;
 mod worker;
+
+pub use crate::state::DiffCounts;
+pub use worker::{AttemptOutcome, AttemptSpec, PathScope, StopAt, run_attempt, run_one};
+
+/// Outbox kind of every `verify:<attempt_id>` intent.
+pub(crate) const VERIFY_KIND: &str = "plan_verify_lane";
+const INTENT_PREFIX: &str = "verify:";
+/// `v1::Artifact.media_type` of a settled attempt's manifest.
+pub const MANIFEST_MEDIA_TYPE: &str = "application/vnd.akort.verify-manifest+jsonl";
+const VERIFY_AUTHOR: &str = "akortd:verify";
 
 /// One `git diff --raw -z` record, surfaced before its hunks are scanned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -27,14 +42,6 @@ pub(crate) struct RawEntry {
     pub dst_mode: u32,
     pub src_path: String,
     pub dst_path: String,
-}
-
-/// Whole-attempt diffstat persisted into the manifest and attestation (read by `lane_inspect`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct DiffCounts {
-    pub files: u64,
-    pub added: u64,
-    pub removed: u64,
 }
 
 /// Why a streaming diff attempt stopped; every abort discards all emitted entries.
@@ -76,12 +83,246 @@ impl Default for VerifyConfig {
     }
 }
 
-/// Starts the `verify:*` outbox consumer; it exits on daemon shutdown.
-pub fn spawn_verify_worker(
-    daemon: Arc<AkortDaemon>,
-    config: VerifyConfig,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(worker::run(daemon, config))
+impl VerifyConfig {
+    /// Fills unset roots under `state_dir`; `None` when a root is unset and there is no state dir.
+    pub fn resolved(&self, state_dir: &Path) -> Option<Self> {
+        let under_state = |leaf: &str| {
+            (!state_dir.as_os_str().is_empty()).then(|| state_dir.join("verify").join(leaf))
+        };
+        let snapshot_root = self.snapshot_root.clone().or_else(|| under_state("wt"))?;
+        let manifest_root = self
+            .manifest_root
+            .clone()
+            .or_else(|| under_state("manifests"))?;
+        Some(Self {
+            snapshot_root: Some(snapshot_root),
+            manifest_root: Some(manifest_root),
+            ..self.clone()
+        })
+    }
+}
+
+/// One declared verification command, run inside the snapshot with `CARGO_TARGET_DIR` outside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyCommand {
+    pub argv: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// Non-regression diff budget checked against the attempt's `DiffCounts` (also the diff-bloat alarm).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffBudget {
+    pub max_files: u64,
+    pub max_added: u64,
+}
+
+impl DiffBudget {
+    pub fn exceeded_by(&self, counts: &DiffCounts) -> bool {
+        counts.files > self.max_files || counts.added > self.max_added
+    }
+}
+
+/// The verification policy a lane's attempts run under.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LanePolicy {
+    pub commands: Vec<VerifyCommand>,
+    pub budget: Option<DiffBudget>,
+}
+
+/// No source declares lane commands or budgets yet (`gate_ref` commands are a later track), so every lane runs the empty policy.
+pub(crate) fn lane_policy(_state: &DaemonState, _lane_id: &str) -> LanePolicy {
+    LanePolicy::default()
+}
+
+// replaced by Track A at merge
+fn require_phase_lease(
+    _state: &DaemonState,
+    _env: &str,
+    _node_id: &str,
+    _phase: v1::LeasePhase,
+) -> Result<(), Rejection> {
+    Ok(())
+}
+
+/// Reason an attempt settles with when its node's `exclusive_resource` has no active VERIFY lease.
+pub const LEASE_REQUIRED: &str = "exclusive_resource_lease_required";
+
+/// VERIFY-phase work on a node that declares `PlanNode.exclusive_resource` must hold a matching lease.
+pub(crate) fn require_verify_lease(
+    state: &DaemonState,
+    env: &str,
+    node: &v1::PlanNode,
+) -> Result<(), Rejection> {
+    if node
+        .exclusive_resource
+        .as_deref()
+        .is_some_and(|resource| !resource.is_empty())
+    {
+        require_phase_lease(state, env, &node.id, v1::LeasePhase::Verify)?;
+    }
+    Ok(())
+}
+
+/// `sha256:<hex>` over the canonical JSON of `commands`; the attempt tuple binds it.
+pub fn commands_hash(commands: &[VerifyCommand]) -> String {
+    let body = serde_json::to_vec(commands).expect("string-only commands always serialize");
+    tagged_sha256(b"akort-verify-commands-v1\n", &body)
+}
+
+/// `sha256:<hex>` over the canonical JSON of the diff budget (`null` when none).
+pub fn policy_hash(budget: Option<&DiffBudget>) -> String {
+    let body = serde_json::to_vec(&budget).expect("integer-only budget always serializes");
+    tagged_sha256(b"akort-verify-policy-v1\n", &body)
+}
+
+fn tagged_sha256(domain: &[u8], body: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(body);
+    format!("sha256:{}", hex::encode(hasher.finalize()))
+}
+
+/// The evidence half of the attestation tuple; a change in any field bumps `evidence_revision`.
+struct EvidenceKey {
+    head_sha: String,
+    scope_grant_version: u64,
+    policy_hash: String,
+    commands_hash: String,
+}
+
+impl EvidenceKey {
+    fn current(state: &DaemonState, node: &v1::PlanNode, head_sha: &str) -> Self {
+        let policy = lane_policy(state, &node.id);
+        Self {
+            head_sha: head_sha.to_owned(),
+            scope_grant_version: node.ownership_version,
+            policy_hash: policy_hash(policy.budget.as_ref()),
+            commands_hash: commands_hash(&policy.commands),
+        }
+    }
+
+    fn matches(&self, attestation: &Attestation) -> bool {
+        attestation.head_sha == self.head_sha
+            && attestation.scope_grant_version == self.scope_grant_version
+            && attestation.policy_hash == self.policy_hash
+            && attestation.commands_hash == self.commands_hash
+    }
+}
+
+pub(crate) fn intent_key(attempt_id: &str) -> String {
+    format!("{INTENT_PREFIX}{attempt_id}")
+}
+
+pub(crate) fn attempt_of(intent_key: &str) -> Option<&str> {
+    intent_key.strip_prefix(INTENT_PREFIX)
+}
+
+fn sql_error(_: rusqlite::Error) -> Rejection {
+    issue(IssueCode::Unsupported)
+}
+
+fn stale() -> Rejection {
+    issue(IssueCode::StaleTurn)
+}
+
+/// `PlanVerifyLane`: mints a UUIDv7 attempt bound to the full tuple and enqueues `verify:<attempt_id>`.
+pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest) -> Decision {
+    let lane_id = node_target(&request.meta)?;
+    let mut node = live_node(tx, &lane_id)?;
+    let baseline = request
+        .baseline_ref
+        .as_ref()
+        .filter(|baseline| !baseline.id.is_empty())
+        .ok_or_else(invalid)?;
+    if request.head_sha.is_empty() {
+        return Err(invalid());
+    }
+    let unmet = contracts::required_outputs_blockers(tx.state(), tx.env, &lane_id);
+    if !unmet.is_empty() {
+        return Err(gate_blocked(
+            tx.make_ref("lane_blockers", &lane_id, node.revision),
+            unmet.len() as u64,
+        ));
+    }
+    require_verify_lease(tx.state(), tx.env, &node)?;
+    let key = EvidenceKey::current(tx.state(), &node, &request.head_sha);
+    let meta = tx
+        .internal_ref()
+        .nodes
+        .get(&lane_id)
+        .cloned()
+        .unwrap_or_default();
+    let unchanged = meta
+        .attestation
+        .as_ref()
+        .is_some_and(|prev| key.matches(prev));
+    if !unchanged {
+        node.evidence_revision += 1;
+    }
+    let attempt_id = uuid::Uuid::now_v7().to_string();
+    let owner_epoch = request
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.target.as_ref())
+        .map_or(0, |target| target.owner_epoch);
+    let attestation = Attestation {
+        head_sha: key.head_sha,
+        baseline_id: baseline.id.clone(),
+        passed: None,
+        attempt_id: attempt_id.clone(),
+        repo_id: meta.repo_id.clone(),
+        evidence_revision: node.evidence_revision,
+        scope_grant_version: key.scope_grant_version,
+        policy_hash: key.policy_hash,
+        commands_hash: key.commands_hash,
+        owner_epoch,
+        ..Default::default()
+    };
+    tx.internal()
+        .nodes
+        .entry(lane_id.clone())
+        .or_default()
+        .attestation = Some(attestation);
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done'
+             WHERE kind = ?1 AND target_kind = 'plan_nodes' AND target_id = ?2 AND state = 'pending'",
+            params![VERIFY_KIND, lane_id],
+        )
+        .map_err(sql_error)?;
+    tx.enqueue(
+        intent_key(&attempt_id),
+        VERIFY_KIND,
+        ("plan_nodes", &lane_id),
+        Vec::new(),
+    );
+    let revision = node.revision;
+    if !unchanged {
+        // evidence_revision is versioned apart from revision, so staged selections and review CAS stay valid.
+        tx.put(node);
+    }
+    worker::wake();
+    Ok(Accepted::intent(
+        revision,
+        Some(tx.make_ref("attestations", &attempt_id, 1)),
+    ))
+}
+
+/// A durable, content-addressed manifest of one attempt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestRecord {
+    /// `sha256:<hex>` of the manifest bytes; the file lives at `<manifest_root>/sha256/<hex>`.
+    pub digest: String,
+    pub size_bytes: u64,
+    pub counts: DiffCounts,
+}
+
+/// Worker-side settlement evidence: the outbox claim it fences on and the manifest it attaches.
+pub(crate) struct Settlement {
+    pub claim_generation: u64,
+    pub manifest: ManifestRecord,
+    pub failed_entries: Vec<FailedEntry>,
+    pub failed_entries_total: u64,
 }
 
 /// Settles one verify attempt strictly by `attempt_id`; a stale tuple is `STALE_TURN`.
@@ -91,59 +332,132 @@ pub fn settle_attempt(
     attempt_id: &str,
     passed: bool,
 ) -> Result<(), Rejection> {
-    // stub until C3: the attempt id is the `attestations` receipt ref id `<lane>@<head>`.
-    let meta = tx.internal().nodes.get_mut(lane_id).ok_or_else(not_found)?;
-    match &mut meta.attestation {
-        Some(attestation) if format!("{lane_id}@{}", attestation.head_sha) == attempt_id => {
-            attestation.passed = Some(passed);
-            let intent_key = format!("verify:{lane_id}:{}", attestation.head_sha);
-            tx.sql
-                .execute(
-                    "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
-                    params![intent_key],
-                )
-                .map_err(|_| issue(IssueCode::Unsupported))?;
-            Ok(())
-        }
-        _ => Err(issue(IssueCode::StaleTurn)),
+    settle(tx, lane_id, attempt_id, passed, None)
+}
+
+/// Rechecks the full tuple (and, for the worker, its live claim), then records the result atomically.
+pub(crate) fn settle(
+    tx: &mut Tx,
+    lane_id: &str,
+    attempt_id: &str,
+    passed: bool,
+    worker: Option<&Settlement>,
+) -> Result<(), Rejection> {
+    let node = live_node(tx, lane_id)?;
+    let attestation = tx
+        .internal_ref()
+        .nodes
+        .get(lane_id)
+        .and_then(|meta| meta.attestation.clone())
+        .filter(|attestation| !attempt_id.is_empty() && attestation.attempt_id == attempt_id)
+        .ok_or_else(stale)?;
+    if !EvidenceKey::current(tx.state(), &node, &attestation.head_sha).matches(&attestation)
+        || attestation.evidence_revision != node.evidence_revision
+    {
+        return Err(stale());
     }
+    let key = intent_key(attempt_id);
+    if let Some(settlement) = worker {
+        let claimed: bool = tx
+            .sql
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
+                params![key, settlement.claim_generation as i64],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if !claimed {
+            return Err(stale());
+        }
+    }
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
+            params![key],
+        )
+        .map_err(sql_error)?;
+    let head_sha = attestation.head_sha.clone();
+    let mut settled = Attestation {
+        passed: Some(passed),
+        ..attestation
+    };
+    if let Some(settlement) = worker {
+        let artifact_ref = tx.make_ref("artifacts", attempt_id, 1);
+        tx.put(v1::Artifact {
+            r#ref: Some(artifact_ref),
+            source_revision: head_sha.clone(),
+            digest: settlement.manifest.digest.clone(),
+            media_type: MANIFEST_MEDIA_TYPE.to_owned(),
+            size_bytes: settlement.manifest.size_bytes,
+            author_id: VERIFY_AUTHOR.to_owned(),
+        });
+        settled.artifact_ref = Some(attempt_id.to_owned());
+        settled.diffstat = Some(settlement.manifest.counts);
+        settled.claim_generation = settlement.claim_generation;
+        settled.failed_entries = settlement.failed_entries.clone();
+        settled.failed_entries_total = settlement.failed_entries_total;
+    }
+    tx.internal()
+        .nodes
+        .get_mut(lane_id)
+        .ok_or_else(not_found)?
+        .attestation = Some(settled);
+    crate::mission::control::reopen_checks_for(tx, lane_id)?;
+    crate::docs::stale::on_head_advanced(tx, lane_id, &head_sha)?;
+    Ok(())
+}
+
+/// Path of a manifest digest (`sha256:<64 hex>`) under a resolved `manifest_root`.
+pub fn manifest_path(config: &VerifyConfig, digest: &str) -> io::Result<PathBuf> {
+    let root = config
+        .manifest_root
+        .as_deref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "manifest_root unresolved"))?;
+    let hex = digest
+        .strip_prefix("sha256:")
+        .filter(|hex| {
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "malformed manifest digest"))?;
+    Ok(root.join("sha256").join(hex))
+}
+
+/// Reads the diffstat of a stored manifest; recovery and tests use it, `lane_inspect` reads `Attestation.diffstat`.
+///
+/// Manifest format (JSONL, one object per line, content-addressed at `<manifest_root>/sha256/<hex>`):
+/// 1. `{"attempt_id","base","head"}` — the attempt and the requested revisions;
+/// 2. zero or more `{"path","old_mode","new_mode","change_kind","status","reason"}` entries (none when the diff aborted);
+/// 3. `{"passed","reason"}` — the attempt outcome;
+/// 4. `{"files","added","removed"}` — the `DiffCounts`, always the final line.
+pub fn read_manifest_counts(config: &VerifyConfig, digest: &str) -> io::Result<DiffCounts> {
+    const TAIL_BYTES: u64 = 4096;
+    let mut file = File::open(manifest_path(config, digest)?)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))?;
+    let mut tail = Vec::with_capacity(TAIL_BYTES as usize);
+    file.take(TAIL_BYTES).read_to_end(&mut tail)?;
+    let last = tail
+        .strip_suffix(b"\n")
+        .unwrap_or(&tail)
+        .rsplit(|byte| *byte == b'\n')
+        .next()
+        .unwrap_or_default();
+    serde_json::from_slice(last).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Starts the `verify:*` outbox consumer; it exits on daemon shutdown.
+pub fn spawn_verify_worker(
+    daemon: Arc<AkortDaemon>,
+    config: VerifyConfig,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(worker::run(daemon, config))
 }
 
 /// Boot/maintenance recovery: re-attach spooled manifests, drop stale orphans and snapshot worktrees.
 pub async fn sweep_orphans(
-    _daemon: &AkortDaemon,
-    _config: &VerifyConfig,
-    _now: chrono::DateTime<chrono::Utc>,
+    daemon: &AkortDaemon,
+    config: &VerifyConfig,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), Status> {
-    Ok(())
-}
-
-pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest) -> Decision {
-    let lane_id = node_target(&request.meta)?;
-    let node = live_node(tx, &lane_id)?;
-    if request.head_sha.is_empty() {
-        return Err(invalid());
-    }
-    let baseline = request.baseline_ref.clone().ok_or_else(invalid)?;
-    let meta = tx.internal().nodes.entry(lane_id.clone()).or_default();
-    meta.attestation = Some(crate::state::Attestation {
-        head_sha: request.head_sha.clone(),
-        baseline_id: baseline.id,
-        passed: None,
-        ..Default::default()
-    });
-    tx.enqueue(
-        format!("verify:{lane_id}:{}", request.head_sha),
-        "plan_verify_lane",
-        ("plan_nodes", &lane_id),
-        Vec::new(),
-    );
-    Ok(Accepted::intent(
-        node.revision,
-        Some(tx.make_ref(
-            "attestations",
-            &format!("{lane_id}@{}", request.head_sha),
-            1,
-        )),
-    ))
+    worker::recover(daemon, config, now).await
 }
