@@ -185,6 +185,9 @@ pub fn on_set_watcher(
             .map_err(sql_err)?;
     }
     let generation = cursor_generation(tx, watcher_id)?.unwrap_or(1);
+    if action != v1::WatcherAction::Enable {
+        expire_superseded_runs(tx, watcher_id, generation)?;
+    }
     if action == v1::WatcherAction::Remove {
         let internal = tx.internal();
         let mission_id = internal
@@ -372,16 +375,7 @@ fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
     let now_ms = now.timestamp_millis();
     for (run_id, watcher_id, generation, state, started_at, outcome) in rows {
         let key = claim_wake_key(&run_id, outcome.as_deref());
-        let root = tx
-            .get::<v1::Watcher>(&watcher_id)
-            .map(|w| w.root_id.clone())
-            .or_else(|| {
-                tx.internal_ref()
-                    .removed_watcher_targets
-                    .get(&watcher_id)
-                    .map(|t| t.root_id.clone())
-            })
-            .unwrap_or_default();
+        let root = watcher_root(tx, &watcher_id);
         if state == "woken" {
             let started_ms =
                 DateTime::parse_from_rfc3339(&started_at).map_or(0, |t| t.timestamp_millis());
@@ -400,23 +394,74 @@ fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
                 continue;
             }
         }
-        withdraw_system_wake(tx, &root, &key);
-        tx.sql
-            .execute(
-                "UPDATE watcher_runs SET state = 'expired', outcome = 'expired', finished_at = ?2
-                 WHERE run_id = ?1",
-                params![run_id, now.to_rfc3339()],
+        expire_run(tx, &run_id, &watcher_id, generation, &root, &key, now)?;
+    }
+    Ok(())
+}
+
+fn watcher_root(tx: &Tx, watcher_id: &str) -> String {
+    tx.get::<v1::Watcher>(watcher_id)
+        .map(|w| w.root_id.clone())
+        .or_else(|| {
+            tx.internal_ref()
+                .removed_watcher_targets
+                .get(watcher_id)
+                .map(|t| t.root_id.clone())
+        })
+        .unwrap_or_default()
+}
+
+/// Expires one open run: withdraws its undelivered wake, re-arms its cursor if still current, fails the projection.
+fn expire_run(
+    tx: &mut Tx,
+    run_id: &str,
+    watcher_id: &str,
+    generation: i64,
+    root: &str,
+    wake_key: &str,
+    now: DateTime<Utc>,
+) -> Result<(), Rejection> {
+    withdraw_system_wake(tx, root, wake_key);
+    tx.sql
+        .execute(
+            "UPDATE watcher_runs SET state = 'expired', outcome = 'expired', finished_at = ?2
+             WHERE run_id = ?1",
+            params![run_id, now.to_rfc3339()],
+        )
+        .map_err(sql_err)?;
+    tx.sql
+        .execute(
+            "UPDATE watcher_cursors SET last_fingerprint = NULL,
+               next_run_ms = CASE catchup_policy WHEN 'skip' THEN ?3 + json_extract(trigger_spec_json, '$.interval_ms') ELSE ?3 END
+             WHERE watcher_id = ?1 AND generation = ?2",
+            params![watcher_id, generation, now.timestamp_millis()],
+        )
+        .map_err(sql_err)?;
+    settle_run_row(tx, run_id, v1::WatcherRunOutcome::Failed, None);
+    Ok(())
+}
+
+/// Disable/remove fence: every open run of an older generation expires, so its wake is never delivered.
+fn expire_superseded_runs(tx: &mut Tx, watcher_id: &str, generation: u64) -> Result<(), Rejection> {
+    let rows: Vec<(String, i64, Option<String>)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT run_id, watcher_generation, outcome FROM watcher_runs
+                 WHERE watcher_id = ?1 AND watcher_generation < ?2 AND state IN ('claimed', 'woken')",
             )
             .map_err(sql_err)?;
-        tx.sql
-            .execute(
-                "UPDATE watcher_cursors SET last_fingerprint = NULL,
-                   next_run_ms = CASE catchup_policy WHEN 'skip' THEN ?3 + json_extract(trigger_spec_json, '$.interval_ms') ELSE ?3 END
-                 WHERE watcher_id = ?1 AND generation = ?2",
-                params![watcher_id, generation, now_ms],
-            )
-            .map_err(sql_err)?;
-        settle_run_row(tx, &run_id, v1::WatcherRunOutcome::Failed, None);
+        stmt.query_map(params![watcher_id, generation as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(sql_err)?
+    };
+    let root = watcher_root(tx, watcher_id);
+    let now = tx.now;
+    for (run_id, run_generation, outcome) in rows {
+        let key = claim_wake_key(&run_id, outcome.as_deref());
+        expire_run(tx, &run_id, watcher_id, run_generation, &root, &key, now)?;
     }
     Ok(())
 }

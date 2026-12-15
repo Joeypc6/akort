@@ -1855,17 +1855,13 @@ fn finish_claim(
     Ok(updated == 1)
 }
 
-/// Returns an undispatched claim to `pending` so a later drain retries it.
+/// Returns an undispatched claim to `pending` so a later drain retries it; an inbox snapshot stays frozen on it.
 fn requeue_claim(
     tx: &mut Tx,
     intent_key: &str,
     claim_generation: u64,
 ) -> Result<bool, crate::error::Rejection> {
-    let requeued = finish_claim(tx, intent_key, claim_generation, "pending")?;
-    if requeued {
-        waves::release_inbox_claim(tx, intent_key)?;
-    }
-    Ok(requeued)
+    finish_claim(tx, intent_key, claim_generation, "pending")
 }
 
 /// The runtime owns the intent: mark it done, consume its promoted item, start a Send's turn, complete the receipt.
@@ -2207,6 +2203,16 @@ impl AkortDaemon {
                         .await?
                     {
                         report.settled += 1;
+                    }
+                }
+                // A Send proven not executed retires like a direct NotExecuted, so it backs off instead of redispatching now.
+                Ok(ReconcileOutcome::NotExecuted) if settlement.started_turn.is_some() => {
+                    let reason = "reconciled_not_executed".to_owned();
+                    if self
+                        .settle(move |tx| fail_dispatched(tx, settlement, reason))
+                        .await?
+                    {
+                        report.failed += 1;
                     }
                 }
                 Ok(ReconcileOutcome::NotExecuted) => {

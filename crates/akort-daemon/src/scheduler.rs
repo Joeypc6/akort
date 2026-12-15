@@ -1901,6 +1901,7 @@ pub(crate) fn turn_boundary(
         meta.turn_settled = true;
     }
     crate::mission::control::on_turn_end(tx, agent_id)?;
+    crate::mission::waves::on_turn_settled(tx, agent_id)?;
     let pending_route = tx
         .internal()
         .agents
