@@ -301,21 +301,13 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
         lease_ref.revision = lease.fence;
     }
     tx.put(lease.clone());
-    let processes = holder_processes(tx.state(), &lease.holder_id)
-        .iter()
-        .map(revocation::BoundProcess::from)
-        .collect();
-    revocation::enqueue_revocation(
-        tx,
-        revocation::RevocationPayload {
-            lease_id: request.lease_id.clone(),
-            fence: lease.fence,
-            attempt: 0,
-            holder_id: lease.holder_id.clone(),
-            holder_owner: holder_owner(tx.state(), &lease.holder_id),
-            processes,
-        },
+    let fence = revocation::Fence::revocation(
+        &lease,
+        &request.lease_id,
+        holder_owner(tx.state(), &lease.holder_id),
+        &holder_processes(tx.state(), &lease.holder_id),
     );
+    revocation::enqueue(tx, &fence);
     Ok(Accepted::intent(lease.fence, lease.r#ref))
 }
 
@@ -402,16 +394,7 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
     if required(Some(&request.start_identity))? != process.start_identity {
         return Err(issue(IssueCode::GateBlocked));
     }
-    revocation::enqueue_kill(
-        tx,
-        &ref_id(&process.r#ref),
-        revocation::KillPayload {
-            pid: process.pid,
-            start_identity: process.start_identity.clone(),
-            origin: revocation::KillOrigin::Request { attempt: 0 },
-            known_members: Vec::new(),
-        },
-    );
+    revocation::enqueue(tx, &revocation::Fence::kill(&process));
     Ok(Accepted::intent(1, process.r#ref))
 }
 
