@@ -1,0 +1,23 @@
+[package]
+name = "akort-evals"
+description = "Deterministic structural evals over the akortd MCP catalog and preamble code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "akort_evals"
+path = "src/lib.rs"
+
+[dependencies]
+akort-daemon.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+uuid.workspace = true

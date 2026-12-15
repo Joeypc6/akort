@@ -204,6 +204,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "akort-evals"
+version = "0.1.0"
+dependencies = [
+ "akort-daemon",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "akort-gpui"
 version = "0.1.0"
 dependencies = [
