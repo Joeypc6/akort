@@ -2,7 +2,6 @@
 #![allow(dead_code)]
 
 use std::cell::RefCell;
-use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
@@ -20,7 +19,8 @@ const MAX_RAW_FIELD_BYTES: usize = 64 * 1024;
 const MEMORY_EVIDENCE: [&[u8]; 3] = [b"Out of memory", b"Cannot allocate memory", b"mmap failed"];
 
 /// Every config key that changes `--raw` / `-p` shape, scanning eligibility or path quoting.
-const PINNED_CONFIG: [&str; 17] = [
+const PINNED_CONFIG: [&str; 18] = [
+    "core.commitGraph=false",
     "diff.ignoreSubmodules=none",
     "diff.submodule=short",
     "submodule.recurse=false",
@@ -54,7 +54,15 @@ const LIMIT_THEN_EXEC: &str = "ulimit -v \"$1\" || exit 125; shift; exec \"$@\""
 const LIMIT_NOT_APPLIED: i32 = 125;
 const RAW_FLAGS: [&str; 3] = ["--raw", "-z", "--no-abbrev"];
 const PATCH_FLAGS: [&str; 5] = ["-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv"];
-const MAX_CAPTURE_BYTES: u64 = 64 * 1024;
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+const EMPTY_BLOB_SHA1: &str = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+const EMPTY_BLOB_SHA256: &str = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813";
+
+#[cfg(test)]
+thread_local! {
+    static SPAWNED_CHILDREN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Runs both diff streams for `base..head` in `repo` and pairs the k-th raw record with the k-th patch section.
 ///
@@ -68,8 +76,9 @@ const MAX_CAPTURE_BYTES: u64 = 64 * 1024;
 /// own stdout pipe and never waits on us or on the other child, so no read order can deadlock; `wait()` runs
 /// only after stdout hit EOF, or after `kill()` when the attempt already failed.
 ///
-/// Trust: both diffs read the repo's objects through a throwaway bare `GIT_DIR` (see [`GitEnv`]), so no
-/// repo-local config, `info/attributes`, worktree `.gitattributes` or replace ref can shape the output.
+/// Trust line: repository metadata under `.git/` (config and includes, `info/attributes`, alternates,
+/// commit-graph) is trusted and not policed here. Tracked content is untrusted, so committed `.gitattributes`
+/// are ignored via `--attr-source=<empty tree>`, replace refs are off, and every shape-changing key is pinned.
 pub(crate) fn diff_entries(
     repo: &Path,
     base: &str,
@@ -77,29 +86,53 @@ pub(crate) fn diff_entries(
     config: &VerifyConfig,
     sink: &mut dyn DiffSink,
 ) -> Result<DiffCounts, VerifyAbort> {
-    if !is_hex_sha(base) || !is_hex_sha(head) {
+    if !is_hex_sha(base) || base.len() != head.len() || !is_hex_sha(head) {
         return Err(unavailable_abort());
     }
-    let env = GitEnv::prepare(repo, config.child_as_limit_bytes).map_err(VerifyAbort::Status)?;
-    for rev in [base, head] {
-        let resolved = env.capture(&["rev-parse", "--verify", "--end-of-options", &format!("{rev}^{{commit}}")]);
-        if resolved.map_err(VerifyAbort::Status)?.trim_end() != rev {
-            return Err(unavailable_abort());
-        }
-    }
-    let diff_args = |mode_flags: &[&'static str]| -> Vec<String> {
-        let flags = ["diff"].iter().chain(mode_flags).chain(&SHARED_DIFF_FLAGS);
-        flags.map(|flag| (*flag).to_owned()).chain([base.to_owned(), head.to_owned(), "--".to_owned()]).collect()
+    let (empty_tree, empty_blob) = match base.len() {
+        40 => (EMPTY_TREE_SHA1, EMPTY_BLOB_SHA1),
+        _ => (EMPTY_TREE_SHA256, EMPTY_BLOB_SHA256),
     };
-    let mut raw_child = env.spawn(&diff_args(&RAW_FLAGS)).map_err(|_| unavailable_abort())?;
-    let mut patch_child = match env.spawn(&diff_args(&PATCH_FLAGS)) {
+    let home = TempHome::new().map_err(|_| unavailable_abort())?;
+    let diff = |mode_flags: &[&str]| {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", LIMIT_THEN_EXEC, "sh"])
+            .arg(config.child_as_limit_bytes.div_ceil(1024).max(1).to_string())
+            .arg(git_binary().unwrap_or(Path::new("git")))
+            .arg(format!("--attr-source={empty_tree}"))
+            .args(["--no-replace-objects", "--literal-pathspecs"]);
+        for pin in PINNED_CONFIG {
+            command.args(["-c", pin]);
+        }
+        command
+            .arg("diff")
+            .args(mode_flags)
+            .args(SHARED_DIFF_FLAGS)
+            .args([format!("{base}^{{commit}}"), format!("{head}^{{commit}}"), "--".to_owned()])
+            .current_dir(repo)
+            .env_clear()
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        GitChild::spawn(command)
+    };
+    let mut raw_child = diff(&RAW_FLAGS).map_err(|_| unavailable_abort())?;
+    let mut patch_child = match diff(&PATCH_FLAGS) {
         Ok(child) => child,
         Err(_) => {
             let _ = raw_child.finish(true);
             return Err(unavailable_abort());
         }
     };
-    let pairing = RefCell::new(Pairing::new(BufReader::new(raw_child.take_stdout()), sink));
+    let pairing = RefCell::new(Pairing::new(BufReader::new(raw_child.take_stdout()), sink, empty_blob));
     let mut patch_out = BufReader::new(patch_child.take_stdout());
     let announced = pairing.borrow_mut().announce();
     let scanned = announced
@@ -169,120 +202,6 @@ fn classify_exit(status: io::Result<ExitStatus>, stderr_tail: &[u8]) -> Result<(
     }
 }
 
-/// A throwaway bare `GIT_DIR` borrowing the repo's object store via `GIT_OBJECT_DIRECTORY`.
-///
-/// `--attr-source` alone still honours `$GIT_COMMON_DIR/info/attributes` and repo-local config such as
-/// `core.bigFileThreshold`, either of which can mark text binary and skip scanning; the shadow dir has neither.
-/// Native binary detection still applies.
-struct GitEnv {
-    home: TempHome,
-    git_dir: PathBuf,
-    objects: PathBuf,
-    attr_source: String,
-    limit_kib: String,
-}
-
-impl GitEnv {
-    fn prepare(repo: &Path, as_limit_bytes: u64) -> Result<Self, Status> {
-        let home = TempHome::new().map_err(|_| unavailable())?;
-        let mut env = Self {
-            git_dir: home.path().join("gitdir"),
-            home,
-            objects: PathBuf::new(),
-            attr_source: String::new(),
-            limit_kib: as_limit_bytes.div_ceil(1024).max(1).to_string(),
-        };
-        let probe = env.capture_in(
-            Some(repo),
-            &["rev-parse", "--path-format=absolute", "--git-common-dir", "--show-object-format"],
-        )?;
-        let mut lines = probe.lines();
-        let (Some(common_dir), Some(format), None) = (lines.next(), lines.next(), lines.next()) else {
-            return Err(unavailable());
-        };
-        let extension = match format {
-            "sha1" => "",
-            "sha256" => "[extensions]\n\tobjectformat = sha256\n",
-            _ => return Err(unavailable()),
-        };
-        env.objects = Path::new(common_dir).join("objects");
-        let version = if extension.is_empty() { 0 } else { 1 };
-        let config = format!("[core]\n\trepositoryformatversion = {version}\n\tbare = true\n{extension}");
-        let layout = std::fs::create_dir_all(env.git_dir.join("objects"))
-            .and_then(|()| std::fs::create_dir_all(env.git_dir.join("refs")))
-            .and_then(|()| std::fs::write(env.git_dir.join("HEAD"), "ref: refs/heads/none\n"))
-            .and_then(|()| std::fs::write(env.git_dir.join("config"), config));
-        layout.map_err(|_| unavailable())?;
-        let empty_tree = env.capture(&["hash-object", "-t", "tree", "/dev/null"])?;
-        let empty_tree = empty_tree.trim_end();
-        if !is_hex_sha(empty_tree) {
-            return Err(unavailable());
-        }
-        env.attr_source = format!("--attr-source={empty_tree}");
-        Ok(env)
-    }
-
-    fn spawn<S: AsRef<OsStr>>(&self, args: &[S]) -> io::Result<GitChild> {
-        GitChild::spawn(self.command(None, args))
-    }
-
-    fn capture(&self, args: &[&str]) -> Result<String, Status> {
-        self.capture_in(None, args)
-    }
-
-    /// Runs a small git query to completion; `repo` targets the real repo (probe only), else the shadow dir.
-    fn capture_in(&self, repo: Option<&Path>, args: &[&str]) -> Result<String, Status> {
-        let mut child = GitChild::spawn(self.command(repo, args)).map_err(|_| unavailable())?;
-        let mut out = Vec::new();
-        let read = child.take_stdout().take(MAX_CAPTURE_BYTES).read_to_end(&mut out);
-        let complete = read.is_ok() && (out.len() as u64) < MAX_CAPTURE_BYTES;
-        child.finish(!complete)?;
-        if !complete {
-            return Err(unavailable());
-        }
-        String::from_utf8(out).map_err(|_| unavailable())
-    }
-
-    fn command<S: AsRef<OsStr>>(&self, repo: Option<&Path>, args: &[S]) -> Command {
-        let mut command = Command::new("/bin/sh");
-        command
-            .args(["-c", LIMIT_THEN_EXEC, "sh", &self.limit_kib])
-            .arg(git_binary().unwrap_or(Path::new("git")))
-            .args(["--no-replace-objects", "--literal-pathspecs"]);
-        if !self.attr_source.is_empty() {
-            command.arg(&self.attr_source);
-        }
-        for pin in PINNED_CONFIG {
-            command.args(["-c", pin]);
-        }
-        command
-            .args(args)
-            .env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("HOME", self.home.path())
-            .env("XDG_CONFIG_HOME", self.home.path())
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        match repo {
-            Some(repo) => {
-                command.current_dir(repo);
-            }
-            None => {
-                command
-                    .current_dir(self.home.path())
-                    .env("GIT_DIR", &self.git_dir)
-                    .env("GIT_OBJECT_DIRECTORY", &self.objects);
-            }
-        }
-        command
-    }
-}
-
 /// An isolated `HOME` for the git children, removed on drop.
 struct TempHome(PathBuf);
 
@@ -315,6 +234,8 @@ impl GitChild {
             return Err(io::Error::from(io::ErrorKind::NotFound));
         }
         let mut child = command.spawn()?;
+        #[cfg(test)]
+        SPAWNED_CHILDREN.with(|count| count.set(count.get() + 1));
         let stderr = child.stderr.take().map(drain_stderr_tail).transpose();
         match stderr {
             Ok(stderr) => Ok(Self { child, stderr }),
@@ -519,7 +440,7 @@ enum Half {
 }
 
 /// Checks a section's extended headers against its raw record before any hunk bytes are forwarded.
-fn header_matches(raw: &RawRecord, header: &parser::SectionHeader<'_>, half: &Half) -> bool {
+fn header_matches(raw: &RawRecord, header: &parser::SectionHeader<'_>, half: &Half, empty_blob: &str) -> bool {
     let entry = &raw.entry;
     let zero = "0".repeat(raw.src_oid.len());
     let (old_mode, new_mode, old_oid, new_oid) = match half {
@@ -527,15 +448,24 @@ fn header_matches(raw: &RawRecord, header: &parser::SectionHeader<'_>, half: &Ha
         Half::TypeDelete => (entry.src_mode, 0, raw.src_oid.as_str(), zero.as_str()),
         Half::TypeAdd(_) => (0, entry.dst_mode, zero.as_str(), raw.dst_oid.as_str()),
     };
+    let unchanged_content = *half == Half::Whole && raw.src_oid == raw.dst_oid;
     let oids_match = match (header.old_oid, header.new_oid) {
-        ("", "") => *half == Half::Whole && raw.src_oid == raw.dst_oid,
+        ("", "") => unchanged_content,
         (old, new) => !old.is_empty() && !new.is_empty() && old_oid.starts_with(old) && new_oid.starts_with(new),
     };
+    // A text change always has hunks, so a hunkless section must be one of the shapes git emits without them.
+    let hunkless_ok = !header.hunkless
+        || header.binary
+        || unchanged_content
+        || [old_oid, new_oid].iter().all(|oid| *oid == zero || *oid == empty_blob)
+        || old_mode == 0o160000
+        || new_mode == 0o160000;
     header.src == entry.src_path
         && header.dst == entry.dst_path
         && header.old_mode.is_none_or(|mode| mode == old_mode)
         && header.new_mode.is_none_or(|mode| mode == new_mode)
         && oids_match
+        && hunkless_ok
 }
 
 /// Pairs patch sections with raw records through an O(1) cursor: the announced next record, the section in
@@ -549,10 +479,11 @@ struct Pairing<'s, R> {
     records: u64,
     unpaired_bytes: bool,
     abort: Option<VerifyAbort>,
+    empty_blob: &'static str,
 }
 
 impl<'s, R: BufRead> Pairing<'s, R> {
-    fn new(reader: R, sink: &'s mut dyn DiffSink) -> Self {
+    fn new(reader: R, sink: &'s mut dyn DiffSink, empty_blob: &'static str) -> Self {
         Self {
             raw: RawStream::new(reader),
             sink,
@@ -562,6 +493,7 @@ impl<'s, R: BufRead> Pairing<'s, R> {
             records: 0,
             unpaired_bytes: false,
             abort: None,
+            empty_blob,
         }
     }
 
@@ -596,7 +528,7 @@ impl<'s, R: BufRead> Pairing<'s, R> {
                 (raw, half)
             }
         };
-        if !header_matches(&raw, header, &half) {
+        if !header_matches(&raw, header, &half, self.empty_blob) {
             return Err(unavailable());
         }
         self.active = Some((raw, half));
@@ -621,7 +553,9 @@ impl<'s, R: BufRead> Pairing<'s, R> {
                 self.announce()
             }
             Half::TypeAdd(first) => {
-                let merged = if severity(&first) > severity(&entry) {
+                let first_wins = (severity(&first), first.reason.as_deref() == Some("binary"))
+                    > (severity(&entry), entry.reason.as_deref() == Some("binary"));
+                let merged = if first_wins {
                     v1::VerificationEntry { path: entry.path, ..first }
                 } else {
                     entry
@@ -787,7 +721,9 @@ mod tests {
         repo.write("new.txt", numbered_lines(20).replace("line number 7\n", "edited seven\n").as_bytes());
         let head = repo.commit("head");
         let mut sink = Recorder::default();
+        let before = SPAWNED_CHILDREN.with(std::cell::Cell::get);
         let counts = run(&repo, &base, &head, &VerifyConfig::default(), &mut sink).expect("diff");
+        assert_eq!(SPAWNED_CHILDREN.with(std::cell::Cell::get) - before, 2, "exactly raw + patch children");
         assert_eq!(counts, DiffCounts { files: 1, added: 1, removed: 1 });
         let [Event::Raw(raw), Event::Added(path, bytes), Event::Entry(entry)] = sink.events.as_slice() else {
             panic!("unexpected events {:?}", sink.events);
@@ -857,12 +793,13 @@ mod tests {
         repo.write("link", b"plain\n");
         symlink("elsewhere", repo.path().join("new link")).expect("symlink");
         repo.write(quoted, b"quoted body\n");
+        repo.write("empty", b"");
         let head = repo.commit("head");
         let mut sink = Recorder::default();
         let counts = run(&repo, &base, &head, &VerifyConfig::default(), &mut sink).expect("diff");
-        assert_eq!(counts.files, 4);
+        assert_eq!(counts.files, 5);
         let raws = sink.events.iter().filter(|e| matches!(e, Event::Raw(_))).count();
-        assert_eq!(raws, 4);
+        assert_eq!(raws, 5);
         let typed: Vec<_> = sink
             .entries()
             .iter()
@@ -874,6 +811,7 @@ mod tests {
         assert_eq!(
             typed,
             [
+                row("empty", "A", "000000", "100644", None),
                 row("exec.sh", "M", "100644", "100755", Some("mode")),
                 row("link", "T", "120000", "100644", Some("symlink")),
                 row("new link", "A", "000000", "120000", Some("symlink")),
@@ -897,6 +835,10 @@ mod tests {
             let mut sink = Recorder::default();
             assert_eq!(run(&repo, base, head, &VerifyConfig::default(), &mut sink), unavailable, "{base}..{head}");
         }
+        let before = SPAWNED_CHILDREN.with(std::cell::Cell::get);
+        let mut sink = Recorder::default();
+        assert_eq!(run(&repo, upper.as_str(), &head, &VerifyConfig::default(), &mut sink), unavailable);
+        assert_eq!(SPAWNED_CHILDREN.with(std::cell::Cell::get), before, "malformed revs never spawn");
     }
 
     #[cfg(target_os = "linux")]
@@ -943,13 +885,16 @@ mod tests {
     fn hex_named_files_never_stand_in_for_revisions() {
         let repo = Repo::new();
         let bogus_base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let bogus_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let bogus_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let bogus_wide = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
         repo.write(bogus_base, b"x\n");
         repo.write(bogus_head, b"y\n");
+        repo.write(bogus_wide, b"z\n");
         let head = repo.commit("base");
         let blob = repo.git(&["rev-parse", &format!("{head}:{bogus_base}")]);
         let unavailable = Err(VerifyAbort::Status(Status::DiffUnavailable));
-        for (base, head) in [(bogus_base, bogus_head), (bogus_base, head.as_str()), (blob.as_str(), head.as_str())] {
+        let cases = [(bogus_base, bogus_head), (bogus_base, head.as_str()), (blob.as_str(), head.as_str()), (bogus_wide, bogus_wide)];
+        for (base, head) in cases {
             let mut sink = Recorder::default();
             assert_eq!(run(&repo, base, head, &VerifyConfig::default(), &mut sink), unavailable, "{base}..{head}");
             assert!(sink.events.is_empty());
@@ -957,15 +902,13 @@ mod tests {
     }
 
     #[test]
-    fn repo_attributes_config_and_replace_refs_cannot_hide_additions() {
+    fn committed_attributes_pinned_config_and_replace_refs_cannot_hide_additions() {
         let repo = Repo::new();
         repo.write("a.txt", b"old\n");
         let base = repo.commit("base");
         repo.write(".gitattributes", b"* binary\n");
         repo.write("a.txt", b"old\nSECRET=1\n");
         let head = repo.commit("head");
-        std::fs::create_dir_all(repo.path().join(".git/info")).expect("info dir");
-        std::fs::write(repo.path().join(".git/info/attributes"), b"* -diff\n").expect("info attributes");
         repo.git(&["config", "core.bigFileThreshold", "1"]);
         repo.git(&["config", "diff.orderFile", ".gitattributes"]);
         repo.write("a.txt", b"innocent\n");
@@ -1002,11 +945,65 @@ mod tests {
         }
     }
 
+    fn pair_one(raw: &[u8], header: &parser::SectionHeader<'_>) -> Result<(), Status> {
+        let mut sink = Recorder::default();
+        let mut pairing = Pairing::new(raw, &mut sink, EMPTY_BLOB_SHA1);
+        pairing.announce().expect("announce");
+        pairing.on_header(header)
+    }
+
+    #[test]
+    fn hunkless_sections_must_be_metadata_binary_empty_or_gitlink() {
+        let one = "1111111111111111111111111111111111111111";
+        let two = "2222222222222222222222222222222222222222";
+        let zero = "0000000000000000000000000000000000000000";
+        let hunkless = |mut h: parser::SectionHeader<'static>| {
+            h.hunkless = true;
+            h
+        };
+        let modified = format!(":100644 100644 {one} {two} M\0a\0");
+        let truncated = hunkless(header("a", b'M', (None, None), ("1111111", "2222222")));
+        assert_eq!(pair_one(modified.as_bytes(), &truncated), Err(Status::DiffUnavailable));
+        let binary = parser::SectionHeader { binary: true, ..truncated };
+        assert_eq!(pair_one(modified.as_bytes(), &binary), Ok(()));
+        let mode_only = format!(":100644 100755 {one} {one} M\0a\0");
+        let mode_header = hunkless(header("a", b'M', (Some(0o100644), Some(0o100755)), ("", "")));
+        assert_eq!(pair_one(mode_only.as_bytes(), &mode_header), Ok(()));
+        let empty_add = format!(":000000 100644 {zero} {EMPTY_BLOB_SHA1} A\0a\0");
+        let empty_header = hunkless(header("a", b'A', (Some(0), Some(0o100644)), ("0000000", "e69de29")));
+        assert_eq!(pair_one(empty_add.as_bytes(), &empty_header), Ok(()));
+        let full_add = format!(":000000 100644 {zero} {two} A\0a\0");
+        let full_header = hunkless(header("a", b'A', (Some(0), Some(0o100644)), ("0000000", "2222222")));
+        assert_eq!(pair_one(full_add.as_bytes(), &full_header), Err(Status::DiffUnavailable));
+        let gitlink = format!(":160000 160000 {one} {two} M\0a\0");
+        assert_eq!(pair_one(gitlink.as_bytes(), &truncated), Ok(()));
+    }
+
+    #[test]
+    fn type_change_merge_prefers_binary_on_ties() {
+        let raw = b":120000 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 T\0t\0";
+        let mut sink = Recorder::default();
+        let mut pairing = Pairing::new(&raw[..], &mut sink, EMPTY_BLOB_SHA1);
+        pairing.announce().expect("announce");
+        pairing.on_header(&header("t", b'D', (Some(0o120000), Some(0)), ("1111111", "0000000"))).expect("delete");
+        let mut first = section("t", "D");
+        first.set_status(Status::MetadataChanged);
+        first.reason = Some("symlink".into());
+        pairing.on_section("t", first).expect("delete half");
+        let add = parser::SectionHeader { binary: true, hunkless: true, ..header("t", b'A', (Some(0), Some(0o100644)), ("0000000", "2222222")) };
+        pairing.on_header(&add).expect("add");
+        let mut second = section("t", "A");
+        second.set_status(Status::MetadataChanged);
+        second.reason = Some("binary".into());
+        pairing.on_section("t", second).expect("add half");
+        assert_eq!(status_of(sink.entries()[0]), (Status::MetadataChanged, Some("binary")));
+    }
+
     const PAIRING_RAW: &[u8] = b":100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 M\0a\0\
 :120000 100644 3333333333333333333333333333333333333333 4444444444444444444444444444444444444444 T\0t\0";
 
     fn fresh(sink: &mut Recorder) -> Pairing<'_, &'static [u8]> {
-        let mut pairing = Pairing::new(PAIRING_RAW, sink);
+        let mut pairing = Pairing::new(PAIRING_RAW, sink, EMPTY_BLOB_SHA1);
         pairing.announce().expect("announce");
         pairing
     }
@@ -1087,7 +1084,7 @@ mod tests {
     fn gitlink_to_symlink_type_change_is_a_submodule() {
         let raw = b":160000 120000 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 T\0s\0";
         let mut sink = Recorder::default();
-        let mut pairing = Pairing::new(&raw[..], &mut sink);
+        let mut pairing = Pairing::new(&raw[..], &mut sink, EMPTY_BLOB_SHA1);
         pairing.announce().expect("announce");
         pairing.on_header(&header("s", b'D', (Some(0o160000), Some(0)), ("1111111", "0000000"))).expect("delete");
         let mut first = section("s", "D");

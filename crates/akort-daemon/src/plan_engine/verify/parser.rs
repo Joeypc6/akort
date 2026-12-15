@@ -102,6 +102,7 @@ pub(crate) fn scan_patch<R: BufRead>(
         section: Section::new(),
         state: State::Start,
         after_hunk_line: false,
+        added_path: String::new(),
     };
     let mut callbacks = Callbacks {
         on_header,
@@ -142,6 +143,8 @@ struct Parser {
     section: Section,
     state: State,
     after_hunk_line: bool,
+    /// The section's `b/` path, UTF-8-validated once when its header fires and reused for every added line.
+    added_path: String,
 }
 
 impl Parser {
@@ -211,7 +214,7 @@ impl Parser {
         reader: &mut R,
         on_added: &mut dyn FnMut(&str, &[u8]),
     ) -> Result<(), Status> {
-        let path = self.section.dst()?;
+        let path = self.added_path.as_str();
         let scanner = &mut self.scanner;
         let carry = &mut self.scratch;
         scanner.begin_line(carry);
@@ -253,7 +256,10 @@ impl Parser {
             State::MinusSeen => {
                 let rest = line.strip_prefix(b"+++ ").ok_or_else(unavailable)?;
                 section.side_line(rest, Side::New)?;
-                (callbacks.on_header)(&section.header(false)?)?;
+                let header = section.header(false)?;
+                self.added_path.clear();
+                self.added_path.push_str(header.dst);
+                (callbacks.on_header)(&header)?;
                 self.state = State::HunkHeader;
                 Ok(())
             }
@@ -545,10 +551,6 @@ impl Section {
             return Err(unavailable());
         }
         Ok(())
-    }
-
-    fn dst(&self) -> Result<&str, Status> {
-        std::str::from_utf8(&self.meta[self.dst.clone()]).map_err(|_| unavailable())
     }
 
     fn header(&self, hunkless: bool) -> Result<SectionHeader<'_>, Status> {
