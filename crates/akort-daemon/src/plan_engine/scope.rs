@@ -307,7 +307,9 @@ pub fn update_scope(tx: &mut Tx, request: &v1::UpdateScopeRequest) -> Decision {
 }
 
 /// Gate-core input: `scope_criteria_open` blockers for a node bound to a ledger with OPEN criteria.
+/// A ledger whose binding is no longer valid (the lane was reassigned outside its agent's subtree) is ignored.
 pub fn completion_gate(
+    state: &DaemonState,
     sql: &Connection,
     env: &str,
     node_id: &str,
@@ -326,6 +328,9 @@ pub fn completion_gate(
     let mut blockers = Vec::new();
     for row in rows {
         let (mission_id, agent_id, revision, body) = row?;
+        if check_binding(state, &mission_id, &agent_id, node_id).is_err() {
+            continue;
+        }
         let ledger = decode_ledger(&mission_id, &agent_id, revision, &body, env)?;
         if !has_open_criteria(&ledger.scope) {
             continue;
@@ -943,7 +948,9 @@ mod tests {
                 ),
             )?;
             assert_eq!(
-                completion_gate(tx.sql, ENV, "node-1").expect("gate").len(),
+                completion_gate(tx.state(), tx.sql, ENV, "node-1")
+                    .expect("gate")
+                    .len(),
                 1
             );
             update_scope(
@@ -958,7 +965,7 @@ mod tests {
                 ),
             )?;
             assert!(
-                completion_gate(tx.sql, ENV, "node-1")
+                completion_gate(tx.state(), tx.sql, ENV, "node-1")
                     .expect("gate")
                     .is_empty()
             );
@@ -992,12 +999,12 @@ mod tests {
                     },
                 ),
             )?;
-            let blockers = completion_gate(tx.sql, ENV, "node-1").expect("gate");
+            let blockers = completion_gate(tx.state(), tx.sql, ENV, "node-1").expect("gate");
             assert_eq!(blockers.len(), 1);
             assert_eq!(blockers[0].reason_code, "scope_criteria_open");
             assert_eq!(blockers[0].blocked.as_ref().expect("blocked").id, "node-1");
             assert!(
-                completion_gate(tx.sql, ENV, "node-2")
+                completion_gate(tx.state(), tx.sql, ENV, "node-2")
                     .expect("gate")
                     .is_empty()
             );
@@ -1010,7 +1017,7 @@ mod tests {
                 ),
             )?;
             assert!(
-                completion_gate(tx.sql, ENV, "node-1")
+                completion_gate(tx.state(), tx.sql, ENV, "node-1")
                     .expect("gate")
                     .is_empty()
             );
@@ -1168,6 +1175,46 @@ mod tests {
                     .expect("ok")
                     .is_none()
             );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn completion_gate_ignores_a_ledger_whose_lane_was_reassigned_out_of_its_subtree() {
+        let mut state = state_with_agents();
+        run(&mut state, |tx| {
+            plan_node(tx, "node-1");
+            update_scope(
+                tx,
+                &request(
+                    "lead-1",
+                    0,
+                    v1::LeadScopePatch {
+                        plan_node_id: Some("node-1".into()),
+                        criteria: vec![criterion("c1", ScopeCriterionState::Open)],
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            let blockers = |tx: &Tx| {
+                completion_gate(tx.state(), tx.sql, ENV, "node-1")
+                    .expect("gate")
+                    .len()
+            };
+            assert_eq!(blockers(tx), 1);
+            let reassign = |tx: &mut Tx, owner: &str| {
+                let mut node = tx.get::<v1::PlanNode>("node-1").cloned().expect("node");
+                node.owner = owner.into();
+                tx.put(node);
+            };
+            reassign(tx, "lead-2");
+            assert_eq!(
+                blockers(tx),
+                0,
+                "the old owner's ledger no longer blocks the lane"
+            );
+            reassign(tx, "impl-1");
+            assert_eq!(blockers(tx), 1, "a child of the ledger agent still counts");
             Ok(())
         });
     }
