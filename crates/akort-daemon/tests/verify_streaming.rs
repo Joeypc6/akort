@@ -414,7 +414,12 @@ fn parser_heap_stays_flat_on_a_generated_16_mib_patch() {
         assert_eq!(counts.added, (files * BIG_LINES) as u64);
         assert_eq!(added, (files * BIG_LINES * LINE_BYTES) as u64);
         println!(
-            "PERF: parser peak heap = {} KiB over {:.2} MiB of added bytes, {files} paths (budget {} KiB)",
+            "PERF: parser peak heap ({} case) = {} KiB over {:.2} MiB of added bytes, {files} paths (budget {} KiB)",
+            if files == BIG_FILES {
+                "16 MiB"
+            } else {
+                "1 MiB"
+            },
             peak / 1024,
             added as f64 / MIB as f64,
             PARSER_HEAP_BUDGET / 1024
@@ -503,6 +508,39 @@ fn parser_heap_is_bounded_on_a_rename_with_a_42_kb_and_55_kb_line() {
             added: 1,
             removed: 1
         }
+    );
+}
+
+#[test]
+fn parser_heap_is_bounded_on_renames_with_42_kb_and_55_kb_paths() {
+    let _serial = serial();
+    let mut patch = Vec::new();
+    for (len, fill) in [(42_000usize, 'x'), (55_000, 'y')] {
+        let src = format!("{}.old", "s".repeat(len - 4));
+        let dst = format!("{}.new", fill.to_string().repeat(len - 4));
+        assert_eq!((src.len(), dst.len()), (len, len));
+        write!(
+            patch,
+            "diff --git a/{src} b/{dst}\nsimilarity index 80%\nrename from {src}\nrename to {dst}\nindex 1234567..89abcde 100644\n--- a/{src}\n+++ b/{dst}\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        .expect("vec write");
+    }
+    let max_rule = VerifyConfig::default().max_rule_match_bytes;
+    let (scanned, peak) = heap_peak_of(|| scan_patch_stats(patch.as_slice(), max_rule));
+    println!(
+        "PERF: parser peak heap (42,000 + 55,000 byte rename paths) = {} KiB (budget {} KiB, scan {})",
+        peak / 1024,
+        PARSER_HEAP_BUDGET / 1024,
+        if scanned.is_ok() { "ok" } else { "rejected" }
+    );
+    let (counts, added, sections) = scanned.expect("two valid rename sections scan");
+    assert_eq!(
+        (sections, counts.added, counts.removed, added),
+        (2, 2, 2, 8)
+    );
+    assert!(
+        peak <= PARSER_HEAP_BUDGET,
+        "parser peak {peak} B over budget"
     );
 }
 
