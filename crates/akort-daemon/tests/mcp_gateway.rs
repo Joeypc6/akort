@@ -16,9 +16,10 @@ use akort_daemon::mcp::{
     DeltaPreambleBuilder, ExternalHttpClient, ExternalHttpFuture, ExternalHttpRequest,
     ExternalHttpResponse, ExternalMcpPool, ExternalMcpServerSpec, ExternalMcpTransport,
     ExternalPoolConfig, HARD_SECTION_LIMIT_BYTES, MAX_DELTA_PREAMBLE_BYTES, MAX_SECTION_BYTES,
-    McpGateway, McpGatewayConfig, McpTokenAuthority, MintTokenSpec, PoolKey, PreambleResult,
-    RoleInstructionContext, bind_mcp_uds, build_role_instructions, commit_delivered_cursors,
-    initialize_cursors_at_head, read_cursors, serve_mcp_uds_with_shutdown,
+    McpError, McpGateway, McpGatewayConfig, McpTokenAuthority, MintTokenSpec, PoolKey,
+    PreambleResult, RoleInstructionContext, bind_mcp_uds, build_role_instructions,
+    commit_delivered_cursors, initialize_cursors_at_head, read_cursors,
+    serve_mcp_uds_with_shutdown,
 };
 use akort_daemon::{Actor, AkortDaemon, v1};
 use bytes::Bytes;
@@ -834,6 +835,7 @@ async fn bad_origin_gets_403_and_session_ids_are_bound_to_their_creator() {
 struct FakeExternal {
     initializes: parking_lot::Mutex<BTreeMap<String, usize>>,
     calls: AtomicUsize,
+    fail_calls: std::sync::atomic::AtomicBool,
 }
 
 impl ExternalHttpClient for FakeExternal {
@@ -857,6 +859,10 @@ impl ExternalHttpClient for FakeExternal {
                     Some("tools/list") => Some(json!({ "tools": [
                         { "name": "lookup", "description": "d", "inputSchema": { "type": "object" } }
                     ] })),
+                    Some("tools/call") if self.fail_calls.load(Ordering::Acquire) => {
+                        self.calls.fetch_add(1, Ordering::AcqRel);
+                        return Err(McpError::Internal("transport down".into()));
+                    }
                     Some("tools/call") => {
                         self.calls.fetch_add(1, Ordering::AcqRel);
                         Some(
@@ -1283,6 +1289,131 @@ async fn unknown_external_tool_names_are_jsonrpc_errors_and_advertised_ones_disp
     assert_eq!(ok["isError"], json!(false), "{ok}");
     assert!(ok["structuredContent"]["next_step"].is_object(), "{ok}");
     assert_eq!(fake.calls.load(Ordering::Acquire), 1);
+    rig.stop().await;
+}
+
+// 12b
+#[tokio::test]
+async fn external_transport_failure_reports_the_minted_client_request_id() {
+    let fake = Arc::new(FakeExternal::default());
+    fake.fail_calls.store(true, Ordering::Release);
+    let pool =
+        ExternalMcpPool::with_config(ExternalPoolConfig::new().with_http_client(fake.clone()));
+    pool.register_server(
+        ExternalMcpServerSpec::new(
+            "docs",
+            ExternalMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:1/cred/ws".into(),
+                headers: BTreeMap::new(),
+            },
+            "cred",
+            "ws",
+        )
+        .with_allowed_roles(["lead"])
+        .with_generation(1),
+    )
+    .expect("register");
+    pool.bind_agent_scope("agent-mcp-lead", "cred", "ws")
+        .expect("bind");
+    let dir = ShortDir::new();
+    let daemon = open_in(&dir);
+    commit_external_server(&daemon, "docs", 1).await;
+    let rig = Rig::serve(dir, daemon, pool).await;
+    let lead = rig.mint("agent-mcp-lead", "lead", ids::MISSION_LIVE).await;
+
+    let result = rig.call(&lead, "ext__docs__lookup", json!({})).await;
+    assert_eq!(result["isError"], json!(true), "{result}");
+    assert_eq!(fake.calls.load(Ordering::Acquire), 1, "{result}");
+    let id = result["structuredContent"]["error"]["client_request_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("error carries the call's request id: {result}"));
+    akort_proto::parse_request_id("client_request_id", id).expect("a minted UUIDv7");
+    assert_eq!(result["_meta"]["client_request_id"], json!(id), "{result}");
+    rig.stop().await;
+}
+
+// 12c
+async fn put_custom_role(daemon: &AkortDaemon, role_key: &str, base: Option<&str>) {
+    let (role_key, base) = (role_key.to_owned(), base.map(str::to_owned));
+    daemon
+        .host(move |tx| {
+            let issue = |_| akort_daemon::error::issue(v1::IssueCode::Unsupported);
+            tx.sql
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES (?1, '{}')",
+                    [format!(
+                        "{}{role_key}",
+                        akort_daemon::harness::ROLE_CONFIG_META_PREFIX
+                    )],
+                )
+                .map_err(issue)?;
+            if let Some(base) = base {
+                tx.sql
+                    .execute(
+                        "INSERT INTO custom_role_bases (role_key, base_role, updated_at) VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                        [&role_key, &base],
+                    )
+                    .map_err(issue)?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("write custom role");
+}
+
+#[tokio::test]
+async fn custom_roles_reach_external_servers_through_their_base_class() {
+    let fake = Arc::new(FakeExternal::default());
+    let pool =
+        ExternalMcpPool::with_config(ExternalPoolConfig::new().with_http_client(fake.clone()));
+    pool.register_server(
+        ExternalMcpServerSpec::new(
+            "docs",
+            ExternalMcpTransport::StreamableHttp {
+                url: "http://127.0.0.1:1/cred/ws".into(),
+                headers: BTreeMap::new(),
+            },
+            "cred",
+            "ws",
+        )
+        .with_allowed_roles(["lead"])
+        .with_generation(1),
+    )
+    .expect("register");
+    for agent in ["agent-lead-bot", "agent-plain-bot"] {
+        pool.bind_agent_scope(agent, "cred", "ws").expect("bind");
+    }
+    let dir = ShortDir::new();
+    let daemon = open_in(&dir);
+    commit_external_server(&daemon, "docs", 1).await;
+    put_custom_role(&daemon, "lead-bot", Some("lead")).await;
+    put_custom_role(&daemon, "plain-bot", None).await;
+    let rig = Rig::serve(dir, daemon, pool).await;
+
+    let based = rig
+        .mint("agent-lead-bot", "lead-bot", ids::MISSION_LIVE)
+        .await;
+    let ok = rig.call(&based, "ext__docs__lookup", json!({})).await;
+    assert_eq!(ok["isError"], json!(false), "{ok}");
+    assert_eq!(fake.calls.load(Ordering::Acquire), 1);
+
+    let plain = rig
+        .mint("agent-plain-bot", "plain-bot", ids::MISSION_LIVE)
+        .await;
+    let denied = rig
+        .rpc(
+            &plain,
+            "tools/call",
+            json!({ "name": "ext__docs__lookup", "arguments": {} }),
+        )
+        .await;
+    assert!(denied.get("error").is_some(), "{denied}");
+    assert_eq!(
+        fake.calls.load(Ordering::Acquire),
+        1,
+        "default Researcher stays denied"
+    );
     rig.stop().await;
 }
 

@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::authz::{ActorKind, CanonicalRole};
+use crate::authz::ActorKind;
 use crate::containment::ensure_agent_socket_dir;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::DaemonError;
@@ -676,15 +676,24 @@ async fn handle_post_mcp(
                 );
             }
             let mut arguments = arguments;
-            let mut request_id = None;
-            let call_res = if name.starts_with(MCP_TOOL_PREFIX) {
-                request_id = stamp_request_id(&mut arguments);
-                dispatch_builtin_tool(&gateway.daemon, &actor, &name, arguments).await
+            let (call_res, request_id) = if name.starts_with(MCP_TOOL_PREFIX) {
+                let request_id = stamp_request_id(&mut arguments);
+                let res = dispatch_builtin_tool(&gateway.daemon, &actor, &name, arguments).await;
+                (res, request_id)
             } else {
-                gateway
+                let minted = akort_proto::new_request_id();
+                let res = gateway
                     .pool
-                    .call_tool_in_session(&gateway.daemon, &actor, &name, arguments, existing_sid)
-                    .await
+                    .call_tool_in_session(
+                        &gateway.daemon,
+                        &actor,
+                        &name,
+                        arguments,
+                        existing_sid,
+                        Some(&minted),
+                    )
+                    .await;
+                (res, Some(minted))
             };
             gateway.observe_tool_call(&owner).await;
             let step = gateway.next_step(&actor, &owner, &name, &call_res).await;
@@ -725,7 +734,8 @@ impl McpGateway {
     }
 
     async fn observe_tool_call(&self, owner: &SessionOwner) {
-        let Some(role) = CanonicalRole::parse(&owner.role_key) else {
+        let Some(role) = super::pool::resolve_role_class(&self.daemon, &owner.role_key).await
+        else {
             return;
         };
         let Some(trigger) = self.advisories.record_tool_call(&owner.agent_id, role) else {

@@ -352,9 +352,10 @@ pub fn roi_summary(
             "SELECT COUNT(fix_round_cost_micros) FROM review_telemetry WHERE mission_id = ?1",
         )?
         .query_row(params![mission_id], |row| row.get(0))?;
+    // Scoped to this mission's recorded fix rounds only; the field name is the frozen wire name.
     summary.repo_fix_round_sample_count = db_uint(fix_rounds);
     if fix_rounds > 0 {
-        // Lower median: an observed value, so the shadow client can mirror it exactly.
+        // Mission-only lower median: an observed value, so the shadow client can mirror it exactly.
         let median: i64 = sql
             .prepare_cached(
                 "SELECT fix_round_cost_micros FROM review_telemetry
@@ -365,10 +366,10 @@ pub fn roi_summary(
         summary.repo_median_fix_round_micros = Some(db_uint(median));
     }
 
-    // Percent saved by delta reviews against the previous round of the same slot, as a ratio of sums.
-    let (pairs, delta_cost, baseline_cost) = sql
+    // Median of within-pair delta/baseline cost ratios (the ROI study's paired P50), not a ratio of sums.
+    let mut ratios = sql
         .prepare_cached(
-            "SELECT COUNT(*), COALESCE(SUM(d.review_cost_micros), 0), COALESCE(SUM(b.review_cost_micros), 0)
+            "SELECT d.review_cost_micros, b.review_cost_micros
              FROM review_telemetry d
              JOIN review_telemetry b ON b.review_id = d.baseline_review_id AND b.mission_id = d.mission_id
              WHERE d.mission_id = ?1
@@ -377,16 +378,13 @@ pub fn roi_summary(
                AND d.review_cost_micros IS NOT NULL
                AND b.review_cost_micros > 0",
         )?
-        .query_row(params![mission_id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-            ))
-        })?;
-    if pairs > 0 {
-        summary.paired_delta_review_savings_pct =
-            Some((1.0 - delta_cost as f64 / baseline_cost as f64) * 100.0);
+        .query_map(params![mission_id], |row| {
+            Ok(row.get::<_, i64>(0)? as f64 / row.get::<_, i64>(1)? as f64)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    ratios.sort_by(f64::total_cmp);
+    if let Some(median) = median_of_sorted(&ratios) {
+        summary.paired_delta_review_savings_pct = Some((1.0 - median) * 100.0);
     }
 
     summary.file_lock_conflicts_prevented = db_uint(sql
@@ -397,6 +395,15 @@ pub fn roi_summary(
 
     summary.stratified_first_pass_approve = first_pass_strata(sql, mission_id)?;
     Ok(summary)
+}
+
+fn median_of_sorted(sorted: &[f64]) -> Option<f64> {
+    let mid = sorted.len() / 2;
+    match sorted.len() {
+        0 => None,
+        len if len % 2 == 1 => Some(sorted[mid]),
+        _ => Some((sorted[mid - 1] + sorted[mid]) / 2.0),
+    }
 }
 
 /// First-round code reviews by diff-size stratum; a side below `MIN_STRATUM_SAMPLE` is reported as 0/0.
@@ -1017,6 +1024,50 @@ mod tests {
         insert(&sql, &unpriced);
         let summary = roi_summary(&sql, &target("m1")).expect("summary");
         assert_eq!(summary.paired_delta_review_savings_pct, Some(75.0));
+    }
+
+    #[test]
+    fn paired_delta_savings_is_the_median_of_within_pair_ratios() {
+        let sql = telemetry_db();
+        // (baseline, delta) pairs: ratios 0.1, 0.5, 0.9; a ratio of sums would give 1 - 1500/2000 = 25%.
+        for (i, (baseline, delta)) in [(100, 10), (100, 50), (1_800, 1_620)]
+            .into_iter()
+            .enumerate()
+        {
+            let base_id = format!("b{i}");
+            let slot = format!("slot-{i}");
+            let mut base = review(
+                &base_id,
+                "m1",
+                ReviewKind::CodeInitial,
+                v1::Verdict::RequestChanges,
+                Some(baseline),
+            );
+            base.review_slot_id = Some(slot.clone());
+            insert(&sql, &base);
+            let mut warm = review(
+                &format!("d{i}"),
+                "m1",
+                ReviewKind::CodeRereview,
+                v1::Verdict::Approve,
+                Some(delta),
+            );
+            warm.baseline_review_id = Some(base_id);
+            warm.review_slot_id = Some(slot);
+            insert(&sql, &warm);
+        }
+        let summary = roi_summary(&sql, &target("m1")).expect("summary");
+        let pct = summary
+            .paired_delta_review_savings_pct
+            .expect("three pairs");
+        assert!((pct - 50.0).abs() < 1e-9, "median ratio 0.5, got {pct}");
+    }
+
+    #[test]
+    fn median_of_sorted_averages_the_middle_pair() {
+        assert_eq!(median_of_sorted(&[]), None);
+        assert_eq!(median_of_sorted(&[0.2, 0.4, 0.9]), Some(0.4));
+        assert_eq!(median_of_sorted(&[0.2, 0.4, 0.6, 0.9]), Some(0.5));
     }
 
     #[test]
