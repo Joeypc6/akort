@@ -2105,22 +2105,20 @@ mod gated_dispatch {
             _ => Ok(()),
         }));
         rig.drain_with(&runner).await;
-        let turn_id = rig.coordinator().1.expect("turn");
-        let moved = rig
-            .daemon
-            .submit(
-                &owner(),
-                v1::SteerRequest {
-                    meta: meta(SeededRig::coordinator_target(), 0),
-                    turn_id,
-                    method: Some(v1::SteerMethod::SafeRestart as i32),
-                    message_ref: Some(rig.stage("move the turn").await),
-                    promote_item_id: None,
-                },
-            )
+        // A Steer no longer moves the turn at enqueue (D2a); move it as a begun SafeRestart would.
+        rig.daemon
+            .host(|tx| {
+                let meta = tx
+                    .internal()
+                    .agents
+                    .get_mut(ids::AGENT_COORDINATOR)
+                    .unwrap();
+                meta.turn_generation += 1;
+                Ok(())
+            })
             .await
-            .expect("safe restart steer");
-        assert_accepted(&moved);
+            .expect("host")
+            .expect("move the turn");
         *runner.reconcile.lock().unwrap() = Some(akort_daemon::ReconcileOutcome::Confirmed(
             DispatchAck::new("late-ack"),
         ));
@@ -3761,4 +3759,212 @@ mod dispatch_runner {
             v1::ReceiptPhase::Accepted
         );
     }
+}
+
+#[tokio::test]
+async fn boot_does_not_resume_a_second_account_while_the_first_is_held() {
+    let rig = Rig::new("review-boot-hold");
+    let held = key("a1", "previous");
+    let resume = key("a1", "current");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    rig.warm(&held, 0).await;
+    rig.warm(&resume, 0).await;
+    let cold = rig.hibernator.hibernate(&resume).await.unwrap();
+
+    let (held_key, resume_key) = (held.clone(), resume.clone());
+    store::write(&rig.daemon, move |tx| {
+        let pending = store::reserve_resume(tx, &resume_key, cold.fence(), false)?;
+        assert_eq!(pending.launch_marker, LaunchMarker::PreSpawn);
+        let previous = store::load(tx.sql, &held_key)?.expect("previous session");
+        store::hold_for_recovery(tx, &held_key, previous.fence())?;
+        Ok(())
+    })
+    .await
+    .expect("persist the resume reservation and the independently held account");
+
+    struct UnknownHost;
+    impl ProcessHost for UnknownHost {
+        fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+            Liveness::Unknown
+        }
+    }
+
+    let Rig {
+        _dir,
+        daemon,
+        clock,
+        sampler,
+        claude,
+        hibernator,
+    } = rig;
+    drop(hibernator);
+    common::shutdown(daemon);
+    let daemon = AkortDaemon::open(DaemonConfig::new(_dir.path()).with_clock(clock.clone()))
+        .expect("reopen daemon");
+    let hibernator = Hibernator::new(daemon.clone(), sampler, clock, Arc::new(UnknownHost))
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", claude.clone());
+    let before = resume_calls(&claude);
+    let outcomes = hibernator
+        .reconcile_on_boot()
+        .await
+        .expect("boot reconciliation");
+    assert_eq!(get(&daemon, &held).await.state, HandleState::RecoveryHold);
+    assert_eq!(
+        resume_calls(&claude),
+        before,
+        "boot must leave the alternate account cold until Owner recovery: {outcomes:?}"
+    );
+}
+
+struct AdvanceTurnOnTerminate {
+    adapter: Arc<FakeAdapter>,
+    daemon: Arc<AkortDaemon>,
+}
+
+impl RuntimeAdapter for AdvanceTurnOnTerminate {
+    fn adapter_key(&self) -> &'static str {
+        self.adapter.adapter_key()
+    }
+
+    fn runtime_class(&self) -> RuntimeClass {
+        self.adapter.runtime_class()
+    }
+
+    fn spawn<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        self.adapter.spawn(key, spec, binding)
+    }
+
+    fn resume<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        external: &'a str,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        self.adapter.resume(key, spec, external, binding)
+    }
+
+    fn reattach<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+        self.adapter.reattach(key, binding)
+    }
+
+    fn terminate<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+        Box::pin(async move {
+            let terminated = self.adapter.terminate(launch).await?;
+            store::write(&self.daemon, |tx| {
+                tx.internal().agents.get_mut("a1").unwrap().turn_generation += 1;
+                Ok(())
+            })
+            .await
+            .expect("advance the turn while eviction is in progress");
+            Ok(terminated)
+        })
+    }
+}
+
+#[tokio::test]
+async fn maintenance_does_not_resume_a_second_account_while_the_first_is_held() {
+    let rig = Rig::new("review-maintenance-hold");
+    let held = key("a1", "previous");
+    let resume = key("a1", "current");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    rig.warm(&held, 0).await;
+    rig.warm(&resume, 0).await;
+
+    let held_key = held.clone();
+    store::write(&rig.daemon, move |tx| {
+        tx.internal()
+            .agents
+            .entry("a1".into())
+            .or_default()
+            .turn_settled = true;
+        let previous = store::load(tx.sql, &held_key)?.expect("previous session");
+        store::hold_for_recovery(tx, &held_key, previous.fence())?;
+        Ok(())
+    })
+    .await
+    .expect("enter recovery hold on the previous account");
+
+    let hibernator = Hibernator::new(
+        rig.daemon.clone(),
+        rig.sampler.clone(),
+        rig.clock.clone(),
+        Arc::new(ExitedHost),
+    )
+    .with_launch_specs(test_specs())
+    .with_adapter(
+        "claude",
+        Arc::new(AdvanceTurnOnTerminate {
+            adapter: rig.claude.clone(),
+            daemon: rig.daemon.clone(),
+        }),
+    );
+    let before = resume_calls(&rig.claude);
+    let report = hibernator.tick().await.expect("hibernation tick");
+    assert_eq!(
+        get(&rig.daemon, &held).await.state,
+        HandleState::RecoveryHold
+    );
+    assert_eq!(
+        resume_calls(&rig.claude),
+        before,
+        "maintenance must not relaunch the alternate account before Owner recovery: {report:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_held_account_fences_every_launch_of_another_account_until_its_release() {
+    let rig = Rig::new("held-account-fences-launch");
+    let held = key("a1", "previous");
+    let other = key("a1", "current");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    rig.warm(&held, 0).await;
+    rig.warm(&other, 0).await;
+    let cold = rig.hibernator.hibernate(&other).await.unwrap().fence();
+    let (held_key, other_key) = (held.clone(), other.clone());
+    let refused = store::write(&rig.daemon, move |tx| {
+        let previous = store::load(tx.sql, &held_key)?.expect("previous session");
+        store::hold_for_recovery(tx, &held_key, previous.fence())?;
+        assert!(store::agent_has_recovery_hold(tx, "a1")?);
+        Ok(store::reserve_resume(tx, &other_key, cold, false).err())
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            refused,
+            Some(StoreError::Blocked(DispatchBlock::RecoveryHold))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        get(&rig.daemon, &other).await.state,
+        HandleState::Hibernated
+    );
+
+    // Stands in for the Owner's ResumeAgent release (L7b); after it the other account resumes as usual.
+    let (held_key, other_key) = (held.clone(), other.clone());
+    let reserved = store::write(&rig.daemon, move |tx| {
+        let mut previous = store::load(tx.sql, &held_key)?.expect("previous session");
+        previous.state = HandleState::Hibernated;
+        store::put_handle(tx, &previous)?;
+        assert!(!store::agent_has_recovery_hold(tx, "a1")?);
+        store::reserve_resume(tx, &other_key, cold, false)
+    })
+    .await
+    .expect("resumes once released");
+    assert_eq!(reserved.launch_marker, LaunchMarker::PreSpawn);
 }

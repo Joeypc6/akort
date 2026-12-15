@@ -853,13 +853,18 @@ async fn t6b_next_turn_route_commit_in_settle_arms_nothing() {
     let pin = daemon.read(|s| s.get::<v1::Pin>(&agent).cloned().unwrap());
     let route = pin.route.clone().unwrap();
     let account = pin.account_key.clone();
+    // An identical target is a Completed no-op; an effort change installs a new pin on the same session key.
+    let target = v1::RouteTarget {
+        effort_key: Some("high".into()),
+        ..route.clone()
+    };
     let queued = daemon
         .submit(
             &owner(),
             v1::SetAgentRouteRequest {
                 meta: meta(entity(&agent), 0),
                 agent_id: agent.clone(),
-                target_route: Some(route.clone()),
+                target_route: Some(target),
                 context_policy: Some(v1::ContextPolicy::Keep as i32),
                 apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
                 expected_generation: pin.generation,

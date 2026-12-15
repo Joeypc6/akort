@@ -232,17 +232,24 @@ enum SeedPrep {
     NotWarm,
     /// The rotation seed artifact is gone: nothing was delivered, so the restart provably cannot run.
     SeedMissing(String),
+    /// The handoff seed the restart persisted is missing or does not match; the session is now in `recovery_hold`.
+    SeedHeld(String),
 }
 
-/// The seed replay each policy delivers ahead of the turn-1 header.
+/// Whether the restart seeds from the handoff seed its payload persisted (not a rotation seed).
+fn handoff_compact(policy: v1::ContextPolicy, envelopes: &RestartEnvelopes) -> bool {
+    policy == v1::ContextPolicy::Compact && envelopes.rotation.is_none()
+}
+
+/// The seed replay each policy delivers ahead of the turn-1 header; `handoff` is the pre-validated handoff Compact seed.
 fn seed_replay(
-    tx: &Tx,
+    tx: &mut Tx,
     key: &SessionKey,
     policy: v1::ContextPolicy,
     envelopes: &RestartEnvelopes,
     covered_to: i64,
     intent_key: &str,
-    turn_generation: u64,
+    handoff: Option<(String, String)>,
 ) -> Result<Result<Option<HandoffReplay>, String>, StoreError> {
     let replay = match policy {
         v1::ContextPolicy::Fresh => None,
@@ -257,8 +264,10 @@ fn seed_replay(
             },
         }),
         v1::ContextPolicy::Compact => {
-            let (packet_id, seed) = match &envelopes.rotation {
-                Some(rotation) => {
+            let (packet_id, seed) = match (&envelopes.rotation, handoff) {
+                (None, Some(packet)) => packet,
+                (None, None) => return Ok(Ok(None)),
+                (Some(rotation), _) => {
                     let chunk = tx
                         .get::<v1::Chunk>(&format!("{}/0", rotation.seed_ref))
                         .map(|chunk| String::from_utf8_lossy(&chunk.data).into_owned());
@@ -269,23 +278,6 @@ fn seed_replay(
                         )));
                     };
                     (rotation.seed_ref.clone(), seed)
-                }
-                None => {
-                    let mission_id = tx
-                        .internal_ref()
-                        .agents
-                        .get(&key.agent_id)
-                        .map(|meta| meta.mission_id.clone())
-                        .unwrap_or_default();
-                    // L6a: replace with extractive HandoffPacket
-                    let seed = crate::mission::rotation::render_seed(
-                        tx,
-                        &mission_id,
-                        &key.agent_id,
-                        turn_generation,
-                    )
-                    .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))?;
-                    (format!("restart-compact:{intent_key}"), seed)
                 }
             };
             Some(HandoffReplay {
@@ -454,8 +446,6 @@ impl Restarter<'_> {
                     return Ok(SeedPrep::NotWarm);
                 };
                 let launch = store::launch_of(&handle, store::session_process(tx, &key).as_ref());
-                let delivered_through =
-                    store::prepare_delivery(tx, &key, &attempt)?.delivered_through;
                 let thread_id = tx
                     .get::<v1::Agent>(&key.agent_id)
                     .map(|agent| agent.thread_id.clone())
@@ -466,6 +456,31 @@ impl Restarter<'_> {
                     .filter(|item| item.thread_id == thread_id && item.turn_id == attempt.turn_id)
                     .map(|item| i64::try_from(item.ordinal).unwrap_or(i64::MAX))
                     .min();
+                // Validated before any replay lookup, so a missing seed or chunk holds instead of surfacing as transient.
+                let handoff = match handoff_compact(policy, &envelopes) {
+                    false => None,
+                    true => {
+                        let resolved = match input_from {
+                            Some(from) => crate::handoff::restart_compact_seed(
+                                tx,
+                                &key,
+                                envelopes.seed.as_ref(),
+                                from - 1,
+                            ),
+                            None => Err("restart turn has no transcript marker".into()),
+                        };
+                        match resolved {
+                            Ok(packet) => packet,
+                            Err(reason) => {
+                                store::hold_for_recovery(tx, &key, handle.fence())?;
+                                tracing::error!(agent_id = %key.agent_id, %reason, "compact restart seed unproven; session held");
+                                return Ok(SeedPrep::SeedHeld(reason));
+                            }
+                        }
+                    }
+                };
+                let delivered_through =
+                    store::prepare_delivery(tx, &key, &attempt)?.delivered_through;
                 let covered_to = input_from.map_or(delivered_through, |from| from - 1);
                 let replay = match seed_replay(
                     tx,
@@ -474,7 +489,7 @@ impl Restarter<'_> {
                     &envelopes,
                     covered_to,
                     &attempt.intent_key,
-                    attempt.turn_generation,
+                    handoff,
                 )? {
                     Ok(replay) => replay,
                     Err(reason) => return Ok(SeedPrep::SeedMissing(reason)),
@@ -502,6 +517,11 @@ impl Restarter<'_> {
         let input = match input {
             SeedPrep::Ready(input) => *input,
             SeedPrep::SeedMissing(reason) => return Err(DispatchError::NotExecuted(reason)),
+            SeedPrep::SeedHeld(reason) => {
+                return Err(DispatchError::Transient(format!(
+                    "restart held for recovery: {reason}"
+                )));
+            }
             SeedPrep::NotWarm => {
                 return Err(DispatchError::Transient(
                     "restart target is no longer warm".into(),

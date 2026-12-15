@@ -2,9 +2,12 @@ pub mod egress;
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
+use command_fds::{CommandFdExt, FdMapping};
 use tokio::process::{Child, Command};
 use zeroize::Zeroizing;
 
@@ -17,6 +20,17 @@ pub const ENV_MCP_SOCK: &str = "AKORT_MCP_SOCK";
 pub const ENV_EGRESS_SOCK: &str = "AKORT_EGRESS_SOCK";
 pub const ENV_AGENT_TOKEN: &str = "AKORT_AGENT_TOKEN";
 
+/// Loopback port the in-sandbox egress forwarder listens on; the netns is private so it is constant.
+pub const EGRESS_FORWARDER_PORT: u16 = 3128;
+// Child-local fd numbers: every other daemon fd is swept, these are remapped in `pre_exec`.
+const TOKEN_CHILD_FD: i32 = 3;
+const STATUS_CHILD_FD: i32 = 4;
+const FORWARDER_READY_READ_CHILD_FD: i32 = 5;
+const FORWARDER_READY_WRITE_CHILD_FD: i32 = 6;
+const SECCOMP_CHILD_FD: i32 = 7;
+const RESERVED_CHILD_FDS: [u32; 5] = [3, 4, 5, 6, 7];
+const LAUNCH_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 const DEFAULT_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM", "TZ"];
 const AGENT_HOME_ROOT: &str = "agent-home";
 const FORBIDDEN_HOST_FILES: &[&str] = &[SESSION_TOKEN_FILE, UNIX_SOCKET_FILE, "akortd.sqlite3"];
@@ -27,6 +41,8 @@ pub enum ContainmentError {
     ContainmentUnavailable { reason: String },
     #[error("invalid worker sandbox spec: {0}")]
     InvalidSpec(String),
+    #[error("worker launch refused: {reason}")]
+    LaunchRefused { reason: String },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("daemon: {0}")]
@@ -120,6 +136,10 @@ pub struct WorkerSandboxSpec {
     pub agent_socket_dir: PathBuf,
     pub mcp_sock_path: Option<PathBuf>,
     pub agent_bearer_token: Option<Zeroizing<String>>,
+    /// Sealed memfd from [`seal_agent_token`]; stays CLOEXEC in the daemon and is reopened per launch.
+    pub agent_token_fd: Option<Arc<OwnedFd>>,
+    /// `akort-mcp-bridge` binary run inside the sandbox as the loopback egress forwarder.
+    pub egress_forwarder: Option<PathBuf>,
     pub allow_uncontained_local_workers: bool,
     pub network_mode: NetworkMode,
     pub max_rss_bytes: Option<u64>,
@@ -142,6 +162,8 @@ impl WorkerSandboxSpec {
             agent_socket_dir: agent_socket_dir.into(),
             mcp_sock_path: None,
             agent_bearer_token: None,
+            agent_token_fd: None,
+            egress_forwarder: None,
             allow_uncontained_local_workers: false,
             network_mode: NetworkMode::Offline,
             max_rss_bytes: None,
@@ -172,6 +194,17 @@ impl WorkerSandboxSpec {
 
     pub fn with_agent_bearer_token(mut self, token: impl Into<String>) -> Self {
         self.agent_bearer_token = Some(Zeroizing::new(token.into()));
+        self
+    }
+
+    pub fn with_agent_token_fd(mut self, fd: OwnedFd) -> Self {
+        self.agent_token_fd = Some(Arc::new(fd));
+        self
+    }
+
+    /// Requires `NetworkMode::EgressProxy`; exports `HTTPS_PROXY`/`HTTP_PROXY` once the forwarder is ready.
+    pub fn with_egress_forwarder(mut self, bridge_binary: impl Into<PathBuf>) -> Self {
+        self.egress_forwarder = Some(bridge_binary.into());
         self
     }
 
@@ -239,6 +272,125 @@ impl SpawnIo {
 pub struct ContainedChild {
     pub child: Child,
     pub mode: ContainmentMode,
+}
+
+impl ContainedChild {
+    /// SIGKILLs the launch's whole process group; the child leads it (`process_group(0)`).
+    pub fn kill_process_group(&self) {
+        if let Some(pid) = self.child.id() {
+            kill_process_group(pid);
+        }
+    }
+}
+
+fn kill_process_group(pid: u32) {
+    if let Some(pgid) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+}
+
+/// Seals a bearer into a CLOEXEC memfd (offset 0) for [`WorkerSandboxSpec::with_agent_token_fd`].
+#[cfg(target_os = "linux")]
+pub fn seal_agent_token(token: &str) -> Result<OwnedFd, ContainmentError> {
+    use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+    use std::io::{Seek, SeekFrom, Write};
+    if token.is_empty() || token.contains(['\n', '\r', '\0']) {
+        return Err(ContainmentError::InvalidSpec(
+            "agent token must be non-empty and single-line".into(),
+        ));
+    }
+    let fd = memfd_create(
+        "akort-agent-token",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )
+    .map_err(std::io::Error::from)?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(token.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.seek(SeekFrom::Start(0))?;
+    let fd = OwnedFd::from(file);
+    fcntl_add_seals(
+        &fd,
+        SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE,
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(fd)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn seal_agent_token(_token: &str) -> Result<OwnedFd, ContainmentError> {
+    Err(ContainmentError::ContainmentUnavailable {
+        reason: "sealed token fds require Linux memfd".into(),
+    })
+}
+
+/// A fresh read-only open file description at offset 0, so repeated launches never share a read offset.
+#[cfg(target_os = "linux")]
+fn reopen_token_fd(fd: &OwnedFd) -> Result<OwnedFd, ContainmentError> {
+    use std::os::fd::AsRawFd;
+    let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|error| ContainmentError::Io(error.into()))
+}
+
+#[cfg(target_os = "linux")]
+fn launch_token_fd(spec: &WorkerSandboxSpec) -> Result<Option<OwnedFd>, ContainmentError> {
+    match (&spec.agent_bearer_token, &spec.agent_token_fd) {
+        (Some(_), Some(_)) => Err(ContainmentError::InvalidSpec(
+            "agent_bearer_token and agent_token_fd are mutually exclusive".into(),
+        )),
+        (Some(token), None) => seal_agent_token(token).map(Some),
+        (None, Some(fd)) => reopen_token_fd(fd).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Bearer for the explicit uncontained override, delivered through the direct child env.
+fn uncontained_token(
+    spec: &WorkerSandboxSpec,
+) -> Result<Option<Zeroizing<String>>, ContainmentError> {
+    match (&spec.agent_bearer_token, &spec.agent_token_fd) {
+        (Some(_), Some(_)) => Err(ContainmentError::InvalidSpec(
+            "agent_bearer_token and agent_token_fd are mutually exclusive".into(),
+        )),
+        (Some(token), None) => Ok(Some(token.clone())),
+        (None, Some(fd)) => token_from_fd(fd).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn token_from_fd(fd: &OwnedFd) -> Result<Zeroizing<String>, ContainmentError> {
+    read_token_secret(reopen_token_fd(fd)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn token_from_fd(_fd: &OwnedFd) -> Result<Zeroizing<String>, ContainmentError> {
+    Err(ContainmentError::ContainmentUnavailable {
+        reason: "sealed token fds are Linux-only; pass agent_bearer_token for local-trust launches"
+            .into(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_token_secret(fd: OwnedFd) -> Result<Zeroizing<String>, ContainmentError> {
+    use std::io::Read;
+    let mut raw = Zeroizing::new(String::new());
+    std::fs::File::from(fd).read_to_string(&mut raw)?;
+    let token = raw.trim_end_matches('\n');
+    if token.is_empty() {
+        return Err(ContainmentError::LaunchRefused {
+            reason: "agent token fd is empty".into(),
+        });
+    }
+    Ok(Zeroizing::new(token.to_owned()))
 }
 
 pub fn agent_socket_dir(state_dir: &Path, agent_id: &str) -> Result<PathBuf, ContainmentError> {
@@ -522,6 +674,7 @@ struct ValidatedPaths {
     rw_paths: Vec<PathBuf>,
     mcp_sock_path: Option<PathBuf>,
     egress_sock_path: Option<PathBuf>,
+    forwarder_bridge: Option<PathBuf>,
     state_dir: PathBuf,
 }
 
@@ -575,6 +728,45 @@ fn validate_spec(
         )?),
     };
 
+    if spec.extra_env.contains_key(ENV_AGENT_TOKEN) {
+        return Err(ContainmentError::InvalidSpec(format!(
+            "{ENV_AGENT_TOKEN} must be passed as a sealed token fd, not env"
+        )));
+    }
+    if let Some(fd) = spec
+        .allow_inherited_fds
+        .iter()
+        .find(|fd| RESERVED_CHILD_FDS.contains(fd))
+    {
+        return Err(ContainmentError::InvalidSpec(format!(
+            "allow_inherited_fds may not use reserved fd {fd}"
+        )));
+    }
+    let forwarder_bridge = match (&spec.egress_forwarder, &egress_sock_path) {
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(ContainmentError::InvalidSpec(
+                "egress_forwarder requires NetworkMode::EgressProxy".into(),
+            ));
+        }
+        (Some(bridge), Some(_)) => {
+            let canon = std::fs::canonicalize(bridge).map_err(|error| {
+                ContainmentError::InvalidSpec(format!(
+                    "egress_forwarder {} is invalid: {error}",
+                    bridge.display()
+                ))
+            })?;
+            if !canon.is_file() {
+                return Err(ContainmentError::InvalidSpec(format!(
+                    "egress_forwarder {} is not a file",
+                    canon.display()
+                )));
+            }
+            rejects_host_secret_exposure(&canon, "egress_forwarder")?;
+            Some(canon)
+        }
+    };
+
     let mut ro_paths = Vec::new();
     for raw in policy
         .extra_ro_paths
@@ -608,6 +800,7 @@ fn validate_spec(
         rw_paths,
         mcp_sock_path,
         egress_sock_path,
+        forwarder_bridge,
         state_dir,
     })
 }
@@ -647,31 +840,78 @@ fn collect_sandbox_env(
         );
         env.entry("NO_PROXY".to_owned()).or_default();
     }
-    if let Some(token) = &spec.agent_bearer_token {
-        env.insert(ENV_AGENT_TOKEN.to_owned(), token.as_str().to_owned());
-    }
+    // The bearer never enters this map: bwrap `--setenv` would put it in argv.
+    env.remove(ENV_AGENT_TOKEN);
     env
 }
 
 #[cfg(target_os = "linux")]
-fn build_fd_close_trampoline(allow_inherited_fds: &[u32], max_rss_bytes: Option<u64>) -> String {
-    let mut keep = String::from("0|1|2");
-    for fd in allow_inherited_fds {
+struct TrampolinePlan<'a> {
+    allow_inherited_fds: &'a [u32],
+    max_rss_bytes: Option<u64>,
+    token: bool,
+    forwarder: Option<(&'a Path, &'a Path)>,
+}
+
+#[cfg(target_os = "linux")]
+fn sh_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Order matters: token read (fail closed) -> fd sweep -> forwarder ready -> ready byte -> exec.
+#[cfg(target_os = "linux")]
+fn build_fd_close_trampoline(plan: &TrampolinePlan<'_>) -> String {
+    let mut keep = format!("0|1|2|{STATUS_CHILD_FD}");
+    if plan.forwarder.is_some() {
+        keep.push_str(&format!(
+            "|{FORWARDER_READY_READ_CHILD_FD}|{FORWARDER_READY_WRITE_CHILD_FD}"
+        ));
+    }
+    for fd in plan.allow_inherited_fds {
         if *fd >= 3 {
             keep.push('|');
             keep.push_str(&fd.to_string());
         }
     }
-    let mut script = format!(
+    let mut script = String::new();
+    if plan.token {
+        script.push_str(&format!(
+            "IFS= read -r {ENV_AGENT_TOKEN} <&{TOKEN_CHILD_FD} && [ -n \"${ENV_AGENT_TOKEN}\" ] || exit 97; exec {TOKEN_CHILD_FD}<&-; "
+        ));
+    }
+    script.push_str(&format!(
         "for f in /proc/self/fd/*; do fd=${{f##*/}}; case \"$fd\" in {keep}) ;; *[!0-9]*) ;; *) eval \"exec ${{fd}}<&-\" 2>/dev/null || true ;; esac; done;"
-    );
-    if let Some(bytes) = max_rss_bytes {
+    ));
+    if let Some(bytes) = plan.max_rss_bytes {
         let kib = bytes.div_ceil(1024).max(1);
         script.push_str(&format!(
             " prlimit --rss={bytes} --pid=$$ 2>/dev/null || ulimit -m {kib} 2>/dev/null || true;"
         ));
     }
-    script.push_str(" exec \"$@\"");
+    if let Some((bridge, sock)) = plan.forwarder {
+        let port = EGRESS_FORWARDER_PORT;
+        let (ready_read, ready_write) = (
+            FORWARDER_READY_READ_CHILD_FD,
+            FORWARDER_READY_WRITE_CHILD_FD,
+        );
+        let proxy = format!("http://127.0.0.1:{port}");
+        // The forwarder sees neither the (still unexported) bearer nor any worker-allowlisted fd.
+        let mut closed = format!("{STATUS_CHILD_FD}>&- {ready_read}>&-");
+        for fd in plan.allow_inherited_fds.iter().filter(|fd| **fd >= 3) {
+            closed.push_str(&format!(" {fd}>&-"));
+        }
+        script.push_str(&format!(
+            " {bridge} egress 127.0.0.1:{port} {sock} --ready-fd {ready_write} >/dev/null {closed} & exec {ready_write}>&-; [ \"$(head -c 1 <&{ready_read})\" = R ] || exit 98; exec {ready_read}<&-; export HTTPS_PROXY={proxy} HTTP_PROXY={proxy} https_proxy={proxy} http_proxy={proxy};",
+            bridge = sh_quote(bridge),
+            sock = sh_quote(sock),
+        ));
+    }
+    if plan.token {
+        script.push_str(&format!(" export {ENV_AGENT_TOKEN};"));
+    }
+    script.push_str(&format!(
+        " printf R >&{STATUS_CHILD_FD} || exit 99; exec {STATUS_CHILD_FD}>&-; exec \"$@\""
+    ));
     script
 }
 
@@ -802,6 +1042,7 @@ fn require_seccomp_program(program: Option<Vec<u8>>) -> Result<Vec<u8>, Containm
 #[cfg(target_os = "linux")]
 fn create_seccomp_memfd(
     policy: &ContainmentPolicy,
+    inheritable: bool,
 ) -> Result<Option<std::fs::File>, ContainmentError> {
     use std::io::{Seek, SeekFrom, Write};
     if !policy.enable_seccomp {
@@ -811,8 +1052,13 @@ fn create_seccomp_memfd(
     let unavailable = |error: std::io::Error| ContainmentError::ContainmentUnavailable {
         reason: format!("failed to prepare seccomp memfd: {error}"),
     };
-    // Empty flags keep the memfd inheritable so bwrap can consume --seccomp <fd>.
-    let fd = rustix::fs::memfd_create("akort-seccomp", rustix::fs::MemfdFlags::empty())
+    // The probe passes the raw fd to bwrap; real launches remap a CLOEXEC copy in pre_exec.
+    let flags = if inheritable {
+        rustix::fs::MemfdFlags::empty()
+    } else {
+        rustix::fs::MemfdFlags::CLOEXEC
+    };
+    let fd = rustix::fs::memfd_create("akort-seccomp", flags)
         .map_err(|error| unavailable(error.into()))?;
     let mut file = std::fs::File::from(fd);
     file.write_all(&program).map_err(unavailable)?;
@@ -875,6 +1121,7 @@ fn os_ro_mounts() -> Vec<Mount> {
 fn worker_mounts(paths: &ValidatedPaths) -> Result<Vec<Mount>, ContainmentError> {
     let mut mounts = os_ro_mounts();
     mounts.extend(paths.ro_paths.iter().cloned().map(Mount::RoBind));
+    mounts.extend(paths.forwarder_bridge.iter().cloned().map(Mount::RoBind));
     mounts.push(Mount::Bind(paths.worktree.clone()));
     mounts.extend(paths.rw_paths.iter().cloned().map(Mount::Bind));
     let sockets: Vec<&PathBuf> = [&paths.mcp_sock_path, &paths.egress_sock_path]
@@ -943,7 +1190,7 @@ pub fn probe_containment_available(
             ),
         });
     }
-    let seccomp_file = create_seccomp_memfd(policy)?;
+    let seccomp_file = create_seccomp_memfd(policy, true)?;
 
     let mut args: Vec<OsString> = vec![
         "--unshare-user".into(),
@@ -1008,6 +1255,27 @@ pub fn probe_containment_available(
 }
 
 #[cfg(target_os = "linux")]
+fn await_launch_ready(
+    status: std::io::PipeReader,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    use std::io::Read;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut status = status;
+        let mut byte = [0u8; 1];
+        let _ = tx.send(status.read(&mut byte).map(|n| (n, byte[0])));
+    });
+    match rx.recv_timeout(timeout) {
+        Ok(Ok((1, b'R'))) => Ok(()),
+        Ok(Ok((0, _))) => Err("worker exited before signalling readiness".into()),
+        Ok(Ok((_, byte))) => Err(format!("unexpected readiness byte {byte:#04x}")),
+        Ok(Err(error)) => Err(format!("readiness pipe failed: {error}")),
+        Err(_) => Err(format!("worker not ready within {}ms", timeout.as_millis())),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn spawn_bwrap_contained(
     policy: &ContainmentPolicy,
     spec: &WorkerSandboxSpec,
@@ -1017,10 +1285,15 @@ fn spawn_bwrap_contained(
     program_args: &[OsString],
     io: SpawnIo,
 ) -> Result<Child, ContainmentError> {
-    use std::os::fd::AsRawFd;
-
     let mounts = worker_mounts(paths)?;
-    let seccomp_file = create_seccomp_memfd(policy)?;
+    let seccomp_file = create_seccomp_memfd(policy, false)?;
+    let token_fd = launch_token_fd(spec)?;
+    let (status_read, status_write) = std::io::pipe()?;
+    let forwarder_pipe = paths
+        .forwarder_bridge
+        .as_ref()
+        .map(|_| std::io::pipe())
+        .transpose()?;
 
     let mut args: Vec<OsString> = vec![
         "--unshare-user".into(),
@@ -1049,12 +1322,34 @@ fn spawn_bwrap_contained(
         args.push(key.into());
         args.push(value.into());
     }
-    if let Some(file) = &seccomp_file {
+    let map = |fd: OwnedFd, child_fd: i32| FdMapping {
+        parent_fd: fd,
+        child_fd,
+    };
+    let mut mappings = vec![map(status_write.into(), STATUS_CHILD_FD)];
+    if let Some(file) = seccomp_file {
         args.push("--seccomp".into());
-        args.push(file.as_raw_fd().to_string().into());
+        args.push(SECCOMP_CHILD_FD.to_string().into());
+        mappings.push(map(file.into(), SECCOMP_CHILD_FD));
+    }
+    let has_token = token_fd.is_some();
+    if let Some(fd) = token_fd {
+        mappings.push(map(fd, TOKEN_CHILD_FD));
+    }
+    if let Some((read, write)) = forwarder_pipe {
+        mappings.push(map(read.into(), FORWARDER_READY_READ_CHILD_FD));
+        mappings.push(map(write.into(), FORWARDER_READY_WRITE_CHILD_FD));
     }
 
-    let trampoline = build_fd_close_trampoline(&spec.allow_inherited_fds, spec.max_rss_bytes);
+    let trampoline = build_fd_close_trampoline(&TrampolinePlan {
+        allow_inherited_fds: &spec.allow_inherited_fds,
+        max_rss_bytes: spec.max_rss_bytes,
+        token: has_token,
+        forwarder: paths
+            .forwarder_bridge
+            .as_deref()
+            .zip(paths.egress_sock_path.as_deref()),
+    });
     args.push("--".into());
     args.push("/bin/sh".into());
     args.push("-c".into());
@@ -1066,11 +1361,25 @@ fn spawn_bwrap_contained(
     let mut cmd = Command::new(&policy.bwrap_binary);
     cmd.env_clear()
         .args(&args)
+        .process_group(0)
         .stdin(io.stdin)
         .stdout(io.stdout)
         .stderr(io.stderr);
-    let child = cmd.spawn()?;
-    drop(seccomp_file);
+    cmd.fd_mappings(mappings)
+        .map_err(|_| ContainmentError::InvalidSpec("colliding child fd mappings".into()))?;
+    let child = cmd.spawn();
+    // The command owns the daemon-side copies; they must close now or the status pipe never reports EOF.
+    drop(cmd);
+    let child = child?;
+
+    if let Err(reason) = await_launch_ready(status_read, LAUNCH_READY_TIMEOUT) {
+        if let Some(pid) = child.id() {
+            kill_process_group(pid);
+        }
+        let mut child = child;
+        let _ = child.start_kill();
+        return Err(ContainmentError::LaunchRefused { reason });
+    }
     Ok(child)
 }
 
@@ -1087,10 +1396,13 @@ fn spawn_uncontained(
         .envs(env)
         .current_dir(&paths.worktree)
         .args(program_args)
+        .process_group(0)
         .stdin(io.stdin)
         .stdout(io.stdout)
         .stderr(io.stderr);
-    let _ = spec;
+    if let Some(token) = uncontained_token(spec)? {
+        cmd.env(ENV_AGENT_TOKEN, token.as_str());
+    }
     Ok(cmd.spawn()?)
 }
 
@@ -1476,6 +1788,179 @@ mod tests {
         );
     }
 
+    fn plan_script(token: bool, forwarder: bool) -> String {
+        let bridge = PathBuf::from("/opt/it's/bridge");
+        let sock = PathBuf::from("/run/egress.sock");
+        build_fd_close_trampoline(&TrampolinePlan {
+            allow_inherited_fds: &[9],
+            max_rss_bytes: None,
+            token,
+            forwarder: forwarder.then_some((bridge.as_path(), sock.as_path())),
+        })
+    }
+
+    #[test]
+    fn trampoline_reads_token_before_sweep_and_signals_ready_last() {
+        let script = plan_script(true, true);
+        let at = |needle: &str| {
+            script
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {script}"))
+        };
+        let read = "IFS= read -r AKORT_AGENT_TOKEN <&3 && [ -n \"$AKORT_AGENT_TOKEN\" ] || exit 97; exec 3<&-;";
+        assert!(script.starts_with(read), "{script}");
+        assert!(at(read) < at("for f in /proc/self/fd/*"));
+        assert!(at("for f in /proc/self/fd/*") < at("egress 127.0.0.1:3128"));
+        assert!(at("egress 127.0.0.1:3128") < at("export HTTPS_PROXY="));
+        assert!(at("export HTTPS_PROXY=") < at("export AKORT_AGENT_TOKEN;"));
+        assert!(at("export AKORT_AGENT_TOKEN;") < at("printf R >&4"));
+        let forwarder_cmd = &script[at("egress 127.0.0.1:3128")..at("export HTTPS_PROXY=")];
+        assert!(forwarder_cmd.contains("4>&- 5>&- 9>&-"), "{forwarder_cmd}");
+        assert!(at("printf R >&4") < at("exec 4>&-"));
+        assert!(script.ends_with("exec 4>&-; exec \"$@\""), "{script}");
+        assert!(script.contains("--ready-fd 6"), "{script}");
+        assert!(script.contains("0|1|2|4|5|6|9)"), "{script}");
+        assert!(script.contains(r"'/opt/it'\''s/bridge'"), "{script}");
+        assert!(!script.contains(TEST_BEARER));
+    }
+
+    #[test]
+    fn trampoline_without_token_or_forwarder_only_sweeps_and_signals() {
+        let script = plan_script(false, false);
+        assert!(!script.contains("AKORT_AGENT_TOKEN") && !script.contains("egress"));
+        assert!(script.contains("0|1|2|4|9)"), "{script}");
+        assert!(script.contains("printf R >&4"));
+    }
+
+    const TEST_BEARER: &str = "bearer-0123456789";
+
+    #[test]
+    fn sealed_token_fd_is_cloexec_sealed_and_reopens_at_offset_zero() {
+        use rustix::fs::{SealFlags, fcntl_get_seals};
+        use std::io::Read;
+        let fd = seal_agent_token(TEST_BEARER).expect("seal");
+        assert!(
+            rustix::io::fcntl_getfd(&fd)
+                .expect("getfd")
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        assert!(
+            fcntl_get_seals(&fd)
+                .expect("seals")
+                .contains(SealFlags::WRITE | SealFlags::SEAL)
+        );
+        for _ in 0..2 {
+            let copy = reopen_token_fd(&fd).expect("reopen");
+            assert!(
+                rustix::io::fcntl_getfd(&copy)
+                    .expect("getfd")
+                    .contains(rustix::io::FdFlags::CLOEXEC)
+            );
+            let mut text = String::new();
+            std::fs::File::from(copy)
+                .read_to_string(&mut text)
+                .expect("read");
+            assert_eq!(text, format!("{TEST_BEARER}\n"));
+        }
+        for bad in ["", "a\nb", "a\0b", "a\r"] {
+            assert!(matches!(
+                seal_agent_token(bad),
+                Err(ContainmentError::InvalidSpec(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn bearer_never_enters_sandbox_env_and_token_sources_are_exclusive() {
+        let fx = Fixture::new();
+        let spec = fx.spec(&fx.worktree).with_agent_bearer_token(TEST_BEARER);
+        let paths = validate_spec(&ContainmentPolicy::new(), &spec).expect("valid");
+        let env = collect_sandbox_env(&spec, &paths);
+        assert!(!env.values().any(|value| value.contains(TEST_BEARER)));
+        assert!(!env.contains_key(ENV_AGENT_TOKEN));
+        let both = spec.with_agent_token_fd(seal_agent_token(TEST_BEARER).expect("seal"));
+        assert!(matches!(
+            launch_token_fd(&both),
+            Err(ContainmentError::InvalidSpec(_))
+        ));
+        assert_invalid(
+            &fx.spec(&fx.worktree)
+                .with_extra_env(ENV_AGENT_TOKEN, TEST_BEARER),
+        );
+    }
+
+    #[test]
+    fn refuses_reserved_inherited_fds_and_forwarder_without_egress_proxy() {
+        let fx = Fixture::new();
+        for fd in RESERVED_CHILD_FDS {
+            assert_invalid(&fx.spec(&fx.worktree).with_allow_inherited_fd(fd));
+        }
+        assert!(
+            plan(
+                &ContainmentPolicy::new(),
+                &fx.spec(&fx.worktree).with_allow_inherited_fd(8)
+            )
+            .is_ok()
+        );
+        assert_invalid(&fx.spec(&fx.worktree).with_egress_forwarder("/bin/sh"));
+        let egress_sock = fx.sock_dir.join("egress.sock");
+        let _egress = std::os::unix::net::UnixListener::bind(&egress_sock).expect("bind egress");
+        let spec = fx
+            .spec(&fx.worktree)
+            .with_network_mode(NetworkMode::EgressProxy {
+                egress_sock_path: egress_sock,
+            })
+            .with_egress_forwarder("/bin/sh");
+        let mounts = plan(&ContainmentPolicy::new(), &spec).expect("valid forwarder spec");
+        let bridge = std::fs::canonicalize("/bin/sh").expect("canon");
+        assert!(mounts.contains(&Mount::RoBind(bridge)));
+        assert_invalid(&spec.with_egress_forwarder("/nonexistent/bridge"));
+    }
+
+    #[test]
+    fn launch_ready_accepts_only_the_ready_byte() {
+        use std::io::Write;
+        let short = std::time::Duration::from_millis(100);
+        let long = std::time::Duration::from_secs(10);
+        let outcome = |bytes: &[u8], timeout| {
+            let (reader, mut writer) = std::io::pipe().expect("pipe");
+            writer.write_all(bytes).expect("write");
+            // Hold the writer open so only the written bytes decide the outcome.
+            let result = await_launch_ready(reader, timeout);
+            drop(writer);
+            result
+        };
+        assert_eq!(outcome(b"R", long), Ok(()));
+        let wrong = outcome(b"X", long).expect_err("wrong byte");
+        assert!(wrong.contains("unexpected readiness byte"), "{wrong}");
+        let timed_out = outcome(b"", short).expect_err("timeout");
+        assert!(timed_out.contains("not ready within 100ms"), "{timed_out}");
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(writer);
+        let eof = await_launch_ready(reader, long).expect_err("eof");
+        assert!(eof.contains("exited before signalling readiness"), "{eof}");
+    }
+
+    #[test]
+    fn uncontained_token_prefers_direct_env_and_rejects_two_sources() {
+        let fx = Fixture::new();
+        let plain = fx.spec(&fx.worktree);
+        assert!(uncontained_token(&plain).expect("none").is_none());
+        let string = plain.clone().with_agent_bearer_token(TEST_BEARER);
+        let token = uncontained_token(&string).expect("string").expect("token");
+        assert_eq!(token.as_str(), TEST_BEARER);
+        let fd = plain
+            .clone()
+            .with_agent_token_fd(seal_agent_token(TEST_BEARER).expect("seal"));
+        let token = uncontained_token(&fd).expect("fd").expect("token");
+        assert_eq!(token.as_str(), TEST_BEARER);
+        let both = string.with_agent_token_fd(seal_agent_token(TEST_BEARER).expect("seal"));
+        assert!(matches!(
+            uncontained_token(&both),
+            Err(ContainmentError::InvalidSpec(_))
+        ));
+    }
+
     #[test]
     fn refuses_launch_when_seccomp_filter_missing_for_arch() {
         assert!(matches!(
@@ -1483,5 +1968,33 @@ mod tests {
             Err(ContainmentError::ContainmentUnavailable { .. })
         ));
         assert!(require_seccomp_program(build_seccomp_bpf()).is_ok());
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "linux")))]
+mod non_linux_tests {
+    use super::*;
+
+    #[test]
+    fn local_trust_token_travels_in_direct_env_and_fds_fail_clearly() {
+        let spec = WorkerSandboxSpec::new("agent-w1", "/tmp", "/tmp/agent-sockets/agent-w1")
+            .with_agent_bearer_token("bearer-0123456789");
+        let token = uncontained_token(&spec)
+            .expect("string token")
+            .expect("token");
+        assert_eq!(token.as_str(), "bearer-0123456789");
+        let fd_spec = WorkerSandboxSpec::new("agent-w1", "/tmp", "/tmp/agent-sockets/agent-w1")
+            .with_agent_token_fd(
+                rustix::fs::open(
+                    "/dev/null",
+                    rustix::fs::OFlags::RDONLY,
+                    rustix::fs::Mode::empty(),
+                )
+                .expect("open"),
+            );
+        assert!(matches!(
+            uncontained_token(&fd_spec),
+            Err(ContainmentError::ContainmentUnavailable { .. })
+        ));
     }
 }

@@ -1148,7 +1148,11 @@ async fn set_agent_route_generation_conflict_next_turn_and_immediate() {
         .await
         .expect("immediate settled");
     assert_eq!(phase(&immediate), v1::ReceiptPhase::Completed);
-    assert_eq!(pin(&daemon, &agent).generation, 3);
+    assert_eq!(
+        pin(&daemon, &agent).generation,
+        2,
+        "reapplying the same route and account is a no-op"
+    );
 
     let next_when_settled = daemon
         .submit(
@@ -1159,14 +1163,14 @@ async fn set_agent_route_generation_conflict_next_turn_and_immediate() {
                 target_route: Some(codex),
                 context_policy: Some(v1::ContextPolicy::Fresh as i32),
                 apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
-                expected_generation: 3,
+                expected_generation: 2,
                 target_account_key: Some(ids::ACCOUNT_NORTH.into()),
             },
         )
         .await
         .expect("next-turn when settled");
     assert_eq!(phase(&next_when_settled), v1::ReceiptPhase::Completed);
-    assert_eq!(pin(&daemon, &agent).generation, 4);
+    assert_eq!(pin(&daemon, &agent).generation, 3);
     assert_eq!(pin(&daemon, &agent).account_key, ids::ACCOUNT_NORTH);
 
     let thread_id = daemon.read(|s| s.get::<v1::Agent>(&agent).expect("agent").thread_id.clone());
@@ -1186,11 +1190,10 @@ async fn set_agent_route_generation_conflict_next_turn_and_immediate() {
             })
             .collect()
     });
-    assert_eq!(handoffs.len(), 3);
+    assert_eq!(handoffs.len(), 2, "the no-op reapply wrote no handoff");
     assert_eq!(handoffs[0].reason, Some(v1::HandoffReason::Manual as i32));
     assert_eq!(handoffs[0].cache_impact, Some(v1::CacheImpact::Cold as i32));
-    assert_eq!(handoffs[1].cache_impact, Some(v1::CacheImpact::Warm as i32));
-    assert_eq!(handoffs[2].cache_impact, Some(v1::CacheImpact::Cold as i32));
+    assert_eq!(handoffs[1].cache_impact, Some(v1::CacheImpact::Cold as i32));
     assert!(
         handoffs.iter().all(|h| h.summary_stats.is_none()),
         "unobserved handoffs omit summary_stats instead of fabricating zeros"
@@ -1713,8 +1716,9 @@ async fn connect_account_keeps_unverified_health_until_probed_and_admits_consist
         .expect("reactivate unprobed account");
     assert_eq!(phase(&reactivated), v1::ReceiptPhase::Completed);
 
-    // Explicit routing to an unprobed ACTIVE account succeeds.
+    // Explicit routing to an unprobed ACTIVE account succeeds once the turn is affirmatively settled.
     let agent = spawn(&daemon, ids::ROLE_PROBE, Some(ids::POOL_CODEX_ATLAS)).await;
+    end_turn(&daemon, &agent).await.expect("settle first turn");
     let routed = daemon
         .submit(
             &owner(),
@@ -1789,4 +1793,1286 @@ async fn connect_account_keeps_unverified_health_until_probed_and_admits_consist
     assert!(probed.measured_at.is_some());
 
     shutdown(daemon);
+}
+
+// ---- D3 handoff synthesis: the packets, refs and restarts a committed route switch leaves behind.
+// Replay consumption (`replay_before`, the `fresh:` launch baseline) is L6b; these tests pin what L6a produces.
+
+mod handoff_synthesis {
+    use super::*;
+    use akort_daemon::handoff;
+    use akort_daemon::harness::pool::SessionKey;
+    use akort_daemon::harness::session_store::{
+        HandleState, LaunchMarker, SessionHandle, put_handle,
+    };
+    use akort_daemon::mcp::preamble::estimate_tokens;
+    use sha2::{Digest, Sha256};
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct Packet {
+        id: String,
+        from_generation: i64,
+        to_generation: i64,
+        covered_from: i64,
+        covered_to: i64,
+        artifact_ref: String,
+    }
+
+    fn ledger(daemon: &AkortDaemon) -> rusqlite::Connection {
+        rusqlite::Connection::open_with_flags(
+            daemon.database_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open ledger")
+    }
+
+    fn packets(daemon: &AkortDaemon, agent: &str, harness: &str, account: &str) -> Vec<Packet> {
+        let prefix = format!("hibernation:{agent}:{harness}:{harness}:{account}:");
+        let conn = ledger(daemon);
+        let mut stmt = conn
+            .prepare(
+                "SELECT packet_id, from_generation, to_generation, covered_from, covered_to, artifact_ref
+                 FROM handoff_packets WHERE substr(packet_id, 1, length(?1)) = ?1 ORDER BY to_generation, packet_id",
+            )
+            .expect("prepare");
+        stmt.query_map([prefix], |row| {
+            Ok(Packet {
+                id: row.get(0)?,
+                from_generation: row.get(1)?,
+                to_generation: row.get(2)?,
+                covered_from: row.get(3)?,
+                covered_to: row.get(4)?,
+                artifact_ref: row.get(5)?,
+            })
+        })
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+    }
+
+    fn packet_count(daemon: &AkortDaemon) -> i64 {
+        count(daemon, "SELECT COUNT(*) FROM handoff_packets")
+    }
+
+    fn restarts(daemon: &AkortDaemon, agent: &str) -> i64 {
+        count(
+            daemon,
+            &format!(
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'restart_agent' AND target_id = '{agent}'"
+            ),
+        )
+    }
+
+    fn checkpoint_of(
+        daemon: &AkortDaemon,
+        agent: &str,
+        harness: &str,
+        account: &str,
+    ) -> Option<String> {
+        ledger(daemon)
+            .query_row(
+                "SELECT checkpoint_ref FROM session_handles WHERE agent_id = ?1 AND harness_key = ?2 AND account_key = ?3",
+                [agent, harness, account],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten()
+    }
+
+    fn thread_of(daemon: &AkortDaemon, agent: &str) -> String {
+        daemon.read(|s| s.get::<v1::Agent>(agent).expect("agent").thread_id.clone())
+    }
+
+    fn newest_ordinal(daemon: &AkortDaemon, agent: &str) -> u64 {
+        let thread = thread_of(daemon, agent);
+        daemon.read(|s| {
+            s.tables
+                .transcript
+                .values()
+                .filter(|item| item.thread_id == thread)
+                .map(|item| item.ordinal)
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
+    fn handoff_notices(daemon: &AkortDaemon, agent: &str) -> Vec<v1::HandoffNotice> {
+        let thread = thread_of(daemon, agent);
+        daemon.read(|s| {
+            let mut items: Vec<_> = s
+                .tables
+                .transcript
+                .values()
+                .filter(|item| item.thread_id == thread)
+                .collect();
+            items.sort_by_key(|item| item.ordinal);
+            items
+                .into_iter()
+                .filter_map(|item| match &item.body {
+                    Some(v1::transcript_item::Body::Handoff(notice)) => Some(notice.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    fn markers(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
+        let thread = thread_of(daemon, agent);
+        daemon.read(|s| {
+            s.tables
+                .transcript
+                .values()
+                .filter(|item| item.thread_id == thread)
+                .filter_map(|item| match &item.body {
+                    Some(v1::transcript_item::Body::Marker(marker)) => Some(marker.label.clone()),
+                    _ => None,
+                })
+                .collect()
+        })
+    }
+
+    fn packet_text(daemon: &AkortDaemon, agent: &str, pin_generation: u64) -> Option<String> {
+        daemon.read(|s| {
+            let chunk = s.get::<v1::Chunk>(&format!(
+                "{}/0",
+                handoff::artifact_id(agent, pin_generation)
+            ))?;
+            String::from_utf8(chunk.data.clone()).ok()
+        })
+    }
+
+    async fn seed_transcript(daemon: &AkortDaemon, agent: &str, items: usize) {
+        let agent = agent.to_owned();
+        daemon
+            .host(move |tx| {
+                let thread = tx
+                    .get::<v1::Agent>(&agent)
+                    .expect("agent")
+                    .thread_id
+                    .clone();
+                let newest = tx
+                    .rows::<v1::TranscriptItem>()
+                    .values()
+                    .filter(|item| item.thread_id == thread)
+                    .map(|item| item.ordinal)
+                    .max()
+                    .unwrap_or(0);
+                for index in 0..items {
+                    let ordinal = newest + index as u64 + 1;
+                    let body = match index % 3 {
+                        0 => v1::transcript_item::Body::Text(v1::TextSegment {
+                            author_id: "owner".into(),
+                            text: format!("Owner instruction {index}: keep the migration reversible and note it in the plan."),
+                            continuation_ref: None,
+                            author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                            author_label: None,
+                        }),
+                        1 => v1::transcript_item::Body::Text(v1::TextSegment {
+                            author_id: agent.clone(),
+                            text: format!("Agent note {index}: edited the module and the unit tests still pass after the change."),
+                            continuation_ref: None,
+                            author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32),
+                            author_label: None,
+                        }),
+                        _ => v1::transcript_item::Body::Tool(v1::ToolSummary {
+                            tool_key: "shell".into(),
+                            summary: format!("ran cargo test number {index}"),
+                            outcome: None,
+                            detail_ref: None,
+                        }),
+                    };
+                    let id = tx.next_id("transcript");
+                    let item = v1::TranscriptItem {
+                        r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                        thread_id: thread.clone(),
+                        turn_id: "seed".into(),
+                        wave_id: String::new(),
+                        ordinal,
+                        occurred_at: Some(ts(tx.now)),
+                        body: Some(body),
+                    };
+                    tx.put(item);
+                }
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed transcript");
+    }
+
+    async fn seed_handle(
+        daemon: &AkortDaemon,
+        key: SessionKey,
+        state: HandleState,
+        external: Option<&str>,
+        last_delivered_ordinal: i64,
+    ) {
+        let external = external.map(str::to_owned);
+        daemon
+            .host(move |tx| {
+                let marker = match state {
+                    HandleState::Warm => LaunchMarker::Running,
+                    _ => LaunchMarker::Idle,
+                };
+                put_handle(
+                    tx,
+                    &SessionHandle {
+                        key,
+                        external_session_id: external,
+                        state,
+                        process_gen: 1,
+                        session_gen: 1,
+                        resume_attempt_id: None,
+                        launch_marker: marker,
+                        control_channel_uri: None,
+                        process_group_token: None,
+                        session_bind_token: None,
+                        last_delivered_ordinal,
+                        last_activity_ms: 0,
+                        checkpoint_ref: None,
+                    },
+                )
+                .expect("put handle");
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed handle");
+    }
+
+    fn key(agent: &str, harness: &str, account: &str) -> SessionKey {
+        SessionKey {
+            agent_id: agent.into(),
+            harness_key: harness.into(),
+            provider_key: harness.into(),
+            account_key: account.into(),
+        }
+    }
+
+    fn codex_route() -> v1::RouteTarget {
+        v1::RouteTarget {
+            environment_id: ids::ENV_LOCAL.into(),
+            harness_key: ids::HARNESS_CODEX.into(),
+            model_key: ids::MODEL_GPT5.into(),
+            pool_key: ids::POOL_CODEX_ATLAS.into(),
+            effort_key: None,
+            execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+        }
+    }
+
+    fn claude_route(model: &str) -> v1::RouteTarget {
+        v1::RouteTarget {
+            environment_id: ids::ENV_LOCAL.into(),
+            harness_key: ids::HARNESS_CLAUDE.into(),
+            model_key: model.into(),
+            pool_key: ids::POOL_CLAUDE.into(),
+            effort_key: None,
+            execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+        }
+    }
+
+    async fn switch(
+        daemon: &AkortDaemon,
+        agent: &str,
+        route: v1::RouteTarget,
+        account: &str,
+        policy: v1::ContextPolicy,
+        timing: v1::RouteApplyTiming,
+    ) -> v1::Receipt {
+        let generation = pin(daemon, agent).generation;
+        daemon
+            .submit(
+                &owner(),
+                v1::SetAgentRouteRequest {
+                    meta: meta(entity(agent), 0),
+                    agent_id: agent.into(),
+                    target_route: Some(route),
+                    context_policy: Some(policy as i32),
+                    apply_timing: Some(timing as i32),
+                    expected_generation: generation,
+                    target_account_key: Some(account.into()),
+                },
+            )
+            .await
+            .expect("set agent route")
+    }
+
+    async fn settled_agent(daemon: &AkortDaemon, items: usize) -> String {
+        install_probe_policy(daemon).await;
+        let agent = spawn(daemon, ids::ROLE_PROBE, None).await;
+        seed_transcript(daemon, &agent, items).await;
+        end_turn(daemon, &agent).await.expect("settle first turn");
+        agent
+    }
+
+    #[tokio::test]
+    async fn same_key_model_switch_relaunches_with_packet() {
+        let dir = TestDir::new("handoff-same-key");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 12).await;
+        let account = pin(&daemon, &agent).account_key;
+        let committed = newest_ordinal(&daemon, &agent) as i64;
+
+        let receipt = switch(
+            &daemon,
+            &agent,
+            claude_route("claude-sonnet"),
+            &account,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+        let next = pin(&daemon, &agent);
+        assert_eq!(
+            (next.generation, next.account_key.as_str()),
+            (2, account.as_str())
+        );
+
+        let rows = packets(&daemon, &agent, ids::HARNESS_CLAUDE, &account);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].to_generation, 2);
+        assert_eq!(rows[0].covered_to, committed);
+        assert_eq!(rows[0].artifact_ref, handoff::artifact_id(&agent, 2));
+        let text = packet_text(&daemon, &agent, 2).expect("compact packet chunk");
+        assert!(text.contains("claude/claude-sonnet"), "{text}");
+        assert_eq!(
+            restarts(&daemon, &agent),
+            1,
+            "the warm session must relaunch"
+        );
+        assert!(markers(&daemon, &agent).contains(&"restarted:compact".to_owned()));
+        // L4a: restart.rs must seed this Compact restart from `handoff::compact_seed(agent, pin_gen)`.
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn cross_harness_compact_packet_injected() {
+        let dir = TestDir::new("handoff-cross-harness");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 9).await;
+        let committed = newest_ordinal(&daemon, &agent) as i64;
+
+        let receipt = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+        )
+        .await;
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+
+        let rows = packets(&daemon, &agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (
+                rows[0].from_generation,
+                rows[0].to_generation,
+                rows[0].covered_from,
+                rows[0].covered_to
+            ),
+            (1, 2, 1, committed)
+        );
+        let text = packet_text(&daemon, &agent, 2).expect("compact packet chunk");
+        assert!(text.contains("Owner instruction"), "{text}");
+        assert!(text.contains("codex/gpt-5"), "{text}");
+        assert_eq!(
+            restarts(&daemon, &agent),
+            0,
+            "a new key launches fresh, no restart"
+        );
+        let notices = handoff_notices(&daemon, &agent);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            notices[0].artifact_ref.as_ref().map(|r| r.id.clone()),
+            Some(handoff::artifact_id(&agent, 2))
+        );
+        // L6b: `replay_before` must accept the `handoff:` artifact_ref and inject this packet before the next turn.
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn failback_delta_since_target_last_seen() {
+        let dir = TestDir::new("handoff-failback-delta");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 12).await;
+        let origin = pin(&daemon, &agent).account_key;
+        seed_handle(
+            &daemon,
+            key(&agent, ids::HARNESS_CLAUDE, &origin),
+            HandleState::Hibernated,
+            Some("ext-claude"),
+            8,
+        )
+        .await;
+        let away = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&away), v1::ReceiptPhase::Completed, "{away:?}");
+        seed_transcript(&daemon, &agent, 4).await;
+        let committed = newest_ordinal(&daemon, &agent) as i64;
+
+        let back = switch(
+            &daemon,
+            &agent,
+            claude_route(ids::MODEL_CLAUDE_OPUS),
+            &origin,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&back), v1::ReceiptPhase::Completed, "{back:?}");
+
+        let rows = packets(&daemon, &agent, ids::HARNESS_CLAUDE, &origin);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (
+                rows[0].to_generation,
+                rows[0].covered_from,
+                rows[0].covered_to
+            ),
+            (3, 9, committed),
+            "delta covers strictly the undelivered ordinals"
+        );
+        let text = packet_text(&daemon, &agent, 3).expect("delta chunk");
+        assert!(text.contains("#9..#"), "{text}");
+        assert!(text.contains("you already saw through #8"), "{text}");
+        assert!(
+            !text.contains("[#8 "),
+            "delivered ordinals stay out of the delta: {text}"
+        );
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn older_packet_ignored_at_failback() {
+        let dir = TestDir::new("handoff-older-packet");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 6).await;
+        let origin = pin(&daemon, &agent).account_key;
+        let mut older: Option<Vec<Packet>> = None;
+        for round in 0..2 {
+            let away = switch(
+                &daemon,
+                &agent,
+                codex_route(),
+                ids::ACCOUNT_CODEX_TEAM,
+                v1::ContextPolicy::Compact,
+                v1::RouteApplyTiming::Immediate,
+            )
+            .await;
+            assert_eq!(phase(&away), v1::ReceiptPhase::Completed, "{away:?}");
+            seed_transcript(&daemon, &agent, 3).await;
+            let back = switch(
+                &daemon,
+                &agent,
+                claude_route(ids::MODEL_CLAUDE_OPUS),
+                &origin,
+                v1::ContextPolicy::Compact,
+                v1::RouteApplyTiming::Immediate,
+            )
+            .await;
+            assert_eq!(phase(&back), v1::ReceiptPhase::Completed, "{back:?}");
+            let rows = packets(&daemon, &agent, ids::HARNESS_CLAUDE, &origin);
+            assert_eq!(rows.len(), round + 1, "{rows:?}");
+            if let Some(before) = &older {
+                assert_eq!(
+                    &rows[..1],
+                    &before[..1],
+                    "an earlier packet is never rewritten"
+                );
+            }
+            older = Some(rows);
+        }
+        let rows = older.expect("rows");
+        assert!(rows[1].to_generation > rows[0].to_generation);
+        assert!(rows[1].covered_to > rows[0].covered_to);
+        let newest: String = ledger(&daemon)
+            .query_row(
+                "SELECT packet_id FROM handoff_packets WHERE substr(packet_id, 1, length(?1)) = ?1
+                 AND to_generation <= ?2 AND covered_to > 0 ORDER BY to_generation DESC LIMIT 1",
+                rusqlite::params![
+                    format!("hibernation:{agent}:claude:claude:{origin}:"),
+                    pin(&daemon, &agent).generation as i64
+                ],
+                |row| row.get(0),
+            )
+            .expect("newest packet");
+        assert_eq!(
+            newest, rows[1].id,
+            "failback selects the newest generation, not the older packet"
+        );
+        // L6b: `replay_honors_packet_bounds` proves the consumer ignores `rows[0]`.
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn immediate_unsafe_rejected_ownership_uncertain() {
+        let dir = TestDir::new("handoff-immediate-unsafe");
+        let daemon = open_seeded(&dir, clock());
+        install_probe_policy(&daemon).await;
+        let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        let account = pin(&daemon, &agent).account_key;
+        seed_transcript(&daemon, &agent, 6).await;
+
+        // Mid-turn, a model switch on the same key would need a restart: rejected, never queued.
+        let mid_turn = switch(
+            &daemon,
+            &agent,
+            claude_route("claude-sonnet"),
+            &account,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_rejected(&mid_turn, v1::IssueCode::OwnershipUncertain);
+
+        // An open reconnect overlay is unreconciled ownership for every IMMEDIATE switch.
+        report(
+            &daemon,
+            &agent,
+            error(ErrorClass::TransientNetwork, None, None),
+        )
+        .await;
+        let overlay = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_rejected(&overlay, v1::IssueCode::OwnershipUncertain);
+
+        assert_eq!(pin(&daemon, &agent).generation, 1);
+        assert_eq!(packet_count(&daemon), 0);
+        assert_eq!(restarts(&daemon, &agent), 0);
+        assert!(packet_text(&daemon, &agent, 2).is_none());
+        assert!(
+            daemon.read(|s| s
+                .internal
+                .agents
+                .get(&agent)
+                .expect("meta")
+                .pending_route
+                .is_none()),
+            "an IMMEDIATE rejection is never queued"
+        );
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn next_turn_deferred_commit_writes_packet() {
+        let dir = TestDir::new("handoff-next-turn");
+        let daemon = open_seeded(&dir, clock());
+        install_probe_policy(&daemon).await;
+        let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        seed_transcript(&daemon, &agent, 7).await;
+
+        let queued = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+        )
+        .await;
+        assert_eq!(phase(&queued), v1::ReceiptPhase::Accepted, "{queued:?}");
+        assert_eq!(pin(&daemon, &agent).generation, 1);
+        assert_eq!(
+            packet_count(&daemon),
+            0,
+            "nothing is written before the commit"
+        );
+        assert!(packet_text(&daemon, &agent, 2).is_none());
+
+        seed_transcript(&daemon, &agent, 2).await;
+        let committed = newest_ordinal(&daemon, &agent) as i64;
+        let switched = end_turn(&daemon, &agent)
+            .await
+            .expect("turn boundary")
+            .expect("applied pending route");
+        assert_eq!(switched.generation, 2);
+
+        let rows = packets(&daemon, &agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].to_generation, rows[0].covered_to), (2, committed));
+        assert!(packet_text(&daemon, &agent, 2).is_some());
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn fresh_watermark_survives_relaunch() {
+        let dir = TestDir::new("handoff-fresh-watermark");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 10).await;
+        let committed = newest_ordinal(&daemon, &agent) as i64;
+
+        let receipt = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Fresh,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+
+        assert_eq!(packet_count(&daemon), 0, "Fresh writes no packet");
+        assert!(packet_text(&daemon, &agent, 2).is_none());
+        let checkpoint =
+            checkpoint_of(&daemon, &agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM)
+                .expect("fresh watermark on the target row");
+        assert_eq!(checkpoint, format!("fresh:{committed}"));
+        assert_eq!(handoff::fresh_watermark(&checkpoint), Some(committed));
+        assert_eq!(
+            restarts(&daemon, &agent),
+            0,
+            "a closed target has no native session to retire"
+        );
+        // L6b: `launch_columns_for` seeds `last_delivered_ordinal` from this ref and `reserve_fresh` keeps it through retries.
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn packet_immutable_and_linked() {
+        let dir = TestDir::new("handoff-immutable");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 8).await;
+        let thread = thread_of(&daemon, &agent);
+        let origin = pin(&daemon, &agent).account_key;
+        let away = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&away), v1::ReceiptPhase::Completed, "{away:?}");
+
+        let artifact_id = handoff::artifact_id(&agent, 2);
+        let (artifact, chunk) = daemon.read(|s| {
+            (
+                s.get::<v1::Artifact>(&artifact_id)
+                    .cloned()
+                    .expect("artifact"),
+                s.get::<v1::Chunk>(&format!("{artifact_id}/0"))
+                    .cloned()
+                    .expect("chunk"),
+            )
+        });
+        assert_eq!(artifact.r#ref.as_ref().map(|r| r.revision), Some(1));
+        assert_eq!(artifact.digest, chunk.digest);
+        assert_eq!(artifact.digest, hex::encode(Sha256::digest(&chunk.data)));
+        assert_eq!(artifact.size_bytes, chunk.data.len() as u64);
+        assert_eq!(artifact.author_id, agent);
+        let row = packets(&daemon, &agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM);
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].artifact_ref, artifact_id);
+        let notice = handoff_notices(&daemon, &agent).remove(0);
+        assert_eq!(notice.artifact_ref, artifact.r#ref);
+
+        // Later switches (Keep writes a `transcript:` packet, Fresh none) leave the earlier packet byte-identical.
+        let keep = switch(
+            &daemon,
+            &agent,
+            claude_route(ids::MODEL_CLAUDE_OPUS),
+            &origin,
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&keep), v1::ReceiptPhase::Completed, "{keep:?}");
+        let kept = packets(&daemon, &agent, ids::HARNESS_CLAUDE, &origin);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].artifact_ref, format!("transcript:{thread}"));
+        assert_eq!(handoff_notices(&daemon, &agent)[1].artifact_ref, None);
+        let fresh = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_NORTH,
+            v1::ContextPolicy::Fresh,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&fresh), v1::ReceiptPhase::Completed, "{fresh:?}");
+        let after = daemon.read(|s| {
+            (
+                s.get::<v1::Artifact>(&artifact_id).cloned(),
+                s.get::<v1::Chunk>(&format!("{artifact_id}/0")).cloned(),
+            )
+        });
+        assert_eq!(after, (Some(artifact), Some(chunk)));
+        assert_eq!(
+            packets(&daemon, &agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM),
+            row
+        );
+
+        // The production commit refuses to rewrite a packet for a pin generation it already holds.
+        let rewrite = daemon
+            .host(move |tx| {
+                let from = tx.get::<v1::Pin>(&agent).cloned().expect("pin");
+                let mut to = from.clone();
+                to.generation = 2;
+                to.account_key = ids::ACCOUNT_CODEX_TEAM.into();
+                to.route = Some(codex_route());
+                let again = handoff::commit(tx, Some(&from), &to, v1::ContextPolicy::Compact);
+                Ok(again.err().map(|rejection| rejection.issue().code))
+            })
+            .await
+            .expect("host")
+            .expect("closure");
+        assert_eq!(rewrite, Some(Some(v1::IssueCode::RevisionConflict as i32)));
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn budget_10k_items_le_1500_tokens() {
+        let dir = TestDir::new("handoff-budget");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 10_000).await;
+
+        let receipt = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+
+        let text = packet_text(&daemon, &agent, 2).expect("compact packet");
+        assert!(
+            estimate_tokens(&text) <= handoff::HANDOFF_BUDGET_TOKENS,
+            "{} tokens",
+            estimate_tokens(&text)
+        );
+        assert!(
+            estimate_tokens(&text) > 200,
+            "the budget is used, not skipped: {text}"
+        );
+        assert!(
+            text.contains("Owner instruction"),
+            "instructions survive compaction"
+        );
+        assert!(text.contains("[#"), "{text}");
+        let artifact = daemon
+            .read(|s| {
+                s.get::<v1::Artifact>(&handoff::artifact_id(&agent, 2))
+                    .cloned()
+            })
+            .expect("artifact");
+        assert_eq!(artifact.size_bytes, text.len() as u64);
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn fresh_on_warm_target_retires_before_delivery() {
+        let dir = TestDir::new("handoff-fresh-warm");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 10).await;
+        seed_handle(
+            &daemon,
+            key(&agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM),
+            HandleState::Warm,
+            Some("ext-codex-warm"),
+            4,
+        )
+        .await;
+        let committed = newest_ordinal(&daemon, &agent) as i64;
+
+        let receipt = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Fresh,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+
+        assert_eq!(pin(&daemon, &agent).generation, 2);
+        assert_eq!(
+            restarts(&daemon, &agent),
+            1,
+            "the reused warm session is retired by RestartAgent(Fresh)"
+        );
+        assert!(markers(&daemon, &agent).contains(&"restarted:fresh".to_owned()));
+        assert_eq!(
+            checkpoint_of(&daemon, &agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM),
+            Some(format!("fresh:{committed}"))
+        );
+        assert_eq!(packet_count(&daemon), 0);
+        // L4b/L6b: retire must keep the `fresh:` ref (it writes `retire:<intent>`), and launch seeds the baseline from it.
+        shutdown(daemon);
+    }
+
+    fn pending_route(daemon: &AkortDaemon, agent: &str) -> bool {
+        daemon.read(|s| s.internal.agents[agent].pending_route.is_some())
+    }
+
+    fn agent_state(daemon: &AkortDaemon, agent: &str) -> Option<i32> {
+        daemon.read(|s| s.get::<v1::Agent>(agent).unwrap().state)
+    }
+
+    async fn finish_restarts(daemon: &AkortDaemon, agent: &str) {
+        let agent = agent.to_owned();
+        daemon
+            .host(move |tx| {
+                tx.sql
+                    .execute(
+                        "UPDATE outbox SET state = 'done' WHERE kind = 'restart_agent' AND target_id = ?1",
+                        [agent.as_str()],
+                    )
+                    .expect("finish restart rows");
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("finish restarts");
+    }
+
+    #[tokio::test]
+    async fn immediate_cold_cross_family_switch_rejected_while_turn_open() {
+        let dir = TestDir::new("handoff-immediate-open-turn");
+        let daemon = open_seeded(&dir, clock());
+        install_probe_policy(&daemon).await;
+        let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        seed_transcript(&daemon, &agent, 2).await;
+        let account = pin(&daemon, &agent).account_key;
+        let queued = switch(
+            &daemon,
+            &agent,
+            claude_route("claude-sonnet"),
+            &account,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+        )
+        .await;
+        assert_eq!(phase(&queued), v1::ReceiptPhase::Accepted);
+        let receipt = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_rejected(&receipt, v1::IssueCode::OwnershipUncertain);
+        assert_eq!(pin(&daemon, &agent).generation, 1, "the pin never moves");
+        assert!(
+            pending_route(&daemon, &agent),
+            "the queued request survives"
+        );
+        assert_eq!(packet_count(&daemon), 0);
+        assert_eq!(restarts(&daemon, &agent), 0);
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn compact_header_stays_within_budget_for_long_model_key() {
+        let dir = TestDir::new("handoff-long-model-key");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 5).await;
+        let route = v1::RouteTarget {
+            model_key: "model-".repeat(2000),
+            ..codex_route()
+        };
+        let receipt = switch(
+            &daemon,
+            &agent,
+            route,
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&receipt), v1::ReceiptPhase::Completed, "{receipt:?}");
+        let text = packet_text(&daemon, &agent, 2).expect("route packet");
+        let tokens = estimate_tokens(&text);
+        assert!(tokens <= handoff::HANDOFF_BUDGET_TOKENS, "{tokens} tokens");
+        assert!(text.contains("[#1 "), "excerpts still fit: {text}");
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn deferred_model_switch_restart_fences_later_routing() {
+        let dir = TestDir::new("handoff-deferred-restart-fence");
+        let daemon = open_seeded(&dir, clock());
+        install_probe_policy(&daemon).await;
+        let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        seed_transcript(&daemon, &agent, 2).await;
+        let account = pin(&daemon, &agent).account_key;
+        let queued = switch(
+            &daemon,
+            &agent,
+            claude_route("claude-sonnet"),
+            &account,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+        )
+        .await;
+        assert_eq!(phase(&queued), v1::ReceiptPhase::Accepted);
+        let (turn, pin_generation) = daemon.active_turn(&agent).expect("active turn");
+        let turn_generation = daemon
+            .active_turn_generation(&agent)
+            .expect("turn generation");
+        let switched = daemon
+            .settle_turn(&agent, &turn, turn_generation, pin_generation)
+            .await
+            .expect("settlement")
+            .expect("applied pending switch");
+        assert_eq!(switched.generation, pin_generation + 1);
+        assert_eq!(restarts(&daemon, &agent), 1);
+        assert_eq!(
+            agent_state(&daemon, &agent),
+            Some(v1::AgentState::Running as i32),
+            "the restart's turn is open"
+        );
+
+        let followup = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+        )
+        .await;
+        assert_eq!(phase(&followup), v1::ReceiptPhase::Accepted, "{followup:?}");
+        let immediate = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            ids::ACCOUNT_CODEX_TEAM,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_rejected(&immediate, v1::IssueCode::OwnershipUncertain);
+        assert_eq!(pin(&daemon, &agent).generation, switched.generation);
+
+        end_turn(&daemon, &agent)
+            .await
+            .expect("restart turn settles");
+        assert_eq!(
+            pin(&daemon, &agent).generation,
+            switched.generation,
+            "no pin advance while the restart is open"
+        );
+        assert!(pending_route(&daemon, &agent));
+
+        finish_restarts(&daemon, &agent).await;
+        let (turn, pin_generation) = daemon.active_turn(&agent).expect("active turn");
+        let turn_generation = daemon
+            .active_turn_generation(&agent)
+            .expect("turn generation");
+        let next = daemon
+            .settle_turn(&agent, &turn, turn_generation, pin_generation)
+            .await
+            .expect("settlement")
+            .expect("pending switch commits on the current turn fence");
+        assert_eq!(next.generation, switched.generation + 1);
+        assert_eq!(next.account_key, ids::ACCOUNT_CODEX_TEAM);
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn restart_enqueued_before_old_terminal_keeps_agent_running() {
+        let dir = TestDir::new("handoff-late-restart-running");
+        let daemon = open_seeded(&dir, clock());
+        let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        seed_transcript(&daemon, &agent, 2).await;
+        let (old_turn, pin_generation) = daemon.active_turn(&agent).expect("active turn");
+        let old_generation = daemon
+            .active_turn_generation(&agent)
+            .expect("turn generation");
+        let restarted = daemon
+            .submit(
+                &owner(),
+                v1::RestartAgentRequest {
+                    meta: meta(entity(&agent), 0),
+                    context_policy: Some(v1::ContextPolicy::Keep as i32),
+                },
+            )
+            .await
+            .expect("restart");
+        assert_eq!(
+            phase(&restarted),
+            v1::ReceiptPhase::Accepted,
+            "{restarted:?}"
+        );
+        assert!(
+            daemon
+                .settle_turn(&agent, &old_turn, old_generation, pin_generation)
+                .await
+                .is_err(),
+            "the old terminal is stale"
+        );
+        assert_eq!(
+            agent_state(&daemon, &agent),
+            Some(v1::AgentState::Running as i32)
+        );
+        end_turn(&daemon, &agent)
+            .await
+            .expect("restart turn settles");
+        let (turn, pin_generation) = daemon.active_turn(&agent).expect("active turn");
+        let turn_generation = daemon
+            .active_turn_generation(&agent)
+            .expect("turn generation");
+        let _ = daemon
+            .settle_turn(&agent, &turn, turn_generation, pin_generation)
+            .await;
+        assert_eq!(
+            agent_state(&daemon, &agent),
+            Some(v1::AgentState::Waiting as i32)
+        );
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn fresh_repin_after_stop_discards_reused_warm_target() {
+        let dir = TestDir::new("handoff-fresh-after-stop");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 10).await;
+        let target_key = key(&agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM);
+        seed_handle(
+            &daemon,
+            target_key,
+            HandleState::Warm,
+            Some("prior-codex"),
+            4,
+        )
+        .await;
+        let stopped = daemon
+            .submit(
+                &owner(),
+                v1::StopAgentRequest {
+                    meta: meta(entity(&agent), 0),
+                    turn_id: String::new(),
+                },
+            )
+            .await
+            .expect("stop");
+        assert_eq!(phase(&stopped), v1::ReceiptPhase::Completed);
+        assert!(daemon.read(|s| !s.tables.pins.contains_key(&agent)));
+        let committed = newest_ordinal(&daemon, &agent);
+        let fresh = daemon
+            .submit(
+                &owner(),
+                v1::SetAgentRouteRequest {
+                    meta: meta(entity(&agent), 0),
+                    agent_id: agent.clone(),
+                    target_route: Some(codex_route()),
+                    target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+                    expected_generation: 0,
+                    context_policy: Some(v1::ContextPolicy::Fresh as i32),
+                    apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                },
+            )
+            .await
+            .expect("re-pin");
+        assert_eq!(phase(&fresh), v1::ReceiptPhase::Completed, "{fresh:?}");
+        assert_eq!(
+            checkpoint_of(&daemon, &agent, ids::HARNESS_CODEX, ids::ACCOUNT_CODEX_TEAM),
+            Some(format!("fresh:{committed}"))
+        );
+        assert_eq!(
+            restarts(&daemon, &agent),
+            1,
+            "the reused warm session is retired"
+        );
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn immediate_effort_only_change_rejected_while_turn_open() {
+        let dir = TestDir::new("handoff-immediate-effort");
+        let daemon = open_seeded(&dir, clock());
+        install_probe_policy(&daemon).await;
+        let agent = spawn(&daemon, ids::ROLE_PROBE, None).await;
+        let before = pin(&daemon, &agent);
+        let mut route = before.route.clone().expect("route");
+        route.effort_key = Some("high".into());
+        let receipt = switch(
+            &daemon,
+            &agent,
+            route.clone(),
+            &before.account_key,
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_rejected(&receipt, v1::IssueCode::OwnershipUncertain);
+        assert_eq!(pin(&daemon, &agent), before, "the pin never moves");
+
+        end_turn(&daemon, &agent).await.expect("settle first turn");
+        let settled = switch(
+            &daemon,
+            &agent,
+            route,
+            &before.account_key,
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&settled), v1::ReceiptPhase::Completed, "{settled:?}");
+        assert_eq!(pin(&daemon, &agent).generation, before.generation + 1);
+        assert_eq!(packet_count(&daemon), 0, "packets follow the triple only");
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn fresh_same_route_repin_after_stop_retires_native_target() {
+        let dir = TestDir::new("handoff-fresh-same-route-after-stop");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 10).await;
+        let target = codex_route();
+        let account = ids::ACCOUNT_CODEX_TEAM;
+        let moved = switch(
+            &daemon,
+            &agent,
+            target.clone(),
+            account,
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&moved), v1::ReceiptPhase::Completed, "{moved:?}");
+        seed_handle(
+            &daemon,
+            key(&agent, ids::HARNESS_CODEX, account),
+            HandleState::Warm,
+            Some("warm-codex"),
+            4,
+        )
+        .await;
+        let stopped = daemon
+            .submit(
+                &owner(),
+                v1::StopAgentRequest {
+                    meta: meta(entity(&agent), 0),
+                    turn_id: String::new(),
+                },
+            )
+            .await
+            .expect("stop");
+        assert_eq!(phase(&stopped), v1::ReceiptPhase::Completed);
+        assert!(daemon.read(|s| !s.tables.pins.contains_key(&agent)));
+        let committed = newest_ordinal(&daemon, &agent);
+        let fresh = daemon
+            .submit(
+                &owner(),
+                v1::SetAgentRouteRequest {
+                    meta: meta(entity(&agent), 0),
+                    agent_id: agent.clone(),
+                    target_route: Some(target),
+                    target_account_key: Some(account.into()),
+                    expected_generation: 0,
+                    context_policy: Some(v1::ContextPolicy::Fresh as i32),
+                    apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                },
+            )
+            .await
+            .expect("re-pin");
+        assert_eq!(phase(&fresh), v1::ReceiptPhase::Completed, "{fresh:?}");
+        assert_eq!(
+            checkpoint_of(&daemon, &agent, ids::HARNESS_CODEX, account),
+            Some(format!("fresh:{committed}"))
+        );
+        assert_eq!(
+            restarts(&daemon, &agent),
+            1,
+            "the reused warm session is retired"
+        );
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn fresh_same_route_repin_after_stop_watermarks_closed_target() {
+        let dir = TestDir::new("handoff-fresh-same-route-closed");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 6).await;
+        let account = ids::ACCOUNT_CODEX_TEAM;
+        let moved = switch(
+            &daemon,
+            &agent,
+            codex_route(),
+            account,
+            v1::ContextPolicy::Keep,
+            v1::RouteApplyTiming::Immediate,
+        )
+        .await;
+        assert_eq!(phase(&moved), v1::ReceiptPhase::Completed, "{moved:?}");
+        seed_handle(
+            &daemon,
+            key(&agent, ids::HARNESS_CODEX, account),
+            HandleState::Closed,
+            None,
+            4,
+        )
+        .await;
+        let stopped = daemon
+            .submit(
+                &owner(),
+                v1::StopAgentRequest {
+                    meta: meta(entity(&agent), 0),
+                    turn_id: String::new(),
+                },
+            )
+            .await
+            .expect("stop");
+        assert_eq!(phase(&stopped), v1::ReceiptPhase::Completed);
+        let committed = newest_ordinal(&daemon, &agent);
+        let fresh = daemon
+            .submit(
+                &owner(),
+                v1::SetAgentRouteRequest {
+                    meta: meta(entity(&agent), 0),
+                    agent_id: agent.clone(),
+                    target_route: Some(codex_route()),
+                    target_account_key: Some(account.into()),
+                    expected_generation: 0,
+                    context_policy: Some(v1::ContextPolicy::Fresh as i32),
+                    apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                },
+            )
+            .await
+            .expect("re-pin");
+        assert_eq!(phase(&fresh), v1::ReceiptPhase::Completed, "{fresh:?}");
+        assert_eq!(
+            checkpoint_of(&daemon, &agent, ids::HARNESS_CODEX, account),
+            Some(format!("fresh:{committed}"))
+        );
+        assert_eq!(restarts(&daemon, &agent), 0, "nothing native to retire");
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn first_pin_after_spawn_writes_no_handoff() {
+        let dir = TestDir::new("handoff-first-pin");
+        let daemon = open_seeded(&dir, clock());
+        let agent = settled_agent(&daemon, 3).await;
+        assert_eq!(packet_count(&daemon), 0);
+        assert_eq!(restarts(&daemon, &agent), 0);
+        shutdown(daemon);
+    }
 }

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use akort_daemon::fixture::ids;
+use akort_daemon::handoff;
 use akort_daemon::harness::hibernation::{
     Hibernator, OpenGate, RetireOutcome, RetirePlan, WakeOutcome,
 };
@@ -375,6 +376,58 @@ impl Rig {
             .expect("rotate")
     }
 
+    async fn chunk_text(&self, artifact_id: &str) -> Option<String> {
+        let id = format!("{artifact_id}/0");
+        store::write(&self.daemon, move |tx| {
+            Ok(tx
+                .get::<v1::Chunk>(&id)
+                .map(|chunk| String::from_utf8(chunk.data.clone()).expect("utf8 chunk")))
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn handoff_packet_rows(&self) -> i64 {
+        store::write(&self.daemon, |tx| {
+            Ok(tx
+                .sql
+                .query_row("SELECT COUNT(*) FROM handoff_packets", [], |row| row.get(0))
+                .unwrap())
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Appends one owner message after the newest transcript item of the agent's thread.
+    async fn say(&self, text: &'static str) {
+        store::write(&self.daemon, move |tx| {
+            let next = tx
+                .rows::<v1::TranscriptItem>()
+                .values()
+                .filter(|item| item.thread_id == THREAD)
+                .map(|item| item.ordinal)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let id = format!("transcript-say-{next}");
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                thread_id: THREAD.into(),
+                turn_id: format!("turn-say-{next}"),
+                ordinal: next,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    text: text.into(),
+                    author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     async fn drain(&self) -> akort_daemon::mission::AgentOutboxReport {
         self.daemon
             .drain_agent_outbox(&self.runner)
@@ -566,14 +619,104 @@ async fn owner_compact_seeds_packet() {
     let seed = rig.seeded().await;
     let replay = seed.replay.expect("compact seeds a packet");
     assert!(replay.messages.is_empty(), "no transcript replay");
-    assert!(
-        replay
-            .summary
-            .as_deref()
-            .is_some_and(|s| s.contains("scope_manage")),
-        "{replay:?}"
-    );
+    let artifact = handoff::owner_artifact_id(AGENT, 1, &rig.restarts().await[0].0);
+    assert_eq!(replay.packet_id, artifact);
+    let chunk = rig.chunk_text(&artifact).await.expect("owner packet chunk");
+    assert_eq!(replay.summary.as_deref(), Some(chunk.as_str()));
+    assert!(chunk.contains("[#1 owner] build the parser"), "{chunk}");
+    assert!(!chunk.contains("scope_manage"), "{chunk}");
+    assert_eq!(rig.handoff_packet_rows().await, 0, "no route replay row");
     assert!(seed.text.contains("from the seed above"), "{}", seed.text);
+}
+
+#[tokio::test]
+async fn second_owner_compact_same_pin_gen_covers_new_turns() {
+    let rig = rig("restart-compact-twice").await;
+    let ledger = Arc::new(TurnLedger::manual(rig.daemon.clone()));
+    let registry = AdapterRegistry::empty().with(rig.adapter.clone());
+    let runner = PoolRunner::new(
+        rig.daemon.clone(),
+        &registry,
+        rig.hibernator.clone(),
+        ledger.clone(),
+    );
+    rig.owner_restart(v1::ContextPolicy::Compact).await;
+    let report = rig.daemon.drain_agent_outbox(&runner).await.expect("drain");
+    assert_eq!(report.settled, 1);
+    let first_seed = rig.active().expect("the first seed's turn is open");
+    terminal(&ledger, &first_seed).await;
+    rig.say("now write the lexer").await;
+    rig.owner_restart(v1::ContextPolicy::Compact).await;
+    let report = rig.daemon.drain_agent_outbox(&runner).await.expect("drain");
+    assert_eq!(report.settled, 1);
+
+    let seeds = rig.adapter.fake.delivered_turns();
+    assert_eq!(seeds.len(), 2, "{seeds:?}");
+    let rows = rig.restarts().await;
+    let (first, second) = (
+        handoff::owner_artifact_id(AGENT, 1, &rows[0].0),
+        handoff::owner_artifact_id(AGENT, 1, &rows[1].0),
+    );
+    assert_ne!(first, second);
+    let summary = |turn: &TurnRequest| turn.replay.as_ref().and_then(|r| r.summary.clone());
+    let first_chunk = rig.chunk_text(&first).await.expect("first packet");
+    let second_chunk = rig.chunk_text(&second).await.expect("second packet");
+    assert_eq!(summary(&seeds[0]), Some(first_chunk.clone()));
+    assert_eq!(summary(&seeds[1]), Some(second_chunk.clone()));
+    assert!(
+        !first_chunk.contains("now write the lexer"),
+        "{first_chunk}"
+    );
+    assert!(
+        second_chunk.contains("now write the lexer"),
+        "{second_chunk}"
+    );
+}
+
+#[tokio::test]
+async fn route_switch_compact_restart_seeds_handoff_chunk() {
+    let rig = rig("restart-route-switch").await;
+    rig.daemon
+        .host(|tx| {
+            let from = tx.get::<v1::Pin>(AGENT).cloned().expect("pin");
+            let to = v1::Pin {
+                r#ref: Some(tx.make_ref("pins", AGENT, 2)),
+                route: Some(v1::RouteTarget {
+                    harness_key: "claude".into(),
+                    model_key: "sonnet".into(),
+                    ..Default::default()
+                }),
+                generation: 2,
+                ..from.clone()
+            };
+            tx.put(to.clone());
+            handoff::commit(tx, Some(&from), &to, v1::ContextPolicy::Compact)?;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("route switch commit");
+
+    assert_eq!(rig.drain().await.settled, 1);
+
+    let seed = rig.seeded().await;
+    let replay = seed.replay.expect("compact seeds the route packet");
+    let artifact = handoff::artifact_id(AGENT, 2);
+    assert_eq!(replay.packet_id, artifact);
+    let chunk = rig.chunk_text(&artifact).await.expect("route packet chunk");
+    assert_eq!(replay.summary.as_deref(), Some(chunk.as_str()));
+    assert!(
+        chunk.contains("Handoff to claude/sonnet at pin generation 2"),
+        "{chunk}"
+    );
+    assert!(chunk.contains("[#1 owner] build the parser"), "{chunk}");
+    let rows = rig.restarts().await;
+    assert!(
+        rig.chunk_text(&handoff::owner_artifact_id(AGENT, 2, &rows[0].0))
+            .await
+            .is_none(),
+        "the route packet was read, none synthesized"
+    );
 }
 
 #[tokio::test]
@@ -1811,5 +1954,136 @@ async fn boot_holds_a_relaunch_that_committed_spawning() {
     assert_eq!(
         (session.state, session.session_gen),
         (HandleState::RecoveryHold, 2)
+    );
+}
+
+async fn switch_model_to_sonnet(rig: &Rig) {
+    rig.daemon
+        .host(|tx| {
+            let from = tx.get::<v1::Pin>(AGENT).cloned().expect("pin");
+            let mut route = from.route.clone().expect("route");
+            route.model_key = "sonnet".into();
+            let to = v1::Pin {
+                r#ref: Some(tx.make_ref("pins", AGENT, 2)),
+                route: Some(route),
+                generation: 2,
+                ..from.clone()
+            };
+            tx.put(to.clone());
+            handoff::commit(tx, Some(&from), &to, v1::ContextPolicy::Compact)?;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("route switch commit");
+}
+
+async fn record_delivered_through(rig: &Rig, ordinal: i64) {
+    store::write(&rig.daemon, move |tx| {
+        store::commit_turn_accepted(tx, &key(), 1, ordinal).map(drop)
+    })
+    .await
+    .expect("record provider acceptance");
+}
+
+#[tokio::test]
+async fn model_switch_restart_seeds_complete_history_not_a_delta() {
+    let rig = rig("restart-model-switch-complete").await;
+    record_delivered_through(&rig, 2).await;
+    rig.say("now write the lexer").await;
+    switch_model_to_sonnet(&rig).await;
+    assert_eq!(rig.drain().await.settled, 1);
+    let replay = rig.seeded().await.replay.expect("compact replay");
+    assert_eq!(replay.packet_id, handoff::artifact_id(AGENT, 2));
+    let summary = replay.summary.expect("compact seed");
+    assert!(summary.contains("build the parser"), "{summary}");
+    assert!(summary.contains("now write the lexer"), "{summary}");
+    assert!(!summary.contains("delta"), "{summary}");
+}
+
+#[tokio::test]
+async fn model_switch_with_nothing_new_seeds_the_route_packet_never_an_owner_one() {
+    let rig = rig("restart-model-switch-no-new").await;
+    record_delivered_through(&rig, 2).await;
+    switch_model_to_sonnet(&rig).await;
+    let rows = rig.restarts().await;
+    assert!(
+        matches!(
+            rows[0].2.seed,
+            Some(handoff::RestartSeed::RouteSwitch {
+                pin_generation: 2,
+                ..
+            })
+        ),
+        "{:?}",
+        rows[0].2.seed
+    );
+    assert_eq!(rig.drain().await.settled, 1);
+    let replay = rig.seeded().await.replay.expect("route seed");
+    assert_eq!(replay.packet_id, handoff::artifact_id(AGENT, 2));
+    assert!(
+        rig.chunk_text(&handoff::owner_artifact_id(AGENT, 2, &rows[0].0))
+            .await
+            .is_none(),
+        "no owner seed is synthesized for a route restart"
+    );
+}
+
+#[tokio::test]
+async fn route_restart_with_missing_seed_chunk_holds_without_delivery() {
+    let rig = rig("restart-route-chunk-missing").await;
+    switch_model_to_sonnet(&rig).await;
+    store::write(&rig.daemon, |tx| {
+        tx.remove::<v1::Chunk>(&format!("{}/0", handoff::artifact_id(AGENT, 2)));
+        Ok(())
+    })
+    .await
+    .expect("drop the route chunk");
+    let first = rig.drain().await;
+    let second = rig.drain().await;
+    assert!(rig.adapter.fake.delivered_turns().is_empty());
+    assert_eq!(
+        rig.session().await.state,
+        HandleState::RecoveryHold,
+        "{first:?}/{second:?}"
+    );
+    let rows = rig.restarts().await;
+    assert_eq!(rows.len(), 1, "held, never retried: {rows:?}");
+}
+
+#[tokio::test]
+async fn owner_compact_without_history_holds_the_session() {
+    let rig = rig("restart-owner-compact-empty").await;
+    store::write(&rig.daemon, |tx| {
+        for ordinal in 0..2 {
+            tx.remove::<v1::TranscriptItem>(&format!("transcript-rs-{ordinal}"));
+        }
+        Ok(())
+    })
+    .await
+    .expect("empty thread history");
+    rig.owner_restart(v1::ContextPolicy::Compact).await;
+    let first = rig.drain().await;
+    let second = rig.drain().await;
+    assert!(rig.adapter.fake.delivered_turns().is_empty());
+    assert_eq!(
+        rig.session().await.state,
+        HandleState::RecoveryHold,
+        "{first:?}/{second:?}"
+    );
+    assert_eq!(rig.agent().0, Some(v1::AgentState::Running));
+}
+
+#[tokio::test]
+async fn owner_compact_seed_identity_is_fixed_at_enqueue() {
+    let rig = rig("restart-owner-seed-identity").await;
+    rig.owner_restart(v1::ContextPolicy::Compact).await;
+    let rows = rig.restarts().await;
+    assert_eq!(
+        rows[0].2.seed,
+        Some(handoff::RestartSeed::Owner {
+            pin_generation: 1,
+            artifact_id: handoff::owner_artifact_id(AGENT, 1, &rows[0].0),
+        })
     );
 }

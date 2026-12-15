@@ -2077,7 +2077,11 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
                     device_id: DEVICE_B.into(),
                 }),
                 agent_id: agent_b.clone(),
-                target_route: Some(codex_route.clone()),
+                // B already runs on `codex_route`, where an identical target is a Completed no-op; change effort so B defers a real switch.
+                target_route: Some(v1::RouteTarget {
+                    effort_key: Some("high".into()),
+                    ..codex_route.clone()
+                }),
                 context_policy: Some(v1::ContextPolicy::Compact as i32),
                 apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
                 expected_generation: gen_b,
@@ -2136,7 +2140,11 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
                     device_id: DEVICE_A.into(),
                 }),
                 agent_id: agent_a.clone(),
-                target_route: Some(codex_route.clone()),
+                // A now runs on `codex_route`; an effort change keeps this a real switch that can be superseded.
+                target_route: Some(v1::RouteTarget {
+                    effort_key: Some("high".into()),
+                    ..codex_route.clone()
+                }),
                 context_policy: Some(v1::ContextPolicy::Compact as i32),
                 apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
                 expected_generation: gen_a_next,

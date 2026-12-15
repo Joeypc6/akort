@@ -365,11 +365,42 @@ pub enum RuntimeClass {
     InProcess,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchSpec")
+            .field("cwd", &self.cwd)
+            .field("model", &self.model)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// `text` with every agent bearer replaced by `[redacted]`, for any sink that may carry child output.
+pub fn redact_bearers(text: &str) -> std::borrow::Cow<'_, str> {
+    let prefix = crate::authz::AGENT_TOKEN_PREFIX;
+    if !text.contains(prefix) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(prefix) {
+        out.push_str(&rest[..at]);
+        out.push_str("[redacted]");
+        let token = &rest[at + prefix.len()..];
+        let end = token
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ':'))
+            .unwrap_or(token.len());
+        rest = &token[end..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 /// What [`RuntimeAdapter::prepare`] readied before any session RPC.
@@ -492,10 +523,20 @@ pub enum ReattachRefused {
     Absent,
 }
 
+/// Harnesses whose adapter seals the launch bearer into the contained worker; a session of one outlives no pin generation.
+pub fn harness_seals_agent_bearer(harness_key: &str) -> bool {
+    harness_key == "claude"
+}
+
 pub trait RuntimeAdapter: Send + Sync {
     fn adapter_key(&self) -> &'static str;
 
     fn runtime_class(&self) -> RuntimeClass;
+
+    /// True when a launch seals `AKORT_AGENT_TOKEN` from `LaunchSpec::env` into containment; only then does the daemon mint and inject a bearer.
+    fn seals_agent_bearer(&self) -> bool {
+        harness_seals_agent_bearer(self.adapter_key())
+    }
 
     fn low_memory(&self) -> CapabilitySupport {
         descriptor(self.adapter_key()).capabilities[LOW_MEMORY_CAPABILITY]
@@ -1357,6 +1398,36 @@ mod tests {
     use super::*;
     use crate::harness::CAPABILITY_KEYS;
     use CapabilitySupport::{Supported, Unavailable};
+
+    const BEARER: &str = "akort-agent:0198b1c0-7c2e-7a40-9d11-2a3b4c5d6e7f:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn launch_spec_debug_never_prints_env_values() {
+        let spec = LaunchSpec {
+            env: BTreeMap::from([(
+                crate::containment::ENV_AGENT_TOKEN.to_owned(),
+                BEARER.into(),
+            )]),
+            ..LaunchSpec::default()
+        };
+        let debug = format!("{spec:?}");
+        assert!(debug.contains("AKORT_AGENT_TOKEN"), "{debug}");
+        assert!(
+            !debug.contains(BEARER) && !debug.contains("akort-agent"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn redact_bearers_masks_every_token_in_child_output() {
+        let line = format!("auth failed for {BEARER}; retry {BEARER}. done");
+        assert_eq!(
+            redact_bearers(&line),
+            "auth failed for [redacted]; retry [redacted]. done"
+        );
+        assert_eq!(redact_bearers("plain output"), "plain output");
+        assert!(!redact_bearers(&format!("{{\"token\":\"{BEARER}\"}}")).contains("0198b1c0"));
+    }
 
     fn key(account: &str) -> SessionKey {
         SessionKey {

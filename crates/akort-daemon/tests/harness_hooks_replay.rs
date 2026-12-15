@@ -8,12 +8,12 @@ use akort_daemon::fixture::ids;
 use akort_daemon::harness::hibernation::Hibernator;
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, FakeAdapter, LaunchSpec, PoolError, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey, TurnRequest,
+    AdapterRegistry, FakeAdapter, LaunchSpec, PoolError, Prepared, RuntimeAdapter, RuntimeClass,
+    SessionBinding, SessionKey, SessionLaunch, TurnAttempt, TurnRequest,
 };
 use akort_daemon::harness::runner::PoolRunner;
 use akort_daemon::harness::session_store::{
-    self as store, HandleState, LaunchMarker, SessionHandle,
+    self as store, HandleState, LaunchMarker, PreparedDelivery, SessionHandle,
 };
 use akort_daemon::harness::settle::TurnLedger;
 use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
@@ -41,10 +41,7 @@ struct Rig {
     lead: String,
 }
 
-/// A lead whose warm Claude session is hibernated, so its next turn needs a native resume.
-async fn rig(label: &str) -> Rig {
-    let dir = TestDir::new(label);
-    let daemon = open_seeded(&dir, clock());
+async fn put_empty_pool(daemon: &AkortDaemon) {
     daemon
         .host(|tx| {
             tx.put(v1::Pool {
@@ -59,6 +56,13 @@ async fn rig(label: &str) -> Rig {
         .await
         .expect("host")
         .expect("pool");
+}
+
+/// A lead whose warm Claude session is hibernated, so its next turn needs a native resume.
+async fn rig(label: &str) -> Rig {
+    let dir = TestDir::new(label);
+    let daemon = open_seeded(&dir, clock());
+    put_empty_pool(&daemon).await;
     let lead = spawn_ok(&daemon, ids::AGENT_COORDINATOR, None).await;
     let fake = Arc::new(FakeAdapter::new("claude", RuntimeClass::Multiplexed));
     let key = SessionKey {
@@ -466,4 +470,766 @@ async fn a_delivered_notice_with_a_staged_result_of_another_purpose_replays_as_t
         None,
     )
     .await;
+}
+
+/// An agent whose thread holds `items` owner texts at ordinals 1..=`items`, pinned on `acct` at a known generation.
+struct Replayed {
+    _dir: TestDir,
+    daemon: Arc<AkortDaemon>,
+    agent: String,
+    thread_id: String,
+    pin_generation: i64,
+}
+
+fn claude_key(agent: &str, account: &str) -> SessionKey {
+    SessionKey {
+        agent_id: agent.into(),
+        harness_key: "claude".into(),
+        provider_key: "anthropic".into(),
+        account_key: account.into(),
+    }
+}
+
+/// Items 5 and 9 belong to turns `turn-early` and `turn-in`.
+async fn replayed(label: &str, items: u64) -> Replayed {
+    let dir = TestDir::new(label);
+    let daemon = open_seeded(&dir, clock());
+    put_empty_pool(&daemon).await;
+    let agent = spawn_ok(&daemon, ids::AGENT_COORDINATOR, None).await;
+    let thread_id = format!("thread-{label}");
+    let (pinned, thread) = (claude_key(&agent, "acct"), thread_id.clone());
+    let pin_generation = store::write(&daemon, move |tx| {
+        let mut row = tx
+            .get::<v1::Agent>(&pinned.agent_id)
+            .cloned()
+            .expect("agent");
+        row.thread_id = thread.clone();
+        tx.put(row);
+        store::put_live_pin(tx, &pinned);
+        for ordinal in 1..=items {
+            let turn_id = match ordinal {
+                5 => "turn-early",
+                9 => "turn-in",
+                _ => "",
+            };
+            tx.put(v1::TranscriptItem {
+                r#ref: Some(tx.make_ref("transcript", &format!("{thread}-{ordinal}"), 1)),
+                thread_id: thread.clone(),
+                turn_id: turn_id.into(),
+                ordinal,
+                body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                    text: format!("msg-{ordinal}"),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        }
+        Ok(tx.get::<v1::Pin>(&pinned.agent_id).expect("pin").generation as i64)
+    })
+    .await
+    .expect("seed thread");
+    Replayed {
+        _dir: dir,
+        daemon,
+        agent,
+        thread_id,
+        pin_generation,
+    }
+}
+
+impl Replayed {
+    fn prefix(&self, account: &str) -> String {
+        akort_daemon::handoff::packet_prefix(&claude_key(&self.agent, account))
+    }
+
+    async fn row(&self, account: &str, last_delivered: i64) {
+        let key = claude_key(&self.agent, account);
+        store::write(&self.daemon, move |tx| {
+            store::put_handle(
+                tx,
+                &SessionHandle {
+                    key,
+                    external_session_id: Some("native".into()),
+                    state: HandleState::Warm,
+                    process_gen: 1,
+                    session_gen: 1,
+                    resume_attempt_id: None,
+                    launch_marker: LaunchMarker::Running,
+                    control_channel_uri: None,
+                    process_group_token: None,
+                    session_bind_token: Some("bind".into()),
+                    last_delivered_ordinal: last_delivered,
+                    last_activity_ms: 0,
+                    checkpoint_ref: None,
+                },
+            )
+        })
+        .await
+        .expect("row");
+    }
+
+    async fn packet(
+        &self,
+        id: String,
+        to_generation: i64,
+        (covered_from, covered_to): (i64, i64),
+        artifact_ref: String,
+    ) {
+        let thread_id = self.thread_id.clone();
+        store::write(&self.daemon, move |tx| {
+            tx.sql.execute(
+                "INSERT INTO handoff_packets (packet_id, thread_id, from_generation, to_generation, covered_from, covered_to, artifact_ref)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    id,
+                    thread_id,
+                    to_generation - 1,
+                    to_generation,
+                    covered_from,
+                    covered_to,
+                    artifact_ref
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("packet");
+    }
+
+    async fn transcript_packet(&self, account: &str, to_generation: i64, covered: (i64, i64)) {
+        self.packet(
+            format!("{}pin{to_generation}", self.prefix(account)),
+            to_generation,
+            covered,
+            format!("transcript:{}", self.thread_id),
+        )
+        .await;
+    }
+
+    async fn prepare(&self, account: &str, turn_id: &str) -> PreparedDelivery {
+        let key = claude_key(&self.agent, account);
+        let attempt = TurnAttempt {
+            intent_key: "i".into(),
+            turn_id: turn_id.into(),
+            turn_generation: 1,
+        };
+        store::write(&self.daemon, move |tx| {
+            store::prepare_delivery(tx, &key, &attempt)
+        })
+        .await
+        .expect("prepare")
+    }
+
+    /// `(generation of the selected packet, covered_from, covered_to)`.
+    async fn replay(&self, account: &str, turn_id: &str) -> Option<(i64, i64, i64)> {
+        let prefix = self.prefix(account);
+        let replay = self.prepare(account, turn_id).await.replay?;
+        let generation = replay
+            .packet_id
+            .strip_prefix(&format!("{prefix}pin"))
+            .unwrap_or_else(|| panic!("unexpected packet {}", replay.packet_id))
+            .parse()
+            .expect("generation");
+        Some((generation, replay.covered_from, replay.covered_to))
+    }
+}
+
+#[tokio::test]
+async fn replay_honors_packet_bounds() {
+    let t = replayed("hooks-replay-bounds", 10).await;
+    let pin = t.pin_generation;
+    t.transcript_packet("acct", pin - 1, (1, 4)).await;
+    t.transcript_packet("acct", pin, (1, 8)).await;
+    t.transcript_packet("acct", pin + 1, (1, 10)).await;
+
+    t.row("acct", 0).await;
+    assert_eq!(
+        t.replay("acct", "turn-in").await,
+        Some((pin, 1, 8)),
+        "a packet newer than the pin is never selected"
+    );
+    assert_eq!(
+        t.replay("acct", "turn-none").await,
+        Some((pin, 1, 8)),
+        "the replay stops at the packet's own covered_to"
+    );
+    assert_eq!(
+        t.replay("acct", "turn-early").await,
+        Some((pin, 1, 4)),
+        "the replay stops before the turn's input"
+    );
+
+    t.row("acct", 3).await;
+    assert_eq!(t.replay("acct", "turn-in").await, Some((pin, 4, 8)));
+
+    t.row("acct", 8).await;
+    assert_eq!(
+        t.replay("acct", "turn-in").await,
+        None,
+        "nothing past the delivered ordinal"
+    );
+
+    t.row("acct2", 3).await;
+    t.transcript_packet("acct2", pin - 1, (1, 4)).await;
+    t.transcript_packet("acct2", pin, (1, 3)).await;
+    assert_eq!(
+        t.replay("acct2", "turn-in").await,
+        Some((pin - 1, 4, 4)),
+        "a fully delivered newer packet falls back to the greatest older one that covers more"
+    );
+    shutdown(t.daemon);
+}
+
+#[tokio::test]
+async fn owner_packets_ignored_by_replay() {
+    let t = replayed("hooks-replay-owner", 10).await;
+    let pin = t.pin_generation as u64;
+    let owner_artifact = akort_daemon::handoff::owner_artifact_id(&t.agent, pin, "restart:k1");
+    for account in ["acct", "acct2", "acct3"] {
+        t.row(account, 0).await;
+        t.packet(
+            format!("{}owner:k1", t.prefix(account)),
+            pin as i64,
+            (1, 10),
+            owner_artifact.clone(),
+        )
+        .await;
+    }
+
+    t.transcript_packet("acct", pin as i64, (1, 6)).await;
+    assert_eq!(
+        t.replay("acct", "turn-in").await,
+        Some((pin as i64, 1, 6)),
+        "the owner packet covers more but is never selected"
+    );
+
+    assert!(
+        t.prepare("acct2", "turn-in").await.replay.is_none(),
+        "an owner packet alone selects nothing"
+    );
+
+    let compact = akort_daemon::handoff::artifact_id(&t.agent, pin);
+    let (chunk_id, text) = (format!("{compact}/0"), "compact packet text".to_owned());
+    store::write(&t.daemon, move |tx| {
+        tx.put(v1::Chunk {
+            r#ref: Some(tx.make_ref("chunks", &chunk_id, 1)),
+            ordinal: 0,
+            digest: "digest".into(),
+            data: text.into_bytes(),
+        });
+        Ok(())
+    })
+    .await
+    .expect("chunk");
+    t.packet(
+        format!("{}pin{pin}", t.prefix("acct3")),
+        pin as i64,
+        (1, 7),
+        compact,
+    )
+    .await;
+    let replay = t.prepare("acct3", "turn-in").await.replay.expect("compact");
+    assert!(
+        replay
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.starts_with("compact packet text")),
+        "{:?}",
+        replay.summary
+    );
+    assert!(replay.messages.is_empty());
+    assert_eq!((replay.covered_from, replay.covered_to), (1, 7));
+    shutdown(t.daemon);
+}
+
+#[tokio::test]
+async fn fresh_watermark_survives_reserve_and_retry() {
+    let t = replayed("hooks-replay-fresh", 10).await;
+    let key = claude_key(&t.agent, "acct");
+    let seeded = key.clone();
+    store::write(&t.daemon, move |tx| {
+        store::put_handle(
+            tx,
+            &SessionHandle {
+                key: seeded,
+                external_session_id: None,
+                state: HandleState::Closed,
+                process_gen: 1,
+                session_gen: 0,
+                resume_attempt_id: None,
+                launch_marker: LaunchMarker::Idle,
+                control_channel_uri: None,
+                process_group_token: None,
+                session_bind_token: None,
+                last_delivered_ordinal: 0,
+                last_activity_ms: 0,
+                checkpoint_ref: Some("fresh:7".into()),
+            },
+        )
+    })
+    .await
+    .expect("closed target");
+
+    let reserve = |key: SessionKey| {
+        let daemon = t.daemon.clone();
+        async move {
+            let binding = SessionBinding::fresh(Prepared::default());
+            store::write(&daemon, move |tx| {
+                let turn = store::turn_fence(tx, &key.agent_id);
+                store::reserve_fresh(tx, &key, &binding, turn)
+            })
+            .await
+            .expect("reserve")
+        }
+    };
+    let reserved = reserve(key.clone()).await;
+    assert_eq!(reserved.checkpoint_ref.as_deref(), Some("fresh:7"));
+
+    let (revert, fence) = (key.clone(), reserved.fence());
+    let reverted = store::write(&t.daemon, move |tx| {
+        store::revert_unstarted(tx, &revert, fence)
+    })
+    .await
+    .expect("revert");
+    assert_eq!(reverted.state, HandleState::Closed);
+    assert_eq!(reverted.checkpoint_ref.as_deref(), Some("fresh:7"));
+
+    let retried = reserve(key.clone()).await;
+    assert_eq!(retried.checkpoint_ref.as_deref(), Some("fresh:7"));
+    let (cancel, fence) = (key.clone(), retried.fence());
+    let cancelled = store::write(&t.daemon, move |tx| {
+        store::cancel_reservation(tx, &cancel, fence)
+    })
+    .await
+    .expect("cancel");
+    assert_eq!(cancelled.resume_attempt_id, None);
+    assert_eq!(cancelled.checkpoint_ref.as_deref(), Some("fresh:7"));
+
+    let reserved = reserve(key.clone()).await;
+    let launch = SessionLaunch {
+        pid: None,
+        start_identity: None,
+        external_session_id: "native-fresh".into(),
+        control_channel_uri: None,
+        session_bind_token: reserved.session_bind_token.clone().expect("bind token"),
+        process_group_token: None,
+    };
+    let (launching, fence) = (key.clone(), reserved.fence());
+    let turn = store::write(&t.daemon, move |tx| {
+        let turn = store::turn_fence(tx, &launching.agent_id);
+        match store::mark_spawning(tx, &launching, fence, turn, None)? {
+            store::Spawn::Authorized(spawning) => Ok(spawning),
+            store::Spawn::Cancelled(_, block) => panic!("cancelled: {block:?}"),
+        }
+    })
+    .await
+    .expect("spawning");
+    let (recorded_key, recorded_launch, fence) = (key.clone(), launch.clone(), turn.fence());
+    let recorded = store::write(&t.daemon, move |tx| {
+        store::record_launch(tx, &recorded_key, fence, &recorded_launch)
+    })
+    .await
+    .expect("record");
+    assert_eq!(
+        recorded.last_delivered_ordinal, 7,
+        "launch seeds the watermark"
+    );
+    assert_eq!(
+        recorded.checkpoint_ref.as_deref(),
+        Some("fresh:7"),
+        "only the launch commit consumes the ref"
+    );
+
+    let (committing, fence) = (key.clone(), recorded.fence());
+    let warm = store::write(&t.daemon, move |tx| {
+        store::commit_resumed(tx, &committing, fence, &launch, 1)
+    })
+    .await
+    .expect("commit");
+    assert_eq!(warm.state, HandleState::Warm);
+    assert_eq!(warm.last_delivered_ordinal, 7);
+    assert_eq!(warm.checkpoint_ref, None);
+    shutdown(t.daemon);
+}
+
+#[tokio::test]
+async fn legacy_hibernation_packet_still_replays() {
+    let t = replayed("hooks-replay-legacy-hibernation", 10).await;
+    let old_session_gen = t.pin_generation + 1;
+    let id = format!("{}{old_session_gen}", t.prefix("acct"));
+    t.packet(
+        id.clone(),
+        old_session_gen + 1,
+        (1, 8),
+        format!("transcript:{}", t.thread_id),
+    )
+    .await;
+    t.row("acct", 0).await;
+    let prepared = t.prepare("acct", "turn-in").await;
+    assert_eq!(prepared.replay.map(|r| r.packet_id), Some(id));
+    shutdown(t.daemon);
+}
+
+#[tokio::test]
+async fn account_prefix_does_not_cross_packet_ownership() {
+    let t = replayed("hooks-replay-account-prefix", 10).await;
+    t.transcript_packet("acct", t.pin_generation - 1, (1, 3))
+        .await;
+    t.transcript_packet("acct:extra", t.pin_generation, (1, 8))
+        .await;
+    t.row("acct", 0).await;
+    let prepared = t.prepare("acct", "turn-in").await;
+    assert_eq!(
+        prepared.replay.map(|r| r.packet_id),
+        Some(format!("{}pin{}", t.prefix("acct"), t.pin_generation - 1))
+    );
+    shutdown(t.daemon);
+}
+
+#[tokio::test]
+async fn held_fresh_retry_does_not_restore_discarded_history() {
+    let t = replayed("hooks-replay-held-fresh", 10).await;
+    let key = claude_key(&t.agent, "acct");
+    t.row("acct", 0).await;
+    let recovery_key = key.clone();
+    let waiting = store::write(&t.daemon, move |tx| {
+        let mut row = store::load(tx.sql, &recovery_key)?.expect("handle");
+        row.state = HandleState::Closed;
+        row.external_session_id = None;
+        row.launch_marker = LaunchMarker::Idle;
+        row.checkpoint_ref = Some("fresh:7".into());
+        store::put_handle(tx, &row)?;
+        let turn = store::turn_fence(tx, &recovery_key.agent_id);
+        let binding = SessionBinding::fresh(Prepared::default());
+        let reserved = store::reserve_fresh(tx, &recovery_key, &binding, turn)?;
+        let store::Spawn::Authorized(spawning) =
+            store::mark_spawning(tx, &recovery_key, reserved.fence(), turn, None)?
+        else {
+            panic!("fresh reservation was cancelled");
+        };
+        let held = store::hold_for_recovery(tx, &recovery_key, spawning.fence())?;
+        let launch = SessionLaunch {
+            external_session_id: "failed-native".into(),
+            session_bind_token: held.session_bind_token.clone().expect("binding"),
+            pid: None,
+            start_identity: None,
+            control_channel_uri: None,
+            process_group_token: None,
+        };
+        assert!(store::record_held_launch(
+            tx,
+            &recovery_key,
+            held.session_gen,
+            held.resume_attempt_id.as_deref().expect("attempt"),
+            &launch
+        )?);
+        store::release_with_handoff(tx, &recovery_key, held.fence())
+    })
+    .await
+    .expect("release");
+    store::write(&t.daemon, move |tx| {
+        let turn = store::turn_fence(tx, &key.agent_id);
+        let reserved = store::reserve_resume(tx, &key, waiting.fence(), true)?;
+        let store::Spawn::Authorized(spawning) =
+            store::mark_spawning(tx, &key, reserved.fence(), turn, None)?
+        else {
+            panic!("retry reservation was cancelled");
+        };
+        let launch = SessionLaunch {
+            external_session_id: "recovered-native".into(),
+            session_bind_token: spawning.session_bind_token.clone().expect("binding"),
+            pid: None,
+            start_identity: None,
+            control_channel_uri: None,
+            process_group_token: None,
+        };
+        store::record_launch(tx, &key, spawning.fence(), &launch)?;
+        store::commit_resumed(tx, &key, spawning.fence(), &launch, 1)?;
+        Ok(())
+    })
+    .await
+    .expect("retry launch");
+    let replay = t
+        .prepare("acct", "turn-in")
+        .await
+        .replay
+        .expect("handoff replay");
+    assert!(
+        replay.messages.iter().all(|m| m.ordinal > 7),
+        "retry replayed discarded ordinals: {:?}",
+        replay
+            .messages
+            .iter()
+            .map(|m| m.ordinal)
+            .collect::<Vec<_>>()
+    );
+    shutdown(t.daemon);
+}
+
+#[tokio::test]
+async fn compact_text_honors_the_advertised_bounds() {
+    let t = replayed("hooks-replay-compact-bounds", 10).await;
+    let agent = t.agent.clone();
+    let prepared = store::write(&t.daemon, move |tx| {
+        let pin = tx.get::<v1::Pin>(&agent).cloned().expect("pin");
+        let mut from = pin.clone();
+        from.generation -= 1;
+        from.account_key = "prior".into();
+        akort_daemon::handoff::commit(tx, Some(&from), &pin, v1::ContextPolicy::Compact)
+            .expect("compact producer");
+        let key = akort_daemon::handoff::Route::of_pin(&pin).session_key(&agent);
+        let mut row = store::load(tx.sql, &claude_key(&agent, "acct"))?.expect("handle");
+        row.key = key.clone();
+        row.last_delivered_ordinal = 3;
+        store::put_handle(tx, &row)?;
+        store::prepare_delivery(
+            tx,
+            &key,
+            &TurnAttempt {
+                intent_key: "review".into(),
+                turn_id: "turn-early".into(),
+                turn_generation: 1,
+            },
+        )
+    });
+    t.row("acct", 0).await;
+    let replay = prepared.await.expect("prepare").replay.expect("replay");
+    assert_eq!((replay.covered_from, replay.covered_to), (4, 4));
+    let summary = replay.summary.expect("compact text");
+    assert!(
+        !summary.contains("msg-3") && !summary.contains("msg-5"),
+        "compact text exceeded advertised bounds: {summary}"
+    );
+    shutdown(t.daemon);
+}
+
+#[tokio::test]
+async fn boot_reconciles_a_held_session_after_stop_releases_its_pin() {
+    let t = replayed("hooks-replay-unpinned-recovery", 10).await;
+    t.row("acct", 0).await;
+    let key = claude_key(&t.agent, "acct");
+    let held_key = key.clone();
+    store::write(&t.daemon, move |tx| {
+        let row = store::load(tx.sql, &held_key)?.expect("handle");
+        store::hold_for_recovery(tx, &held_key, row.fence())?;
+        tx.remove::<v1::Pin>(&held_key.agent_id);
+        Ok(())
+    })
+    .await
+    .expect("hold then unpin");
+    let fake = Arc::new(FakeAdapter::new("claude", RuntimeClass::InProcess));
+    let registry = AdapterRegistry::empty().with(fake as Arc<dyn RuntimeAdapter>);
+    let hibernator = Hibernator::new(
+        t.daemon.clone(),
+        Arc::new(FakeSampler::new(10.0)),
+        clock(),
+        Arc::new(akort_daemon::process::ProcfsHost),
+    )
+    .with_registry(&registry);
+    let reconciled = hibernator
+        .reconcile_on_boot()
+        .await
+        .expect("boot must reconcile unpinned handles");
+    assert_eq!(reconciled.len(), 1);
+    shutdown(t.daemon);
+}
+
+#[test]
+fn retire_marker_parses_command_id_verbatim() {
+    let key = claude_key("a", "acct");
+    let intent = akort_daemon::mission::restart_intent_key("a", "owner", "device", "ref@fresh:7");
+    let row = SessionHandle {
+        key,
+        state: HandleState::Hibernating,
+        launch_marker: LaunchMarker::Idle,
+        external_session_id: Some("native".into()),
+        process_gen: 2,
+        session_gen: 1,
+        resume_attempt_id: None,
+        control_channel_uri: None,
+        process_group_token: None,
+        session_bind_token: None,
+        last_delivered_ordinal: 0,
+        last_activity_ms: 0,
+        checkpoint_ref: Some(format!("retire:{intent}")),
+    };
+    assert_eq!(store::retiring_intent(&row), Some(intent));
+}
+
+#[tokio::test]
+async fn held_fresh_floor_applies_to_whichever_packet_wins() {
+    let t = replayed("hooks-replay-held-fresh-with-older-packet", 10).await;
+    let key = claude_key(&t.agent, "acct");
+    t.row("acct", 0).await;
+    let pinned = key.clone();
+    store::write(&t.daemon, move |tx| {
+        for _ in 0..3 {
+            store::put_live_pin(tx, &pinned);
+        }
+        Ok(())
+    })
+    .await
+    .expect("set independent pin generation");
+    t.transcript_packet("acct", t.pin_generation + 2, (1, 7))
+        .await;
+    let recovery_key = key.clone();
+    let waiting = store::write(&t.daemon, move |tx| {
+        let mut row = store::load(tx.sql, &recovery_key)?.expect("handle");
+        row.state = HandleState::Closed;
+        row.external_session_id = None;
+        row.launch_marker = LaunchMarker::Idle;
+        row.checkpoint_ref = Some("fresh:7".into());
+        store::put_handle(tx, &row)?;
+        let turn = store::turn_fence(tx, &recovery_key.agent_id);
+        let binding = SessionBinding::fresh(Prepared::default());
+        let reserved = store::reserve_fresh(tx, &recovery_key, &binding, turn)?;
+        let store::Spawn::Authorized(spawning) =
+            store::mark_spawning(tx, &recovery_key, reserved.fence(), turn, None)?
+        else {
+            panic!("fresh reservation was cancelled");
+        };
+        let held = store::hold_for_recovery(tx, &recovery_key, spawning.fence())?;
+        let launch = SessionLaunch {
+            external_session_id: "failed-native".into(),
+            session_bind_token: held.session_bind_token.clone().expect("binding"),
+            pid: None,
+            start_identity: None,
+            control_channel_uri: None,
+            process_group_token: None,
+        };
+        assert!(store::record_held_launch(
+            tx,
+            &recovery_key,
+            held.session_gen,
+            held.resume_attempt_id.as_deref().expect("attempt"),
+            &launch
+        )?);
+        store::release_with_handoff(tx, &recovery_key, held.fence())
+    })
+    .await
+    .expect("release");
+    store::write(&t.daemon, move |tx| {
+        let turn = store::turn_fence(tx, &key.agent_id);
+        let reserved = store::reserve_resume(tx, &key, waiting.fence(), true)?;
+        let store::Spawn::Authorized(spawning) =
+            store::mark_spawning(tx, &key, reserved.fence(), turn, None)?
+        else {
+            panic!("retry reservation was cancelled");
+        };
+        let launch = SessionLaunch {
+            external_session_id: "recovered-native".into(),
+            session_bind_token: spawning.session_bind_token.clone().expect("binding"),
+            pid: None,
+            start_identity: None,
+            control_channel_uri: None,
+            process_group_token: None,
+        };
+        store::record_launch(tx, &key, spawning.fence(), &launch)?;
+        store::commit_resumed(tx, &key, spawning.fence(), &launch, 1)?;
+        Ok(())
+    })
+    .await
+    .expect("retry launch");
+    let replay = t
+        .prepare("acct", "turn-in")
+        .await
+        .replay
+        .expect("handoff replay");
+    assert!(
+        replay.messages.iter().all(|m| m.ordinal > 7),
+        "retry replayed discarded ordinals: {:?}",
+        replay
+            .messages
+            .iter()
+            .map(|m| m.ordinal)
+            .collect::<Vec<_>>()
+    );
+    shutdown(t.daemon);
+}
+
+#[tokio::test]
+async fn boot_reads_a_verified_native_checkpoint_with_a_pending_discard() {
+    use akort_daemon::harness::hibernation::{CheckpointManifest, Reconciled, write_checkpoint};
+
+    for carries_fresh in [false, true] {
+        let t = replayed("hooks-replay-boot-checkpoint", 10).await;
+        let key = claude_key(&t.agent, "acct");
+        t.row("acct", 0).await;
+        let hibernating_key = key.clone();
+        let state_dir = t.daemon.state_dir().to_owned();
+        store::write(&t.daemon, move |tx| {
+            let mut row = store::load(tx.sql, &hibernating_key)?.expect("handle");
+            if carries_fresh {
+                row.checkpoint_ref = Some("fresh:7".into());
+                store::put_handle(tx, &row)?;
+            }
+            let turn = store::turn_fence(tx, &hibernating_key.agent_id);
+            let row = store::begin_hibernate(tx, &hibernating_key, row.fence(), turn)?;
+            let manifest = CheckpointManifest::of(&row, turn, 0);
+            let checkpoint = write_checkpoint(&state_dir, &manifest).expect("write checkpoint");
+            let recorded =
+                store::record_checkpoint(tx, &hibernating_key, row.fence(), &checkpoint)?;
+            assert_eq!(
+                recorded.checkpoint_ref.as_deref(),
+                Some(
+                    if carries_fresh {
+                        format!("fresh:7|{checkpoint}")
+                    } else {
+                        checkpoint
+                    }
+                    .as_str()
+                )
+            );
+            Ok(())
+        })
+        .await
+        .expect("crash after checkpoint recorded");
+        let fake = Arc::new(FakeAdapter::new("claude", RuntimeClass::InProcess));
+        let registry = AdapterRegistry::empty().with(fake as Arc<dyn RuntimeAdapter>);
+        let hibernator = Hibernator::new(
+            t.daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock(),
+            Arc::new(akort_daemon::process::ProcfsHost),
+        )
+        .with_registry(&registry);
+        let reconciled = hibernator.reconcile_on_boot().await.expect("boot");
+        assert_eq!(
+            reconciled,
+            vec![(key, Reconciled::Hibernated)],
+            "watermark present = {carries_fresh}"
+        );
+        shutdown(t.daemon);
+    }
+}
+
+#[tokio::test]
+async fn pending_discard_floor_clips_whichever_packet_is_selected() {
+    let t = replayed("hooks-replay-floor-clip", 10).await;
+    let pin = t.pin_generation;
+    t.transcript_packet("acct", pin, (1, 9)).await;
+    let key = claude_key(&t.agent, "acct");
+    t.row("acct", 0).await;
+    store::write(&t.daemon, move |tx| {
+        let mut row = store::load(tx.sql, &key)?.expect("handle");
+        row.checkpoint_ref = Some("fresh:7|handoff:unused".into());
+        store::put_handle(tx, &row)
+    })
+    .await
+    .expect("pending discard");
+    assert_eq!(
+        t.replay("acct", "turn-in").await,
+        Some((pin, 8, 8)),
+        "route packets start after the discard floor, not at ordinal 1"
+    );
+    t.packet(
+        format!("{}12", t.prefix("acct")),
+        2,
+        (1, 9),
+        format!("transcript:{}", t.thread_id),
+    )
+    .await;
+    let replay = t.prepare("acct", "turn-in").await.replay.expect("replay");
+    assert!(replay.messages.iter().all(|m| m.ordinal > 7), "{replay:?}");
+    shutdown(t.daemon);
 }

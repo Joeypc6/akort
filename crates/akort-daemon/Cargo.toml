@@ -58,6 +58,7 @@ webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+command-fds = { version = "0.3", features = ["tokio"] }
 
 [dev-dependencies]
 akort-test-alloc = { path = "../akort-test-alloc" }

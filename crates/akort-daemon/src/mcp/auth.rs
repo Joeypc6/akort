@@ -69,6 +69,10 @@ impl fmt::Debug for McpTokenAuthority {
     }
 }
 
+fn unsupported() -> McpError {
+    McpError::from_issue(crate::error::issue(v1::IssueCode::Unsupported).issue())
+}
+
 fn validate_token_field(name: &str, value: &str) -> Result<(), McpError> {
     if value.is_empty() {
         return Err(McpError::InvalidArgument(format!("{name} is required")));
@@ -124,15 +128,24 @@ impl McpTokenAuthority {
         daemon: &AkortDaemon,
         spec: MintTokenSpec,
     ) -> Result<MintedAgentToken, McpError> {
+        let authority = self.clone();
+        daemon
+            .host(move |tx| Ok(authority.mint_in_tx(tx, &spec)))
+            .await
+            .map_err(McpError::from)?
+            .map_err(|rej| McpError::from_issue(rej.issue()))?
+    }
+
+    /// Mints and stores a bearer inside the caller's write transaction; an `Err` has written nothing.
+    pub fn mint_in_tx(
+        &self,
+        tx: &mut Tx,
+        spec: &MintTokenSpec,
+    ) -> Result<MintedAgentToken, McpError> {
         validate_token_field("agent_id", &spec.agent_id)?;
         validate_token_field("role_key", &spec.role_key)?;
         validate_token_field("mission_id", &spec.mission_id)?;
-        let role_key = spec.role_key.clone();
-        let role = daemon
-            .query_ledger(move |conn| Ok(authz::effective_role_class(conn, &role_key)))
-            .await
-            .map_err(McpError::from)?;
-        if role.is_none() {
+        if authz::effective_role_class(tx.sql, &spec.role_key).is_none() {
             return Err(McpError::InvalidArgument(format!(
                 "unknown agent role {:?}",
                 spec.role_key
@@ -150,10 +163,9 @@ impl McpTokenAuthority {
         }
 
         let token_id = uuid::Uuid::now_v7().to_string();
-        let env_id = daemon.environment_id();
         let mac_bytes = self.compute_mac_bytes(
             &token_id,
-            env_id,
+            tx.env,
             &spec.mission_id,
             &spec.agent_id,
             &spec.role_key,
@@ -162,47 +174,49 @@ impl McpTokenAuthority {
         );
         let mac_hex = hex::encode(mac_bytes);
         let bearer = Zeroizing::new(format!("{}{token_id}:{mac_hex}", authz::AGENT_TOKEN_PREFIX));
-        let secret_digest = authz::token_digest_hex(bearer.as_str());
-
-        let db_token_id = token_id.clone();
-        let db_agent_id = spec.agent_id.clone();
-        let db_role_key = spec.role_key.clone();
-        let db_mission_id = spec.mission_id.clone();
-        let db_owner_epoch = spec.owner_epoch as i64;
-        let db_pin_generation = spec.pin_generation as i64;
-
-        daemon
-            .host(move |tx| {
-                tx.sql
-                    .execute(
-                        "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
-                        params![
-                            db_token_id,
-                            db_agent_id,
-                            db_role_key,
-                            db_mission_id,
-                            db_owner_epoch,
-                            db_pin_generation,
-                            secret_digest,
-                        ],
-                    )
-                    .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
-                Ok(())
-            })
-            .await
-            .map_err(McpError::from)?
-            .map_err(|rej| McpError::from_issue(rej.issue()))?;
+        tx.sql
+            .execute(
+                "INSERT INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+                params![
+                    token_id,
+                    spec.agent_id,
+                    spec.role_key,
+                    spec.mission_id,
+                    spec.owner_epoch as i64,
+                    spec.pin_generation as i64,
+                    authz::token_digest_hex(bearer.as_str()),
+                ],
+            )
+            .map_err(|_| unsupported())?;
+        record_issued_pin(tx, &spec.agent_id, spec.pin_generation)
+            .map_err(|rejection| McpError::from_issue(rejection.issue()))?;
 
         Ok(MintedAgentToken {
             token_id,
             bearer,
-            agent_id: spec.agent_id,
-            role_key: spec.role_key,
-            mission_id: spec.mission_id,
+            agent_id: spec.agent_id.clone(),
+            role_key: spec.role_key.clone(),
+            mission_id: spec.mission_id.clone(),
             owner_epoch: spec.owner_epoch,
             pin_generation: spec.pin_generation,
         })
+    }
+
+    /// `mint_in_tx` that also revokes every other live bearer of the agent: one process holds one bearer.
+    pub fn mint_superseding_in_tx(
+        &self,
+        tx: &mut Tx,
+        spec: &MintTokenSpec,
+    ) -> Result<MintedAgentToken, McpError> {
+        let minted = self.mint_in_tx(tx, spec)?;
+        tx.sql
+            .execute(
+                "UPDATE agent_tokens SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0 AND token_id != ?2",
+                params![spec.agent_id, minted.token_id],
+            )
+            .map_err(|_| unsupported())?;
+        Ok(minted)
     }
 
     pub async fn verify_agent_token(
@@ -303,8 +317,21 @@ pub fn revoke_agent_tokens_in_tx(tx: &mut Tx, agent_id: &str) -> Result<u64, Rej
     Ok(changed as u64)
 }
 
-/// Highest pin generation ever issued to `agent_id`: the live pin or any minted bearer, revoked or not.
-pub fn pin_generation_high_water(tx: &Tx, agent_id: &str) -> Result<u64, Rejection> {
+/// Revokes `token_id` inside the caller's write transaction; true when it was live.
+pub fn revoke_token_in_tx(tx: &mut Tx, token_id: &str) -> Result<bool, Rejection> {
+    let changed = tx
+        .sql
+        .execute(
+            "UPDATE agent_tokens SET revoked = 1 WHERE token_id = ?1 AND revoked = 0",
+            params![token_id],
+        )
+        .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+    Ok(changed > 0)
+}
+
+/// Highest pin generation ever issued to `agent_id`: the live pin, any minted bearer, the persisted mark and, while the mark is
+/// uninitialised, durable history (route events, handoff packets). The only reader every mark writer goes through.
+pub fn pin_floor(tx: &Tx, agent_id: &str) -> Result<u64, Rejection> {
     let minted: i64 = tx
         .sql
         .query_row(
@@ -314,14 +341,64 @@ pub fn pin_generation_high_water(tx: &Tx, agent_id: &str) -> Result<u64, Rejecti
         )
         .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
     let live = tx.get::<v1::Pin>(agent_id).map_or(0, |pin| pin.generation);
+    let marked = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .map_or(0, |meta| meta.pin_high_water);
     let minted =
         u64::try_from(minted).map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
-    Ok(live.max(minted))
+    let history = match marked {
+        0 => issued_history_floor(tx, agent_id)?,
+        _ => 0,
+    };
+    Ok(live.max(minted).max(marked).max(history))
 }
 
-/// Generation for a pin about to be installed; never reuses one an old bearer could carry.
-pub fn next_pin_generation(tx: &Tx, agent_id: &str, proposed: u64) -> Result<u64, Rejection> {
-    Ok(proposed.max(pin_generation_high_water(tx, agent_id)? + 1))
+/// The only writer of `pin_high_water`: records `generation` as issued on top of the full `pin_floor`, so initialising the
+/// mark can never skip history. A missing agent record has no durable home for it.
+fn record_issued_pin(tx: &mut Tx, agent_id: &str, generation: u64) -> Result<(), Rejection> {
+    let mark = pin_floor(tx, agent_id)?.max(generation);
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id)
+        && meta.pin_high_water < mark
+    {
+        meta.pin_high_water = mark;
+    }
+    Ok(())
+}
+
+/// The highest generation durable history shows issued to an agent that carries no mark yet: route events and handoff packets.
+fn issued_history_floor(tx: &Tx, agent_id: &str) -> Result<u64, Rejection> {
+    let routed = tx
+        .rows::<v1::RouteEvent>()
+        .values()
+        .filter(|event| event.agent_id == agent_id)
+        .map(|event| event.pin_generation)
+        .max()
+        .unwrap_or(0);
+    let Some(thread_id) = tx
+        .get::<v1::Agent>(agent_id)
+        .map(|agent| agent.thread_id.as_str())
+        .filter(|thread_id| !thread_id.is_empty())
+    else {
+        return Ok(routed);
+    };
+    let packeted: i64 = tx
+        .sql
+        .query_row(
+            "SELECT COALESCE(MAX(to_generation), 0) FROM handoff_packets WHERE thread_id = ?1",
+            params![thread_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
+    Ok(routed.max(u64::try_from(packeted).unwrap_or(0)))
+}
+
+/// Generation for a pin about to be installed: strictly above every one issued before, and recorded as issued in this tx.
+pub fn next_pin_generation(tx: &mut Tx, agent_id: &str, proposed: u64) -> Result<u64, Rejection> {
+    let generation = proposed.max(pin_floor(tx, agent_id)? + 1);
+    record_issued_pin(tx, agent_id, generation)?;
+    Ok(generation)
 }
 
 pub async fn revoke_token(daemon: &AkortDaemon, token_id: &str) -> Result<bool, McpError> {
@@ -330,16 +407,7 @@ pub async fn revoke_token(daemon: &AkortDaemon, token_id: &str) -> Result<bool, 
     }
     let token_id = token_id.to_owned();
     let changed = daemon
-        .host(move |tx| {
-            let rows = tx
-                .sql
-                .execute(
-                    "UPDATE agent_tokens SET revoked = 1 WHERE token_id = ?1 AND revoked = 0",
-                    params![token_id],
-                )
-                .map_err(|_| crate::error::issue(v1::IssueCode::Unsupported))?;
-            Ok(rows > 0)
-        })
+        .host(move |tx| revoke_token_in_tx(tx, &token_id))
         .await
         .map_err(McpError::from)?
         .map_err(|rej| McpError::from_issue(rej.issue()))?;
@@ -702,7 +770,7 @@ mod tests {
         let repinned = daemon
             .host(|tx| {
                 let mut pin = tx.remove::<v1::Pin>("agent-w001").expect("live pin");
-                assert_eq!(pin_generation_high_water(tx, "agent-w001")?, pin.generation);
+                assert_eq!(pin_floor(tx, "agent-w001")?, pin.generation);
                 pin.generation = next_pin_generation(tx, "agent-w001", 1)?;
                 tx.put(pin.clone());
                 Ok(pin.generation)
@@ -730,6 +798,150 @@ mod tests {
             .expect("next");
         assert_eq!(proposed_above, repinned + 5);
 
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn released_pin_generation_is_never_reissued_even_without_a_bearer() {
+        let dir = TempDir::new("pin-mark-no-bearer");
+        let daemon = open_seeded(&dir);
+        let installed = daemon
+            .host(|tx| {
+                let mut pin = tx.get::<v1::Pin>("agent-w001").cloned().expect("live pin");
+                pin.generation = next_pin_generation(tx, "agent-w001", 1)?;
+                tx.put(pin.clone());
+                Ok(pin.generation)
+            })
+            .await
+            .expect("host")
+            .expect("install");
+        let released = daemon
+            .host(|tx| {
+                tx.remove::<v1::Pin>("agent-w001");
+                next_pin_generation(tx, "agent-w001", 1)
+            })
+            .await
+            .expect("host")
+            .expect("repin after release");
+        assert!(
+            released > installed,
+            "a pin released before any bearer was minted must not be reissued"
+        );
+        let minted: i64 = daemon
+            .query_ledger(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM agent_tokens WHERE agent_id = 'agent-w001'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("count tokens");
+        assert_eq!(minted, 0, "the mark, not a bearer, carries the guarantee");
+        daemon.shutdown();
+        drop(daemon);
+
+        let reopened = open_seeded(&dir);
+        let after_reload = reopened
+            .host(|tx| next_pin_generation(tx, "agent-w001", 1))
+            .await
+            .expect("host")
+            .expect("next");
+        assert!(after_reload > released);
+        reopened.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_mint_on_a_legacy_agent_never_initialises_the_mark_below_its_history() {
+        let dir = TempDir::new("mint-before-repin");
+        let daemon = open_seeded(&dir);
+        let authority = McpTokenAuthority::new().expect("new authority");
+        let live = live_pin_generation(&daemon).expect("fixture pin");
+        let released = live + 4;
+        daemon
+            .host(move |tx| {
+                tx.internal()
+                    .agents
+                    .get_mut("agent-w001")
+                    .expect("meta")
+                    .pin_high_water = 0;
+                let event = v1::RouteEvent {
+                    r#ref: Some(tx.make_ref("route_events", "legacy-released", 1)),
+                    agent_id: "agent-w001".into(),
+                    pin_generation: released,
+                    ..Default::default()
+                };
+                tx.put(event);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("legacy history");
+
+        authority
+            .mint_agent_token(&daemon, w001_spec(live))
+            .await
+            .expect("routine launch mint at the live pin");
+        let repinned = daemon
+            .host(|tx| {
+                tx.remove::<v1::Pin>("agent-w001");
+                next_pin_generation(tx, "agent-w001", 1)
+            })
+            .await
+            .expect("host")
+            .expect("repin");
+        assert!(
+            repinned > released,
+            "{repinned} reissues a generation history shows released at {released}"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn mint_in_tx_supersedes_older_bearers_and_rolls_back_with_its_tx() {
+        let dir = TempDir::new("mint-in-tx");
+        let daemon = open_seeded(&dir);
+        let authority = Arc::new(McpTokenAuthority::new().expect("new authority"));
+        let generation = live_pin_generation(&daemon).expect("fixture pin");
+        let older = authority
+            .mint_agent_token(&daemon, w001_spec(generation))
+            .await
+            .expect("older");
+
+        let (a, spec) = (authority.clone(), w001_spec(generation));
+        let rolled_back = daemon
+            .host(move |tx| {
+                a.mint_superseding_in_tx(tx, &spec).expect("mint");
+                Err::<(), _>(crate::error::issue(v1::IssueCode::GateBlocked))
+            })
+            .await
+            .expect("host");
+        assert!(rolled_back.is_err());
+        authority
+            .verify_agent_token(&daemon, older.bearer())
+            .await
+            .expect("a rolled-back mint supersedes nothing");
+
+        let (a, spec) = (authority.clone(), w001_spec(generation));
+        let newest = daemon
+            .host(move |tx| Ok(a.mint_superseding_in_tx(tx, &spec)))
+            .await
+            .expect("host")
+            .expect("tx")
+            .expect("mint");
+        assert_eq!(
+            authority
+                .verify_agent_token(&daemon, older.bearer())
+                .await
+                .expect_err("superseded")
+                .code(),
+            "PERMISSION_DENIED"
+        );
+        authority
+            .verify_agent_token(&daemon, newest.bearer())
+            .await
+            .expect("newest verifies");
         daemon.shutdown();
     }
 

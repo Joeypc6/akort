@@ -5,6 +5,7 @@ pub mod daemon;
 pub mod docs;
 pub mod error;
 pub mod fixture;
+pub mod handoff;
 pub mod harness;
 mod host;
 pub mod maintenance;

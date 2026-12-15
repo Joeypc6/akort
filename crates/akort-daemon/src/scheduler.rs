@@ -293,10 +293,11 @@ pub(crate) fn emit_handoff_transcript(
     to_pin: &v1::Pin,
     reason: HandoffReason,
     context_policy: ContextPolicy,
-) {
+) -> Result<(), crate::error::Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
-        return;
+        return Ok(());
     };
+    let committed = crate::handoff::commit(tx, from_pin, to_pin, context_policy)?;
     let from_route = from_pin.and_then(|pin| pin.route.as_ref());
     let to_route = to_pin.route.as_ref();
     let same_harness_and_model = match (from_route, to_route) {
@@ -343,24 +344,25 @@ pub(crate) fn emit_handoff_transcript(
             to_account_key: to_pin.account_key.clone(),
             context_policy: Some(context_policy as i32),
             pin_generation: to_pin.generation,
-            artifact_ref: None,
+            artifact_ref: committed.artifact_ref,
         })),
     };
     tx.put(item);
+    Ok(())
 }
 
-/// Installs the agent's single active pin at `generation`, debiting one launch from the account window.
-#[allow(clippy::too_many_arguments)]
+/// Installs the agent's single active pin at a freshly allocated generation, debiting one launch from the account window.
+/// The only allocator: a generation is never reused, even after its pin was released.
 pub(crate) fn install_pin(
     tx: &mut Tx,
     agent_id: &str,
     route: v1::RouteTarget,
     account_key: &str,
-    generation: u64,
     kind: RouteEventKind,
     cause: Option<ErrorClass>,
     reason: &str,
-) -> v1::Pin {
+) -> Result<v1::Pin, crate::error::Rejection> {
+    let generation = crate::mcp::auth::next_pin_generation(tx, agent_id, 1)?;
     let previous = tx.get::<v1::Pin>(agent_id).cloned();
     let pin = v1::Pin {
         r#ref: Some(tx.make_ref("pins", agent_id, generation)),
@@ -397,15 +399,10 @@ pub(crate) fn install_pin(
         bump(&mut agent.r#ref);
         tx.put(agent);
     }
-    let same_model = previous
-        .as_ref()
-        .and_then(|p| p.route.as_ref())
-        .is_some_and(|r| r.harness_key == route.harness_key && r.model_key == route.model_key);
-    let auto_policy = if same_model {
-        ContextPolicy::Keep
-    } else {
-        ContextPolicy::Compact
-    };
+    let auto_policy = crate::handoff::default_policy(
+        previous.as_ref().map(crate::handoff::Route::of_pin),
+        crate::handoff::Route::of_pin(&pin),
+    );
     match kind {
         RouteEventKind::Rollover => {
             let handoff_reason = match cause {
@@ -419,7 +416,7 @@ pub(crate) fn install_pin(
                 &pin,
                 handoff_reason,
                 auto_policy,
-            );
+            )?;
         }
         RouteEventKind::Failback => {
             emit_handoff_transcript(
@@ -429,11 +426,11 @@ pub(crate) fn install_pin(
                 &pin,
                 HandoffReason::Failback,
                 auto_policy,
-            );
+            )?;
         }
         _ => {}
     }
-    pin
+    Ok(pin)
 }
 
 /// Whose route a reviewer must not share a family with: the subject's owner, or the spawning parent for an ownerless spec review.
@@ -675,23 +672,20 @@ fn apply_manual_route_switch(
     context_policy: ContextPolicy,
     mode: RouteExecutionMode,
     existing_pin: Option<&v1::Pin>,
-    cur_gen: u64,
     reason: &str,
 ) -> Result<v1::Pin, crate::error::Rejection> {
     if let Some(lease) = existing_pin.and_then(|pin| pin.inference_slot_lease_id.clone()) {
         crate::remote::enqueue_slot_release(tx, agent_id, &lease);
     }
-    let generation = crate::mcp::auth::next_pin_generation(tx, agent_id, cur_gen + 1)?;
     let next = install_pin(
         tx,
         agent_id,
         target_route,
         account_key,
-        generation,
         RouteEventKind::ManualSwitch,
         None,
         reason,
-    );
+    )?;
     if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
         crate::remote::enqueue_slot_reservation(tx, agent_id, &next);
     }
@@ -702,7 +696,17 @@ fn apply_manual_route_switch(
         &next,
         HandoffReason::Manual,
         context_policy,
-    );
+    )?;
+    supersede_pending_route(tx, agent_id, &next)?;
+    Ok(next)
+}
+
+/// A committed manual route decision overrides a queued next-turn one and any pending failback.
+fn supersede_pending_route(
+    tx: &mut Tx,
+    agent_id: &str,
+    pin: &v1::Pin,
+) -> Result<(), crate::error::Rejection> {
     let superseded = tx.internal().agents.get_mut(agent_id).and_then(|meta| {
         meta.failback_pending = false;
         meta.pending_route.take()
@@ -713,11 +717,11 @@ fn apply_manual_route_switch(
             agent_id,
             pending,
             IssueCode::RevisionConflict,
-            next.generation,
-            next.r#ref.clone(),
+            pin.generation,
+            pin.r#ref.clone(),
         )?;
     }
-    Ok(next)
+    Ok(())
 }
 
 pub(crate) fn pin_initial_route(
@@ -735,17 +739,15 @@ pub(crate) fn pin_initial_route(
     }
     let mode = validate_route(route, &exec_env)?;
     let account_key = resolve_route_account(tx, agent_id, route, None)?;
-    let generation = crate::mcp::auth::next_pin_generation(tx, agent_id, 1)?;
     let pin = install_pin(
         tx,
         agent_id,
         route.clone(),
         &account_key,
-        generation,
         RouteEventKind::Pinned,
         None,
         "initial_route",
-    );
+    )?;
     if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
         crate::remote::enqueue_slot_reservation(tx, agent_id, &pin);
     }
@@ -799,7 +801,17 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
         .agents
         .get(&request.agent_id)
         .is_some_and(|meta| meta.turn_settled);
-    let mid_turn = agent_state(&agent) == Some(AgentState::Running) && !turn_settled;
+    // An open restart (e.g. enqueued by a deferred model switch) owns the current turn fence until its own turn settles.
+    let restart_open = crate::handoff::restart_open(tx, &request.agent_id)?;
+    let mid_turn =
+        (agent_state(&agent) == Some(AgentState::Running) && !turn_settled) || restart_open;
+    if let Some(pin) = existing_pin
+        .as_ref()
+        .filter(|pin| crate::handoff::keeps_pin(pin, &target_route, &account_key))
+    {
+        supersede_pending_route(tx, &request.agent_id, pin)?;
+        return Ok(Accepted::completed(pin.generation, pin.r#ref.clone()));
+    }
     match apply_timing {
         RouteApplyTiming::NextTurn if mid_turn => {
             let command_id = tx
@@ -853,6 +865,24 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
             Err(issue(IssueCode::OwnershipUncertain))
         }
         RouteApplyTiming::NextTurn | RouteApplyTiming::Immediate => {
+            use crate::handoff::Source;
+            let released = existing_pin
+                .is_none()
+                .then(|| crate::handoff::released_pin(tx, &request.agent_id, u64::MAX))
+                .flatten();
+            let source = existing_pin
+                .as_ref()
+                .map(Source::Installed)
+                .or(released.as_ref().map(Source::Released));
+            crate::handoff::gate(
+                tx,
+                &request.agent_id,
+                source,
+                &target_route,
+                &account_key,
+                context_policy,
+                apply_timing == RouteApplyTiming::Immediate && !turn_settled,
+            )?;
             let next = apply_manual_route_switch(
                 tx,
                 &request.agent_id,
@@ -861,7 +891,6 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
                 context_policy,
                 mode,
                 existing_pin.as_ref(),
-                cur_gen,
                 "manual_switch",
             )?;
             Ok(Accepted::completed(next.generation, next.r#ref))
@@ -1273,17 +1302,15 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     bump(&mut parent.r#ref);
     tx.put(parent);
     if let Some((_, route, account)) = chosen {
-        let generation = crate::mcp::auth::next_pin_generation(tx, &agent_id, 1)?;
         install_pin(
             tx,
             &agent_id,
             route,
             &account,
-            generation,
             RouteEventKind::Pinned,
             None,
             "launch",
-        );
+        )?;
     }
     deliver_task(tx, &agent_id, &child_target, round, task)?;
     refresh_mission(tx, &mission_id);
@@ -1671,6 +1698,31 @@ fn clear_overlay(tx: &mut Tx, agent_id: &str) {
     }
 }
 
+/// The first of the ranked `accounts` whose switch from `pin` to `route` the handoff gate admits: a gated warm account
+/// never hides a lower-ranked eligible one.
+pub(crate) fn admitted_account(
+    tx: &Tx,
+    pin: &v1::Pin,
+    route: &v1::RouteTarget,
+    accounts: impl IntoIterator<Item = String>,
+) -> Option<String> {
+    use crate::handoff::{Route, Source, default_policy, gate};
+    let from = Route::of_pin(pin);
+    accounts.into_iter().find(|account| {
+        let policy = default_policy(Some(from), Route::new(route, account));
+        gate(
+            tx,
+            &pin.agent_id,
+            Some(Source::Installed(pin)),
+            route,
+            account,
+            policy,
+            false,
+        )
+        .is_ok()
+    })
+}
+
 /// Tier 1 (another healthy account in the same pool) then Tier 2 (the policy chain in order).
 pub(crate) fn rollover(
     tx: &mut Tx,
@@ -1686,9 +1738,10 @@ pub(crate) fn rollover(
     let tier1 = cross_family_ok(tx.state(), author.as_deref(), &route)
         .is_ok()
         .then(|| {
-            ranked_accounts(tx.state(), &route.pool_key, now)
+            let ranked = ranked_accounts(tx.state(), &route.pool_key, now)
                 .into_iter()
-                .find(|account| *account != current_account)
+                .filter(|account| *account != current_account);
+            admitted_account(tx, &pin, &route, ranked)
         })
         .flatten();
     if let Some(account) = tier1 {
@@ -1697,11 +1750,10 @@ pub(crate) fn rollover(
             agent_id,
             route,
             &account,
-            pin.generation + 1,
             RouteEventKind::Rollover,
             cause,
             &format!("tier1_pool_rollover:{reason}"),
-        );
+        )?;
         return Ok(Some(next));
     }
     let meta = tx
@@ -1739,10 +1791,8 @@ pub(crate) fn rollover(
             let Ok(mode) = validate_route(&candidate.route, &exec_env) else {
                 continue;
             };
-            let Some(account) = ranked_accounts(tx.state(), &candidate.route.pool_key, now)
-                .into_iter()
-                .next()
-            else {
+            let ranked = ranked_accounts(tx.state(), &candidate.route.pool_key, now);
+            let Some(account) = admitted_account(tx, &pin, &candidate.route, ranked) else {
                 continue;
             };
             let next = install_pin(
@@ -1750,11 +1800,10 @@ pub(crate) fn rollover(
                 agent_id,
                 candidate.route.clone(),
                 &account,
-                pin.generation + 1,
                 RouteEventKind::Rollover,
                 cause,
                 &format!("tier2_fallback_chain:{reason}"),
-            );
+            )?;
             if mode == RouteExecutionMode::RemoteInferenceLocalExecution {
                 crate::remote::enqueue_slot_reservation(tx, agent_id, &next);
             }
@@ -1999,7 +2048,7 @@ pub(crate) fn report_green(
     Ok(failed_back)
 }
 
-fn policy_primary(state: &DaemonState, agent_id: &str) -> Option<v1::RouteTarget> {
+pub(crate) fn policy_primary(state: &DaemonState, agent_id: &str) -> Option<v1::RouteTarget> {
     state
         .internal
         .agents
@@ -2019,17 +2068,56 @@ fn failback_primary(
     Ok(primary)
 }
 
-fn move_to_primary(
-    tx: &mut Tx,
-    agent_id: &str,
-    reason: &str,
-) -> Result<v1::Pin, crate::error::Rejection> {
+/// A failback's source pin and its primary target, resolved before anything is written.
+struct PrimaryMove {
+    pin: v1::Pin,
+    primary: v1::RouteTarget,
+    account: String,
+}
+
+impl PrimaryMove {
+    /// The handoff gate for this move: `Err` when its restart cannot be enqueued now.
+    fn gate(&self, tx: &Tx) -> Result<(), crate::error::Rejection> {
+        use crate::handoff::{Route, Source, default_policy, gate};
+        let from = Route::of_pin(&self.pin);
+        let policy = default_policy(Some(from), Route::new(&self.primary, &self.account));
+        gate(
+            tx,
+            &self.pin.agent_id,
+            Some(Source::Installed(&self.pin)),
+            &self.primary,
+            &self.account,
+            policy,
+            false,
+        )
+    }
+}
+
+fn plan_primary(tx: &Tx, agent_id: &str) -> Result<PrimaryMove, crate::error::Rejection> {
     let pin = tx.get::<v1::Pin>(agent_id).cloned().ok_or_else(not_found)?;
     let primary = failback_primary(tx.state(), agent_id)?;
     let account = ranked_accounts(tx.state(), &primary.pool_key, now_ms(tx))
         .into_iter()
         .next()
         .ok_or_else(|| no_account(tx.state(), agent_id))?;
+    Ok(PrimaryMove {
+        pin,
+        primary,
+        account,
+    })
+}
+
+fn move_to_primary(
+    tx: &mut Tx,
+    agent_id: &str,
+    plan: PrimaryMove,
+    reason: &str,
+) -> Result<v1::Pin, crate::error::Rejection> {
+    let PrimaryMove {
+        pin,
+        primary,
+        account,
+    } = plan;
     if let Some(lease) = pin.inference_slot_lease_id.clone() {
         crate::remote::enqueue_slot_release(tx, agent_id, &lease);
     }
@@ -2038,11 +2126,10 @@ fn move_to_primary(
         agent_id,
         primary,
         &account,
-        pin.generation + 1,
         RouteEventKind::Failback,
         None,
         reason,
-    );
+    )?;
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.route_ordinal = 0;
         meta.failback_pending = false;
@@ -2134,8 +2221,32 @@ fn settle_turn_boundary(
                     Some((target_route, mode, account_key))
                 });
             if let Some((target_route, mode, account_key)) = resolved {
+                if let Some(pin) = existing_pin
+                    .as_ref()
+                    .filter(|pin| crate::handoff::keeps_pin(pin, &target_route, &account_key))
+                {
+                    settle_pending_route_completed(tx, agent_id, pending, pin)?;
+                    return Ok(None);
+                }
                 let context_policy =
                     ContextPolicy::try_from(pending.context_policy).unwrap_or(ContextPolicy::Keep);
+                if crate::handoff::gate(
+                    tx,
+                    agent_id,
+                    existing_pin.as_ref().map(crate::handoff::Source::Installed),
+                    &target_route,
+                    &account_key,
+                    context_policy,
+                    false,
+                )
+                .is_err()
+                {
+                    // The restart this switch needs cannot be enqueued now; the pending switch commits at a later settlement.
+                    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+                        meta.pending_route = Some(pending);
+                    }
+                    return Ok(None);
+                }
                 let next = apply_manual_route_switch(
                     tx,
                     agent_id,
@@ -2144,7 +2255,6 @@ fn settle_turn_boundary(
                     context_policy,
                     mode,
                     existing_pin.as_ref(),
-                    pin_generation,
                     "manual_switch_next_turn",
                 )?;
                 settle_pending_route_completed(tx, agent_id, pending, &next)?;
@@ -2174,7 +2284,12 @@ fn settle_turn_boundary(
         }
         return Ok(None);
     }
-    move_to_primary(tx, agent_id, "failback_next_turn").map(Some)
+    let plan = plan_primary(tx, agent_id)?;
+    if plan.gate(tx).is_err() {
+        // The restart cannot be enqueued now; `failback_pending` stays for the next settlement.
+        return Ok(None);
+    }
+    move_to_primary(tx, agent_id, plan, "failback_next_turn").map(Some)
 }
 
 pub(crate) fn failback(tx: &mut Tx, request: &v1::FailbackRequest) -> Decision {
@@ -2189,7 +2304,9 @@ pub(crate) fn failback(tx: &mut Tx, request: &v1::FailbackRequest) -> Decision {
     if !turn_safe(tx, &agent_id)? {
         return Err(issue(IssueCode::OwnershipUncertain));
     }
-    let next = move_to_primary(tx, &agent_id, "failback_manual")?;
+    let plan = plan_primary(tx, &agent_id)?;
+    plan.gate(tx)?;
+    let next = move_to_primary(tx, &agent_id, plan, "failback_manual")?;
     if let Some(policy_id) = tx
         .internal_ref()
         .agents
@@ -3485,6 +3602,135 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn rollover_walks_past_a_gated_first_candidate_to_an_eligible_cold_one() {
+        use crate::harness::session_store::{self as store, HandleState, test_support};
+        let (daemon, dir) = seeded_daemon("rollover-gated-first");
+        let receipt = submit_spawn(
+            &daemon,
+            fresh_spawn("implementer", 1, v1::SpawnAction::Implement),
+        )
+        .await;
+        let child = receipt.result.expect("child ref").id;
+        let agent = child.clone();
+        let rolled = daemon
+            .host(move |tx| {
+                let route = v1::RouteTarget {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    harness_key: ids::HARNESS_CLAUDE.into(),
+                    model_key: ids::MODEL_CLAUDE_OPUS.into(),
+                    pool_key: ids::POOL_CLAUDE.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                };
+                let mut pin = tx.get::<v1::Pin>(&agent).cloned().expect("pin");
+                pin.route = Some(route.clone());
+                pin.account_key = ids::ACCOUNT_CLAUDE_TEAM.into();
+                tx.put(pin);
+                let mut spare = tx
+                    .get::<v1::Account>(ids::ACCOUNT_CLAUDE_MAX)
+                    .cloned()
+                    .expect("claude-max");
+                spare.r#ref = Some(tx.make_ref("accounts", "claude-zeta", 1));
+                tx.put(spare);
+                let meta = tx
+                    .internal_ref()
+                    .accounts
+                    .get(ids::ACCOUNT_CLAUDE_MAX)
+                    .cloned()
+                    .expect("claude-max meta");
+                tx.internal().accounts.insert("claude-zeta".into(), meta);
+                let alternatives: Vec<String> =
+                    ranked_accounts(tx.state(), ids::POOL_CLAUDE, now_ms(tx))
+                        .into_iter()
+                        .filter(|key| key != ids::ACCOUNT_CLAUDE_TEAM)
+                        .collect();
+                assert_eq!(alternatives.len(), 2, "{alternatives:?}");
+                let key = crate::handoff::Route::new(&route, &alternatives[0]).session_key(&agent);
+                store::put_handle(tx, &test_support::handle(&key, HandleState::Warm))
+                    .expect("warm session on the first candidate");
+                let mission_id = mission_of_agent(tx.state(), &agent).expect("mission");
+                let mut mission = tx
+                    .get::<v1::Mission>(&mission_id)
+                    .cloned()
+                    .expect("mission");
+                mission.pause_phase = Some(v1::PausePhase::Paused as i32);
+                tx.put(mission);
+                Ok((alternatives, rollover(tx, &agent, None, "test")?))
+            })
+            .await
+            .expect("host")
+            .expect("rollover");
+        let (alternatives, rolled) = rolled;
+        let rolled = rolled.expect("an eligible candidate exists");
+        assert_eq!(rolled.account_key, alternatives[1]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn automatic_rollover_stop_and_repin_never_reuse_a_generation_without_a_bearer() {
+        for legacy_unmarked in [false, true] {
+            let (daemon, dir) = seeded_daemon("rollover-stop-repin");
+            let receipt = submit_spawn(
+                &daemon,
+                fresh_spawn("implementer", 1, v1::SpawnAction::Implement),
+            )
+            .await;
+            let child = receipt.result.expect("child ref").id;
+            let pin_of = |child: String| {
+                daemon.read(move |s| s.tables.pins.get(&child).cloned().expect("pin"))
+            };
+            let first = pin_of(child.clone());
+            let agent = child.clone();
+            let rolled = daemon
+                .host(move |tx| rollover(tx, &agent, None, "test"))
+                .await
+                .expect("host")
+                .expect("rollover")
+                .expect("tier one account");
+            assert!(rolled.generation > first.generation, "{rolled:?}");
+            let agent = child.clone();
+            let repinned = daemon
+                .host(move |tx| {
+                    if legacy_unmarked {
+                        tx.internal()
+                            .agents
+                            .get_mut(&agent)
+                            .expect("meta")
+                            .pin_high_water = 0;
+                    }
+                    release_pin(tx, &agent, RouteEventKind::Stopped, "explicit_stop")?;
+                    let route = first.route.clone().expect("route");
+                    pin_initial_route(tx, &agent, &route)
+                })
+                .await
+                .expect("host")
+                .expect("repin");
+            assert!(
+                repinned.generation > rolled.generation,
+                "unmarked={legacy_unmarked}: {} reissued after {}",
+                repinned.generation,
+                rolled.generation
+            );
+            let agent = child.clone();
+            let minted: i64 = daemon
+                .query_ledger(move |conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM agent_tokens WHERE agent_id = ?1",
+                        [agent],
+                        |row| row.get(0),
+                    )
+                    .map_err(Into::into)
+                })
+                .await
+                .expect("count");
+            assert_eq!(minted, 0, "the guarantee must not come from a bearer");
+            drop(daemon);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
     async fn pin_generations_never_repeat_after_the_pin_is_recreated() {
         use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec};
         let (daemon, dir) = seeded_daemon("pin-generation");
@@ -3529,7 +3775,6 @@ pub(crate) mod tests {
                             ContextPolicy::default(),
                             RouteExecutionMode::LocalExecution,
                             None,
-                            0,
                             "test",
                         )
                     }

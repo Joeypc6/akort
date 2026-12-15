@@ -2423,10 +2423,8 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         .expect("drain promoted steer");
     assert_eq!(drain_report.settled, 1);
     assert!(daemon.read(|s| s.get::<v1::QueueItem>(&q1_id).is_none()));
-    assert_eq!(
-        daemon.active_turn_generation(&root_id),
-        Some(gen_before + 1)
-    );
+    // The SafeRestart bump now happens in `begin_safe_restart_in_tx` once the old attempt settled.
+    assert_eq!(daemon.active_turn_generation(&root_id), Some(gen_before));
 
     // StopAll with singular "mission" scope kind + RestartAgent (and paused mission GateBlocked).
     let stopped_all = tree
@@ -2944,14 +2942,14 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         .drain_agent_outbox(&pass1_runner)
         .await
         .expect("drain pass 1");
-    // Stale-intent rule: the inline steer's turn moved under the later SafeRestart, so it settles stale undispatched.
+    // SafeRestart no longer moves the generation at enqueue, so the earlier inline steer still targets the live turn.
     assert_eq!(
         report1,
         AgentOutboxReport {
-            claimed: 2,
-            settled: 0,
+            claimed: 3,
+            settled: 1,
             retryable: 2,
-            failed: 1,
+            failed: 0,
             retried: 0,
             uncertain: 0,
         }
@@ -2964,13 +2962,8 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         Some(promote_receipt.client_request_id.clone()),
         "transient failure keeps promoted queue item claimed rather than dropping it"
     );
-    // Stale-intent rule: the superseded inline steer's receipt fails with StaleTurn.
     let inline_settled = lookup_receipt(&daemon, &inline_receipt.client_request_id).await;
-    assert_eq!(phase(&inline_settled), v1::ReceiptPhase::Failed);
-    assert_eq!(
-        inline_settled.issue.and_then(|issue| issue.code),
-        Some(v1::IssueCode::StaleTurn as i32)
-    );
+    assert_eq!(phase(&inline_settled), v1::ReceiptPhase::Completed);
     assert_eq!(
         phase(&lookup_receipt(&daemon, &promote_receipt.client_request_id).await),
         v1::ReceiptPhase::Accepted

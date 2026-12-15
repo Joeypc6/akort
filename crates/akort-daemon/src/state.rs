@@ -204,6 +204,9 @@ pub struct AgentMeta {
     /// Durable reason the agent's outbox claims stay pending; cleared only by proof of recovery or an Owner resume.
     #[serde(default)]
     pub hold: Option<AgentHold>,
+    /// Highest pin generation ever issued to the agent; a re-pin after a released pin never reuses one.
+    #[serde(default)]
+    pub pin_high_water: u64,
 }
 
 /// Session identity an attempt was delivered to.
@@ -374,6 +377,7 @@ impl Default for AgentMeta {
             owned_files: Vec::new(),
             active_attempt: None,
             hold: None,
+            pin_high_water: 0,
         }
     }
 }

@@ -234,7 +234,7 @@ async fn main() -> ExitCode {
         }
     };
     let mcp_authority = match akort_daemon::mcp::McpTokenAuthority::new() {
-        Ok(authority) => authority,
+        Ok(authority) => std::sync::Arc::new(authority),
         Err(error) => {
             eprintln!("akortd: cannot initialize MCP token authority: {error}");
             daemon.shutdown();
@@ -247,7 +247,7 @@ async fn main() -> ExitCode {
     );
     let mcp_gateway = akort_daemon::mcp::McpGateway::with_seams(
         daemon.clone(),
-        std::sync::Arc::new(mcp_authority),
+        mcp_authority.clone(),
         std::sync::Arc::new(mcp_pool),
         akort_daemon::mcp::McpGatewayConfig::new(),
         std::sync::Arc::new(akort_daemon::mcp::advisories::AdvisoryTracker::new()),
@@ -315,6 +315,7 @@ async fn main() -> ExitCode {
         )
         .with_registry(&adapters)
         .with_launch_specs(workspaces.clone())
+        .with_token_authority(mcp_authority.clone())
         // Boot registers an adopted seed here so its terminal callback settles.
         .with_ledger(turn_ledger.clone()),
     );

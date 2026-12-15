@@ -23,7 +23,9 @@ use super::session_store::{
 use super::settle::TurnLedger;
 use super::workspace::LaunchSpecSource;
 use crate::clock::Clock;
+use crate::containment::ENV_AGENT_TOKEN;
 use crate::daemon::AkortDaemon;
+use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec, MintedAgentToken};
 use crate::mission::RestartProgress;
 use crate::process::{Liveness, ProcessHost};
 use crate::state::{ActiveAttempt, AttemptKind, AttemptPhase};
@@ -394,7 +396,7 @@ fn commit_or_yield(
 
 /// What the host can prove about a recorded session process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Exit {
+pub(crate) enum Exit {
     Confirmed,
     Alive,
     Unknown,
@@ -447,9 +449,64 @@ pub struct Hibernator {
     closed: Arc<AtomicBool>,
     /// The runner's ledger; boot registers an adopted seed in it so the seed's terminal callback settles. `None` holds instead.
     ledger: Option<Arc<TurnLedger>>,
+    /// Mints each launch's agent bearer in its authorization tx; `None` launches without one.
+    token_authority: Option<Arc<McpTokenAuthority>>,
 }
 
 pub use super::session_store::DispatchBlock;
+
+const BEARER_MINT_FAILED: &str = "agent bearer: ";
+
+/// Mints the launch's bearer at the authorized pin generation, revoking the agent's older ones, inside the authorization tx.
+fn mint_launch_bearer(
+    authority: &McpTokenAuthority,
+    tx: &mut crate::storage::Tx,
+    key: &SessionKey,
+    turn: TurnFence,
+) -> Result<MintedAgentToken, StoreError> {
+    let refused = |reason: String| StoreError::Effect(format!("{BEARER_MINT_FAILED}{reason}"));
+    let role_key = tx
+        .get::<v1::Agent>(&key.agent_id)
+        .map(|agent| agent.role_key.clone())
+        .ok_or_else(|| refused(format!("agent {} has no record", key.agent_id)))?;
+    let mission_id = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .map(|meta| meta.mission_id.clone())
+        .ok_or_else(|| refused(format!("agent {} has no mission", key.agent_id)))?;
+    let owner_epoch = tx
+        .internal_ref()
+        .missions
+        .get(&mission_id)
+        .map(|mission| mission.owner_epoch)
+        .ok_or_else(|| refused(format!("mission {mission_id} has no owner epoch")))?;
+    authority
+        .mint_superseding_in_tx(
+            tx,
+            &MintTokenSpec {
+                agent_id: key.agent_id.clone(),
+                role_key,
+                mission_id,
+                owner_epoch,
+                pin_generation: turn.pin_gen,
+            },
+        )
+        .map_err(|error| refused(error.to_string()))
+}
+
+/// Revokes a launch's bearer in the tx that proves the launch never ran.
+fn revoke_launch_bearer(
+    tx: &mut crate::storage::Tx,
+    token_id: Option<&str>,
+) -> Result<(), StoreError> {
+    if let Some(token_id) = token_id {
+        crate::mcp::auth::revoke_token_in_tx(tx, token_id).map_err(|rejection| {
+            StoreError::Effect(format!("revoke agent bearer: {rejection:?}"))
+        })?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchGateDecision {
@@ -552,7 +609,14 @@ impl Hibernator {
             refusals: parking_lot::Mutex::new(BTreeMap::new()),
             closed: Arc::new(AtomicBool::new(false)),
             ledger: None,
+            token_authority: None,
         }
+    }
+
+    /// Mints each launch's agent bearer in its authorization tx and hands it to the adapter as `AKORT_AGENT_TOKEN`.
+    pub fn with_token_authority(mut self, authority: Arc<McpTokenAuthority>) -> Self {
+        self.token_authority = Some(authority);
+        self
     }
 
     /// The ledger terminal callbacks settle through; required for boot to adopt an acknowledged seed.
@@ -1307,7 +1371,11 @@ impl Hibernator {
     }
 
     /// What the host proves about a session process right now; an unrecorded subprocess is `Unknown`.
-    fn exit_now(&self, adapter: &dyn RuntimeAdapter, process: Option<&v1::OwnedProcess>) -> Exit {
+    pub(crate) fn exit_now(
+        &self,
+        adapter: &dyn RuntimeAdapter,
+        process: Option<&v1::OwnedProcess>,
+    ) -> Exit {
         match process {
             Some(p) => match self.host.inspect(p.pid, &p.start_identity) {
                 Liveness::Alive => Exit::Alive,
@@ -1631,30 +1699,62 @@ impl Hibernator {
             }
         };
         let (target, closed) = (key.clone(), Arc::clone(&self.closed));
+        let authority = self
+            .token_authority
+            .clone()
+            .filter(|_| adapter.seals_agent_bearer());
         let uri = prepared.control_channel_uri;
         let decided = store::write(&self.daemon, move |tx| {
             if closed.load(Ordering::SeqCst) {
                 let reverted = store::cancel_reservation(tx, &target, reserved_fence)?;
-                return Ok(store::Spawn::Cancelled(
-                    reverted,
-                    DispatchBlock::ShuttingDown,
+                return Ok((
+                    store::Spawn::Cancelled(reverted, DispatchBlock::ShuttingDown),
+                    None,
                 ));
             }
-            store::mark_spawning(tx, &target, reserved_fence, turn, uri.as_deref())
+            let decided = store::mark_spawning(tx, &target, reserved_fence, turn, uri.as_deref())?;
+            let bearer = match (&decided, &authority) {
+                (store::Spawn::Authorized(_), Some(authority)) => {
+                    Some(mint_launch_bearer(authority, tx, &target, turn)?)
+                }
+                _ => None,
+            };
+            Ok((decided, bearer))
         })
-        .await?;
+        .await;
+        let (decided, bearer) = match decided {
+            Ok(decided) => decided,
+            Err(StoreError::Effect(reason)) if reason.starts_with(BEARER_MINT_FAILED) => {
+                let target = key.clone();
+                store::write(&self.daemon, move |tx| {
+                    store::revert_unstarted(tx, &target, reserved_fence)
+                })
+                .await?;
+                return Err(PoolError::LaunchRefused(reason).into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let spawning = match decided {
             store::Spawn::Authorized(spawning) => spawning,
             store::Spawn::Cancelled(_, block) => return Ok(WakeOutcome::blocked(block)),
         };
+        let token_id = bearer.as_ref().map(|minted| minted.token_id.clone());
+        let mut spec = spec;
+        if let Some(minted) = &bearer {
+            spec.env
+                .insert(ENV_AGENT_TOKEN.to_owned(), minted.bearer().to_owned());
+        }
+        drop(bearer);
         self.resume_step(ResumeStep::Spawning);
         let fence = spawning.fence();
         let Some(binding) = spawning.binding() else {
             let target = key.clone();
-            store::write(&self.daemon, move |tx| {
+            let held = store::write(&self.daemon, move |tx| {
                 store::hold_for_recovery(tx, &target, fence)
             })
-            .await?;
+            .await;
+            self.revoke_unstarted_token(token_id.as_deref()).await;
+            held?;
             return Err(StoreError::Corrupt(format!("{key:?}: spawning without a binding")).into());
         };
         let attempt = binding.resume_attempt_id.clone();
@@ -1663,11 +1763,23 @@ impl Hibernator {
                 Err(PoolError::ResumeUnsupported(reason)) => {
                     tracing::info!(?key, %reason, "native resume unsupported; continuing via handoff");
                     let (target, closed) = (key.clone(), Arc::clone(&self.closed));
+                    let in_tx_token = token_id.clone();
                     let fallback = store::write(&self.daemon, move |tx| {
                         let open = !closed.load(Ordering::SeqCst);
-                        store::resume_via_handoff(tx, &target, fence, turn, open)
+                        let fallback = store::resume_via_handoff(tx, &target, fence, turn, open)?;
+                        if matches!(fallback, store::Spawn::Cancelled(..)) {
+                            revoke_launch_bearer(tx, in_tx_token.as_deref())?;
+                        }
+                        Ok(fallback)
                     })
-                    .await?;
+                    .await;
+                    let fallback = match fallback {
+                        Ok(fallback) => fallback,
+                        Err(error) => {
+                            self.revoke_unstarted_token(token_id.as_deref()).await;
+                            return Err(error.into());
+                        }
+                    };
                     if let store::Spawn::Cancelled(_, block) = fallback {
                         return Ok(WakeOutcome::blocked(block));
                     }
@@ -1681,11 +1793,20 @@ impl Hibernator {
             Ok(launch) => launch,
             Err(error) => {
                 let (target, unstarted) = (key.clone(), proves_not_started(&error));
-                store::write(&self.daemon, move |tx| match unstarted {
-                    true => store::revert_unstarted(tx, &target, fence),
+                let in_tx_token = token_id.clone();
+                let settled = store::write(&self.daemon, move |tx| match unstarted {
+                    true => {
+                        let reverted = store::revert_unstarted(tx, &target, fence)?;
+                        revoke_launch_bearer(tx, in_tx_token.as_deref())?;
+                        Ok(reverted)
+                    }
                     false => store::hold_for_recovery(tx, &target, fence),
                 })
-                .await?;
+                .await;
+                if unstarted && settled.is_err() {
+                    self.revoke_unstarted_token(token_id.as_deref()).await;
+                }
+                settled?;
                 return Err(error.into());
             }
         };
@@ -1704,21 +1825,87 @@ impl Hibernator {
         }
         self.resume_step(ResumeStep::LaunchRecorded);
         let (target, committed, now_ms) = (key.clone(), launch.clone(), self.now_ms());
+        let minted_pin = token_id.as_ref().map(|_| turn.pin_gen);
         match store::write(&self.daemon, move |tx| {
-            store::commit_resumed(tx, &target, fence, &committed, now_ms)
+            if minted_pin
+                .is_some_and(|minted| store::turn_fence(tx, &target.agent_id).pin_gen != minted)
+            {
+                return Ok(None);
+            }
+            store::commit_resumed(tx, &target, fence, &committed, now_ms).map(Some)
         })
         .await
         {
-            Ok(handle) => {
+            Ok(Some(handle)) => {
                 self.committed_warm();
                 Ok(WakeOutcome::Resumed {
                     launch,
                     session_gen: handle.session_gen,
                 })
             }
+            Ok(None) => {
+                self.relaunch_stale(adapter, key, fence, &attempt, &launch, token_id.as_deref())
+                    .await
+            }
             Err(error) => Err(self
                 .abandon_launch(adapter, key, fence, &attempt, &launch, error.into())
                 .await),
+        }
+    }
+
+    /// A launch whose bearer was minted at a pin generation that moved before it could publish warm: stop it, revoke the
+    /// bearer and return the session to its cold state so the dispatch gate relaunches it with a bearer of the current pin.
+    async fn relaunch_stale(
+        &self,
+        adapter: &Arc<dyn RuntimeAdapter>,
+        key: &SessionKey,
+        fence: store::Fence,
+        attempt: &str,
+        launch: &SessionLaunch,
+        token_id: Option<&str>,
+    ) -> Result<WakeOutcome, HibernationError> {
+        let target = key.clone();
+        let process = store::write(&self.daemon, move |tx| {
+            Ok(store::session_process(tx, &target))
+        })
+        .await?;
+        if let Err(error) = self
+            .stop_runtime(adapter.as_ref(), launch, process.as_ref())
+            .await
+        {
+            // Exit is unconfirmed: the handle keeps the launch's identity in RecoveryHold; its stale bearer is dead either way.
+            self.revoke_unstarted_token(token_id).await;
+            return Err(self
+                .abandon_launch(adapter, key, fence, attempt, launch, error)
+                .await);
+        }
+        let (target, token) = (key.clone(), token_id.map(str::to_owned));
+        let reverted = store::write(&self.daemon, move |tx| {
+            let reverted = store::revert_unstarted(tx, &target, fence)?;
+            revoke_launch_bearer(tx, token.as_deref())?;
+            Ok(reverted)
+        })
+        .await;
+        if reverted.is_err() {
+            self.revoke_unstarted_token(token_id).await;
+        }
+        self.transitioned(key);
+        reverted?;
+        Ok(WakeOutcome::Superseded(DispatchBlock::FenceMoved))
+    }
+
+    /// Revokes a bearer whose launch is proven never started, on its own commit: a moved fence must not leave the row live.
+    async fn revoke_unstarted_token(&self, token_id: Option<&str>) {
+        let Some(token_id) = token_id.map(str::to_owned) else {
+            return;
+        };
+        let revoked = store::write(&self.daemon, {
+            let token_id = token_id.clone();
+            move |tx| revoke_launch_bearer(tx, Some(&token_id))
+        })
+        .await;
+        if let Err(error) = revoked {
+            tracing::warn!(%token_id, %error, "could not revoke the bearer of an unstarted launch");
         }
     }
 
@@ -1873,7 +2060,7 @@ impl Hibernator {
     }
 
     /// Reattaches `handle`'s exact binding on the live host; a reattach naming another generation or session is `Mismatch`.
-    async fn reattach_verified(
+    pub(crate) async fn reattach_verified(
         &self,
         handle: &SessionHandle,
         adapter: &dyn RuntimeAdapter,
@@ -2089,11 +2276,11 @@ impl Hibernator {
         let exit = self
             .fence_and_confirm_exit(adapter.as_ref(), &handle, process.as_ref())
             .await;
-        let manifest = handle.checkpoint_ref.as_deref().and_then(|checkpoint_ref| {
-            read_checkpoint(self.daemon.state_dir(), checkpoint_ref)
+        let manifest = handle.checkpoint().native.and_then(|checkpoint_ref| {
+            read_checkpoint(self.daemon.state_dir(), &checkpoint_ref)
                 .ok()
                 .filter(|manifest| manifest.matches(&handle))
-                .map(|manifest| (checkpoint_ref.to_owned(), manifest.turn))
+                .map(|manifest| (checkpoint_ref, manifest.turn))
         });
         let (key, fence) = (handle.key.clone(), handle.fence());
         let observation_id = Self::observation_id(&handle);
@@ -2184,7 +2371,7 @@ impl Hibernator {
     }
 
     /// Releases a held session to `hibernated` once exit and claims are proven, via checkpoint or HandoffPacket.
-    async fn reconcile_held(
+    pub(crate) async fn reconcile_held(
         &self,
         handle: SessionHandle,
         process: Option<v1::OwnedProcess>,
@@ -2196,7 +2383,7 @@ impl Hibernator {
         let exit = self
             .fence_and_confirm_exit(adapter.as_ref(), &handle, process.as_ref())
             .await;
-        let checkpoint_ref = handle.checkpoint_ref.clone().filter(|checkpoint_ref| {
+        let checkpoint_ref = handle.checkpoint().native.filter(|checkpoint_ref| {
             read_checkpoint(self.daemon.state_dir(), checkpoint_ref)
                 .is_ok_and(|manifest| manifest.same_session(&handle))
         });
@@ -3069,8 +3256,9 @@ mod tests {
     async fn boot_reconcile_settles_only_claims_attributable_to_the_session() {
         let rig = rig("hib-claim-scope");
         let (held, sibling) = (key("a1", "claude", "acct-a"), key("a1", "claude", "acct-b"));
-        held_with_checkpoint(&rig.daemon, &held).await;
+        // The sibling was already warm when the other account went into hold; no launch follows a hold.
         rig.warm(&sibling, &rig.claude, 0).await;
+        held_with_checkpoint(&rig.daemon, &held).await;
         store::write(&rig.daemon, |tx| {
             tx.sql.execute(
                 "INSERT INTO effect_ledger (effect_key, mission_id, target_kind, target_id, claim_generation, state, claimed_cursor) VALUES ('mcp-ext:t:c', 'm', 'agents', 'a1', 1, 'claimed', 1)",
@@ -3914,5 +4102,405 @@ mod tests {
             DispatchGateDecision::Ready
         );
         assert!(rig.claude.calls().is_empty());
+    }
+
+    /// Records the env each launch carried; `seals` is what the adapter declares, `refuse_next` scripts one never-started refusal.
+    struct EnvProbe {
+        inner: Arc<FakeAdapter>,
+        seals: bool,
+        refuse_next: AtomicBool,
+        /// Fails the next launch with this error after a shutdown-style fence moved its handle to `RecoveryHold`.
+        late_error: parking_lot::Mutex<Option<(Arc<AkortDaemon>, PoolError)>>,
+        /// Moves the agent's pin to a newer generation while the next launch is in flight, then lets it succeed.
+        move_pin: parking_lot::Mutex<Option<Arc<AkortDaemon>>>,
+        launched: parking_lot::Mutex<Vec<BTreeMap<String, String>>>,
+    }
+
+    impl EnvProbe {
+        fn new(inner: Arc<FakeAdapter>, seals: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                seals,
+                refuse_next: AtomicBool::new(false),
+                late_error: parking_lot::Mutex::new(None),
+                move_pin: parking_lot::Mutex::new(None),
+                launched: parking_lot::Mutex::new(Vec::new()),
+            })
+        }
+
+        async fn admit(&self, key: &SessionKey, spec: &LaunchSpec) -> Result<(), PoolError> {
+            self.launched.lock().push(spec.env.clone());
+            let late = self.late_error.lock().take();
+            if let Some((daemon, error)) = late {
+                let target = key.clone();
+                store::write(&daemon, move |tx| {
+                    let handle = store::load(tx.sql, &target)?.expect("handle");
+                    store::hold_for_recovery(tx, &target, handle.fence())
+                })
+                .await
+                .expect("fence moves under the launch");
+                return Err(error);
+            }
+            let moving = self.move_pin.lock().take();
+            if let Some(daemon) = moving {
+                let agent = key.agent_id.clone();
+                store::write(&daemon, move |tx| {
+                    let mut pin = tx.get::<v1::Pin>(&agent).cloned().expect("live pin");
+                    pin.generation = crate::mcp::auth::next_pin_generation(tx, &agent, 1)
+                        .map_err(|rejection| StoreError::Effect(format!("{rejection:?}")))?;
+                    tx.put(pin);
+                    Ok(())
+                })
+                .await
+                .expect("the pin moves under the launch");
+            }
+            match self.refuse_next.swap(false, Ordering::SeqCst) {
+                true => Err(PoolError::LaunchRefused("scripted refusal".into())),
+                false => Ok(()),
+            }
+        }
+
+        fn bearer(&self, launch: usize) -> Option<String> {
+            self.launched.lock()[launch].get(ENV_AGENT_TOKEN).cloned()
+        }
+    }
+
+    impl RuntimeAdapter for EnvProbe {
+        fn adapter_key(&self) -> &'static str {
+            self.inner.adapter_key()
+        }
+        fn runtime_class(&self) -> RuntimeClass {
+            self.inner.runtime_class()
+        }
+        fn seals_agent_bearer(&self) -> bool {
+            self.seals
+        }
+        fn spawn<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            binding: &'a SessionBinding,
+        ) -> crate::Io<'a, Result<SessionLaunch, PoolError>> {
+            Box::pin(async move {
+                self.admit(key, spec).await?;
+                self.inner.spawn(key, spec, binding).await
+            })
+        }
+        fn resume<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            external_session_id: &'a str,
+            binding: &'a SessionBinding,
+        ) -> crate::Io<'a, Result<SessionLaunch, PoolError>> {
+            Box::pin(async move {
+                self.admit(key, spec).await?;
+                self.inner
+                    .resume(key, spec, external_session_id, binding)
+                    .await
+            })
+        }
+        fn reattach<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            binding: &'a SessionBinding,
+        ) -> crate::Io<'a, Result<Reattached, super::super::pool::ReattachRefused>> {
+            self.inner.reattach(key, binding)
+        }
+        fn terminate<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+        ) -> crate::Io<'a, Result<super::super::pool::TerminateOutcome, PoolError>> {
+            self.inner.terminate(launch)
+        }
+    }
+
+    /// Gives `agent` the role, mission and owner epoch a bearer is minted from; `with_mission` false leaves the mission unknown.
+    async fn bearer_agent(daemon: &AkortDaemon, agent: &str, with_mission: bool) {
+        let id = agent.to_owned();
+        store::write(daemon, move |tx| {
+            let mut record = tx.get::<v1::Agent>(&id).cloned().unwrap();
+            record.role_key = "implementer".into();
+            tx.put(record);
+            tx.internal().agents.entry(id).or_default().mission_id = "m-bearer".into();
+            if with_mission {
+                tx.internal().missions.insert(
+                    "m-bearer".into(),
+                    crate::state::MissionMeta {
+                        owner_epoch: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// `(secret_digest, pin_generation, revoked)` of every bearer minted for `agent`, oldest first.
+    async fn tokens(daemon: &AkortDaemon, agent: &str) -> Vec<(String, i64, bool)> {
+        let agent = agent.to_owned();
+        daemon
+            .query_ledger(move |conn| {
+                let mut statement = conn.prepare(
+                    "SELECT secret_digest, pin_generation, revoked FROM agent_tokens WHERE agent_id = ?1 ORDER BY rowid",
+                )?;
+                let rows = statement
+                    .query_map([agent], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? != 0))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap()
+    }
+
+    fn bearer_hibernator(rig: &Rig, probe: &Arc<EnvProbe>) -> Hibernator {
+        bearer_hibernator_on(rig, probe, Arc::new(ExitedHost))
+    }
+
+    fn bearer_hibernator_on(
+        rig: &Rig,
+        probe: &Arc<EnvProbe>,
+        host: Arc<dyn ProcessHost>,
+    ) -> Hibernator {
+        Hibernator::new(
+            rig.daemon.clone(),
+            rig.sampler.clone(),
+            rig.clock.clone(),
+            host,
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", probe.clone())
+        .with_token_authority(Arc::new(McpTokenAuthority::from_key([7; 32])))
+    }
+
+    #[tokio::test]
+    async fn sealing_launch_mints_one_bearer_at_the_authorized_pin_and_a_respawn_supersedes_it() {
+        let rig = rig("bearer-launch");
+        let k = hibernated_agent(&rig, "a1").await;
+        bearer_agent(&rig.daemon, "a1", true).await;
+        let probe = EnvProbe::new(rig.claude.clone(), true);
+        let hibernator = bearer_hibernator(&rig, &probe);
+        let pin_gen = store::write(&rig.daemon, |tx| Ok(store::turn_fence(tx, "a1")))
+            .await
+            .unwrap()
+            .pin_gen;
+
+        assert!(matches!(
+            hibernator.wake(&k).await.unwrap(),
+            WakeOutcome::Resumed { .. }
+        ));
+        let first = probe.bearer(0).expect("the launch carried a bearer");
+        let rows = tokens(&rig.daemon, "a1").await;
+        assert_eq!(
+            rows,
+            vec![(
+                crate::authz::token_digest_hex(&first),
+                pin_gen as i64,
+                false
+            )]
+        );
+
+        hibernator.hibernate(&k).await.unwrap();
+        assert!(matches!(
+            hibernator.wake(&k).await.unwrap(),
+            WakeOutcome::Resumed { .. }
+        ));
+        let second = probe.bearer(1).expect("the respawn carried a bearer");
+        assert_ne!(first, second);
+        let rows = tokens(&rig.daemon, "a1").await;
+        assert_eq!(
+            rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            [true, false],
+            "the respawn revoked the superseded bearer"
+        );
+        assert_eq!(rows[1].0, crate::authz::token_digest_hex(&second));
+    }
+
+    #[tokio::test]
+    async fn cancelled_unstarted_launch_revokes_its_bearer_and_the_retry_mints_a_fresh_one() {
+        let rig = rig("bearer-cancel");
+        let k = hibernated_agent(&rig, "a1").await;
+        bearer_agent(&rig.daemon, "a1", true).await;
+        let probe = EnvProbe::new(rig.claude.clone(), true);
+        let hibernator = bearer_hibernator(&rig, &probe);
+
+        probe.refuse_next.store(true, Ordering::SeqCst);
+        let refused = hibernator.wake(&k).await.unwrap_err();
+        assert!(
+            matches!(refused, HibernationError::Pool(PoolError::LaunchRefused(_))),
+            "{refused:?}"
+        );
+        assert_eq!(get(&rig.daemon, &k).await.state, HandleState::Hibernated);
+        let cancelled = probe.bearer(0).expect("the refused launch was minted one");
+        let rows = tokens(&rig.daemon, "a1").await;
+        assert_eq!(
+            rows,
+            vec![(crate::authz::token_digest_hex(&cancelled), rows[0].1, true)],
+            "the cancel revoked the bearer in its own tx"
+        );
+
+        assert!(matches!(
+            hibernator.wake(&k).await.unwrap(),
+            WakeOutcome::Resumed { .. }
+        ));
+        let retry = probe.bearer(1).expect("the retry minted a bearer");
+        assert_ne!(cancelled, retry);
+        let rows = tokens(&rig.daemon, "a1").await;
+        assert_eq!(
+            rows.iter().map(|row| row.2).collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(rows[1].0, crate::authz::token_digest_hex(&retry));
+    }
+
+    #[tokio::test]
+    async fn adapters_that_do_not_seal_never_get_a_bearer() {
+        let rig = rig("bearer-unsealed");
+        let k = hibernated_agent(&rig, "a1").await;
+        bearer_agent(&rig.daemon, "a1", true).await;
+        let probe = EnvProbe::new(rig.claude.clone(), false);
+        let hibernator = bearer_hibernator(&rig, &probe);
+
+        assert!(matches!(
+            hibernator.wake(&k).await.unwrap(),
+            WakeOutcome::Resumed { .. }
+        ));
+        assert_eq!(probe.bearer(0), None);
+        assert!(tokens(&rig.daemon, "a1").await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_late_refusal_after_the_fence_moved_still_revokes_the_unstarted_bearer() {
+        for error in [
+            PoolError::LaunchRefused("late refusal".into()),
+            PoolError::ResumeUnsupported("no native resume".into()),
+        ] {
+            let rig = rig("bearer-late-fence");
+            let k = hibernated_agent(&rig, "a1").await;
+            bearer_agent(&rig.daemon, "a1", true).await;
+            let probe = EnvProbe::new(rig.claude.clone(), true);
+            let hibernator = bearer_hibernator(&rig, &probe);
+            *probe.late_error.lock() = Some((rig.daemon.clone(), error.clone()));
+
+            assert!(hibernator.wake(&k).await.is_err(), "{error:?}");
+            assert_eq!(get(&rig.daemon, &k).await.state, HandleState::RecoveryHold);
+            let rows = tokens(&rig.daemon, "a1").await;
+            assert_eq!(rows.len(), 1, "{error:?}: the launch minted its bearer");
+            assert!(
+                rows[0].2,
+                "{error:?}: the bearer of a launch that never started stays live"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_launch_whose_pin_moved_never_publishes_warm_on_its_stale_bearer() {
+        let rig = rig("bearer-pin-moved");
+        let k = hibernated_agent(&rig, "a1").await;
+        bearer_agent(&rig.daemon, "a1", true).await;
+        let probe = EnvProbe::new(rig.claude.clone(), true);
+        let hibernator = bearer_hibernator(&rig, &probe);
+        let minted_at = store::write(&rig.daemon, |tx| Ok(store::turn_fence(tx, "a1")))
+            .await
+            .unwrap()
+            .pin_gen;
+        *probe.move_pin.lock() = Some(rig.daemon.clone());
+
+        let moved = hibernator.wake(&k).await.unwrap();
+        assert_eq!(moved, WakeOutcome::Superseded(DispatchBlock::FenceMoved));
+        assert_eq!(
+            get(&rig.daemon, &k).await.state,
+            HandleState::Hibernated,
+            "never warm on the stale bearer"
+        );
+        let rows = tokens(&rig.daemon, "a1").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].1, rows[0].2), (minted_at as i64, true));
+
+        let current = store::write(&rig.daemon, |tx| Ok(store::turn_fence(tx, "a1")))
+            .await
+            .unwrap()
+            .pin_gen;
+        assert!(current > minted_at);
+        assert!(matches!(
+            hibernator.wake(&k).await.unwrap(),
+            WakeOutcome::Resumed { .. }
+        ));
+        let rows = tokens(&rig.daemon, "a1").await;
+        assert_eq!(
+            rows.iter().map(|row| (row.1, row.2)).collect::<Vec<_>>(),
+            [(minted_at as i64, true), (current as i64, false)],
+            "the relaunch holds a live bearer of the current pin"
+        );
+        assert_eq!(
+            rows[1].0,
+            crate::authz::token_digest_hex(&probe.bearer(1).expect("relaunch bearer"))
+        );
+        assert_eq!(get(&rig.daemon, &k).await.state, HandleState::Warm);
+    }
+
+    #[tokio::test]
+    async fn a_stale_launch_whose_exit_is_unconfirmed_is_held_with_its_identity() {
+        for (liveness, label) in [(Liveness::Alive, "alive"), (Liveness::Unknown, "unknown")] {
+            let rig = rig(&format!("bearer-stale-{label}"));
+            let k = hibernated_agent(&rig, "a1").await;
+            bearer_agent(&rig.daemon, "a1", true).await;
+            let probe = EnvProbe::new(rig.claude.clone(), true);
+            let hibernator = bearer_hibernator_on(&rig, &probe, Arc::new(FixedHost(liveness)));
+            let hibernator = {
+                let mut config = hibernator.config();
+                config.exit_timeout = Duration::from_millis(60);
+                hibernator.with_config(config)
+            };
+            *probe.move_pin.lock() = Some(rig.daemon.clone());
+
+            let held = hibernator.wake(&k).await.unwrap_err();
+            assert!(
+                matches!(
+                    held,
+                    HibernationError::ExitTimeout | HibernationError::ExitUnconfirmed
+                ),
+                "{label}: {held:?}"
+            );
+            let handle = get(&rig.daemon, &k).await;
+            assert_eq!(handle.state, HandleState::RecoveryHold, "{label}");
+            let target = k.clone();
+            let process = store::write(&rig.daemon, move |tx| {
+                Ok(store::session_process(tx, &target))
+            })
+            .await
+            .unwrap();
+            assert!(
+                process.is_some(),
+                "{label}: the identity of a possibly live process must survive"
+            );
+            assert!(handle.external_session_id.is_some(), "{label}");
+            assert!(
+                tokens(&rig.daemon, "a1").await[0].2,
+                "{label}: stale bearer revoked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mint_failure_refuses_the_launch_before_the_adapter_runs() {
+        let rig = rig("bearer-mint-failure");
+        let k = hibernated_agent(&rig, "a1").await;
+        bearer_agent(&rig.daemon, "a1", false).await;
+        let probe = EnvProbe::new(rig.claude.clone(), true);
+        let hibernator = bearer_hibernator(&rig, &probe);
+
+        let refused = hibernator.wake(&k).await.unwrap_err();
+        assert!(
+            matches!(&refused, HibernationError::Pool(PoolError::LaunchRefused(reason)) if reason.contains("agent bearer")),
+            "{refused:?}"
+        );
+        assert!(probe.launched.lock().is_empty(), "no process was started");
+        assert_eq!(get(&rig.daemon, &k).await.state, HandleState::Hibernated);
+        assert!(tokens(&rig.daemon, "a1").await.is_empty());
     }
 }

@@ -50,9 +50,18 @@ impl DnsResolver for SystemDnsResolver {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IpCidr {
+enum CidrRepr {
     V4 { network: Ipv4Addr, prefix_len: u8 },
     V6 { network: Ipv6Addr, prefix_len: u8 },
+}
+
+/// Constructors refuse any range overlapping loopback, native or IPv4-mapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpCidr(CidrRepr);
+
+fn prefixes_overlap(a: u128, a_len: u8, b: u128, b_len: u8, bits: u8) -> bool {
+    let common = a_len.min(b_len);
+    common == 0 || (a >> (bits - common)) == (b >> (bits - common))
 }
 
 impl IpCidr {
@@ -60,20 +69,32 @@ impl IpCidr {
         if prefix_len > 32 {
             return Err(format!("invalid IPv4 prefix length {prefix_len}"));
         }
-        Ok(Self::V4 {
+        let loopback = u128::from(u32::from(Ipv4Addr::new(127, 0, 0, 0)));
+        if prefixes_overlap(u128::from(u32::from(network)), prefix_len, loopback, 8, 32) {
+            return Err(format!("CIDR {network}/{prefix_len} overlaps loopback"));
+        }
+        Ok(Self(CidrRepr::V4 {
             network,
             prefix_len,
-        })
+        }))
     }
 
     pub fn new_v6(network: Ipv6Addr, prefix_len: u8) -> Result<Self, String> {
         if prefix_len > 128 {
             return Err(format!("invalid IPv6 prefix length {prefix_len}"));
         }
-        Ok(Self::V6 {
+        let native = u128::from(Ipv6Addr::LOCALHOST);
+        let mapped = u128::from(Ipv4Addr::new(127, 0, 0, 0).to_ipv6_mapped());
+        let net = u128::from(network);
+        if prefixes_overlap(net, prefix_len, native, 128, 128)
+            || prefixes_overlap(net, prefix_len, mapped, 104, 128)
+        {
+            return Err(format!("CIDR {network}/{prefix_len} overlaps loopback"));
+        }
+        Ok(Self(CidrRepr::V6 {
             network,
             prefix_len,
-        })
+        }))
     }
 
     pub fn parse(cidr: &str) -> Result<Self, String> {
@@ -92,9 +113,9 @@ impl IpCidr {
     }
 
     pub fn contains(self, ip: IpAddr) -> bool {
-        match (self, ip.to_canonical()) {
+        match (self.0, ip.to_canonical()) {
             (
-                Self::V4 {
+                CidrRepr::V4 {
                     network,
                     prefix_len,
                 },
@@ -108,7 +129,7 @@ impl IpCidr {
                 (u32::from(network) & mask) == (u32::from(candidate) & mask)
             }
             (
-                Self::V6 {
+                CidrRepr::V6 {
                     network,
                     prefix_len,
                 },
@@ -186,7 +207,7 @@ pub struct EgressPolicy {
     pub extra_allowed_cidrs: Vec<IpCidr>,
     pub host_ips: BTreeSet<IpAddr>,
     pub host_addresses: Arc<dyn HostAddressProvider>,
-    pub allowed_test_targets: BTreeSet<SocketAddr>,
+    pub trusted_upstreams: BTreeSet<SocketAddr>,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
 }
@@ -203,7 +224,7 @@ impl EgressPolicy {
             extra_allowed_cidrs: Vec::new(),
             host_ips: BTreeSet::new(),
             host_addresses: Arc::new(SystemHostAddresses),
-            allowed_test_targets: BTreeSet::new(),
+            trusted_upstreams: BTreeSet::new(),
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
         }
@@ -224,10 +245,15 @@ impl EgressPolicy {
         self
     }
 
-    pub fn with_allowed_test_target(mut self, addr: SocketAddr) -> Self {
-        self.allowed_test_targets
+    /// Exact ip:port the proxy may dial even when the ip is loopback or private; neighbouring ports stay denied.
+    pub fn with_trusted_upstream(mut self, addr: SocketAddr) -> Self {
+        self.trusted_upstreams
             .insert(SocketAddr::new(addr.ip().to_canonical(), addr.port()));
         self
+    }
+
+    pub fn with_allowed_test_target(self, addr: SocketAddr) -> Self {
+        self.with_trusted_upstream(addr)
     }
 
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
@@ -410,7 +436,7 @@ pub fn validate_egress_target(
         return Err(EgressDenyReason::InvalidTarget);
     }
     let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
-    if policy.allowed_test_targets.contains(&canonical) {
+    if policy.trusted_upstreams.contains(&canonical) {
         return Ok(());
     }
     validate_egress_ip(canonical.ip(), policy)
@@ -424,7 +450,7 @@ pub fn validate_connect_target(
     let canonical = SocketAddr::new(addr.ip().to_canonical(), addr.port());
     validate_egress_target(canonical, policy)
         .map_err(|reason| EgressResolveError::Denied { addr, reason })?;
-    if policy.allowed_test_targets.contains(&canonical) {
+    if policy.trusted_upstreams.contains(&canonical) {
         return Ok(());
     }
     let live = policy
@@ -1024,12 +1050,73 @@ mod tests {
             validate_egress_ip("10.21.1.5".parse().expect("ip"), &policy_with_cidr),
             Err(EgressDenyReason::PrivateOrReserved)
         );
-        // Loopback remains blocked even if a CIDR tries to include it.
-        let bad_cidr_policy =
-            policy_with_cidr.with_extra_allowed_cidr(IpCidr::parse("127.0.0.0/8").expect("cidr"));
         assert_eq!(
-            validate_egress_ip("127.0.0.1".parse().expect("ip"), &bad_cidr_policy),
+            validate_egress_ip("127.0.0.1".parse().expect("ip"), &policy_with_cidr),
             Err(EgressDenyReason::Loopback)
+        );
+    }
+
+    #[test]
+    fn refuses_cidrs_overlapping_loopback() {
+        for raw in [
+            "127.0.0.0/8",
+            "127.0.0.1/32",
+            "127.5.0.0/16",
+            "0.0.0.0/0",
+            "126.0.0.0/7",
+            "::1/128",
+            "::/0",
+            "::ffff:127.0.0.1/128",
+            "::ffff:0.0.0.0/96",
+            "::ffff:7f00:0/104",
+            "::ffff:0:0/80",
+            "::/1",
+            "::/79",
+        ] {
+            assert!(IpCidr::parse(raw).is_err(), "cidr={raw}");
+        }
+        for raw in [
+            "10.0.0.0/8",
+            "128.0.0.0/1",
+            "fd00::/8",
+            "::ffff:a00:0/104",
+            "::ffff:8000:0/105",
+        ] {
+            assert!(IpCidr::parse(raw).is_ok(), "cidr={raw}");
+        }
+    }
+
+    #[test]
+    fn trusted_upstream_requires_exact_ip_and_port() {
+        let trusted: SocketAddr = "127.0.0.1:11434".parse().expect("addr");
+        let private: SocketAddr = "10.1.2.3:8080".parse().expect("addr");
+        let mapped: SocketAddr = "[::ffff:10.1.2.3]:8080".parse().expect("addr");
+        let policy = EgressPolicy::new()
+            .with_host_address_provider(Arc::new(MutableHostAddresses(Mutex::new(BTreeSet::new()))))
+            .with_trusted_upstream(trusted)
+            .with_trusted_upstream(private);
+        for ok in [trusted, private, mapped] {
+            assert_eq!(validate_egress_target(ok, &policy), Ok(()), "{ok}");
+            assert!(validate_connect_target(ok, &policy).is_ok(), "{ok}");
+        }
+        for neighbor in [
+            "127.0.0.1:11435",
+            "127.0.0.2:11434",
+            "10.1.2.3:8081",
+            "10.1.2.4:8080",
+        ] {
+            let addr: SocketAddr = neighbor.parse().expect("addr");
+            assert!(validate_egress_target(addr, &policy).is_err(), "{neighbor}");
+            assert!(
+                validate_connect_target(addr, &policy).is_err(),
+                "{neighbor}"
+            );
+        }
+        let zero: SocketAddr = "10.1.2.3:0".parse().expect("addr");
+        let zero_policy = policy.with_trusted_upstream(zero);
+        assert_eq!(
+            validate_egress_target(zero, &zero_policy),
+            Err(EgressDenyReason::InvalidTarget)
         );
     }
 

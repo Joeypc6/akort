@@ -138,6 +138,10 @@ impl RuntimeAdapter for WithAgentSockets {
         self.inner.runtime_class()
     }
 
+    fn seals_agent_bearer(&self) -> bool {
+        self.inner.seals_agent_bearer()
+    }
+
     fn low_memory(&self) -> CapabilitySupport {
         self.inner.low_memory()
     }

@@ -24,7 +24,7 @@ use crate::harness::pool::{
     LaunchSpec, PoolError, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass,
     SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted,
     TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, process_group_token,
-    terminate_verified,
+    redact_bearers, terminate_verified,
 };
 use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
@@ -587,7 +587,7 @@ async fn send_interrupt(session: &Session) -> Result<(), PoolError> {
 async fn drain_stderr(session: String, stderr: tokio::process::ChildStderr) {
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        tracing::debug!(%session, stderr = %line, "claude");
+        tracing::debug!(%session, stderr = %redact_bearers(&line), "claude");
     }
 }
 
@@ -605,7 +605,7 @@ async fn read_stream(
             Err(error) => break format!("claude stdout: {error}"),
         };
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
-            tracing::debug!(session = %session.external_session_id, %line, "unparsed claude output");
+            tracing::debug!(session = %session.external_session_id, line = %redact_bearers(&line), "unparsed claude output");
             continue;
         };
         handle_event(&session, &event, observer.as_deref()).await;

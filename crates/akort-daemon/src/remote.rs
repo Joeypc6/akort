@@ -1071,24 +1071,22 @@ impl AkortDaemon {
             {
                 return Err(invalid());
             }
-            let account = scheduler::ranked_accounts(
+            let ranked = scheduler::ranked_accounts(
                 tx.state(),
                 &candidate.route.pool_key,
                 tx.now.timestamp_millis(),
-            )
-            .into_iter()
-            .next()
-            .ok_or_else(|| issue(IssueCode::GateBlocked))?;
+            );
+            let account = scheduler::admitted_account(tx, &pin, &candidate.route, ranked)
+                .ok_or_else(|| issue(IssueCode::GateBlocked))?;
             let next = scheduler::install_pin(
                 tx,
                 &agent,
                 candidate.route,
                 &account,
-                pin.generation + 1,
                 RouteEventKind::Rollover,
                 cause,
                 "remote_inference_fallback",
-            );
+            )?;
             enqueue_slot_reservation(tx, &agent, &next);
             if let Some(meta) = tx.internal().agents.get_mut(&agent) {
                 meta.route_ordinal = ordinal;

@@ -1514,6 +1514,359 @@ async fn an_unrelated_servers_listing_failure_does_not_change_unknown_tool_resol
     rig.stop().await;
 }
 
+async fn mint_launch_bearer(
+    gateway: &McpGateway,
+    agent_id: &str,
+    mission_id: &str,
+    pin_generation: u64,
+) -> akort_daemon::mcp::MintedAgentToken {
+    let (authority, spec) = (
+        gateway.authority().clone(),
+        MintTokenSpec {
+            agent_id: agent_id.into(),
+            role_key: "implementer".into(),
+            mission_id: mission_id.into(),
+            owner_epoch: 1,
+            pin_generation,
+        },
+    );
+    gateway
+        .daemon()
+        .host(move |tx| Ok(authority.mint_superseding_in_tx(tx, &spec)))
+        .await
+        .expect("host")
+        .expect("tx")
+        .expect("mint launch bearer")
+}
+
+#[tokio::test]
+async fn respawn_revokes_superseded_bearer() {
+    let rig = Rig::start("mcp-gw-respawn").await;
+    let agent = "agent-mcp-respawn";
+    ensure_agent(&rig.daemon, agent, "implementer", ids::MISSION_LIVE).await;
+    let pin = ensure_live_pin(&rig.daemon, agent).await;
+    let tools = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+    let first = mint_launch_bearer(&rig.gateway, agent, ids::MISSION_LIVE, pin).await;
+    assert_eq!(
+        rig.post(Some(first.bearer()), &[], &tools).await.status,
+        200
+    );
+
+    let second = mint_launch_bearer(&rig.gateway, agent, ids::MISSION_LIVE, pin).await;
+    let old = rig.post(Some(first.bearer()), &[], &tools).await;
+    assert_eq!(old.status, 403, "{}", old.text());
+    assert_eq!(
+        old.json()["error"]["data"]["akort_code"],
+        json!("PERMISSION_DENIED")
+    );
+    assert_eq!(
+        rig.post(Some(second.bearer()), &[], &tools).await.status,
+        200
+    );
+
+    let other = "agent-mcp-respawn-bystander";
+    ensure_agent(&rig.daemon, other, "implementer", ids::MISSION_LIVE).await;
+    let other_pin = ensure_live_pin(&rig.daemon, other).await;
+    let bystander = mint_launch_bearer(&rig.gateway, other, ids::MISSION_LIVE, other_pin).await;
+    mint_launch_bearer(&rig.gateway, agent, ids::MISSION_LIVE, pin).await;
+    assert_eq!(
+        rig.post(Some(bystander.bearer()), &[], &tools).await.status,
+        200,
+        "another agent's bearer survives this agent's respawn"
+    );
+    rig.stop().await;
+}
+
+mod pin_bearer {
+    use akort_daemon::handoff::Route;
+    use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
+    use akort_daemon::harness::memory::FakeSampler;
+    use akort_daemon::harness::pool::{
+        AdapterRegistry, CancelOutcome, FakeAdapter, LaunchSpec, PoolError, Prepared,
+        ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
+        SessionLaunch, TerminateOutcome, TurnAccepted, TurnAttempt, TurnReconcile, TurnRequest,
+    };
+    use akort_daemon::harness::runner::PoolRunner;
+    use akort_daemon::harness::session_store as store;
+    use akort_daemon::harness::settle::TurnLedger;
+    use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
+    use akort_daemon::mission::OUTBOX_KIND_RESTART_AGENT;
+    use akort_daemon::process::ProcfsHost;
+    use akort_daemon::state::DaemonState;
+    use akort_daemon::{AkortDaemon, Io};
+
+    use super::*;
+
+    const AGENT: &str = "agent-mcp-pinned";
+
+    struct EnvRecorder {
+        fake: Arc<FakeAdapter>,
+        envs: parking_lot::Mutex<Vec<BTreeMap<String, String>>>,
+    }
+
+    impl EnvRecorder {
+        fn bearer(&self, launch: usize) -> String {
+            self.envs.lock()[launch]
+                .get("AKORT_AGENT_TOKEN")
+                .cloned()
+                .expect("the launch carried a bearer")
+        }
+    }
+
+    impl RuntimeAdapter for EnvRecorder {
+        fn adapter_key(&self) -> &'static str {
+            self.fake.adapter_key()
+        }
+        fn runtime_class(&self) -> RuntimeClass {
+            self.fake.runtime_class()
+        }
+        fn prepare<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+        ) -> Io<'a, Result<Prepared, PoolError>> {
+            self.fake.prepare(key, spec)
+        }
+        fn spawn<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.envs.lock().push(spec.env.clone());
+            self.fake.spawn(key, spec, binding)
+        }
+        fn resume<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            external_session_id: &'a str,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.envs.lock().push(spec.env.clone());
+            self.fake.resume(key, spec, external_session_id, binding)
+        }
+        fn reattach<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+            self.fake.reattach(key, binding)
+        }
+        fn terminate<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+        ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+            self.fake.terminate(launch)
+        }
+        fn deliver_turn<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+            turn: &'a TurnRequest,
+        ) -> Io<'a, Result<TurnAccepted, PoolError>> {
+            self.fake.deliver_turn(launch, turn)
+        }
+        fn reconcile_turn<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+            intent_key: &'a str,
+        ) -> Io<'a, TurnReconcile> {
+            self.fake.reconcile_turn(launch, intent_key)
+        }
+        fn turn_identity<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+            attempt: &'a TurnAttempt,
+        ) -> Io<'a, Option<String>> {
+            self.fake.turn_identity(launch, attempt)
+        }
+        fn cancel_provider_turn<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+            attempt: &'a TurnAttempt,
+            provider_turn_id: &'a str,
+        ) -> Io<'a, CancelOutcome> {
+            self.fake
+                .cancel_provider_turn(launch, attempt, provider_turn_id)
+        }
+    }
+
+    struct Specs;
+
+    impl LaunchSpecSource for Specs {
+        fn launch_spec(
+            &self,
+            _state: &DaemonState,
+            _key: &SessionKey,
+        ) -> Result<LaunchSpec, WorkspaceError> {
+            Ok(LaunchSpec {
+                cwd: std::env::temp_dir(),
+                ..LaunchSpec::default()
+            })
+        }
+    }
+
+    fn claude_route() -> v1::RouteTarget {
+        v1::RouteTarget {
+            environment_id: ids::ENV_LOCAL.into(),
+            harness_key: ids::HARNESS_CLAUDE.into(),
+            model_key: ids::MODEL_CLAUDE_OPUS.into(),
+            pool_key: ids::POOL_CLAUDE.into(),
+            effort_key: None,
+            execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+        }
+    }
+
+    fn pin_of(daemon: &AkortDaemon) -> v1::Pin {
+        daemon
+            .read(|s| s.get::<v1::Pin>(AGENT).cloned())
+            .expect("pin")
+    }
+
+    async fn route_to(daemon: &AkortDaemon, account: &str) -> v1::Pin {
+        let receipt = daemon
+            .submit(
+                &common::owner(),
+                v1::SetAgentRouteRequest {
+                    meta: common::meta(common::entity(AGENT), 0),
+                    agent_id: AGENT.into(),
+                    target_route: Some(claude_route()),
+                    context_policy: Some(v1::ContextPolicy::Keep as i32),
+                    apply_timing: Some(v1::RouteApplyTiming::Immediate as i32),
+                    expected_generation: pin_of(daemon).generation,
+                    target_account_key: Some(account.into()),
+                },
+            )
+            .await
+            .expect("set route");
+        common::assert_accepted(&receipt);
+        pin_of(daemon)
+    }
+
+    async fn restart_rows(daemon: &AkortDaemon) -> i64 {
+        daemon
+            .query_ledger(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE kind = ?1",
+                    [OUTBOX_KIND_RESTART_AGENT],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+            })
+            .await
+            .expect("count restarts")
+    }
+
+    async fn status(rig: &Rig, bearer: &str) -> u16 {
+        rig.post(
+            Some(bearer),
+            &[],
+            &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+        )
+        .await
+        .status
+    }
+
+    #[tokio::test]
+    async fn warm_claude_session_gets_a_credentialed_relaunch_when_the_pin_generation_moves() {
+        let rig = Rig::start("mcp-gw-pinned").await;
+        let daemon = rig.daemon.clone();
+        ensure_agent(&daemon, AGENT, "implementer", ids::MISSION_LIVE).await;
+        ensure_live_pin(&daemon, AGENT).await;
+        daemon
+            .host(|tx| {
+                let mut agent = tx.get::<v1::Agent>(AGENT).cloned().expect("agent");
+                agent.state = Some(v1::AgentState::Waiting as i32);
+                tx.put(agent);
+                tx.internal()
+                    .agents
+                    .get_mut(AGENT)
+                    .expect("meta")
+                    .turn_settled = true;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("settle agent");
+
+        let recorder = Arc::new(EnvRecorder {
+            fake: Arc::new(FakeAdapter::new(
+                "claude",
+                RuntimeClass::PerSessionSubprocess,
+            )),
+            envs: parking_lot::Mutex::new(Vec::new()),
+        });
+        let registry = AdapterRegistry::empty().with(recorder.clone());
+        let hibernator = Arc::new(
+            Hibernator::new(
+                daemon.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                common::clock(),
+                Arc::new(ProcfsHost),
+            )
+            .with_registry(&registry)
+            .with_launch_specs(Arc::new(Specs))
+            .with_token_authority(rig.gateway.authority().clone()),
+        );
+        let runner = PoolRunner::new(
+            daemon.clone(),
+            &registry,
+            hibernator.clone(),
+            Arc::new(TurnLedger::new(daemon.clone())),
+        );
+
+        let team = route_to(&daemon, ids::ACCOUNT_CLAUDE_TEAM).await;
+        let team_key = Route::new(&claude_route(), ids::ACCOUNT_CLAUDE_TEAM).session_key(AGENT);
+        let turn = store::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
+            .await
+            .expect("fence");
+        assert!(matches!(
+            hibernator
+                .launch_fresh(&team_key, turn)
+                .await
+                .expect("launch"),
+            WakeOutcome::Resumed { .. }
+        ));
+        let first = recorder.bearer(0);
+        assert_eq!(status(&rig, &first).await, 200);
+
+        let same = route_to(&daemon, ids::ACCOUNT_CLAUDE_TEAM).await;
+        assert_eq!(same.generation, team.generation, "a no-op keeps the pin");
+        assert_eq!(restart_rows(&daemon).await, 0);
+        assert_eq!(status(&rig, &first).await, 200, "no-op keeps MCP access");
+
+        let max = route_to(&daemon, ids::ACCOUNT_CLAUDE_MAX).await;
+        assert!(max.generation > team.generation);
+        assert_eq!(status(&rig, &first).await, 403);
+        assert_eq!(restart_rows(&daemon).await, 0, "the target was never warm");
+
+        let back = route_to(&daemon, ids::ACCOUNT_CLAUDE_TEAM).await;
+        assert!(
+            back.generation > max.generation,
+            "never a released generation"
+        );
+        assert_eq!(
+            restart_rows(&daemon).await,
+            1,
+            "the warm session must relaunch"
+        );
+        let drained = daemon.drain_agent_outbox(&runner).await.expect("drain");
+        assert_eq!(drained.settled, 1, "{drained:?}");
+
+        let relaunched = recorder.envs.lock().len() - 1;
+        let fresh = recorder.bearer(relaunched);
+        assert_ne!(fresh, first);
+        assert_eq!(
+            status(&rig, &fresh).await,
+            200,
+            "the relaunch is credentialed"
+        );
+        assert_eq!(status(&rig, &first).await, 403);
+        rig.stop().await;
+    }
+}
+
 mod wave3c_e {
     use super::*;
     use akort_daemon::authz::effective_role_class;
