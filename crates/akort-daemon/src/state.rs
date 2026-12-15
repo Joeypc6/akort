@@ -298,6 +298,9 @@ pub struct NodeMeta {
     /// Review generation of the latest APPROVE.
     #[serde(default)]
     pub last_approve_generation: Option<u64>,
+    /// `ownership_version` at the latest APPROVE; locks granted after it form the review delta.
+    #[serde(default)]
+    pub approved_ownership_version: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

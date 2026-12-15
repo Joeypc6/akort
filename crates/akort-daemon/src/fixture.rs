@@ -1183,6 +1183,7 @@ fn plan_node(tx: &mut Tx, seed: &NodeSeed<'_>, attestation: Option<Attestation>)
             review_round_override: None,
             rereview_after_generation: None,
             last_approve_generation: None,
+            approved_ownership_version: None,
         },
     );
 }
