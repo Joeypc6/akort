@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tonic::Status;
@@ -245,16 +245,120 @@ fn stale() -> Rejection {
     issue(IssueCode::StaleTurn)
 }
 
+/// Authoritative binding of `project_id`, `repo_root` and mission `owner_epoch`: the immutable `verify:<attempt_id>` payload; claim and settle compare it to current state (`STALE_TURN` on mismatch).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct AttemptBinding {
+    pub project_id: String,
+    pub repo_root: Option<String>,
+    pub owner_epoch: u64,
+}
+
+impl AttemptBinding {
+    /// `NodeMeta.mission_id → Mission.project_id → project_repo_bindings.repo_root`, plus the mission's owner epoch.
+    fn current(tx: &Tx, lane_id: &str) -> Result<Self, Rejection> {
+        let mission_id = tx
+            .internal_ref()
+            .nodes
+            .get(lane_id)
+            .map(|meta| meta.mission_id.clone())
+            .unwrap_or_default();
+        let owner_epoch = tx
+            .internal_ref()
+            .missions
+            .get(&mission_id)
+            .map_or(0, |mission| mission.owner_epoch);
+        let project_id = tx
+            .get::<v1::Mission>(&mission_id)
+            .map(|mission| mission.project_id.clone())
+            .unwrap_or_default();
+        let repo_root = if project_id.is_empty() {
+            None
+        } else {
+            tx.sql
+                .query_row(
+                    "SELECT repo_root FROM project_repo_bindings WHERE project_id = ?1",
+                    params![project_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?
+        };
+        Ok(Self {
+            project_id,
+            repo_root,
+            owner_epoch,
+        })
+    }
+}
+
+/// One `verify:<attempt_id>` outbox row: its immutable binding, state and claim generation.
+pub(crate) struct AttemptRow {
+    pub binding: AttemptBinding,
+    pub state: String,
+    pub claim_generation: u64,
+}
+
+pub(crate) fn attempt_row(tx: &Tx, attempt_id: &str) -> Result<Option<AttemptRow>, Rejection> {
+    let row: Option<(Vec<u8>, String, i64)> = tx
+        .sql
+        .query_row(
+            "SELECT payload, state, claim_generation FROM outbox WHERE intent_key = ?1 AND kind = ?2",
+            params![intent_key(attempt_id), VERIFY_KIND],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    Ok(row.and_then(|(payload, state, claim_generation)| {
+        let binding = serde_json::from_slice(&payload).ok()?;
+        Some(AttemptRow {
+            binding,
+            state,
+            claim_generation: claim_generation as u64,
+        })
+    }))
+}
+
+/// The unsettled attestation of `attempt_id` and its row, only while SHAs, grant, policy, evidence, PR head, epoch and repo binding all still hold.
+pub(crate) fn current_attempt(
+    tx: &Tx,
+    lane_id: &str,
+    attempt_id: &str,
+) -> Result<(Attestation, AttemptRow), Rejection> {
+    let node = live_node(tx, lane_id)?;
+    let attestation = tx
+        .internal_ref()
+        .nodes
+        .get(lane_id)
+        .and_then(|meta| meta.attestation.clone())
+        .filter(|a| !attempt_id.is_empty() && a.attempt_id == attempt_id && a.passed.is_none())
+        .ok_or_else(stale)?;
+    let row = attempt_row(tx, attempt_id)?
+        .filter(|row| row.state != "done")
+        .ok_or_else(stale)?;
+    let policy = lane_policy(tx.state(), lane_id);
+    let pr_head = crate::plan_engine::review_gates::lane_pr(tx.state(), lane_id)
+        .map(|pr| pr.head_sha.as_str())
+        .filter(|head| !head.is_empty());
+    let holds = git::is_sha_pair(&attestation.baseline_id, &attestation.head_sha)
+        && pr_head.is_none_or(|head| head == attestation.head_sha)
+        && attestation.scope_grant_version == node.ownership_version
+        && attestation.policy_hash == policy_hash(policy.budget.as_ref())
+        && attestation.commands_hash == commands_hash(&policy.commands)
+        && attestation.evidence_revision == node.evidence_revision
+        && attestation.owner_epoch == row.binding.owner_epoch
+        && AttemptBinding::current(tx, lane_id)? == row.binding;
+    if !holds {
+        return Err(stale());
+    }
+    Ok((attestation, row))
+}
+
 /// `PlanVerifyLane`: mints a UUIDv7 attempt bound to the full tuple and enqueues `verify:<attempt_id>`.
 pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest) -> Decision {
     let lane_id = node_target(&request.meta)?;
     let mut node = live_node(tx, &lane_id)?;
-    let baseline = request
-        .baseline_ref
-        .as_ref()
-        .filter(|baseline| !baseline.id.is_empty())
-        .ok_or_else(invalid)?;
-    if request.head_sha.is_empty() {
+    let baseline = request.baseline_ref.as_ref().ok_or_else(invalid)?;
+    if !git::is_sha_pair(&baseline.id, &request.head_sha) {
         return Err(invalid());
     }
     let unmet = contracts::required_outputs_blockers(tx.state(), tx.env, &lane_id);
@@ -279,12 +383,8 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     if !unchanged {
         node.evidence_revision += 1;
     }
+    let binding = AttemptBinding::current(tx, &lane_id)?;
     let attempt_id = uuid::Uuid::now_v7().to_string();
-    let owner_epoch = request
-        .meta
-        .as_ref()
-        .and_then(|meta| meta.target.as_ref())
-        .map_or(0, |target| target.owner_epoch);
     let attestation = Attestation {
         head_sha: key.head_sha,
         baseline_id: baseline.id.clone(),
@@ -295,7 +395,7 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
         scope_grant_version: key.scope_grant_version,
         policy_hash: key.policy_hash,
         commands_hash: key.commands_hash,
-        owner_epoch,
+        owner_epoch: binding.owner_epoch,
         ..Default::default()
     };
     tx.internal()
@@ -310,11 +410,13 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
             params![VERIFY_KIND, lane_id],
         )
         .map_err(sql_error)?;
+    let payload =
+        serde_json::to_vec(&binding).expect("string and integer binding always serializes");
     tx.enqueue(
         intent_key(&attempt_id),
         VERIFY_KIND,
         ("plan_nodes", &lane_id),
-        Vec::new(),
+        payload,
     );
     let revision = node.revision;
     if !unchanged {
@@ -345,7 +447,7 @@ pub(crate) struct Settlement {
     pub failed_entries_total: u64,
 }
 
-/// Settles one verify attempt strictly by `attempt_id`; a stale tuple is `STALE_TURN`.
+/// Settles one verify attempt strictly by `attempt_id`; a stale tuple or an already settled attempt is `STALE_TURN`.
 pub fn settle_attempt(
     tx: &mut Tx,
     lane_id: &str,
@@ -355,7 +457,7 @@ pub fn settle_attempt(
     settle(tx, lane_id, attempt_id, passed, None)
 }
 
-/// Rechecks the full tuple (and, for the worker, its live claim), then records the result atomically.
+/// The single settlement path (host, worker, recovery): full-tuple recheck, then one atomic `→ done` transition.
 pub(crate) fn settle(
     tx: &mut Tx,
     lane_id: &str,
@@ -363,39 +465,22 @@ pub(crate) fn settle(
     passed: bool,
     worker: Option<&Settlement>,
 ) -> Result<(), Rejection> {
-    let node = live_node(tx, lane_id)?;
-    let attestation = tx
-        .internal_ref()
-        .nodes
-        .get(lane_id)
-        .and_then(|meta| meta.attestation.clone())
-        .filter(|attestation| !attempt_id.is_empty() && attestation.attempt_id == attempt_id)
-        .ok_or_else(stale)?;
-    if !EvidenceKey::current(tx.state(), &node, &attestation.head_sha).matches(&attestation)
-        || attestation.evidence_revision != node.evidence_revision
-    {
+    let (attestation, _) = current_attempt(tx, lane_id, attempt_id)?;
+    let key = intent_key(attempt_id);
+    let transitioned = match worker {
+        Some(settlement) => tx.sql.execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
+            params![key, settlement.claim_generation as i64],
+        ),
+        None => tx.sql.execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND state != 'done'",
+            params![key],
+        ),
+    }
+    .map_err(sql_error)?;
+    if transitioned != 1 {
         return Err(stale());
     }
-    let key = intent_key(attempt_id);
-    if let Some(settlement) = worker {
-        let claimed: bool = tx
-            .sql
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
-                params![key, settlement.claim_generation as i64],
-                |row| row.get(0),
-            )
-            .map_err(sql_error)?;
-        if !claimed {
-            return Err(stale());
-        }
-    }
-    tx.sql
-        .execute(
-            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
-            params![key],
-        )
-        .map_err(sql_error)?;
     let head_sha = attestation.head_sha.clone();
     let mut settled = Attestation {
         passed: Some(passed),

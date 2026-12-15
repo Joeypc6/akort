@@ -87,7 +87,7 @@ pub(crate) fn diff_entries(
     config: &VerifyConfig,
     sink: &mut dyn DiffSink,
 ) -> Result<DiffCounts, VerifyAbort> {
-    if !is_hex_sha(base) || base.len() != head.len() || !is_hex_sha(head) {
+    if !is_sha_pair(base, head) {
         return Err(unavailable_abort());
     }
     let (empty_tree, empty_blob) = match base.len() {
@@ -111,17 +111,8 @@ pub(crate) fn diff_entries(
             .args(mode_flags)
             .args(SHARED_DIFF_FLAGS)
             .args([format!("{base}^{{commit}}"), format!("{head}^{{commit}}"), "--".to_owned()])
-            .current_dir(repo)
-            .env_clear()
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
-            .env("LC_ALL", "C")
-            .stdin(Stdio::null())
+            .current_dir(repo);
+        pin_object_policy(&mut command, home.path())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         GitChild::spawn(command)
@@ -180,6 +171,38 @@ fn is_hex_sha(rev: &str) -> bool {
     matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Full lowercase hex object ids of one hash algorithm; the only revisions a verify attempt accepts.
+pub(super) fn is_sha_pair(base: &str, head: &str) -> bool {
+    is_hex_sha(base) && is_hex_sha(head) && base.len() == head.len()
+}
+
+/// Object policy for every verify git child: pinned env only, no replace refs, lazy fetch or system/global config.
+pub(super) fn pin_object_policy<'c>(command: &'c mut Command, home: &Path) -> &'c mut Command {
+    command
+        .env_clear()
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+}
+
+/// `git -C <dir> --no-replace-objects -c core.commitGraph=false` under `pin_object_policy`.
+pub(super) fn pinned_git(dir: &Path, home: &Path) -> Command {
+    let mut command = Command::new(git_binary().unwrap_or(Path::new("git")));
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(["--no-replace-objects", "-c", "core.commitGraph=false"]);
+    pin_object_policy(&mut command, home);
+    command
+}
+
 fn at_eof<R: BufRead>(reader: &mut R) -> Result<(), Status> {
     match reader.fill_buf() {
         Ok([]) => Ok(()),
@@ -205,16 +228,16 @@ fn classify_exit(status: io::Result<ExitStatus>, stderr_tail: &[u8]) -> Result<(
 }
 
 /// An isolated `HOME` for the git children, removed on drop.
-struct TempHome(PathBuf);
+pub(super) struct TempHome(PathBuf);
 
 impl TempHome {
-    fn new() -> io::Result<Self> {
+    pub(super) fn new() -> io::Result<Self> {
         let path = std::env::temp_dir().join(format!("akort-verify-home-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir(&path)?;
         Ok(Self(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
