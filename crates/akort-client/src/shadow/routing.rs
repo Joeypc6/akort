@@ -798,6 +798,40 @@ pub(crate) fn validate_route(
 }
 
 impl Shared {
+    /// Observed-only, like the daemon's `roi_summary`: the shadow keeps no review or guardrail telemetry, so those fields stay zero.
+    pub(crate) fn get_mission_roi_summary(&self, req: v1::Target) -> R<v1::MissionRoiSummary> {
+        let mission_id = req
+            .mission_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ClientError::InvalidArgument("mission_id is required".into()))?;
+        let w = self.world.lock();
+        let mut summary = v1::MissionRoiSummary {
+            target: Some(req),
+            ..Default::default()
+        };
+        let in_mission = |sample: &&v1::UsageSample| {
+            w.agent_mission(&sample.agent_id).as_deref() == Some(mission_id.as_str())
+        };
+        for sample in w.usage.values().filter(in_mission) {
+            let cost = sample.cost_micros.unwrap_or(0);
+            summary.observed_cost_micros = summary.observed_cost_micros.saturating_add(cost);
+            if sample.is_coordinator {
+                summary.coordinator_cost_micros =
+                    summary.coordinator_cost_micros.saturating_add(cost);
+            }
+            if let (Some(actual), Some(root)) = (sample.cost_micros, sample.root_model_cost_micros)
+            {
+                let saved = i64::try_from(root).unwrap_or(i64::MAX)
+                    - i64::try_from(actual).unwrap_or(i64::MAX);
+                summary.routing_savings_micros =
+                    summary.routing_savings_micros.saturating_add(saved);
+            }
+            summary.compactions_observed += u64::from(sample.compaction_occurred);
+        }
+        Ok(summary)
+    }
+
     pub(crate) fn spawn(&self, req: v1::SpawnRequest) -> R<v1::Receipt> {
         self.command("spawn", &req, req.meta.as_ref(), |w, _| {
             let parent = w
@@ -1442,4 +1476,105 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
     } else {
         Committed::completed(r)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use akort_daemon::{AkortDaemon, DaemonConfig};
+
+    use crate::shadow::ShadowBackend;
+    use crate::shadow::atlas::{
+        AGENT_COORDINATOR, AGENT_EVENTS, AGENT_QUALITY, ENV_LOCAL, MISSION_LIVE,
+    };
+    use crate::{AkortClient, v1};
+
+    fn call(
+        event: &str,
+        agent: &str,
+        is_coordinator: bool,
+        cost: Option<u64>,
+        root: Option<u64>,
+        compaction: bool,
+    ) -> v1::UsageSample {
+        v1::UsageSample {
+            event_id: event.to_owned(),
+            agent_id: agent.to_owned(),
+            cost_micros: cost,
+            root_model_cost_micros: root,
+            is_coordinator,
+            compaction_occurred: compaction,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn shadow_roi_summary_equals_the_daemon_over_coordinator_savings_and_compaction_rows() {
+        let samples = [
+            call("evt-coord", AGENT_COORDINATOR, true, Some(300), None, false),
+            call(
+                "evt-worker",
+                AGENT_QUALITY,
+                false,
+                Some(100),
+                Some(400),
+                true,
+            ),
+            call("evt-unpriced", AGENT_EVENTS, false, None, Some(50), false),
+        ];
+        let (backend, _) = ShadowBackend::atlas();
+        {
+            let mut world = backend.shared.world.lock();
+            world.usage = samples
+                .iter()
+                .map(|s| (s.event_id.clone(), s.clone()))
+                .collect();
+        }
+        let target = v1::Target {
+            environment_id: ENV_LOCAL.to_owned(),
+            mission_id: Some(MISSION_LIVE.to_owned()),
+            ..Default::default()
+        };
+        let shadow = backend
+            .get_mission_roi_summary(target.clone())
+            .await
+            .expect("shadow roi");
+
+        let dir = std::env::temp_dir().join(format!("akort-roi-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("open daemon");
+        let mut sql = String::new();
+        for (ordinal, s) in samples.iter().enumerate() {
+            let opt = |v: Option<u64>| v.map_or("NULL".to_owned(), |v| v.to_string());
+            sql.push_str(&format!(
+                "INSERT INTO usage_calls (event_id, mission_id, agent_id, role_key, is_coordinator, account_key, harness_key, model_key, call_ordinal, uncached_in_tokens, cached_read_tokens, output_tokens, context_window_tokens, compaction_occurred, cost_micros, root_model_cost_micros, occurred_at) VALUES ('{}', '{MISSION_LIVE}', '{}', '', {}, 'a', 'h', 'm', {ordinal}, 0, 0, 0, 0, {}, {}, {}, '2026-01-01T00:00:00Z');",
+                s.event_id,
+                s.agent_id,
+                u8::from(s.is_coordinator),
+                u8::from(s.compaction_occurred),
+                opt(s.cost_micros),
+                opt(s.root_model_cost_micros),
+            ));
+        }
+        let daemon_summary = daemon
+            .host(move |tx| {
+                tx.sql.execute_batch(&sql).expect("seed usage_calls");
+                Ok(akort_daemon::telemetry::roi_summary(tx.sql, &target))
+            })
+            .await
+            .expect("host")
+            .expect("decide")
+            .expect("daemon roi");
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(shadow, daemon_summary);
+        assert_eq!(
+            (
+                shadow.observed_cost_micros,
+                shadow.coordinator_cost_micros,
+                shadow.routing_savings_micros,
+                shadow.compactions_observed,
+            ),
+            (400, 300, 300, 1)
+        );
+    }
 }

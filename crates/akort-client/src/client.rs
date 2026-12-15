@@ -129,6 +129,7 @@ macro_rules! for_each_unary_rpc {
                 list_pins(ListPinsRequest) -> ListPinsResponse;
                 list_quotas(ListQuotasRequest) -> ListQuotasResponse;
                 list_usage(ListUsageRequest) -> ListUsageResponse;
+                get_mission_roi_summary(Target) -> MissionRoiSummary;
                 list_capabilities(ListCapabilitiesRequest) -> ListCapabilitiesResponse;
                 list_policies(ListPoliciesRequest) -> ListPoliciesResponse;
                 list_fallback_entries(ListFallbackEntriesRequest) -> ListFallbackEntriesResponse;

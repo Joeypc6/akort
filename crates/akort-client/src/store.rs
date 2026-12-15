@@ -173,6 +173,7 @@ pub struct StoreSnapshot {
     pub plan_edges: Arc<BTreeMap<String, v1::Edge>>,
     pub findings: Arc<BTreeMap<String, v1::Finding>>,
     pub lane_gates: Arc<BTreeMap<String, v1::LaneGate>>,
+    pub roi_summaries: Arc<BTreeMap<String, v1::MissionRoiSummary>>,
     pub file_locks: Arc<BTreeMap<String, v1::FileLock>>,
     pub prs: Arc<BTreeMap<String, v1::PullRequest>>,
     pub pins: Arc<BTreeMap<String, v1::Pin>>,
@@ -2229,6 +2230,20 @@ impl AkortStore {
             Arc::make_mut(&mut state.view.lane_gates).insert(node_id, gate.clone());
             inner.publish(&mut state);
             Ok(gate)
+        })
+    }
+
+    /// Fetches a mission's observed ROI summary and caches it until a usage change invalidates it.
+    pub fn mission_roi_summary(&self, mission_id: &str) -> Rpc<v1::MissionRoiSummary> {
+        let inner = self.inner.clone();
+        let target = self.mission_target(mission_id);
+        let mission_id = mission_id.to_owned();
+        Box::pin(async move {
+            let summary = inner.client.get_mission_roi_summary(target).await?;
+            let mut state = inner.state.lock();
+            Arc::make_mut(&mut state.view.roi_summaries).insert(mission_id, summary.clone());
+            inner.publish(&mut state);
+            Ok(summary)
         })
     }
 

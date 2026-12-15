@@ -1662,30 +1662,12 @@ impl Shared {
 
     pub(crate) fn plan_verify_lane(&self, req: v1::PlanVerifyLaneRequest) -> R<v1::Receipt> {
         self.command("plan_verify_lane", &req, req.meta.as_ref(), |w, ctx| {
-            let node_id = w.node_target(ctx)?;
-            let failing = w
-                .lane_blockers(&node_id, true)
-                .iter()
-                .any(|b| b.reason_code == "check_failed");
-            let id = w.next_id("landing");
-            let state = if failing {
-                v1::LandingStageState::Failed
-            } else {
-                v1::LandingStageState::Succeeded
-            };
-            let stage = v1::LandingStage {
-                r#ref: Some(w.r("landing_stage", &id, 1)),
-                lane_id: node_id.clone(),
-                repo_id: "atlas-app".to_owned(),
-                kind: Some(v1::LandingStageKind::Verify as i32),
-                state: Some(state as i32),
-                head_sha: req.head_sha.clone(),
-                receipt_ref: Some(w.r("receipt", &ctx.request_id, 1)),
-            };
-            let r = stage.r#ref.clone().unwrap_or_default();
-            w.landing_stages.insert(id, stage);
-            w.emit(Change::Invalidated(r.clone()));
-            Ok(Committed::completed(r))
+            w.node_target(ctx)?;
+            if req.head_sha.is_empty() || req.baseline_ref.is_none() {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let attempt_id = uuid::Uuid::now_v7().to_string();
+            Ok(Committed::accepted(w.r("attestations", &attempt_id, 1)))
         })
     }
 
