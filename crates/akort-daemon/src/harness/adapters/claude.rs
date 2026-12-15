@@ -1,0 +1,720 @@
+//! Official `claude` CLI: one contained `claude -p` stream-json subprocess per session, never PID-adopted.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::task::JoinHandle;
+
+use super::Observed;
+use super::replay::render_replay;
+use crate::Io;
+use crate::containment::{
+    ContainmentError, ContainmentMode, ContainmentPolicy, ENV_AGENT_TOKEN, NetworkMode, SpawnIo,
+    WorkerSandboxSpec, agent_socket_dir, ensure_agent_home_dir, launch_contained,
+};
+use crate::harness::pool::{
+    LaunchSpec, PoolError, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass,
+    SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted,
+    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, process_group_token,
+    terminate_verified,
+};
+use crate::mcp::advisories::UsageSample;
+use crate::mcp::gateway::MCP_SOCKET_FILE;
+use crate::process::{ProcessHost, ProcfsHost};
+
+pub const EGRESS_SOCKET_FILE: &str = "egress.sock";
+const ENV_CLAUDE_CONFIG_DIR: &str = "CLAUDE_CONFIG_DIR";
+
+/// The stdio MCP server claude starts to reach the agent's `mcp.sock`; the socket path is appended to `args`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpBridge {
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// Launch settings for the `claude` CLI; spawn refuses without `state_dir` and `mcp_bridge`.
+#[derive(Debug, Clone)]
+pub struct ClaudeConfig {
+    pub binary: PathBuf,
+    /// Daemon state dir that owns `agent-sockets/<agent_id>/mcp.sock`.
+    pub state_dir: Option<PathBuf>,
+    pub containment: ContainmentPolicy,
+    pub mcp_bridge: Option<McpBridge>,
+    /// Route traffic through `agent-sockets/<agent_id>/egress.sock`; otherwise the session is offline.
+    pub egress_proxy: bool,
+    pub extra_args: Vec<String>,
+    /// How long a session may take to exit on stdin EOF before it is SIGTERMed.
+    pub eof_grace: Duration,
+    /// How long a SIGTERMed session may take to exit before it is SIGKILLed through its unreaped handle.
+    pub term_grace: Duration,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self {
+            binary: PathBuf::from("claude"),
+            state_dir: None,
+            containment: ContainmentPolicy::new(),
+            mcp_bridge: None,
+            egress_proxy: false,
+            extra_args: Vec::new(),
+            eof_grace: Duration::from_secs(5),
+            term_grace: Duration::from_secs(5),
+        }
+    }
+}
+
+pub struct ClaudeCli {
+    host: Arc<dyn ProcessHost>,
+    config: ClaudeConfig,
+    observer: Option<Arc<dyn TurnObserver>>,
+    sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+}
+
+/// One live `claude` process, keyed in [`ClaudeCli`] by its `session_bind_token`.
+struct Session {
+    agent_id: String,
+    external_session_id: String,
+    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    child: tokio::sync::Mutex<Child>,
+    book: Mutex<TurnBook>,
+    io_tasks: Mutex<Vec<JoinHandle<()>>>,
+    mode: ContainmentMode,
+}
+
+#[derive(Default)]
+struct TurnBook {
+    delivered: BTreeMap<String, TurnAccepted>,
+    /// Turns written to stdin and not yet settled; claude answers them in order.
+    queue: VecDeque<Queued>,
+    closed: Option<String>,
+    cumulative_input_tokens: u64,
+}
+
+struct Queued {
+    attempt: TurnAttempt,
+    cancel_requested: bool,
+}
+
+impl ClaudeCli {
+    pub fn new(host: Arc<dyn ProcessHost>, config: ClaudeConfig) -> Self {
+        Self {
+            host,
+            config,
+            observer: None,
+            sessions: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    pub fn observer(&self) -> Option<&Arc<dyn TurnObserver>> {
+        self.observer.as_ref()
+    }
+
+    /// How the live session behind `launch` was contained, if this adapter owns it.
+    pub fn containment_mode(&self, launch: &SessionLaunch) -> Option<ContainmentMode> {
+        self.sessions
+            .lock()
+            .get(&launch.session_bind_token)
+            .map(|session| session.mode)
+    }
+
+    fn session(&self, launch: &SessionLaunch) -> Result<Arc<Session>, PoolError> {
+        self.sessions
+            .lock()
+            .get(&launch.session_bind_token)
+            .cloned()
+            .ok_or_else(|| {
+                PoolError::TurnRejected(format!(
+                    "claude: no live session for {}",
+                    launch.external_session_id
+                ))
+            })
+    }
+
+    fn launch(
+        &self,
+        key: &SessionKey,
+        spec: &LaunchSpec,
+        binding: &SessionBinding,
+        resume: Option<&str>,
+    ) -> Result<SessionLaunch, PoolError> {
+        let config = &self.config;
+        let state_dir = config.state_dir.as_deref().ok_or_else(|| {
+            PoolError::LaunchRefused("claude: no daemon state_dir configured".into())
+        })?;
+        let bridge = config.mcp_bridge.as_ref().ok_or_else(|| {
+            PoolError::LaunchRefused(
+                "claude: no MCP bridge configured; refusing an MCP-less session".into(),
+            )
+        })?;
+        let sock_dir = agent_socket_dir(state_dir, &key.agent_id).map_err(launch_error)?;
+        let mcp_sock = sock_dir.join(MCP_SOCKET_FILE);
+        // claude keeps its session store under CLAUDE_CONFIG_DIR; it must outlive the process for `--resume`.
+        let home = ensure_agent_home_dir(state_dir, &key.agent_id).map_err(launch_error)?;
+        let external_session_id =
+            resume.map_or_else(|| uuid::Uuid::now_v7().to_string(), str::to_owned);
+        let args = launch_args(
+            config,
+            bridge,
+            &mcp_sock,
+            spec,
+            resume,
+            &external_session_id,
+        );
+
+        let mut sandbox = WorkerSandboxSpec::new(&key.agent_id, &spec.cwd, &sock_dir)
+            .with_mcp_sock_path(&mcp_sock)
+            .with_allow_uncontained_local_workers(
+                config.containment.allow_uncontained_local_workers,
+            );
+        if config.egress_proxy {
+            sandbox = sandbox.with_network_mode(NetworkMode::EgressProxy {
+                egress_sock_path: sock_dir.join(EGRESS_SOCKET_FILE),
+            });
+        }
+        for (name, value) in &spec.env {
+            sandbox = match name.as_str() {
+                ENV_AGENT_TOKEN => sandbox.with_agent_bearer_token(value.clone()),
+                _ => sandbox.with_extra_env(name.clone(), value.clone()),
+            };
+        }
+        sandbox = sandbox
+            .with_rw_path(&home)
+            .with_extra_env(ENV_CLAUDE_CONFIG_DIR, home.to_string_lossy());
+        let io = SpawnIo {
+            stdin: Stdio::piped(),
+            stdout: Stdio::piped(),
+            stderr: Stdio::piped(),
+        };
+        let contained = launch_contained(&config.containment, &sandbox, &config.binary, &args, io)
+            .map_err(launch_error)?;
+        let mut child = contained.child;
+        let identity = child
+            .id()
+            .and_then(|pid| ProcfsHost::start_identity(pid).map(|identity| (pid, identity)));
+        let Some((pid, start_identity)) = identity else {
+            let _ = child.start_kill();
+            return Err(PoolError::Launch(
+                "claude: launched process has no verifiable identity".into(),
+            ));
+        };
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.start_kill();
+            return Err(PoolError::Launch("claude: stdio pipes missing".into()));
+        };
+
+        let launch = SessionLaunch {
+            pid: Some(pid),
+            start_identity: Some(start_identity),
+            external_session_id: external_session_id.clone(),
+            control_channel_uri: None,
+            session_bind_token: binding.session_bind_token.clone(),
+            process_group_token: own_process_group(pid),
+        };
+        let session = Arc::new(Session {
+            agent_id: key.agent_id.clone(),
+            external_session_id,
+            stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
+            child: tokio::sync::Mutex::new(child),
+            book: Mutex::new(TurnBook::default()),
+            io_tasks: Mutex::new(Vec::new()),
+            mode: contained.mode,
+        });
+        let reader = tokio::spawn(read_stream(session.clone(), stdout, self.observer.clone()));
+        let drain = tokio::spawn(drain_stderr(launch.external_session_id.clone(), stderr));
+        session.io_tasks.lock().extend([reader, drain]);
+        tracing::info!(
+            agent_id = %key.agent_id,
+            session = %launch.external_session_id,
+            resumed = resume.is_some(),
+            mode = ?contained.mode,
+            "claude session launched"
+        );
+        self.sessions
+            .lock()
+            .insert(launch.session_bind_token.clone(), session);
+        Ok(launch)
+    }
+
+    async fn stop(
+        &self,
+        session: Arc<Session>,
+        launch: &SessionLaunch,
+    ) -> Result<TerminateOutcome, PoolError> {
+        session.stdin.lock().await.take();
+        let mut child = session.child.lock().await;
+        let outcome = match tokio::time::timeout(self.config.eof_grace, child.wait()).await {
+            Ok(Ok(_)) => TerminateOutcome::NotRunning,
+            Ok(Err(error)) => return Err(PoolError::Signal(format!("claude: wait: {error}"))),
+            Err(_) => {
+                let signalled = terminate_verified(self.host.as_ref(), launch)?;
+                if tokio::time::timeout(self.config.term_grace, child.wait())
+                    .await
+                    .is_err()
+                {
+                    // The handle is unreaped, so its pid cannot have been reused.
+                    tracing::warn!(session = %session.external_session_id, "claude ignored SIGTERM; killing");
+                    child
+                        .kill()
+                        .await
+                        .map_err(|error| PoolError::Signal(format!("claude: kill: {error}")))?;
+                }
+                signalled
+            }
+        };
+        drop(child);
+        let tasks: Vec<_> = session.io_tasks.lock().drain(..).collect();
+        for task in tasks {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(self.config.term_grace, task)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
+        Ok(outcome)
+    }
+}
+
+impl Observed for ClaudeCli {
+    fn with_observer(self, observer: Arc<dyn TurnObserver>) -> Self {
+        ClaudeCli::with_observer(self, observer)
+    }
+}
+
+impl RuntimeAdapter for ClaudeCli {
+    fn adapter_key(&self) -> &'static str {
+        "claude"
+    }
+
+    fn runtime_class(&self) -> RuntimeClass {
+        RuntimeClass::PerSessionSubprocess
+    }
+
+    fn spawn<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        Box::pin(async move { self.launch(key, spec, binding, None) })
+    }
+
+    fn resume<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        external_session_id: &'a str,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        Box::pin(async move { self.launch(key, spec, binding, Some(external_session_id)) })
+    }
+
+    fn reattach<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _binding: &'a SessionBinding,
+    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+        Box::pin(async { Err(ReattachRefused::NotReconnectable) })
+    }
+
+    /// Stdin EOF, then a verified SIGTERM after `eof_grace`; a launch this adapter does not own is only signalled.
+    fn terminate<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+        Box::pin(async move {
+            let owned = self.sessions.lock().remove(&launch.session_bind_token);
+            match owned {
+                Some(session) => self.stop(session, launch).await,
+                None => terminate_verified(self.host.as_ref(), launch),
+            }
+        })
+    }
+
+    fn deliver_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        turn: &'a TurnRequest,
+    ) -> Io<'a, Result<TurnAccepted, PoolError>> {
+        Box::pin(async move {
+            let session = self.session(launch)?;
+            let line = user_message(turn);
+            let attempt = turn.attempt.clone();
+            // Detached so a dropped caller cannot leave a half-written line or an unrecorded delivery.
+            tokio::spawn(async move {
+                let mut stdin = session.stdin.clone().lock_owned().await;
+                {
+                    let mut book = session.book.lock();
+                    if let Some(accepted) = book.delivered.get(&attempt.intent_key) {
+                        return Ok(accepted.clone());
+                    }
+                    if let Some(reason) = &book.closed {
+                        return Err(PoolError::Launch(format!(
+                            "claude: session closed: {reason}"
+                        )));
+                    }
+                    book.queue.push_back(Queued {
+                        attempt: attempt.clone(),
+                        cancel_requested: false,
+                    });
+                }
+                let written = match stdin.as_mut() {
+                    Some(pipe) => write_line(pipe, &line).await,
+                    None => Err(std::io::ErrorKind::BrokenPipe.into()),
+                };
+                let mut book = session.book.lock();
+                match written {
+                    Ok(()) => {
+                        let accepted = TurnAccepted {
+                            runtime_ack_id: format!(
+                                "claude:{}:{}",
+                                session.external_session_id,
+                                uuid::Uuid::now_v7()
+                            ),
+                        };
+                        book.delivered
+                            .insert(attempt.intent_key.clone(), accepted.clone());
+                        Ok(accepted)
+                    }
+                    Err(error) => {
+                        book.queue
+                            .retain(|queued| queued.attempt.intent_key != attempt.intent_key);
+                        Err(PoolError::Launch(format!("claude: stdin write: {error}")))
+                    }
+                }
+            })
+            .await
+            .map_err(|error| PoolError::Launch(format!("claude: delivery task: {error}")))?
+        })
+    }
+
+    fn reconcile_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        intent_key: &'a str,
+    ) -> Io<'a, TurnReconcile> {
+        Box::pin(async move {
+            let Ok(session) = self.session(launch) else {
+                return TurnReconcile::Unknown(format!(
+                    "claude session {} is not live in this daemon",
+                    launch.external_session_id
+                ));
+            };
+            match session.book.lock().delivered.get(intent_key) {
+                Some(accepted) => TurnReconcile::Accepted(accepted.clone()),
+                None => TurnReconcile::NotExecuted,
+            }
+        })
+    }
+
+    /// Sends a stream-json `interrupt` once the turn is the one claude is running; it settles `Cancelled`.
+    fn cancel_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let session = self.session(launch)?;
+            let running = {
+                let mut book = session.book.lock();
+                let Some(index) = book
+                    .queue
+                    .iter()
+                    .position(|queued| queued.attempt == *attempt)
+                else {
+                    return Ok(());
+                };
+                book.queue[index].cancel_requested = true;
+                index == 0
+            };
+            if running {
+                send_interrupt(&session).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// Refusals no retry can fix (bad config, missing or unexecutable binary, no containment) vs transient failures.
+fn launch_error(error: ContainmentError) -> PoolError {
+    use std::io::ErrorKind::{NotFound, PermissionDenied};
+    let permanent = match &error {
+        ContainmentError::ContainmentUnavailable { .. } => true,
+        ContainmentError::Io(io) => matches!(io.kind(), NotFound | PermissionDenied),
+        _ => false,
+    };
+    let message = format!("claude: {error}");
+    match permanent {
+        true => PoolError::LaunchRefused(message),
+        false => PoolError::Launch(message),
+    }
+}
+
+fn launch_args(
+    config: &ClaudeConfig,
+    bridge: &McpBridge,
+    mcp_sock: &std::path::Path,
+    spec: &LaunchSpec,
+    resume: Option<&str>,
+    external_session_id: &str,
+) -> Vec<String> {
+    let mut bridge_args = bridge.args.clone();
+    bridge_args.push(mcp_sock.to_string_lossy().into_owned());
+    let mcp_config = json!({
+        "mcpServers": {
+            "akort": { "type": "stdio", "command": bridge.command, "args": bridge_args }
+        }
+    });
+    let mut args: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        "--mcp-config",
+    ]
+    .map(str::to_owned)
+    .into();
+    args.push(mcp_config.to_string());
+    if let Some(model) = &spec.model {
+        args.extend(["--model".to_owned(), model.clone()]);
+    }
+    // A pre-assigned id makes the session id known at spawn; the init event must then confirm it.
+    let session_flag = if resume.is_some() {
+        "--resume"
+    } else {
+        "--session-id"
+    };
+    args.extend([session_flag.to_owned(), external_session_id.to_owned()]);
+    args.extend(config.extra_args.iter().cloned());
+    args
+}
+
+/// `pgid:<pid>` only when the leader owns its process group; a shared group is never recorded.
+fn own_process_group(pid: u32) -> Option<String> {
+    let typed = rustix::process::Pid::from_raw(i32::try_from(pid).ok()?)?;
+    let pgid = rustix::process::getpgid(Some(typed)).ok()?;
+    (pgid == typed).then(|| process_group_token(pid))
+}
+
+/// The stream-json user message; a replacement session's first turn carries its handoff replay ahead of `text`.
+fn user_message(turn: &TurnRequest) -> Vec<u8> {
+    let mut content = Vec::new();
+    if let Some(replay) = &turn.replay {
+        content.push(json!({ "type": "text", "text": render_replay(replay) }));
+    }
+    content.push(json!({ "type": "text", "text": turn.text }));
+    let mut line = json!({
+        "type": "user",
+        "message": { "role": "user", "content": content },
+    })
+    .to_string()
+    .into_bytes();
+    line.push(b'\n');
+    line
+}
+
+async fn write_line(pipe: &mut ChildStdin, line: &[u8]) -> std::io::Result<()> {
+    pipe.write_all(line).await?;
+    pipe.flush().await
+}
+
+async fn send_interrupt(session: &Session) -> Result<(), PoolError> {
+    let mut line = json!({
+        "type": "control_request",
+        "request_id": uuid::Uuid::now_v7().to_string(),
+        "request": { "subtype": "interrupt" },
+    })
+    .to_string()
+    .into_bytes();
+    line.push(b'\n');
+    let mut stdin = session.stdin.lock().await;
+    let pipe = stdin
+        .as_mut()
+        .ok_or_else(|| PoolError::Launch("claude: session stdin closed".into()))?;
+    write_line(pipe, &line)
+        .await
+        .map_err(|error| PoolError::Launch(format!("claude: interrupt: {error}")))
+}
+
+async fn drain_stderr(session: String, stderr: tokio::process::ChildStderr) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        tracing::debug!(%session, stderr = %line, "claude");
+    }
+}
+
+/// Parses claude's stream-json stdout in order, reporting each event for the turn claude is running.
+async fn read_stream(
+    session: Arc<Session>,
+    stdout: ChildStdout,
+    observer: Option<Arc<dyn TurnObserver>>,
+) {
+    let mut lines = BufReader::new(stdout).lines();
+    let reason = loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break "claude exited".to_owned(),
+            Err(error) => break format!("claude stdout: {error}"),
+        };
+        let Ok(event) = serde_json::from_str::<Value>(&line) else {
+            tracing::debug!(session = %session.external_session_id, %line, "unparsed claude output");
+            continue;
+        };
+        handle_event(&session, &event, observer.as_deref()).await;
+    };
+    let unsettled: Vec<_> = {
+        let mut book = session.book.lock();
+        book.closed = Some(reason.clone());
+        book.queue.drain(..).collect()
+    };
+    for queued in unsettled {
+        if let Some(observer) = &observer {
+            let outcome = match queued.cancel_requested {
+                true => TurnOutcome::Cancelled,
+                false => TurnOutcome::Failed(reason.clone()),
+            };
+            observer
+                .on_turn_settled(&session.agent_id, &queued.attempt, outcome)
+                .await;
+        }
+    }
+}
+
+async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn TurnObserver>) {
+    let running = session
+        .book
+        .lock()
+        .queue
+        .front()
+        .map(|queued| queued.attempt.clone());
+    match (str_at(event, "type"), str_at(event, "subtype")) {
+        (Some("system"), Some("init")) => {
+            let reported = str_at(event, "session_id");
+            if reported != Some(session.external_session_id.as_str()) {
+                tracing::warn!(
+                    expected = %session.external_session_id,
+                    ?reported,
+                    "claude init reported a different session id"
+                );
+            }
+        }
+        (Some("assistant"), _) => {
+            let (Some(attempt), Some(observer)) = (running, observer) else {
+                return;
+            };
+            let blocks = event
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for block in blocks {
+                match str_at(block, "type") {
+                    Some("text") => {
+                        if let Some(text) = str_at(block, "text") {
+                            observer.on_text(&session.agent_id, &attempt, text).await;
+                        }
+                    }
+                    Some("tool_use") => {
+                        let call = ToolCallEvent {
+                            id: str_at(block, "id").unwrap_or_default().to_owned(),
+                            name: str_at(block, "name").unwrap_or_default().to_owned(),
+                            arguments_json: block
+                                .get("input")
+                                .map_or_else(|| "{}".to_owned(), Value::to_string),
+                        };
+                        observer
+                            .on_tool_call(&session.agent_id, &attempt, call)
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (Some("result"), subtype) => settle(session, event, subtype, observer).await,
+        _ => {}
+    }
+}
+
+async fn settle(
+    session: &Session,
+    event: &Value,
+    subtype: Option<&str>,
+    observer: Option<&dyn TurnObserver>,
+) {
+    let usage = event.get("usage").map(|usage| {
+        let tokens = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
+        tokens("input_tokens")
+            + tokens("cache_creation_input_tokens")
+            + tokens("cache_read_input_tokens")
+    });
+    let (settled, next_cancelled, sample) = {
+        let mut book = session.book.lock();
+        let Some(settled) = book.queue.pop_front() else {
+            tracing::warn!(session = %session.external_session_id, "claude result with no delivered turn");
+            return;
+        };
+        let sample = usage.map(|context_tokens| {
+            book.cumulative_input_tokens += context_tokens;
+            UsageSample {
+                context_tokens,
+                cumulative_input_tokens: book.cumulative_input_tokens,
+                elapsed: Duration::from_millis(
+                    event
+                        .get("duration_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                ),
+                session: None,
+            }
+        });
+        let next_cancelled = book.queue.front().is_some_and(|next| next.cancel_requested);
+        (settled, next_cancelled, sample)
+    };
+    if next_cancelled && let Err(error) = send_interrupt(session).await {
+        tracing::warn!(session = %session.external_session_id, %error, "could not interrupt a cancelled turn");
+    }
+    let Some(observer) = observer else {
+        return;
+    };
+    if let Some(sample) = sample {
+        observer.on_usage(&session.agent_id, sample).await;
+    }
+    let failed = event.get("is_error").and_then(Value::as_bool) == Some(true)
+        || subtype.is_some_and(|subtype| subtype != "success");
+    let outcome = match (settled.cancel_requested, failed) {
+        (true, _) => TurnOutcome::Cancelled,
+        (false, true) => TurnOutcome::Failed(
+            str_at(event, "result")
+                .or(subtype)
+                .unwrap_or("claude turn failed")
+                .to_owned(),
+        ),
+        (false, false) => TurnOutcome::Completed,
+    };
+    observer
+        .on_turn_settled(&session.agent_id, &settled.attempt, outcome)
+        .await;
+}
+
+fn str_at<'v>(value: &'v Value, field: &str) -> Option<&'v str> {
+    value.get(field).and_then(Value::as_str)
+}

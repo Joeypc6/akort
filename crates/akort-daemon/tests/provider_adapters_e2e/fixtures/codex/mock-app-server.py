@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""Mock `codex app-server --listen unix://PATH`: codex v2 JSON-RPC over WebSocket on a Unix socket.
+
+Threads stay loaded after their subscribers disconnect, as a detached host must for reattach.
+Turn text drives the stream: words are echoed as deltas; `slow` streams for ~20s; `tool` runs a
+command item; `edit` applies a file change; `reject` fails turn/start as invalid params; `pinned`
+refuses turn/interrupt as an invalid request. Every request is appended to requests.jsonl.
+"""
+
+import asyncio
+import base64
+import hashlib
+import json
+import os
+import struct
+import sys
+import time
+import uuid
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def listen_path():
+    args = sys.argv[1:]
+    if not args or args[0] != "app-server" or "--listen" not in args:
+        sys.exit(f"usage: app-server --listen unix://PATH (got {args})")
+    url = args[args.index("--listen") + 1]
+    if not url.startswith("unix://"):
+        sys.exit(f"unsupported --listen {url}")
+    return url[len("unix://"):]
+
+
+SOCKET = listen_path()
+threads = {}
+
+
+class Thread:
+    def __init__(self, thread_id, source, cwd):
+        self.id = thread_id
+        self.source = source
+        self.cwd = cwd
+        self.subscribers = set()
+        self.turns = {}
+        self.total_input = 0
+
+    def json(self):
+        return {
+            "id": self.id,
+            "threadSource": self.source,
+            "cwd": self.cwd,
+            "ephemeral": False,
+            "preview": "",
+            "turns": [],
+        }
+
+
+class Conn:
+    def __init__(self, reader, writer):
+        self.reader = reader
+        self.writer = writer
+        self.initialized = False
+        self.open = True
+
+    def send(self, message):
+        if not self.open:
+            return
+        data = json.dumps(message).encode()
+        header = bytes([0x81])
+        if len(data) < 126:
+            header += bytes([len(data)])
+        elif len(data) < 65536:
+            header += bytes([126]) + struct.pack(">H", len(data))
+        else:
+            header += bytes([127]) + struct.pack(">Q", len(data))
+        self.writer.write(header + data)
+
+    async def read_frame(self):
+        b0, b1 = await self.reader.readexactly(2)
+        opcode = b0 & 0x0F
+        if not b1 & 0x80:
+            raise ConnectionError("client frame not masked")
+        length = b1 & 0x7F
+        if length == 126:
+            (length,) = struct.unpack(">H", await self.reader.readexactly(2))
+        elif length == 127:
+            (length,) = struct.unpack(">Q", await self.reader.readexactly(8))
+        mask = await self.reader.readexactly(4)
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(await self.reader.readexactly(length)))
+        return opcode, payload
+
+
+def notify(thread, method, params):
+    for conn in list(thread.subscribers):
+        conn.send({"method": method, "params": params})
+
+
+def log_request(message):
+    with open("requests.jsonl", "a") as log:
+        log.write(json.dumps(message) + "\n")
+
+
+async def run_turn(thread, turn_id, text):
+    started = time.monotonic()
+    words = text.split() or ["empty"]
+    slow = words[0] == "slow"
+    item_id = f"msg-{turn_id}"
+    status = "completed"
+    notify(thread, "turn/started", {"threadId": thread.id, "turn": {"id": turn_id, "status": "inProgress", "items": []}})
+    try:
+        if "tool" in words:
+            item = {"type": "commandExecution", "id": f"cmd-{turn_id}", "command": "echo hi", "cwd": thread.cwd,
+                    "status": "inProgress", "commandActions": []}
+            notify(thread, "item/started", {"threadId": thread.id, "turnId": turn_id, "item": item, "startedAtMs": 0})
+            done = dict(item, status="completed", aggregatedOutput="hi\n", exitCode=0, durationMs=7)
+            notify(thread, "item/completed", {"threadId": thread.id, "turnId": turn_id, "item": done, "completedAtMs": 0})
+        if "edit" in words:
+            change = {"path": "src/lib.rs", "kind": {"type": "update"}, "diff": "--- a\n+++ b\n@@\n-old\n+new\n+more\n"}
+            item = {"type": "fileChange", "id": f"edit-{turn_id}", "changes": [change], "status": "completed"}
+            notify(thread, "item/completed", {"threadId": thread.id, "turnId": turn_id, "item": item, "completedAtMs": 0})
+        count = 400 if slow else len(words)
+        for i in range(count):
+            delta = f"{words[i % len(words)]}#{i} "
+            notify(thread, "item/agentMessage/delta", {"threadId": thread.id, "turnId": turn_id, "itemId": item_id, "delta": delta})
+            await asyncio.sleep(0.05 if slow else 0.03)
+        last = {"inputTokens": 100 + len(text), "cachedInputTokens": 0, "outputTokens": count,
+                "reasoningOutputTokens": 0, "totalTokens": 100 + len(text) + count}
+        thread.total_input += last["inputTokens"]
+        total = dict(last, inputTokens=thread.total_input)
+        notify(thread, "thread/tokenUsage/updated", {"threadId": thread.id, "turnId": turn_id, "tokenUsage": {"last": last, "total": total}})
+    except asyncio.CancelledError:
+        status = "interrupted"
+    thread.turns.pop(turn_id, None)
+    turn = {"id": turn_id, "status": status, "items": [], "error": None,
+            "durationMs": int((time.monotonic() - started) * 1000)}
+    notify(thread, "turn/completed", {"threadId": thread.id, "turn": turn})
+
+
+def handle(conn, message):
+    method = message.get("method")
+    params = message.get("params") or {}
+    if "id" not in message:
+        return
+    log_request(message)
+
+    def reply(result):
+        conn.send({"id": message["id"], "result": result})
+
+    def error(code, text):
+        conn.send({"id": message["id"], "error": {"code": code, "message": text}})
+
+    if method == "initialize":
+        conn.initialized = True
+        return reply({"userAgent": "mock-codex/0", "codexHome": os.getcwd(), "platformFamily": "unix", "platformOs": "linux"})
+    if not conn.initialized:
+        return error(-32002, "Not initialized")
+    if method == "thread/start":
+        thread = Thread(str(uuid.uuid4()), params.get("threadSource"), params.get("cwd"))
+        threads[thread.id] = thread
+        thread.subscribers.add(conn)
+        reply({"thread": thread.json(), "model": params.get("model") or "mock", "modelProvider": "mock",
+               "cwd": thread.cwd, "approvalPolicy": params.get("approvalPolicy"), "approvalsReviewer": "user",
+               "sandbox": {"type": "workspaceWrite"}})
+        return notify(thread, "thread/started", {"thread": thread.json()})
+    thread = threads.get(params.get("threadId"))
+    if method == "thread/loaded/list":
+        return reply({"data": list(threads), "nextCursor": None})
+    if thread is None:
+        return error(-32600, f"thread not found: {params.get('threadId')}")
+    if method == "thread/resume":
+        thread.subscribers.add(conn)
+        return reply({"thread": thread.json(), "model": "mock", "modelProvider": "mock", "cwd": thread.cwd,
+                      "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "workspaceWrite"}})
+    if method == "thread/read":
+        return reply({"thread": thread.json()})
+    if method == "thread/unsubscribe":
+        thread.subscribers.discard(conn)
+        return reply({"status": "unsubscribed"})
+    if method == "turn/start":
+        turn_id = str(uuid.uuid4())
+        text = " ".join(part.get("text", "") for part in params.get("input", []))
+        if "reject" in text.split():
+            return error(-32602, "invalid params: input rejected")
+        reply({"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}})
+        task = asyncio.get_running_loop().create_task(run_turn(thread, turn_id, text))
+        task.pinned = "pinned" in text.split()
+        thread.turns[turn_id] = task
+        return
+    if method == "turn/interrupt":
+        task = thread.turns.get(params.get("turnId"))
+        if task is None:
+            return error(-32600, "no such running turn")
+        if task.pinned:
+            return error(-32600, "turn cannot be interrupted")
+        task.cancel()
+        return reply({})
+    return error(-32601, f"method not found: {method}")
+
+
+async def serve(reader, writer):
+    request = await reader.readuntil(b"\r\n\r\n")
+    headers = dict(
+        line.split(": ", 1) for line in request.decode().split("\r\n")[1:] if ": " in line
+    )
+    key = headers.get("Sec-WebSocket-Key", "")
+    accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+    writer.write(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+    )
+    conn = Conn(reader, writer)
+    try:
+        while True:
+            opcode, payload = await conn.read_frame()
+            if opcode == 0x8:
+                break
+            if opcode == 0x9:
+                writer.write(bytes([0x8A, len(payload)]) + payload)
+                continue
+            if opcode == 0x1:
+                handle(conn, json.loads(payload))
+    except (asyncio.IncompleteReadError, ConnectionError):
+        pass
+    finally:
+        conn.open = False
+        for thread in threads.values():
+            thread.subscribers.discard(conn)
+        writer.close()
+
+
+async def watchdog():
+    deadline = time.monotonic() + 300
+    while os.path.exists(SOCKET) and time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+    os._exit(0)
+
+
+async def main():
+    with open("mock.pid", "w") as pid:
+        pid.write(str(os.getpid()))
+    server = await asyncio.start_unix_server(serve, path=SOCKET)
+    asyncio.get_running_loop().create_task(watchdog())
+    async with server:
+        await server.serve_forever()
+
+
+asyncio.run(main())

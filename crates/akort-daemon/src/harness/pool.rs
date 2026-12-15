@@ -9,6 +9,11 @@ use parking_lot::Mutex;
 
 use akort_proto::v1;
 
+use super::adapters::Observed;
+pub use super::adapters::{
+    AcpConfig, AntigravityAcp, ClaudeCli, ClaudeConfig, CodexAppServer, CodexConfig, LocalOpenAiV1,
+    LocalV1Config, OpenCodeConfig, OpenCodeServe,
+};
 use super::descriptor;
 use crate::Io;
 use crate::authz::CanonicalRole;
@@ -18,7 +23,7 @@ use crate::process::{ProcessHost, ProcfsHost};
 
 pub const LOW_MEMORY_CAPABILITY: usize = 8;
 
-/// Turn events an adapter observes for the agent that owns a session.
+/// Turn events an adapter observes for the agent that owns a session; anything persisting turn output must buffer it per attempt until `commit_turn_accepted` commits.
 pub trait TurnObserver: Send + Sync {
     fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()>;
 
@@ -26,6 +31,127 @@ pub trait TurnObserver: Send + Sync {
     -> Io<'a, ()>;
 
     fn on_command<'a>(&'a self, agent_id: &'a str, sample: CommandSample) -> Io<'a, ()>;
+
+    /// Streamed text of `attempt`; adapters forward only the attempt they accepted, and consumers gate persistence on it.
+    fn on_text<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _delta: &'a str,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// A tool call of `attempt`, under the same attempt gating as [`Self::on_text`].
+    fn on_tool_call<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _call: ToolCallEvent,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Reported exactly once per accepted attempt, after its last `on_text` / `on_tool_call`.
+    fn on_turn_settled<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _outcome: TurnOutcome,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// A tool invocation the runtime made during a turn; `arguments_json` is the provider's raw JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCallEvent {
+    pub id: String,
+    pub name: String,
+    pub arguments_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+/// The generation-fenced identity of one delivery: the outbox `intent_key` and the agent turn it was issued for.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TurnAttempt {
+    pub intent_key: String,
+    pub turn_id: String,
+    pub turn_generation: u64,
+}
+
+/// One user turn handed to a warm session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnRequest {
+    pub attempt: TurnAttempt,
+    pub thread_id: String,
+    pub text: String,
+    /// Transcript the session never received, delivered ahead of `text`; from `session_store::pending_replay`.
+    pub replay: Option<HandoffReplay>,
+}
+
+/// Committed transcript `covered_from..=covered_to` a replacement session has not received, resolved from its handoff packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffReplay {
+    pub packet_id: String,
+    pub covered_from: i64,
+    pub covered_to: i64,
+    pub summary: Option<String>,
+    pub messages: Vec<ReplayMessage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayMessage {
+    pub ordinal: i64,
+    pub role: ReplayRole,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayRole {
+    Owner,
+    Coordinator,
+    Agent,
+    System,
+}
+
+impl ReplayRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Coordinator => "coordinator",
+            Self::Agent => "agent",
+            Self::System => "system",
+        }
+    }
+}
+
+impl std::fmt::Display for ReplayRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The runtime's acknowledgement that it now owns the turn; `runtime_ack_id` is stable and non-empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnAccepted {
+    pub runtime_ack_id: String,
+}
+
+/// What the runtime can prove about an `intent_key` whose delivery outcome was lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnReconcile {
+    /// Accepted earlier, with the same `runtime_ack_id` `deliver_turn` returned.
+    Accepted(TurnAccepted),
+    /// Provably never accepted by this runtime.
+    NotExecuted,
+    Unknown(String),
 }
 
 /// Forwards adapter turn events to the gateway's advisory tracker and delivers the advisories it fires.
@@ -105,17 +231,60 @@ pub struct LaunchSpec {
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub env: BTreeMap<String, String>,
-    /// Committed transcript the replacement session must be primed with instead of a native resume.
-    pub handoff: Option<HandoffContext>,
 }
 
-/// A `handoff_packets` row: thread transcript ordinals `covered_from..=covered_to` not yet delivered.
+/// What [`RuntimeAdapter::prepare`] readied before any session RPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Prepared {
+    /// The reconnectable host the session will run on; `None` for adapters without one.
+    pub control_channel_uri: Option<String>,
+}
+
+/// The daemon-owned identity a launch must carry, persisted before the spawn or session RPC.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HandoffContext {
-    pub packet_id: String,
-    pub thread_id: String,
-    pub covered_from: i64,
-    pub covered_to: i64,
+pub struct SessionBinding {
+    pub resume_attempt_id: String,
+    pub session_gen: i64,
+    pub session_bind_token: String,
+    pub control_channel_uri: Option<String>,
+}
+
+impl SessionBinding {
+    /// A first launch's binding (`session_gen` 1) on what `prepared` readied.
+    pub fn fresh(prepared: Prepared) -> Self {
+        Self {
+            resume_attempt_id: format!("launch:{}", uuid::Uuid::now_v7()),
+            session_gen: 1,
+            session_bind_token: new_bind_token(),
+            control_channel_uri: prepared.control_channel_uri,
+        }
+    }
+
+    /// Rejects a launch that does not echo this binding, or that names a process for a session without one.
+    pub fn check(&self, class: RuntimeClass, launch: &SessionLaunch) -> Result<(), PoolError> {
+        let mismatch = |what: &str| Err(PoolError::BindingMismatch(what.to_owned()));
+        if launch.external_session_id.is_empty() {
+            return mismatch("empty external_session_id");
+        }
+        if launch.session_bind_token != self.session_bind_token {
+            return mismatch("session_bind_token not echoed");
+        }
+        if launch.control_channel_uri != self.control_channel_uri {
+            return mismatch("control_channel_uri differs from the prepared host");
+        }
+        let names_process = launch.pid.is_some()
+            || launch.start_identity.is_some()
+            || launch.process_group_token.is_some();
+        if class != RuntimeClass::PerSessionSubprocess && names_process {
+            return mismatch("a shared or in-process session must not claim a process");
+        }
+        Ok(())
+    }
+}
+
+/// A fresh daemon-generated `session_bind_token`.
+pub fn new_bind_token() -> String {
+    format!("bind:{}", uuid::Uuid::now_v7())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +326,15 @@ pub enum PoolError {
     Launch(String),
     #[error("signal failed: {0}")]
     Signal(String),
+    #[error("launch does not match its session binding: {0}")]
+    BindingMismatch(String),
+    #[error("launch refused: {0}")]
+    LaunchRefused(String),
+    #[error("native resume unsupported: {0}")]
+    ResumeUnsupported(String),
+    /// The runtime permanently refused a delivered turn; retrying the same input cannot succeed.
+    #[error("turn rejected: {0}")]
+    TurnRejected(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -183,237 +361,92 @@ pub trait RuntimeAdapter: Send + Sync {
         self.runtime_class() == RuntimeClass::Multiplexed
     }
 
+    /// Readies the runtime without creating a session; multiplexed adapters ensure their host and return its URI.
+    fn prepare<'a>(
+        &'a self,
+        _key: &'a SessionKey,
+        _spec: &'a LaunchSpec,
+    ) -> Io<'a, Result<Prepared, PoolError>> {
+        Box::pin(async { Ok(Prepared::default()) })
+    }
+
+    /// Starts a new native session; the launch must pass [`SessionBinding::check`] and tag the host session with the bind token.
     fn spawn<'a>(
         &'a self,
         key: &'a SessionKey,
         spec: &'a LaunchSpec,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>>;
 
+    /// Resumes `external_session_id` under `binding`, with the same launch contract as [`Self::spawn`].
     fn resume<'a>(
         &'a self,
         key: &'a SessionKey,
+        spec: &'a LaunchSpec,
         external_session_id: &'a str,
-        resume_attempt_id: &'a str,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>>;
 
+    /// Proves against the live host that it runs a session tagged with exactly `binding`; never by PID.
     fn reattach<'a>(
         &'a self,
-        control_channel_uri: &'a str,
-        resume_attempt_id: &'a str,
-        session_bind_token: &'a str,
-        expected_session_gen: i64,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<Reattached, ReattachRefused>>;
 
     fn terminate<'a>(
         &'a self,
         launch: &'a SessionLaunch,
     ) -> Io<'a, Result<TerminateOutcome, PoolError>>;
-}
 
-/// Official `claude` CLI: one subprocess per session, never PID-adopted.
-pub struct ClaudeCli {
-    host: Arc<dyn ProcessHost>,
-    observer: Option<Arc<dyn TurnObserver>>,
-}
-
-impl ClaudeCli {
-    pub fn new(host: Arc<dyn ProcessHost>) -> Self {
-        Self {
-            host,
-            observer: None,
-        }
-    }
-
-    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
-        self.observer = Some(observer);
-        self
-    }
-
-    /// The sink its stream reader reports turn events to once spawn is wired.
-    pub fn observer(&self) -> Option<&Arc<dyn TurnObserver>> {
-        self.observer.as_ref()
-    }
-}
-
-impl RuntimeAdapter for ClaudeCli {
-    fn adapter_key(&self) -> &'static str {
-        "claude"
-    }
-
-    fn runtime_class(&self) -> RuntimeClass {
-        RuntimeClass::PerSessionSubprocess
-    }
-
-    fn spawn<'a>(
-        &'a self,
-        _key: &'a SessionKey,
-        _spec: &'a LaunchSpec,
-    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async { Err(not_wired("claude", "spawn")) })
-    }
-
-    fn resume<'a>(
-        &'a self,
-        _key: &'a SessionKey,
-        _external_session_id: &'a str,
-        _resume_attempt_id: &'a str,
-    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async { Err(not_wired("claude", "resume")) })
-    }
-
-    fn reattach<'a>(
-        &'a self,
-        _control_channel_uri: &'a str,
-        _resume_attempt_id: &'a str,
-        _session_bind_token: &'a str,
-        _expected_session_gen: i64,
-    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-        Box::pin(async { Err(ReattachRefused::NotReconnectable) })
-    }
-
-    fn terminate<'a>(
-        &'a self,
-        launch: &'a SessionLaunch,
-    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
-        Box::pin(async move { terminate_verified(self.host.as_ref(), launch) })
-    }
-}
-
-/// Shared multiplexed daemon (`codex app-server`, `opencode serve`, Antigravity ACP).
-pub struct MultiplexedHost {
-    adapter_key: &'static str,
-    observer: Option<Arc<dyn TurnObserver>>,
-}
-
-impl MultiplexedHost {
-    pub const CODEX_APP_SERVER: Self = Self {
-        adapter_key: "codex",
-        observer: None,
-    };
-    pub const OPENCODE_SERVE: Self = Self {
-        adapter_key: "opencode",
-        observer: None,
-    };
-    pub const ANTIGRAVITY_ACP: Self = Self {
-        adapter_key: "antigravity",
-        observer: None,
-    };
-
-    pub fn with_observer(mut self, observer: Arc<dyn TurnObserver>) -> Self {
-        self.observer = Some(observer);
-        self
-    }
-
-    /// The sink its event stream reports turn events to once spawn is wired.
-    pub fn observer(&self) -> Option<&Arc<dyn TurnObserver>> {
-        self.observer.as_ref()
-    }
-}
-
-impl RuntimeAdapter for MultiplexedHost {
-    fn adapter_key(&self) -> &'static str {
-        self.adapter_key
-    }
-
-    fn runtime_class(&self) -> RuntimeClass {
-        RuntimeClass::Multiplexed
-    }
-
-    fn spawn<'a>(
-        &'a self,
-        _key: &'a SessionKey,
-        _spec: &'a LaunchSpec,
-    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async { Err(not_wired(self.adapter_key, "spawn")) })
-    }
-
-    fn resume<'a>(
-        &'a self,
-        _key: &'a SessionKey,
-        _external_session_id: &'a str,
-        _resume_attempt_id: &'a str,
-    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async { Err(not_wired(self.adapter_key, "resume")) })
-    }
-
-    fn reattach<'a>(
-        &'a self,
-        _control_channel_uri: &'a str,
-        _resume_attempt_id: &'a str,
-        _session_bind_token: &'a str,
-        _expected_session_gen: i64,
-    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-        Box::pin(async { Err(ReattachRefused::NotWired(self.adapter_key)) })
-    }
-
-    fn terminate<'a>(
+    /// `Ok` once the runtime accepts the turn; a retry with the same `intent_key` returns the same ack without replaying input.
+    fn deliver_turn<'a>(
         &'a self,
         _launch: &'a SessionLaunch,
-    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
-        Box::pin(async { Err(not_wired(self.adapter_key, "terminate")) })
-    }
-}
-
-/// In-process OpenAI-compatible `/v1` streaming: a session is daemon state, never a child.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalOpenAiV1;
-
-impl RuntimeAdapter for LocalOpenAiV1 {
-    fn adapter_key(&self) -> &'static str {
-        "local-v1"
+        _turn: &'a TurnRequest,
+    ) -> Io<'a, Result<TurnAccepted, PoolError>> {
+        Box::pin(async move { Err(not_wired(self.adapter_key(), "deliver_turn")) })
     }
 
-    fn runtime_class(&self) -> RuntimeClass {
-        RuntimeClass::InProcess
-    }
-
-    fn spawn<'a>(
-        &'a self,
-        _key: &'a SessionKey,
-        _spec: &'a LaunchSpec,
-    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async { Ok(in_process_launch(uuid::Uuid::now_v7().to_string())) })
-    }
-
-    fn resume<'a>(
-        &'a self,
-        _key: &'a SessionKey,
-        external_session_id: &'a str,
-        _resume_attempt_id: &'a str,
-    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
-        Box::pin(async move { Ok(in_process_launch(external_session_id.to_owned())) })
-    }
-
-    fn reattach<'a>(
-        &'a self,
-        _control_channel_uri: &'a str,
-        _resume_attempt_id: &'a str,
-        _session_bind_token: &'a str,
-        _expected_session_gen: i64,
-    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
-        Box::pin(async { Err(ReattachRefused::NotReconnectable) })
-    }
-
-    fn terminate<'a>(
+    /// Whether the runtime accepted `intent_key`, for outbox recovery of a delivery whose outcome was lost.
+    fn reconcile_turn<'a>(
         &'a self,
         _launch: &'a SessionLaunch,
-    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
-        Box::pin(async { Ok(TerminateOutcome::NotRunning) })
+        _intent_key: &'a str,
+    ) -> Io<'a, TurnReconcile> {
+        Box::pin(async move {
+            TurnReconcile::Unknown(format!(
+                "{}: reconcile_turn unsupported",
+                self.adapter_key()
+            ))
+        })
+    }
+
+    /// Asks the runtime to stop `attempt`; the adapter still reports `on_turn_settled` for it.
+    fn cancel_turn<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        _attempt: &'a TurnAttempt,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move { Err(not_wired(self.adapter_key(), "cancel_turn")) })
     }
 }
 
-fn in_process_launch(external_session_id: String) -> SessionLaunch {
+/// An in-process session launch echoing `binding`.
+pub(crate) fn in_process_launch(
+    external_session_id: String,
+    binding: &SessionBinding,
+) -> SessionLaunch {
     SessionLaunch {
         pid: None,
         start_identity: None,
         external_session_id,
-        control_channel_uri: None,
-        session_bind_token: uuid::Uuid::now_v7().to_string(),
+        control_channel_uri: binding.control_channel_uri.clone(),
+        session_bind_token: binding.session_bind_token.clone(),
         process_group_token: None,
     }
 }
-
-fn not_wired(adapter_key: &'static str, operation: &'static str) -> PoolError {
+pub(crate) fn not_wired(adapter_key: &'static str, operation: &'static str) -> PoolError {
     PoolError::NotWired {
         adapter_key,
         operation,
@@ -496,12 +529,7 @@ impl AdapterRegistry {
     }
 
     pub fn production(host: Arc<dyn ProcessHost>) -> Self {
-        Self::empty()
-            .with(Arc::new(ClaudeCli::new(host)))
-            .with(Arc::new(MultiplexedHost::CODEX_APP_SERVER))
-            .with(Arc::new(MultiplexedHost::OPENCODE_SERVE))
-            .with(Arc::new(MultiplexedHost::ANTIGRAVITY_ACP))
-            .with(Arc::new(LocalOpenAiV1))
+        Self::production_with(host, None, AdapterConfigs::default())
     }
 
     /// `production` with `observer` attached to every adapter that reports turn events.
@@ -509,15 +537,35 @@ impl AdapterRegistry {
         host: Arc<dyn ProcessHost>,
         observer: Arc<dyn TurnObserver>,
     ) -> Self {
-        let multiplexed = |host: MultiplexedHost| Arc::new(host.with_observer(observer.clone()));
+        Self::production_with(host, Some(observer), AdapterConfigs::default())
+    }
+
+    /// Every production adapter on `configs`; one missing its required config stays registered and refuses launches.
+    pub fn production_with(
+        host: Arc<dyn ProcessHost>,
+        observer: Option<Arc<dyn TurnObserver>>,
+        configs: AdapterConfigs,
+    ) -> Self {
+        let observer = observer.as_ref();
+        let AdapterConfigs {
+            claude,
+            codex,
+            opencode,
+            acp,
+            local_v1,
+        } = configs;
         Self::empty()
             .with(Arc::new(
-                ClaudeCli::new(host).with_observer(observer.clone()),
+                ClaudeCli::new(host.clone(), claude).observed(observer),
             ))
-            .with(multiplexed(MultiplexedHost::CODEX_APP_SERVER))
-            .with(multiplexed(MultiplexedHost::OPENCODE_SERVE))
-            .with(multiplexed(MultiplexedHost::ANTIGRAVITY_ACP))
-            .with(Arc::new(LocalOpenAiV1))
+            .with(Arc::new(
+                CodexAppServer::new(host.clone(), codex).observed(observer),
+            ))
+            .with(Arc::new(
+                OpenCodeServe::new(host.clone(), opencode).observed(observer),
+            ))
+            .with(Arc::new(AntigravityAcp::new(host, acp).observed(observer)))
+            .with(Arc::new(LocalOpenAiV1::new(local_v1).observed(observer)))
     }
 
     pub fn with(mut self, adapter: Arc<dyn RuntimeAdapter>) -> Self {
@@ -547,6 +595,16 @@ pub struct WarmSession {
     pub adapter_key: String,
     pub launch: SessionLaunch,
     pub last_activity_ms: i64,
+}
+
+/// Launch settings for each production adapter; `Default` has no daemon paths, so Claude and Antigravity refuse to launch.
+#[derive(Debug, Clone, Default)]
+pub struct AdapterConfigs {
+    pub claude: ClaudeConfig,
+    pub codex: CodexConfig,
+    pub opencode: OpenCodeConfig,
+    pub acp: AcpConfig,
+    pub local_v1: LocalV1Config,
 }
 
 /// In-memory warm sessions keyed by the full account-scoped [`SessionKey`].
@@ -608,27 +666,38 @@ pub enum FakeCall {
     Resume {
         key: SessionKey,
         external_session_id: String,
-        resume_attempt_id: String,
+        binding: SessionBinding,
     },
     Reattach {
-        control_channel_uri: String,
-        resume_attempt_id: String,
-        session_bind_token: String,
-        expected_session_gen: i64,
+        key: SessionKey,
+        binding: SessionBinding,
     },
     Terminate(String),
+    /// A delivery the runtime accepted for the first time; same-intent retries are not recorded.
+    DeliverTurn(TurnAttempt),
+    CancelTurn(TurnAttempt),
+}
+
+struct FakeSession {
+    key: SessionKey,
+    binding: SessionBinding,
+    launch: SessionLaunch,
 }
 
 struct FakeState {
     calls: Vec<FakeCall>,
     specs: Vec<(SessionKey, LaunchSpec)>,
-    live: BTreeMap<String, SessionKey>,
+    live: BTreeMap<String, FakeSession>,
     next_id: u32,
+    prepares: usize,
+    prepare_failure: Option<PoolError>,
     launch_failure: Option<PoolError>,
-    reattach: Result<Reattached, ReattachRefused>,
+    reattach: Option<Result<Reattached, ReattachRefused>>,
+    accepted: BTreeMap<String, TurnAccepted>,
+    delivered: Vec<TurnRequest>,
 }
 
-/// Scriptable adapter for tests: records calls and counts live native sessions per key.
+/// Scriptable adapter for tests: records calls, counts live native sessions and dedupes turns by `intent_key`.
 pub struct FakeAdapter {
     adapter_key: &'static str,
     class: RuntimeClass,
@@ -646,8 +715,12 @@ impl FakeAdapter {
                 specs: Vec::new(),
                 live: BTreeMap::new(),
                 next_id: 1,
+                prepares: 0,
+                prepare_failure: None,
                 launch_failure: None,
-                reattach: Err(ReattachRefused::Mismatch),
+                reattach: None,
+                accepted: BTreeMap::new(),
+                delivered: Vec::new(),
             }),
             observer: None,
         }
@@ -679,23 +752,37 @@ impl FakeAdapter {
         }
     }
 
+    /// The next `prepare` fails with `error`.
+    pub fn fail_next_prepare(&self, error: PoolError) {
+        self.state.lock().prepare_failure = Some(error);
+    }
+
     /// The next `spawn` or `resume` fails with `error` without creating a session.
     pub fn fail_next_launch(&self, error: PoolError) {
         self.state.lock().launch_failure = Some(error);
     }
 
-    /// Outcome for `reattach`; non-multiplexed fakes refuse regardless.
+    /// Overrides `reattach`; unscripted, a multiplexed fake verifies the binding against its own live sessions.
     pub fn script_reattach(&self, outcome: Result<Reattached, ReattachRefused>) {
-        self.state.lock().reattach = outcome;
+        self.state.lock().reattach = Some(outcome);
     }
 
     pub fn calls(&self) -> Vec<FakeCall> {
         self.state.lock().calls.clone()
     }
 
-    /// Every `LaunchSpec` passed to `spawn`, in order.
-    pub fn spawn_specs(&self) -> Vec<(SessionKey, LaunchSpec)> {
+    pub fn prepares(&self) -> usize {
+        self.state.lock().prepares
+    }
+
+    /// Every `LaunchSpec` passed to `spawn` or `resume`, in order.
+    pub fn launch_specs(&self) -> Vec<(SessionKey, LaunchSpec)> {
         self.state.lock().specs.clone()
+    }
+
+    /// Each turn the runtime accepted, once per `intent_key`.
+    pub fn delivered_turns(&self) -> Vec<TurnRequest> {
+        self.state.lock().delivered.clone()
     }
 
     pub fn live_sessions(&self, key: &SessionKey) -> usize {
@@ -703,7 +790,7 @@ impl FakeAdapter {
             .lock()
             .live
             .values()
-            .filter(|k| *k == key)
+            .filter(|session| session.key == *key)
             .count()
     }
 
@@ -711,12 +798,19 @@ impl FakeAdapter {
         self.state.lock().live.len()
     }
 
+    fn host_uri(&self, key: &SessionKey) -> String {
+        format!("fake://{}/{}", self.adapter_key, key.account_key)
+    }
+
     fn launch(
         &self,
         key: &SessionKey,
+        spec: &LaunchSpec,
         external_session_id: Option<&str>,
+        binding: &SessionBinding,
     ) -> Result<SessionLaunch, PoolError> {
         let mut state = self.state.lock();
+        state.specs.push((key.clone(), spec.clone()));
         if let Some(error) = state.launch_failure.take() {
             return Err(error);
         }
@@ -724,19 +818,52 @@ impl FakeAdapter {
         state.next_id += 1;
         let external_session_id =
             external_session_id.map_or_else(|| format!("fake-session-{n}"), str::to_owned);
-        state.live.insert(external_session_id.clone(), key.clone());
         let pid = 100_000 + n;
         let subprocess = self.class == RuntimeClass::PerSessionSubprocess;
-        Ok(SessionLaunch {
+        let launch = SessionLaunch {
             pid: subprocess.then_some(pid),
-            start_identity: subprocess.then(|| format!("fake:{n}")),
-            external_session_id,
-            control_channel_uri: (self.class == RuntimeClass::Multiplexed)
-                .then(|| format!("fake://{}/{n}", self.adapter_key)),
-            session_bind_token: format!("fake-bind-{n}"),
+            start_identity: subprocess.then(|| fake_start_identity(n)),
+            external_session_id: external_session_id.clone(),
+            control_channel_uri: binding.control_channel_uri.clone(),
+            session_bind_token: binding.session_bind_token.clone(),
             process_group_token: subprocess.then(|| process_group_token(pid)),
-        })
+        };
+        state.live.insert(
+            external_session_id,
+            FakeSession {
+                key: key.clone(),
+                binding: binding.clone(),
+                launch: launch.clone(),
+            },
+        );
+        Ok(launch)
     }
+
+    fn verify_binding(
+        &self,
+        state: &FakeState,
+        key: &SessionKey,
+        binding: &SessionBinding,
+    ) -> Result<Reattached, ReattachRefused> {
+        if !self.reconnectable() || binding.control_channel_uri.is_none() {
+            return Err(ReattachRefused::NotReconnectable);
+        }
+        state
+            .live
+            .values()
+            .find(|session| session.key == *key && session.binding == *binding)
+            .map(|session| Reattached {
+                launch: session.launch.clone(),
+                session_gen: session.binding.session_gen,
+            })
+            .ok_or(ReattachRefused::Mismatch)
+    }
+}
+
+/// A current-boot procfs identity for a pid no real process holds, so `ProcfsHost` proves it exited.
+fn fake_start_identity(n: u32) -> String {
+    let boot = ProcfsHost::boot_id().unwrap_or_else(|| "fake-boot".into());
+    format!("procfs:{boot}:fake-{n}")
 }
 
 impl RuntimeAdapter for FakeAdapter {
@@ -748,55 +875,71 @@ impl RuntimeAdapter for FakeAdapter {
         self.class
     }
 
+    fn prepare<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        _spec: &'a LaunchSpec,
+    ) -> Io<'a, Result<Prepared, PoolError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock();
+            state.prepares += 1;
+            if let Some(error) = state.prepare_failure.take() {
+                return Err(error);
+            }
+            Ok(Prepared {
+                control_channel_uri: (self.class == RuntimeClass::Multiplexed)
+                    .then(|| self.host_uri(key)),
+            })
+        })
+    }
+
     fn spawn<'a>(
         &'a self,
         key: &'a SessionKey,
         spec: &'a LaunchSpec,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
-            let mut state = self.state.lock();
-            state.calls.push(FakeCall::Spawn(key.clone()));
-            state.specs.push((key.clone(), spec.clone()));
-            drop(state);
-            self.launch(key, None)
+            self.state.lock().calls.push(FakeCall::Spawn(key.clone()));
+            self.launch(key, spec, None, binding)
         })
     }
 
     fn resume<'a>(
         &'a self,
         key: &'a SessionKey,
+        spec: &'a LaunchSpec,
         external_session_id: &'a str,
-        resume_attempt_id: &'a str,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
             self.state.lock().calls.push(FakeCall::Resume {
                 key: key.clone(),
                 external_session_id: external_session_id.to_owned(),
-                resume_attempt_id: resume_attempt_id.to_owned(),
+                binding: binding.clone(),
             });
-            self.launch(key, Some(external_session_id))
+            self.launch(key, spec, Some(external_session_id), binding)
         })
     }
 
     fn reattach<'a>(
         &'a self,
-        control_channel_uri: &'a str,
-        resume_attempt_id: &'a str,
-        session_bind_token: &'a str,
-        expected_session_gen: i64,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
     ) -> Io<'a, Result<Reattached, ReattachRefused>> {
         Box::pin(async move {
             let mut state = self.state.lock();
             state.calls.push(FakeCall::Reattach {
-                control_channel_uri: control_channel_uri.to_owned(),
-                resume_attempt_id: resume_attempt_id.to_owned(),
-                session_bind_token: session_bind_token.to_owned(),
-                expected_session_gen,
+                key: key.clone(),
+                binding: binding.clone(),
             });
             if !self.reconnectable() {
                 return Err(ReattachRefused::NotReconnectable);
             }
-            state.reattach.clone()
+            match state.reattach.clone() {
+                Some(scripted) => scripted,
+                None => self.verify_binding(&state, key, binding),
+            }
         })
     }
 
@@ -813,6 +956,63 @@ impl RuntimeAdapter for FakeAdapter {
                 Some(_) => TerminateOutcome::Signaled,
                 None => TerminateOutcome::NotRunning,
             })
+        })
+    }
+
+    fn deliver_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        turn: &'a TurnRequest,
+    ) -> Io<'a, Result<TurnAccepted, PoolError>> {
+        Box::pin(async move {
+            let mut state = self.state.lock();
+            if let Some(accepted) = state.accepted.get(&turn.attempt.intent_key) {
+                return Ok(accepted.clone());
+            }
+            if !state.live.contains_key(&launch.external_session_id) {
+                return Err(PoolError::Launch(format!(
+                    "session {} is not live",
+                    launch.external_session_id
+                )));
+            }
+            let accepted = TurnAccepted {
+                runtime_ack_id: format!("fake-ack-{}", state.accepted.len() + 1),
+            };
+            state
+                .accepted
+                .insert(turn.attempt.intent_key.clone(), accepted.clone());
+            state.delivered.push(turn.clone());
+            state
+                .calls
+                .push(FakeCall::DeliverTurn(turn.attempt.clone()));
+            Ok(accepted)
+        })
+    }
+
+    fn reconcile_turn<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        intent_key: &'a str,
+    ) -> Io<'a, TurnReconcile> {
+        Box::pin(async move {
+            match self.state.lock().accepted.get(intent_key) {
+                Some(accepted) => TurnReconcile::Accepted(accepted.clone()),
+                None => TurnReconcile::NotExecuted,
+            }
+        })
+    }
+
+    fn cancel_turn<'a>(
+        &'a self,
+        _launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            self.state
+                .lock()
+                .calls
+                .push(FakeCall::CancelTurn(attempt.clone()));
+            Ok(())
         })
     }
 }
@@ -832,11 +1032,79 @@ mod tests {
         }
     }
 
+    fn bare_binding() -> SessionBinding {
+        SessionBinding::fresh(Prepared::default())
+    }
+
     fn warm(id: &str, at: i64) -> WarmSession {
         WarmSession {
             adapter_key: "claude".into(),
-            launch: in_process_launch(id.into()),
+            launch: in_process_launch(id.into(), &bare_binding()),
             last_activity_ms: at,
+        }
+    }
+
+    fn attempt(intent_key: &str, turn_generation: u64) -> TurnAttempt {
+        TurnAttempt {
+            intent_key: intent_key.into(),
+            turn_id: format!("turn-{turn_generation}"),
+            turn_generation,
+        }
+    }
+
+    fn turn(intent_key: &str, turn_generation: u64) -> TurnRequest {
+        TurnRequest {
+            attempt: attempt(intent_key, turn_generation),
+            thread_id: "t".into(),
+            text: "hi".into(),
+            replay: None,
+        }
+    }
+
+    /// Implements only the required methods, so every defaulted turn method is exercised as shipped.
+    struct Bare;
+
+    impl RuntimeAdapter for Bare {
+        fn adapter_key(&self) -> &'static str {
+            "bare"
+        }
+
+        fn runtime_class(&self) -> RuntimeClass {
+            RuntimeClass::InProcess
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            _key: &'a SessionKey,
+            _spec: &'a LaunchSpec,
+            _binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            Box::pin(async { Err(not_wired("bare", "spawn")) })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _key: &'a SessionKey,
+            _spec: &'a LaunchSpec,
+            _external_session_id: &'a str,
+            _binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            Box::pin(async { Err(not_wired("bare", "resume")) })
+        }
+
+        fn reattach<'a>(
+            &'a self,
+            _key: &'a SessionKey,
+            _binding: &'a SessionBinding,
+        ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+            Box::pin(async { Err(ReattachRefused::NotReconnectable) })
+        }
+
+        fn terminate<'a>(
+            &'a self,
+            _launch: &'a SessionLaunch,
+        ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+            Box::pin(async { Ok(TerminateOutcome::NotRunning) })
         }
     }
 
@@ -877,28 +1145,134 @@ mod tests {
 
     #[tokio::test]
     async fn non_reconnectable_adapters_refuse_reattach() {
+        let binding = SessionBinding {
+            control_channel_uri: Some("uri".into()),
+            ..bare_binding()
+        };
         for adapter_key in ["claude", "local-v1"] {
             let refused = adapter_for(adapter_key)
                 .unwrap()
-                .reattach("uri", "attempt", "bind", 1)
+                .reattach(&key("a"), &binding)
                 .await;
             assert_eq!(refused, Err(ReattachRefused::NotReconnectable));
         }
     }
 
     #[tokio::test]
-    async fn local_v1_runs_in_process() {
-        let adapter = adapter_for("local-v1").unwrap();
-        let launch = adapter
-            .spawn(&key("a"), &LaunchSpec::default())
+    async fn default_turn_methods_are_not_wired_and_reconcile_unknown() {
+        let launch = in_process_launch("s".into(), &bare_binding());
+        assert_eq!(
+            Bare.deliver_turn(&launch, &turn("i", 1)).await,
+            Err(not_wired("bare", "deliver_turn"))
+        );
+        assert_eq!(
+            Bare.cancel_turn(&launch, &attempt("i", 1)).await,
+            Err(not_wired("bare", "cancel_turn"))
+        );
+        assert!(matches!(
+            Bare.reconcile_turn(&launch, "i").await,
+            TurnReconcile::Unknown(_)
+        ));
+        assert_eq!(
+            Bare.prepare(&key("a"), &LaunchSpec::default()).await,
+            Ok(Prepared::default())
+        );
+    }
+
+    #[test]
+    fn binding_check_requires_echo_and_no_process_on_shared_sessions() {
+        let binding = SessionBinding::fresh(Prepared {
+            control_channel_uri: Some("uds:///run/host.sock".into()),
+        });
+        let good = in_process_launch("s".into(), &binding);
+        assert_eq!(binding.check(RuntimeClass::Multiplexed, &good), Ok(()));
+        let cases = [
+            SessionLaunch {
+                session_bind_token: "other".into(),
+                ..good.clone()
+            },
+            SessionLaunch {
+                control_channel_uri: Some("uds:///run/replaced.sock".into()),
+                ..good.clone()
+            },
+            SessionLaunch {
+                external_session_id: String::new(),
+                ..good.clone()
+            },
+            SessionLaunch {
+                pid: Some(42),
+                start_identity: Some("procfs:1".into()),
+                ..good.clone()
+            },
+        ];
+        for launch in cases {
+            assert!(
+                matches!(
+                    binding.check(RuntimeClass::Multiplexed, &launch),
+                    Err(PoolError::BindingMismatch(_))
+                ),
+                "{launch:?}"
+            );
+        }
+        let subprocess = SessionLaunch {
+            pid: Some(42),
+            start_identity: Some("procfs:1".into()),
+            control_channel_uri: None,
+            ..good
+        };
+        let local = SessionBinding {
+            control_channel_uri: None,
+            ..binding
+        };
+        assert_eq!(
+            local.check(RuntimeClass::PerSessionSubprocess, &subprocess),
+            Ok(())
+        );
+        assert_ne!(new_bind_token(), new_bind_token());
+    }
+
+    #[tokio::test]
+    async fn fake_turn_retry_returns_the_same_ack_without_replaying_input() {
+        let fake = FakeAdapter::new("claude", RuntimeClass::PerSessionSubprocess);
+        let launch = fake
+            .spawn(&key("a"), &LaunchSpec::default(), &bare_binding())
             .await
             .unwrap();
+        assert_eq!(
+            fake.reconcile_turn(&launch, "i1").await,
+            TurnReconcile::NotExecuted
+        );
+        let first = fake.deliver_turn(&launch, &turn("i1", 1)).await.unwrap();
+        assert!(!first.runtime_ack_id.is_empty());
+        assert_eq!(
+            fake.deliver_turn(&launch, &turn("i1", 1)).await,
+            Ok(first.clone())
+        );
+        assert_eq!(
+            fake.reconcile_turn(&launch, "i1").await,
+            TurnReconcile::Accepted(first)
+        );
+        assert_eq!(fake.delivered_turns(), vec![turn("i1", 1)]);
+        fake.cancel_turn(&launch, &attempt("i1", 1)).await.unwrap();
+        assert_eq!(
+            fake.calls().last(),
+            Some(&FakeCall::CancelTurn(attempt("i1", 1)))
+        );
+    }
+
+    #[tokio::test]
+    async fn local_v1_runs_in_process() {
+        let adapter = adapter_for("local-v1").unwrap();
+        let binding = bare_binding();
+        let spec = LaunchSpec::default();
+        let launch = adapter.spawn(&key("a"), &spec, &binding).await.unwrap();
         assert_eq!(
             (launch.pid, launch.control_channel_uri.as_deref()),
             (None, None)
         );
+        assert_eq!(binding.check(RuntimeClass::InProcess, &launch), Ok(()));
         let resumed = adapter
-            .resume(&key("a"), &launch.external_session_id, "attempt")
+            .resume(&key("a"), &spec, &launch.external_session_id, &binding)
             .await
             .unwrap();
         assert_eq!(resumed.external_session_id, launch.external_session_id);
@@ -913,14 +1287,13 @@ mod tests {
         let launch = SessionLaunch {
             pid: Some(1),
             start_identity: None,
-            ..in_process_launch("x".into())
+            ..in_process_launch("x".into(), &bare_binding())
         };
         assert!(matches!(
             terminate_verified(&ProcfsHost, &launch),
             Err(PoolError::Unverified(_))
         ));
     }
-
     #[cfg(target_os = "linux")]
     mod live_process {
         use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -960,7 +1333,7 @@ mod tests {
                 pid: Some(pid),
                 start_identity: ProcfsHost::start_identity(pid),
                 process_group_token: group_token,
-                ..in_process_launch("s".into())
+                ..in_process_launch("s".into(), &bare_binding())
             }
         }
 
@@ -1012,13 +1385,31 @@ mod tests {
         fn terminate_refuses_identity_mismatch() {
             let mut child = sleeper(0);
             let token = process_group_token(child.0.id());
+            let live = launch_of(&child, Some(token.clone()));
+            let boot = live
+                .start_identity
+                .as_deref()
+                .and_then(|identity| identity.rsplit_once(':'))
+                .map(|(boot, _)| boot.to_owned())
+                .unwrap();
             let stale = SessionLaunch {
-                start_identity: Some("procfs:0".into()),
-                ..launch_of(&child, Some(token.clone()))
+                start_identity: Some(format!("{boot}:0")),
+                ..live.clone()
             };
             assert_eq!(
                 terminate_verified(&ProcfsHost, &stale),
                 Ok(TerminateOutcome::NotRunning)
+            );
+            let legacy = SessionLaunch {
+                start_identity: Some("procfs:0".into()),
+                ..live
+            };
+            assert!(
+                matches!(
+                    terminate_verified(&ProcfsHost, &legacy),
+                    Err(PoolError::Unverified(_))
+                ),
+                "a tick-only identity is never signalled"
             );
             assert_eq!(
                 terminate_verified(&ReusedHost, &launch_of(&child, Some(token))),
@@ -1071,8 +1462,9 @@ mod tests {
     #[tokio::test]
     async fn fake_adapter_counts_live_sessions_per_key() {
         let fake = FakeAdapter::new("claude", RuntimeClass::PerSessionSubprocess);
-        let a = fake.spawn(&key("a"), &LaunchSpec::default()).await.unwrap();
-        let b = fake.spawn(&key("b"), &LaunchSpec::default()).await.unwrap();
+        let spec = LaunchSpec::default();
+        let a = fake.spawn(&key("a"), &spec, &bare_binding()).await.unwrap();
+        let b = fake.spawn(&key("b"), &spec, &bare_binding()).await.unwrap();
         assert!(a.pid.is_some() && a.start_identity.is_some());
         assert_eq!(
             (fake.live_sessions(&key("a")), fake.total_live_sessions()),
@@ -1084,7 +1476,7 @@ mod tests {
 
         fake.fail_next_launch(PoolError::Launch("boom".into()));
         assert!(
-            fake.resume(&key("b"), &b.external_session_id, "r1")
+            fake.resume(&key("b"), &spec, &b.external_session_id, &bare_binding())
                 .await
                 .is_err()
         );
@@ -1094,7 +1486,7 @@ mod tests {
             session_gen: 2,
         }));
         assert_eq!(
-            fake.reattach("u", "r1", "t", 2).await,
+            fake.reattach(&key("b"), &bare_binding()).await,
             Err(ReattachRefused::NotReconnectable)
         );
         assert_eq!(fake.calls().len(), 6);
@@ -1176,29 +1568,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fake_multiplexed_reattach_is_scriptable() {
+    async fn fake_multiplexed_reattach_verifies_the_live_binding() {
         let fake = FakeAdapter::new("codex", RuntimeClass::Multiplexed);
-        let launch = fake.spawn(&key("a"), &LaunchSpec::default()).await.unwrap();
-        let uri = launch.control_channel_uri.clone().unwrap();
+        let spec = LaunchSpec::default();
+        let prepared = fake.prepare(&key("a"), &spec).await.unwrap();
+        assert!(prepared.control_channel_uri.is_some());
+        let binding = SessionBinding::fresh(prepared);
+        let launch = fake.spawn(&key("a"), &spec, &binding).await.unwrap();
+        assert_eq!(binding.check(RuntimeClass::Multiplexed, &launch), Ok(()));
         assert_eq!(
-            fake.reattach(&uri, "r1", "t", 1).await,
-            Err(ReattachRefused::Mismatch)
-        );
-        let reattached = Reattached {
-            launch,
-            session_gen: 1,
-        };
-        fake.script_reattach(Ok(reattached.clone()));
-        assert_eq!(fake.reattach(&uri, "r1", "t", 1).await, Ok(reattached));
-        assert_eq!(fake.live_sessions(&key("a")), 1);
-        assert_eq!(
-            fake.calls().last(),
-            Some(&FakeCall::Reattach {
-                control_channel_uri: uri,
-                resume_attempt_id: "r1".into(),
-                session_bind_token: "t".into(),
-                expected_session_gen: 1,
+            fake.reattach(&key("a"), &binding).await,
+            Ok(Reattached {
+                launch: launch.clone(),
+                session_gen: 1,
             })
         );
+        for wrong in [
+            SessionBinding {
+                session_bind_token: new_bind_token(),
+                ..binding.clone()
+            },
+            SessionBinding {
+                session_gen: 2,
+                ..binding.clone()
+            },
+            SessionBinding {
+                resume_attempt_id: "other".into(),
+                ..binding.clone()
+            },
+        ] {
+            assert_eq!(
+                fake.reattach(&key("a"), &wrong).await,
+                Err(ReattachRefused::Mismatch)
+            );
+        }
+        fake.script_reattach(Err(ReattachRefused::Mismatch));
+        assert_eq!(
+            fake.reattach(&key("a"), &binding).await,
+            Err(ReattachRefused::Mismatch)
+        );
+        assert_eq!(fake.live_sessions(&key("a")), 1);
     }
 }

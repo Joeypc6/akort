@@ -1,8 +1,12 @@
+pub mod adapters;
+pub mod agent_sockets;
 pub mod hibernation;
 pub mod memory;
 pub mod pool;
 pub mod runner;
 pub mod session_store;
+pub mod settle;
+pub mod workspace;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

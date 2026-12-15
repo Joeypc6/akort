@@ -1,0 +1,1063 @@
+//! A local axum stand-in for `opencode serve` v2 hosts; hosts keep running while adapters are dropped and rebuilt, simulating an akortd restart.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::time::Duration;
+
+use akort_daemon::Io;
+use akort_daemon::harness::adapters::opencode::{
+    HostPid, OpenCodeConfig, OpenCodeServe, ServeBackend,
+};
+use akort_daemon::harness::pool::{
+    AdapterRegistry, LaunchSpec, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
+    SessionBinding, SessionKey, SessionLaunch, ToolCallEvent, TurnAttempt, TurnObserver,
+    TurnOutcome, TurnReconcile, TurnRequest,
+};
+use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
+use akort_daemon::process::ProcfsHost;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path as UrlPath, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use base64::Engine;
+use bytes::Bytes;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio_stream::wrappers::ReceiverStream;
+
+#[test]
+fn registered_in_production() {
+    let registry = AdapterRegistry::production(Arc::new(ProcfsHost));
+    let adapter = registry
+        .get("opencode")
+        .expect("opencode adapter registered");
+    assert_eq!(adapter.adapter_key(), "opencode");
+    assert_eq!(adapter.runtime_class(), RuntimeClass::Multiplexed);
+    assert!(adapter.reconnectable());
+    assert_eq!(
+        adapter.low_memory(),
+        akort_proto::v1::CapabilitySupport::Supported
+    );
+}
+
+const WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct HostState {
+    sessions: BTreeMap<String, Value>,
+    inbox: BTreeMap<String, Vec<(String, String)>>,
+    messages: BTreeMap<String, Vec<(String, String)>>,
+    running: BTreeSet<String>,
+    prompts: Vec<(String, String, String)>,
+    interrupts: Vec<String>,
+}
+
+struct MockHost {
+    pid: u32,
+    authorization: String,
+    alive: AtomicBool,
+    /// When false, prompts stay queued in the inbox instead of starting an execution.
+    auto_deliver: AtomicBool,
+    /// A nonzero HTTP status makes prompt and interrupt fail with it.
+    refuse_with: AtomicU16,
+    state: Mutex<HostState>,
+    events: broadcast::Sender<String>,
+    dead: watch::Sender<bool>,
+    changed: Notify,
+}
+
+impl MockHost {
+    fn emit(&self, kind: &str, data: Value) {
+        let event =
+            json!({ "id": format!("evt_{}", uuid::Uuid::now_v7()), "type": kind, "data": data });
+        let _ = self.events.send(event.to_string());
+    }
+
+    fn crash(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        let _ = self.dead.send(true);
+    }
+
+    async fn wait_until(&self, done: impl Fn(&HostState) -> bool) {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if done(&self.state.lock()) {
+                return;
+            }
+            tokio::time::timeout(WAIT, notified)
+                .await
+                .expect("mock host state never changed");
+        }
+    }
+
+    fn prompt_count(&self) -> usize {
+        self.state.lock().prompts.len()
+    }
+}
+
+type Host = Arc<MockHost>;
+
+fn authorized(host: &MockHost, headers: &HeaderMap) -> Result<(), Response> {
+    if !host.alive.load(Ordering::SeqCst) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    match headers.get("authorization").and_then(|v| v.to_str().ok()) {
+        Some(value) if value == host.authorization => Ok(()),
+        _ => Err((
+            StatusCode::UNAUTHORIZED,
+            axum::Json(json!({ "_tag": "UnauthorizedError" })),
+        )
+            .into_response()),
+    }
+}
+
+fn refusal(host: &MockHost) -> Option<Response> {
+    match host.refuse_with.load(Ordering::SeqCst) {
+        0 => None,
+        code => Some(
+            (
+                StatusCode::from_u16(code).unwrap(),
+                axum::Json(json!({ "_tag": "Refused" })),
+            )
+                .into_response(),
+        ),
+    }
+}
+
+fn ok(value: Value) -> Response {
+    axum::Json(value).into_response()
+}
+
+fn not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(json!({ "_tag": "NotFound" })),
+    )
+        .into_response()
+}
+
+async fn info(State(host): State<Host>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    ok(json!({ "version": "2.4.3", "pid": host.pid }))
+}
+
+async fn create_session(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let id = body["id"].as_str().unwrap().to_owned();
+    let mut state = host.state.lock();
+    let session = state
+        .sessions
+        .entry(id.clone())
+        .or_insert_with(|| {
+            json!({
+                "id": id,
+                "title": body["title"],
+                "metadata": body["metadata"],
+                "location": body["location"],
+            })
+        })
+        .clone();
+    ok(json!({ "data": session }))
+}
+
+async fn list_sessions(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let search = query.get("search").map(|s| s.to_lowercase());
+    let data: Vec<Value> = host
+        .state
+        .lock()
+        .sessions
+        .values()
+        .filter(|session| {
+            search.as_deref().is_none_or(|search| {
+                session["title"]
+                    .as_str()
+                    .is_some_and(|title| title.to_lowercase().contains(search))
+            })
+        })
+        .cloned()
+        .collect();
+    ok(json!({ "data": data, "cursor": { "previous": null, "next": null } }))
+}
+
+async fn get_session(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    match host.state.lock().sessions.get(&id) {
+        Some(session) => ok(json!({ "data": session })),
+        None => not_found(),
+    }
+}
+
+async fn patch_session(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let mut state = host.state.lock();
+    let Some(session) = state.sessions.get_mut(&id) else {
+        return not_found();
+    };
+    for field in ["title", "metadata"] {
+        if !body[field].is_null() {
+            session[field] = body[field].clone();
+        }
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn prompt(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    axum::Json(body): axum::Json<Value>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    if let Some(refused) = refusal(&host) {
+        return refused;
+    }
+    let message_id = body["id"].as_str().unwrap().to_owned();
+    let text = body["text"].as_str().unwrap_or_default().to_owned();
+    let item = json!({ "data": { "id": message_id, "sessionID": id, "type": "user", "payload": { "text": text } } });
+    {
+        let mut state = host.state.lock();
+        if !state.sessions.contains_key(&id) {
+            return not_found();
+        }
+        let held = |list: Option<&Vec<(String, String)>>| {
+            list.is_some_and(|list| list.iter().any(|(m, _)| *m == message_id))
+        };
+        if held(state.inbox.get(&id)) || held(state.messages.get(&id)) {
+            return ok(item);
+        }
+        state
+            .prompts
+            .push((id.clone(), message_id.clone(), text.clone()));
+        state
+            .inbox
+            .entry(id.clone())
+            .or_default()
+            .push((message_id.clone(), text.clone()));
+    }
+    host.emit(
+        "session.inbox.enqueued",
+        json!({ "sessionID": id, "inboxID": message_id }),
+    );
+    if host.auto_deliver.load(Ordering::SeqCst) {
+        host.emit("session.execution.started", json!({ "sessionID": id }));
+        {
+            let mut state = host.state.lock();
+            let queued = std::mem::take(state.inbox.entry(id.clone()).or_default());
+            state.messages.entry(id.clone()).or_default().extend(queued);
+            state.running.insert(id.clone());
+        }
+        host.emit(
+            "session.inbox.delivered",
+            json!({ "sessionID": id, "inboxID": message_id }),
+        );
+    }
+    host.changed.notify_waiters();
+    ok(item)
+}
+
+async fn interrupt(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    if let Some(refused) = refusal(&host) {
+        return refused;
+    }
+    let interrupted = {
+        let mut state = host.state.lock();
+        state.interrupts.push(id.clone());
+        state.running.remove(&id)
+    };
+    if interrupted {
+        host.emit(
+            "session.execution.interrupted",
+            json!({ "sessionID": id, "reason": "user" }),
+        );
+    }
+    host.changed.notify_waiters();
+    ok(json!({ "interrupted": interrupted }))
+}
+
+async fn get_inbox(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let data: Vec<Value> = host
+        .state
+        .lock()
+        .inbox
+        .get(&id)
+        .into_iter()
+        .flatten()
+        .map(|(message_id, _)| json!({ "id": message_id, "sessionID": id }))
+        .collect();
+    ok(json!({ "data": data }))
+}
+
+async fn drop_inbox_item(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath((id, message_id)): UrlPath<(String, String)>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let mut state = host.state.lock();
+    let inbox = state.inbox.entry(id).or_default();
+    let before = inbox.len();
+    inbox.retain(|(m, _)| *m != message_id);
+    if inbox.len() == before {
+        return not_found();
+    }
+    drop(state);
+    host.changed.notify_waiters();
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn get_message(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath((id, message_id)): UrlPath<(String, String)>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let state = host.state.lock();
+    match state
+        .messages
+        .get(&id)
+        .and_then(|list| list.iter().find(|(m, _)| *m == message_id))
+    {
+        Some((m, text)) => ok(json!({ "data": { "id": m, "type": "user", "text": text } })),
+        None => not_found(),
+    }
+}
+
+async fn events(State(host): State<Host>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    let mut dead = host.dead.subscribe();
+    let mut events = host.events.subscribe();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
+    let _ = tx
+        .send(Ok(Bytes::from(
+            "data: {\"type\":\"server.connected\",\"data\":{}}\n\n: heartbeat\n\n",
+        )))
+        .await;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = async { dead.wait_for(|dead| *dead).await.is_ok() } => return,
+                event = events.recv() => match event {
+                    Ok(event) => {
+                        if tx.send(Ok(Bytes::from(format!("data: {event}\n\n")))).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => return,
+                },
+            }
+        }
+    });
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from_stream(ReceiverStream::new(rx)))
+        .unwrap()
+}
+
+/// Every mock host ever started, by pid; hosts outlive the adapters that started them.
+#[derive(Default)]
+struct World {
+    hosts: Mutex<BTreeMap<u32, Host>>,
+    next_pid: AtomicU32,
+}
+
+impl World {
+    fn host(&self, pid: u32) -> Host {
+        self.hosts.lock()[&pid].clone()
+    }
+
+    fn starts(&self) -> usize {
+        self.hosts.lock().len()
+    }
+
+    fn only_host(&self) -> Host {
+        let hosts = self.hosts.lock();
+        assert_eq!(hosts.len(), 1);
+        hosts.values().next().unwrap().clone()
+    }
+}
+
+struct MockBackend(Arc<World>);
+
+impl ServeBackend for MockBackend {
+    fn start<'a>(
+        &'a self,
+        _workdir: &'a Path,
+        port: u16,
+        password: &'a str,
+        _env: &'a BTreeMap<String, String>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await
+                .map_err(|err| PoolError::Launch(err.to_string()))?;
+            let pid = 900_000 + self.0.next_pid.fetch_add(1, Ordering::SeqCst);
+            let credentials =
+                base64::engine::general_purpose::STANDARD.encode(format!("opencode:{password}"));
+            let host = Arc::new(MockHost {
+                pid,
+                authorization: format!("Basic {credentials}"),
+                alive: AtomicBool::new(true),
+                auto_deliver: AtomicBool::new(true),
+                refuse_with: AtomicU16::new(0),
+                state: Mutex::default(),
+                events: broadcast::channel(1024).0,
+                dead: watch::channel(false).0,
+                changed: Notify::new(),
+            });
+            let app = Router::new()
+                .route("/api/info", get(info))
+                .route("/api/session", post(create_session).get(list_sessions))
+                .route("/api/session/{id}", get(get_session).patch(patch_session))
+                .route("/api/session/{id}/prompt", post(prompt))
+                .route("/api/session/{id}/interrupt", post(interrupt))
+                .route("/api/session/{id}/inbox", get(get_inbox))
+                .route("/api/session/{id}/inbox/{message}", delete(drop_inbox_item))
+                .route("/api/session/{id}/message/{message}", get(get_message))
+                .route("/api/event", get(events))
+                .with_state(host.clone());
+            let mut dead = host.dead.subscribe();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = dead.wait_for(|dead| *dead).await;
+                    })
+                    .await;
+            });
+            self.0.hosts.lock().insert(pid, host);
+            Ok(())
+        })
+    }
+
+    fn identify(&self, pid: u32) -> Option<HostPid> {
+        let host = self.0.hosts.lock().get(&pid).cloned()?;
+        host.alive.load(Ordering::SeqCst).then(|| HostPid {
+            pid,
+            start_identity: format!("mock:{pid}"),
+        })
+    }
+
+    fn is_alive(&self, pid: &HostPid) -> bool {
+        self.0
+            .hosts
+            .lock()
+            .get(&pid.pid)
+            .is_some_and(|host| host.alive.load(Ordering::SeqCst))
+    }
+
+    fn stop<'a>(&'a self, pid: &'a HostPid) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            if let Some(host) = self.0.hosts.lock().get(&pid.pid) {
+                host.crash();
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Text(String, String),
+    Tool(String, ToolCallEvent),
+    Settled(String, TurnOutcome),
+}
+
+#[derive(Default)]
+struct Recorder {
+    seen: Mutex<Vec<(String, Seen)>>,
+    usage: Mutex<Vec<(String, UsageSample)>>,
+    changed: Notify,
+}
+
+impl Recorder {
+    fn push(&self, agent_id: &str, seen: Seen) {
+        self.seen.lock().push((agent_id.to_owned(), seen));
+        self.changed.notify_waiters();
+    }
+
+    async fn settled(&self, turn_id: &str) -> TurnOutcome {
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let found = self.seen.lock().iter().find_map(|(_, seen)| match seen {
+                Seen::Settled(id, outcome) if id == turn_id => Some(outcome.clone()),
+                _ => None,
+            });
+            if let Some(outcome) = found {
+                return outcome;
+            }
+            tokio::time::timeout(WAIT, notified)
+                .await
+                .expect("turn never settled");
+        }
+    }
+
+    fn text_of(&self, turn_id: &str) -> String {
+        self.seen
+            .lock()
+            .iter()
+            .filter_map(|(_, seen)| match seen {
+                Seen::Text(id, delta) if id == turn_id => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn settled_count(&self, turn_id: &str) -> usize {
+        self.seen
+            .lock()
+            .iter()
+            .filter(|(_, seen)| matches!(seen, Seen::Settled(id, _) if id == turn_id))
+            .count()
+    }
+}
+
+impl TurnObserver for Recorder {
+    fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()> {
+        Box::pin(async move { self.usage.lock().push((agent_id.to_owned(), sample)) })
+    }
+
+    fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_command<'a>(&'a self, _: &'a str, _: CommandSample) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_text<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        delta: &'a str,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            self.push(
+                agent_id,
+                Seen::Text(attempt.turn_id.clone(), delta.to_owned()),
+            )
+        })
+    }
+
+    fn on_tool_call<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        call: ToolCallEvent,
+    ) -> Io<'a, ()> {
+        Box::pin(async move { self.push(agent_id, Seen::Tool(attempt.turn_id.clone(), call)) })
+    }
+
+    fn on_turn_settled<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        outcome: TurnOutcome,
+    ) -> Io<'a, ()> {
+        Box::pin(
+            async move { self.push(agent_id, Seen::Settled(attempt.turn_id.clone(), outcome)) },
+        )
+    }
+}
+
+/// Temp directories for host state and session workspaces, removed on drop.
+struct Fixture {
+    root: PathBuf,
+    world: Arc<World>,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root =
+            std::env::temp_dir().join(format!("akort-opencode-e2e-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(root.join("ws-a")).unwrap();
+        std::fs::create_dir_all(root.join("ws-b")).unwrap();
+        Self {
+            root,
+            world: Arc::default(),
+        }
+    }
+
+    fn adapter(&self, recorder: &Arc<Recorder>) -> OpenCodeServe {
+        let config = OpenCodeConfig {
+            state_dir: self.root.join("state"),
+            request_timeout: Duration::from_secs(5),
+            startup_timeout: Duration::from_secs(5),
+            ..OpenCodeConfig::default()
+        };
+        OpenCodeServe::with_backend(config, Arc::new(MockBackend(self.world.clone())))
+            .with_observer(recorder.clone())
+    }
+
+    fn spec(&self, workspace: &str) -> LaunchSpec {
+        LaunchSpec {
+            cwd: self.root.join(workspace),
+            ..LaunchSpec::default()
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for host in self.world.hosts.lock().values() {
+            host.crash();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn key(agent: &str) -> SessionKey {
+    SessionKey {
+        agent_id: agent.into(),
+        harness_key: "opencode".into(),
+        provider_key: "opencode".into(),
+        account_key: "acct".into(),
+    }
+}
+
+fn turn(intent: &str, turn_id: &str, text: &str) -> TurnRequest {
+    TurnRequest {
+        attempt: TurnAttempt {
+            intent_key: intent.into(),
+            turn_id: turn_id.into(),
+            turn_generation: 1,
+        },
+        thread_id: "thread".into(),
+        text: text.into(),
+        replay: None,
+    }
+}
+
+async fn open(
+    adapter: &OpenCodeServe,
+    fixture: &Fixture,
+    agent: &str,
+    workspace: &str,
+) -> (SessionBinding, SessionLaunch) {
+    let spec = fixture.spec(workspace);
+    let prepared = adapter.prepare(&key(agent), &spec).await.unwrap();
+    let binding = SessionBinding::fresh(prepared);
+    let launch = adapter.spawn(&key(agent), &spec, &binding).await.unwrap();
+    (binding, launch)
+}
+
+fn session_data(launch: &SessionLaunch, extra: Value) -> Value {
+    let mut data = json!({ "sessionID": launch.external_session_id });
+    data.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    data
+}
+
+#[tokio::test]
+async fn concurrent_sessions_share_one_host_with_interleaved_events() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (binding_a, a) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let (_, b) = open(&adapter, &fixture, "agent-b", "ws-b").await;
+
+    let host = fixture.world.only_host();
+    assert_eq!(a.control_channel_uri, b.control_channel_uri);
+    assert_ne!(a.external_session_id, b.external_session_id);
+    assert!(a.pid.is_none() && a.start_identity.is_none() && a.process_group_token.is_none());
+    {
+        let state = host.state.lock();
+        let session = &state.sessions[&a.external_session_id];
+        assert_eq!(
+            session["metadata"]["akort"]["session_bind_token"],
+            binding_a.session_bind_token.as_str()
+        );
+        assert_eq!(
+            session["location"]["directory"],
+            fixture.root.join("ws-a").to_str().unwrap()
+        );
+    }
+
+    let turn_a = turn("intent-a", "turn-a", "hello a");
+    let turn_b = turn("intent-b", "turn-b", "hello b");
+    let (ack_a, ack_b) = tokio::join!(
+        adapter.deliver_turn(&a, &turn_a),
+        adapter.deliver_turn(&b, &turn_b)
+    );
+    let (ack_a, ack_b) = (ack_a.unwrap(), ack_b.unwrap());
+    assert_ne!(ack_a, ack_b);
+    assert_eq!(adapter.deliver_turn(&a, &turn_a).await.unwrap(), ack_a);
+    assert_eq!(host.prompt_count(), 2);
+
+    let delta = |launch: &SessionLaunch, text: &str| {
+        host.emit(
+            "session.text.delta",
+            session_data(
+                launch,
+                json!({ "assistantMessageID": "msg_x", "ordinal": 0, "delta": text }),
+            ),
+        );
+    };
+    host.emit(
+        "session.text.delta",
+        json!({ "sessionID": "ses_foreign", "delta": "stray" }),
+    );
+    delta(&a, "A1");
+    delta(&b, "B1");
+    host.emit(
+        "session.tool.input.started",
+        session_data(&b, json!({ "id": "call-1", "name": "read" })),
+    );
+    delta(&a, "A2");
+    host.emit(
+        "session.tool.called",
+        session_data(&b, json!({ "id": "call-1", "input": { "path": "x" } })),
+    );
+    delta(&b, "B2");
+    host.emit(
+        "session.step.ended",
+        session_data(
+            &a,
+            json!({ "finish": "stop", "cost": 0, "tokens": { "input": 100, "output": 20, "reasoning": 0, "cache": { "read": 30, "write": 0 } } }),
+        ),
+    );
+    host.emit("session.execution.succeeded", session_data(&b, json!({})));
+    host.emit(
+        "session.execution.failed",
+        session_data(
+            &a,
+            json!({ "error": { "type": "x", "message": "rate limited" } }),
+        ),
+    );
+
+    assert_eq!(recorder.settled("turn-b").await, TurnOutcome::Completed);
+    assert_eq!(
+        recorder.settled("turn-a").await,
+        TurnOutcome::Failed("rate limited".into())
+    );
+    assert_eq!(recorder.text_of("turn-a"), "A1A2");
+    assert_eq!(recorder.text_of("turn-b"), "B1B2");
+    assert!(
+        recorder
+            .seen
+            .lock()
+            .iter()
+            .any(|(agent, seen)| agent == "agent-b"
+                && *seen
+                    == Seen::Tool(
+                        "turn-b".into(),
+                        ToolCallEvent {
+                            id: "call-1".into(),
+                            name: "read".into(),
+                            arguments_json: r#"{"path":"x"}"#.into(),
+                        }
+                    ))
+    );
+    let usage = recorder.usage.lock().clone();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].0, "agent-a");
+    assert_eq!(usage[0].1.context_tokens, 150);
+    assert_eq!(usage[0].1.cumulative_input_tokens, 130);
+    host.emit("session.execution.succeeded", session_data(&a, json!({})));
+    assert_eq!(recorder.settled_count("turn-a"), 1);
+
+    assert_eq!(
+        adapter.reconcile_turn(&a, "intent-a").await,
+        TurnReconcile::Accepted(ack_a)
+    );
+    assert_eq!(
+        adapter.reconcile_turn(&a, "never-sent").await,
+        TurnReconcile::NotExecuted
+    );
+}
+
+#[tokio::test]
+async fn cancel_interrupts_a_running_turn_and_drops_a_queued_one() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (_, a) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+
+    let running = turn("intent-1", "turn-1", "long job");
+    adapter.deliver_turn(&a, &running).await.unwrap();
+    host.emit(
+        "session.text.delta",
+        session_data(&a, json!({ "delta": "partial" })),
+    );
+    adapter.cancel_turn(&a, &running.attempt).await.unwrap();
+    assert_eq!(recorder.settled("turn-1").await, TurnOutcome::Cancelled);
+    assert_eq!(recorder.text_of("turn-1"), "partial");
+    assert_eq!(
+        host.state.lock().interrupts,
+        vec![a.external_session_id.clone()]
+    );
+
+    host.auto_deliver.store(false, Ordering::SeqCst);
+    let queued = turn("intent-2", "turn-2", "queued");
+    adapter.deliver_turn(&a, &queued).await.unwrap();
+    assert_eq!(host.state.lock().inbox[&a.external_session_id].len(), 1);
+    adapter.cancel_turn(&a, &queued.attempt).await.unwrap();
+    assert_eq!(recorder.settled("turn-2").await, TurnOutcome::Cancelled);
+    assert!(host.state.lock().inbox[&a.external_session_id].is_empty());
+    assert_eq!(host.state.lock().interrupts.len(), 1);
+    assert_eq!(recorder.settled_count("turn-2"), 1);
+}
+
+#[tokio::test]
+async fn turn_time_refusals_split_into_turn_rejected_and_transient_launch() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (_, a) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+    let request = turn("intent-1", "turn-1", "hello");
+
+    host.refuse_with.store(400, Ordering::SeqCst);
+    assert!(matches!(
+        adapter.deliver_turn(&a, &request).await,
+        Err(PoolError::TurnRejected(_))
+    ));
+    for status in [503, 429, 408] {
+        host.refuse_with.store(status, Ordering::SeqCst);
+        assert!(
+            matches!(
+                adapter.deliver_turn(&a, &request).await,
+                Err(PoolError::Launch(_))
+            ),
+            "status {status}"
+        );
+    }
+    assert_eq!(host.prompt_count(), 0);
+
+    let mut ghost = a.clone();
+    ghost.external_session_id = "ses_unattached".into();
+    assert!(matches!(
+        adapter.deliver_turn(&ghost, &request).await,
+        Err(PoolError::TurnRejected(_))
+    ));
+
+    host.refuse_with.store(0, Ordering::SeqCst);
+    adapter.deliver_turn(&a, &request).await.unwrap();
+    host.emit(
+        "session.text.delta",
+        session_data(&a, json!({ "delta": "partial" })),
+    );
+    host.refuse_with.store(404, Ordering::SeqCst);
+    assert!(matches!(
+        adapter.cancel_turn(&a, &request.attempt).await,
+        Err(PoolError::TurnRejected(_))
+    ));
+    host.refuse_with.store(502, Ordering::SeqCst);
+    assert!(matches!(
+        adapter.cancel_turn(&a, &request.attempt).await,
+        Err(PoolError::Launch(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_fresh_adapter_reattaches_and_refuses_mismatched_bindings() {
+    let fixture = Fixture::new();
+    let first_recorder = Arc::new(Recorder::default());
+    let first = fixture.adapter(&first_recorder);
+    let (binding, launch) = open(&first, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+    let delivered = turn("intent-1", "turn-1", "before restart");
+    let ack = first.deliver_turn(&launch, &delivered).await.unwrap();
+    drop(first);
+
+    let recorder = Arc::new(Recorder::default());
+    let fresh = fixture.adapter(&recorder);
+    for refused in [
+        SessionBinding {
+            session_bind_token: "bind:other".into(),
+            ..binding.clone()
+        },
+        SessionBinding {
+            session_gen: binding.session_gen + 1,
+            ..binding.clone()
+        },
+        SessionBinding {
+            resume_attempt_id: "other-attempt".into(),
+            ..binding.clone()
+        },
+    ] {
+        assert!(matches!(
+            fresh.reattach(&key("agent-a"), &refused).await,
+            Err(ReattachRefused::Mismatch)
+        ));
+    }
+    let reattached = fresh.reattach(&key("agent-a"), &binding).await.unwrap();
+    assert_eq!(reattached.launch, launch);
+    assert_eq!(reattached.session_gen, binding.session_gen);
+    assert_eq!(fixture.world.starts(), 1);
+
+    assert_eq!(
+        fresh.reconcile_turn(&reattached.launch, "intent-1").await,
+        TurnReconcile::Accepted(ack.clone())
+    );
+    assert_eq!(
+        fresh
+            .deliver_turn(&reattached.launch, &delivered)
+            .await
+            .unwrap(),
+        ack
+    );
+    assert_eq!(host.prompt_count(), 1);
+
+    host.emit(
+        "session.execution.succeeded",
+        session_data(&launch, json!({})),
+    );
+    let next = turn("intent-2", "turn-2", "after restart");
+    fresh.deliver_turn(&reattached.launch, &next).await.unwrap();
+    host.wait_until(|state| state.prompts.len() == 2).await;
+    host.emit(
+        "session.text.delta",
+        session_data(&launch, json!({ "delta": "still here" })),
+    );
+    host.emit(
+        "session.execution.succeeded",
+        session_data(&launch, json!({})),
+    );
+    assert_eq!(recorder.settled("turn-2").await, TurnOutcome::Completed);
+    assert_eq!(recorder.text_of("turn-2"), "still here");
+    assert_eq!(first_recorder.settled_count("turn-2"), 0);
+
+    fresh.terminate(&reattached.launch).await.unwrap();
+    assert!(host.alive.load(Ordering::SeqCst));
+    let after_terminate = fixture.adapter(&recorder);
+    assert!(matches!(
+        after_terminate.reattach(&key("agent-a"), &binding).await,
+        Err(ReattachRefused::Mismatch)
+    ));
+}
+
+#[tokio::test]
+async fn a_restarted_host_gets_a_new_uri_and_old_bindings_are_refused() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (binding, launch) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let old = fixture.world.only_host();
+    adapter
+        .deliver_turn(&launch, &turn("intent-1", "turn-1", "in flight"))
+        .await
+        .unwrap();
+
+    old.crash();
+    assert_eq!(
+        recorder.settled("turn-1").await,
+        TurnOutcome::Failed("opencode event stream ended".into())
+    );
+
+    let prepared = adapter
+        .prepare(&key("agent-a"), &fixture.spec("ws-a"))
+        .await
+        .unwrap();
+    assert_ne!(prepared.control_channel_uri, launch.control_channel_uri);
+    assert_eq!(adapter.supervisor().restarts("acct"), 1);
+    assert_eq!(fixture.world.starts(), 2);
+
+    assert!(matches!(
+        adapter.reattach(&key("agent-a"), &binding).await,
+        Err(ReattachRefused::Mismatch)
+    ));
+    assert!(matches!(
+        adapter
+            .spawn(&key("agent-a"), &fixture.spec("ws-a"), &binding)
+            .await,
+        Err(PoolError::BindingMismatch(_))
+    ));
+    let fresh = fixture.adapter(&recorder);
+    assert!(matches!(
+        fresh.reattach(&key("agent-a"), &binding).await,
+        Err(ReattachRefused::Mismatch)
+    ));
+
+    let rebound = SessionBinding::fresh(prepared);
+    let relaunched = adapter
+        .resume(
+            &key("agent-a"),
+            &fixture.spec("ws-a"),
+            &launch.external_session_id,
+            &rebound,
+        )
+        .await;
+    assert!(
+        matches!(relaunched, Err(PoolError::LaunchRefused(ref message)) if message.contains("no session")),
+        "{relaunched:?}"
+    );
+    let new_host = fixture.world.host(900_001);
+    assert!(new_host.state.lock().sessions.is_empty());
+}
+
+#[tokio::test]
+async fn spawn_refuses_a_missing_workspace_before_touching_the_host() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let spec = fixture.spec("does-not-exist");
+    let prepared = adapter.prepare(&key("agent-a"), &spec).await.unwrap();
+    let binding = SessionBinding::fresh(prepared);
+    assert!(matches!(
+        adapter.spawn(&key("agent-a"), &spec, &binding).await,
+        Err(PoolError::LaunchRefused(_))
+    ));
+    assert!(fixture.world.only_host().state.lock().sessions.is_empty());
+}

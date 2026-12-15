@@ -54,6 +54,21 @@ impl AkortDaemon {
         .await
     }
 
+    /// `turn_boundary` plus returning a still-Running agent to Waiting, in one transaction; stale attempts are rejected.
+    pub async fn settle_turn(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+        turn_generation: u64,
+        pin_generation: u64,
+    ) -> Result<Option<v1::Pin>, Status> {
+        let (agent, turn) = (agent_id.to_owned(), turn_id.to_owned());
+        self.host_call(move |tx| {
+            crate::mission::settle_turn(tx, &agent, &turn, turn_generation, pin_generation)
+        })
+        .await
+    }
+
     /// The agent's active logical turn and current pin generation.
     pub fn active_turn(&self, agent_id: &str) -> Option<(String, u64)> {
         self.read(|state| {

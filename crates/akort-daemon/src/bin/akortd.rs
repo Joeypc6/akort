@@ -1,8 +1,12 @@
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use akort_daemon::containment::ContainmentPolicy;
+use akort_daemon::harness::adapters::claude::McpBridge;
+use akort_daemon::harness::pool::AdapterConfigs;
 use akort_daemon::{AkortDaemon, DaemonConfig};
 
 const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
@@ -11,11 +15,19 @@ const SERVER_DRAIN: Duration = Duration::from_secs(5);
 #[cfg(feature = "dev-insecure-plaintext")]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
-[--allow-insecure-plaintext-remote]";
+[--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
+[--adapter-bin <adapter>=<path>]... [--allow-insecure-plaintext-remote]";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
-[--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers]";
+[--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
+[--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
+[--adapter-bin <adapter>=<path>]...";
+
+/// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
+const WORKSPACES_ENV: &str = "AKORT_WORKSPACES";
+/// Command Claude sessions run as their stdio MCP server; overridden by `--mcp-bridge`.
+const MCP_BRIDGE_ENV: &str = "AKORT_MCP_BRIDGE";
 
 struct Args {
     listen: Option<SocketAddr>,
@@ -24,17 +36,76 @@ struct Args {
     environment_id: Option<String>,
     environment_name: Option<String>,
     allow_uncontained_local_workers: bool,
+    workspaces: Vec<(String, PathBuf)>,
+    mcp_bridge: Option<McpBridge>,
+    adapter_bins: Vec<(String, PathBuf)>,
     #[cfg(feature = "dev-insecure-plaintext")]
     allow_insecure_plaintext_remote: bool,
 }
 
-fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
+/// Production adapter configs rooted at the daemon's (absolute) state dir; adapters missing required config refuse launches.
+fn adapter_configs(args: &Args) -> Result<AdapterConfigs, String> {
+    let state_dir = std::path::absolute(&args.state_dir)
+        .map_err(|error| format!("--state-dir {}: {error}", args.state_dir.display()))?;
+    let mut configs = AdapterConfigs::default();
+    configs.claude.state_dir = Some(state_dir.clone());
+    configs.claude.mcp_bridge = args.mcp_bridge.clone();
+    configs.claude.containment = ContainmentPolicy::new()
+        .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers);
+    configs.claude.egress_proxy = true;
+    configs.acp.state_dir = Some(state_dir.clone());
+    configs.codex.state_dir = state_dir.join("codex");
+    configs.opencode.state_dir = state_dir.join("opencode");
+    for (adapter, binary) in &args.adapter_bins {
+        let slot = match adapter.as_str() {
+            "claude" => &mut configs.claude.binary,
+            "codex" => &mut configs.codex.binary,
+            "opencode" => &mut configs.opencode.binary,
+            "antigravity" => &mut configs.acp.binary,
+            other => return Err(format!("--adapter-bin: no adapter {other:?} runs a binary")),
+        };
+        *slot = binary.clone();
+    }
+    Ok(configs)
+}
+
+fn workspace_entry(raw: &str, source: &str) -> Result<(String, PathBuf), String> {
+    match raw.split_once('=') {
+        Some((id, dir)) if !id.trim().is_empty() && !dir.is_empty() => {
+            Ok((id.to_owned(), PathBuf::from(dir)))
+        }
+        _ => Err(format!("{source}: expected <id>=<dir>, got {raw:?}")),
+    }
+}
+
+fn parse(
+    mut argv: impl Iterator<Item = String>,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> Result<Args, String> {
     let mut listen: Option<SocketAddr> = None;
     let mut state_dir = None;
     let mut seed_atlas = false;
     let mut environment_id = None;
     let mut environment_name = None;
     let mut allow_uncontained_local_workers = false;
+    let mut workspaces = Vec::new();
+    let mut bridge_command = env(MCP_BRIDGE_ENV)
+        .map(|raw| {
+            raw.into_string()
+                .map_err(|raw| format!("{MCP_BRIDGE_ENV}: {raw:?} is not UTF-8"))
+        })
+        .transpose()?
+        .filter(|command| !command.is_empty());
+    let mut bridge_args = Vec::new();
+    let mut adapter_bins = Vec::new();
+    for entry in env(WORKSPACES_ENV).iter().flat_map(std::env::split_paths) {
+        let raw = entry
+            .to_str()
+            .ok_or_else(|| format!("{WORKSPACES_ENV}: entry {entry:?} is not UTF-8"))?;
+        if !raw.is_empty() {
+            workspaces.push(workspace_entry(raw, WORKSPACES_ENV)?);
+        }
+    }
     #[cfg(feature = "dev-insecure-plaintext")]
     let mut allow_insecure_plaintext_remote = false;
     while let Some(arg) = argv.next() {
@@ -61,6 +132,14 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             }
             "--environment-id" => environment_id = Some(value("--environment-id")?),
             "--environment-name" => environment_name = Some(value("--environment-name")?),
+            "--workspace" => {
+                workspaces.push(workspace_entry(&value("--workspace")?, "--workspace")?)
+            }
+            "--mcp-bridge" => bridge_command = Some(value("--mcp-bridge")?),
+            "--mcp-bridge-arg" => bridge_args.push(value("--mcp-bridge-arg")?),
+            "--adapter-bin" => {
+                adapter_bins.push(workspace_entry(&value("--adapter-bin")?, "--adapter-bin")?)
+            }
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -70,6 +149,14 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         Some(addr) => Some(addr),
         None => Some("127.0.0.1:50051".parse().map_err(|e| format!("{e}"))?),
     };
+    let mcp_bridge = match (bridge_command, bridge_args.is_empty()) {
+        (Some(command), _) => Some(McpBridge {
+            command,
+            args: bridge_args,
+        }),
+        (None, true) => None,
+        (None, false) => return Err("--mcp-bridge-arg needs --mcp-bridge".to_owned()),
+    };
     Ok(Args {
         listen,
         state_dir: state_dir.ok_or_else(|| format!("--state-dir is required\n{USAGE}"))?,
@@ -77,6 +164,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
         environment_id,
         environment_name,
         allow_uncontained_local_workers,
+        workspaces,
+        mcp_bridge,
+        adapter_bins,
         #[cfg(feature = "dev-insecure-plaintext")]
         allow_insecure_plaintext_remote,
     })
@@ -91,13 +181,27 @@ async fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
-    let args = match parse(std::env::args().skip(1)) {
-        Ok(args) => args,
-        Err(message) => {
-            eprintln!("{message}");
-            return ExitCode::from(2);
-        }
-    };
+    let (args, adapter_configs) =
+        match parse(std::env::args().skip(1), |name| std::env::var_os(name))
+            .and_then(|args| adapter_configs(&args).map(|configs| (args, configs)))
+        {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::from(2);
+            }
+        };
+    if adapter_configs.claude.mcp_bridge.is_none() {
+        tracing::warn!("no --mcp-bridge / {MCP_BRIDGE_ENV}: claude sessions refuse to launch");
+    }
+    let workspaces =
+        match akort_daemon::harness::workspace::WorkspaceResolver::new(args.workspaces.clone()) {
+            Ok(resolver) => std::sync::Arc::new(resolver),
+            Err(error) => {
+                eprintln!("akortd: {error}");
+                return ExitCode::from(2);
+            }
+        };
     let mut config = DaemonConfig::new(&args.state_dir)
         .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers);
     #[cfg(feature = "dev-insecure-plaintext")]
@@ -138,7 +242,8 @@ async fn main() -> ExitCode {
         }
     };
     let mcp_pool = akort_daemon::mcp::ExternalMcpPool::with_config(
-        akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon),
+        akort_daemon::mcp::ExternalPoolConfig::from_daemon(&daemon)
+            .with_workspaces(workspaces.clone()),
     );
     let mcp_gateway = akort_daemon::mcp::McpGateway::with_seams(
         daemon.clone(),
@@ -155,17 +260,45 @@ async fn main() -> ExitCode {
         .advisories()
         .set_context_sink(rotation_sink.clone());
     mcp_gateway.advisories().set_direct_work_sink(rotation_sink);
-    let turn_observer = std::sync::Arc::new(akort_daemon::harness::pool::AdvisoryBridge::new(
+    let turn_ledger = std::sync::Arc::new(akort_daemon::harness::settle::TurnLedger::new(
         daemon.clone(),
-        mcp_gateway.advisories().clone(),
     ));
-    let adapters = akort_daemon::harness::pool::AdapterRegistry::production_observed(
-        std::sync::Arc::new(akort_daemon::process::ProcfsHost),
-        turn_observer,
+    let turn_observer: std::sync::Arc<dyn akort_daemon::harness::pool::TurnObserver> =
+        std::sync::Arc::new(akort_daemon::harness::settle::FanOut(vec![
+            std::sync::Arc::new(akort_daemon::harness::pool::AdvisoryBridge::new(
+                daemon.clone(),
+                mcp_gateway.advisories().clone(),
+            )),
+            std::sync::Arc::new(akort_daemon::harness::settle::SettlementBridge::new(
+                turn_ledger.clone(),
+            )),
+        ]));
+    let agent_sockets = akort_daemon::harness::agent_sockets::AgentSockets::new(
+        adapter_configs
+            .claude
+            .state_dir
+            .clone()
+            .expect("adapter_configs roots claude at the absolute state dir"),
+        mcp_gateway.clone(),
+        Some(akort_daemon::containment::egress::EgressPolicy::new()),
     );
+    let adapters = akort_daemon::harness::pool::AdapterRegistry::production_with(
+        std::sync::Arc::new(akort_daemon::process::ProcfsHost),
+        Some(turn_observer),
+        adapter_configs,
+    );
+    let adapters = match adapters.get("claude") {
+        Some(claude) => adapters.with(std::sync::Arc::new(
+            akort_daemon::harness::agent_sockets::WithAgentSockets::new(
+                claude,
+                agent_sockets.clone(),
+            ),
+        )),
+        None => adapters,
+    };
     tracing::info!(
         adapters = ?adapters.adapter_keys().collect::<Vec<_>>(),
-        "adapter turn events feed the gateway advisory tracker"
+        "adapter turn events feed the advisory tracker and turn settlement"
     );
     let hibernator = std::sync::Arc::new(
         akort_daemon::harness::hibernation::Hibernator::new(
@@ -174,7 +307,8 @@ async fn main() -> ExitCode {
             std::sync::Arc::new(akort_daemon::clock::SystemClock),
             std::sync::Arc::new(akort_daemon::process::ProcfsHost),
         )
-        .with_registry(&adapters),
+        .with_registry(&adapters)
+        .with_launch_specs(workspaces.clone()),
     );
     let mcp_drain_consumer =
         akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), mcp_gateway.pool().clone());
@@ -278,8 +412,12 @@ async fn main() -> ExitCode {
         daemon.shutdown();
         return ExitCode::FAILURE;
     }
-    let outbox_worker =
-        akort_daemon::harness::runner::spawn_outbox_worker(&daemon, &adapters, hibernator.clone());
+    let outbox_worker = akort_daemon::harness::runner::spawn_outbox_worker(
+        &daemon,
+        &adapters,
+        hibernator.clone(),
+        turn_ledger.clone(),
+    );
     let verify_worker = akort_daemon::plan_engine::verify::spawn_verify_worker(
         daemon.clone(),
         verify_config.clone(),
@@ -404,6 +542,7 @@ async fn main() -> ExitCode {
         now + 2 * akort_daemon::harness::hibernation::RESUME_DRAIN,
     )
     .await;
+    agent_sockets.shutdown().await;
     let pool_down = mcp_gateway
         .pool()
         .shutdown(tokio::time::Instant::now() + POOL_SHUTDOWN);
@@ -439,5 +578,140 @@ async fn main() -> ExitCode {
             eprintln!("akortd: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let vars: Vec<(String, OsString)> = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), OsString::from(value)))
+            .collect();
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| var == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    fn args(raw: &[&str]) -> impl Iterator<Item = String> {
+        raw.iter()
+            .map(|arg| (*arg).to_owned())
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn workspaces_merge_env_and_repeated_flags() {
+        let joined = std::env::join_paths(["env-a=/srv/a", "", "env-b=/srv/b"]).unwrap();
+        let parsed = parse(
+            args(&["--state-dir", "/s", "--workspace", "cli=/srv/c=d"]),
+            env(&[(WORKSPACES_ENV, joined.to_str().unwrap())]),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.workspaces,
+            [
+                ("env-a".to_owned(), PathBuf::from("/srv/a")),
+                ("env-b".to_owned(), PathBuf::from("/srv/b")),
+                ("cli".to_owned(), PathBuf::from("/srv/c=d")),
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_workspace_entries_are_startup_errors() {
+        for bad in ["nodir", "=/srv/x", " =/srv/x", "id="] {
+            assert!(
+                parse(args(&["--state-dir", "/s", "--workspace", bad]), no_env).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                parse(args(&["--state-dir", "/s"]), env(&[(WORKSPACES_ENV, bad)])).is_err(),
+                "env {bad:?}"
+            );
+        }
+        assert!(parse(args(&["--state-dir", "/s", "--workspace"]), no_env).is_err());
+    }
+
+    #[test]
+    fn production_adapter_configs_are_rooted_at_the_state_dir() {
+        let parsed = parse(
+            args(&[
+                "--state-dir",
+                "/var/akort",
+                "--allow-uncontained-local-workers",
+                "--mcp-bridge",
+                "/usr/bin/akort-mcp",
+                "--mcp-bridge-arg",
+                "--stdio",
+                "--adapter-bin",
+                "antigravity=/opt/ag/bin/antigravity",
+            ]),
+            no_env,
+        )
+        .unwrap();
+        let configs = adapter_configs(&parsed).unwrap();
+        let root = PathBuf::from("/var/akort");
+        assert_eq!(configs.claude.state_dir, Some(root.clone()));
+        assert_eq!(configs.acp.state_dir, Some(root.clone()));
+        assert_eq!(configs.codex.state_dir, root.join("codex"));
+        assert_eq!(configs.opencode.state_dir, root.join("opencode"));
+        assert_eq!(
+            configs.claude.mcp_bridge,
+            Some(McpBridge {
+                command: "/usr/bin/akort-mcp".into(),
+                args: vec!["--stdio".into()],
+            })
+        );
+        assert!(configs.claude.containment.allow_uncontained_local_workers);
+        assert!(
+            configs.claude.egress_proxy,
+            "claude reaches its provider through the agent's egress proxy"
+        );
+        assert_eq!(configs.acp.binary, PathBuf::from("/opt/ag/bin/antigravity"));
+    }
+
+    #[test]
+    fn mcp_bridge_comes_from_the_env_and_a_relative_state_dir_is_made_absolute() {
+        let parsed = parse(
+            args(&["--state-dir", "rel/state"]),
+            env(&[(MCP_BRIDGE_ENV, "akort-mcp")]),
+        )
+        .unwrap();
+        let configs = adapter_configs(&parsed).unwrap();
+        assert_eq!(
+            configs.claude.mcp_bridge.map(|bridge| bridge.command),
+            Some("akort-mcp".to_owned())
+        );
+        let state_dir = configs.claude.state_dir.unwrap();
+        assert!(state_dir.is_absolute() && state_dir.ends_with("rel/state"));
+        assert!(!configs.claude.containment.allow_uncontained_local_workers);
+    }
+
+    #[test]
+    fn without_a_bridge_claude_stays_unconfigured_and_bad_adapter_flags_fail_startup() {
+        let parsed = parse(args(&["--state-dir", "/s"]), no_env).unwrap();
+        assert_eq!(adapter_configs(&parsed).unwrap().claude.mcp_bridge, None);
+        assert!(
+            parse(
+                args(&["--state-dir", "/s", "--mcp-bridge-arg", "x"]),
+                no_env
+            )
+            .is_err()
+        );
+        let unknown = parse(
+            args(&["--state-dir", "/s", "--adapter-bin", "local-v1=/x"]),
+            no_env,
+        )
+        .unwrap();
+        assert!(adapter_configs(&unknown).is_err());
     }
 }

@@ -148,6 +148,31 @@ pub(crate) fn read_sealed(
     expected_purpose: StagePurpose,
     consumer: &v1::Target,
 ) -> Result<Vec<u8>, Rejection> {
+    read_bound(tx, reference, expected_purpose, consumer, true)
+}
+
+/// Host-transaction read of a body already committed into canonical state (e.g. a transcript continuation): any staging principal, same target, purpose and digest checks.
+pub(crate) fn read_sealed_as_host(
+    tx: &Tx,
+    reference: &v1::Ref,
+    expected_purpose: StagePurpose,
+    consumer: &v1::Target,
+) -> Result<Vec<u8>, Rejection> {
+    if tx.actor != HOST_ACTOR {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    read_bound(tx, reference, expected_purpose, consumer, false)
+}
+
+const HOST_ACTOR: &str = "host";
+
+fn read_bound(
+    tx: &Tx,
+    reference: &v1::Ref,
+    expected_purpose: StagePurpose,
+    consumer: &v1::Target,
+    same_principal: bool,
+) -> Result<Vec<u8>, Rejection> {
     if reference.kind != STAGED_BATCH_KIND || reference.id.is_empty() {
         return Err(invalid());
     }
@@ -172,7 +197,7 @@ pub(crate) fn read_sealed(
     let target_ok = binding.target_key.is_empty()
         || binding.target_key == target_key(consumer)
         || thread_entity_only_ok;
-    if binding.principal_id != tx.actor
+    if (same_principal && binding.principal_id != tx.actor)
         || binding.environment_id != tx.env
         || consumer.environment_id != tx.env
         || !target_ok

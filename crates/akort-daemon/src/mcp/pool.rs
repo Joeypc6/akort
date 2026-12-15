@@ -27,6 +27,7 @@ use crate::containment::{
 };
 use crate::daemon::{Actor, AkortDaemon};
 use crate::harness::session_store::{self, Admission};
+use crate::harness::workspace::{WorkspaceError, WorkspaceResolver};
 use crate::mcp::McpError;
 use crate::mcp::tools::{
     MCP_TOOL_PREFIX, PreparedSpill, ToolCallResult, ToolDefinition, estimate_schema_tokens,
@@ -1023,6 +1024,8 @@ pub struct ExternalPoolConfig {
     pub containment: Option<ContainmentPolicy>,
     pub state_dir: Option<PathBuf>,
     pub http_client: Arc<dyn ExternalHttpClient>,
+    /// Maps a pool key's `workspace_scope` to the stdio worker's cwd; unknown scopes get none.
+    pub workspaces: Arc<WorkspaceResolver>,
 }
 
 impl Default for ExternalPoolConfig {
@@ -1039,6 +1042,7 @@ impl ExternalPoolConfig {
             containment: None,
             state_dir: None,
             http_client: Arc::new(HyperStreamableHttpClient),
+            workspaces: Arc::default(),
         }
     }
 
@@ -1051,6 +1055,7 @@ impl ExternalPoolConfig {
             containment: Some(ContainmentPolicy::from_daemon(daemon)),
             state_dir,
             http_client: Arc::new(HyperStreamableHttpClient),
+            workspaces: Arc::default(),
         }
     }
 
@@ -1072,6 +1077,11 @@ impl ExternalPoolConfig {
 
     pub fn with_http_client(mut self, client: Arc<dyn ExternalHttpClient>) -> Self {
         self.http_client = client;
+        self
+    }
+
+    pub fn with_workspaces(mut self, workspaces: Arc<WorkspaceResolver>) -> Self {
+        self.workspaces = workspaces;
         self
     }
 }
@@ -1103,8 +1113,13 @@ impl StdioWorker {
         env: &BTreeMap<String, String>,
         config: &ExternalPoolConfig,
     ) -> Result<Self, McpError> {
-        // No Workspace entity maps workspace_scope to a directory yet, so the worker never gets a guessed cwd.
-        let mut child = spawn_stdio_child(key, command, args, env, None, config)?;
+        let workspace_path = match config.workspaces.resolve(&key.workspace_scope) {
+            Ok(path) => Some(path),
+            Err(WorkspaceError::Unknown(_)) => None,
+            Err(error) => return Err(McpError::Unsupported(error.to_string())),
+        };
+        let mut child =
+            spawn_stdio_child(key, command, args, env, workspace_path.as_deref(), config)?;
         let pid = child.id();
         let start_identity = pid.and_then(ProcfsHost::start_identity);
         let stdin = child
@@ -1892,14 +1907,8 @@ impl ExternalMcpPool {
                     .rows::<v1::Agent>()
                     .keys()
                     .filter_map(|agent_id| {
-                        let mission_id = &state.internal.agents.get(agent_id)?.mission_id;
-                        let project_id = &state.get::<v1::Mission>(mission_id)?.project_id;
-                        let workspace = state
-                            .get::<v1::Project>(project_id)?
-                            .workspace_ref
-                            .as_ref()?;
-                        (!workspace.id.trim().is_empty())
-                            .then(|| (agent_id.clone(), workspace.id.clone()))
+                        crate::harness::workspace::agent_workspace_id(state, agent_id)
+                            .map(|workspace_id| (agent_id.clone(), workspace_id))
                     })
                     .collect();
                 Ok((servers, agents, grants))
@@ -3565,6 +3574,45 @@ mod tests {
                 .expect_err("refs fail closed without a secret store");
             assert_eq!(unresolved.code(), "UNSUPPORTED");
         }
+    }
+
+    #[tokio::test]
+    async fn stdio_worker_runs_in_its_resolved_workspace_dir() {
+        let dir = crate::harness::session_store::test_support::TempDir::new("mcp-ws-cwd");
+        let ws = dir.0.join("ws");
+        std::fs::create_dir(&ws).unwrap();
+        let cwd_file = dir.0.join("cwd");
+        let script = r#"pwd -P > "$1"; read l; printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'; read l; read l; printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}\n'; exec cat >/dev/null"#;
+        let spec = ExternalMcpServerSpec::new(
+            "cwdprobe",
+            ExternalMcpTransport::Stdio {
+                command: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    script.into(),
+                    "sh".into(),
+                    cwd_file.display().to_string().into(),
+                ],
+                env: BTreeMap::new(),
+            },
+            "cred",
+            "ws-a",
+        );
+        let resolver = WorkspaceResolver::new([("ws-a".to_owned(), ws.clone())]).unwrap();
+        let pool = ExternalMcpPool::with_config(
+            ExternalPoolConfig::new().with_workspaces(Arc::new(resolver)),
+        );
+        pool.register_server(spec).expect("register");
+        pool.list_tools_for_scope(&Actor::owner(), "cred", "ws-a")
+            .await
+            .expect("worker starts");
+        let cwd = std::fs::read_to_string(&cwd_file).expect("worker wrote cwd");
+        assert_eq!(
+            cwd.trim(),
+            std::fs::canonicalize(&ws).unwrap().display().to_string()
+        );
+        pool.shutdown(tokio::time::Instant::now() + Duration::from_secs(2))
+            .await;
     }
 
     #[tokio::test]
