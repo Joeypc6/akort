@@ -1167,3 +1167,44 @@ async fn boot_pass_recovers_a_stranded_woken_claim_after_restart() {
     assert_eq!(runs(&reopened, ids::WATCHER_PRS)[0].2, "expired");
     shutdown(reopened);
 }
+
+#[tokio::test]
+async fn an_answer_at_revision_zero_is_unconditional_but_answers_once() {
+    let (_dir, daemon) = seeded_with_pool("answer-rev-zero").await;
+    let asker = spawn_ok(&daemon, ids::AGENT_COORDINATOR, None).await;
+    let source = asker.clone();
+    daemon
+        .host(move |tx| {
+            tx.put(v1::OwnerRequest {
+                r#ref: Some(tx.make_ref("requests", "req-zero", 1)),
+                source_id: source,
+                blocking: true,
+                body: Some(v1::owner_request::Body::Escalation(Default::default())),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("request");
+    let answer = || v1::AnswerRequestRequest {
+        meta: meta(local(), 0),
+        request_id: "req-zero".into(),
+        answer: Some(v1::RequestAnswer {
+            answer: Some(v1::request_answer::Answer::CustomRef(v1::Ref {
+                kind: "notes".into(),
+                id: "ok".into(),
+                ..Default::default()
+            })),
+        }),
+    };
+    assert_accepted(&daemon.submit(&owner(), answer()).await.expect("answer"));
+    assert_rejected(
+        &daemon
+            .submit(&owner(), answer())
+            .await
+            .expect("second answer"),
+        v1::IssueCode::RevisionConflict,
+    );
+    shutdown(daemon);
+}

@@ -1007,7 +1007,10 @@ pub(crate) fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) ->
         let winner = owner_request.r#ref.clone().unwrap_or_default();
         return Err(conflict_with(IssueCode::RevisionConflict, winner));
     }
-    expect_revision(&request.meta, revision(&owner_request.r#ref))?;
+    // MCP retries send 0 for a stable digest: it skips only the CAS, never the resolved check above.
+    if meta(&request.meta)?.expected_revision != 0 {
+        expect_revision(&request.meta, revision(&owner_request.r#ref))?;
+    }
     let answer = request.answer.clone().ok_or_else(invalid)?;
     match (&owner_request.body, &answer.answer) {
         (
