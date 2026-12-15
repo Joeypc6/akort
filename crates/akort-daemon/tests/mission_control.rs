@@ -468,18 +468,16 @@ async fn nudge(daemon: &AkortDaemon, agent: &'static str) -> bool {
         .expect("nudge")
 }
 
-fn pending_nudge_payload(daemon: &AkortDaemon) -> Vec<u8> {
-    rusqlite::Connection::open_with_flags(
-        daemon.database_path(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .expect("ledger")
-    .query_row(
-        "SELECT payload FROM outbox WHERE intent_key LIKE 'stage_nudge:%'",
-        [],
-        |row| row.get(0),
-    )
-    .expect("pending nudge wake")
+fn b_blocked(blockers: &[v1::Blocker]) -> Vec<String> {
+    let mut seen: Vec<String> = blockers
+        .iter()
+        .map(|b| {
+            let blocked = b.blocked.as_ref().expect("blocked");
+            format!("{}/{}", blocked.kind, blocked.id)
+        })
+        .collect();
+    seen.dedup();
+    seen
 }
 
 #[tokio::test]
@@ -494,12 +492,7 @@ async fn first_incomplete_attempt_commits_the_nudge_and_later_attempts_find_it_s
     )
     .await;
     let nudges = |daemon: &AkortDaemon| count(daemon, "SELECT COUNT(*) FROM stage_nudges");
-    let wakes = |daemon: &AkortDaemon| {
-        count(
-            daemon,
-            "SELECT COUNT(*) FROM outbox WHERE intent_key LIKE 'stage_nudge:%'",
-        )
-    };
+    let wakes = |daemon: &AkortDaemon| inbox_entries(daemon, "stage_nudge:") as i64;
 
     assert!(
         nudge(&daemon, agent).await,
@@ -532,16 +525,8 @@ async fn first_incomplete_attempt_commits_the_nudge_and_later_attempts_find_it_s
         .expect("next turn");
     assert_eq!(
         (nudges(&daemon), wakes(&daemon)),
-        (2, 1),
-        "one nudge per stage per turn, merged into the still-pending wake"
-    );
-    let pending = pending_nudge_payload(&daemon);
-    assert_eq!(
-        String::from_utf8_lossy(&pending)
-            .matches("Required stage checks are still unmet")
-            .count(),
-        2,
-        "the merged wake carries both nudges"
+        (2, 2),
+        "one nudge per stage per turn, each queued once in the agent's inbox"
     );
 
     update_stage(&daemon, &owner(), "check-n1", None, Some("not needed")).await;
@@ -800,10 +785,19 @@ fn answer_args(id: &str) -> serde_json::Value {
 }
 
 fn answer_turns(daemon: &AkortDaemon) -> i64 {
-    count(
-        daemon,
-        "SELECT COUNT(*) FROM outbox WHERE intent_key LIKE 'request_answer:%'",
-    )
+    inbox_entries(daemon, "request_answer:") as i64
+}
+
+/// System wakes queued for the agents' next turns whose key starts with `prefix`.
+fn inbox_entries(daemon: &AkortDaemon, prefix: &str) -> usize {
+    daemon.read(|s| {
+        s.internal
+            .agents
+            .values()
+            .flat_map(|meta| meta.system_inbox.iter())
+            .filter(|wake| wake.key.starts_with(prefix))
+            .count()
+    })
 }
 
 #[tokio::test]
@@ -1010,9 +1004,30 @@ async fn stage_ref_selects_the_stage_tree_and_the_completion_gate_commits_one_nu
     assert_eq!(spent.code(), Some(v1::IssueCode::GateBlocked));
     assert_eq!(count(&daemon, "SELECT COUNT(*) FROM stage_nudges"), 2);
 
+    let blockers = || daemon.read(|s| control::stage_blockers(s, "env-local", agent));
+    let listed = blockers();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|b| b.blocking.as_ref().expect("blocking").id.as_str())
+            .collect::<Vec<_>>(),
+        ["c-child", "c-root"],
+        "one blocker per unmet check of the stage_ref tree, never the owned stage"
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|b| b.reason_code == control::STAGE_CHECK_UNMET)
+    );
+    assert_eq!(b_blocked(&listed), [format!("agents/{agent}")]);
+
     for check_id in ["c-root", "c-child"] {
         update_stage(&daemon, &owner(), check_id, None, Some("done elsewhere")).await;
     }
+    assert!(
+        blockers().is_empty(),
+        "the read gate agrees the checks are met"
+    );
     assert!(!gate().await.expect("host").expect("all met"));
     shutdown(daemon);
 }

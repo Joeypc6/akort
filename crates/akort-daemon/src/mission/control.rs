@@ -20,10 +20,13 @@ use crate::error::{
     Rejection, conflict_with, gate_blocked, invalid, issue, not_found, revision_conflict,
 };
 use crate::plan_engine::review_gates::lane_pr;
-use crate::state::{DaemonState, ScopedMode, agent_state};
+use crate::state::{DaemonState, ScopedMode, agent_state, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 
 const MAX_ANCESTRY_DEPTH: usize = 10_000;
+
+/// `Blocker.reason_code` of an unmet required stage check.
+pub const STAGE_CHECK_UNMET: &str = "stage_check_unmet";
 
 /// Who a command acts as: an operator (owner or device) or a live agent with its parsed role.
 enum Caller {
@@ -551,20 +554,53 @@ fn applicable_stages(state: &DaemonState, agent_id: &str) -> BTreeSet<String> {
     }
 }
 
-/// Applicable stages of `agent_id` that still have a required check neither satisfied nor waived.
-pub fn unmet_required_stages(state: &DaemonState, agent_id: &str) -> Vec<String> {
+/// Required checks of the agent's applicable stages that are neither satisfied nor waived, in key order.
+fn unmet_checks<'a>(state: &'a DaemonState, agent_id: &str) -> Vec<&'a v1::StageCheck> {
     let applicable = applicable_stages(state, agent_id);
     if applicable.is_empty() {
         return Vec::new();
     }
-    let unmet: BTreeSet<&str> = state
+    state
         .rows::<v1::StageCheck>()
         .values()
         .filter(|check| check.required && !check.satisfied && check.waiver.is_none())
+        .filter(|check| applicable.contains(&check.stage_id))
+        .collect()
+}
+
+/// Applicable stages of `agent_id` that still have a required check neither satisfied nor waived.
+pub fn unmet_required_stages(state: &DaemonState, agent_id: &str) -> Vec<String> {
+    let stages: BTreeSet<&str> = unmet_checks(state, agent_id)
+        .into_iter()
         .map(|check| check.stage_id.as_str())
-        .filter(|stage_id| applicable.contains(*stage_id))
         .collect();
-    unmet.into_iter().map(str::to_owned).collect()
+    stages.into_iter().map(str::to_owned).collect()
+}
+
+/// One `stage_check_unmet` blocker per unmet required check; the read gate and `completion_gate` both derive from this.
+pub fn stage_blockers(state: &DaemonState, env: &str, agent_id: &str) -> Vec<v1::Blocker> {
+    let reference = |kind: &str, id: &str, revision: u64| v1::Ref {
+        kind: kind.to_owned(),
+        id: id.to_owned(),
+        revision,
+        environment_id: env.to_owned(),
+    };
+    unmet_checks(state, agent_id)
+        .into_iter()
+        .map(|check| {
+            let check_id = ref_id(&check.r#ref);
+            v1::Blocker {
+                r#ref: Some(reference(
+                    "blockers",
+                    &format!("{agent_id}:{STAGE_CHECK_UNMET}:{check_id}"),
+                    0,
+                )),
+                blocked: Some(reference("agents", agent_id, 0)),
+                blocking: Some(reference("stage_checks", &check_id, revision(&check.r#ref))),
+                reason_code: STAGE_CHECK_UNMET.to_owned(),
+            }
+        })
+        .collect()
 }
 
 /// What one evaluation of the agent's required stage checks did.
@@ -631,10 +667,14 @@ pub fn nudge_unmet(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
 /// `Ok(false)`: nothing unmet, complete. `Ok(true)`: the first incomplete attempt committed its nudge,
 /// so the caller returns an `Ok` non-completion receipt. `Err(GateBlocked)`: still unmet after the nudge.
 pub fn completion_gate(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    let unmet = stage_blockers(tx.state(), tx.env, agent_id).len() as u64;
+    if unmet == 0 {
+        return Ok(false);
+    }
     match evaluate_stages(tx, agent_id)? {
         StageGate::Met => Ok(false),
         StageGate::Nudged => Ok(true),
-        StageGate::Spent(stage_id) => Err(gate_blocked(tx.make_ref("stages", &stage_id, 1), 1)),
+        StageGate::Spent(stage_id) => Err(gate_blocked(tx.make_ref("stages", &stage_id, 1), unmet)),
     }
 }
 
