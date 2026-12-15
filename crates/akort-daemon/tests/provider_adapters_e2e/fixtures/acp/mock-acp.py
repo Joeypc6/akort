@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import threading
+import time
 
 LOG = os.environ["MOCK_ACP_LOG"]
 STORE = os.environ["MOCK_ACP_STORE"]
@@ -64,11 +65,29 @@ def prompt(rid, params):
         })
         log({"permission_answer": answer})
         chunk(sid, "permission:" + json.dumps(answer, sort_keys=True))
+    elif last.startswith("FAIL "):
+        send({"jsonrpc": "2.0", "id": rid, "error": json.loads(last[5:])})
+        return
+    elif last.startswith("FAILEOF "):
+        send({"jsonrpc": "2.0", "id": rid, "error": json.loads(last[8:])})
+        os._exit(0)
+    elif "DIEONCANCEL" in last:
+        event = threading.Event()
+        cancels[sid] = event
+        chunk(sid, "dying")
+        event.wait(30)
+        os._exit(0)
+    elif "STUBBORN" in last:
+        chunk(sid, "stubborn")
+        threading.Event().wait(30)
+        send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+        return
     elif "SLOW" in last:
-        event = cancels.setdefault(sid, threading.Event())
+        event = threading.Event()
+        cancels[sid] = event
         chunk(sid, "working")
         cancelled = event.wait(30)
-        event.clear()
+        cancels.pop(sid, None)
         send({"jsonrpc": "2.0", "id": rid,
               "result": {"stopReason": "cancelled" if cancelled else "end_turn"}})
         return
@@ -76,6 +95,12 @@ def prompt(rid, params):
         update(sid, {"sessionUpdate": "tool_call", "toolCallId": "call-1",
                      "title": "read_file", "rawInput": {"path": "a.rs"}})
         chunk(sid, f"echo[{sid}]:{last}")
+    send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+
+
+def answer_deaf(rid):
+    while not os.path.exists(os.path.join(STORE, "answer")):
+        time.sleep(0.02)
     send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
 
 
@@ -115,9 +140,25 @@ def handle(message):
         chunk(sid, "history replayed during load")
         send({"jsonrpc": "2.0", "id": rid, "result": None})
     elif method == "session/prompt":
+        if "DEAF" in params["prompt"][-1].get("text", ""):
+            # Stops reading stdin until `store/resume` exists; answers once `store/answer` does.
+            sid = params["sessionId"]
+            chunk(sid, "deaf")
+            threading.Thread(target=answer_deaf, args=(rid,), daemon=True).start()
+            while not os.path.exists(os.path.join(STORE, "resume")):
+                time.sleep(0.02)
+            return
+        if "WEDGE" in params["prompt"][-1].get("text", ""):
+            # Answers, then stops reading stdin, so later writes pile up in the pipe.
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
+            time.sleep(60)
+            return
         threading.Thread(target=prompt, args=(rid, params), daemon=True).start()
     elif method == "session/cancel":
-        cancels.setdefault(params["sessionId"], threading.Event()).set()
+        # A cancel with no SLOW prompt in flight is a no-op, as the ACP spec requires.
+        event = cancels.get(params["sessionId"])
+        if event is not None:
+            event.set()
     elif rid is not None:
         send({"jsonrpc": "2.0", "id": rid,
               "error": {"code": -32601, "message": method}})

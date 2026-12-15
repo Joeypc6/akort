@@ -12,10 +12,11 @@ use akort_daemon::harness::adapters::opencode::{
     HostPid, OpenCodeConfig, OpenCodeServe, ServeBackend,
 };
 use akort_daemon::harness::pool::{
-    AdapterRegistry, LaunchSpec, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey, SessionLaunch, ToolCallEvent, TurnAttempt, TurnObserver,
-    TurnOutcome, TurnReconcile, TurnRequest,
+    AdapterRegistry, CancelOutcome, LaunchSpec, PoolError, ReattachRefused, RuntimeAdapter,
+    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, ToolCallEvent, TurnAttempt,
+    TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
 };
+use akort_daemon::harness::{ProviderSignal, classify};
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::process::ProcfsHost;
 use axum::Router;
@@ -56,6 +57,78 @@ struct HostState {
     running: BTreeSet<String>,
     prompts: Vec<(String, String, String)>,
     interrupts: Vec<String>,
+    clock: u64,
+    /// When each delivered message was delivered, by message id.
+    created: BTreeMap<String, u64>,
+    /// Idle markers per session: created, outcome and error.
+    idles: BTreeMap<String, Vec<(u64, String, Value)>>,
+    /// Idle markers per page of the message list.
+    page_size: usize,
+    /// The next history miss for a queued prompt delivers it right after answering.
+    deliver_after_history_miss: bool,
+    /// The inbox answers with data that is not a list.
+    malformed_inbox: bool,
+    /// Dropping an inbox item delivers it instead, and still answers success.
+    deliver_on_inbox_drop: bool,
+    /// Holds one chosen request until the test releases it.
+    gate: Option<Gate>,
+}
+
+/// Lets `skip` matching requests through, then announces the next on `entered` and answers it only after `release`.
+struct Gate {
+    kind: &'static str,
+    session: Option<String>,
+    skip: usize,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+async fn pass_gate(host: &MockHost, kind: &str, session: Option<&str>) {
+    let gate = {
+        let mut state = host.state.lock();
+        let matches = state.gate.as_ref().is_some_and(|gate| {
+            gate.kind == kind
+                && gate
+                    .session
+                    .as_deref()
+                    .is_none_or(|wanted| Some(wanted) == session)
+        });
+        match (matches, state.gate.as_mut()) {
+            (true, Some(gate)) if gate.skip > 0 => {
+                gate.skip -= 1;
+                None
+            }
+            (true, _) => state.gate.take(),
+            _ => None,
+        }
+    };
+    if let Some(gate) = gate {
+        gate.entered.notify_one();
+        gate.release.notified().await;
+    }
+}
+
+impl HostState {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn deliver(&mut self, session: &str, message_id: &str) {
+        let created = self.tick();
+        self.created.insert(message_id.to_owned(), created);
+        let inbox = self.inbox.entry(session.to_owned()).or_default();
+        let moved: Vec<_> = inbox
+            .iter()
+            .filter(|(m, _)| m == message_id)
+            .cloned()
+            .collect();
+        inbox.retain(|(m, _)| m != message_id);
+        self.messages
+            .entry(session.to_owned())
+            .or_default()
+            .extend(moved);
+    }
 }
 
 struct MockHost {
@@ -69,6 +142,8 @@ struct MockHost {
     state: Mutex<HostState>,
     events: broadcast::Sender<String>,
     dead: watch::Sender<bool>,
+    /// Ends every event stream while the rest of the host keeps answering.
+    cut: watch::Sender<bool>,
     changed: Notify,
 }
 
@@ -77,6 +152,10 @@ impl MockHost {
         let event =
             json!({ "id": format!("evt_{}", uuid::Uuid::now_v7()), "type": kind, "data": data });
         let _ = self.events.send(event.to_string());
+    }
+
+    fn cut_streams(&self) {
+        let _ = self.cut.send(true);
     }
 
     fn crash(&self) {
@@ -100,6 +179,36 @@ impl MockHost {
 
     fn prompt_count(&self) -> usize {
         self.state.lock().prompts.len()
+    }
+
+    /// Ends the session's execution the way the host does: an idle marker, then the matching event.
+    fn finish(&self, session: &str, outcome: &str, error: Option<Value>) {
+        {
+            let mut state = self.state.lock();
+            state.running.remove(session);
+            let created = state.tick();
+            state.idles.entry(session.to_owned()).or_default().push((
+                created,
+                outcome.to_owned(),
+                error.clone().unwrap_or(Value::Null),
+            ));
+        }
+        let (kind, data) = match outcome {
+            "succeeded" => (
+                "session.execution.succeeded",
+                json!({ "sessionID": session }),
+            ),
+            "interrupted" => (
+                "session.execution.interrupted",
+                json!({ "sessionID": session }),
+            ),
+            _ => (
+                "session.execution.failed",
+                json!({ "sessionID": session, "error": error }),
+            ),
+        };
+        self.emit(kind, data);
+        self.changed.notify_waiters();
     }
 }
 
@@ -280,8 +389,7 @@ async fn prompt(
         host.emit("session.execution.started", json!({ "sessionID": id }));
         {
             let mut state = host.state.lock();
-            let queued = std::mem::take(state.inbox.entry(id.clone()).or_default());
-            state.messages.entry(id.clone()).or_default().extend(queued);
+            state.deliver(&id, &message_id);
             state.running.insert(id.clone());
         }
         host.emit(
@@ -307,16 +415,28 @@ async fn interrupt(
     let interrupted = {
         let mut state = host.state.lock();
         state.interrupts.push(id.clone());
-        state.running.remove(&id)
+        state.running.contains(&id)
     };
     if interrupted {
-        host.emit(
-            "session.execution.interrupted",
-            json!({ "sessionID": id, "reason": "user" }),
-        );
+        host.finish(&id, "interrupted", None);
     }
     host.changed.notify_waiters();
     ok(json!({ "interrupted": interrupted }))
+}
+
+async fn active(State(host): State<Host>, headers: HeaderMap) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    pass_gate(&host, "active", None).await;
+    let running: serde_json::Map<String, Value> = host
+        .state
+        .lock()
+        .running
+        .iter()
+        .map(|id| (id.clone(), json!({})))
+        .collect();
+    ok(json!({ "data": running }))
 }
 
 async fn get_inbox(
@@ -327,9 +447,11 @@ async fn get_inbox(
     if let Err(denied) = authorized(&host, &headers) {
         return denied;
     }
-    let data: Vec<Value> = host
-        .state
-        .lock()
+    let state = host.state.lock();
+    if state.malformed_inbox {
+        return ok(json!({ "data": null }));
+    }
+    let data: Vec<Value> = state
         .inbox
         .get(&id)
         .into_iter()
@@ -348,6 +470,12 @@ async fn drop_inbox_item(
         return denied;
     }
     let mut state = host.state.lock();
+    if state.deliver_on_inbox_drop {
+        state.deliver_on_inbox_drop = false;
+        state.deliver(&id, &message_id);
+        state.running.insert(id);
+        return StatusCode::NO_CONTENT.into_response();
+    }
     let inbox = state.inbox.entry(id).or_default();
     let before = inbox.len();
     inbox.retain(|(m, _)| *m != message_id);
@@ -367,15 +495,64 @@ async fn get_message(
     if let Err(denied) = authorized(&host, &headers) {
         return denied;
     }
-    let state = host.state.lock();
-    match state
+    pass_gate(&host, "history", Some(&id)).await;
+    let mut state = host.state.lock();
+    let held = state
         .messages
         .get(&id)
         .and_then(|list| list.iter().find(|(m, _)| *m == message_id))
-    {
-        Some((m, text)) => ok(json!({ "data": { "id": m, "type": "user", "text": text } })),
-        None => not_found(),
+        .cloned();
+    match held {
+        Some((m, text)) => {
+            let created = state.created.get(&m).copied();
+            ok(
+                json!({ "data": { "id": m, "type": "user", "text": text, "time": { "created": created } } }),
+            )
+        }
+        None => {
+            let queued = state
+                .inbox
+                .get(&id)
+                .is_some_and(|list| list.iter().any(|(m, _)| *m == message_id));
+            if state.deliver_after_history_miss && queued {
+                state.deliver_after_history_miss = false;
+                state.deliver(&id, &message_id);
+            }
+            not_found()
+        }
     }
+}
+
+async fn list_messages(
+    State(host): State<Host>,
+    headers: HeaderMap,
+    UrlPath(id): UrlPath<String>,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    if let Err(denied) = authorized(&host, &headers) {
+        return denied;
+    }
+    assert_eq!(query.get("type").map(String::as_str), Some("idle"));
+    let state = host.state.lock();
+    let idles = state.idles.get(&id).cloned().unwrap_or_default();
+    let size = state.page_size.max(1);
+    let start: usize = query
+        .get("cursor")
+        .map(|cursor| cursor.parse().expect("a cursor this mock issued"))
+        .unwrap_or(0);
+    let end = (start + size).min(idles.len());
+    let data: Vec<Value> = idles[start..end]
+        .iter()
+        .map(|(created, outcome, error)| {
+            let mut marker = json!({ "id": format!("idl_{created}"), "type": "idle", "outcome": outcome, "time": { "created": created } });
+            if !error.is_null() {
+                marker["error"] = error.clone();
+            }
+            marker
+        })
+        .collect();
+    let next = (end < idles.len()).then(|| end.to_string());
+    ok(json!({ "data": data, "cursor": { "previous": null, "next": next } }))
 }
 
 async fn events(State(host): State<Host>, headers: HeaderMap) -> Response {
@@ -383,6 +560,7 @@ async fn events(State(host): State<Host>, headers: HeaderMap) -> Response {
         return denied;
     }
     let mut dead = host.dead.subscribe();
+    let mut cut = host.cut.subscribe();
     let mut events = host.events.subscribe();
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(64);
     let _ = tx
@@ -394,6 +572,7 @@ async fn events(State(host): State<Host>, headers: HeaderMap) -> Response {
         loop {
             tokio::select! {
                 _ = async { dead.wait_for(|dead| *dead).await.is_ok() } => return,
+                _ = async { cut.wait_for(|cut| *cut).await.is_ok() } => return,
                 event = events.recv() => match event {
                     Ok(event) => {
                         if tx.send(Ok(Bytes::from(format!("data: {event}\n\n")))).await.is_err() {
@@ -461,16 +640,19 @@ impl ServeBackend for MockBackend {
                 state: Mutex::default(),
                 events: broadcast::channel(1024).0,
                 dead: watch::channel(false).0,
+                cut: watch::channel(false).0,
                 changed: Notify::new(),
             });
             let app = Router::new()
                 .route("/api/info", get(info))
                 .route("/api/session", post(create_session).get(list_sessions))
+                .route("/api/session/active", get(active))
                 .route("/api/session/{id}", get(get_session).patch(patch_session))
                 .route("/api/session/{id}/prompt", post(prompt))
                 .route("/api/session/{id}/interrupt", post(interrupt))
                 .route("/api/session/{id}/inbox", get(get_inbox))
                 .route("/api/session/{id}/inbox/{message}", delete(drop_inbox_item))
+                .route("/api/session/{id}/message", get(list_messages))
                 .route("/api/session/{id}/message/{message}", get(get_message))
                 .route("/api/event", get(events))
                 .with_state(host.clone());
@@ -517,13 +699,16 @@ impl ServeBackend for MockBackend {
 enum Seen {
     Text(String, String),
     Tool(String, ToolCallEvent),
+    Error(String, ProviderSignal),
     Settled(String, TurnOutcome),
 }
 
 #[derive(Default)]
 struct Recorder {
     seen: Mutex<Vec<(String, Seen)>>,
+    /// Samples that arrived through the legacy, attempt-less `on_usage`.
     usage: Mutex<Vec<(String, UsageSample)>>,
+    attempt_usage: Mutex<Vec<(String, TurnAttempt, UsageSample)>>,
     changed: Notify,
 }
 
@@ -569,11 +754,54 @@ impl Recorder {
             .filter(|(_, seen)| matches!(seen, Seen::Settled(id, _) if id == turn_id))
             .count()
     }
+
+    /// The provider errors reported for `turn_id`, each required to precede its settle.
+    fn errors_of(&self, turn_id: &str) -> Vec<ProviderSignal> {
+        let seen = self.seen.lock();
+        let settled_at = seen
+            .iter()
+            .position(|(_, seen)| matches!(seen, Seen::Settled(id, _) if id == turn_id));
+        seen.iter()
+            .enumerate()
+            .filter_map(|(at, (_, seen))| match seen {
+                Seen::Error(id, signal) if id == turn_id => {
+                    assert!(
+                        settled_at.is_none_or(|settled| at < settled),
+                        "provider error after the settle of {turn_id}"
+                    );
+                    Some(signal.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl TurnObserver for Recorder {
     fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()> {
         Box::pin(async move { self.usage.lock().push((agent_id.to_owned(), sample)) })
+    }
+
+    fn on_attempt_usage<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        sample: UsageSample,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            self.attempt_usage
+                .lock()
+                .push((agent_id.to_owned(), attempt.clone(), sample))
+        })
+    }
+
+    fn on_provider_error<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        signal: ProviderSignal,
+    ) -> Io<'a, ()> {
+        Box::pin(async move { self.push(agent_id, Seen::Error(attempt.turn_id.clone(), signal)) })
     }
 
     fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> Io<'a, ()> {
@@ -770,10 +998,17 @@ async fn concurrent_sessions_share_one_host_with_interleaved_events() {
     );
     delta(&b, "B2");
     host.emit(
+        "session.step.started",
+        session_data(
+            &a,
+            json!({ "assistantMessageID": "msg_step1", "model": { "providerID": "anthropic", "id": "sonnet" } }),
+        ),
+    );
+    host.emit(
         "session.step.ended",
         session_data(
             &a,
-            json!({ "finish": "stop", "cost": 0, "tokens": { "input": 100, "output": 20, "reasoning": 0, "cache": { "read": 30, "write": 0 } } }),
+            json!({ "assistantMessageID": "msg_step1", "finish": "stop", "cost": 0, "tokens": { "input": 100, "output": 20, "reasoning": 0, "cache": { "read": 30, "write": 0 } } }),
         ),
     );
     host.emit("session.execution.succeeded", session_data(&b, json!({})));
@@ -808,17 +1043,22 @@ async fn concurrent_sessions_share_one_host_with_interleaved_events() {
                         }
                     ))
     );
-    let usage = recorder.usage.lock().clone();
+    assert!(
+        recorder.usage.lock().is_empty(),
+        "usage must be keyed by attempt"
+    );
+    let usage = recorder.attempt_usage.lock().clone();
     assert_eq!(usage.len(), 1);
     assert_eq!(usage[0].0, "agent-a");
-    assert_eq!(usage[0].1.context_tokens, 150);
-    assert_eq!(usage[0].1.cumulative_input_tokens, 130);
+    assert_eq!(usage[0].1, turn_a.attempt);
+    assert_eq!(usage[0].2.context_tokens, 150);
+    assert_eq!(usage[0].2.cumulative_input_tokens, 130);
     assert_eq!(
-        usage[0].1.session,
+        usage[0].2.session,
         Some(key("agent-a").sample_session(binding_a.session_gen))
     );
     let call = usage[0]
-        .1
+        .2
         .call
         .clone()
         .expect("opencode reports per-step tokens");
@@ -830,9 +1070,10 @@ async fn concurrent_sessions_share_one_host_with_interleaved_events() {
             call.output_tokens,
             call.cost_micros
         ),
-        ("intent-a#1", 100, 30, 20, None),
+        ("intent-a#msg_step1", 100, 30, 20, None),
         "a zero opencode cost is unpriced, not free"
     );
+    assert_eq!(call.model_key, "anthropic/sonnet");
     host.emit("session.execution.succeeded", session_data(&a, json!({})));
     assert_eq!(recorder.settled_count("turn-a"), 1);
 
@@ -1080,4 +1321,632 @@ async fn spawn_refuses_a_missing_workspace_before_touching_the_host() {
         Err(PoolError::LaunchRefused(_))
     ));
     assert!(fixture.world.only_host().state.lock().sessions.is_empty());
+}
+
+async fn fail_turn(
+    adapter: &OpenCodeServe,
+    recorder: &Recorder,
+    host: &MockHost,
+    launch: &SessionLaunch,
+    intent: &str,
+    error: Value,
+) -> Vec<ProviderSignal> {
+    let request = turn(intent, &format!("turn-{intent}"), "go");
+    adapter.deliver_turn(launch, &request).await.unwrap();
+    host.emit(
+        "session.execution.failed",
+        session_data(launch, json!({ "error": error })),
+    );
+    assert!(matches!(
+        recorder.settled(&request.attempt.turn_id).await,
+        TurnOutcome::Failed(_)
+    ));
+    recorder.errors_of(&request.attempt.turn_id)
+}
+
+#[tokio::test]
+async fn failed_executions_report_classified_provider_errors_before_settling() {
+    use akort_proto::v1::ErrorClass;
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (_, a) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+
+    let quota = fail_turn(
+        &adapter,
+        &recorder,
+        &host,
+        &a,
+        "quota",
+        json!({ "type": "APIError", "message": "Usage limit reached. Try again in 3 days.", "statusCode": 429 }),
+    )
+    .await;
+    assert_eq!(quota.len(), 1);
+    assert_eq!(classify(&quota[0]), ErrorClass::MacroQuotaExhausted);
+    assert_eq!(quota[0].retry_after_ms, Some(3 * 86_400_000));
+    assert!(quota[0].resets_at.is_some());
+
+    let cooldown = fail_turn(
+        &adapter,
+        &recorder,
+        &host,
+        &a,
+        "cooldown",
+        json!({ "type": "APIError", "message": "Rate limit exceeded", "statusCode": 429, "responseHeaders": { "Retry-After-Ms": "20000" } }),
+    )
+    .await;
+    assert_eq!(cooldown.len(), 1);
+    assert_eq!(classify(&cooldown[0]), ErrorClass::MicroRateLimit);
+    assert_eq!(cooldown[0].retry_after_ms, Some(20_000));
+
+    let throttled = fail_turn(
+        &adapter,
+        &recorder,
+        &host,
+        &a,
+        "throttled",
+        json!({ "type": "APIError", "message": "slow down", "data": { "statusCode": 429, "responseHeaders": { "retry-after": "7" } } }),
+    )
+    .await;
+    assert_eq!(throttled[0].retry_after_ms, Some(7_000));
+
+    for (intent, error, class) in [
+        (
+            "outage",
+            json!({ "type": "APIError", "message": "upstream down", "statusCode": 503 }),
+            ErrorClass::ProviderOutage,
+        ),
+        (
+            "auth",
+            json!({ "type": "ProviderAuthError", "message": "invalid key" }),
+            ErrorClass::FatalConfig,
+        ),
+        (
+            "network",
+            json!({ "type": "UnknownError", "message": "fetch failed: connect ECONNREFUSED 127.0.0.1:443" }),
+            ErrorClass::TransientNetwork,
+        ),
+    ] {
+        let signals = fail_turn(&adapter, &recorder, &host, &a, intent, error).await;
+        assert_eq!(signals.len(), 1, "{intent}");
+        assert_eq!(classify(&signals[0]), class, "{intent}");
+    }
+
+    let aborted = fail_turn(
+        &adapter,
+        &recorder,
+        &host,
+        &a,
+        "aborted",
+        json!({ "type": "MessageAbortedError", "message": "aborted by the user" }),
+    )
+    .await;
+    assert!(aborted.is_empty(), "{aborted:?}");
+}
+
+/// A running prompt on a fresh adapter's host, then the adapter dropped as if akortd restarted.
+struct Reopened {
+    fixture: Fixture,
+    binding: SessionBinding,
+    launch: SessionLaunch,
+    host: Host,
+    id: String,
+    attempt: TurnAttempt,
+}
+
+async fn running_then_reopened(auto_deliver: bool) -> Reopened {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let first = fixture.adapter(&recorder);
+    let (binding, launch) = open(&first, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+    host.auto_deliver.store(auto_deliver, Ordering::SeqCst);
+    let request = turn("intent-1", "turn-1", "long job");
+    first.deliver_turn(&launch, &request).await.unwrap();
+    let id = first
+        .turn_identity(&launch, &request.attempt)
+        .await
+        .unwrap();
+    drop(first);
+    Reopened {
+        fixture,
+        binding,
+        launch,
+        host,
+        id,
+        attempt: request.attempt,
+    }
+}
+
+impl Reopened {
+    async fn adapter(&self) -> (OpenCodeServe, Arc<Recorder>, SessionLaunch) {
+        let recorder = Arc::new(Recorder::default());
+        let adapter = self.fixture.adapter(&recorder);
+        let launch = adapter
+            .reattach(&key("agent-a"), &self.binding)
+            .await
+            .unwrap()
+            .launch;
+        (adapter, recorder, launch)
+    }
+
+    fn session(&self) -> String {
+        self.launch.external_session_id.clone()
+    }
+}
+
+#[tokio::test]
+async fn cancel_provider_turn_acts_only_on_a_prompt_the_host_proves() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (_, a) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+    let session = a.external_session_id.clone();
+
+    let running = turn("intent-1", "turn-1", "long job");
+    assert_eq!(adapter.turn_identity(&a, &running.attempt).await, None);
+    let ack = adapter.deliver_turn(&a, &running).await.unwrap();
+    let id = adapter.turn_identity(&a, &running.attempt).await.unwrap();
+    assert_eq!(id, ack.runtime_ack_id);
+    assert!(matches!(
+        adapter.steer_turn(&a, &running.attempt, "more").await,
+        Err(PoolError::Unsupported(_))
+    ));
+
+    let stranger = turn("intent-x", "turn-x", "never sent").attempt;
+    for (attempt, claimed) in [(&running.attempt, "msg_wrong"), (&stranger, id.as_str())] {
+        assert_eq!(
+            adapter.cancel_provider_turn(&a, attempt, claimed).await,
+            CancelOutcome::Unknown
+        );
+    }
+    let mut ghost = a.clone();
+    ghost.external_session_id = "ses_unattached".into();
+    assert_eq!(
+        adapter
+            .cancel_provider_turn(&ghost, &running.attempt, &id)
+            .await,
+        CancelOutcome::Unknown
+    );
+    assert_eq!(
+        adapter
+            .cancel_provider_turn(&a, &running.attempt, &id)
+            .await,
+        CancelOutcome::Unknown,
+        "a running prompt cannot be interrupted without risking its successor"
+    );
+    assert!(host.state.lock().interrupts.is_empty());
+
+    host.finish(&session, "succeeded", None);
+    assert_eq!(recorder.settled("turn-1").await, TurnOutcome::Completed);
+    assert_eq!(
+        adapter
+            .cancel_provider_turn(&a, &running.attempt, &id)
+            .await,
+        CancelOutcome::AlreadyTerminal,
+        "the idle marker after the prompt is the proof it ended"
+    );
+
+    host.auto_deliver.store(false, Ordering::SeqCst);
+    let queued = turn("intent-2", "turn-2", "queued");
+    adapter.deliver_turn(&a, &queued).await.unwrap();
+    let queued_id = adapter.turn_identity(&a, &queued.attempt).await.unwrap();
+    assert_eq!(
+        adapter
+            .cancel_provider_turn(&a, &queued.attempt, &queued_id)
+            .await,
+        CancelOutcome::Cancelled
+    );
+    assert_eq!(recorder.settled("turn-2").await, TurnOutcome::Cancelled);
+    assert!(host.state.lock().inbox[&session].is_empty());
+    assert_eq!(
+        adapter
+            .cancel_provider_turn(&a, &queued.attempt, &queued_id)
+            .await,
+        CancelOutcome::Unknown,
+        "a prompt the host no longer holds is not proven either way"
+    );
+    assert!(host.state.lock().interrupts.is_empty());
+}
+
+#[tokio::test]
+async fn a_reopened_daemon_never_interrupts_a_session_for_one_prompt() {
+    let reopened = running_then_reopened(true).await;
+    let (fresh, _, launch) = reopened.adapter().await;
+    assert_eq!(fresh.turn_identity(&launch, &reopened.attempt).await, None);
+
+    let stranger = turn("intent-x", "turn-x", "never sent").attempt;
+    assert_eq!(
+        fresh
+            .cancel_provider_turn(&launch, &stranger, &reopened.id)
+            .await,
+        CancelOutcome::Unknown
+    );
+    assert_eq!(
+        fresh
+            .cancel_provider_turn(&launch, &reopened.attempt, &reopened.id)
+            .await,
+        CancelOutcome::Unknown
+    );
+    assert!(reopened.host.state.lock().interrupts.is_empty());
+
+    reopened
+        .host
+        .finish(&reopened.session(), "interrupted", None);
+    assert_eq!(
+        fresh
+            .cancel_provider_turn(&launch, &reopened.attempt, &reopened.id)
+            .await,
+        CancelOutcome::AlreadyTerminal
+    );
+    assert!(reopened.host.state.lock().interrupts.is_empty());
+}
+
+#[tokio::test]
+async fn a_successor_racing_the_cancel_is_never_interrupted() {
+    let reopened = running_then_reopened(false).await;
+    let (fresh, _, launch) = reopened.adapter().await;
+    reopened.host.state.lock().deliver_on_inbox_drop = true;
+    assert_eq!(
+        fresh
+            .cancel_provider_turn(&launch, &reopened.attempt, &reopened.id)
+            .await,
+        CancelOutcome::Unknown,
+        "the drop was a no-op because the prompt was delivered first"
+    );
+    assert!(reopened.host.state.lock().interrupts.is_empty());
+    assert!(
+        reopened
+            .host
+            .state
+            .lock()
+            .running
+            .contains(&reopened.session())
+    );
+}
+
+#[tokio::test]
+async fn an_active_session_without_our_marker_is_never_terminal() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (_, launch) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+    let session = launch.external_session_id.clone();
+    let done = turn("intent-1", "turn-1", "ended without a marker");
+    adapter.deliver_turn(&launch, &done).await.unwrap();
+    let done_id = adapter.turn_identity(&launch, &done.attempt).await.unwrap();
+    host.emit(
+        "session.execution.succeeded",
+        session_data(&launch, json!({})),
+    );
+    assert_eq!(recorder.settled("turn-1").await, TurnOutcome::Completed);
+    let later = turn("intent-2", "turn-2", "now running");
+    adapter.deliver_turn(&launch, &later).await.unwrap();
+    assert!(host.state.lock().running.contains(&session));
+
+    assert_eq!(
+        adapter
+            .cancel_provider_turn(&launch, &done.attempt, &done_id)
+            .await,
+        CancelOutcome::Unknown,
+        "a successor running does not prove the earlier prompt ended"
+    );
+    assert!(host.state.lock().interrupts.is_empty());
+
+    host.finish(&session, "succeeded", None);
+    assert_eq!(recorder.settled("turn-2").await, TurnOutcome::Completed);
+    assert_eq!(
+        adapter
+            .cancel_provider_turn(&launch, &done.attempt, &done_id)
+            .await,
+        CancelOutcome::AlreadyTerminal
+    );
+}
+
+#[tokio::test]
+async fn an_open_turn_the_host_does_not_run_is_unproven() {
+    let reopened = running_then_reopened(true).await;
+    reopened
+        .host
+        .state
+        .lock()
+        .running
+        .remove(&reopened.session());
+    let (fresh, _, launch) = reopened.adapter().await;
+    assert_eq!(
+        fresh
+            .cancel_provider_turn(&launch, &reopened.attempt, &reopened.id)
+            .await,
+        CancelOutcome::Unknown,
+        "no idle marker and no running execution proves neither state"
+    );
+    assert!(reopened.host.state.lock().interrupts.is_empty());
+}
+
+#[tokio::test]
+async fn reconcile_never_reports_non_execution_without_atomic_negative_proof() {
+    let reopened = running_then_reopened(false).await;
+    let (fresh, _, launch) = reopened.adapter().await;
+    let accepted = TurnReconcile::Accepted(akort_daemon::harness::pool::TurnAccepted {
+        runtime_ack_id: reopened.id.clone(),
+    });
+
+    reopened.host.state.lock().deliver_after_history_miss = true;
+    assert_eq!(
+        fresh.reconcile_turn(&launch, "intent-1").await,
+        accepted,
+        "a prompt delivered between the history and inbox reads was executed"
+    );
+
+    reopened.host.state.lock().malformed_inbox = true;
+    let unreadable = fresh.reconcile_turn(&launch, "never-sent").await;
+    assert!(
+        matches!(unreadable, TurnReconcile::Unknown(_)),
+        "{unreadable:?}"
+    );
+    reopened.host.state.lock().malformed_inbox = false;
+    assert_eq!(
+        fresh.reconcile_turn(&launch, "never-sent").await,
+        TurnReconcile::NotExecuted
+    );
+}
+
+#[tokio::test]
+async fn idle_markers_are_read_across_pages() {
+    let fixture = Fixture::new();
+    let recorder = Arc::new(Recorder::default());
+    let adapter = fixture.adapter(&recorder);
+    let (_, a) = open(&adapter, &fixture, "agent-a", "ws-a").await;
+    let host = fixture.world.only_host();
+    let session = a.external_session_id.clone();
+    let request = turn("intent-1", "turn-1", "job");
+    adapter.deliver_turn(&a, &request).await.unwrap();
+    let id = adapter.turn_identity(&a, &request.attempt).await.unwrap();
+    for _ in 0..3 {
+        host.finish(&session, "succeeded", None);
+        host.state.lock().running.insert(session.clone());
+    }
+    assert_eq!(
+        adapter
+            .cancel_provider_turn(&a, &request.attempt, &id)
+            .await,
+        CancelOutcome::AlreadyTerminal
+    );
+    assert!(host.state.lock().interrupts.is_empty());
+}
+
+#[tokio::test]
+async fn resume_tracking_adopts_a_running_prompt_and_refuses_what_the_host_cannot_prove() {
+    let reopened = running_then_reopened(true).await;
+    let session = reopened.session();
+    let (fresh, recorder, launch) = reopened.adapter().await;
+    let host = &reopened.host;
+
+    for claimed in [None, Some("msg_wrong")] {
+        assert!(matches!(
+            fresh
+                .resume_tracking(&launch, &reopened.attempt, claimed)
+                .await,
+            Err(PoolError::BindingMismatch(_))
+        ));
+    }
+    host.state.lock().running.remove(&session);
+    let unproven = fresh
+        .resume_tracking(&launch, &reopened.attempt, Some(&reopened.id))
+        .await;
+    assert!(
+        matches!(unproven, Err(PoolError::Launch(_))),
+        "{unproven:?}"
+    );
+    host.state.lock().running.insert(session.clone());
+
+    fresh
+        .resume_tracking(&launch, &reopened.attempt, Some(&reopened.id))
+        .await
+        .unwrap();
+    fresh
+        .resume_tracking(&launch, &reopened.attempt, Some(&reopened.id))
+        .await
+        .unwrap();
+    host.emit(
+        "session.text.delta",
+        session_data(&launch, json!({ "delta": "carried on" })),
+    );
+    let ended = |step: &str| {
+        session_data(
+            &launch,
+            json!({ "assistantMessageID": step, "tokens": { "input": 5, "output": 1 } }),
+        )
+    };
+    host.emit("session.step.ended", ended("msg_unseen"));
+    host.emit(
+        "session.step.started",
+        session_data(
+            &launch,
+            json!({ "assistantMessageID": "msg_seen", "model": { "providerID": "anthropic", "id": "sonnet" } }),
+        ),
+    );
+    host.emit("session.step.ended", ended("msg_seen"));
+    host.finish(&session, "succeeded", None);
+    assert_eq!(recorder.settled("turn-1").await, TurnOutcome::Completed);
+    assert_eq!(recorder.text_of("turn-1"), "carried on");
+    let usage = recorder.attempt_usage.lock().clone();
+    assert_eq!(usage.len(), 1, "a step first seen ending has no model");
+    let call = usage[0].2.call.clone().unwrap();
+    assert_eq!(
+        (call.call_key.as_str(), call.model_key.as_str()),
+        ("intent-1#msg_seen", "anthropic/sonnet")
+    );
+    fresh
+        .resume_tracking(&launch, &reopened.attempt, Some(&reopened.id))
+        .await
+        .unwrap();
+    assert_eq!(recorder.settled_count("turn-1"), 1);
+}
+
+#[tokio::test]
+async fn resume_tracking_settles_a_turn_the_host_closed_while_akortd_was_away() {
+    use akort_proto::v1::ErrorClass;
+    for (outcome, error, expected) in [
+        ("succeeded", None, TurnOutcome::Completed),
+        ("interrupted", None, TurnOutcome::Cancelled),
+        (
+            "failed",
+            Some(json!({ "type": "APIError", "message": "upstream down", "statusCode": 503 })),
+            TurnOutcome::Failed("upstream down".into()),
+        ),
+    ] {
+        let reopened = running_then_reopened(true).await;
+        reopened.host.finish(&reopened.session(), outcome, error);
+        let (fresh, recorder, launch) = reopened.adapter().await;
+        fresh
+            .resume_tracking(&launch, &reopened.attempt, Some(&reopened.id))
+            .await
+            .unwrap();
+        assert_eq!(recorder.settled("turn-1").await, expected, "{outcome}");
+        let signals = recorder.errors_of("turn-1");
+        match outcome {
+            "failed" => assert_eq!(classify(&signals[0]), ErrorClass::ProviderOutage),
+            _ => assert!(signals.is_empty(), "{outcome}"),
+        }
+        assert_eq!(recorder.settled_count("turn-1"), 1);
+    }
+}
+
+#[tokio::test]
+async fn resume_tracking_refuses_when_the_event_stream_is_lost() {
+    let fixture = Fixture::new();
+    let first_recorder = Arc::new(Recorder::default());
+    let first = fixture.adapter(&first_recorder);
+    let (binding_a, launch_a) = open(&first, &fixture, "agent-a", "ws-a").await;
+    let (binding_b, launch_b) = open(&first, &fixture, "agent-b", "ws-b").await;
+    let host = fixture.world.only_host();
+    let turn_a = turn("intent-a", "turn-a", "job a");
+    let turn_b = turn("intent-b", "turn-b", "job b");
+    first.deliver_turn(&launch_a, &turn_a).await.unwrap();
+    first.deliver_turn(&launch_b, &turn_b).await.unwrap();
+    let id_a = first
+        .turn_identity(&launch_a, &turn_a.attempt)
+        .await
+        .unwrap();
+    let id_b = first
+        .turn_identity(&launch_b, &turn_b.attempt)
+        .await
+        .unwrap();
+    drop(first);
+
+    let recorder = Arc::new(Recorder::default());
+    let fresh = fixture.adapter(&recorder);
+    let launch_a = fresh
+        .reattach(&key("agent-a"), &binding_a)
+        .await
+        .unwrap()
+        .launch;
+    let launch_b = fresh
+        .reattach(&key("agent-b"), &binding_b)
+        .await
+        .unwrap()
+        .launch;
+    fresh
+        .resume_tracking(&launch_b, &turn_b.attempt, Some(&id_b))
+        .await
+        .unwrap();
+
+    host.cut_streams();
+    assert_eq!(
+        recorder.settled("turn-b").await,
+        TurnOutcome::Failed("opencode event stream ended".into())
+    );
+    let lost = fresh
+        .resume_tracking(&launch_a, &turn_a.attempt, Some(&id_a))
+        .await;
+    assert!(
+        matches!(lost, Err(PoolError::Launch(_))),
+        "a turn the stream cannot report must not look tracked: {lost:?}"
+    );
+    assert_eq!(recorder.settled_count("turn-a"), 0);
+}
+
+/// Where in an adoption the event stream is cut: the request that is held back while it happens.
+const ADOPTION_CUTS: [(&str, usize); 4] = [
+    ("history", 0),
+    ("history", 1),
+    ("history", 2),
+    ("active", 2),
+];
+
+#[tokio::test]
+async fn a_stream_lost_at_any_point_of_adoption_discards_the_turn_silently() {
+    for (kind, skip) in ADOPTION_CUTS {
+        let fixture = Fixture::new();
+        let first = fixture.adapter(&Arc::new(Recorder::default()));
+        let (binding_a, launch_a) = open(&first, &fixture, "agent-a", "ws-a").await;
+        let (binding_b, launch_b) = open(&first, &fixture, "agent-b", "ws-b").await;
+        let host = fixture.world.only_host();
+        let turn_a = turn("intent-a", "turn-a", "job a");
+        let turn_b = turn("intent-b", "turn-b", "job b");
+        first.deliver_turn(&launch_a, &turn_a).await.unwrap();
+        first.deliver_turn(&launch_b, &turn_b).await.unwrap();
+        let id_a = first
+            .turn_identity(&launch_a, &turn_a.attempt)
+            .await
+            .unwrap();
+        let id_b = first
+            .turn_identity(&launch_b, &turn_b.attempt)
+            .await
+            .unwrap();
+        drop(first);
+
+        let recorder = Arc::new(Recorder::default());
+        let fresh = fixture.adapter(&recorder);
+        let launch_a = fresh
+            .reattach(&key("agent-a"), &binding_a)
+            .await
+            .unwrap()
+            .launch;
+        let launch_b = fresh
+            .reattach(&key("agent-b"), &binding_b)
+            .await
+            .unwrap()
+            .launch;
+        fresh
+            .resume_tracking(&launch_b, &turn_b.attempt, Some(&id_b))
+            .await
+            .unwrap();
+
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        host.state.lock().gate = Some(Gate {
+            kind,
+            session: (kind == "history").then(|| launch_a.external_session_id.clone()),
+            skip,
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        let adopting = fresh.resume_tracking(&launch_a, &turn_a.attempt, Some(&id_a));
+        let losing = async {
+            entered.notified().await;
+            host.cut_streams();
+            // The tracked turn on the same stream failing proves the loss was handled for every session.
+            assert_eq!(
+                recorder.settled("turn-b").await,
+                TurnOutcome::Failed("opencode event stream ended".into()),
+                "{kind} {skip}"
+            );
+            release.notify_one();
+        };
+        let (adopted, ()) = tokio::join!(adopting, losing);
+        assert!(
+            matches!(adopted, Err(PoolError::Launch(_))),
+            "{kind} {skip}: {adopted:?}"
+        );
+        let heard_of_a = recorder.seen.lock().iter().any(|(_, seen)| match seen {
+            Seen::Text(id, _) | Seen::Error(id, _) | Seen::Settled(id, _) => id == "turn-a",
+            Seen::Tool(id, _) => id == "turn-a",
+        });
+        assert!(!heard_of_a, "{kind} {skip}: {:?}", recorder.seen.lock());
+        assert!(recorder.attempt_usage.lock().is_empty());
+    }
 }

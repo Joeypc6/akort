@@ -284,6 +284,15 @@ impl<'a> Tx<'a> {
         });
     }
 
+    /// True when an intent of one of `kinds` for `target` is staged in this tx and not yet written to `outbox`.
+    pub fn has_staged_outbox_for(&self, target: (&str, &str), kinds: &[&str]) -> bool {
+        self.outbox.iter().any(|intent| {
+            intent.target_kind == target.0
+                && intent.target_id == target.1
+                && kinds.contains(&intent.kind.as_str())
+        })
+    }
+
     pub fn next_id(&mut self, prefix: &str) -> String {
         let internal = self.internal();
         internal.sequence += 1;

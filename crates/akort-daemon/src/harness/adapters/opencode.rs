@@ -21,15 +21,17 @@ use sha2::{Digest, Sha256};
 use tokio::task::AbortHandle;
 
 use super::Observed;
+use super::acp::{Failure, provider_signal, wait_ms};
 use super::shared_host::{
     HostBinding, HostInstance, HostLauncher, SharedHostSupervisor, StartedHost,
 };
 use crate::Io;
+use crate::harness::ProviderSignal;
 use crate::harness::pool::{
-    HandoffReplay, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
-    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
-    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
-    terminate_verified,
+    CancelOutcome, HandoffReplay, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
+    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
+    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+    TurnRequest, terminate_verified,
 };
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
@@ -286,6 +288,67 @@ pub struct OpenCodeHost {
     timeout: Duration,
 }
 
+/// Where a prompt sits on the host: in history (`Delivered`), waiting in the inbox, or unknown to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageState {
+    Delivered { created_ms: Option<u64> },
+    Queued,
+    Absent,
+}
+
+/// An execution's end as the host recorded it in the session's messages.
+#[derive(Debug, Clone)]
+struct IdleMarker {
+    created_ms: u64,
+    outcome: TurnOutcome,
+    signal: Option<ProviderSignal>,
+}
+
+/// What the host proves about one prompt's turn.
+#[derive(Debug, Clone)]
+enum PromptState {
+    Absent,
+    Queued,
+    /// Delivered with no idle marker after it, so it belongs to the host's open turn; `active` is whether an execution is running.
+    Open {
+        active: bool,
+    },
+    Closed(IdleMarker),
+}
+
+const IDLE_MARKER_PAGES: usize = 64;
+
+/// Reads of a reattached prompt's state taken, all while it is still speculative, before it is promoted.
+const ADOPTION_PROBES: usize = 3;
+
+/// A millisecond timestamp the host sent as a JSON number.
+fn millis(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_f64().filter(|ms| *ms >= 0.0).map(|ms| ms as u64))
+}
+
+/// Percent-encodes everything but RFC 3986 unreserved characters.
+fn query_escape(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+/// The outcome and provider evidence of a failed execution's `error`.
+fn failure(error: &Value) -> (TurnOutcome, Option<ProviderSignal>) {
+    let message = error["message"]
+        .as_str()
+        .map_or_else(|| error.to_string(), str::to_owned);
+    (TurnOutcome::Failed(message), failure_signal(error))
+}
+
 struct HttpReply {
     status: StatusCode,
     body: Bytes,
@@ -391,18 +454,19 @@ impl OpenCodeHost {
 
     /// Whether the host holds the prompt `message_id`, delivered or still queued in the inbox.
     async fn holds_message(&self, session_id: &str, message_id: &str) -> Result<bool, PoolError> {
-        let reply = self
-            .call(
-                Method::GET,
-                &format!("/api/session/{session_id}/message/{message_id}"),
-                None,
-            )
-            .await?;
-        if reply.status.is_success() {
-            return Ok(true);
-        }
-        if reply.status != StatusCode::NOT_FOUND {
-            reply.turn_ok("get message")?;
+        let state = self.message_state(session_id, message_id).await?;
+        Ok(state != MessageState::Absent)
+    }
+
+    /// Where the prompt sits; `Absent` only when history, inbox and history again all miss, since delivery moves a prompt from the inbox to history.
+    async fn message_state(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<MessageState, PoolError> {
+        let delivered = self.history_state(session_id, message_id).await?;
+        if delivered != MessageState::Absent {
+            return Ok(delivered);
         }
         let inbox = self
             .call(
@@ -412,11 +476,129 @@ impl OpenCodeHost {
             )
             .await?
             .turn_ok("get inbox")?;
-        Ok(inbox["data"]
+        let items = inbox["data"]
             .as_array()
+            .ok_or_else(|| PoolError::Launch("host inbox is not a list".into()))?;
+        let mut queued = false;
+        for item in items {
+            let id = item["id"]
+                .as_str()
+                .ok_or_else(|| PoolError::Launch("host inbox item has no id".into()))?;
+            queued |= id == message_id;
+        }
+        if queued {
+            return Ok(MessageState::Queued);
+        }
+        self.history_state(session_id, message_id).await
+    }
+
+    async fn history_state(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<MessageState, PoolError> {
+        let reply = self
+            .call(
+                Method::GET,
+                &format!("/api/session/{session_id}/message/{message_id}"),
+                None,
+            )
+            .await?;
+        if reply.status == StatusCode::NOT_FOUND {
+            return Ok(MessageState::Absent);
+        }
+        let message = reply.turn_ok("get message")?;
+        let data = &message["data"];
+        if data["id"] != message_id {
+            return Err(PoolError::Launch(
+                "host answered for another message".into(),
+            ));
+        }
+        Ok(MessageState::Delivered {
+            created_ms: millis(&data["time"]["created"]),
+        })
+    }
+
+    /// Every idle marker of the session: the host writes one when an execution ends, and a prompt belongs to the turn that the first marker after it closes.
+    async fn idle_markers(&self, session_id: &str) -> Result<Vec<IdleMarker>, PoolError> {
+        let malformed = |what: &str| PoolError::Launch(format!("host idle marker {what}"));
+        let mut markers = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..IDLE_MARKER_PAGES {
+            let mut path = format!("/api/session/{session_id}/message?type=idle");
+            if let Some(cursor) = &cursor {
+                path.push_str("&cursor=");
+                path.push_str(&query_escape(cursor));
+            }
+            let page = self
+                .call(Method::GET, &path, None)
+                .await?
+                .ok("list idle markers")?;
+            let items = page["data"]
+                .as_array()
+                .ok_or_else(|| PoolError::Launch("host message list is not a list".into()))?;
+            for item in items.iter().filter(|item| item["type"] == "idle") {
+                let created_ms = millis(&item["time"]["created"])
+                    .ok_or_else(|| malformed("has no creation time"))?;
+                let (outcome, signal) = match item["outcome"].as_str() {
+                    Some("succeeded") => (TurnOutcome::Completed, None),
+                    Some("interrupted") => (TurnOutcome::Cancelled, None),
+                    Some("failed") => failure(&item["error"]),
+                    _ => return Err(malformed("has no known outcome")),
+                };
+                markers.push(IdleMarker {
+                    created_ms,
+                    outcome,
+                    signal,
+                });
+            }
+            match &page["cursor"]["next"] {
+                Value::Null => return Ok(markers),
+                Value::String(next) => cursor = Some(next.clone()),
+                _ => return Err(malformed("page cursor is not a string")),
+            }
+        }
+        Err(PoolError::Launch(
+            "host has more idle markers than akort reads".into(),
+        ))
+    }
+
+    /// What the host proves about one prompt: queued, running as part of the open turn, or closed by an idle marker after it.
+    async fn prompt_state(
+        &self,
+        session_id: &str,
+        message_id: &str,
+    ) -> Result<PromptState, PoolError> {
+        let created_ms = match self.message_state(session_id, message_id).await? {
+            MessageState::Absent => return Ok(PromptState::Absent),
+            MessageState::Queued => return Ok(PromptState::Queued),
+            MessageState::Delivered { created_ms } => created_ms
+                .ok_or_else(|| PoolError::Launch("host message has no creation time".into()))?,
+        };
+        let closing = self
+            .idle_markers(session_id)
+            .await?
             .into_iter()
-            .flatten()
-            .any(|item| item["id"] == message_id))
+            .filter(|marker| marker.created_ms > created_ms)
+            .min_by_key(|marker| marker.created_ms);
+        match closing {
+            Some(marker) => Ok(PromptState::Closed(marker)),
+            None => Ok(PromptState::Open {
+                active: self.session_active(session_id).await?,
+            }),
+        }
+    }
+
+    /// Whether the host's agent is running `session_id` right now; a session it omits is idle.
+    async fn session_active(&self, session_id: &str) -> Result<bool, PoolError> {
+        let active = self
+            .call(Method::GET, "/api/session/active", None)
+            .await?
+            .ok("active sessions")?;
+        active["data"]
+            .as_object()
+            .map(|sessions| sessions.contains_key(session_id))
+            .ok_or_else(|| PoolError::Launch("host active-session list is not an object".into()))
     }
 
     fn read_bindings(&self) -> Result<Vec<StoredBinding>, PoolError> {
@@ -720,8 +902,10 @@ struct ActiveTurn {
     message_id: String,
     /// Set once `session.inbox.delivered` names `message_id`; events before that are not this turn's.
     delivered: bool,
-    /// Model calls (`session.step.ended`) reported so far.
-    steps: u32,
+    /// Adopted on reattach but not yet proven by the host: it reports nothing and a lost stream discards it silently.
+    speculative: bool,
+    /// The event stream generation an adopted turn is bound to; only that generation's events and loss concern it.
+    stream: Option<u64>,
 }
 
 #[derive(Default)]
@@ -729,6 +913,8 @@ struct TurnState {
     active: Option<ActiveTurn>,
     accepted: VecDeque<(String, TurnAccepted)>,
     tool_names: BTreeMap<String, String>,
+    /// `provider/model` of each step this process saw start, by assistant message id; a step first seen ending has no model and reports no usage.
+    step_models: BTreeMap<String, String>,
     cumulative_input_tokens: u64,
 }
 
@@ -736,8 +922,6 @@ struct SessionSlot {
     agent_id: String,
     /// The binding's own identity; every usage sample carries it, never the live session's.
     identity: SampleSession,
-    /// The launch's `provider/model`; empty when reattached without a launch spec.
-    model: String,
     account_key: String,
     binding: SessionBinding,
     host: Arc<HostInstance<Arc<OpenCodeHost>>>,
@@ -751,14 +935,20 @@ struct SessionSlot {
 enum Effect {
     Text(TurnAttempt, String),
     Tool(TurnAttempt, ToolCallEvent),
-    Usage(UsageSample),
-    Settled(TurnAttempt, TurnOutcome),
+    Usage(TurnAttempt, UsageSample),
+    /// A failed turn carries the provider evidence, reported before the settle.
+    Settled(TurnAttempt, TurnOutcome, Option<ProviderSignal>),
 }
 
 impl SessionSlot {
     /// Folds one event in; returns what to report, attributing only to the delivered attempt.
-    fn apply(&self, kind: &str, data: &Value) -> Option<Effect> {
+    fn apply_from(&self, stream: u64, kind: &str, data: &Value) -> Option<Effect> {
         let mut turn = self.turn.lock();
+        if let Some(active) = turn.active.as_ref()
+            && (active.speculative || active.stream.is_some_and(|bound| bound != stream))
+        {
+            return None;
+        }
         if kind == "session.inbox.delivered" {
             if let Some(active) = turn.active.as_mut()
                 && data["inboxID"] == active.message_id.as_str()
@@ -769,11 +959,15 @@ impl SessionSlot {
         }
         let active = turn.active.as_mut().filter(|active| active.delivered)?;
         let attempt = active.attempt.clone();
-        if kind == "session.step.ended" {
-            active.steps += 1;
-        }
-        let step = active.steps;
         match kind {
+            "session.step.started" => {
+                let step = data["assistantMessageID"].as_str()?;
+                let model = &data["model"];
+                let (provider, id) = (model["providerID"].as_str()?, model["id"].as_str()?);
+                turn.step_models
+                    .insert(step.to_owned(), format!("{provider}/{id}"));
+                None
+            }
             "session.text.delta" => {
                 let delta = data["delta"].as_str().filter(|delta| !delta.is_empty())?;
                 Some(Effect::Text(attempt, delta.to_owned()))
@@ -796,11 +990,13 @@ impl SessionSlot {
                 ))
             }
             "session.step.ended" => {
+                let step = data["assistantMessageID"].as_str()?;
+                let model_key = turn.step_models.remove(step)?;
                 let tokens = &data["tokens"];
                 let count = |value: &Value| value.as_f64().unwrap_or(0.0) as u64;
                 let call = CallUsage {
                     call_key: format!("{}#{step}", attempt.intent_key),
-                    model_key: self.model.clone(),
+                    model_key,
                     uncached_input_tokens: count(&tokens["input"]),
                     cached_read_tokens: count(&tokens["cache"]["read"]),
                     // opencode reports one cache-write count without a TTL; 5m is the provider default.
@@ -818,37 +1014,75 @@ impl SessionSlot {
                     + call.cached_read_tokens
                     + call.cache_write_5m_tokens;
                 turn.cumulative_input_tokens += input;
-                Some(Effect::Usage(UsageSample {
-                    context_tokens: input + call.output_tokens,
-                    cumulative_input_tokens: turn.cumulative_input_tokens,
-                    elapsed: self.started.elapsed(),
-                    session: Some(self.identity.clone()),
-                    call: Some(call),
-                }))
+                Some(Effect::Usage(
+                    attempt,
+                    UsageSample {
+                        context_tokens: input + call.output_tokens,
+                        cumulative_input_tokens: turn.cumulative_input_tokens,
+                        elapsed: self.started.elapsed(),
+                        session: Some(self.identity.clone()),
+                        call: Some(call),
+                    },
+                ))
             }
-            "session.execution.succeeded" => self.settle(&mut turn, TurnOutcome::Completed),
-            "session.execution.interrupted" => self.settle(&mut turn, TurnOutcome::Cancelled),
+            "session.execution.succeeded" => self.settle(&mut turn, TurnOutcome::Completed, None),
+            "session.execution.interrupted" => self.settle(&mut turn, TurnOutcome::Cancelled, None),
             "session.execution.failed" => {
-                let error = &data["error"];
-                let message = error["message"]
-                    .as_str()
-                    .map_or_else(|| error.to_string(), str::to_owned);
-                self.settle(&mut turn, TurnOutcome::Failed(message))
+                let (outcome, signal) = failure(&data["error"]);
+                self.settle(&mut turn, outcome, signal)
             }
             _ => None,
         }
     }
 
-    fn settle(&self, turn: &mut TurnState, outcome: TurnOutcome) -> Option<Effect> {
+    fn settle(
+        &self,
+        turn: &mut TurnState,
+        outcome: TurnOutcome,
+        signal: Option<ProviderSignal>,
+    ) -> Option<Effect> {
         turn.tool_names.clear();
+        turn.step_models.clear();
         turn.active
             .take()
-            .map(|active| Effect::Settled(active.attempt, outcome))
+            .map(|active| Effect::Settled(active.attempt, outcome, signal))
+    }
+
+    /// What losing `stream` does to the active turn: a speculative one is dropped silently, one bound to another generation is untouched, any other fails.
+    fn stream_lost(&self, stream: u64) -> Option<Effect> {
+        let mut turn = self.turn.lock();
+        match turn.active.as_ref() {
+            Some(active) if active.speculative => {
+                turn.active = None;
+                None
+            }
+            Some(active) if active.stream.is_some_and(|bound| bound != stream) => None,
+            Some(_) => self.settle(
+                &mut turn,
+                TurnOutcome::Failed("opencode event stream ended".into()),
+                None,
+            ),
+            None => None,
+        }
     }
 
     /// Settles the active attempt regardless of delivery, for cancels and lost streams.
     fn settle_now(&self, outcome: TurnOutcome) -> Option<Effect> {
-        self.settle(&mut self.turn.lock(), outcome)
+        self.settle(&mut self.turn.lock(), outcome, None)
+    }
+
+    /// Settles `attempt` only while it is the active one, so a cancel of a finished turn never settles its successor.
+    fn settle_attempt(
+        &self,
+        attempt: &TurnAttempt,
+        outcome: TurnOutcome,
+        signal: Option<ProviderSignal>,
+    ) -> Option<Effect> {
+        let mut turn = self.turn.lock();
+        match turn.active.as_ref() {
+            Some(active) if active.attempt == *attempt => self.settle(&mut turn, outcome, signal),
+            _ => None,
+        }
     }
 
     fn accepted(&self, intent_key: &str) -> Option<TurnAccepted> {
@@ -870,10 +1104,71 @@ impl SessionSlot {
     }
 }
 
+/// The provider evidence in a failed execution's `error`, if opencode attributes the failure to the provider.
+fn failure_signal(error: &Value) -> Option<ProviderSignal> {
+    let nested = &error["data"];
+    let fields = |name: &str| [&error[name], &nested[name]];
+    let status = ["statusCode", "status"]
+        .into_iter()
+        .flat_map(fields)
+        .find_map(|value| {
+            value
+                .as_u64()
+                .and_then(|status| u16::try_from(status).ok())
+                .filter(|status| (100..600).contains(status))
+        });
+    let tag = ["type", "name", "_tag", "code"]
+        .into_iter()
+        .flat_map(fields)
+        .find_map(Value::as_str)
+        .unwrap_or_default();
+    let message = [
+        error.as_str(),
+        error["message"].as_str(),
+        nested["message"].as_str(),
+        error["responseBody"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" ");
+    let header = |name: &str| {
+        let headers = [&error["responseHeaders"], &nested["responseHeaders"]];
+        headers
+            .into_iter()
+            .filter_map(Value::as_object)
+            .flatten()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .and_then(|(_, value)| {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str()?.trim().parse().ok())
+            })
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let retry_after_ms = header("retry-after-ms")
+        .or_else(|| header("retry-after").map(|seconds| seconds * 1000.0))
+        .map(|ms| ms.round() as u64)
+        .or_else(|| wait_ms(&message));
+    provider_signal(
+        &Failure {
+            source: "opencode",
+            status,
+            tag,
+            message: &message,
+            retry_after_ms,
+        },
+        chrono::Utc::now(),
+    )
+}
+
 #[derive(Default)]
 struct Shared {
     sessions: Mutex<BTreeMap<String, Arc<SessionSlot>>>,
     observer: Option<Arc<dyn TurnObserver>>,
+    /// The event stream currently attached to each host, by control channel URI; a stream drops out the moment it ends.
+    live_streams: Mutex<BTreeMap<String, u64>>,
+    next_stream: std::sync::atomic::AtomicU64,
 }
 
 impl Shared {
@@ -884,14 +1179,19 @@ impl Shared {
         match effect {
             Effect::Text(attempt, delta) => observer.on_text(agent_id, &attempt, &delta).await,
             Effect::Tool(attempt, call) => observer.on_tool_call(agent_id, &attempt, call).await,
-            Effect::Usage(sample) => observer.on_usage(agent_id, sample).await,
-            Effect::Settled(attempt, outcome) => {
+            Effect::Usage(attempt, sample) => {
+                observer.on_attempt_usage(agent_id, &attempt, sample).await;
+            }
+            Effect::Settled(attempt, outcome, signal) => {
+                if let Some(signal) = signal {
+                    observer.on_provider_error(agent_id, &attempt, signal).await;
+                }
                 observer.on_turn_settled(agent_id, &attempt, outcome).await;
             }
         }
     }
 
-    async fn dispatch(&self, payload: &str) {
+    async fn dispatch(&self, stream: u64, payload: &str) {
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
             return;
         };
@@ -903,13 +1203,25 @@ impl Shared {
         let Some(slot) = self.sessions.lock().get(session_id).cloned() else {
             return;
         };
-        if let Some(effect) = slot.apply(kind, &event["data"]) {
+        if let Some(effect) = slot.apply_from(stream, kind, &event["data"]) {
             self.report(&slot.agent_id, effect).await;
         }
     }
 
-    /// Fails every in-flight turn on `uri`: events lost with the stream can no longer be attributed.
-    async fn stream_lost(&self, uri: &str) {
+    /// Fails every in-flight turn on `uri` that this stream carried: events lost with it can no longer be attributed.
+    async fn stream_lost(&self, uri: &str, stream: u64) {
+        for (agent_id, effect) in self.lose_stream(uri, stream, || {}) {
+            self.report(&agent_id, effect).await;
+        }
+    }
+
+    /// Drops `stream` as the host's live generation and decides every slot on it, all under the lock [`Self::promote`] checks that generation with, so an adoption sees either the loss or an adopted turn the loss then fails. `between` runs after the drop and before the decisions.
+    fn lose_stream(&self, uri: &str, stream: u64, between: impl FnOnce()) -> Vec<(String, Effect)> {
+        let mut live = self.live_streams.lock();
+        if live.get(uri) == Some(&stream) {
+            live.remove(uri);
+        }
+        between();
         let slots: Vec<_> = self
             .sessions
             .lock()
@@ -917,11 +1229,32 @@ impl Shared {
             .filter(|slot| slot.host.control_channel_uri == uri)
             .cloned()
             .collect();
-        for slot in slots {
-            let lost = TurnOutcome::Failed("opencode event stream ended".into());
-            if let Some(effect) = slot.settle_now(lost) {
-                self.report(&slot.agent_id, effect).await;
+        slots
+            .iter()
+            .filter_map(|slot| Some((slot.agent_id.clone(), slot.stream_lost(stream)?)))
+            .collect()
+    }
+
+    /// Makes a speculative adopted turn real, only while `stream` is still the host's live generation; the check and the promotion share one lock with [`Self::lose_stream`]. `gap` runs between them.
+    fn promote(
+        &self,
+        slot: &SessionSlot,
+        attempt: &TurnAttempt,
+        stream: u64,
+        delivered: bool,
+        gap: impl FnOnce(),
+    ) -> bool {
+        let live = self.live_streams.lock();
+        let current = live.get(&slot.host.control_channel_uri) == Some(&stream);
+        gap();
+        let mut turn = slot.turn.lock();
+        match turn.active.as_mut() {
+            Some(active) if current && active.speculative && active.attempt == *attempt => {
+                active.speculative = false;
+                active.delivered = delivered;
+                true
             }
+            _ => false,
         }
     }
 }
@@ -1007,12 +1340,7 @@ impl OpenCodeServe {
     ) -> Result<(), PoolError> {
         let _setup = self.stream_setup.lock().await;
         let uri = instance.control_channel_uri.clone();
-        if self
-            .streams
-            .lock()
-            .get(&uri)
-            .is_some_and(|stream| !stream.is_finished())
-        {
+        if self.shared.live_streams.lock().contains_key(&uri) {
             return Ok(());
         }
         let host = &instance.handle;
@@ -1032,7 +1360,11 @@ impl OpenCodeServe {
             )));
         }
         let shared = self.shared.clone();
-        let task = tokio::spawn(pump_events(shared, uri.clone(), response));
+        let stream = shared
+            .next_stream
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        shared.live_streams.lock().insert(uri.clone(), stream);
+        let task = tokio::spawn(pump_events(shared, uri.clone(), stream, response));
         self.streams.lock().insert(uri, task.abort_handle());
         Ok(())
     }
@@ -1041,14 +1373,12 @@ impl OpenCodeServe {
         &self,
         key: &SessionKey,
         binding: &SessionBinding,
-        model: Option<&str>,
         instance: Arc<HostInstance<Arc<OpenCodeHost>>>,
         external_session_id: &str,
     ) -> SessionLaunch {
         let slot = Arc::new(SessionSlot {
             agent_id: key.agent_id.clone(),
             identity: key.sample_session(binding.session_gen),
-            model: model.unwrap_or_default().to_owned(),
             account_key: key.account_key.clone(),
             binding: binding.clone(),
             host: instance,
@@ -1093,17 +1423,22 @@ impl Drop for OpenCodeServe {
     }
 }
 
-async fn pump_events(shared: Arc<Shared>, uri: String, mut response: http::Response<Incoming>) {
+async fn pump_events(
+    shared: Arc<Shared>,
+    uri: String,
+    stream: u64,
+    mut response: http::Response<Incoming>,
+) {
     let mut sse = SseDecoder::default();
     while let Some(Ok(frame)) = response.body_mut().frame().await {
         let Ok(data) = frame.into_data() else {
             continue;
         };
         for payload in sse.push(&data) {
-            shared.dispatch(&payload).await;
+            shared.dispatch(stream, &payload).await;
         }
     }
-    shared.stream_lost(&uri).await;
+    shared.stream_lost(&uri, stream).await;
 }
 
 fn launch_directory(spec: &LaunchSpec) -> Result<String, PoolError> {
@@ -1211,13 +1546,7 @@ impl RuntimeAdapter for OpenCodeServe {
             let external_session_id = session["id"]
                 .as_str()
                 .ok_or_else(|| PoolError::Launch("created session has no id".into()))?;
-            let launch = self.register(
-                key,
-                binding,
-                spec.model.as_deref(),
-                instance,
-                external_session_id,
-            );
+            let launch = self.register(key, binding, instance, external_session_id);
             binding.check(RuntimeClass::Multiplexed, &launch)?;
             Ok(launch)
         })
@@ -1260,13 +1589,7 @@ impl RuntimeAdapter for OpenCodeServe {
             )
             .await?
             .launch_ok("tag session")?;
-            let launch = self.register(
-                key,
-                binding,
-                spec.model.as_deref(),
-                instance,
-                external_session_id,
-            );
+            let launch = self.register(key, binding, instance, external_session_id);
             binding.check(RuntimeClass::Multiplexed, &launch)?;
             Ok(launch)
         })
@@ -1282,13 +1605,7 @@ impl RuntimeAdapter for OpenCodeServe {
             self.ensure_stream(&target.instance)
                 .await
                 .map_err(|_| ReattachRefused::Mismatch)?;
-            let launch = self.register(
-                key,
-                binding,
-                None,
-                target.instance,
-                &target.external_session_id,
-            );
+            let launch = self.register(key, binding, target.instance, &target.external_session_id);
             Ok(Reattached {
                 launch,
                 session_gen: binding.session_gen,
@@ -1357,7 +1674,8 @@ impl RuntimeAdapter for OpenCodeServe {
                     attempt: turn.attempt.clone(),
                     message_id: message_id.clone(),
                     delivered: false,
-                    steps: 0,
+                    speculative: false,
+                    stream: None,
                 });
             }
             let delivered = async {
@@ -1469,6 +1787,194 @@ impl RuntimeAdapter for OpenCodeServe {
             .await?
             .turn_ok("interrupt")?;
             Ok(())
+        })
+    }
+
+    /// The message id is the provider's identity of the turn, known once this adapter has accepted the attempt.
+    fn turn_identity<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Option<String>> {
+        Box::pin(async move {
+            let slot = self.slot(&launch.external_session_id).ok()?;
+            slot.accepted(&attempt.intent_key)
+                .map(|accepted| accepted.runtime_ack_id)
+        })
+    }
+
+    /// Re-adopts a prompt the host proves is queued or in its running turn, bound to the event stream generation it was proven on, or settles one its idle marker closed. Until proven the turn is speculative and reports nothing; a stream lost meanwhile discards it and the call is refused.
+    fn resume_tracking<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: Option<&'a str>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let session_id = &launch.external_session_id;
+            let message_id = message_id_for(session_id, &attempt.intent_key);
+            if provider_turn_id != Some(message_id.as_str()) {
+                return Err(PoolError::BindingMismatch(
+                    "opencode: the provider turn id does not name this attempt".into(),
+                ));
+            }
+            let (slot, host) = self.host_for(launch).await?;
+            let _delivering = slot.delivering.lock().await;
+            let already_accepted = slot.accepted(&attempt.intent_key).is_some();
+            let unproven = |what: &str| PoolError::Launch(format!("opencode: {what}"));
+            let uri = &slot.host.control_channel_uri;
+            let stream = self.shared.live_streams.lock().get(uri).copied();
+            {
+                let mut state = slot.turn.lock();
+                match &state.active {
+                    Some(active)
+                        if active.attempt == *attempt
+                            && active.message_id == message_id
+                            && !active.speculative =>
+                    {
+                        return Ok(());
+                    }
+                    Some(_) => {
+                        return Err(PoolError::BindingMismatch(format!(
+                            "opencode: another turn is already tracked for {session_id}"
+                        )));
+                    }
+                    None if already_accepted => return Ok(()),
+                    None => {
+                        let Some(stream) = stream else {
+                            return Err(unproven("the event stream is not attached to this host"));
+                        };
+                        state.active = Some(ActiveTurn {
+                            attempt: attempt.clone(),
+                            message_id: message_id.clone(),
+                            delivered: false,
+                            speculative: true,
+                            stream: Some(stream),
+                        });
+                    }
+                }
+            }
+            let stream = stream.expect("a speculative turn is only installed on a live stream");
+            let still_ours = |turn: &TurnState| {
+                turn.active
+                    .as_ref()
+                    .is_some_and(|active| active.attempt == *attempt)
+            };
+            let adopted: Result<PromptState, PoolError> = async {
+                let mut last = None;
+                for _ in 0..ADOPTION_PROBES {
+                    match host.prompt_state(session_id, &message_id).await? {
+                        PromptState::Absent => {
+                            return Err(PoolError::TurnRejected(format!(
+                                "opencode: the host holds no prompt {message_id}"
+                            )));
+                        }
+                        PromptState::Open { active: false } => {
+                            return Err(unproven(
+                                "the host shows no execution running the open turn",
+                            ));
+                        }
+                        state => last = Some(state),
+                    }
+                }
+                let last = last.expect("at least one probe ran");
+                // The one promotion step: nothing was reported before it, and it only happens on the stream generation every probe ran against.
+                let delivered = !matches!(last, PromptState::Queued);
+                let promoted = self
+                    .shared
+                    .promote(&slot, attempt, stream, delivered, || {});
+                match promoted {
+                    true => Ok(last),
+                    false => Err(unproven(
+                        "the event stream was lost while the turn was being adopted",
+                    )),
+                }
+            }
+            .await;
+            match adopted {
+                Ok(last) => {
+                    slot.remember(
+                        &attempt.intent_key,
+                        &TurnAccepted {
+                            runtime_ack_id: message_id,
+                        },
+                    );
+                    // Events between the last probe and promotion were not heard, so one more look settles what they would have.
+                    let confirmed = host
+                        .prompt_state(session_id, &message_id_for(session_id, &attempt.intent_key))
+                        .await
+                        .ok();
+                    if matches!(
+                        confirmed,
+                        Some(PromptState::Open { .. } | PromptState::Closed(_))
+                    ) && let Some(active) = slot.turn.lock().active.as_mut()
+                    {
+                        active.delivered = true;
+                    }
+                    let closing = match (last, confirmed) {
+                        (PromptState::Closed(marker), _)
+                        | (_, Some(PromptState::Closed(marker))) => Some(marker),
+                        _ => None,
+                    };
+                    if let Some(marker) = closing
+                        && let Some(effect) =
+                            slot.settle_attempt(attempt, marker.outcome, marker.signal)
+                    {
+                        self.shared.report(&slot.agent_id, effect).await;
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    let mut state = slot.turn.lock();
+                    if still_ours(&state) {
+                        state.active = None;
+                    }
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    /// Drops a prompt only while the host proves it still queued, and calls one terminal only when its own idle marker exists. opencode has no prompt-scoped interrupt, so a running prompt is `Unknown` rather than risk interrupting a successor.
+    fn cancel_provider_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: &'a str,
+    ) -> Io<'a, CancelOutcome> {
+        Box::pin(async move {
+            let session_id = &launch.external_session_id;
+            if provider_turn_id != message_id_for(session_id, &attempt.intent_key) {
+                return CancelOutcome::Unknown;
+            }
+            let Ok((slot, host)) = self.host_for(launch).await else {
+                return CancelOutcome::Unknown;
+            };
+            let _delivering = slot.delivering.lock().await;
+            match host.prompt_state(session_id, provider_turn_id).await {
+                Ok(PromptState::Closed(_)) => CancelOutcome::AlreadyTerminal,
+                Ok(PromptState::Queued) => {
+                    // Dropping an item the host already delivered is a no-op that still succeeds, so only a re-read proves it.
+                    let path = format!("/api/session/{session_id}/inbox/{provider_turn_id}");
+                    let dropped = host.call(Method::DELETE, &path, None).await;
+                    if !dropped.is_ok_and(|dropped| dropped.status.is_success()) {
+                        return CancelOutcome::Unknown;
+                    }
+                    match host.prompt_state(session_id, provider_turn_id).await {
+                        Ok(PromptState::Absent) => {
+                            if let Some(effect) =
+                                slot.settle_attempt(attempt, TurnOutcome::Cancelled, None)
+                            {
+                                self.shared.report(&slot.agent_id, effect).await;
+                            }
+                            CancelOutcome::Cancelled
+                        }
+                        Ok(PromptState::Closed(_)) => CancelOutcome::AlreadyTerminal,
+                        _ => CancelOutcome::Unknown,
+                    }
+                }
+                _ => CancelOutcome::Unknown,
+            }
         })
     }
 }
@@ -1612,7 +2118,6 @@ mod tests {
         SessionSlot {
             agent_id: "agent".into(),
             identity: SampleSession::default(),
-            model: String::new(),
             account_key: "acct".into(),
             binding: SessionBinding {
                 resume_attempt_id: "a".into(),
@@ -1631,7 +2136,8 @@ mod tests {
                     },
                     message_id: message_id.into(),
                     delivered: false,
-                    steps: 0,
+                    speculative: false,
+                    stream: None,
                 }),
                 ..TurnState::default()
             }),
@@ -1640,38 +2146,181 @@ mod tests {
     }
 
     #[test]
+    fn usage_names_the_step_and_model_the_host_reported() {
+        let slot = slot_with_active("msg_ours");
+        slot.apply_from(
+            0,
+            "session.inbox.delivered",
+            &json!({ "inboxID": "msg_ours" }),
+        );
+        let ended = |id: &str| json!({ "assistantMessageID": id, "cost": 0, "tokens": { "input": 10, "output": 2 } });
+        assert!(
+            slot.apply_from(0, "session.step.ended", &ended("msg_s1"))
+                .is_none(),
+            "a step first seen ending has no model, so it reports nothing"
+        );
+        slot.apply_from(
+            0,
+            "session.step.started",
+            &json!({ "assistantMessageID": "msg_s2", "model": { "providerID": "anthropic", "id": "sonnet" } }),
+        );
+        let Some(Effect::Usage(_, sample)) =
+            slot.apply_from(0, "session.step.ended", &ended("msg_s2"))
+        else {
+            panic!("a step seen starting reports usage");
+        };
+        let call = sample.call.unwrap();
+        assert_eq!(
+            (call.call_key.as_str(), call.model_key.as_str()),
+            ("i#msg_s2", "anthropic/sonnet")
+        );
+        assert_eq!(sample.cumulative_input_tokens, 10);
+        assert!(
+            slot.apply_from(0, "session.step.ended", &ended("msg_s2"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_speculative_or_foreign_generation_turn_hears_nothing() {
+        let slot = slot_with_active("msg_ours");
+        let text = json!({ "delta": "x" });
+        {
+            let mut turn = slot.turn.lock();
+            let active = turn.active.as_mut().unwrap();
+            active.delivered = true;
+            active.speculative = true;
+            active.stream = Some(1);
+        }
+        assert!(slot.apply_from(1, "session.text.delta", &text).is_none());
+        assert!(
+            slot.apply_from(1, "session.execution.succeeded", &json!({}))
+                .is_none()
+        );
+        assert!(slot.stream_lost(1).is_none());
+        assert!(
+            slot.turn.lock().active.is_none(),
+            "a lost stream discards a speculative turn without a word"
+        );
+
+        slot.turn.lock().active = Some(ActiveTurn {
+            attempt: TurnAttempt {
+                intent_key: "i".into(),
+                turn_id: "t".into(),
+                turn_generation: 1,
+            },
+            message_id: "msg_ours".into(),
+            delivered: true,
+            speculative: false,
+            stream: Some(1),
+        });
+        assert!(slot.apply_from(9, "session.text.delta", &text).is_none());
+        assert!(matches!(
+            slot.apply_from(1, "session.text.delta", &text),
+            Some(Effect::Text(..))
+        ));
+        assert!(slot.stream_lost(9).is_none());
+        assert!(matches!(
+            slot.stream_lost(1),
+            Some(Effect::Settled(_, TurnOutcome::Failed(_), None))
+        ));
+    }
+
+    fn speculative_slot_on_stream_one() -> (Arc<Shared>, Arc<SessionSlot>, TurnAttempt, String) {
+        let shared = Arc::new(Shared::default());
+        let slot = Arc::new(slot_with_active("msg_ours"));
+        let attempt = {
+            let mut turn = slot.turn.lock();
+            let active = turn.active.as_mut().unwrap();
+            active.speculative = true;
+            active.stream = Some(1);
+            active.attempt.clone()
+        };
+        let uri = slot.host.control_channel_uri.clone();
+        shared.sessions.lock().insert("ses".into(), slot.clone());
+        shared.live_streams.lock().insert(uri.clone(), 1);
+        (shared, slot, attempt, uri)
+    }
+
+    #[test]
+    fn promotion_and_stream_loss_never_interleave() {
+        let (shared, slot, attempt, uri) = speculative_slot_on_stream_one();
+        let (reached, reached_rx) = std::sync::mpsc::channel::<()>();
+        let losing = std::sync::Mutex::new(None);
+        let promoted = shared.promote(&slot, &attempt, 1, true, || {
+            let (shared, uri) = (shared.clone(), uri.clone());
+            let loss = std::thread::spawn(move || {
+                shared.lose_stream(&uri, 1, || {
+                    let _ = reached.send(());
+                })
+            });
+            assert!(
+                reached_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the stream was lost between the generation check and the promotion"
+            );
+            *losing.lock().unwrap() = Some(loss);
+        });
+        let effects = losing.lock().unwrap().take().unwrap().join().unwrap();
+        assert!(promoted);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [(_, Effect::Settled(_, TurnOutcome::Failed(_), None))]
+            ),
+            "an adopted turn on a lost stream fails: it was adopted before the loss"
+        );
+
+        let (shared, slot, attempt, uri) = speculative_slot_on_stream_one();
+        assert!(shared.lose_stream(&uri, 1, || {}).is_empty());
+        assert!(slot.turn.lock().active.is_none());
+        assert!(!shared.promote(&slot, &attempt, 1, true, || {}));
+    }
+
+    #[test]
+    fn query_values_are_percent_encoded() {
+        assert_eq!(query_escape("ab-1._~"), "ab-1._~");
+        assert_eq!(query_escape("a b/c:d=e&"), "a%20b%2Fc%3Ad%3De%26");
+    }
+
+    #[test]
     fn events_before_our_message_is_delivered_are_not_attributed() {
         let slot = slot_with_active("msg_ours");
         let text = json!({ "delta": "x" });
-        assert!(slot.apply("session.text.delta", &text).is_none());
+        assert!(slot.apply_from(0, "session.text.delta", &text).is_none());
         assert!(
-            slot.apply("session.execution.succeeded", &json!({}))
+            slot.apply_from(0, "session.execution.succeeded", &json!({}))
                 .is_none()
         );
-        slot.apply(
+        slot.apply_from(
+            0,
             "session.inbox.delivered",
             &json!({ "inboxID": "msg_other" }),
         );
-        assert!(slot.apply("session.text.delta", &text).is_none());
-        slot.apply("session.inbox.delivered", &json!({ "inboxID": "msg_ours" }));
+        assert!(slot.apply_from(0, "session.text.delta", &text).is_none());
+        slot.apply_from(
+            0,
+            "session.inbox.delivered",
+            &json!({ "inboxID": "msg_ours" }),
+        );
         assert!(matches!(
-            slot.apply("session.text.delta", &text),
+            slot.apply_from(0, "session.text.delta", &text),
             Some(Effect::Text(_, delta)) if delta == "x"
         ));
-        slot.apply(
+        slot.apply_from(
+            0,
             "session.tool.input.started",
             &json!({ "id": "c1", "name": "read" }),
         );
         assert!(matches!(
-            slot.apply("session.tool.called", &json!({ "id": "c1", "input": { "p": 1 } })),
+            slot.apply_from(0, "session.tool.called", &json!({ "id": "c1", "input": { "p": 1 } })),
             Some(Effect::Tool(_, call)) if call.name == "read" && call.arguments_json == r#"{"p":1}"#
         ));
         assert!(matches!(
-            slot.apply("session.execution.failed", &json!({ "error": { "message": "boom" } })),
-            Some(Effect::Settled(_, TurnOutcome::Failed(message))) if message == "boom"
+            slot.apply_from(0, "session.execution.failed", &json!({ "error": { "message": "boom" } })),
+            Some(Effect::Settled(_, TurnOutcome::Failed(message), None)) if message == "boom"
         ));
         assert!(
-            slot.apply("session.execution.succeeded", &json!({}))
+            slot.apply_from(0, "session.execution.succeeded", &json!({}))
                 .is_none()
         );
     }

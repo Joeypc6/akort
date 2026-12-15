@@ -13,19 +13,21 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::pipe;
 use tokio::process::Child;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::Observed;
 use super::replay::render_replay;
 use super::shared_host::{HostBinding, HostLauncher, SharedHostSupervisor, StartedHost};
 use crate::Io;
 use crate::harness::pool::{
-    LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, in_process_launch,
-    terminate_verified,
+    CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
+    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
+    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+    in_process_launch, terminate_verified,
 };
+use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -51,6 +53,8 @@ pub struct AcpConfig {
     pub request_timeout: Duration,
     /// How long a SIGTERMed host this daemon started may take to exit before it is SIGKILLed.
     pub term_grace: Duration,
+    /// How long a cancelled prompt may take to answer before the cancel is reported as unproven.
+    pub cancel_deadline: Duration,
 }
 
 impl Default for AcpConfig {
@@ -63,6 +67,7 @@ impl Default for AcpConfig {
             state_dir: None,
             request_timeout: Duration::from_secs(30),
             term_grace: Duration::from_secs(5),
+            cancel_deadline: Duration::from_secs(10),
         }
     }
 }
@@ -141,7 +146,24 @@ impl AcpHost {
     }
 }
 
-type Waiter = oneshot::Sender<Result<Value, String>>;
+/// Why a request got no result: the agent answered with a JSON-RPC error, or the host went away first.
+#[derive(Debug, Clone)]
+enum RpcFailure {
+    Rejected(Value),
+    Lost(String),
+}
+
+impl RpcFailure {
+    fn into_pool(self, method: &str) -> PoolError {
+        let detail = match self {
+            Self::Rejected(error) => error.to_string(),
+            Self::Lost(reason) => reason,
+        };
+        PoolError::Launch(format!("acp: {method}: {detail}"))
+    }
+}
+
+type Waiter = oneshot::Sender<Result<Value, RpcFailure>>;
 
 /// The JSON-RPC connection: writer, response waiters and the sessions whose updates it routes.
 struct Conn {
@@ -159,18 +181,48 @@ struct Queued {
     cancel_requested: bool,
 }
 
+/// A prompt this daemon handed to the agent; `prompt_id` is its JSON-RPC request id and the turn's provider identity.
+struct Delivered {
+    attempt: TurnAttempt,
+    accepted: TurnAccepted,
+    prompt_id: String,
+    /// Set once, by the call that settles the attempt.
+    evidence: Option<Evidence>,
+}
+
+/// How an attempt settled, and whether the agent itself said so.
+#[derive(Debug, Clone)]
+enum Evidence {
+    /// The agent answered the prompt, with a stop reason or an error.
+    Provider(TurnOutcome),
+    /// The prompt was dropped from the queue before it was ever sent.
+    NeverSent,
+    /// The connection or session went away, which says nothing about the prompt.
+    Unproven,
+}
+
 #[derive(Default)]
 struct Book {
-    delivered: HashMap<String, TurnAccepted>,
+    delivered: HashMap<String, Delivered>,
     queue: VecDeque<Queued>,
     running: Option<TurnAttempt>,
+}
+
+struct Prompt {
+    attempt: TurnAttempt,
+    id: String,
+    blocks: Vec<Value>,
 }
 
 struct AcpSession {
     agent_id: String,
     external_session_id: String,
     book: Mutex<Book>,
-    prompts: mpsc::UnboundedSender<(TurnAttempt, Vec<Value>)>,
+    /// Serialises starting and finishing a prompt with writing a cancel, so a cancel only ever reaches the prompt it was decided for.
+    progress: Arc<tokio::sync::Mutex<()>>,
+    /// Woken whenever an attempt settles.
+    settled: Notify,
+    prompts: mpsc::UnboundedSender<Prompt>,
 }
 
 impl Conn {
@@ -194,17 +246,20 @@ impl Conn {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, PoolError> {
-        let (tx, rx) = oneshot::channel();
-        self.waiters.lock().insert(id.clone(), tx);
-        if let Some(reason) = self.closed.lock().clone() {
-            self.waiters.lock().remove(&id);
-            return Err(PoolError::Launch(format!("acp: host closed: {reason}")));
-        }
-        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(error) = self.send(&message).await {
-            self.waiters.lock().remove(&id);
-            return Err(error);
-        }
+        self.request_raw(id, method, params, timeout)
+            .await?
+            .map_err(|failure| failure.into_pool(method))
+    }
+
+    /// Like [`Self::request`], keeping the agent's own error apart from failures to reach it.
+    async fn request_raw(
+        &self,
+        id: String,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Result<Value, RpcFailure>, PoolError> {
+        let rx = self.start_request(&id, method, params).await?;
         let answered = match timeout {
             Some(limit) => match tokio::time::timeout(limit, rx).await {
                 Ok(answered) => answered,
@@ -215,13 +270,28 @@ impl Conn {
             },
             None => rx.await,
         };
-        match answered {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(PoolError::Launch(format!("acp: {method}: {error}"))),
-            Err(_) => Err(PoolError::Launch(format!(
-                "acp: host closed during {method}"
-            ))),
+        answered.map_err(|_| PoolError::Launch(format!("acp: host closed during {method}")))
+    }
+
+    /// Registers the waiter and writes the request; the answer arrives on the returned receiver.
+    async fn start_request(
+        &self,
+        id: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<oneshot::Receiver<Result<Value, RpcFailure>>, PoolError> {
+        let (tx, rx) = oneshot::channel();
+        self.waiters.lock().insert(id.to_owned(), tx);
+        if let Some(reason) = self.closed.lock().clone() {
+            self.waiters.lock().remove(id);
+            return Err(PoolError::Launch(format!("acp: host closed: {reason}")));
         }
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(error) = self.send(&message).await {
+            self.waiters.lock().remove(id);
+            return Err(error);
+        }
+        Ok(rx)
     }
 
     fn session(&self, external_session_id: &str) -> Option<Arc<AcpSession>> {
@@ -270,7 +340,7 @@ impl Conn {
     fn close(&self, reason: String) {
         *self.closed.lock() = Some(reason.clone());
         for (_, waiter) in self.waiters.lock().drain() {
-            let _ = waiter.send(Err(reason.clone()));
+            let _ = waiter.send(Err(RpcFailure::Lost(reason.clone())));
         }
     }
 }
@@ -639,11 +709,9 @@ async fn read_loop(conn: Arc<Conn>, reader: pipe::Receiver) {
             Err(error) => break format!("host read failed: {error}"),
         }
     };
-    conn.close(reason.clone());
-    let sessions: Vec<_> = conn.sessions.lock().drain().map(|(_, s)| s).collect();
-    for session in sessions {
-        settle_all(&conn, &session, TurnOutcome::Failed(reason.clone())).await;
-    }
+    // Closing wakes each session's pump, which alone settles its running and queued prompts; settling here could outrun an error it already received.
+    conn.close(reason);
+    conn.sessions.lock().clear();
 }
 
 async fn handle_message(conn: &Conn, message: Value) {
@@ -661,7 +729,7 @@ async fn handle_message(conn: &Conn, message: Value) {
                 other => other.to_string(),
             };
             let outcome = match message.get("error") {
-                Some(error) => Err(error.to_string()),
+                Some(error) => Err(RpcFailure::Rejected(error.clone())),
                 None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
             };
             let waiter = conn.waiters.lock().remove(&key);
@@ -677,7 +745,7 @@ async fn handle_message(conn: &Conn, message: Value) {
 }
 
 /// A `session/new` or `session/load` answered after the daemon that sent it died still proves its binding's session.
-fn adopt_orphan_response(conn: &Conn, id: &str, outcome: Result<Value, String>) {
+fn adopt_orphan_response(conn: &Conn, id: &str, outcome: Result<Value, RpcFailure>) {
     let mut parts = id.splitn(3, ':');
     let (Some("new"), Some(_nonce), Some(token)) = (parts.next(), parts.next(), parts.next())
     else {
@@ -755,15 +823,26 @@ async fn forward_update(conn: &Conn, params: &Value) {
     }
 }
 
-async fn settle(conn: &Conn, session: &AcpSession, attempt: &TurnAttempt, outcome: TurnOutcome) {
-    {
+/// Records `attempt`'s outcome and takes it off the queue; `true` only for the call that settles it, which must then [`announce`] it.
+fn finish(session: &AcpSession, attempt: &TurnAttempt, evidence: Evidence) -> bool {
+    let settled_now = {
         let mut book = session.book.lock();
+        let before = book.queue.len();
         book.queue
             .retain(|queued| queued.attempt.intent_key != attempt.intent_key);
         if book.running.as_ref() == Some(attempt) {
             book.running = None;
         }
-    }
+        if let Some(delivered) = book.delivered.get_mut(&attempt.intent_key) {
+            delivered.evidence.get_or_insert(evidence);
+        }
+        book.queue.len() != before
+    };
+    session.settled.notify_waiters();
+    settled_now
+}
+
+async fn announce(conn: &Conn, session: &AcpSession, attempt: &TurnAttempt, outcome: TurnOutcome) {
     if let Some(observer) = &conn.observer {
         observer
             .on_turn_settled(&session.agent_id, attempt, outcome)
@@ -771,6 +850,7 @@ async fn settle(conn: &Conn, session: &AcpSession, attempt: &TurnAttempt, outcom
     }
 }
 
+/// Settles every still-queued attempt, for a session being removed.
 async fn settle_all(conn: &Conn, session: &AcpSession, outcome: TurnOutcome) {
     let pending: Vec<TurnAttempt> = session
         .book
@@ -780,52 +860,304 @@ async fn settle_all(conn: &Conn, session: &AcpSession, outcome: TurnOutcome) {
         .map(|queued| queued.attempt.clone())
         .collect();
     for attempt in pending {
-        settle(conn, session, &attempt, outcome.clone()).await;
+        if finish(session, &attempt, Evidence::Unproven) {
+            announce(conn, session, &attempt, outcome.clone()).await;
+        }
     }
 }
 
-/// Runs one session's prompts in delivery order; ACP allows one prompt in flight per session.
+/// Runs one session's prompts in delivery order, and alone settles the running one; ACP allows one prompt in flight per session.
 async fn pump(
     conn: Arc<Conn>,
     session: Arc<AcpSession>,
-    mut prompts: mpsc::UnboundedReceiver<(TurnAttempt, Vec<Value>)>,
+    mut prompts: mpsc::UnboundedReceiver<Prompt>,
 ) {
-    while let Some((attempt, prompt)) = prompts.recv().await {
-        let cancelled = {
-            let mut book = session.book.lock();
-            let cancelled = book
-                .queue
-                .iter()
-                .find(|queued| queued.attempt == attempt)
-                .is_none_or(|queued| queued.cancel_requested);
-            if !cancelled {
-                book.running = Some(attempt.clone());
+    while let Some(Prompt {
+        attempt,
+        id,
+        blocks,
+    }) = prompts.recv().await
+    {
+        let started = {
+            let _progress = session.progress.lock().await;
+            let cancelled = {
+                let mut book = session.book.lock();
+                let cancelled = book
+                    .queue
+                    .iter()
+                    .find(|queued| queued.attempt == attempt)
+                    .is_none_or(|queued| queued.cancel_requested);
+                if !cancelled {
+                    book.running = Some(attempt.clone());
+                }
+                cancelled
+            };
+            match cancelled {
+                true => None,
+                false => Some(
+                    conn.start_request(
+                        &id,
+                        "session/prompt",
+                        json!({ "sessionId": session.external_session_id, "prompt": blocks }),
+                    )
+                    .await,
+                ),
             }
-            cancelled
         };
-        if cancelled {
-            settle(&conn, &session, &attempt, TurnOutcome::Cancelled).await;
-            continue;
+        let answered = match started {
+            None => {
+                if finish(&session, &attempt, Evidence::NeverSent) {
+                    announce(&conn, &session, &attempt, TurnOutcome::Cancelled).await;
+                }
+                continue;
+            }
+            Some(Ok(answer)) => answer.await.map_err(|_| {
+                PoolError::Launch("acp: host closed during session/prompt".to_owned())
+            }),
+            Some(Err(error)) => Err(error),
+        };
+        let (outcome, signal, from_agent) = match answered {
+            Ok(Ok(result)) => {
+                let outcome = match result["stopReason"].as_str() {
+                    Some("cancelled") => TurnOutcome::Cancelled,
+                    Some("refusal") => TurnOutcome::Failed("agent refused the prompt".into()),
+                    Some(_) => TurnOutcome::Completed,
+                    None => TurnOutcome::Failed("session/prompt returned no stopReason".into()),
+                };
+                (outcome, None, true)
+            }
+            Ok(Err(failure)) => {
+                let (signal, from_agent) = match &failure {
+                    RpcFailure::Rejected(error) => (rpc_signal(error), true),
+                    RpcFailure::Lost(_) => (None, false),
+                };
+                let error = failure.into_pool("session/prompt");
+                (TurnOutcome::Failed(error.to_string()), signal, from_agent)
+            }
+            Err(error) => (TurnOutcome::Failed(error.to_string()), None, false),
+        };
+        let unsettled = session
+            .book
+            .lock()
+            .queue
+            .iter()
+            .any(|queued| queued.attempt == attempt);
+        if let (true, Some(signal), Some(observer)) = (unsettled, signal, &conn.observer) {
+            observer
+                .on_provider_error(&session.agent_id, &attempt, signal)
+                .await;
         }
-        let answered = conn
-            .request(
-                request_id("prompt", &attempt.intent_key),
-                "session/prompt",
-                json!({ "sessionId": session.external_session_id, "prompt": prompt }),
-                None,
-            )
-            .await;
-        let outcome = match answered {
-            Ok(result) => match result["stopReason"].as_str() {
-                Some("cancelled") => TurnOutcome::Cancelled,
-                Some("refusal") => TurnOutcome::Failed("agent refused the prompt".into()),
-                Some(_) => TurnOutcome::Completed,
-                None => TurnOutcome::Failed("session/prompt returned no stopReason".into()),
-            },
-            Err(error) => TurnOutcome::Failed(error.to_string()),
+        let settled_now = {
+            let _progress = session.progress.lock().await;
+            let evidence = match from_agent {
+                true => Evidence::Provider(outcome.clone()),
+                false => Evidence::Unproven,
+            };
+            finish(&session, &attempt, evidence)
         };
-        settle(&conn, &session, &attempt, outcome).await;
+        if settled_now {
+            announce(&conn, &session, &attempt, outcome).await;
+        }
     }
+}
+
+/// The provider evidence in an agent's JSON-RPC error, if it attributes the failure to the provider.
+fn rpc_signal(error: &Value) -> Option<ProviderSignal> {
+    let data = &error["data"];
+    let status = [
+        &data["httpStatus"],
+        &data["statusCode"],
+        &data["status"],
+        &data["code"],
+        &error["code"],
+    ]
+    .into_iter()
+    .find_map(|value| {
+        value
+            .as_u64()
+            .and_then(|status| u16::try_from(status).ok())
+            .filter(|status| (100..600).contains(status))
+    });
+    let tag = [
+        &data["status"],
+        &data["reason"],
+        &data["type"],
+        &data["errorType"],
+    ]
+    .into_iter()
+    .find_map(Value::as_str)
+    .unwrap_or_default();
+    let message = [&error["message"], &data["message"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let retry_after_ms = [&data["retryAfterMs"], &data["retry_after_ms"]]
+        .into_iter()
+        .find_map(Value::as_u64)
+        .or_else(|| {
+            let seconds = data["retryAfter"].as_f64()?;
+            (seconds.is_finite() && seconds >= 0.0).then(|| (seconds * 1000.0).round() as u64)
+        })
+        .or_else(|| wait_ms(&format!("in {}", data["retryDelay"].as_str()?)))
+        .or_else(|| wait_ms(&message));
+    provider_signal(
+        &Failure {
+            source: "acp",
+            status,
+            tag,
+            message: &message,
+            retry_after_ms,
+        },
+        chrono::Utc::now(),
+    )
+}
+
+/// What a provider's error said, read by each adapter from its own wire shape.
+pub(super) struct Failure<'a> {
+    pub source: &'static str,
+    pub status: Option<u16>,
+    /// The provider's own error type or status name, such as `RESOURCE_EXHAUSTED`.
+    pub tag: &'a str,
+    pub message: &'a str,
+    pub retry_after_ms: Option<u64>,
+}
+
+/// A wait shorter than this is a cooldown, never a quota window.
+const MACRO_MIN_WAIT_MS: u64 = 5 * 60_000;
+const FIVE_HOURS_MS: u64 = 5 * 3_600_000;
+
+/// The one classification of a provider failure into [`ProviderSignal`]; `None` when it is not provider evidence, such as a 400.
+pub(super) fn provider_signal(
+    failure: &Failure<'_>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<ProviderSignal> {
+    let text = format!("{} {}", failure.tag, failure.message).to_ascii_lowercase();
+    let mentions = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
+    let status = failure.status;
+    let server_status = status.filter(|status| (500..600).contains(status));
+    let reason = match (failure.tag, status) {
+        ("", Some(status)) => status.to_string(),
+        ("", None) => "error".to_owned(),
+        (tag, _) => tag.to_owned(),
+    };
+    let mut signal = ProviderSignal {
+        reason_code: format!("{}:{reason}", failure.source),
+        ..ProviderSignal::default()
+    };
+    if matches!(status, Some(401 | 403))
+        || mentions(&[
+            "unauthenticated",
+            "unauthorized",
+            "invalid api key",
+            "invalid_api_key",
+            "autherror",
+            "permission_denied",
+        ])
+    {
+        signal.http_status = Some(status.unwrap_or(401));
+        signal.credential_rejected = true;
+    } else if mentions(&[
+        "model_not_found",
+        "modelnotfound",
+        "model not found",
+        "unknown model",
+    ]) {
+        signal.http_status = status;
+        signal.unknown_model = true;
+    } else if status == Some(429)
+        || mentions(&[
+            "resource_exhausted",
+            "rate limit",
+            "rate_limit",
+            "ratelimit",
+            "too many requests",
+            "quota",
+            "usage limit",
+        ])
+    {
+        signal.http_status = Some(429);
+        signal.retry_after_ms = failure.retry_after_ms;
+        let quota = mentions(&["quota", "usage limit", "insufficient_quota"]);
+        match failure.retry_after_ms {
+            Some(wait) if quota && wait > MACRO_MIN_WAIT_MS => {
+                let wait_i64 = i64::try_from(wait).unwrap_or(i64::MAX);
+                signal.resets_at = now.checked_add_signed(chrono::Duration::milliseconds(wait_i64));
+                signal.quota_window = Some(match wait <= FIVE_HOURS_MS {
+                    true => QuotaWindowKind::FiveHour,
+                    false => QuotaWindowKind::Weekly,
+                });
+            }
+            _ => signal.quota_window = Some(QuotaWindowKind::Burst),
+        }
+    } else if server_status.is_some()
+        || mentions(&[
+            "overloaded",
+            "unavailable",
+            "internal server error",
+            "bad gateway",
+        ])
+    {
+        signal.http_status = Some(server_status.unwrap_or(503));
+    } else if status.is_none()
+        && mentions(&[
+            "econnrefused",
+            "econnreset",
+            "etimedout",
+            "enotfound",
+            "eai_again",
+            "fetch failed",
+            "socket hang up",
+            "connection refused",
+            "connection reset",
+            "network",
+            "timed out",
+        ])
+    {
+        signal.network_failure = true;
+    } else {
+        return None;
+    }
+    Some(signal)
+}
+
+/// The wait a message names after "in" or "after", such as "retry in 2 hours 5 minutes" or "after 1.5s", in milliseconds.
+pub(super) fn wait_ms(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    let mut words = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .map(|word| word.trim_end_matches('.'))
+        .filter(|word| !word.is_empty())
+        .skip_while(|word| !matches!(*word, "in" | "after"))
+        .skip(1)
+        .peekable();
+    let mut total: Option<f64> = None;
+    while let Some(word) = words.next() {
+        let digits = word
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .unwrap_or(word.len());
+        let Ok(count) = word[..digits].parse::<f64>() else {
+            continue;
+        };
+        let attached = digits < word.len();
+        let unit = match attached {
+            true => &word[digits..],
+            false => words.peek().copied().unwrap_or_default(),
+        };
+        let unit_ms = match unit {
+            "d" | "day" | "days" => 86_400_000.0,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000.0,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000.0,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000.0,
+            "ms" | "millisecond" | "milliseconds" => 1.0,
+            _ => continue,
+        };
+        if !attached {
+            words.next();
+        }
+        total = Some(total.unwrap_or(0.0) + count * unit_ms);
+    }
+    total.map(|ms| ms.round() as u64)
 }
 
 fn prompt_blocks(turn: &TurnRequest) -> Vec<Value> {
@@ -937,6 +1269,8 @@ impl AcpRuntime {
             agent_id: agent_id.to_owned(),
             external_session_id: external_session_id.to_owned(),
             book: Mutex::new(Book::default()),
+            progress: Arc::new(tokio::sync::Mutex::new(())),
+            settled: Notify::new(),
             prompts: tx,
         });
         sessions.insert(external_session_id.to_owned(), session.clone());
@@ -1175,8 +1509,8 @@ impl RuntimeAdapter for AcpRuntime {
         Box::pin(async move {
             let (_, session) = self.session_of(launch)?;
             let mut book = session.book.lock();
-            if let Some(accepted) = book.delivered.get(&turn.attempt.intent_key) {
-                return Ok(accepted.clone());
+            if let Some(delivered) = book.delivered.get(&turn.attempt.intent_key) {
+                return Ok(delivered.accepted.clone());
             }
             let accepted = TurnAccepted {
                 runtime_ack_id: format!(
@@ -1185,16 +1519,28 @@ impl RuntimeAdapter for AcpRuntime {
                     uuid::Uuid::now_v7()
                 ),
             };
+            let prompt_id = request_id("prompt", &turn.attempt.intent_key);
             session
                 .prompts
-                .send((turn.attempt.clone(), prompt_blocks(turn)))
+                .send(Prompt {
+                    attempt: turn.attempt.clone(),
+                    id: prompt_id.clone(),
+                    blocks: prompt_blocks(turn),
+                })
                 .map_err(|_| PoolError::Launch("acp: session pump stopped".into()))?;
             book.queue.push_back(Queued {
                 attempt: turn.attempt.clone(),
                 cancel_requested: false,
             });
-            book.delivered
-                .insert(turn.attempt.intent_key.clone(), accepted.clone());
+            book.delivered.insert(
+                turn.attempt.intent_key.clone(),
+                Delivered {
+                    attempt: turn.attempt.clone(),
+                    accepted: accepted.clone(),
+                    prompt_id,
+                    evidence: None,
+                },
+            );
             Ok(accepted)
         })
     }
@@ -1212,13 +1558,16 @@ impl RuntimeAdapter for AcpRuntime {
                 ));
             };
             match session.book.lock().delivered.get(intent_key) {
-                Some(accepted) => TurnReconcile::Accepted(accepted.clone()),
-                None => TurnReconcile::NotExecuted,
+                Some(delivered) => TurnReconcile::Accepted(delivered.accepted.clone()),
+                None => TurnReconcile::Unknown(format!(
+                    "acp session {} has no record of {intent_key}, and ACP cannot report which prompts an agent received",
+                    launch.external_session_id
+                )),
             }
         })
     }
 
-    /// A queued attempt settles `Cancelled` without running; the running one gets `session/cancel`.
+    /// A queued attempt settles `Cancelled` without running; the running one gets `session/cancel` and settles when its prompt answers.
     fn cancel_turn<'a>(
         &'a self,
         launch: &'a SessionLaunch,
@@ -1226,30 +1575,197 @@ impl RuntimeAdapter for AcpRuntime {
     ) -> Io<'a, Result<(), PoolError>> {
         Box::pin(async move {
             let (host, session) = self.session_of(launch)?;
-            let running = {
-                let mut book = session.book.lock();
-                let Some(queued) = book
-                    .queue
-                    .iter_mut()
-                    .find(|queued| queued.attempt == *attempt)
-                else {
-                    return Ok(());
-                };
-                queued.cancel_requested = true;
-                book.running.as_ref() == Some(attempt)
-            };
-            if running {
-                host.conn
-                    .send(&json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/cancel",
-                        "params": { "sessionId": session.external_session_id },
-                    }))
-                    .await?;
-            }
-            Ok(())
+            let deadline = Instant::now() + self.config().cancel_deadline;
+            request_cancel(&host, &session, attempt, deadline)
+                .await
+                .map(|_| ())
         })
     }
+
+    fn turn_identity<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Option<String>> {
+        Box::pin(async move {
+            let (_, session) = self.session_of(launch).ok()?;
+            let book = session.book.lock();
+            book.delivered
+                .get(&attempt.intent_key)
+                .filter(|delivered| delivered.attempt == *attempt)
+                .map(|delivered| delivered.prompt_id.clone())
+        })
+    }
+
+    /// ACP cannot be asked about a prompt, so only a prompt this daemon delivered is tracked; one from before a restart is refused.
+    fn resume_tracking<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: Option<&'a str>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let (_, session) = self.session_of(launch)?;
+            let Some(prompt_id) = provider_turn_id else {
+                return Err(PoolError::Unsupported(
+                    "resume_tracking without a provider turn id",
+                ));
+            };
+            match session.book.lock().delivered.get(&attempt.intent_key) {
+                Some(delivered)
+                    if delivered.attempt == *attempt && delivered.prompt_id == prompt_id =>
+                {
+                    Ok(())
+                }
+                Some(_) => Err(PoolError::BindingMismatch(format!(
+                    "acp: {} already tracks another prompt",
+                    attempt.intent_key
+                ))),
+                None => Err(PoolError::Unsupported(
+                    "acp cannot prove a prompt delivered before this daemon started",
+                )),
+            }
+        })
+    }
+
+    /// Cancels only a prompt this daemon delivered under `provider_turn_id`, and reports it done only once the agent's own answer to that prompt arrived within the deadline; transport loss and anything else is `Unknown`.
+    fn cancel_provider_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: &'a str,
+    ) -> Io<'a, CancelOutcome> {
+        Box::pin(async move {
+            let Ok((host, session)) = self.session_of(launch) else {
+                return CancelOutcome::Unknown;
+            };
+            let known = session
+                .book
+                .lock()
+                .delivered
+                .get(&attempt.intent_key)
+                .is_some_and(|delivered| {
+                    delivered.attempt == *attempt && delivered.prompt_id == provider_turn_id
+                });
+            if !known {
+                return CancelOutcome::Unknown;
+            }
+            let verdict = |evidence: Option<Evidence>| match evidence {
+                Some(Evidence::Provider(TurnOutcome::Cancelled)) => CancelOutcome::Cancelled,
+                Some(Evidence::Provider(_) | Evidence::NeverSent) => CancelOutcome::AlreadyTerminal,
+                Some(Evidence::Unproven) | None => CancelOutcome::Unknown,
+            };
+            let deadline = Instant::now() + self.config().cancel_deadline;
+            match request_cancel(&host, &session, attempt, deadline).await {
+                Ok(CancelStep::Dropped) => CancelOutcome::Cancelled,
+                Ok(CancelStep::Signalled) => {
+                    verdict(settled_evidence(&session, &attempt.intent_key, deadline).await)
+                }
+                Ok(CancelStep::Gone) => match recorded_evidence(&session, &attempt.intent_key) {
+                    Some(Evidence::Provider(_) | Evidence::NeverSent) => {
+                        CancelOutcome::AlreadyTerminal
+                    }
+                    Some(Evidence::Unproven) | None => CancelOutcome::Unknown,
+                },
+                Err(_) => CancelOutcome::Unknown,
+            }
+        })
+    }
+}
+
+/// What a cancel did to its attempt.
+enum CancelStep {
+    /// No longer queued: it already settled.
+    Gone,
+    /// Still waiting behind the running prompt, so it is settled here and never sent.
+    Dropped,
+    /// The running prompt, which now has a `session/cancel` in flight.
+    Signalled,
+}
+
+/// Flags `attempt` cancelled and, if it is the running prompt, writes `session/cancel`. The progression guard travels with the write, so no prompt can start or finish until the notification is on the wire, even if this call gives up at `deadline`.
+async fn request_cancel(
+    host: &AcpHost,
+    session: &AcpSession,
+    attempt: &TurnAttempt,
+    deadline: Instant,
+) -> Result<CancelStep, PoolError> {
+    let late = |what: &str| PoolError::Launch(format!("acp: {what} past the cancel deadline"));
+    let progress = tokio::time::timeout_at(deadline, Arc::clone(&session.progress).lock_owned())
+        .await
+        .map_err(|_| late("waiting for the session to progress"))?;
+    let step = {
+        let mut book = session.book.lock();
+        let Some(queued) = book
+            .queue
+            .iter_mut()
+            .find(|queued| queued.attempt == *attempt)
+        else {
+            return Ok(CancelStep::Gone);
+        };
+        queued.cancel_requested = true;
+        match book.running.as_ref() == Some(attempt) {
+            true => CancelStep::Signalled,
+            false => CancelStep::Dropped,
+        }
+    };
+    match step {
+        CancelStep::Signalled => {
+            // A write cut off midway would corrupt the stream, so it runs detached and only the wait is bounded.
+            let conn = host.conn.clone();
+            let notification = json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": { "sessionId": session.external_session_id },
+            });
+            let write = tokio::spawn(async move {
+                let _fence = progress;
+                conn.send(&notification).await
+            });
+            tokio::time::timeout_at(deadline, write)
+                .await
+                .map_err(|_| late("writing the cancel"))?
+                .map_err(|error| PoolError::Launch(format!("acp: cancel write: {error}")))??;
+        }
+        _ => {
+            let settled_now = finish(session, attempt, Evidence::NeverSent);
+            drop(progress);
+            if !settled_now {
+                return Ok(CancelStep::Gone);
+            }
+            announce(&host.conn, session, attempt, TurnOutcome::Cancelled).await;
+        }
+    }
+    Ok(step)
+}
+
+fn recorded_evidence(session: &AcpSession, intent_key: &str) -> Option<Evidence> {
+    session
+        .book
+        .lock()
+        .delivered
+        .get(intent_key)
+        .and_then(|delivered| delivered.evidence.clone())
+}
+
+/// How the attempt settled, or `None` if that takes longer than `deadline`.
+async fn settled_evidence(
+    session: &AcpSession,
+    intent_key: &str,
+    deadline: Instant,
+) -> Option<Evidence> {
+    let settled = async {
+        loop {
+            let notified = session.settled.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(evidence) = recorded_evidence(session, intent_key) {
+                return evidence;
+            }
+            notified.await;
+        }
+    };
+    tokio::time::timeout_at(deadline, settled).await.ok()
 }
 
 #[cfg(test)]
@@ -1285,6 +1801,110 @@ mod tests {
         let id = request_id("new", "bind:0190-abc:x");
         let parts: Vec<_> = id.splitn(3, ':').collect();
         assert_eq!((parts[0], parts[2]), ("new", "bind:0190-abc:x"));
+    }
+
+    #[test]
+    fn waits_are_read_after_in_or_after() {
+        let hour = 3_600_000;
+        assert_eq!(
+            wait_ms("Try again in 2 hours 5 minutes."),
+            Some(2 * hour + 300_000)
+        );
+        assert_eq!(wait_ms("Please retry in 1.5s."), Some(1_500));
+        assert_eq!(wait_ms("retry after 20s with 3 attempts"), Some(20_000));
+        assert_eq!(wait_ms("resets at 5:00 PM"), None);
+        assert_eq!(wait_ms("quota exceeded"), None);
+    }
+
+    #[test]
+    fn provider_failures_classify_through_the_shared_classifier() {
+        use akort_proto::v1::ErrorClass;
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let signal = |status, tag, message, retry_after_ms| {
+            provider_signal(
+                &Failure {
+                    source: "test",
+                    status,
+                    tag,
+                    message,
+                    retry_after_ms,
+                },
+                now,
+            )
+        };
+        let class = |signal: Option<ProviderSignal>| signal.map(|s| crate::harness::classify(&s));
+
+        let weekly = signal(Some(429), "", "usage limit reached", Some(3 * 86_400_000)).unwrap();
+        assert_eq!(
+            weekly.resets_at,
+            Some(now + chrono::Duration::days(3)),
+            "{weekly:?}"
+        );
+        assert_eq!(weekly.quota_window, Some(QuotaWindowKind::Weekly));
+        assert_eq!(
+            crate::harness::classify(&weekly),
+            ErrorClass::MacroQuotaExhausted
+        );
+        let cooldown = signal(None, "RESOURCE_EXHAUSTED", "quota", Some(20_000)).unwrap();
+        assert_eq!(cooldown.retry_after_ms, Some(20_000));
+        assert_eq!(
+            crate::harness::classify(&cooldown),
+            ErrorClass::MicroRateLimit
+        );
+        assert_eq!(
+            class(signal(Some(429), "", "slow down", None)),
+            Some(ErrorClass::MicroRateLimit)
+        );
+        assert_eq!(
+            class(signal(Some(401), "", "bad key", None)),
+            Some(ErrorClass::FatalConfig)
+        );
+        assert_eq!(
+            class(signal(None, "UNAUTHENTICATED", "", None)),
+            Some(ErrorClass::FatalConfig)
+        );
+        assert_eq!(
+            class(signal(Some(503), "", "", None)),
+            Some(ErrorClass::ProviderOutage)
+        );
+        assert_eq!(
+            class(signal(None, "", "model is overloaded", None)),
+            Some(ErrorClass::ProviderOutage)
+        );
+        assert_eq!(
+            class(signal(None, "", "connect ECONNREFUSED 1.2.3.4:443", None)),
+            Some(ErrorClass::TransientNetwork)
+        );
+        assert_eq!(
+            class(signal(None, "", "model_not_found", None)),
+            Some(ErrorClass::FatalConfig)
+        );
+        assert_eq!(signal(Some(400), "", "malformed request", None), None);
+        assert_eq!(
+            signal(Some(500), "", "", None).unwrap().reason_code,
+            "test:500"
+        );
+    }
+
+    #[test]
+    fn rpc_errors_expose_status_tag_and_retry_hints() {
+        let signal = rpc_signal(&json!({
+            "code": -32000,
+            "message": "quota exhausted, retry in 20s",
+            "data": { "status": "RESOURCE_EXHAUSTED", "httpStatus": 429 },
+        }))
+        .unwrap();
+        assert_eq!(signal.http_status, Some(429));
+        assert_eq!(signal.retry_after_ms, Some(20_000));
+        assert_eq!(signal.reason_code, "acp:RESOURCE_EXHAUSTED");
+        let delayed = rpc_signal(&json!({
+            "code": 429,
+            "message": "rate limited",
+            "data": { "retryDelay": "34s" },
+        }))
+        .unwrap();
+        assert_eq!(delayed.retry_after_ms, Some(34_000));
+        assert!(rpc_signal(&json!({ "code": -32602, "message": "invalid params" })).is_none());
     }
 
     #[tokio::test]
