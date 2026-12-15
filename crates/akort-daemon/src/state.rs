@@ -274,6 +274,34 @@ pub struct Attestation {
     pub claim_generation: u64,
     #[serde(default)]
     pub artifact_ref: Option<String>,
+    /// Whole-attempt diffstat written with the settlement; `lane_inspect` reads it.
+    #[serde(default)]
+    pub diffstat: Option<DiffCounts>,
+    /// The first 20 non-passing manifest entries of the settled attempt.
+    #[serde(default)]
+    pub failed_entries: Vec<FailedEntry>,
+    #[serde(default)]
+    pub failed_entries_total: u64,
+}
+
+/// Serde mirror of `v1::VerificationEntry` (prost types carry no serde derives).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedEntry {
+    pub path: String,
+    pub change_kind: String,
+    pub old_mode: String,
+    pub new_mode: String,
+    /// `v1::VerificationEntryStatus` as i32.
+    pub status: i32,
+    pub reason: Option<String>,
+}
+
+/// Verify diffstat over one attempt's `base..head` range.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffCounts {
+    pub files: u64,
+    pub added: u64,
+    pub removed: u64,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -432,23 +432,26 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
     )
     .await;
 
-    let verify = daemon
-        .submit(
-            &owner(),
-            v1::PlanVerifyLaneRequest {
-                meta: meta(node("stage-a"), 0),
-                head_sha: "abc1234".into(),
-                baseline_ref: Some(v1::Ref {
-                    kind: "baselines".into(),
-                    id: "main".into(),
-                    ..Default::default()
-                }),
-            },
-        )
-        .await
-        .expect("verify lane");
-    assert_accepted(&verify);
-    let attempt_id = verify.result.as_ref().expect("attestation ref").id.clone();
+    let verify_stage_a = || async {
+        let verify = daemon
+            .submit(
+                &owner(),
+                v1::PlanVerifyLaneRequest {
+                    meta: meta(node("stage-a"), 0),
+                    head_sha: "abc1234abc1234abc1234abc1234abc1234abc12".into(),
+                    baseline_ref: Some(v1::Ref {
+                        kind: "baselines".into(),
+                        id: "0123456789abcdef0123456789abcdef01234567".into(),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("verify lane");
+        assert_accepted(&verify);
+        verify.result.as_ref().expect("attestation ref").id.clone()
+    };
+    let attempt_id = verify_stage_a().await;
 
     let pending_blocked = daemon
         .submit(
@@ -484,6 +487,12 @@ async fn compact_plan_supports_staged_selection_blocks_pending_verify_and_guards
 
     daemon
         .record_verification("stage-a", &attempt_id, true)
+        .await
+        .expect_err("a settled attempt never settles again");
+    let retry_attempt_id = verify_stage_a().await;
+    assert_ne!(retry_attempt_id, attempt_id, "a retry is a new attempt");
+    daemon
+        .record_verification("stage-a", &retry_attempt_id, true)
         .await
         .expect("record passed verify");
 
