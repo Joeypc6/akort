@@ -134,7 +134,14 @@ impl LeadDelegationNudge {
 
 /// `lead_direct_work` sink; migration 0007's `guardrail_events.kind` CHECK does not admit that kind yet.
 pub trait DirectWorkTelemetry: Send + Sync {
-    fn lead_direct_work(&self, nudge: &LeadDelegationNudge);
+    fn lead_direct_work(&self, nudge: &LeadDelegationNudge, counts: DirectWorkCounts);
+}
+
+/// The lead's direct-work totals at the moment a nudge threshold was crossed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirectWorkCounts {
+    pub edited_files: u64,
+    pub changed_loc: u64,
 }
 
 #[derive(Debug, Default)]
@@ -358,7 +365,11 @@ impl AdvisoryTracker {
                 threshold,
             };
             if let Some(sink) = self.telemetry.get() {
-                sink.lead_direct_work(&nudge);
+                let counts = DirectWorkCounts {
+                    edited_files: counters.edited_files.len() as u64,
+                    changed_loc: counters.changed_loc,
+                };
+                sink.lead_direct_work(&nudge, counts);
             }
             counters.pending_nudges.push_back(nudge.clone());
             first.get_or_insert(nudge);
@@ -519,11 +530,18 @@ mod tests {
     use super::*;
 
     #[derive(Default)]
-    struct RecordingSink(Mutex<Vec<DirectWorkThreshold>>);
+    struct RecordingSink(Mutex<Vec<(DirectWorkThreshold, DirectWorkCounts)>>);
 
     impl DirectWorkTelemetry for RecordingSink {
-        fn lead_direct_work(&self, nudge: &LeadDelegationNudge) {
-            self.0.lock().push(nudge.threshold);
+        fn lead_direct_work(&self, nudge: &LeadDelegationNudge, counts: DirectWorkCounts) {
+            self.0.lock().push((nudge.threshold, counts));
+        }
+    }
+
+    fn counts(edited_files: u64, changed_loc: u64) -> DirectWorkCounts {
+        DirectWorkCounts {
+            edited_files,
+            changed_loc,
         }
     }
 
@@ -564,7 +582,10 @@ mod tests {
         for path in ["a.rs", "b.rs", "c.rs"] {
             tracker.record_file_edit("lead", CanonicalRole::Lead, path, 1);
         }
-        assert_eq!(*sink.0.lock(), [DirectWorkThreshold::FileEdits]);
+        assert_eq!(
+            *sink.0.lock(),
+            [(DirectWorkThreshold::FileEdits, counts(3, 3))]
+        );
     }
 
     #[test]
@@ -738,10 +759,10 @@ mod tests {
         assert_eq!(
             *sink.0.lock(),
             [
-                DirectWorkThreshold::FileEdits,
-                DirectWorkThreshold::ChangedLoc,
-                DirectWorkThreshold::CommandOutput,
-                DirectWorkThreshold::CommandDuration
+                (DirectWorkThreshold::FileEdits, counts(3, 20)),
+                (DirectWorkThreshold::ChangedLoc, counts(4, 55)),
+                (DirectWorkThreshold::CommandOutput, counts(5, 555)),
+                (DirectWorkThreshold::CommandDuration, counts(5, 555))
             ]
         );
         let queued: Vec<_> = std::iter::from_fn(|| tracker.take_nudge("lead"))

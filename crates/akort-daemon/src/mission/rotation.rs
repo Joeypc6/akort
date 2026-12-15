@@ -15,10 +15,10 @@ use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status, not_found};
-use crate::mcp::advisories::{ADVISORY_MARKER_PREFIX, LeadDelegationNudge};
+use crate::mcp::advisories::{ADVISORY_MARKER_PREFIX, DirectWorkCounts, LeadDelegationNudge};
 use crate::mission::restart_in_tx;
 use crate::plan_engine::review_gates::{context_window_for, family_of};
-use crate::state::{DaemonState, RotationIntent, RotationState};
+use crate::state::{AgentMeta, DaemonState, RotationIntent, RotationState};
 use crate::storage::Tx;
 use akort_proto::v1::IssueCode;
 
@@ -175,9 +175,13 @@ impl SinkInner {
         result
     }
 
-    async fn record_direct_work(&self, nudge: LeadDelegationNudge) -> Result<(), Status> {
+    async fn record_direct_work(
+        &self,
+        nudge: LeadDelegationNudge,
+        counts: DirectWorkCounts,
+    ) -> Result<(), Status> {
         self.daemon
-            .host(move |tx| record_direct_work_in_tx(tx, &nudge))
+            .host(move |tx| record_direct_work_in_tx(tx, &nudge, counts))
             .await
             .and_then(|r| r.map_err(issue_status))
     }
@@ -216,11 +220,11 @@ impl ContextSink for RotationSink {
 }
 
 impl DirectWorkSink for RotationSink {
-    fn lead_direct_work(&self, nudge: &LeadDelegationNudge) {
+    fn lead_direct_work(&self, nudge: &LeadDelegationNudge, counts: DirectWorkCounts) {
         let inner = Arc::clone(&self.inner);
         let nudge = nudge.clone();
         spawn_write("lead_direct_work", async move {
-            inner.record_direct_work(nudge).await
+            inner.record_direct_work(nudge, counts).await
         });
     }
 }
@@ -248,7 +252,7 @@ pub fn observe_in_tx(
         meta.last_context_tokens = tokens;
     }
     let mut outcome = ObserveOutcome::default();
-    if !rotates(role) {
+    if !rotates(role) || awaiting_post_rotation_turn(&meta) {
         return Ok(outcome);
     }
     let cap = hard_cap(tx.state(), agent_id);
@@ -266,6 +270,13 @@ pub fn observe_in_tx(
         outcome.recorded = Some(record_rotation_intent(tx, agent_id, tokens)?);
     }
     Ok(outcome)
+}
+
+/// Samples carry no generation, so after a rotation only a turn past the restart turn proves a fresh session.
+fn awaiting_post_rotation_turn(meta: &AgentMeta) -> bool {
+    meta.rotation.as_ref().is_some_and(|r| {
+        r.state == RotationState::Applied && meta.turn_generation <= r.turn_generation
+    })
 }
 
 /// Writes the one-shot normal-stream advisory for `rotation_gen` into the agent's own thread.
@@ -516,13 +527,12 @@ pub fn apply_rotation_in_tx(
             label: format!("{SEED_LABEL_PREFIX}{rotation_gen}"),
         })),
     });
-    if let Some(rotation) = tx
-        .internal()
-        .agents
-        .get_mut(agent_id)
-        .and_then(|meta| meta.rotation.as_mut())
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id)
+        && let Some(rotation) = meta.rotation.as_mut()
     {
         rotation.state = RotationState::Applied;
+        // Once Applied the fence is spent; it now records the restart turn for the stale-sample guard.
+        rotation.turn_generation = meta.turn_generation;
     }
     Ok(true)
 }
@@ -533,7 +543,11 @@ fn sql_failed(err: rusqlite::Error) -> Rejection {
 }
 
 /// Upserts one `lead_direct_work_counters` crossing.
-fn record_direct_work_in_tx(tx: &mut Tx, nudge: &LeadDelegationNudge) -> Result<(), Rejection> {
+fn record_direct_work_in_tx(
+    tx: &mut Tx,
+    nudge: &LeadDelegationNudge,
+    counts: DirectWorkCounts,
+) -> Result<(), Rejection> {
     let Some(mission_id) = tx
         .internal_ref()
         .agents
@@ -542,14 +556,21 @@ fn record_direct_work_in_tx(tx: &mut Tx, nudge: &LeadDelegationNudge) -> Result<
     else {
         return Ok(());
     };
-    // edited_files/changed_loc stay 0: LeadDelegationNudge does not carry the tracker counts yet.
     tx.sql
         .execute(
-            "INSERT INTO lead_direct_work_counters (agent_id, mission_id, threshold, crossings, last_crossed_at)
-             VALUES (?1, ?2, ?3, 1, ?4)
+            "INSERT INTO lead_direct_work_counters (agent_id, mission_id, threshold, crossings, edited_files, changed_loc, last_crossed_at)
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
              ON CONFLICT (agent_id, threshold) DO UPDATE SET
-               crossings = crossings + 1, mission_id = excluded.mission_id, last_crossed_at = excluded.last_crossed_at",
-            params![nudge.agent_id, mission_id, nudge.threshold.as_str(), tx.now.to_rfc3339()],
+               crossings = crossings + 1, mission_id = excluded.mission_id, edited_files = excluded.edited_files,
+               changed_loc = excluded.changed_loc, last_crossed_at = excluded.last_crossed_at",
+            params![
+                nudge.agent_id,
+                mission_id,
+                nudge.threshold.as_str(),
+                i64::try_from(counts.edited_files).unwrap_or(i64::MAX),
+                i64::try_from(counts.changed_loc).unwrap_or(i64::MAX),
+                tx.now.to_rfc3339()
+            ],
         )
         .map_err(sql_failed)?;
     Ok(())
@@ -777,35 +798,40 @@ mod tests {
         assert!(sink.inner.plan_write(LEAD, CanonicalRole::Lead, 120_000));
         sink.inner.persist_latest(LEAD.into()).await.unwrap();
         assert_eq!(meta(&daemon).last_context_tokens, 120_000);
-        sink.inner
-            .record_direct_work(LeadDelegationNudge {
-                agent_id: LEAD.into(),
-                threshold: DirectWorkThreshold::FileEdits,
-            })
-            .await
-            .unwrap();
-        sink.inner
-            .record_direct_work(LeadDelegationNudge {
-                agent_id: LEAD.into(),
-                threshold: DirectWorkThreshold::FileEdits,
-            })
-            .await
-            .unwrap();
-        let (crossings, mission): (i64, String) = daemon
+        for (edited_files, changed_loc) in [(3, 12), (5, 90)] {
+            sink.inner
+                .record_direct_work(
+                    LeadDelegationNudge {
+                        agent_id: LEAD.into(),
+                        threshold: DirectWorkThreshold::FileEdits,
+                    },
+                    DirectWorkCounts {
+                        edited_files,
+                        changed_loc,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let row: (i64, String, i64, i64) = daemon
             .host(|tx| {
                 Ok(tx
                     .sql
                     .query_row(
-                        "SELECT crossings, mission_id FROM lead_direct_work_counters WHERE agent_id = ?1 AND threshold = 'file_edits'",
+                        "SELECT crossings, mission_id, edited_files, changed_loc FROM lead_direct_work_counters WHERE agent_id = ?1 AND threshold = 'file_edits'",
                         params![LEAD],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .unwrap())
             })
             .await
             .unwrap()
             .unwrap();
-        assert_eq!((crossings, mission.as_str()), (2, MISSION));
+        assert_eq!(
+            row,
+            (2, MISSION.to_owned(), 5, 90),
+            "latest totals overwrite"
+        );
         daemon.shutdown();
     }
 
@@ -1047,13 +1073,46 @@ mod tests {
         );
         assert_eq!(after.1, before.1, "children untouched");
         assert_eq!(after.2, before.2, "file locks untouched");
+        daemon.shutdown();
+    }
 
-        let next = observe(&daemon, CanonicalRole::Lead, 170_000).await;
+    #[tokio::test]
+    async fn late_samples_after_apply_wait_for_the_next_turn() {
+        let (_dir, daemon) = setup("ship").await;
+        observe(&daemon, CanonicalRole::Lead, 170_000).await;
+        observe(&daemon, CanonicalRole::Lead, 191_000)
+            .await
+            .recorded
+            .unwrap();
+        edit_meta(&daemon, |m| m.turn_settled = true).await;
+        daemon.apply_rotation(LEAD, 1).await.unwrap();
+
+        let late = observe(&daemon, CanonicalRole::Lead, 200_000).await;
         assert_eq!(
-            next.advised_gen,
+            late,
+            ObserveOutcome::default(),
+            "replaced session's late sample"
+        );
+        assert_eq!(
+            meta(&daemon).last_context_tokens,
+            200_000,
+            "tokens still persist"
+        );
+        assert_eq!(
+            meta(&daemon).rotation.unwrap().state,
+            RotationState::Applied
+        );
+        assert_eq!(advisories(&daemon), 1);
+
+        edit_meta(&daemon, |m| m.turn_generation += 1).await;
+        let fresh = observe(&daemon, CanonicalRole::Lead, 195_000).await;
+        assert_eq!(
+            fresh.advised_gen,
             Some(2),
             "the advisory re-arms for the next rotation_gen"
         );
+        let intent = fresh.recorded.unwrap();
+        assert_eq!((intent.rotation_gen, intent.turn_generation), (2, 3));
         assert_eq!(advisories(&daemon), 2);
         daemon.shutdown();
     }
