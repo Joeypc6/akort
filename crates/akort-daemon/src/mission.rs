@@ -1731,12 +1731,13 @@ fn claim_intent(
             tx,
             intent.settlement(),
             issue(IssueCode::StaleTurn).into_issue(),
+            waves::SendRetired::Superseded,
         )?;
         return Ok(IntentClaim::Stale);
     }
     if !waves::attach_inbox(tx, &mut intent)? {
         finish_claim(tx, intent_key, next_gen, "done")?;
-        waves::on_send_retired(tx, intent_key, waves::SendRetired::NotDelivered)?;
+        waves::on_send_retired(tx, intent_key, waves::SendRetired::Superseded)?;
         return Ok(IntentClaim::Gone);
     }
     intent.dispatch.authorization = Some(auth.clone());
@@ -1918,7 +1919,7 @@ fn fail_dispatched(
         }),
         ..issue(IssueCode::ProviderFailure).into_issue()
     };
-    fail_claim(tx, s, failure)
+    fail_claim(tx, s, failure, waves::SendRetired::NotDelivered)
 }
 
 /// Marks a claim done without running it: restores a promoted item's rank and fails the receipt with `failure`.
@@ -1926,11 +1927,12 @@ fn fail_claim(
     tx: &mut Tx,
     s: ClaimSettlement,
     failure: v1::Issue,
+    retired: waves::SendRetired,
 ) -> Result<bool, crate::error::Rejection> {
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
         return Ok(false);
     }
-    waves::on_send_retired(tx, &s.intent_key, waves::SendRetired::NotDelivered)?;
+    waves::on_send_retired(tx, &s.intent_key, retired)?;
     if let Some(qid) = s.promoted_item_id
         && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
         && q.claim_id.as_deref() == Some(s.command_id.as_str())
@@ -2074,7 +2076,7 @@ fn close_send(
     tx.internal().uncertain_outbox_intents.remove(intent_key);
     let retired = match claimed {
         true => waves::SendRetired::Uncertain,
-        false => waves::SendRetired::NotDelivered,
+        false => waves::SendRetired::Superseded,
     };
     waves::on_send_retired(tx, intent_key, retired)?;
     let s = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?.settlement();

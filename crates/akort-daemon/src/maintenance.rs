@@ -23,6 +23,7 @@ pub async fn run_maintenance(
     crate::plan_engine::verify::sweep_orphans(daemon, verify, now).await?;
     crate::docs::reconcile(daemon).await?;
     crate::mission::watchers::recover_stranded(daemon, now).await?;
+    crate::mission::waves::retry_parked_inboxes(daemon, now).await?;
     crate::mission::watchers::run_due(daemon, now).await
 }
 

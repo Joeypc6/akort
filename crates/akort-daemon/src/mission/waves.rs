@@ -391,15 +391,24 @@ fn sql_err(_: rusqlite::Error) -> Rejection {
 pub(crate) enum SendRetired {
     /// Its turn started, so the runtime has the attached entries.
     Started,
-    /// The runtime may have run it; attached entries count as delivered (at most once).
+    /// The runtime may or may not have it: entries stay queued and are redelivered (at least once).
     Uncertain,
-    /// Proven never executed; attached entries stay queued.
+    /// Proven never executed: entries stay parked until a real trigger or the backed-off maintenance retry.
     NotDelivered,
+    /// Retired before dispatch because its fence moved or it had nothing to carry: re-minted at once.
+    Superseded,
 }
 
-/// The one continuation carrier a given inbox generation may ever use.
-fn continuation_key(agent_id: &str, generation: u64) -> String {
-    format!("system_continuation:{agent_id}:{generation}")
+const RETRY_BASE_MS: i64 = 30_000;
+const RETRY_CAP_MS: i64 = 10 * 60 * 1000;
+
+/// Stable across retries of one inbox generation, so a runtime that already saw it can dedupe.
+fn delivery_key(agent_id: &str, generation: u64) -> String {
+    format!("system_inbox:{agent_id}:{generation}")
+}
+
+fn continuation_prefix(agent_id: &str, generation: u64) -> String {
+    format!("system_continuation:{agent_id}:{generation}:")
 }
 
 /// Pushes a system wake into the agent's durable inbox; it is appended to the input of the agent's next turn.
@@ -415,12 +424,7 @@ pub fn enqueue_system_wake(
         .get::<v1::Agent>(agent_id)
         .cloned()
         .ok_or_else(not_found)?;
-    let queued = tx
-        .internal_ref()
-        .agents
-        .get(agent_id)
-        .is_some_and(|meta| meta.system_inbox.iter().any(|wake| wake.key == key));
-    if queued {
+    if inbox_holds(tx, agent_id, key) {
         return Ok(());
     }
     let ordinal = tx
@@ -455,11 +459,12 @@ pub fn enqueue_system_wake(
         .push(SystemWake {
             key: key.to_owned(),
             text,
+            transcript_id: id,
         });
     schedule_continuation(tx, agent_id)
 }
 
-/// Whether `key` is still waiting in the agent's inbox (not yet delivered or dropped as uncertain).
+/// Whether `key` is still waiting in the agent's inbox.
 pub(crate) fn inbox_holds(tx: &Tx, agent_id: &str, key: &str) -> bool {
     tx.internal_ref()
         .agents
@@ -467,7 +472,24 @@ pub(crate) fn inbox_holds(tx: &Tx, agent_id: &str, key: &str) -> bool {
         .is_some_and(|meta| meta.system_inbox.iter().any(|wake| wake.key == key))
 }
 
-/// Mints the generation's continuation when the inbox is non-empty, deliverable and no Send could carry it.
+/// Drops a queued wake that no longer applies; an in-flight carrier keeps the text it already holds.
+pub(crate) fn withdraw_system_wake(tx: &mut Tx, agent_id: &str, key: &str) {
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return;
+    };
+    let Some(index) = meta.system_inbox.iter().position(|wake| wake.key == key) else {
+        return;
+    };
+    meta.system_inbox.remove(index);
+    if let Some(claim) = meta.inbox_claim.as_mut()
+        && index < claim.count
+    {
+        claim.count -= 1;
+    }
+}
+
+/// Mints one continuation when the inbox is non-empty, deliverable and no Send could carry it.
+/// Each attempt gets its own intent key; all attempts of a generation share its delivery key.
 fn schedule_continuation(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     let Some(meta) = tx.internal_ref().agents.get(agent_id).cloned() else {
         return Ok(());
@@ -478,16 +500,17 @@ fn schedule_continuation(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     if !wake_deliverable(tx, agent_id) || super::unsettled_send(tx, agent_id)? {
         return Ok(());
     }
-    let key = continuation_key(agent_id, meta.inbox_generation);
-    let minted: bool = tx
+    let prefix = continuation_prefix(agent_id, meta.inbox_generation);
+    let (attempts, live): (i64, i64) = tx
         .sql
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1)",
-            [&key],
-            |row| row.get::<_, i64>(0).map(|v| v != 0),
+            "SELECT COUNT(*), COALESCE(SUM(state != 'done'), 0) FROM outbox
+             WHERE substr(intent_key, 1, length(?1)) = ?1",
+            [&prefix],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(sql_err)?;
-    if minted {
+    if live > 0 {
         return Ok(());
     }
     let agent = tx
@@ -498,10 +521,10 @@ fn schedule_continuation(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     let payload = AgentOutboxPayload::Send {
         agent_id: agent_id.to_owned(),
         thread_id: agent.thread_id,
-        turn_id: format!("turn-{agent_id}-inbox-{}", meta.inbox_generation),
+        turn_id: format!("turn-{agent_id}-inbox-{}-{attempts}", meta.inbox_generation),
         turn_generation,
         payload_text: String::new(),
-        command_id: key.clone(),
+        command_id: delivery_key(agent_id, meta.inbox_generation),
         actor: String::new(),
         device_id: String::new(),
         target_bytes: Vec::new(),
@@ -509,13 +532,50 @@ fn schedule_continuation(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         revision: turn_generation,
     };
     let bytes = encode_intent(tx, agent_id, &payload)?;
-    tx.enqueue(key, OUTBOX_KIND_SEND, ("agents", agent_id), bytes);
+    tx.enqueue(
+        format!("{prefix}{attempts}"),
+        OUTBOX_KIND_SEND,
+        ("agents", agent_id),
+        bytes,
+    );
     Ok(())
+}
+
+/// Maintenance: retries parked inboxes whose not-executed backoff has elapsed.
+pub async fn retry_parked_inboxes(
+    daemon: &crate::daemon::AkortDaemon,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), tonic::Status> {
+    let now_ms = now.timestamp_millis();
+    let due: Vec<String> = daemon.read(|s| {
+        s.internal
+            .agents
+            .iter()
+            .filter(|(_, meta)| {
+                !meta.system_inbox.is_empty()
+                    && meta.inbox_claim.is_none()
+                    && meta.inbox_retry_at_ms.is_none_or(|at| at <= now_ms)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    });
+    if due.is_empty() {
+        return Ok(());
+    }
+    daemon
+        .host(move |tx| {
+            for agent_id in &due {
+                schedule_continuation(tx, agent_id)?;
+            }
+            Ok(())
+        })
+        .await?
+        .map_err(crate::error::issue_status)
 }
 
 const ENVELOPE_INBOX_BASE: &str = "inbox_base";
 
-/// Claim-tx hook for a Send: appends the inbox to its input and records the claim.
+/// Claim-tx hook for a Send: appends the inbox (under its delivery key) to its input and records the claim.
 /// Returns false for a continuation with nothing left to say, which the caller retires unsent.
 pub(super) fn attach_inbox(
     tx: &mut Tx,
@@ -551,7 +611,10 @@ pub(super) fn attach_inbox(
         Some(claim) if claim.intent_key != intent_key => &[],
         _ => &meta.system_inbox,
     };
+    let header = (!entries.is_empty())
+        .then(|| format!("[{}]", delivery_key(&agent_id, meta.inbox_generation)));
     let full = std::iter::once(base.as_str())
+        .chain(header.as_deref())
         .chain(entries.iter().map(|wake| wake.text.as_str()))
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -589,13 +652,9 @@ pub(crate) fn release_inbox_claim(tx: &mut Tx, intent_key: &str) -> Result<(), R
     let Some(agent_id) = send_target(tx, intent_key)? else {
         return Ok(());
     };
-    if let Some(meta) = tx.internal().agents.get_mut(&agent_id)
-        && meta
-            .inbox_claim
-            .as_ref()
-            .is_some_and(|claim| claim.intent_key == intent_key)
-    {
-        meta.inbox_claim = None;
+    if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
+        meta.inbox_claim
+            .take_if(|claim| claim.intent_key == intent_key);
     }
     Ok(())
 }
@@ -611,7 +670,8 @@ fn send_target(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> {
         .map_err(sql_err)
 }
 
-/// Settles a retired Send against the inbox, then schedules the next continuation if entries remain.
+/// Settles a retired Send against the inbox. Only a started turn drains; it stamps each drained notice
+/// with that turn. Uncertain redelivers; not-executed parks with backoff and never re-enqueues here.
 pub(crate) fn on_send_retired(
     tx: &mut Tx,
     intent_key: &str,
@@ -620,24 +680,55 @@ pub(crate) fn on_send_retired(
     let Some(agent_id) = send_target(tx, intent_key)? else {
         return Ok(());
     };
-    {
+    let now_ms = tx.now.timestamp_millis();
+    let drained = {
         let Some(meta) = tx.internal().agents.get_mut(&agent_id) else {
             return Ok(());
         };
-        let current = continuation_key(&agent_id, meta.inbox_generation) == intent_key;
         let held = meta
             .inbox_claim
             .take_if(|claim| claim.intent_key == intent_key);
-        let delivered = matches!(outcome, SendRetired::Started | SendRetired::Uncertain);
-        if let Some(claim) = &held
-            && delivered
-        {
-            let count = claim.count.min(meta.system_inbox.len());
-            meta.system_inbox.drain(..count);
+        match outcome {
+            SendRetired::Started => {
+                meta.inbox_failures = 0;
+                meta.inbox_retry_at_ms = None;
+                held.map(|claim| {
+                    meta.inbox_generation += 1;
+                    let count = claim.count.min(meta.system_inbox.len());
+                    let turn_id = meta.turn_id.clone();
+                    let ids: Vec<String> = meta
+                        .system_inbox
+                        .drain(..count)
+                        .map(|wake| wake.transcript_id)
+                        .collect();
+                    (turn_id, ids)
+                })
+            }
+            SendRetired::Uncertain | SendRetired::Superseded => None,
+            SendRetired::NotDelivered => {
+                if !meta.system_inbox.is_empty() && meta.inbox_claim.is_none() {
+                    meta.inbox_failures = meta.inbox_failures.saturating_add(1);
+                    let shift = meta.inbox_failures.saturating_sub(1).min(16);
+                    let delay = (RETRY_BASE_MS << shift).min(RETRY_CAP_MS);
+                    meta.inbox_retry_at_ms = Some(now_ms + delay);
+                }
+                None
+            }
         }
-        if current || (held.is_some() && delivered) {
-            meta.inbox_generation += 1;
+    };
+    if let Some((turn_id, ids)) = drained {
+        for id in ids {
+            if let Some(mut item) = tx.get::<v1::TranscriptItem>(&id).cloned() {
+                item.turn_id = turn_id.clone();
+                bump(&mut item.r#ref);
+                tx.put(item);
+            }
         }
     }
-    schedule_continuation(tx, &agent_id)
+    match outcome {
+        SendRetired::NotDelivered => Ok(()),
+        SendRetired::Started | SendRetired::Uncertain | SendRetired::Superseded => {
+            schedule_continuation(tx, &agent_id)
+        }
+    }
 }

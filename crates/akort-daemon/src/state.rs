@@ -192,6 +192,12 @@ pub struct AgentMeta {
     /// The claimed Send currently carrying the first `count` inbox entries.
     #[serde(default)]
     pub inbox_claim: Option<InboxClaim>,
+    /// Consecutive carriers proven not executed; drives the maintenance retry backoff.
+    #[serde(default)]
+    pub inbox_failures: u32,
+    /// Earliest maintenance retry after a not-executed carrier.
+    #[serde(default)]
+    pub inbox_retry_at_ms: Option<i64>,
 }
 
 /// One queued system wake; `key` makes pushes idempotent.
@@ -199,6 +205,9 @@ pub struct AgentMeta {
 pub struct SystemWake {
     pub key: String,
     pub text: String,
+    /// The transcript notice stamped with the turn that drains it.
+    #[serde(default)]
+    pub transcript_id: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -272,6 +281,8 @@ impl Default for AgentMeta {
             system_inbox: Vec::new(),
             inbox_generation: 0,
             inbox_claim: None,
+            inbox_failures: 0,
+            inbox_retry_at_ms: None,
         }
     }
 }

@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 use tonic::Status;
 
-use super::waves::{enqueue_system_wake, inbox_holds};
+use super::waves::{enqueue_system_wake, inbox_holds, withdraw_system_wake};
 use super::{bump, mission_of_agent};
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
@@ -371,18 +371,24 @@ fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
     };
     let now_ms = now.timestamp_millis();
     for (run_id, watcher_id, generation, state, started_at, outcome) in rows {
+        let key = claim_wake_key(&run_id, outcome.as_deref());
+        let root = tx
+            .get::<v1::Watcher>(&watcher_id)
+            .map(|w| w.root_id.clone())
+            .or_else(|| {
+                tx.internal_ref()
+                    .removed_watcher_targets
+                    .get(&watcher_id)
+                    .map(|t| t.root_id.clone())
+            })
+            .unwrap_or_default();
         if state == "woken" {
             let started_ms =
                 DateTime::parse_from_rfc3339(&started_at).map_or(0, |t| t.timestamp_millis());
             if now_ms - started_ms < WATCHER_TIMEOUT_MS {
                 continue;
             }
-            let key = claim_wake_key(&run_id, outcome.as_deref());
-            let root = tx
-                .get::<v1::Watcher>(&watcher_id)
-                .map(|w| w.root_id.clone())
-                .unwrap_or_default();
-            // The wake left the inbox: delivered with a turn, or dropped as an uncertain dispatch.
+            // The wake left the inbox with a started turn.
             let effect_over = !inbox_holds(tx, &root, &key);
             let agent_gone = tx.get::<v1::Agent>(&root).is_none_or(|agent| {
                 matches!(
@@ -394,6 +400,7 @@ fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
                 continue;
             }
         }
+        withdraw_system_wake(tx, &root, &key);
         tx.sql
             .execute(
                 "UPDATE watcher_runs SET state = 'expired', outcome = 'expired', finished_at = ?2

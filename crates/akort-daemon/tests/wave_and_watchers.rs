@@ -159,6 +159,16 @@ fn continuations(daemon: &AkortDaemon, agent: &str, state: &str) -> Vec<String> 
 struct Recorder {
     texts: std::sync::Mutex<Vec<String>>,
     stop_during_dispatch: std::sync::Mutex<Option<(Arc<AkortDaemon>, String)>>,
+    /// Dispatches that fail before the runtime receives anything.
+    fail_unreceived: std::sync::Mutex<Option<FailMode>>,
+}
+
+#[derive(Clone, Copy)]
+enum FailMode {
+    /// Once: the claim survives (as a crash before receipt would leave it) and reconcile is uncertain.
+    TransientOnce,
+    /// Always: no turn-delivery path, as `runner.rs` reports today.
+    NotExecuted,
 }
 
 impl Recorder {
@@ -183,6 +193,27 @@ impl akort_daemon::AgentRunner for Recorder {
     ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
     {
         Box::pin(async move {
+            let mode = {
+                let mut slot = self.fail_unreceived.lock().expect("mode");
+                let mode = *slot;
+                if matches!(mode, Some(FailMode::TransientOnce)) {
+                    *slot = None;
+                }
+                mode
+            };
+            match mode {
+                Some(FailMode::TransientOnce) => {
+                    return Err(akort_daemon::mission::DispatchError::Transient(
+                        "crashed before the runtime received it".into(),
+                    ));
+                }
+                Some(FailMode::NotExecuted) => {
+                    return Err(akort_daemon::mission::DispatchError::NotExecuted(
+                        "no turn delivery".into(),
+                    ));
+                }
+                None => {}
+            }
             if let akort_daemon::mission::AgentDispatchAction::Send { payload_text } =
                 &intent.action
             {
@@ -455,7 +486,7 @@ async fn a_user_send_and_a_wave_wake_claimed_together_are_both_delivered() {
 }
 
 #[tokio::test]
-async fn an_uncertain_carrier_is_never_delivered_twice() {
+async fn an_uncertain_carrier_is_redelivered_under_the_same_delivery_key() {
     let (_dir, daemon) = seeded_with_pool("wave-uncertain").await;
     let parent = wave_parent(&daemon).await;
     let (id, member) = sealed_wave(&daemon, &parent).await;
@@ -465,22 +496,121 @@ async fn an_uncertain_carrier_is_never_delivered_twice() {
     *rec.stop_during_dispatch.lock().expect("stop") = Some((daemon.clone(), parent.clone()));
     daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!(rec.delivered(&wake_text(&id)), 1);
-    assert!(
-        inbox(&daemon, &parent).is_empty(),
-        "uncertain counts as delivered"
-    );
+    assert_eq!(inbox(&daemon, &parent).len(), 1, "uncertain never drains");
 
     resume(&daemon, &parent).await;
-    assert!(continuations(&daemon, &parent, "pending").is_empty());
     daemon
         .drain_agent_outbox(&rec)
         .await
         .expect("drain after resume");
+    let key = format!("[system_inbox:{parent}:0]");
+    assert_eq!(rec.delivered(&wake_text(&id)), 2, "at least once");
     assert_eq!(
-        rec.delivered(&wake_text(&id)),
-        1,
-        "never minted a second carrier"
+        rec.delivered(&key),
+        2,
+        "both attempts carry one delivery key"
     );
+    assert!(inbox(&daemon, &parent).is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_crash_before_the_runtime_receives_the_wake_still_delivers_it() {
+    let (_dir, daemon) = seeded_with_pool("wave-pre-receipt-crash").await;
+    let parent = wave_parent(&daemon).await;
+    let (id, member) = sealed_wave(&daemon, &parent).await;
+    assert_accepted(&stop(&daemon, &member).await);
+    let rec = Recorder::default();
+    *rec.fail_unreceived.lock().expect("mode") = Some(FailMode::TransientOnce);
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.dispatches(), 0, "the runtime never saw it");
+    assert_eq!(
+        continuations(&daemon, &parent, "claimed").len(),
+        1,
+        "claim survives the crash"
+    );
+
+    // Recovery cannot prove either outcome, so the claim closes as uncertain and the wake is redelivered.
+    daemon
+        .drain_agent_outbox(&rec)
+        .await
+        .expect("reconcile and redeliver");
+    daemon
+        .drain_agent_outbox(&rec)
+        .await
+        .expect("drain leftovers");
+    assert_eq!(rec.delivered(&wake_text(&id)), 1);
+    assert!(inbox(&daemon, &parent).is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_not_executed_carrier_parks_the_inbox_until_a_backed_off_retry() {
+    let (_dir, daemon) = seeded_with_pool("wave-not-executed").await;
+    let parent = wave_parent(&daemon).await;
+    let (id, member) = sealed_wave(&daemon, &parent).await;
+    assert_accepted(&stop(&daemon, &member).await);
+    let rec = Recorder::default();
+    *rec.fail_unreceived.lock().expect("mode") = Some(FailMode::NotExecuted);
+    for _ in 0..3 {
+        daemon.drain_agent_outbox(&rec).await.expect("drain");
+    }
+    assert_eq!(
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE intent_key LIKE 'system_continuation:%'"
+        ),
+        1,
+        "no re-enqueue from the failure path"
+    );
+    assert_eq!(inbox(&daemon, &parent).len(), 1);
+
+    let t0 = akort_daemon::fixture::at(10, 50);
+    akort_daemon::mission::waves::retry_parked_inboxes(&daemon, t0 + Duration::seconds(10))
+        .await
+        .expect("retry before backoff");
+    assert!(
+        continuations(&daemon, &parent, "pending").is_empty(),
+        "backoff holds"
+    );
+    akort_daemon::mission::waves::retry_parked_inboxes(&daemon, t0 + Duration::seconds(31))
+        .await
+        .expect("retry after backoff");
+    assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
+
+    *rec.fail_unreceived.lock().expect("mode") = None;
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.delivered(&wake_text(&id)), 1);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_drained_wake_notice_records_the_turn_that_delivered_it() {
+    let (_dir, daemon) = seeded_with_pool("wave-drain-turn").await;
+    let parent = wave_parent(&daemon).await;
+    let (_id, member) = sealed_wave(&daemon, &parent).await;
+    assert_accepted(&stop(&daemon, &member).await);
+    let notice = daemon.read(|s| {
+        s.internal.agents[&parent].system_inbox[0]
+            .transcript_id
+            .clone()
+    });
+    let turn_of = |d: &AkortDaemon| {
+        d.read(|s| {
+            s.get::<v1::TranscriptItem>(&notice)
+                .expect("notice")
+                .turn_id
+                .clone()
+        })
+    };
+    assert_eq!(turn_of(&daemon), "");
+    daemon
+        .drain_agent_outbox(&Recorder::default())
+        .await
+        .expect("drain");
+    let turn = daemon.read(|s| s.internal.agents[&parent].turn_id.clone());
+    assert!(!turn.is_empty());
+    assert_eq!(turn_of(&daemon), turn);
     shutdown(daemon);
 }
 
@@ -1205,6 +1335,34 @@ async fn an_answer_at_revision_zero_is_unconditional_but_answers_once() {
             .await
             .expect("second answer"),
         v1::IssueCode::RevisionConflict,
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn an_expired_watcher_run_withdraws_its_queued_wake() {
+    let (_dir, daemon) = seeded("watchers-expire-withdraw");
+    set_watcher(
+        &daemon,
+        &owner(),
+        ids::WATCHER_PRS,
+        v1::WatcherAction::Enable,
+    )
+    .await
+    .map(|r| assert_accepted(&r))
+    .expect("enable");
+    run_due(&daemon, now0()).await.expect("run due");
+    let run_id = runs(&daemon, ids::WATCHER_PRS)[0].0.clone();
+    assert_accepted(&stop(&daemon, ids::AGENT_PR_WATCH).await);
+    assert!(inbox(&daemon, ids::AGENT_PR_WATCH).contains(&run_intent_key(&run_id)));
+
+    recover_stranded(&daemon, now0() + Duration::minutes(31))
+        .await
+        .expect("recover");
+    assert_eq!(runs(&daemon, ids::WATCHER_PRS)[0].2, "expired");
+    assert!(
+        !inbox(&daemon, ids::AGENT_PR_WATCH).contains(&run_intent_key(&run_id)),
+        "a stale watcher wake is never delivered after expiry"
     );
     shutdown(daemon);
 }
