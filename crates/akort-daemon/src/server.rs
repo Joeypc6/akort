@@ -274,21 +274,37 @@ service! {
         list_imports(ListImportsRequest) -> ListImportsResponse |_s, _r, _env, _actor| (ReadScope::HostAdmin) ["imports".into()] empty::<v1::ImportManifest>();
         list_import_items(ListImportItemsRequest) -> ListImportItemsResponse |_s, _r, _env, _actor| (ReadScope::HostAdmin) ["import_items".into()] empty::<v1::ImportItem>();
         list_markers(ListMarkersRequest) -> ListMarkersResponse |_s, r, _env, _actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) ["markers".into()] empty::<v1::Marker>();
-        list_blockers(ListBlockersRequest) -> ListBlockersResponse |s, r, env, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: r.blockers.as_ref().map(|b| b.id.clone()) }) [format!("blockers:{:?}", r.blockers.as_ref().map(|b| (&b.kind, &b.id)))] {
-            let mut rows: Vec<(String, v1::Blocker)> = r
-                .blockers
-                .as_ref()
-                .filter(|reference| authz::agent_can_see_node(s, actor, &reference.id))
-                .map(|reference| plan_engine::blockers_for(s, &env, reference))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|blocker| (ref_id(&blocker.r#ref), blocker))
-                .collect();
-            rows.sort_by(|a, b| a.0.cmp(&b.0));
-            rows
-        };
     }
     custom {
+        async fn list_blockers(&self, request: Request<v1::ListBlockersRequest>) -> Result<Response<v1::ListBlockersResponse>, Status> {
+            let actor = self.authenticate(&request).await?;
+            let r = request.into_inner();
+            let cut = self.daemon.cut();
+            let env = cut.env.clone();
+            let mission_fenced = r.blockers.as_ref().filter(|b| b.kind == plan_engine::review_gates::MISSION_FENCED).map(|b| b.id.clone());
+            let auth_scope = match &mission_fenced {
+                Some(mission_id) => ReadScope::Plan { mission_id: Some(mission_id.clone()), node_id: None },
+                None => ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: r.blockers.as_ref().map(|b| b.id.clone()) },
+            };
+            let reference = r.blockers.clone();
+            let visible = self
+                .daemon
+                .read_visible(&actor, auth_scope, move |s, viewer| reference.filter(|reference| mission_fenced.is_some() || authz::agent_can_see_node(s, viewer, &reference.id)))
+                .await?;
+            let blockers = match visible {
+                Some(reference) => {
+                    let state = self.daemon.store.state.clone();
+                    self.daemon.query_ledger(move |sql| plan_engine::blockers_for(&state.read(), sql, &env, &reference)).await?
+                }
+                None => Vec::new(),
+            };
+            let mut owned: Vec<(String, v1::Blocker)> = blockers.into_iter().map(|blocker| (ref_id(&blocker.r#ref), blocker)).collect();
+            owned.sort_by(|a, b| a.0.cmp(&b.0));
+            let scope = format!("blockers:{:?}", r.blockers.as_ref().map(|b| (&b.kind, &b.id)));
+            let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
+            let (rows, page) = paging::page(&cut, r.window.as_ref(), &scope, rows)?;
+            Ok(Response::new(v1::ListBlockersResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
+        }
         async fn get_receipt(&self, request: Request<v1::ReceiptQuery>) -> Result<Response<v1::ReceiptLookup>, Status> {
             let actor = self.authenticate(&request).await?;
             Ok(Response::new(self.daemon.get_receipt(&actor, request.into_inner()).await?))
@@ -526,8 +542,9 @@ service! {
                 node_id: target.node_id.clone(),
             };
             let env = self.daemon.environment_id().to_owned();
+            let state = self.daemon.store.state.clone();
             self.daemon
-                .read_authorized(&actor, scope, move |s| plan_engine::lane_gate(s, &env, &target))
+                .read_sql_authorized(&actor, scope, move |sql| plan_engine::lane_gate(&state.read(), sql, &env, &target))
                 .await?
                 .map(Response::new)
                 .ok_or_else(|| Status::not_found("lane"))

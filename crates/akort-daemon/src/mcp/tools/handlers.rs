@@ -193,7 +193,6 @@ pub(super) fn is_wave3c_gated(tool: McpTool, action: &str) -> bool {
             true
         }
         McpTool::PlanManage => action == "review_delta",
-        McpTool::ContractManage => action == "publish",
         McpTool::WaveManage => matches!(action, "open" | "seal"),
         _ => false,
     }
@@ -656,24 +655,27 @@ pub(super) async fn dispatch_plan_read(
                 None,
                 None,
             );
+            let state_lock = daemon.store.state.clone();
             let gate_json = daemon
-                .read_authorized(actor, scope, move |state| {
-                    let gate = plan_engine::lane_gate(state, &env_id, &target)?;
-                    let blockers: Vec<Value> = gate
-                        .blockers_ref
-                        .as_ref()
-                        .map(|bref| plan_engine::blockers_for(state, &env_id, bref))
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|b| {
-                            json!({
-                                "blocker_id": ref_id(&b.r#ref),
-                                "reason_code": b.reason_code,
-                                "blocking": b.blocking.as_ref().map(JsonRef::from),
-                            })
+                .read_sql_authorized(actor, scope, move |sql| {
+                    let state = &*state_lock.read();
+                    let Some(gate) = plan_engine::lane_gate(state, sql, &env_id, &target)? else {
+                        return Ok(None);
+                    };
+                    let blockers: Vec<Value> = match gate.blockers_ref.as_ref() {
+                        Some(bref) => plan_engine::blockers_for(state, sql, &env_id, bref)?,
+                        None => Vec::new(),
+                    }
+                    .into_iter()
+                    .map(|b| {
+                        json!({
+                            "blocker_id": ref_id(&b.r#ref),
+                            "reason_code": b.reason_code,
+                            "blocking": b.blocking.as_ref().map(JsonRef::from),
                         })
-                        .collect();
-                    Some(json!({
+                    })
+                    .collect();
+                    Ok(Some(json!({
                         "view": "lane_gate",
                         "node_id": nid,
                         "eligible": gate.eligible,
@@ -681,7 +683,7 @@ pub(super) async fn dispatch_plan_read(
                         "head_sha": gate.head_sha,
                         "blocker_count": gate.blocker_count,
                         "blockers": blockers,
-                    }))
+                    })))
                 })
                 .await?;
             gate_json.ok_or_else(|| McpError::NotFound("lane not found".into()))?
@@ -1038,6 +1040,8 @@ pub(super) async fn dispatch_lease_manage(
             "resource_key",
             "holder_id",
             "slots",
+            "phase",
+            "plan_node_id",
             "lease_id",
             "fence",
             "waiter_id",
@@ -1117,6 +1121,18 @@ pub(super) async fn dispatch_lease_manage(
                 .ok_or_else(|| McpError::InvalidArgument("holder_id is required".into()))?
                 .to_owned();
             let slots = opt_u32(args, "slots")?.unwrap_or(1);
+            let phase = match opt_str(args, "phase")? {
+                None => None,
+                Some("build") => Some(v1::LeasePhase::Build as i32),
+                Some("verify") => Some(v1::LeasePhase::Verify as i32),
+                Some("gate") => Some(v1::LeasePhase::Gate as i32),
+                Some(other) => {
+                    return Err(McpError::InvalidArgument(format!(
+                        "phase must be build, verify or gate, not {other}"
+                    )));
+                }
+            };
+            let plan_node_id = opt_str(args, "plan_node_id")?.unwrap_or_default().to_owned();
             let target = default_target(daemon, actor, None, None, None, None, Some(&holder_id));
             let receipt = daemon
                 .submit(
@@ -1126,8 +1142,8 @@ pub(super) async fn dispatch_lease_manage(
                         resource_key,
                         holder_id,
                         slots,
-                        phase: None,
-                        plan_node_id: String::new(),
+                        phase,
+                        plan_node_id,
                     },
                 )
                 .await?;
