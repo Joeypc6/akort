@@ -1132,10 +1132,10 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
     ) {
         return Ok(false);
     }
-    set_agent_state(tx, agent_id, AgentState::Stopped)?;
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.explicit_stop = true;
     }
+    set_agent_state(tx, agent_id, AgentState::Stopped)?;
     let held: Vec<v1::QueueItem> = tx
         .rows::<v1::QueueItem>()
         .values()
@@ -1375,6 +1375,7 @@ pub(crate) fn restart_in_tx(
         ("agents", &agent_id),
         payload_bytes,
     );
+    waves::on_parent_resumed(tx, &agent_id)?;
     Ok(Accepted::intent(rev, result))
 }
 
@@ -1877,6 +1878,7 @@ fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::err
     }
     if let Some((agent_id, turn_id)) = s.started_turn {
         start_turn(tx, &agent_id, turn_id)?;
+        waves::on_send_started(tx, &agent_id, &s.intent_key)?;
     }
     settle_outbox_receipt(
         tx,

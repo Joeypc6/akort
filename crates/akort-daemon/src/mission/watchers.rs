@@ -7,7 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 use tonic::Status;
 
-use super::waves::enqueue_system_wake;
+use super::waves::{enqueue_system_wake, outbox_live};
 use super::{bump, mission_of_agent};
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
@@ -158,24 +158,17 @@ pub fn on_set_watcher(
     watcher_id: &str,
     action: v1::WatcherAction,
 ) -> Result<(), Rejection> {
-    let rule_id = tx
+    let (rule_id, generation) = tx
         .get::<v1::Watcher>(watcher_id)
-        .map(|w| ref_id(&w.rule_ref))
+        .map(|w| (ref_id(&w.rule_ref), w.generation))
         .or_else(|| {
             tx.internal_ref()
                 .removed_watcher_targets
                 .get(watcher_id)
-                .map(|t| t.rule_id.clone())
+                .map(|t| (t.rule_id.clone(), t.generation))
         })
         .unwrap_or_default();
-    let spec = serde_json::json!({ "rule_id": rule_id, "interval_ms": DEFAULT_INTERVAL_MS });
-    tx.sql
-        .execute(
-            "INSERT INTO watcher_cursors (watcher_id, trigger_spec_json, generation) VALUES (?1, ?2, 1)
-             ON CONFLICT (watcher_id) DO NOTHING",
-            params![watcher_id, spec.to_string()],
-        )
-        .map_err(sql_err)?;
+    insert_cursor(tx, watcher_id, &rule_id, generation)?;
     if action == v1::WatcherAction::Enable {
         tx.sql
             .execute(
@@ -212,7 +205,65 @@ pub fn on_set_watcher(
     Ok(())
 }
 
-struct DueCursor {
+/// Creates a watcher's cursor at `generation` (at least 1) unless one exists.
+fn insert_cursor(
+    tx: &Tx,
+    watcher_id: &str,
+    rule_id: &str,
+    generation: u64,
+) -> Result<(), Rejection> {
+    let spec = serde_json::json!({ "rule_id": rule_id, "interval_ms": DEFAULT_INTERVAL_MS });
+    tx.sql
+        .execute(
+            "INSERT INTO watcher_cursors (watcher_id, trigger_spec_json, generation) VALUES (?1, ?2, ?3)
+             ON CONFLICT (watcher_id) DO NOTHING",
+            params![watcher_id, spec.to_string(), generation.max(1) as i64],
+        )
+        .map_err(sql_err)?;
+    Ok(())
+}
+
+/// Cursors for watchers enabled before 0005 cursors existed, so `run_due` sees every enabled watcher.
+async fn bootstrap_cursors(daemon: &AkortDaemon) -> Result<(), Status> {
+    let enabled: Vec<(String, String, u64)> = daemon.read(|s| {
+        s.rows::<v1::Watcher>()
+            .iter()
+            .filter(|(_, w)| w.enabled)
+            .map(|(id, w)| (id.clone(), ref_id(&w.rule_ref), w.generation))
+            .collect()
+    });
+    if enabled.is_empty() {
+        return Ok(());
+    }
+    let known: std::collections::HashSet<String> = daemon
+        .query_ledger(|conn| {
+            let mut stmt = conn.prepare("SELECT watcher_id FROM watcher_cursors")?;
+            let ids = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
+            Ok(ids)
+        })
+        .await?;
+    let missing: Vec<_> = enabled
+        .into_iter()
+        .filter(|(id, _, _)| !known.contains(id))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    daemon
+        .host(move |tx| {
+            for (id, rule_id, generation) in &missing {
+                insert_cursor(tx, id, rule_id, *generation)?;
+            }
+            Ok(())
+        })
+        .await?
+        .map_err(crate::error::issue_status)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DueCursor {
     watcher_id: String,
     spec: String,
     policy: String,
@@ -287,12 +338,21 @@ pub async fn recover_stranded(daemon: &AkortDaemon, now: DateTime<Utc>) -> Resul
     recovered.map_err(crate::error::issue_status)
 }
 
+/// The wake key persisted on a `woken` claim; runs claimed before it was stored fall back to the derived key.
+fn claim_wake_key(run_id: &str, outcome: Option<&str>) -> String {
+    match outcome {
+        Some(key) if key != "woken" && !key.is_empty() => key.to_owned(),
+        _ => run_intent_key(run_id),
+    }
+}
+
 fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
-    let rows: Vec<(String, String, i64, String, String)> = {
+    type Row = (String, String, i64, String, String, Option<String>);
+    let rows: Vec<Row> = {
         let mut stmt = tx
             .sql
             .prepare(
-                "SELECT run_id, watcher_id, watcher_generation, state, started_at FROM watcher_runs
+                "SELECT run_id, watcher_id, watcher_generation, state, started_at, outcome FROM watcher_runs
                  WHERE state IN ('claimed', 'woken')",
             )
             .map_err(sql_err)?;
@@ -303,30 +363,22 @@ fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
             ))
         })
         .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
         .map_err(sql_err)?
     };
     let now_ms = now.timestamp_millis();
-    for (run_id, watcher_id, generation, state, started_at) in rows {
+    for (run_id, watcher_id, generation, state, started_at, outcome) in rows {
         if state == "woken" {
             let started_ms =
                 DateTime::parse_from_rfc3339(&started_at).map_or(0, |t| t.timestamp_millis());
             if now_ms - started_ms < WATCHER_TIMEOUT_MS {
                 continue;
             }
-            let key = run_intent_key(&run_id);
-            let outbox: Option<String> = tx
-                .sql
-                .query_row(
-                    "SELECT state FROM outbox WHERE intent_key = ?1",
-                    [&key],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(sql_err)?;
-            let effect_over = outbox.as_deref().is_none_or(|s| s == "done")
+            let key = claim_wake_key(&run_id, outcome.as_deref());
+            let effect_over = !outbox_live(tx, &key)?
                 || tx
                     .internal_ref()
                     .uncertain_outbox_intents
@@ -364,18 +416,21 @@ fn expire_stranded(tx: &mut Tx, now: DateTime<Utc>) -> Result<(), Rejection> {
     Ok(())
 }
 
-/// Claims due watcher runs and enqueues their wakes, one writer tx per trigger.
-pub async fn run_due(daemon: &AkortDaemon, now: DateTime<Utc>) -> Result<(), Status> {
-    let now_ms = now.timestamp_millis();
-    let cursors = daemon
+async fn due_cursors(
+    daemon: &AkortDaemon,
+    now_ms: i64,
+    only: Option<String>,
+) -> Result<Vec<DueCursor>, Status> {
+    daemon
         .query_ledger(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT watcher_id, trigger_spec_json, catchup_policy, generation, last_fingerprint,
                         next_run_ms, consecutive_quiet
-                 FROM watcher_cursors WHERE next_run_ms IS NULL OR next_run_ms <= ?1",
+                 FROM watcher_cursors
+                 WHERE (next_run_ms IS NULL OR next_run_ms <= ?1) AND (?2 IS NULL OR watcher_id = ?2)",
             )?;
             let rows = stmt
-                .query_map([now_ms], |row| {
+                .query_map(params![now_ms, only], |row| {
                     Ok(DueCursor {
                         watcher_id: row.get(0)?,
                         spec: row.get(1)?,
@@ -389,20 +444,58 @@ pub async fn run_due(daemon: &AkortDaemon, now: DateTime<Utc>) -> Result<(), Sta
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
-        .await?;
-    for cursor in cursors {
-        let Some(fp) = daemon.read(|s| fingerprint(s, &cursor.watcher_id, &cursor.spec)) else {
-            continue;
-        };
-        // A lost claim race or a generation change rolls back this trigger only.
-        let _ = daemon
-            .host(move |tx| run_trigger(tx, &cursor, &fp, now))
-            .await?;
+        .await
+}
+
+/// Claims due watcher runs and enqueues their wakes, one writer tx per trigger.
+/// A lost cursor CAS is retried once from a fresh read; other rejections are logged and surfaced.
+pub async fn run_due(daemon: &AkortDaemon, now: DateTime<Utc>) -> Result<(), Status> {
+    bootstrap_cursors(daemon).await?;
+    let now_ms = now.timestamp_millis();
+    let mut rejected = 0usize;
+    for first in due_cursors(daemon, now_ms, None).await? {
+        let mut cursor = first;
+        for attempt in 0..2 {
+            let watcher_id = cursor.watcher_id.clone();
+            let Some(fp) = daemon.read(|s| fingerprint(s, &watcher_id, &cursor.spec)) else {
+                break;
+            };
+            let claim = cursor.clone();
+            let outcome = daemon
+                .host(move |tx| run_trigger(tx, &claim, &fp, now))
+                .await?;
+            let Err(rejection) = outcome else {
+                break;
+            };
+            match rejection.code() {
+                Some(IssueCode::RevisionConflict) if attempt == 0 => {
+                    match due_cursors(daemon, now_ms, Some(watcher_id)).await?.pop() {
+                        Some(fresh) => cursor = fresh,
+                        None => break,
+                    }
+                }
+                Some(IssueCode::RevisionConflict | IssueCode::StaleTurn) => {
+                    tracing::debug!(%watcher_id, code = ?rejection.code(), "watcher trigger superseded");
+                    break;
+                }
+                code => {
+                    tracing::warn!(%watcher_id, ?code, "watcher trigger rejected");
+                    rejected += 1;
+                    break;
+                }
+            }
+        }
+    }
+    if rejected > 0 {
+        return Err(Status::internal(format!(
+            "{rejected} watcher trigger(s) rejected"
+        )));
     }
     Ok(())
 }
 
-fn run_trigger(
+/// One due trigger: CAS-advances the cursor from the caller's snapshot, claims the run, then marks it quiet or wakes the watcher.
+pub(crate) fn run_trigger(
     tx: &mut Tx,
     cursor: &DueCursor,
     fingerprint: &str,
@@ -425,13 +518,26 @@ fn run_trigger(
         &cursor.policy,
         now_ms,
     );
+    let advanced = tx
+        .sql
+        .execute(
+            "UPDATE watcher_cursors SET next_run_ms = ?2
+             WHERE watcher_id = ?1 AND generation = ?3 AND next_run_ms IS ?4
+               AND consecutive_quiet = ?5 AND last_fingerprint IS ?6",
+            params![
+                watcher_id,
+                next_run_ms,
+                cursor.generation as i64,
+                cursor.next_run_ms,
+                cursor.consecutive_quiet,
+                cursor.last_fingerprint
+            ],
+        )
+        .map_err(sql_err)?;
+    if advanced == 0 {
+        return Err(issue(IssueCode::RevisionConflict));
+    }
     let Some(slot) = slot else {
-        tx.sql
-            .execute(
-                "UPDATE watcher_cursors SET next_run_ms = ?2 WHERE watcher_id = ?1",
-                params![watcher_id, next_run_ms],
-            )
-            .map_err(sql_err)?;
         return Ok(());
     };
     let trigger_key = format!("slot:{slot}");
@@ -452,40 +558,43 @@ fn run_trigger(
         )
         .map_err(sql_err)?;
     if claimed == 0 {
-        return Err(issue(IssueCode::IdempotencyConflict));
+        return Err(issue(IssueCode::RevisionConflict));
     }
     let quiet = cursor.last_fingerprint.as_deref() == Some(fingerprint);
-    let outcome = if quiet {
+    if quiet {
         tx.sql
             .execute(
-                "UPDATE watcher_cursors SET consecutive_quiet = consecutive_quiet + 1, next_run_ms = ?2
-                 WHERE watcher_id = ?1",
-                params![watcher_id, next_run_ms],
+                "UPDATE watcher_cursors SET consecutive_quiet = consecutive_quiet + 1 WHERE watcher_id = ?1",
+                [watcher_id],
             )
             .map_err(sql_err)?;
-        "quiet"
+        tx.sql
+            .execute(
+                "UPDATE watcher_runs SET state = 'quiet', outcome = 'quiet', finished_at = ?2 WHERE run_id = ?1",
+                params![run_id, now.to_rfc3339()],
+            )
+            .map_err(sql_err)?;
     } else {
         let text = format!(
             "Watcher {watcher_id} trigger {trigger_key} (generation {}): state changed; check and notify your parent if needed.",
             cursor.generation
         );
-        enqueue_system_wake(tx, &watcher.root_id, &run_intent_key(&run_id), text, None)?;
+        let wake_key =
+            enqueue_system_wake(tx, &watcher.root_id, &run_intent_key(&run_id), text, None)?;
         tx.sql
             .execute(
-                "UPDATE watcher_cursors SET consecutive_quiet = 0, last_fingerprint = ?2, next_run_ms = ?3
-                 WHERE watcher_id = ?1",
-                params![watcher_id, fingerprint, next_run_ms],
+                "UPDATE watcher_cursors SET consecutive_quiet = 0, last_fingerprint = ?2 WHERE watcher_id = ?1",
+                params![watcher_id, fingerprint],
             )
             .map_err(sql_err)?;
-        "woken"
-    };
-    tx.sql
-        .execute(
-            "UPDATE watcher_runs SET state = ?2, outcome = ?2,
-               finished_at = CASE ?2 WHEN 'quiet' THEN ?3 ELSE NULL END WHERE run_id = ?1",
-            params![run_id, outcome, now.to_rfc3339()],
-        )
-        .map_err(sql_err)?;
+        // A woken claim keeps its wake's intent key in `outcome` until it is notified or expired.
+        tx.sql
+            .execute(
+                "UPDATE watcher_runs SET state = 'woken', outcome = ?2 WHERE run_id = ?1",
+                params![run_id, wake_key],
+            )
+            .map_err(sql_err)?;
+    }
     let run_outcome = if quiet {
         v1::WatcherRunOutcome::Quiet
     } else {
@@ -509,7 +618,105 @@ fn run_trigger(
 
 #[cfg(test)]
 mod tests {
-    use super::plan_trigger;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::daemon::DaemonConfig;
+    use crate::fixture::{at, ids};
+
+    fn seeded(label: &str) -> (Arc<AkortDaemon>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("akort-{label}-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open seeded daemon");
+        (daemon, dir)
+    }
+
+    /// The fixture watcher's cursor snapshot and fingerprint, as `run_due` reads them outside the writer.
+    async fn snapshot(daemon: &AkortDaemon) -> (DueCursor, String) {
+        bootstrap_cursors(daemon).await.expect("bootstrap");
+        let cursor = due_cursors(
+            daemon,
+            at(11, 0).timestamp_millis(),
+            Some(ids::WATCHER_PRS.into()),
+        )
+        .await
+        .expect("due")
+        .pop()
+        .expect("fixture watcher due");
+        let fp = daemon
+            .read(|s| fingerprint(s, ids::WATCHER_PRS, &cursor.spec))
+            .expect("fingerprint");
+        (cursor, fp)
+    }
+
+    async fn count(daemon: &AkortDaemon, sql: &'static str) -> i64 {
+        daemon
+            .query_ledger(move |conn| Ok(conn.query_row(sql, [], |row| row.get(0))?))
+            .await
+            .expect("count")
+    }
+
+    const RUNS: &str = "SELECT COUNT(*) FROM watcher_runs WHERE watcher_id = 'watcher-prs'";
+    const WAKES: &str =
+        "SELECT COUNT(*) FROM outbox WHERE kind = 'send_agent' AND target_id = 'agent-pr-watch'";
+
+    #[tokio::test]
+    async fn a_stale_cursor_snapshot_loses_the_claim_cas() {
+        let (daemon, dir) = seeded("watch-cas");
+        let (cursor, fp) = snapshot(&daemon).await;
+        let now = at(11, 0);
+        let (first, second) = (cursor.clone(), fp.clone());
+        daemon
+            .host(move |tx| run_trigger(tx, &first, &second, now))
+            .await
+            .expect("host")
+            .expect("first claim");
+        let lost = daemon
+            .host(move |tx| run_trigger(tx, &cursor, &fp, now + chrono::Duration::seconds(1)))
+            .await
+            .expect("host")
+            .expect_err("same-generation snapshot is stale");
+        assert_eq!(lost.code(), Some(IssueCode::RevisionConflict));
+        assert_eq!(
+            (count(&daemon, RUNS).await, count(&daemon, WAKES).await),
+            (1, 1)
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_claim_and_its_wake_roll_back_together() {
+        let (daemon, dir) = seeded("watch-rollback");
+        let (cursor, fp) = snapshot(&daemon).await;
+        let crashed = daemon
+            .host(move |tx| {
+                run_trigger(tx, &cursor, &fp, at(11, 0))?;
+                Err::<(), _>(issue(IssueCode::Unsupported))
+            })
+            .await
+            .expect("host");
+        assert!(crashed.is_err());
+        assert_eq!(
+            (count(&daemon, RUNS).await, count(&daemon, WAKES).await),
+            (0, 0)
+        );
+        assert_eq!(
+            count(
+                &daemon,
+                "SELECT COUNT(*) FROM watcher_cursors WHERE watcher_id = 'watcher-prs' AND next_run_ms IS NULL"
+            )
+            .await,
+            1
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     const H: i64 = 3_600_000;
 

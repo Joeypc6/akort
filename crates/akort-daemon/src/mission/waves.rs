@@ -3,6 +3,7 @@
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
 use prost::Message;
+use rusqlite::{OptionalExtension, params};
 use sha2::Digest;
 
 use super::{AgentOutboxPayload, OUTBOX_KIND_SEND, bump, encode_intent, pause_phase};
@@ -150,32 +151,50 @@ pub fn on_member_terminal(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> 
     evaluate_barrier(tx, &wave_id)
 }
 
-/// Resume hook: delivers a parked `wake_pending` exactly once and re-evaluates the parent's sealed waves.
+/// Resume/restart hook: re-evaluates the parent's sealed waves, then delivers every undelivered wake in one continuation.
 pub fn on_parent_resumed(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
-    let is_parent = tx
-        .get::<v1::Agent>(agent_id)
-        .is_some_and(|agent| agent.child_count > 0);
-    if !is_parent || !wake_deliverable(tx, agent_id) {
+    if !is_parent(tx, agent_id) || !wake_deliverable(tx, agent_id) {
         return Ok(());
     }
-    let waves: Vec<String> = tx
-        .rows::<v1::Wave>()
-        .iter()
-        .filter(|(_, wave)| wave.parent_id == agent_id)
-        .map(|(id, _)| id.clone())
-        .collect();
-    for wave_id in waves {
-        let pending = tx
-            .internal()
-            .wave_meta
-            .get_mut(&wave_id)
-            .and_then(|meta| meta.wake_pending.take());
-        match pending {
-            Some(record) => deliver_wake(tx, agent_id, &wave_id, &record)?,
-            None => evaluate_barrier(tx, &wave_id)?,
+    let waves = parent_waves(tx, agent_id);
+    for wave_id in &waves {
+        evaluate_barrier(tx, wave_id)?;
+    }
+    deliver_undelivered(tx, agent_id, &waves)
+}
+
+/// Send-settlement hook, after its turn started: clears the wakes that turn carried and re-fences queued system wakes.
+pub fn on_send_started(tx: &mut Tx, agent_id: &str, intent_key: &str) -> Result<(), Rejection> {
+    if is_parent(tx, agent_id) {
+        for wave_id in parent_waves(tx, agent_id) {
+            if let Some(meta) = tx.internal().wave_meta.get_mut(&wave_id)
+                && meta
+                    .wake_pending
+                    .as_ref()
+                    .is_some_and(|record| record.receipt_ref == intent_key)
+            {
+                meta.wake_pending = None;
+            }
         }
     }
+    for (key, payload) in pending_system_sends(tx, agent_id)? {
+        let bytes = restamp(tx, agent_id, &payload, None)?;
+        update_pending_payload(tx, &key, &bytes)?;
+    }
     Ok(())
+}
+
+fn is_parent(tx: &Tx, agent_id: &str) -> bool {
+    tx.get::<v1::Agent>(agent_id)
+        .is_some_and(|agent| agent.child_count > 0)
+}
+
+fn parent_waves(tx: &Tx, parent: &str) -> Vec<String> {
+    tx.rows::<v1::Wave>()
+        .iter()
+        .filter(|(_, wave)| wave.parent_id == parent)
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// Spawn-tx hook: the only `member_count` writer; auto-seals at `expected_count`, rejects over capacity.
@@ -207,7 +226,8 @@ struct MemberResult {
     agent_id: String,
     state: Option<AgentState>,
     excused: bool,
-    result_ref: Option<v1::Ref>,
+    thread_id: String,
+    turn_id: String,
 }
 
 /// Fires a sealed wave's barrier at most once per `(parent, wave, generation)` under its failure policy.
@@ -241,13 +261,7 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
     wave.wake_receipt = Some(receipt);
     bump(&mut wave.r#ref);
     tx.put(wave.clone());
-    let record = WakeRecord {
-        generation: wave.generation,
-        receipt_ref: format!("wave-wake:{wave_id}:{}", wave.generation),
-        child_results_ref: results_ref.id.clone(),
-    };
     let parent = wave.parent_id.clone();
-    let deliverable = wake_deliverable(tx, &parent);
     {
         let meta = tx
             .internal()
@@ -255,12 +269,14 @@ fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
             .entry(wave_id.to_owned())
             .or_default();
         meta.retired = true;
-        if !deliverable {
-            meta.wake_pending = Some(record.clone());
-        }
+        meta.wake_pending = Some(WakeRecord {
+            generation: wave.generation,
+            receipt_ref: String::new(),
+            child_results_ref: results_ref.id.clone(),
+        });
     }
-    if deliverable {
-        deliver_wake(tx, &parent, wave_id, &record)?;
+    if wake_deliverable(tx, &parent) {
+        deliver_undelivered(tx, &parent, &[wave_id.to_owned()])?;
     }
     super::control::nudge_unmet(tx, &parent)?;
     Ok(())
@@ -308,38 +324,23 @@ fn barrier_outcome(wave: &v1::Wave, members: &[MemberResult]) -> Option<&'static
     }
 }
 
-/// Members with their latest transcript item as the result; an explicit stop counts as an excuse.
+/// Members with their thread and last turn as the result pointer; an explicit stop counts as an excuse.
 fn wave_members(tx: &Tx, wave_id: &str) -> Vec<MemberResult> {
-    let mut members = Vec::new();
-    let mut by_thread = std::collections::HashMap::new();
-    for (id, agent) in tx.rows::<v1::Agent>() {
-        if agent.wave_id.as_deref() != Some(wave_id) {
-            continue;
-        }
-        let excused = agent_state(agent) == Some(AgentState::Stopped)
-            && tx
-                .internal_ref()
-                .agents
-                .get(id)
-                .is_some_and(|meta| meta.explicit_stop);
-        by_thread.insert(agent.thread_id.as_str(), members.len());
-        members.push(MemberResult {
-            agent_id: id.clone(),
-            state: agent_state(agent),
-            excused,
-            result_ref: None,
-        });
-    }
-    let mut latest = vec![0u64; members.len()];
-    for item in tx.rows::<v1::TranscriptItem>().values() {
-        if let Some(&index) = by_thread.get(item.thread_id.as_str())
-            && item.ordinal >= latest[index]
-        {
-            latest[index] = item.ordinal;
-            members[index].result_ref = item.r#ref.clone();
-        }
-    }
-    members
+    tx.rows::<v1::Agent>()
+        .iter()
+        .filter(|(_, agent)| agent.wave_id.as_deref() == Some(wave_id))
+        .map(|(id, agent)| {
+            let meta = tx.internal_ref().agents.get(id);
+            MemberResult {
+                agent_id: id.clone(),
+                state: agent_state(agent),
+                excused: agent_state(agent) == Some(AgentState::Stopped)
+                    && meta.is_some_and(|m| m.explicit_stop),
+                thread_id: agent.thread_id.clone(),
+                turn_id: meta.map(|m| m.turn_id.clone()).unwrap_or_default(),
+            }
+        })
+        .collect()
 }
 
 fn write_child_results(
@@ -356,7 +357,7 @@ fn write_child_results(
         "members": members.iter().map(|m| serde_json::json!({
             "agent_id": m.agent_id,
             "state": m.state.map(|s| s.as_str_name()),
-            "result_ref": m.result_ref.as_ref().map(|r| r.id.clone()),
+            "result_ref": { "thread_id": m.thread_id, "turn_id": m.turn_id },
         })).collect::<Vec<_>>(),
     });
     let bytes = body.to_string().into_bytes();
@@ -398,34 +399,149 @@ pub(crate) fn wake_deliverable(tx: &Tx, agent_id: &str) -> bool {
         .is_none_or(|mission| pause_phase(mission) == v1::PausePhase::Live)
 }
 
-fn deliver_wake(
-    tx: &mut Tx,
-    parent: &str,
-    wave_id: &str,
-    record: &WakeRecord,
-) -> Result<(), Rejection> {
-    let results = tx.make_ref("artifacts", &record.child_results_ref, 1);
-    let text = format!(
-        "Wave {wave_id} finished (generation {}). Child results: artifact {}.",
-        record.generation, record.child_results_ref
-    );
-    enqueue_system_wake(
+/// Enqueues one continuation for every fired wake whose carrier is not live; each record keeps its carrier key.
+fn deliver_undelivered(tx: &mut Tx, parent: &str, waves: &[String]) -> Result<(), Rejection> {
+    let mut lines = Vec::new();
+    let mut carried = Vec::new();
+    let mut attachment = None;
+    for wave_id in waves {
+        let Some(record) = tx
+            .internal_ref()
+            .wave_meta
+            .get(wave_id)
+            .and_then(|meta| meta.wake_pending.clone())
+        else {
+            continue;
+        };
+        if !record.receipt_ref.is_empty() && outbox_live(tx, &record.receipt_ref)? {
+            continue;
+        }
+        lines.push(format!(
+            "Wave {wave_id} finished (generation {}). Child results: artifact {}.",
+            record.generation, record.child_results_ref
+        ));
+        attachment.get_or_insert_with(|| tx.make_ref("artifacts", &record.child_results_ref, 1));
+        carried.push(wave_id.clone());
+    }
+    let Some(first) = carried.first() else {
+        return Ok(());
+    };
+    let key = enqueue_system_wake(
         tx,
         parent,
-        &format!("wave_wake:{wave_id}:{}", record.generation),
-        text,
-        Some(results),
-    )
+        &format!("wave_wake:{first}"),
+        lines.join("\n"),
+        attachment,
+    )?;
+    for wave_id in carried {
+        if let Some(record) = tx
+            .internal()
+            .wave_meta
+            .get_mut(&wave_id)
+            .and_then(|meta| meta.wake_pending.as_mut())
+        {
+            record.receipt_ref = key.clone();
+        }
+    }
+    Ok(())
 }
 
-/// Starts a system-authored turn on `agent_id` through the Send outbox; `intent_key` dedups the wake.
+fn sql_err(_: rusqlite::Error) -> Rejection {
+    issue(IssueCode::Unsupported)
+}
+
+/// True while the outbox row for `intent_key` is pending or claimed.
+pub(crate) fn outbox_live(tx: &Tx, intent_key: &str) -> Result<bool, Rejection> {
+    let state: Option<String> = tx
+        .sql
+        .query_row(
+            "SELECT state FROM outbox WHERE intent_key = ?1",
+            [intent_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    Ok(state.is_some_and(|s| s != "done"))
+}
+
+/// Pending system-authored Sends (empty actor) for `agent_id`, oldest first.
+fn pending_system_sends(tx: &Tx, agent_id: &str) -> Result<Vec<(String, Vec<u8>)>, Rejection> {
+    let mut stmt = tx
+        .sql
+        .prepare(
+            "SELECT intent_key, payload FROM outbox
+             WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state = 'pending'
+             ORDER BY created_cursor ASC, intent_key ASC",
+        )
+        .map_err(sql_err)?;
+    let rows = stmt
+        .query_map(params![OUTBOX_KIND_SEND, agent_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(sql_err)?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, payload)| {
+            matches!(
+                serde_json::from_slice::<AgentOutboxPayload>(payload),
+                Ok(AgentOutboxPayload::Send { ref actor, .. }) if actor.is_empty()
+            )
+        })
+        .collect())
+}
+
+/// Re-encodes a pending Send for the agent's live turn fence, appending `extra` to its text.
+fn restamp(
+    tx: &Tx,
+    agent_id: &str,
+    payload: &[u8],
+    extra: Option<&str>,
+) -> Result<Vec<u8>, Rejection> {
+    let mut send: AgentOutboxPayload =
+        serde_json::from_slice(payload).map_err(|_| issue(IssueCode::Unsupported))?;
+    if let AgentOutboxPayload::Send {
+        payload_text,
+        turn_generation,
+        revision,
+        ..
+    } = &mut send
+    {
+        if let Some(extra) = extra {
+            payload_text.push_str("\n\n");
+            payload_text.push_str(extra);
+        }
+        let next = tx
+            .internal_ref()
+            .agents
+            .get(agent_id)
+            .map_or(1, |meta| meta.turn_generation + 1);
+        *turn_generation = next;
+        *revision = next;
+    }
+    encode_intent(tx, agent_id, &send)
+}
+
+fn update_pending_payload(tx: &Tx, intent_key: &str, payload: &[u8]) -> Result<(), Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1 AND state = 'pending'",
+            params![intent_key, payload],
+        )
+        .map_err(sql_err)?;
+    Ok(())
+}
+
+/// Queues a system-authored turn on `agent_id` and returns the carrying intent key.
+/// At most one system Send per agent is pending: a later wake merges into it under the live fence,
+/// so two wakes never race one turn fence.
 pub(crate) fn enqueue_system_wake(
     tx: &mut Tx,
     agent_id: &str,
     intent_key: &str,
     text: String,
     attachment: Option<v1::Ref>,
-) -> Result<(), Rejection> {
+) -> Result<String, Rejection> {
     let agent = tx
         .get::<v1::Agent>(agent_id)
         .cloned()
@@ -457,6 +573,24 @@ pub(crate) fn enqueue_system_wake(
     };
     let result = item.r#ref.clone();
     tx.put(item);
+    if let Some((key, payload)) = pending_system_sends(tx, agent_id)?.into_iter().next() {
+        let bytes = restamp(tx, agent_id, &payload, Some(&text))?;
+        update_pending_payload(tx, &key, &bytes)?;
+        return Ok(key);
+    }
+    let taken: bool = tx
+        .sql
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1)",
+            [intent_key],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .map_err(sql_err)?;
+    let key = if taken {
+        format!("{intent_key}:{}", tx.next_id("wake"))
+    } else {
+        intent_key.to_owned()
+    };
     let turn_generation = tx
         .internal_ref()
         .agents
@@ -468,7 +602,7 @@ pub(crate) fn enqueue_system_wake(
         turn_id,
         turn_generation,
         payload_text: text,
-        command_id: intent_key.to_owned(),
+        command_id: key.clone(),
         actor: String::new(),
         device_id: String::new(),
         target_bytes: Vec::new(),
@@ -479,6 +613,14 @@ pub(crate) fn enqueue_system_wake(
         revision: turn_generation,
     };
     let bytes = encode_intent(tx, agent_id, &payload)?;
-    tx.enqueue(intent_key, OUTBOX_KIND_SEND, ("agents", agent_id), bytes);
-    Ok(())
+    // Written now so a later wake in this same tx finds and merges into it; the staged copy only wakes the worker.
+    tx.sql
+        .execute(
+            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+             VALUES (?1, ?2, 'agents', ?3, ?4, 'pending', ?5)",
+            params![key, OUTBOX_KIND_SEND, agent_id, bytes, tx.next_cursor as i64],
+        )
+        .map_err(sql_err)?;
+    tx.enqueue(key.clone(), OUTBOX_KIND_SEND, ("agents", agent_id), bytes);
+    Ok(key)
 }

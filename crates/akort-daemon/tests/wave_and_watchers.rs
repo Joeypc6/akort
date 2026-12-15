@@ -124,11 +124,86 @@ fn wave(daemon: &AkortDaemon, wave_id: &str) -> v1::Wave {
     daemon.read(|s| s.get::<v1::Wave>(wave_id).cloned().expect("wave row"))
 }
 
+/// Send intents (any state) whose continuation names this wave's wake.
 fn wave_wakes(daemon: &AkortDaemon, wave_id: &str) -> i64 {
     count(
         daemon,
-        &format!("SELECT COUNT(*) FROM outbox WHERE intent_key LIKE 'wave_wake:{wave_id}:%'"),
+        &format!(
+            "SELECT COUNT(*) FROM outbox WHERE kind = 'send_agent'
+             AND CAST(payload AS TEXT) LIKE '%Wave {wave_id} finished%'"
+        ),
     )
+}
+
+/// `(intent_key, payload)` of the agent's Send intents in `state`.
+fn sends(daemon: &AkortDaemon, agent: &str, state: &str) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open_with_flags(
+        daemon.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open ledger");
+    let mut stmt = conn
+        .prepare(
+            "SELECT intent_key, CAST(payload AS TEXT) FROM outbox
+             WHERE kind = 'send_agent' AND target_id = ?1 AND state = ?2 ORDER BY created_cursor",
+        )
+        .expect("prepare");
+    stmt.query_map([agent, state], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+fn wake_record(daemon: &AkortDaemon, wave_id: &str) -> Option<akort_daemon::state::WakeRecord> {
+    daemon.read(|s| s.internal.wave_meta[wave_id].wake_pending.clone())
+}
+
+struct AckRunner;
+
+impl akort_daemon::AgentRunner for AckRunner {
+    fn dispatch(
+        &self,
+        intent: akort_daemon::mission::AgentDispatch,
+    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
+    {
+        Box::pin(async move {
+            Ok(akort_daemon::DispatchAck::new(format!(
+                "ack:{}",
+                intent.intent_key
+            )))
+        })
+    }
+}
+
+/// Stops `member` while the runtime holds a claimed Send, so its wake is queued against the pre-dispatch fence.
+struct MidDispatchRunner {
+    daemon: Arc<AkortDaemon>,
+    member: String,
+}
+
+impl akort_daemon::AgentRunner for MidDispatchRunner {
+    fn dispatch(
+        &self,
+        intent: akort_daemon::mission::AgentDispatch,
+    ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
+    {
+        Box::pin(async move {
+            assert_accepted(&stop(&self.daemon, &self.member).await);
+            Ok(akort_daemon::DispatchAck::new(format!(
+                "ack:{}",
+                intent.intent_key
+            )))
+        })
+    }
+}
+
+/// A sealed one-member wave under `parent`; returns `(wave_id, member)`.
+async fn sealed_wave(daemon: &AkortDaemon, parent: &str) -> (String, String) {
+    let id = v7();
+    assert_accepted(&open_wave(daemon, &id, parent, None).await);
+    let member = spawn_ok(daemon, parent, Some((&id, 1))).await;
+    assert_accepted(&seal(daemon, &id, 1).await);
+    (id, member)
 }
 
 /// A parent spawned through the scheduler, so its `child_count` tracks its wave members.
@@ -236,8 +311,10 @@ async fn parked_wake_is_delivered_once_on_parent_resume() {
 
     assert!(wave(&daemon, &id).wake_receipt.is_some());
     assert_eq!(wave_wakes(&daemon, &id), 0);
-    let pending = |d: &AkortDaemon| d.read(|s| s.internal.wave_meta[&id].wake_pending.clone());
-    assert!(pending(&daemon).is_some());
+    assert_eq!(
+        wake_record(&daemon, &id).map(|r| r.receipt_ref),
+        Some(String::new())
+    );
 
     let resume = || v1::ResumeAgentRequest {
         meta: meta(entity(&parent), 0),
@@ -245,15 +322,230 @@ async fn parked_wake_is_delivered_once_on_parent_resume() {
     };
     assert_accepted(&daemon.submit(&owner(), resume()).await.expect("resume"));
     assert_eq!(wave_wakes(&daemon, &id), 1);
-    assert!(pending(&daemon).is_none());
+    let carrier = sends(&daemon, &parent, "pending")[0].0.clone();
+    assert_eq!(
+        wake_record(&daemon, &id).map(|r| r.receipt_ref),
+        Some(carrier)
+    );
+
+    // Stop closes the undelivered carrier; the record survives and the next resume re-delivers it.
     assert_accepted(&stop(&daemon, &parent).await);
+    assert!(sends(&daemon, &parent, "pending").is_empty());
     assert_accepted(
         &daemon
             .submit(&owner(), resume())
             .await
             .expect("resume again"),
     );
+    assert_eq!(wave_wakes(&daemon, &id), 2);
+    assert_eq!(sends(&daemon, &parent, "pending").len(), 1);
+
+    let report = daemon.drain_agent_outbox(&AckRunner).await.expect("drain");
+    assert_eq!(report.settled, 1);
+    assert!(
+        wake_record(&daemon, &id).is_none(),
+        "delivered on turn start"
+    );
+    assert_accepted(&stop(&daemon, &parent).await);
+    assert_accepted(
+        &daemon
+            .submit(&owner(), resume())
+            .await
+            .expect("resume after delivery"),
+    );
+    assert_eq!(
+        wave_wakes(&daemon, &id),
+        2,
+        "a delivered wake is never re-sent"
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn two_waves_released_on_one_resume_share_one_dispatch() {
+    let (_dir, daemon) = seeded_with_pool("wave-two-on-resume").await;
+    let parent = wave_parent(&daemon).await;
+    let (w1, m1) = sealed_wave(&daemon, &parent).await;
+    let (w2, m2) = sealed_wave(&daemon, &parent).await;
+    assert_accepted(&stop(&daemon, &parent).await);
+    assert_accepted(&stop(&daemon, &m1).await);
+    assert_accepted(&stop(&daemon, &m2).await);
+    assert_eq!((wave_wakes(&daemon, &w1), wave_wakes(&daemon, &w2)), (0, 0));
+
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::ResumeAgentRequest {
+                    meta: meta(entity(&parent), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("resume"),
+    );
+    let pending = sends(&daemon, &parent, "pending");
+    assert_eq!(pending.len(), 1, "one continuation for both waves");
+    assert!(pending[0].1.contains(&w1) && pending[0].1.contains(&w2));
+
+    let generation = daemon
+        .active_turn_generation(&parent)
+        .expect("turn generation");
+    let report = daemon.drain_agent_outbox(&AckRunner).await.expect("drain");
+    assert_eq!(report.settled, 1);
+    assert!(wake_record(&daemon, &w1).is_none() && wake_record(&daemon, &w2).is_none());
+    assert_eq!(daemon.active_turn_generation(&parent), Some(generation + 1));
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn wakes_queued_across_txs_and_mid_dispatch_never_go_stale() {
+    let (_dir, daemon) = seeded_with_pool("wave-fence").await;
+    let parent = wave_parent(&daemon).await;
+    let (w1, m1) = sealed_wave(&daemon, &parent).await;
+    let (w2, m2) = sealed_wave(&daemon, &parent).await;
+    let (w3, m3) = sealed_wave(&daemon, &parent).await;
+
+    // Two barriers fired in separate commits merge into the one pending continuation.
+    assert_accepted(&stop(&daemon, &m1).await);
+    assert_accepted(&stop(&daemon, &m2).await);
+    let pending = sends(&daemon, &parent, "pending");
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].1.contains(&w1) && pending[0].1.contains(&w2));
+
+    // The third fires while that continuation is claimed, so it is queued against the old fence.
+    let runner = MidDispatchRunner {
+        daemon: daemon.clone(),
+        member: m3,
+    };
+    let report = daemon.drain_agent_outbox(&runner).await.expect("drain");
+    assert_eq!(report.settled, 1);
+    assert_eq!(sends(&daemon, &parent, "pending").len(), 1);
+    let report = daemon
+        .drain_agent_outbox(&AckRunner)
+        .await
+        .expect("drain re-fenced");
+    assert_eq!(
+        report.settled, 1,
+        "re-fenced wake dispatches instead of failing STALE_TURN"
+    );
+    for id in [&w1, &w2, &w3] {
+        assert!(wake_record(&daemon, id).is_none(), "{id} delivered");
+    }
+    assert!(sends(&daemon, &parent, "pending").is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn restart_delivers_a_wake_parked_for_a_done_parent() {
+    let (_dir, daemon) = seeded_with_pool("wave-done-restart").await;
+    let parent = wave_parent(&daemon).await;
+    let (id, member) = sealed_wave(&daemon, &parent).await;
+    let done = parent.clone();
+    daemon
+        .host(move |tx| {
+            let mut agent = tx.get::<v1::Agent>(&done).cloned().expect("parent");
+            agent.state = Some(v1::AgentState::Done as i32);
+            tx.put(agent);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("parent done");
+    assert_accepted(&stop(&daemon, &member).await);
+    assert_eq!(wave_wakes(&daemon, &id), 0, "parked for a Done parent");
+
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::RestartAgentRequest {
+                    meta: meta(entity(&parent), 0),
+                    context_policy: Some(v1::ContextPolicy::Keep as i32),
+                },
+            )
+            .await
+            .expect("restart"),
+    );
     assert_eq!(wave_wakes(&daemon, &id), 1);
+    let report = daemon.drain_agent_outbox(&AckRunner).await.expect("drain");
+    assert!(report.settled >= 1);
+    assert!(wake_record(&daemon, &id).is_none());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn require_excuse_sees_the_explicit_stop_it_is_evaluated_for() {
+    let (_dir, daemon) = seeded_with_pool("wave-excuse").await;
+    let parent = wave_parent(&daemon).await;
+    let id = v7();
+    let opened = daemon
+        .submit(
+            &owner(),
+            v1::OpenWaveRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                wave_id: id.clone(),
+                parent_id: parent.clone(),
+                rule: Some(v1::WaveRule::All as i32),
+                expected_count: Some(1),
+                failure_policy: Some(v1::WaveFailurePolicy::RequireExcuse as i32),
+            },
+        )
+        .await
+        .expect("open");
+    assert_accepted(&opened);
+    let member = spawn_ok(&daemon, &parent, Some((&id, 1))).await;
+    assert_accepted(&stop(&daemon, &member).await);
+    let results = wave(&daemon, &id)
+        .wake_receipt
+        .and_then(|r| r.result)
+        .expect("fired")
+        .id;
+    let body = daemon.read(|s| {
+        String::from_utf8(
+            s.get::<v1::Chunk>(&format!("{results}/0"))
+                .expect("chunk")
+                .data
+                .clone(),
+        )
+        .expect("utf8")
+    });
+    assert!(body.contains("\"outcome\":\"unsatisfied\""), "{body}");
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn turn_boundary_keeps_a_queued_wave_wake_dispatchable() {
+    let (_dir, daemon) = seeded_with_pool("wave-turn-boundary").await;
+    let parent = wave_parent(&daemon).await;
+    let pin_agent = parent.clone();
+    daemon
+        .host(move |tx| {
+            let generation = akort_daemon::mcp::auth::next_pin_generation(tx, &pin_agent, 1)?;
+            tx.put(v1::Pin {
+                r#ref: Some(tx.make_ref("pins", &pin_agent, generation)),
+                agent_id: pin_agent.clone(),
+                generation,
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("pin");
+    let (id, member) = sealed_wave(&daemon, &parent).await;
+    assert_accepted(&stop(&daemon, &member).await);
+    assert_eq!(sends(&daemon, &parent, "pending").len(), 1);
+
+    end_turn(&daemon, &parent).await.expect("turn boundary");
+    assert_eq!(
+        sends(&daemon, &parent, "pending").len(),
+        1,
+        "turn end neither closes nor forks it"
+    );
+    let report = daemon.drain_agent_outbox(&AckRunner).await.expect("drain");
+    assert_eq!(report.settled, 1);
+    assert!(wake_record(&daemon, &id).is_none());
     shutdown(daemon);
 }
 
@@ -661,4 +953,78 @@ async fn stranded_claims_recover_from_the_outbox_outcome() {
     let after = runs(&daemon, ids::WATCHER_PRS);
     assert_eq!(after.last().map(|r| r.2.as_str()), Some("woken"));
     shutdown(daemon);
+}
+
+#[tokio::test]
+async fn watchers_enabled_before_upgrade_get_a_cursor_and_run() {
+    let (_dir, daemon) = seeded("watchers-bootstrap");
+    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM watcher_cursors"), 0);
+    run_due(&daemon, now0()).await.expect("run due");
+    let claims = runs(&daemon, ids::WATCHER_PRS);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].2, "woken");
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn boot_pass_recovers_a_stranded_woken_claim_after_restart() {
+    let dir = TestDir::new("watchers-boot");
+    let daemon = open_seeded(&dir, clock());
+    set_watcher(
+        &daemon,
+        &owner(),
+        ids::WATCHER_PRS,
+        v1::WatcherAction::Enable,
+    )
+    .await
+    .map(|r| assert_accepted(&r))
+    .expect("enable");
+    run_due(&daemon, now0()).await.expect("run due");
+    let run_id = runs(&daemon, ids::WATCHER_PRS)[0].0.clone();
+    let wake_key: String = {
+        let conn = rusqlite::Connection::open_with_flags(
+            daemon.database_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open ledger");
+        conn.query_row(
+            "SELECT outcome FROM watcher_runs WHERE run_id = ?1",
+            [&run_id],
+            |row| row.get(0),
+        )
+        .expect("claim wake key")
+    };
+    assert_eq!(
+        wake_key,
+        run_intent_key(&run_id),
+        "claim persists its wake key"
+    );
+    let settled = wake_key.clone();
+    daemon
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
+                    [&settled],
+                )
+                .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("settle wake");
+    shutdown(daemon);
+
+    let later = Arc::new(akort_daemon::clock::ManualClock::new(
+        now0() + Duration::minutes(45),
+    ));
+    let reopened = open_seeded(&dir, later);
+    akort_daemon::maintenance::boot_pass(
+        &reopened,
+        &akort_daemon::plan_engine::verify::VerifyConfig::default(),
+    )
+    .await
+    .expect("boot pass");
+    assert_eq!(runs(&reopened, ids::WATCHER_PRS)[0].2, "expired");
+    shutdown(reopened);
 }
