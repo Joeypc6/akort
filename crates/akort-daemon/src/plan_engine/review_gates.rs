@@ -22,6 +22,8 @@ pub const STAGE_CHECK_UNMET: &str = "stage_check_unmet";
 pub const FIX_NOW_UNRESOLVED: &str = "fix_now_unresolved";
 pub const FIX_NOW_REREVIEW_REQUIRED: &str = "fix_now_rereview_required";
 pub const USE_LAND_LANE: &str = "use_land_lane";
+pub const BLOCKING_FINDING_OPEN: &str = "blocking_finding_open";
+pub const CI_EVIDENCE_MISSING: &str = "ci_evidence_missing";
 pub const WAITING_ON_CROSS_FAMILY_QUOTA: &str = "waiting_on_cross_family_quota";
 pub const REVIEW_ROUND_CAP: &str = "review_round_cap";
 
@@ -113,11 +115,26 @@ pub(crate) fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> D
         check_affected_mission(tx, &follow_up.affected_node_id)?;
         check_evidence_ref(tx, follow_up.evidence_ref.as_ref())?;
     }
-    let round = admit_review_round(tx, &lane_id)?;
+    // Only bound reviewer submits spend the round budget; an exempt Owner submit records a review without one.
+    let round = match &binding {
+        Some(_) => admit_review_round(tx, &node)?,
+        None => seed_review_rounds(tx, &node).saturating_add(1),
+    };
     let baseline_review_id = (round > 1 && node.review_count > 0)
         .then(|| format!("review-{lane_id}-{}", node.review_count));
     node.review_count += 1;
     let review_id = format!("review-{lane_id}-{}", node.review_count);
+    if binding.is_some() {
+        let actor = tx.actor.to_owned();
+        if let Some(bound) = tx
+            .internal()
+            .agents
+            .get_mut(&actor)
+            .and_then(|meta| meta.review_binding.as_mut())
+        {
+            bound.admitted_review_id = Some(review_id.clone());
+        }
+    }
     node.reviewed_sha = Some(request.reviewed_sha.clone());
     node.verdict = Some(decision as i32);
     node.review_slot_id = Some(request.review_slot_id.clone());
@@ -211,7 +228,42 @@ pub(crate) fn review_submit(tx: &mut Tx, request: &v1::ReviewSubmitRequest) -> D
     Ok(Accepted::completed(rev, result))
 }
 
-/// Bound reviewers submit only for their bound subject at the bound structural revision and review generation; the Owner is exempt.
+/// Why a submit does not match its reviewer's binding.
+pub(crate) enum BindingMismatch {
+    /// Another subject, slot, round or (code review) head: never this reviewer's to submit.
+    Subject,
+    /// The bound subject moved on; carries the node's current revision of the moved counter.
+    Stale(u64),
+}
+
+/// The one binding check behind ReviewSubmit authz and decide. A spec (`plan_id`) binding skips
+/// `head_sha` and `review_generation`; both kinds compare `structural_revision`. The Owner is exempt (callers skip it).
+pub(crate) fn binding_matches(
+    binding: &ReviewBinding,
+    request: &v1::ReviewSubmitRequest,
+    node: &v1::PlanNode,
+) -> Result<(), BindingMismatch> {
+    let (subject, spec) = binding_subject(binding);
+    if subject.is_empty()
+        || subject != node.id
+        || binding.review_slot_id != request.review_slot_id
+        || binding.round != request.review_round
+        || (!spec && binding.head_sha != request.reviewed_sha)
+    {
+        return Err(BindingMismatch::Subject);
+    }
+    if !spec && binding.review_generation != node.review_generation {
+        return Err(BindingMismatch::Stale(node.review_generation));
+    }
+    if binding.structural_revision != node.structural_revision {
+        return Err(BindingMismatch::Stale(node.structural_revision));
+    }
+    Ok(())
+}
+
+pub const REVIEW_ROUND_ALREADY_ADMITTED: &str = "review_round_already_admitted";
+
+/// Bound reviewers submit only what `binding_matches` admits, once per binding; the Owner (no Agent row) is exempt.
 fn check_submit_binding(
     tx: &Tx,
     node: &v1::PlanNode,
@@ -226,37 +278,49 @@ fn check_submit_binding(
         .get(tx.actor)
         .and_then(|meta| meta.review_binding.clone())
         .ok_or_else(|| issue(IssueCode::PermissionDenied))?;
-    let (subject, spec) = binding_subject(&binding);
-    if subject != node.id || binding.review_slot_id != request.review_slot_id {
-        return Err(issue(IssueCode::PermissionDenied));
+    match binding_matches(&binding, request, node) {
+        Ok(()) => {}
+        Err(BindingMismatch::Subject) => return Err(issue(IssueCode::PermissionDenied)),
+        Err(BindingMismatch::Stale(current)) => return Err(revision_conflict(current)),
     }
-    if !spec && (binding.head_sha != request.reviewed_sha || binding.round != request.review_round)
-    {
-        return Err(issue(IssueCode::PermissionDenied));
-    }
-    if !spec && binding.review_generation != node.review_generation {
-        return Err(revision_conflict(node.review_generation));
-    }
-    if binding.structural_revision != node.structural_revision {
-        return Err(revision_conflict(node.structural_revision));
+    if let Some(admitted) = &binding.admitted_review_id {
+        return Err(revision_conflict(node.revision).with_winner(v1::Ref {
+            kind: REVIEW_ROUND_ALREADY_ADMITTED.to_owned(),
+            id: admitted.clone(),
+            revision: 0,
+            environment_id: tx.env.to_owned(),
+        }));
     }
     Ok(Some(binding))
 }
 
-/// Rounds 1 and 2 are free; a later round needs an open PRODUCTION P0/P1 on the node and a one-shot override.
-fn admit_review_round(tx: &mut Tx, node_id: &str) -> Result<u32, Rejection> {
-    let meta = tx
-        .internal_ref()
-        .nodes
-        .get(node_id)
-        .cloned()
-        .unwrap_or_default();
-    let round = meta.review_rounds + 1;
+/// Rounds already spent on the node, seeding a node that predates `review_rounds` from its review history once.
+fn seed_review_rounds(tx: &mut Tx, node: &v1::PlanNode) -> u32 {
+    let meta = tx.internal().nodes.entry(node.id.clone()).or_default();
+    if !meta.review_rounds_seeded {
+        meta.review_rounds_seeded = true;
+        let history = u32::try_from(node.review_count).unwrap_or(u32::MAX);
+        meta.review_rounds = meta.review_rounds.max(history);
+    }
+    meta.review_rounds
+}
+
+/// Rounds 1 and 2 are free; a later round needs an open explicitly-PRODUCTION P0/P1 on the node and a one-shot override.
+fn admit_review_round(tx: &mut Tx, node: &v1::PlanNode) -> Result<u32, Rejection> {
+    let node_id = node.id.as_str();
+    let round = seed_review_rounds(tx, node).saturating_add(1);
     if round >= 3 {
         let production_blocker = tx.state().tables.findings.values().any(|finding| {
-            concerns(finding, node_id) && is_blocking(finding) && is_production(finding)
+            concerns(finding, node_id)
+                && is_blocking(finding)
+                && finding.code_kind == Some(CodeKind::Production as i32)
         });
-        if !production_blocker || meta.review_round_override.is_none() {
+        let overridden = tx
+            .internal_ref()
+            .nodes
+            .get(node_id)
+            .is_some_and(|meta| meta.review_round_override.is_some());
+        if !production_blocker || !overridden {
             return Err(gate_blocked(tx.make_ref(REVIEW_ROUND_CAP, node_id, 0), 1));
         }
     }
@@ -543,39 +607,13 @@ pub(super) fn prerequisite_blockers(
     out
 }
 
-/// Required, unsatisfied, unwaived checks of the agent's own stage (`Agent.stage_ref`): the one stage-owner rule for gate and rail.
-pub fn unmet_stage_checks<'a>(state: &'a DaemonState, agent_id: &str) -> Vec<&'a v1::StageCheck> {
-    let Some(stage_id) = state
-        .get::<v1::Agent>(agent_id)
-        .and_then(|agent| agent.stage_ref.as_ref())
-        .map(|stage| stage.id.as_str())
-    else {
-        return Vec::new();
-    };
+/// Blocking findings concerning the node, whatever their kind or triage disposition.
+pub fn blocking_findings<'a>(state: &'a DaemonState, node_id: &str) -> Vec<&'a v1::Finding> {
     state
         .tables
-        .stage_checks
+        .findings
         .values()
-        .filter(|check| {
-            check.stage_id == stage_id
-                && check.required
-                && !check.satisfied
-                && check.waiver.is_none()
-        })
-        .collect()
-}
-
-fn stage_check_blockers(state: &DaemonState, env: &str, node: &v1::PlanNode) -> Vec<v1::Blocker> {
-    unmet_stage_checks(state, &node.owner)
-        .into_iter()
-        .map(|check| {
-            blocker(
-                env,
-                &node.id,
-                check.r#ref.clone().unwrap_or_default(),
-                STAGE_CHECK_UNMET,
-            )
-        })
+        .filter(|finding| concerns(finding, node_id) && is_blocking(finding))
         .collect()
 }
 
@@ -586,9 +624,9 @@ pub fn compute_review_and_finding_blockers(
     env: &str,
     node_id: &str,
 ) -> Result<Vec<v1::Blocker>, DaemonError> {
-    let Some(node) = state.get::<v1::PlanNode>(node_id) else {
+    if state.get::<v1::PlanNode>(node_id).is_none() {
         return Ok(Vec::new());
-    };
+    }
     let mut out: Vec<v1::Blocker> = untriaged(state, node_id)
         .into_iter()
         .map(|finding| {
@@ -600,16 +638,18 @@ pub fn compute_review_and_finding_blockers(
             )
         })
         .collect();
-    for finding in state.tables.findings.values() {
-        if concerns(finding, node_id) && finding.kind.is_none() && is_blocking(finding) {
-            out.push(blocker(
-                env,
-                node_id,
-                finding.r#ref.clone().unwrap_or_default(),
-                "blocking_finding_open",
-            ));
-        }
-    }
+    out.extend(
+        blocking_findings(state, node_id)
+            .into_iter()
+            .map(|finding| {
+                blocker(
+                    env,
+                    node_id,
+                    finding.r#ref.clone().unwrap_or_default(),
+                    BLOCKING_FINDING_OPEN,
+                )
+            }),
+    );
     out.extend(prerequisite_blockers(state, env, node_id));
     let rereview = state.internal.nodes.get(node_id).and_then(|meta| {
         let after = meta.rereview_after_generation?;
@@ -626,7 +666,6 @@ pub fn compute_review_and_finding_blockers(
             FIX_NOW_REREVIEW_REQUIRED,
         ));
     }
-    out.extend(stage_check_blockers(state, env, node));
     out.extend(contracts::required_outputs_blockers(state, env, node_id));
     out.extend(scope::completion_gate(state, sql, env, node_id)?);
     Ok(out)
@@ -678,10 +717,12 @@ fn pr_blockers(
             ));
         }
     }
+    let mut observed = false;
     for check in state.tables.pr_checks.values() {
         if check.pr_id != ref_id(&pr.r#ref) || check.head_sha != head {
             continue;
         }
+        observed = true;
         let reason = match check.status.and_then(|raw| CheckStatus::try_from(raw).ok()) {
             Some(CheckStatus::Success | CheckStatus::Skipped) => continue,
             Some(CheckStatus::Pending | CheckStatus::Running) => "check_pending",
@@ -692,6 +733,15 @@ fn pr_blockers(
             lane_id,
             check.r#ref.clone().unwrap_or_default(),
             reason,
+        ));
+    }
+    // No CI observed at head is not green; a repo without CI opts out with `requires_pr = false`.
+    if !observed {
+        out.push(blocker(
+            env,
+            lane_id,
+            pr.r#ref.clone().unwrap_or_default(),
+            CI_EVIDENCE_MISSING,
         ));
     }
     let evidence_revision = state
@@ -728,7 +778,7 @@ pub fn lane_blockers(
     Ok(out)
 }
 
-/// MarkDone's gate: the core for PR-less nodes; for PR-requiring nodes the full LandLane gate plus an observed merge.
+/// MarkDone's gate: the core for PR-less nodes; for PR-requiring nodes the full LandLane gate, plus `use_land_lane` while the linked PR is unmerged.
 pub fn mark_done_blockers(
     state: &DaemonState,
     sql: &Connection,
@@ -742,9 +792,9 @@ pub fn mark_done_blockers(
         return compute_review_and_finding_blockers(state, sql, env, node_id);
     }
     let mut out = lane_blockers(state, sql, env, node_id, None)?;
-    let merged = lane_pr(state, node_id)
-        .is_some_and(|pr| pr.queue_state == Some(v1::MergeQueueState::Merged as i32));
-    if !merged {
+    let unmerged_pr = lane_pr(state, node_id)
+        .is_some_and(|pr| pr.queue_state != Some(v1::MergeQueueState::Merged as i32));
+    if unmerged_pr {
         out.push(blocker(env, node_id, node_ref(env, node_id), USE_LAND_LANE));
     }
     Ok(out)
@@ -861,7 +911,7 @@ pub fn lane_gate(
     }))
 }
 
-/// Shared MarkDone/LandLane rejection: untriaged first (with guardrail), then the first-attempt stage nudge, then the full blocker set.
+/// Shared MarkDone/LandLane rejection: untriaged first (an Err, so its guardrail is the only record), then Track B's stage nudge (an Ok receipt commits it whatever else blocks), then the full blocker set.
 fn completion_rejection(
     tx: &mut Tx,
     node: &v1::PlanNode,
@@ -881,15 +931,14 @@ fn completion_rejection(
             ),
         );
     }
-    if blockers.is_empty() {
-        return Ok(None);
-    }
-    let stage_only = blockers.iter().all(|b| b.reason_code == STAGE_CHECK_UNMET);
-    if stage_only && control::nudge_unmet(tx, &node.owner)? {
+    if control::completion_gate(tx, &node.owner)? {
         return Ok(Some(Accepted::intent(
             node.revision,
             Some(tx.make_ref(STAGE_CHECK_UNMET, &node.id, node.revision)),
         )));
+    }
+    if blockers.is_empty() {
+        return Ok(None);
     }
     let kind = if blockers.iter().any(|b| b.reason_code == USE_LAND_LANE) {
         USE_LAND_LANE
@@ -986,30 +1035,26 @@ fn record_approval(tx: &mut Tx, node_id: &str, generation: u64) {
     meta.approved_ownership_version = Some(meta.ownership_version);
 }
 
-/// Locks granted to the node after its approval snapshot, all disjoint from every other node's locks in the same repo.
-fn ownership_delta_disjoint(state: &DaemonState, node_id: &str) -> bool {
-    let Some(snapshot) = state
-        .internal
-        .nodes
-        .get(node_id)
-        .and_then(|meta| meta.approved_ownership_version)
-    else {
+/// Every ownership change since the approval snapshot is a grant this node still holds. Each scope
+/// change bumps `ownership_version` once, so a version with no held lock of this node is a release.
+fn ownership_delta_still_held(state: &DaemonState, node_id: &str) -> bool {
+    let Some(meta) = state.internal.nodes.get(node_id) else {
         return false;
     };
-    let locks = &state.tables.file_locks;
-    locks
+    let Some(snapshot) = meta.approved_ownership_version else {
+        return false;
+    };
+    let held: std::collections::BTreeSet<u64> = state
+        .tables
+        .file_locks
         .values()
         .filter(|lock| lock.holder_lane_id == node_id && lock.ownership_version > snapshot)
-        .all(|added| {
-            locks.values().all(|other| {
-                other.holder_lane_id == node_id
-                    || other.repo_id != added.repo_id
-                    || !super::grants::paths_overlap(&added.canonical_path, &other.canonical_path)
-            })
-        })
+        .map(|lock| lock.ownership_version)
+        .collect();
+    (snapshot + 1..=meta.ownership_version).all(|version| held.contains(&version))
 }
 
-/// Root-only CAS on `structural_revision` + `review_generation`; APPROVE keeps a disjoint-ownership approval, anything else forces re-review.
+/// Root/Owner CAS on `structural_revision` + `review_generation`; APPROVE keeps a prior approval, anything else forces re-review.
 pub fn review_delta(tx: &mut Tx, request: &v1::ReviewDeltaRequest) -> Decision {
     let node_id = node_target(&request.meta)?;
     let node = live_node(tx, &node_id)?;
@@ -1020,9 +1065,10 @@ pub fn review_delta(tx: &mut Tx, request: &v1::ReviewDeltaRequest) -> Decision {
         return Err(revision_conflict(node.review_generation));
     }
     let decision: v1::DeltaDecision = enum_field("decision", request.decision)?;
+    // Invariant: FileLocks are the durable ownership record and GrantFiles (prefix-exclusive) is the only way ownership grows, so held post-snapshot locks are disjoint by construction.
     let keep = decision == v1::DeltaDecision::Approve
         && node.verdict == Some(Verdict::Approve as i32)
-        && ownership_delta_disjoint(tx.state(), &node_id);
+        && ownership_delta_still_held(tx.state(), &node_id);
     if keep {
         record_approval(tx, &node_id, node.review_generation);
         return Ok(Accepted::completed(
@@ -1140,5 +1186,73 @@ mod tests {
         assert_eq!(family_of("antigravity", "neon"), "neon");
         assert_eq!(family_of("anthropic", "opus"), "anthropic");
         assert_ne!(family_of("opencode", "omni"), "openai");
+    }
+
+    #[tokio::test]
+    async fn untriaged_mark_done_rejection_carries_the_guardrail() {
+        use crate::clock::ManualClock;
+        use crate::daemon::DaemonConfig;
+        use crate::fixture::{at, ids};
+        use crate::state::NodeMeta;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("akort-gates-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let daemon = crate::AkortDaemon::open(
+            DaemonConfig::new(&dir)
+                .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                .with_atlas_seed(),
+        )
+        .expect("open daemon");
+        let rejection = daemon
+            .host(|tx| {
+                tx.internal().nodes.insert(
+                    "guarded".into(),
+                    NodeMeta {
+                        mission_id: ids::MISSION_LIVE.into(),
+                        repo_id: "atlas-app".into(),
+                        ..Default::default()
+                    },
+                );
+                tx.put(v1::PlanNode {
+                    id: "guarded".into(),
+                    kind: Some(PlanNodeKind::Build as i32),
+                    owner: ids::AGENT_EVENTS.into(),
+                    revision: 1,
+                    ..Default::default()
+                });
+                let r#ref = Some(tx.make_ref("findings", "f-guarded", 1));
+                tx.put(v1::Finding {
+                    r#ref,
+                    lane_id: "guarded".into(),
+                    state: Some(v1::FindingState::Open as i32),
+                    ..Default::default()
+                });
+                let request = v1::MarkDoneRequest {
+                    meta: Some(v1::CommandMeta {
+                        target: Some(v1::Target {
+                            node_id: Some("guarded".into()),
+                            ..Default::default()
+                        }),
+                        expected_revision: 1,
+                        ..Default::default()
+                    }),
+                };
+                Ok(mark_done(tx, &request).expect_err("untriaged blocks"))
+            })
+            .await
+            .expect("host")
+            .expect("decide");
+        assert_eq!(rejection.code(), Some(IssueCode::GateBlocked));
+        assert_eq!(
+            rejection.issue().blockers.as_ref().map(|b| b.kind.as_str()),
+            Some("lane_triage")
+        );
+        let guardrail = rejection.guardrail.expect("guardrail");
+        assert_eq!(guardrail.kind, GuardrailKind::UntriagedFindingBlocked);
+        assert_eq!(guardrail.mission_id, ids::MISSION_LIVE);
+        assert_eq!(guardrail.plan_node_id.as_deref(), Some("guarded"));
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,10 +28,10 @@ pub mod verify;
 
 use grants::unsettled_claims;
 pub(crate) use grants::{grant_files, release_files};
+use review_gates::prerequisite_blockers;
 pub use review_gates::{
     blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_pr, untriaged,
 };
-use review_gates::{finding_state, prerequisite_blockers};
 pub(crate) use review_gates::{
     land_lane, mark_done, review_submit, triage_finding, update_finding,
 };
@@ -785,27 +785,6 @@ fn pending_lane_intents(
     Ok(count)
 }
 
-fn open_blocking_findings(state: &DaemonState, lane_id: &str) -> u64 {
-    state
-        .tables
-        .findings
-        .values()
-        .filter(|finding| {
-            let blocking = matches!(
-                finding
-                    .severity
-                    .and_then(|raw| v1::Severity::try_from(raw).ok()),
-                Some(v1::Severity::P0 | v1::Severity::P1)
-            );
-            let open = matches!(
-                finding_state(finding),
-                Some(v1::FindingState::Open | v1::FindingState::Assigned)
-            );
-            finding.lane_id == lane_id && finding.kind.is_none() && blocking && open
-        })
-        .count() as u64
-}
-
 /// Claims an effect against a live node; a claim racing after the node was folded fails.
 pub(crate) fn claim_effect(
     tx: &mut Tx,
@@ -1007,14 +986,8 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
                 untriaged_count,
             ));
         }
-        let blockers = if !node_meta.done && lane_pr(tx.state(), &node.id).is_some() {
-            lane_blockers(tx.state(), tx.sql, tx.env, &node.id, None)
-                .map_err(review_gates::decide_error)?
-                .len() as u64
-        } else {
-            prerequisite_blockers(tx.state(), tx.env, &node.id).len() as u64
-                + open_blocking_findings(tx.state(), &node.id)
-        };
+        let blockers = prerequisite_blockers(tx.state(), tx.env, &node.id).len() as u64
+            + review_gates::blocking_findings(tx.state(), &node.id).len() as u64;
         if blockers > 0 {
             return Err(gate_blocked(
                 tx.make_ref("lane_blockers", &node.id, node.revision),

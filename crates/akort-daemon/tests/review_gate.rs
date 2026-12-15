@@ -234,7 +234,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
             .map(|b| b.kind.as_str()),
         Some("lane_blockers")
     );
-    // Wave 3C: a HOTFIX requires a PR, so MarkDone points at LandLane; the landing settlement is simulated.
+    // Wave 3C: a HOTFIX requires a PR; with none linked yet MarkDone blocks on the missing PR. The landing settlement is simulated.
     let hotfix_done = daemon
         .submit(
             &owner(),
@@ -251,7 +251,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
             .as_ref()
             .and_then(|i| i.blockers.as_ref())
             .map(|b| b.kind.as_str()),
-        Some("use_land_lane")
+        Some("lane_blockers")
     );
     settle_landed(&daemon, &hotfix_id).await;
 

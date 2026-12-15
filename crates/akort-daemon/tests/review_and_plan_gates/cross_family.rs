@@ -293,6 +293,258 @@ fn ref_id(account: &v1::Account) -> String {
         .unwrap_or_default()
 }
 
+fn neon() -> v1::RouteTarget {
+    route(
+        ids::HARNESS_ANTIGRAVITY,
+        ids::MODEL_NEON,
+        ids::POOL_ANTIGRAVITY,
+    )
+}
+
+fn waiting_on(rejection: &v1::Receipt, author: &str) {
+    assert_rejected(rejection, IssueCode::GateBlocked);
+    let blockers = rejection
+        .issue
+        .as_ref()
+        .and_then(|i| i.blockers.as_ref())
+        .expect("typed blockers");
+    assert_eq!(blockers.kind, review_gates::WAITING_ON_CROSS_FAMILY_QUOTA);
+    assert_eq!(blockers.id, author);
+}
+
+fn spec_review_spawn(pool_hint: &str) -> v1::SpawnRequest {
+    v1::SpawnRequest {
+        role_key: "spec_reviewer".into(),
+        action: Some(v1::SpawnAction::RequestSpecReview as i32),
+        head_sha: String::new(),
+        ..review_spawn(Some(pool_hint))
+    }
+}
+
+#[tokio::test]
+async fn ownerless_spec_review_routes_by_the_spawning_parents_family() {
+    let dir = TestDir::new("xfam-spec-parent");
+    let daemon = open_seeded(&dir, clock());
+    host(&daemon, |tx| {
+        let mut node = tx
+            .get::<v1::PlanNode>(ids::NODE_MAP_VIEW)
+            .cloned()
+            .expect("node");
+        node.owner = String::new();
+        tx.put(node);
+    })
+    .await;
+    assert_eq!(
+        pinned_harness(&daemon, ids::AGENT_COORDINATOR).as_deref(),
+        Some(ids::HARNESS_CLAUDE),
+        "the spawning parent runs on claude"
+    );
+    let agents = daemon.read(|s| s.tables.agents.len());
+    let same = spawn(&daemon, spec_review_spawn(ids::POOL_CLAUDE)).await;
+    waiting_on(&same, ids::AGENT_COORDINATOR);
+    assert_eq!(daemon.read(|s| s.tables.agents.len()), agents);
+    let other = spawn(&daemon, spec_review_spawn(ids::POOL_CODEX_ATLAS)).await;
+    assert_accepted(&other);
+    let reviewer = other.result.expect("spec reviewer").id;
+    assert_eq!(
+        pinned_harness(&daemon, &reviewer).as_deref(),
+        Some(ids::HARNESS_CODEX)
+    );
+}
+
+#[tokio::test]
+async fn pool_hint_branch_skips_a_same_family_hint() {
+    let dir = TestDir::new("xfam-pool-hint");
+    let daemon = open_seeded(&dir, clock());
+    // The lane owner runs on codex: a codex pool hint is the author's family, a claude hint is not.
+    let same = spawn(&daemon, review_spawn(Some(ids::POOL_CODEX_ATLAS))).await;
+    waiting_on(&same, ids::AGENT_MAP_VIEW);
+    let other = spawn(&daemon, review_spawn(Some(ids::POOL_CLAUDE))).await;
+    assert_accepted(&other);
+    let reviewer = other.result.expect("reviewer").id;
+    assert_eq!(
+        pinned_harness(&daemon, &reviewer).as_deref(),
+        Some(ids::HARNESS_CLAUDE)
+    );
+}
+
+#[tokio::test]
+async fn cross_family_cooldown_rejects_a_fresh_spawn_instead_of_queueing_it() {
+    let dir = TestDir::new("xfam-cooldown-spawn");
+    let daemon = open_seeded(&dir, clock());
+    // The cross-family route (the parent's claude pool) exists, but every account in it is cooling down.
+    host(&daemon, |tx| {
+        let claude_accounts: Vec<v1::Account> = tx
+            .rows::<v1::Account>()
+            .values()
+            .filter(|a| a.harness_key == ids::HARNESS_CLAUDE)
+            .cloned()
+            .collect();
+        for mut account in claude_accounts {
+            account.status = Some(v1::AccountLifecycleStatus::AccountStatusCooldown as i32);
+            account.resets_at = Some(akort_daemon::clock::ts(akort_daemon::fixture::at(13, 0)));
+            tx.put(account);
+        }
+    })
+    .await;
+    let agents = daemon.read(|s| s.tables.agents.len());
+    let blocked = spawn(&daemon, review_spawn(None)).await;
+    waiting_on(&blocked, ids::AGENT_MAP_VIEW);
+    assert_eq!(
+        daemon.read(|s| s.tables.agents.len()),
+        agents,
+        "no queued reviewer is left behind"
+    );
+}
+
+#[tokio::test]
+async fn tier1_rollover_skips_a_same_family_account_and_leaves_a_readable_wait() {
+    let dir = TestDir::new("xfam-tier1");
+    let daemon = open_seeded(&dir, clock());
+    let spawned = spawn(&daemon, review_spawn(None)).await;
+    let reviewer = spawned.result.expect("reviewer").id;
+    assert_eq!(
+        pinned_harness(&daemon, &reviewer).as_deref(),
+        Some(ids::HARNESS_CLAUDE)
+    );
+    // The author joins the reviewer's family; the pool still holds another healthy claude account.
+    repin(&daemon, ids::AGENT_MAP_VIEW, claude()).await;
+    let (generation, account) = daemon.read(|s| {
+        let pin = s.get::<v1::Pin>(&reviewer).expect("pin");
+        (pin.generation, pin.account_key.clone())
+    });
+    let outcome = daemon
+        .report_provider_error(
+            &reviewer,
+            generation,
+            v1::ProviderError {
+                class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
+                resets_at: Some(akort_daemon::clock::ts(akort_daemon::fixture::at(13, 0))),
+                reason_code: "weekly_cap".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("quota report");
+    match outcome {
+        akort_daemon::scheduler::ErrorOutcome::Applied { pin, .. } => assert!(pin.is_none()),
+        akort_daemon::scheduler::ErrorOutcome::Stale => panic!("report applies"),
+    }
+    let (pin, agent) = daemon.read(|s| {
+        (
+            s.get::<v1::Pin>(&reviewer).cloned().expect("pin"),
+            s.get::<v1::Agent>(&reviewer).cloned().expect("agent"),
+        )
+    });
+    assert_eq!((pin.generation, pin.account_key), (generation, account));
+    assert_eq!(agent.state, Some(v1::AgentState::Queued as i32));
+    let wait = agent.overlay.and_then(|o| o.error).expect("wait overlay");
+    assert_eq!(
+        wait.reason_code,
+        review_gates::WAITING_ON_CROSS_FAMILY_QUOTA
+    );
+    assert_eq!(wait.class, Some(v1::ErrorClass::MacroQuotaExhausted as i32));
+}
+
+#[tokio::test]
+async fn failback_will_not_return_a_reviewer_to_a_same_family_primary() {
+    let dir = TestDir::new("xfam-failback");
+    let daemon = open_seeded(&dir, clock());
+    reviewer_policy(&daemon, claude(), neon()).await;
+    let spawned = spawn(&daemon, review_spawn(None)).await;
+    let reviewer = spawned.result.expect("reviewer").id;
+    assert_eq!(
+        pinned_harness(&daemon, &reviewer).as_deref(),
+        Some(ids::HARNESS_CLAUDE)
+    );
+    // The reviewer sits on the fallback while its author moves onto the primary's family.
+    let on_fallback = reviewer.clone();
+    host(&daemon, move |tx| {
+        let mut pin = tx.get::<v1::Pin>(&on_fallback).cloned().expect("pin");
+        pin.route = Some(neon());
+        tx.put(pin);
+        tx.internal()
+            .agents
+            .get_mut(&on_fallback)
+            .expect("agent meta")
+            .route_ordinal = 1;
+    })
+    .await;
+    repin(&daemon, ids::AGENT_MAP_VIEW, claude()).await;
+    end_turn(&daemon, &reviewer).await.expect("settle the turn");
+    let generation = daemon.read(|s| s.get::<v1::Pin>(&reviewer).map_or(0, |p| p.generation));
+    let rejected = daemon
+        .submit(
+            &owner(),
+            v1::FailbackRequest {
+                meta: meta(entity(&reviewer), 0),
+                pin_generation: generation,
+            },
+        )
+        .await
+        .expect("failback");
+    waiting_on(&rejected, ids::AGENT_MAP_VIEW);
+    assert_eq!(
+        pinned_harness(&daemon, &reviewer).as_deref(),
+        Some(ids::HARNESS_ANTIGRAVITY)
+    );
+}
+
+#[tokio::test]
+async fn deferred_switch_into_a_same_family_route_settles_with_the_typed_wait() {
+    let dir = TestDir::new("xfam-deferred");
+    let daemon = open_seeded(&dir, clock());
+    let spawned = spawn(&daemon, review_spawn(None)).await;
+    let reviewer = spawned.result.expect("reviewer").id;
+    let generation = daemon.read(|s| s.get::<v1::Pin>(&reviewer).map_or(0, |p| p.generation));
+    // Cross-family when requested: the author runs on codex and the target is neon.
+    let queued = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&reviewer), 0),
+                agent_id: reviewer.clone(),
+                target_route: Some(neon()),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: generation,
+                target_account_key: None,
+            },
+        )
+        .await
+        .expect("next-turn switch");
+    assert_eq!(
+        queued.phase,
+        Some(v1::ReceiptPhase::Accepted as i32),
+        "{queued:?}"
+    );
+    // By the turn boundary the author has moved onto the target's family.
+    repin(&daemon, ids::AGENT_MAP_VIEW, neon()).await;
+    let applied = end_turn(&daemon, &reviewer).await.expect("turn boundary");
+    assert!(applied.is_none(), "the switch is not applied");
+    assert_eq!(
+        pinned_harness(&daemon, &reviewer).as_deref(),
+        Some(ids::HARNESS_CLAUDE)
+    );
+    let settled = match daemon
+        .get_receipt(
+            &owner(),
+            v1::ReceiptQuery {
+                environment_id: ids::ENV_LOCAL.into(),
+                device_id: owner().device,
+                client_request_id: queued.client_request_id.clone(),
+            },
+        )
+        .await
+        .expect("receipt lookup")
+        .lookup
+    {
+        Some(v1::receipt_lookup::Lookup::Receipt(receipt)) => receipt,
+        other => panic!("expected the settled receipt, got {other:?}"),
+    };
+    waiting_on(&settled, ids::AGENT_MAP_VIEW);
+}
+
 #[tokio::test]
 async fn resolve_review_binds_structural_revision_and_review_generation() {
     let dir = TestDir::new("xfam-binding");
@@ -446,7 +698,6 @@ async fn review_delta_keeps_approval_for_a_disjoint_ownership_addition() {
 }
 
 #[tokio::test]
-#[ignore = "R-A1 fix round: grants now reject prefix-overlapping locks, so review_delta must also check declared ownership"]
 async fn review_delta_invalidates_an_overlapping_ownership_addition() {
     let dir = TestDir::new("delta-overlap");
     let daemon = open_seeded(&dir, clock());
@@ -454,7 +705,22 @@ async fn review_delta_invalidates_an_overlapping_ownership_addition() {
     add(&daemon, "holder").await;
     grant(&daemon, "holder", "src/shared").await;
     approve(&daemon, "overlap").await;
-    grant(&daemon, "overlap", "src/shared/a.rs").await;
+    let version = plan_node(&daemon, "overlap").ownership_version;
+    let overlapping = daemon
+        .submit(
+            &owner(),
+            v1::GrantFilesRequest {
+                meta: meta(node("overlap"), 0),
+                repo_id: "atlas-app".into(),
+                ownership_version: version,
+                paths: vec!["src/shared/a.rs".into()],
+                batch_ref: None,
+            },
+        )
+        .await
+        .expect("overlapping grant");
+    assert_rejected(&overlapping, IssueCode::GateBlocked);
+    grant(&daemon, "overlap", "src/own/a.rs").await;
     let before = plan_node(&daemon, "overlap");
     assert_accepted(
         &delta(
@@ -466,6 +732,58 @@ async fn review_delta_invalidates_an_overlapping_ownership_addition() {
         .await,
     );
     let after = plan_node(&daemon, "overlap");
+    assert!(
+        approved(&after),
+        "only the disjoint addition reached the delta"
+    );
+    assert_eq!(after.review_generation, before.review_generation);
+}
+
+#[tokio::test]
+async fn review_delta_invalidates_when_an_added_lock_was_released() {
+    let dir = TestDir::new("delta-released");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "released").await;
+    approve(&daemon, "released").await;
+    let version = plan_node(&daemon, "released").ownership_version;
+    let granted = daemon
+        .submit(
+            &owner(),
+            v1::GrantFilesRequest {
+                meta: meta(node("released"), 0),
+                repo_id: "atlas-app".into(),
+                ownership_version: version,
+                paths: vec!["src/released/a.rs".into()],
+                batch_ref: None,
+            },
+        )
+        .await
+        .expect("grant");
+    assert_accepted(&granted);
+    let released = daemon
+        .submit(
+            &owner(),
+            v1::ReleaseFilesRequest {
+                meta: meta(node("released"), 0),
+                grant_ref: granted.result.clone(),
+                repo_id: String::new(),
+                ownership_version: 0,
+            },
+        )
+        .await
+        .expect("release");
+    assert_accepted(&released);
+    let before = plan_node(&daemon, "released");
+    assert_accepted(
+        &delta(
+            &daemon,
+            "released",
+            before.review_generation,
+            v1::DeltaDecision::Approve,
+        )
+        .await,
+    );
+    let after = plan_node(&daemon, "released");
     assert_eq!(after.verdict, None);
     assert_eq!(after.review_generation, before.review_generation + 1);
 }
@@ -489,4 +807,315 @@ async fn review_delta_reject_requires_re_review() {
     let after = plan_node(&daemon, "rejected");
     assert_eq!(after.verdict, None);
     assert_eq!(after.review_generation, before.review_generation + 1);
+}
+
+fn review_delta_request(daemon: &AkortDaemon, id: &str, device: String) -> v1::ReviewDeltaRequest {
+    let current = plan_node(daemon, id);
+    v1::ReviewDeltaRequest {
+        meta: Some(v1::CommandMeta {
+            client_request_id: rid(),
+            target: Some(node(id)),
+            expected_revision: 0,
+            device_id: device,
+        }),
+        structural_revision: current.structural_revision,
+        review_generation: current.review_generation,
+        decision: Some(v1::DeltaDecision::Approve as i32),
+    }
+}
+
+/// An authenticated actor for an existing fixture or spawned agent, with a ledger token like a real session.
+pub(super) fn agent_actor(daemon: &AkortDaemon, agent: &str) -> akort_daemon::Actor {
+    let (role, epoch, pin) = daemon.read(|s| {
+        (
+            s.get::<v1::Agent>(agent).expect("agent").role_key.clone(),
+            s.internal.missions[ids::MISSION_LIVE].owner_epoch,
+            s.tables.pins.get(agent).map_or(0, |p| p.generation),
+        )
+    });
+    let token = format!("tok-{agent}");
+    rusqlite::Connection::open(daemon.database_path())
+        .expect("ledger")
+        .execute(
+            "INSERT OR IGNORE INTO agent_tokens (token_id, agent_id, role_key, mission_id, owner_epoch, pin_generation, secret_digest, revoked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'digest', 0)",
+            rusqlite::params![token, agent, role, ids::MISSION_LIVE, epoch as i64, pin as i64],
+        )
+        .expect("seed agent token");
+    akort_daemon::Actor::agent(token, agent, role, ids::MISSION_LIVE, epoch, pin)
+}
+
+/// Requests a code (`spec == false`) or spec review of `lane` from the coordinator and returns the bound reviewer.
+pub(super) async fn bound_reviewer(
+    daemon: &AkortDaemon,
+    lane: &str,
+    slot: Option<&str>,
+    spec: bool,
+) -> String {
+    let (role, action) = if spec {
+        ("spec_reviewer", v1::SpawnAction::RequestSpecReview)
+    } else {
+        ("reviewer", v1::SpawnAction::RequestReview)
+    };
+    let receipt = spawn(
+        daemon,
+        v1::SpawnRequest {
+            role_key: role.into(),
+            action: Some(action as i32),
+            lane_id: lane.into(),
+            head_sha: if spec { String::new() } else { "sha-1".into() },
+            review_slot_id: slot.unwrap_or_default().into(),
+            route_ref: None,
+            ..review_spawn(None)
+        },
+    )
+    .await;
+    assert_accepted(&receipt);
+    receipt.result.expect("reviewer").id
+}
+
+/// Submits `verdict` on `lane` exactly as `reviewer`'s current binding allows, through authz.
+pub(super) async fn bound_submit(
+    daemon: &AkortDaemon,
+    reviewer: &str,
+    lane: &str,
+    verdict: v1::Verdict,
+    blocking_findings: Vec<v1::FindingInput>,
+) -> Result<v1::Receipt, tonic::Status> {
+    let actor = agent_actor(daemon, reviewer);
+    let binding = daemon.read(|s| {
+        s.internal.agents[reviewer]
+            .review_binding
+            .clone()
+            .expect("binding")
+    });
+    let current = plan_node(daemon, lane);
+    daemon
+        .submit(
+            &actor,
+            v1::ReviewSubmitRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(node(lane)),
+                    expected_revision: current.revision,
+                    device_id: actor.device.clone(),
+                }),
+                reviewed_sha: if binding.head_sha.is_empty() {
+                    "spec-sha".into()
+                } else {
+                    binding.head_sha.clone()
+                },
+                review_slot_id: binding.review_slot_id.clone(),
+                review_generation: current.review_generation,
+                review_round: binding.round,
+                verdict: Some(v1::ReviewVerdict {
+                    verdict: Some(verdict as i32),
+                    blocking_findings,
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+}
+
+fn review_rounds(daemon: &AkortDaemon, id: &str) -> u32 {
+    daemon.read(|s| s.internal.nodes[id].review_rounds)
+}
+
+fn p1(id: &str, code_kind: v1::CodeKind) -> v1::FindingInput {
+    v1::FindingInput {
+        severity: Some(v1::Severity::P1 as i32),
+        summary: "bug".into(),
+        affected_node_id: id.into(),
+        code_kind: Some(code_kind as i32),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_paired_device_may_not_review_delta() {
+    let dir = TestDir::new("delta-device");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "dev").await;
+    approve(&daemon, "dev").await;
+    let device = akort_daemon::Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let request = review_delta_request(&daemon, "dev", device.device.clone());
+    let denied = daemon.submit(&device, request).await.expect_err("denied");
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
+}
+
+#[tokio::test]
+async fn only_root_among_agents_may_review_delta() {
+    let dir = TestDir::new("delta-agents");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "agents").await;
+    approve(&daemon, "agents").await;
+    let worker = agent_actor(&daemon, ids::AGENT_MAP_VIEW);
+    let request = review_delta_request(&daemon, "agents", worker.device.clone());
+    let denied = daemon.submit(&worker, request).await.expect_err("denied");
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
+    let root = agent_actor(&daemon, ids::AGENT_COORDINATOR);
+    let request = review_delta_request(&daemon, "agents", root.device.clone());
+    assert_accepted(&daemon.submit(&root, request).await.expect("root delta"));
+}
+
+#[tokio::test]
+async fn a_spec_review_recheck_passes_authz_and_submit_alike() {
+    let dir = TestDir::new("spec-recheck");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "spec").await;
+    let reviewer = bound_reviewer(&daemon, "spec", None, true).await;
+    let first = bound_submit(
+        &daemon,
+        &reviewer,
+        "spec",
+        v1::Verdict::RequestChanges,
+        vec![],
+    );
+    assert_accepted(&first.await.expect("round 1"));
+    let rebound = bound_reviewer(&daemon, "spec", None, true).await;
+    assert_eq!(rebound, reviewer, "the warm spec reviewer is re-bound");
+    let binding = daemon.read(|s| {
+        s.internal.agents[&reviewer]
+            .review_binding
+            .clone()
+            .expect("binding")
+    });
+    assert_eq!((binding.round, binding.admitted_review_id), (2, None));
+    let recheck = bound_submit(&daemon, &reviewer, "spec", v1::Verdict::Approve, vec![]);
+    assert_accepted(&recheck.await.expect("round 2"));
+    assert_eq!(review_rounds(&daemon, "spec"), 2);
+}
+
+#[tokio::test]
+async fn an_upgraded_node_seeds_its_rounds_from_review_history() {
+    let dir = TestDir::new("rounds-seed");
+    let daemon = open_seeded(&dir, clock());
+    assert_eq!(plan_node(&daemon, ids::NODE_MAP_VIEW).review_count, 2);
+    assert_eq!(review_rounds(&daemon, ids::NODE_MAP_VIEW), 0);
+    let reviewer = bound_reviewer(&daemon, ids::NODE_MAP_VIEW, None, false).await;
+    let third = bound_submit(
+        &daemon,
+        &reviewer,
+        ids::NODE_MAP_VIEW,
+        v1::Verdict::Approve,
+        vec![],
+    )
+    .await
+    .expect("submit");
+    assert_rejected(&third, IssueCode::GateBlocked);
+    assert_eq!(
+        blocker_kind(&third).as_deref(),
+        Some(review_gates::REVIEW_ROUND_CAP)
+    );
+}
+
+#[tokio::test]
+async fn an_owner_review_spends_no_reviewer_round() {
+    let dir = TestDir::new("rounds-owner");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "owned").await;
+    approve(&daemon, "owned").await;
+    assert_eq!(review_rounds(&daemon, "owned"), 0);
+    let reviewer = bound_reviewer(&daemon, "owned", None, false).await;
+    let first = bound_submit(&daemon, &reviewer, "owned", v1::Verdict::Approve, vec![]);
+    assert_accepted(&first.await.expect("submit"));
+    assert_eq!(review_rounds(&daemon, "owned"), 1);
+}
+
+#[tokio::test]
+async fn a_same_binding_retry_does_not_consume_a_round() {
+    let dir = TestDir::new("rounds-retry");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "retry").await;
+    let reviewer = bound_reviewer(&daemon, "retry", None, false).await;
+    let first = bound_submit(
+        &daemon,
+        &reviewer,
+        "retry",
+        v1::Verdict::RequestChanges,
+        vec![],
+    );
+    assert_accepted(&first.await.expect("round 1"));
+    let retry = bound_submit(
+        &daemon,
+        &reviewer,
+        "retry",
+        v1::Verdict::RequestChanges,
+        vec![],
+    )
+    .await
+    .expect("retry");
+    assert_rejected(&retry, IssueCode::RevisionConflict);
+    let winner = retry
+        .issue
+        .as_ref()
+        .and_then(|i| i.winner.clone())
+        .expect("winner");
+    assert_eq!(winner.kind, review_gates::REVIEW_ROUND_ALREADY_ADMITTED);
+    assert_eq!(review_rounds(&daemon, "retry"), 1);
+    let fresh = bound_reviewer(&daemon, "retry", Some("slot-fresh"), false).await;
+    assert_ne!(fresh, reviewer);
+    let second = bound_submit(
+        &daemon,
+        &fresh,
+        "retry",
+        v1::Verdict::RequestChanges,
+        vec![],
+    );
+    assert_accepted(&second.await.expect("fresh reviewer"));
+    assert_eq!(
+        review_rounds(&daemon, "retry"),
+        2,
+        "a fresh reviewer never resets the count"
+    );
+}
+
+#[tokio::test]
+async fn an_unspecified_p1_does_not_unlock_a_third_round() {
+    let dir = TestDir::new("rounds-unspecified");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "third").await;
+    for round in 1..=2 {
+        let reviewer =
+            bound_reviewer(&daemon, "third", Some(&format!("slot-{round}")), false).await;
+        let blocking = vec![p1("third", v1::CodeKind::Unspecified)];
+        let submit = bound_submit(
+            &daemon,
+            &reviewer,
+            "third",
+            v1::Verdict::RequestChanges,
+            blocking,
+        );
+        assert_accepted(&submit.await.expect("free round"));
+    }
+    let edit = daemon
+        .submit(
+            &owner(),
+            v1::EditNodeRequest {
+                meta: meta(node("third"), node_revision(&daemon, "third")),
+                patch_ref: Some(v1::Ref {
+                    kind: "review_round_override".into(),
+                    id: "needs a third look".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("override");
+    assert_accepted(&edit);
+    let reviewer = bound_reviewer(&daemon, "third", Some("slot-3"), false).await;
+    let capped = bound_submit(
+        &daemon,
+        &reviewer,
+        "third",
+        v1::Verdict::RequestChanges,
+        vec![],
+    )
+    .await
+    .expect("third round");
+    assert_rejected(&capped, IssueCode::GateBlocked);
+    assert_eq!(
+        blocker_kind(&capped).as_deref(),
+        Some(review_gates::REVIEW_ROUND_CAP)
+    );
 }

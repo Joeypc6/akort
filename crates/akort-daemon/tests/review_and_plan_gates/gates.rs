@@ -356,67 +356,91 @@ async fn mark_done_succeeds_on_non_pr_nodes() {
 async fn pr_nodes_complete_only_through_land_lane() {
     let dir = TestDir::new("gates-pr");
     let daemon = open_seeded(&dir, clock());
-    add(&daemon, "pr-lane", v1::PlanNodeKind::Lane, None).await;
+    landable_pr_node(&daemon, "pr-lane", v1::MergeQueueState::Queued).await;
     add(&daemon, "pr-build", v1::PlanNodeKind::Build, Some(true)).await;
     add(&daemon, "plain", v1::PlanNodeKind::Build, None).await;
-    for id in ["pr-lane", "pr-build"] {
-        let done = mark_done(&daemon, id).await;
-        assert_rejected(&done, IssueCode::GateBlocked);
-        assert_eq!(blocker_kind(&done).as_deref(), Some("use_land_lane"));
-    }
+    let done = mark_done(&daemon, "pr-lane").await;
+    assert_rejected(&done, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&done).as_deref(), Some("use_land_lane"));
+    let done = mark_done(&daemon, "pr-build").await;
+    assert_rejected(&done, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&done).as_deref(), Some("lane_blockers"));
     assert_rejected(&land(&daemon, "plain").await, IssueCode::InvalidArgument);
 }
 
-#[tokio::test]
-async fn required_stage_check_blocks_completion() {
-    let dir = TestDir::new("gates-stage");
-    let daemon = open_seeded(&dir, clock());
-    add(&daemon, "staged", v1::PlanNodeKind::Build, None).await;
-    host(&daemon, |tx| {
+async fn put_unmet_stage_check(daemon: &AkortDaemon, stage: &str) {
+    let stage = stage.to_owned();
+    host(daemon, move |tx| {
         let mut agent = tx
             .get::<v1::Agent>(ids::AGENT_EVENTS)
             .cloned()
             .expect("owner");
-        agent.stage_ref = Some(tx.make_ref("stages", "stage-gate", 1));
+        let stage_ref = tx.make_ref("stages", &stage, 1);
+        let owner = agent.r#ref.clone();
+        agent.stage_ref = Some(stage_ref.clone());
         tx.put(agent);
-        let r#ref = Some(tx.make_ref("stage_checks", "check-gate", 1));
+        tx.put(v1::Stage {
+            r#ref: Some(stage_ref),
+            owner,
+            name: stage.clone(),
+            required: 1,
+            ..Default::default()
+        });
+        let r#ref = Some(tx.make_ref("stage_checks", &format!("check-{stage}"), 1));
         tx.put(v1::StageCheck {
             r#ref,
-            stage_id: "stage-gate".into(),
+            stage_id: stage,
             name: "tests green".into(),
             required: true,
             ..Default::default()
         });
     })
     .await;
-    assert_eq!(reasons(&daemon, "staged"), ["stage_check_unmet"]);
-    let done = mark_done(&daemon, "staged").await;
-    assert_rejected(&done, IssueCode::GateBlocked);
-    assert_eq!(blocker_kind(&done).as_deref(), Some("lane_blockers"));
 }
 
 #[tokio::test]
-#[ignore = "needs track B: control::nudge_unmet is a stub returning false"]
-async fn first_incomplete_stage_attempt_commits_the_nudge() {
+async fn mark_done_falls_through_to_the_normal_gate_when_no_nudge_is_written() {
+    let dir = TestDir::new("gates-stage");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "staged", v1::PlanNodeKind::Build, None).await;
+    put_unmet_stage_check(&daemon, "stage-gate").await;
+    put_finding(
+        &daemon,
+        "f-staged",
+        "staged",
+        "staged",
+        v1::Finding {
+            severity: Some(v1::Severity::P1 as i32),
+            state: Some(v1::FindingState::Open as i32),
+            disposition: Some(v1::TriageDisposition::BoundLane as i32),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(reasons(&daemon, "staged"), ["blocking_finding_open"]);
+    let done = mark_done(&daemon, "staged").await;
+    assert_rejected(&done, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&done).as_deref(), Some("lane_blockers"));
+    assert_eq!(blocker_count(&done), 1);
+    assert_accepted(&resolve(&daemon, "f-staged").await);
+    let done = mark_done(&daemon, "staged").await;
+    assert_accepted(&done);
+    assert!(daemon.read(|s| s.internal.nodes["staged"].done));
+}
+
+#[tokio::test]
+#[ignore = "needs Track B completion_gate"]
+async fn first_incomplete_stage_attempt_commits_the_nudge_despite_other_blockers() {
     let dir = TestDir::new("gates-nudge");
     let daemon = open_seeded(&dir, clock());
+    add(&daemon, "nudge-prereq", v1::PlanNodeKind::Build, None).await;
     add(&daemon, "nudged", v1::PlanNodeKind::Build, None).await;
-    host(&daemon, |tx| {
-        let mut agent = tx
-            .get::<v1::Agent>(ids::AGENT_EVENTS)
-            .cloned()
-            .expect("owner");
-        agent.stage_ref = Some(tx.make_ref("stages", "stage-nudge", 1));
-        tx.put(agent);
-        let r#ref = Some(tx.make_ref("stage_checks", "check-nudge", 1));
-        tx.put(v1::StageCheck {
-            r#ref,
-            stage_id: "stage-nudge".into(),
-            required: true,
-            ..Default::default()
-        });
-    })
-    .await;
+    daemon
+        .plan_add_edge("nudge-prereq", "nudged")
+        .await
+        .expect("edge");
+    put_unmet_stage_check(&daemon, "stage-nudge").await;
+    assert_eq!(reasons(&daemon, "nudged"), ["prerequisite_unmet"]);
     let first = mark_done(&daemon, "nudged").await;
     assert_eq!(phase(&first), v1::ReceiptPhase::Accepted);
     assert_eq!(
@@ -429,21 +453,110 @@ async fn first_incomplete_stage_attempt_commits_the_nudge() {
 }
 
 #[tokio::test]
+async fn untriaged_rejection_wins_over_an_unmet_stage() {
+    let dir = TestDir::new("gates-stage-untriaged");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "both", v1::PlanNodeKind::Build, None).await;
+    put_unmet_stage_check(&daemon, "stage-both").await;
+    put_finding(
+        &daemon,
+        "f-both",
+        "both",
+        "both",
+        v1::Finding {
+            state: Some(v1::FindingState::Open as i32),
+            ..Default::default()
+        },
+    )
+    .await;
+    let done = mark_done(&daemon, "both").await;
+    assert_rejected(&done, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&done).as_deref(), Some("lane_triage"));
+}
+
+#[tokio::test]
+async fn triaged_open_production_p1_blocks_whatever_its_kind_or_disposition() {
+    let dir = TestDir::new("gates-blocking");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "blk", v1::PlanNodeKind::Build, None).await;
+    let cases = [
+        ("f-prod", v1::CodeKind::Production, false, true),
+        ("f-unspec", v1::CodeKind::Unspecified, false, true),
+        ("f-harness", v1::CodeKind::TestHarness, false, false),
+        ("f-harness-silent", v1::CodeKind::TestHarness, true, true),
+    ];
+    for (id, code_kind, silent_false_pass, _) in cases {
+        put_finding(
+            &daemon,
+            id,
+            "blk",
+            "blk",
+            v1::Finding {
+                kind: Some(v1::FollowUpKind::Invariant as i32),
+                disposition: Some(v1::TriageDisposition::BoundLane as i32),
+                severity: Some(v1::Severity::P1 as i32),
+                state: Some(v1::FindingState::Assigned as i32),
+                code_kind: Some(code_kind as i32),
+                silent_false_pass,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    let blocking: Vec<String> = daemon.read(|s| {
+        let mut ids: Vec<String> = review_gates::blocking_findings(s, "blk")
+            .into_iter()
+            .map(|f| f.r#ref.as_ref().expect("ref").id.clone())
+            .collect();
+        ids.sort();
+        ids
+    });
+    let mut expected: Vec<String> = cases
+        .iter()
+        .filter(|case| case.3)
+        .map(|case| case.0.to_owned())
+        .collect();
+    expected.sort();
+    assert_eq!(blocking, expected);
+    assert_eq!(
+        reasons(&daemon, "blk"),
+        vec!["blocking_finding_open"; expected.len()]
+    );
+    assert_rejected(&mark_done(&daemon, "blk").await, IssueCode::GateBlocked);
+}
+
+/// A review of `id` by a fresh bound reviewer on its own slot, through authz.
+async fn bound_review(
+    daemon: &AkortDaemon,
+    id: &str,
+    slot: &str,
+    verdict: v1::Verdict,
+    blocking: Vec<v1::FindingInput>,
+) -> v1::Receipt {
+    let reviewer = super::cross_family::bound_reviewer(daemon, id, Some(slot), false).await;
+    super::cross_family::bound_submit(daemon, &reviewer, id, verdict, blocking)
+        .await
+        .expect("bound review submit")
+}
+
+#[tokio::test]
 async fn third_review_round_needs_production_blocker_and_override() {
     let dir = TestDir::new("gates-rounds");
     let daemon = open_seeded(&dir, clock());
     add(&daemon, "rounds", v1::PlanNodeKind::Build, None).await;
-    assert_accepted(&review(&daemon, "rounds", v1::Verdict::RequestChanges, vec![]).await);
+    let rounds = |slot| bound_review(&daemon, "rounds", slot, v1::Verdict::RequestChanges, vec![]);
+    assert_accepted(&rounds("slot-1").await);
     assert_accepted(
-        &review(
+        &bound_review(
             &daemon,
             "rounds",
+            "slot-2",
             v1::Verdict::RequestChanges,
             vec![p1("rounds")],
         )
         .await,
     );
-    let capped = review(&daemon, "rounds", v1::Verdict::RequestChanges, vec![]).await;
+    let capped = rounds("slot-3").await;
     assert_rejected(&capped, IssueCode::GateBlocked);
     assert_eq!(blocker_kind(&capped).as_deref(), Some("review_round_cap"));
     let edit = daemon
@@ -461,12 +574,12 @@ async fn third_review_round_needs_production_blocker_and_override() {
         .await
         .expect("override");
     assert_accepted(&edit);
-    assert_accepted(&review(&daemon, "rounds", v1::Verdict::RequestChanges, vec![]).await);
+    assert_accepted(&rounds("slot-4").await);
     assert!(review_gates::rewrite_vs_patch_due(
         &daemon.read(|s| s.clone()),
         "rounds"
     ));
-    let fourth = review(&daemon, "rounds", v1::Verdict::RequestChanges, vec![]).await;
+    let fourth = rounds("slot-5").await;
     assert_rejected(&fourth, IssueCode::GateBlocked);
 }
 
@@ -556,7 +669,7 @@ async fn rejected_mark_done_leaves_an_untriaged_guardrail_row() {
     );
 }
 
-/// A PR-requiring node approved at `abc1234` with a linked PR at that head, attested at the current evidence revision.
+/// A PR-requiring node approved at `abc1234` with a linked PR at that head, one passing CI check there, attested at the current evidence revision.
 async fn landable_pr_node(daemon: &AkortDaemon, id: &str, queue_state: v1::MergeQueueState) {
     add(daemon, id, v1::PlanNodeKind::Lane, None).await;
     assert_accepted(&review(daemon, id, v1::Verdict::Approve, vec![]).await);
@@ -574,6 +687,15 @@ async fn landable_pr_node(daemon: &AkortDaemon, id: &str, queue_state: v1::Merge
             lane_id: id.clone(),
             head_sha: "abc1234".into(),
             queue_state: Some(queue_state as i32),
+            ..Default::default()
+        });
+        let check_ref = Some(tx.make_ref("pr_checks", &format!("check-{id}"), 1));
+        tx.put(v1::PrCheck {
+            r#ref: check_ref,
+            pr_id,
+            name: "ci".into(),
+            status: Some(v1::CheckStatus::Success as i32),
+            head_sha: "abc1234".into(),
             ..Default::default()
         });
         tx.internal().nodes.entry(id).or_default().attestation =
@@ -608,6 +730,93 @@ async fn mark_done_completes_a_pr_node_once_its_pr_merged_and_the_gate_passes() 
     assert!(mark_done_reasons(&daemon, "merged").is_empty());
     assert_accepted(&mark_done(&daemon, "merged").await);
     assert!(daemon.read(|s| s.internal.nodes["merged"].done));
+}
+
+#[tokio::test]
+async fn no_ci_observed_at_head_blocks_until_a_check_lands() {
+    let dir = TestDir::new("gates-ci");
+    let daemon = open_seeded(&dir, clock());
+    landable_pr_node(&daemon, "no-ci", v1::MergeQueueState::Merged).await;
+    host(&daemon, |tx| {
+        tx.remove::<v1::PrCheck>("check-no-ci")
+            .expect("seeded check");
+    })
+    .await;
+    assert_eq!(mark_done_reasons(&daemon, "no-ci"), ["ci_evidence_missing"]);
+    assert_rejected(&mark_done(&daemon, "no-ci").await, IssueCode::GateBlocked);
+    host(&daemon, |tx| {
+        let r#ref = Some(tx.make_ref("pr_checks", "check-other-head", 1));
+        tx.put(v1::PrCheck {
+            r#ref,
+            pr_id: "pr-no-ci".into(),
+            status: Some(v1::CheckStatus::Success as i32),
+            head_sha: "0ld5ha".into(),
+            ..Default::default()
+        });
+    })
+    .await;
+    assert_eq!(mark_done_reasons(&daemon, "no-ci"), ["ci_evidence_missing"]);
+    host(&daemon, |tx| {
+        let r#ref = Some(tx.make_ref("pr_checks", "check-at-head", 1));
+        tx.put(v1::PrCheck {
+            r#ref,
+            pr_id: "pr-no-ci".into(),
+            status: Some(v1::CheckStatus::Success as i32),
+            head_sha: "abc1234".into(),
+            ..Default::default()
+        });
+    })
+    .await;
+    assert!(mark_done_reasons(&daemon, "no-ci").is_empty());
+    assert_accepted(&mark_done(&daemon, "no-ci").await);
+}
+
+#[tokio::test]
+async fn pr_node_without_a_linked_pr_is_blocked_on_the_pr_not_use_land_lane() {
+    let dir = TestDir::new("gates-no-pr");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "pr-less", v1::PlanNodeKind::Lane, None).await;
+    let reasons = mark_done_reasons(&daemon, "pr-less");
+    assert!(reasons.contains(&"no_linked_pr".to_owned()));
+    assert!(!reasons.contains(&"use_land_lane".to_owned()));
+    let done = mark_done(&daemon, "pr-less").await;
+    assert_rejected(&done, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&done).as_deref(), Some("lane_blockers"));
+}
+
+#[tokio::test]
+async fn lane_gate_and_mark_done_agree_after_merge() {
+    let dir = TestDir::new("gates-agree");
+    let daemon = open_seeded(&dir, clock());
+    landable_pr_node(&daemon, "agree", v1::MergeQueueState::Merged).await;
+    let sql = ledger(&daemon);
+    let gate = daemon.read(|s| {
+        review_gates::lane_gate(s, &sql, ids::ENV_LOCAL, &node("agree"))
+            .expect("lane gate")
+            .expect("gate")
+    });
+    assert!(gate.eligible);
+    assert_eq!(gate.blocker_count, 0);
+    assert!(mark_done_reasons(&daemon, "agree").is_empty());
+    assert_accepted(&mark_done(&daemon, "agree").await);
+    host(&daemon, |tx| {
+        tx.internal()
+            .nodes
+            .entry("agree".into())
+            .or_default()
+            .attestation = None;
+    })
+    .await;
+    let gate = daemon.read(|s| {
+        review_gates::lane_gate(s, &sql, ids::ENV_LOCAL, &node("agree"))
+            .expect("lane gate")
+            .expect("gate")
+    });
+    assert!(!gate.eligible);
+    assert_eq!(
+        gate.blocker_count,
+        mark_done_reasons(&daemon, "agree").len() as u64
+    );
 }
 
 #[tokio::test]
@@ -657,6 +866,7 @@ async fn attestation_from_an_older_evidence_revision_blocks_completion() {
 async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha() {
     let dir = TestDir::new("gates-spec-binding");
     let daemon = open_seeded(&dir, clock());
+    add(&daemon, "spec-plan", v1::PlanNodeKind::Build, None).await;
     let spawned = daemon
         .submit(
             &owner(),
@@ -673,7 +883,7 @@ async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha
                 parent_id: ids::AGENT_COORDINATOR.into(),
                 role_key: "spec_reviewer".into(),
                 action: Some(v1::SpawnAction::RequestSpecReview as i32),
-                lane_id: ids::NODE_MAP_VIEW.into(),
+                lane_id: "spec-plan".into(),
                 ..Default::default()
             },
         )
@@ -686,7 +896,7 @@ async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha
             .clone()
             .expect("binding")
     });
-    assert_eq!(binding.plan_id, ids::NODE_MAP_VIEW);
+    assert_eq!(binding.plan_id, "spec-plan");
     assert!(binding.lane_id.is_empty());
     let (epoch, pin_generation) = daemon.read(|s| {
         (
@@ -706,7 +916,7 @@ async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha
         let (reviewer, binding) = (reviewer.clone(), binding.clone());
         async move {
             let generation = daemon.read(|s| {
-                s.get::<v1::PlanNode>(ids::NODE_MAP_VIEW)
+                s.get::<v1::PlanNode>("spec-plan")
                     .map_or(0, |n| n.review_generation)
             });
             let actor = akort_daemon::Actor::agent(
@@ -723,8 +933,8 @@ async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha
                     v1::ReviewSubmitRequest {
                         meta: Some(v1::CommandMeta {
                             client_request_id: rid(),
-                            target: Some(node(ids::NODE_MAP_VIEW)),
-                            expected_revision: node_revision(&daemon, ids::NODE_MAP_VIEW),
+                            target: Some(node("spec-plan")),
+                            expected_revision: node_revision(&daemon, "spec-plan"),
                             device_id: actor.device.clone(),
                         }),
                         reviewed_sha: reviewed_sha.into(),
@@ -743,15 +953,21 @@ async fn spec_reviewer_binds_to_the_plan_id_and_structural_revision_not_head_sha
     };
     assert_accepted(&submit("any-sha-the-spec-reviewer-saw").await);
     host(&daemon, |tx| {
-        let mut node = tx
-            .get::<v1::PlanNode>(ids::NODE_MAP_VIEW)
-            .cloned()
-            .expect("node");
+        let mut node = tx.get::<v1::PlanNode>("spec-plan").cloned().expect("node");
         node.structural_revision += 1;
         tx.put(node);
     })
     .await;
-    assert_rejected(&submit("another-sha").await, IssueCode::RevisionConflict);
+    let stale = submit("another-sha").await;
+    assert_rejected(&stale, IssueCode::RevisionConflict);
+    assert!(
+        stale
+            .issue
+            .as_ref()
+            .and_then(|i| i.winner.as_ref())
+            .is_none(),
+        "the structural revision, not round admission, rejects it"
+    );
 }
 
 /// Fences one claimed Send intent of `agent` as uncertain, as recovery reconciliation does.
