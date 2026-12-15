@@ -48,6 +48,14 @@ pub fn completion_gate(_tx: &mut Tx, _agent_id: &str) -> Result<bool, Rejection>
     Ok(false)
 }
 
+pub const STAGE_CHECK_UNMET: &str = "stage_check_unmet";
+
+/// One blocker per unmet required check of the agent's stage: `reason_code = STAGE_CHECK_UNMET`, `blocked` = agent, `blocking` = stage check.
+// replaced by Track B at merge
+pub fn stage_blockers(_state: &DaemonState, _env: &str, _agent_id: &str) -> Vec<v1::Blocker> {
+    Vec::new()
+}
+
 /// Marks satisfied stage checks bound to `node_id` unsatisfied after its evidence changed.
 pub fn reopen_checks_for(_tx: &mut Tx, _node_id: &str) -> Result<(), Rejection> {
     Ok(())
