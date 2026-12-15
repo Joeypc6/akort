@@ -56,8 +56,18 @@ else
 fi
 echo "pid $$ session $session" >>"$log"
 
+usage='"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":7}'
+
 result() {
-  printf '{"type":"result","subtype":"%s","is_error":%s,"duration_ms":1200,"session_id":"%s","result":"%s","usage":{"input_tokens":100,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":7}}\n' "$1" "$2" "$session" "$3"
+  printf '{"type":"result","subtype":"%s","is_error":%s,"duration_ms":1200,"session_id":"%s","result":"%s",%s}\n' "$1" "$2" "$session" "$3" "$usage"
+}
+
+# A tool-loop turn: two main-loop requests near 100k and a 180k subagent request; the result sums them past the cap.
+multi() {
+  printf '{"type":"assistant","parent_tool_use_id":null,"session_id":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_m1","name":"Task","input":{}}],"usage":{"input_tokens":90000,"cache_read_input_tokens":10000,"output_tokens":20}}}\n' "$session"
+  printf '{"type":"assistant","parent_tool_use_id":"toolu_m1","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"sub"}],"usage":{"input_tokens":180000,"output_tokens":5}}}\n' "$session"
+  printf '{"type":"assistant","parent_tool_use_id":null,"session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"multi done"}],"usage":{"input_tokens":1000,"cache_creation_input_tokens":2000,"cache_read_input_tokens":105000,"output_tokens":30}}}\n' "$session"
+  printf '{"type":"result","subtype":"success","is_error":false,"duration_ms":1200,"session_id":"%s","result":"done","usage":{"input_tokens":91000,"cache_creation_input_tokens":2000,"cache_read_input_tokens":115000,"output_tokens":50}}\n' "$session"
 }
 
 slow=0
@@ -78,8 +88,12 @@ while IFS= read -r line; do
   n=$(wc -l <"$store/$session" | tr -d ' ')
   text=$(printf '%s' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
   printf '{"type":"system","subtype":"init","session_id":"%s","tools":[],"mcp_servers":[{"name":"akort","status":"connected"}]}\n' "$session"
-  printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"echo[%s]: %s"}]}}\n' "$session" "$n" "$text"
-  printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_%s","name":"mcp__akort__status","input":{"turn":%s}}]}}\n' "$session" "$n" "$n"
+  if [ "$text" = MULTI ]; then
+    multi
+    continue
+  fi
+  printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"echo[%s]: %s"}],%s}}\n' "$session" "$n" "$text" "$usage"
+  printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_%s","name":"mcp__akort__status","input":{"turn":%s}}],%s}}\n' "$session" "$n" "$n" "$usage"
   case "$text" in
   SLOW*) slow=1 ;;
   FAIL*) result error_during_execution true boom ;;

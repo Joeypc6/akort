@@ -813,6 +813,26 @@ async fn concurrent_sessions_share_one_host_with_interleaved_events() {
     assert_eq!(usage[0].0, "agent-a");
     assert_eq!(usage[0].1.context_tokens, 150);
     assert_eq!(usage[0].1.cumulative_input_tokens, 130);
+    assert_eq!(
+        usage[0].1.session,
+        Some(key("agent-a").sample_session(binding_a.session_gen))
+    );
+    let call = usage[0]
+        .1
+        .call
+        .clone()
+        .expect("opencode reports per-step tokens");
+    assert_eq!(
+        (
+            call.call_key.as_str(),
+            call.uncached_input_tokens,
+            call.cached_read_tokens,
+            call.output_tokens,
+            call.cost_micros
+        ),
+        ("intent-a#1", 100, 30, 20, None),
+        "a zero opencode cost is unpriced, not free"
+    );
     host.emit("session.execution.succeeded", session_data(&a, json!({})));
     assert_eq!(recorder.settled_count("turn-a"), 1);
 

@@ -375,13 +375,36 @@ pub fn live_session(tx: &Tx, agent_id: &str) -> Option<SampleSession> {
     })
 }
 
-/// Stores `last_context_tokens`; for leads and sub-coordinators, evaluates the thresholds only for a sample
-/// whose full session identity is the live session, so a queued sample of any other session never arms a rotation.
+/// The sink's path: stores `last_context_tokens` and writes the advisory, but never arms an intent; a sample
+/// carries no turn, so arming belongs inside the settle transaction (Wave 4).
 pub fn observe_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     tokens: u64,
     session: Option<&SampleSession>,
+) -> Result<ObserveOutcome, Rejection> {
+    observe(tx, agent_id, tokens, session, false)
+}
+
+/// Unfenced arming primitive for the Wave 4 settle-transaction state machine and `apply_rotation` tests; no
+/// production caller, since it fences on whatever turn is current.
+pub fn arm_rotation_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    tokens: u64,
+    session: Option<&SampleSession>,
+) -> Result<ObserveOutcome, Rejection> {
+    observe(tx, agent_id, tokens, session, true)
+}
+
+/// For leads and sub-coordinators, evaluates the thresholds only for a sample whose full session identity is the
+/// live session, so a queued sample of any other session never advises or arms.
+fn observe(
+    tx: &mut Tx,
+    agent_id: &str,
+    tokens: u64,
+    session: Option<&SampleSession>,
+    arm: bool,
 ) -> Result<ObserveOutcome, Rejection> {
     let Some(meta) = tx.internal_ref().agents.get(agent_id).cloned() else {
         return Ok(ObserveOutcome::default());
@@ -422,7 +445,7 @@ pub fn observe_in_tx(
     if write_rotation_advisory(tx, agent_id, rotation_gen, tokens, cap) {
         outcome.advised_gen = Some(rotation_gen);
     }
-    if tokens >= cap && !live_pending {
+    if arm && tokens >= cap && !live_pending {
         outcome.recorded = Some(record_rotation_intent(tx, agent_id, tokens, &source)?);
     }
     Ok(outcome)
@@ -881,7 +904,7 @@ mod tests {
         session: Option<SampleSession>,
     ) -> ObserveOutcome {
         daemon
-            .host(move |tx| observe_in_tx(tx, LEAD, tokens, session.as_ref()))
+            .host(move |tx| arm_rotation_in_tx(tx, LEAD, tokens, session.as_ref()))
             .await
             .unwrap()
             .unwrap()
@@ -896,7 +919,7 @@ mod tests {
     ) -> ObserveOutcome {
         let session = session_gen.map(|gen_| session_on(ACCOUNT_A, gen_));
         daemon
-            .host(move |tx| observe_in_tx(tx, agent, tokens, session.as_ref()))
+            .host(move |tx| arm_rotation_in_tx(tx, agent, tokens, session.as_ref()))
             .await
             .unwrap()
             .unwrap()
@@ -1105,8 +1128,9 @@ mod tests {
 
         assert!(sink.inner.admit(LEAD, sample(195_000, Some(2), 3)));
         drain(&sink, LEAD).await;
-        let intent = meta(&daemon).rotation.unwrap();
-        assert_eq!((intent.rotation_gen, intent.target_session_gen), (1, 3));
+        assert_eq!(meta(&daemon).last_context_tokens, 195_000);
+        assert_eq!(advisories(&daemon), 1, "the drain advises");
+        assert_eq!(meta(&daemon).rotation, None, "and never arms");
         daemon.shutdown();
     }
 

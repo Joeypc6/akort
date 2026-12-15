@@ -96,7 +96,7 @@ pub enum WakeOutcome {
     },
     AlreadyWarm,
     NotWakeable(HandleState),
-    /// Stop or Pause forbids relaunching; the handle stays `hibernated`.
+    /// Stop, Pause or a revoking lease forbids relaunching; the handle stays `hibernated`.
     Fenced(ResumeFence),
     /// The turn, pin or live session moved before spawning; the handle stays `hibernated`.
     Superseded(DispatchBlock),
@@ -107,9 +107,16 @@ impl WakeOutcome {
         match block {
             DispatchBlock::Stopped => Self::Fenced(ResumeFence::Stopped),
             DispatchBlock::Paused => Self::Fenced(ResumeFence::Paused),
+            DispatchBlock::AdmissionFenced => Self::Fenced(ResumeFence::Revoking),
             other => Self::Superseded(other),
         }
     }
+}
+
+/// Why `ready_launch` prepared nothing.
+enum Unready {
+    Fenced(ResumeFence),
+    Failed(HibernationError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1291,7 +1298,11 @@ impl Hibernator {
         if self.closed.load(Ordering::SeqCst) {
             return Err(HibernationError::ShuttingDown);
         }
-        let (spec, prepared) = self.ready_launch(&adapter, key).await?;
+        let (spec, prepared) = match self.ready_launch(&adapter, key).await {
+            Ok(readied) => readied,
+            Err(Unready::Fenced(fence)) => return Ok(WakeOutcome::Fenced(fence)),
+            Err(Unready::Failed(error)) => return Err(error),
+        };
         let binding = SessionBinding::fresh(prepared.clone());
         let target = key.clone();
         let reserved = match store::write(&self.daemon, move |tx| {
@@ -1323,24 +1334,38 @@ impl Hibernator {
         outcome
     }
 
-    /// The spec and prepared runtime for a launch of `key`; nothing here creates a native session.
+    /// The spec and prepared runtime for a launch of `key`; `prepare` may start a shared host, so it runs only past `resume_fence`.
     async fn ready_launch(
         &self,
         adapter: &Arc<dyn RuntimeAdapter>,
         key: &SessionKey,
-    ) -> Result<(LaunchSpec, Prepared), PoolError> {
+    ) -> Result<(LaunchSpec, Prepared), Unready> {
+        let agent = key.agent_id.clone();
+        let fenced = store::write(&self.daemon, move |tx| Ok(store::resume_fence(tx, &agent)))
+            .await
+            .map_err(|error| Unready::Failed(error.into()))?;
+        if let Some(fence) = fenced {
+            return Err(Unready::Fenced(fence));
+        }
         let spec = match &self.launch_specs {
             Some(source) => self
                 .daemon
                 .read(|state| source.launch_spec(state, key))
-                .map_err(|error| PoolError::LaunchRefused(format!("launch spec: {error}")))?,
+                .map_err(|error| {
+                    Unready::Failed(
+                        PoolError::LaunchRefused(format!("launch spec: {error}")).into(),
+                    )
+                })?,
             None => {
-                return Err(PoolError::LaunchRefused(
-                    "no launch spec source configured".into(),
+                return Err(Unready::Failed(
+                    PoolError::LaunchRefused("no launch spec source configured".into()).into(),
                 ));
             }
         };
-        let prepared = adapter.prepare(key, &spec).await?;
+        let prepared = adapter
+            .prepare(key, &spec)
+            .await
+            .map_err(|error| Unready::Failed(error.into()))?;
         Ok((spec, prepared))
     }
 
@@ -1360,13 +1385,21 @@ impl Hibernator {
         };
         let (spec, prepared) = match readied {
             Ok(readied) => readied,
-            Err(error) => {
+            Err(Unready::Fenced(fence)) => {
+                let target = key.clone();
+                store::write(&self.daemon, move |tx| {
+                    store::cancel_reservation(tx, &target, reserved_fence)
+                })
+                .await?;
+                return Ok(WakeOutcome::Fenced(fence));
+            }
+            Err(Unready::Failed(error)) => {
                 let target = key.clone();
                 store::write(&self.daemon, move |tx| {
                     store::revert_unstarted(tx, &target, reserved_fence)
                 })
                 .await?;
-                return Err(error.into());
+                return Err(error);
             }
         };
         let (target, closed) = (key.clone(), Arc::clone(&self.closed));

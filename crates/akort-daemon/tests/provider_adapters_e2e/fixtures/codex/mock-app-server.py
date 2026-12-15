@@ -41,7 +41,7 @@ class Thread:
         self.cwd = cwd
         self.subscribers = set()
         self.turns = {}
-        self.total_input = 0
+        self.total = {}
 
     def json(self):
         return {
@@ -124,9 +124,13 @@ async def run_turn(thread, turn_id, text):
             await asyncio.sleep(0.05 if slow else 0.03)
         last = {"inputTokens": 100 + len(text), "cachedInputTokens": 0, "outputTokens": count,
                 "reasoningOutputTokens": 0, "totalTokens": 100 + len(text) + count}
-        thread.total_input += last["inputTokens"]
-        total = dict(last, inputTokens=thread.total_input)
-        notify(thread, "thread/tokenUsage/updated", {"threadId": thread.id, "turnId": turn_id, "tokenUsage": {"last": last, "total": total}})
+        for field, value in last.items():
+            thread.total[field] = thread.total.get(field, 0) + value
+        usage = {"threadId": thread.id, "turnId": turn_id, "tokenUsage": {"last": last, "total": dict(thread.total)}}
+        notify(thread, "thread/tokenUsage/updated", usage)
+        if "resend" in words:
+            # A rate-limit-only refresh repeats the snapshot: same `last`, unchanged cumulative `total`.
+            notify(thread, "thread/tokenUsage/updated", usage)
     except asyncio.CancelledError:
         status = "interrupted"
     thread.turns.pop(turn_id, None)

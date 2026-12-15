@@ -692,6 +692,45 @@ pub struct RoleConfigOverride {
     pub max_external_tools: Option<usize>,
     #[serde(default)]
     pub max_external_schema_tokens: Option<usize>,
+    /// Authorization class of a custom role (`custom_role_bases`); absent keeps the least-privilege default.
+    #[serde(default)]
+    pub base_role: Option<String>,
+}
+
+/// The validated custom-role base; canonical roles carry none, and `root` / `sub_coordinator` are never grantable.
+fn custom_role_base(
+    canonical: Option<CanonicalRole>,
+    config: &RoleConfigOverride,
+) -> Result<Option<CanonicalRole>, crate::error::Rejection> {
+    let Some(raw) = config.base_role.as_deref() else {
+        return Ok(None);
+    };
+    if canonical.is_some() || CanonicalRole::parse(raw).is_none() {
+        return Err(invalid());
+    }
+    crate::authz::custom_roles::permitted_base(raw)
+        .map(Some)
+        .ok_or_else(|| issue(IssueCode::PermissionDenied))
+}
+
+/// Makes `custom_role_bases` match the role's current config: a base writes or updates the row, none removes it.
+fn sync_custom_role_base(
+    tx: &Tx,
+    role_key: &str,
+    base: Option<CanonicalRole>,
+) -> Result<(), crate::error::Rejection> {
+    let written = match base {
+        Some(base) => tx.sql.execute(
+            "INSERT INTO custom_role_bases (role_key, base_role, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (role_key) DO UPDATE SET base_role = excluded.base_role, updated_at = excluded.updated_at",
+            rusqlite::params![role_key, base.as_str(), tx.now.to_rfc3339()],
+        ),
+        None => tx.sql.execute(
+            "DELETE FROM custom_role_bases WHERE role_key = ?1",
+            rusqlite::params![role_key],
+        ),
+    };
+    written.map(drop).map_err(|_| issue(IssueCode::Unsupported))
 }
 
 fn valid_identifier_key(key: &str) -> bool {
@@ -794,6 +833,10 @@ pub fn update_role(tx: &mut Tx, request: &v1::UpdateRoleRequest) -> Decision {
         let bytes = crate::staging::read_sealed(tx, &config_ref, v1::StagePurpose::Config, tgt)?;
         let parsed: RoleConfigOverride = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
         validate_role_override(canonical, &parsed)?;
+        let base = custom_role_base(canonical, &parsed)?;
+        if canonical.is_none() {
+            sync_custom_role_base(tx, &role_key, base)?;
+        }
         let meta_key = format!("{ROLE_CONFIG_META_PREFIX}{role_key}");
         let encoded = serde_json::to_string(&parsed).map_err(|_| invalid())?;
         set_meta(tx.sql, &meta_key, &encoded).map_err(|_| issue(IssueCode::Unsupported))?;
@@ -1447,6 +1490,7 @@ mod tests {
             allowed_external_mcp_servers: Some(vec!["github".into()]),
             max_external_tools: Some(4),
             max_external_schema_tokens: Some(800),
+            base_role: None,
         };
         let valid_stage = daemon
             .submit(&Actor::owner(), stage_cfg("role-valid", &valid_cfg))

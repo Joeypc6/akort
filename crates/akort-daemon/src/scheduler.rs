@@ -1257,6 +1257,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             route_ordinal: chosen.as_ref().map(|c| c.0).unwrap_or_default(),
             ordinal,
             turn_settled: chosen.is_none(),
+            owned_files: request.owned_files.clone(),
             ..Default::default()
         },
     );
@@ -2962,12 +2963,23 @@ pub(crate) mod tests {
         ] {
             assert_eq!(implement_slice_fits(owned), (1..=4).contains(&owned));
             let request = spawn_request("implementer", owned, action);
+            let expected = request.owned_files.clone();
             let decision = daemon
                 .host(move |tx| spawn(tx, &request))
                 .await
                 .expect("host");
             match decision {
-                Ok(_) => assert!(fits, "{owned} files via {action:?} must be rejected"),
+                Ok(_) => {
+                    assert!(fits, "{owned} files via {action:?} must be rejected");
+                    assert!(
+                        daemon.read(|s| s
+                            .internal
+                            .agents
+                            .values()
+                            .any(|meta| meta.owned_files == expected)),
+                        "the spawn record keeps the structured owned_files"
+                    );
+                }
                 Err(rejection) => {
                     assert!(!fits, "{owned} files via {action:?}: {rejection:?}");
                     assert_eq!(rejection.code(), Some(IssueCode::SliceTooLarge));

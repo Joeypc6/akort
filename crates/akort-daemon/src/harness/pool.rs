@@ -18,8 +18,9 @@ use super::descriptor;
 use crate::Io;
 use crate::authz::CanonicalRole;
 use crate::daemon::AkortDaemon;
-use crate::mcp::advisories::{AdvisoryTracker, CommandSample, UsageSample};
+use crate::mcp::advisories::{AdvisoryTracker, CommandSample, SampleSession, UsageSample};
 use crate::process::{ProcessHost, ProcfsHost};
+use crate::telemetry::{UsageCall, UsageCallSink};
 
 pub const LOW_MEMORY_CAPABILITY: usize = 8;
 
@@ -210,6 +211,103 @@ impl TurnObserver for AdvisoryBridge {
     }
 }
 
+/// Records one `usage_calls` row per runtime-reported call (hook H1); the write is queued, never awaited.
+pub struct UsageRecorder {
+    daemon: Arc<AkortDaemon>,
+    sink: Arc<dyn UsageCallSink>,
+}
+
+impl UsageRecorder {
+    pub fn new(daemon: Arc<AkortDaemon>, sink: Arc<dyn UsageCallSink>) -> Self {
+        Self { daemon, sink }
+    }
+
+    /// Mission, role and parent come from daemon state; harness, account and model from the producing session.
+    fn usage_call(&self, agent_id: &str, sample: &UsageSample) -> Option<UsageCall> {
+        let (session, call) = (sample.session.as_ref()?, sample.call.as_ref()?);
+        let (mission_id, role_key, parent_agent_id) = self.daemon.read(|state| {
+            let agent = state.get::<v1::Agent>(agent_id)?;
+            let meta = state.internal.agents.get(agent_id)?;
+            Some((
+                meta.mission_id.clone(),
+                agent.role_key.clone(),
+                agent.parent_id.clone(),
+            ))
+        })?;
+        Some(UsageCall {
+            event_id: usage_event_id(agent_id, session, &call.call_key),
+            mission_id,
+            agent_id: agent_id.to_owned(),
+            parent_agent_id,
+            plan_node_id: None,
+            is_coordinator: CanonicalRole::parse(&role_key).is_some_and(coordinates),
+            role_key,
+            account_key: session.account_key.clone(),
+            harness_key: session.harness_key.clone(),
+            model_key: call.model_key.clone(),
+            uncached_in_tokens: call.uncached_input_tokens,
+            cached_read_tokens: call.cached_read_tokens,
+            cache_write_5m_tokens: call.cache_write_5m_tokens,
+            cache_write_1h_tokens: call.cache_write_1h_tokens,
+            output_tokens: call.output_tokens,
+            reasoning_tokens: call.reasoning_tokens,
+            context_window_tokens: call.context_window_tokens,
+            cost_micros: call.cost_micros,
+            occurred_at: chrono::Utc::now(),
+            ..UsageCall::default()
+        })
+    }
+}
+
+fn coordinates(role: CanonicalRole) -> bool {
+    matches!(
+        role,
+        CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
+    )
+}
+
+/// Hex sha256 over the agent, the producing session and its call key, each length-prefixed so a repeat report of one call keeps one id.
+pub fn usage_event_id(agent_id: &str, session: &SampleSession, call_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let session_gen = session.session_gen.to_string();
+    for field in [
+        agent_id,
+        &session.harness_key,
+        &session.provider_key,
+        &session.account_key,
+        &session_gen,
+        call_key,
+    ] {
+        hasher.update((field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    format!("usage:{}", hex::encode(hasher.finalize()))
+}
+
+impl TurnObserver for UsageRecorder {
+    fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()> {
+        Box::pin(async move {
+            if let Some(call) = self.usage_call(agent_id, &sample) {
+                self.sink.record_usage_call(&call);
+            }
+        })
+    }
+
+    fn on_file_edit<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _path: &'a str,
+        _changed_loc: u64,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    fn on_command<'a>(&'a self, _agent_id: &'a str, _sample: CommandSample) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+}
+
 /// Account-scoped `session_handles` primary key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SessionKey {
@@ -217,6 +315,18 @@ pub struct SessionKey {
     pub harness_key: String,
     pub provider_key: String,
     pub account_key: String,
+}
+
+impl SessionKey {
+    /// The identity a usage sample from this key's session at `session_gen` carries; fixed at launch so a stale sample stays stale.
+    pub fn sample_session(&self, session_gen: i64) -> SampleSession {
+        SampleSession {
+            harness_key: self.harness_key.clone(),
+            provider_key: self.provider_key.clone(),
+            account_key: self.account_key.clone(),
+            session_gen: u64::try_from(session_gen).unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

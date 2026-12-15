@@ -380,6 +380,19 @@ async fn streams_text_in_order_with_usage_and_settles_once() {
         (usage[0].context_tokens, usage[0].cumulative_input_tokens),
         (15, 12)
     );
+    assert_eq!(usage[0].session, Some(session_key().sample_session(1)));
+    let call = usage[0]
+        .call
+        .clone()
+        .expect("local-v1 reports per-turn tokens");
+    assert_eq!(
+        (
+            call.model_key.as_str(),
+            call.uncached_input_tokens,
+            call.output_tokens
+        ),
+        ("test-model", 12, 3)
+    );
     let (_, body) = server.requests.lock()[0].clone();
     assert_eq!(body["model"], "test-model");
     assert_eq!(body["stream"], true);

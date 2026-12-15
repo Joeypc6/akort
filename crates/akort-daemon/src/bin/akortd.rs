@@ -272,6 +272,12 @@ async fn main() -> ExitCode {
             std::sync::Arc::new(akort_daemon::harness::settle::SettlementBridge::new(
                 turn_ledger.clone(),
             )),
+            std::sync::Arc::new(akort_daemon::harness::pool::UsageRecorder::new(
+                daemon.clone(),
+                std::sync::Arc::new(akort_daemon::telemetry::UsageCallWriter::new(
+                    daemon.clone(),
+                )),
+            )),
         ]));
     let agent_sockets = akort_daemon::harness::agent_sockets::AgentSockets::new(
         adapter_configs

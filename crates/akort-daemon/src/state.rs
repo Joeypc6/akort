@@ -195,6 +195,9 @@ pub struct AgentMeta {
     /// When maintenance may re-arm a released wake; cleared on delivery.
     #[serde(default)]
     pub wake_retry_at_ms: Option<i64>,
+    /// The spawn's structured `owned_files`, so the first turn's doc hints need no lane lock yet.
+    #[serde(default)]
+    pub owned_files: Vec<String>,
 }
 
 /// One queued system wake; `key` makes pushes idempotent.
@@ -279,6 +282,7 @@ impl Default for AgentMeta {
             wake_send: None,
             wake_attempts: 0,
             wake_retry_at_ms: None,
+            owned_files: Vec::new(),
         }
     }
 }

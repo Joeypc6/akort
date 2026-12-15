@@ -38,7 +38,7 @@ use crate::harness::pool::{
     TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
     in_process_launch,
 };
-use crate::mcp::advisories::UsageSample;
+use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 
 const ACCEPTED_INTENTS_KEPT: usize = 256;
 const TOOL_RESULT_PLACEHOLDER: &str =
@@ -135,6 +135,8 @@ struct UncertainIntents {
 
 struct Session {
     agent_id: String,
+    /// The binding the session was last opened under; a turn keeps the one it was delivered under.
+    identity: Mutex<SampleSession>,
     model: Option<String>,
     started: Instant,
     state: tokio::sync::Mutex<SessionState>,
@@ -187,9 +189,10 @@ enum PostFailure {
 }
 
 impl Session {
-    fn new(agent_id: &str, model: Option<String>) -> Arc<Self> {
+    fn new(agent_id: &str, identity: SampleSession, model: Option<String>) -> Arc<Self> {
         Arc::new(Self {
             agent_id: agent_id.to_owned(),
+            identity: Mutex::new(identity),
             model,
             started: Instant::now(),
             state: tokio::sync::Mutex::new(SessionState {
@@ -278,7 +281,7 @@ impl LocalOpenAiV1 {
     fn open_session(
         &self,
         external_session_id: String,
-        agent_id: &str,
+        key: &SessionKey,
         spec: &LaunchSpec,
         binding: &SessionBinding,
         keep_existing: bool,
@@ -289,12 +292,16 @@ impl LocalOpenAiV1 {
         }
         let launch = in_process_launch(external_session_id, binding);
         binding.check(RuntimeClass::InProcess, &launch)?;
+        let identity = key.sample_session(binding.session_gen);
         let mut sessions = self.sessions.lock();
-        if !(keep_existing && sessions.contains_key(&launch.external_session_id)) {
-            sessions.insert(
-                launch.external_session_id.clone(),
-                Session::new(agent_id, spec.model.clone()),
-            );
+        match sessions.get(&launch.external_session_id) {
+            Some(kept) if keep_existing => *kept.identity.lock() = identity,
+            _ => {
+                sessions.insert(
+                    launch.external_session_id.clone(),
+                    Session::new(&key.agent_id, identity, spec.model.clone()),
+                );
+            }
         }
         Ok(launch)
     }
@@ -449,13 +456,22 @@ struct ToolCallAssembly {
     arguments: String,
 }
 
+/// An OpenAI-compatible `usage` object; `prompt` includes `cached`, `completion` includes `reasoning`.
+#[derive(Clone, Copy)]
+struct StreamUsage {
+    prompt: u64,
+    completion: u64,
+    cached: u64,
+    reasoning: u64,
+}
+
 #[derive(Default)]
 struct TurnStream {
     text: String,
     tool_calls: BTreeMap<u64, ToolCallAssembly>,
     finished: bool,
     done: bool,
-    usage: Option<(u64, u64)>,
+    usage: Option<StreamUsage>,
     error: Option<String>,
 }
 
@@ -479,10 +495,14 @@ impl TurnStream {
             return (None, false);
         }
         if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
-            self.usage = Some((
-                usage["prompt_tokens"].as_u64().unwrap_or(0),
-                usage["completion_tokens"].as_u64().unwrap_or(0),
-            ));
+            let tokens =
+                |pointer: &str| usage.pointer(pointer).and_then(Value::as_u64).unwrap_or(0);
+            self.usage = Some(StreamUsage {
+                prompt: tokens("/prompt_tokens"),
+                completion: tokens("/completion_tokens"),
+                cached: tokens("/prompt_tokens_details/cached_tokens"),
+                reasoning: tokens("/completion_tokens_details/reasoning_tokens"),
+            });
         }
         let Some(choice) = chunk["choices"].get(0) else {
             return (None, false);
@@ -566,6 +586,8 @@ struct TurnTask {
     session: Arc<Session>,
     observer: Option<Arc<dyn TurnObserver>>,
     attempt: TurnAttempt,
+    identity: SampleSession,
+    model: String,
     response: Option<http::Response<Incoming>>,
     idle_timeout: Duration,
     cancel: oneshot::Receiver<()>,
@@ -656,8 +678,8 @@ impl TurnTask {
             if let Some(message) = stream.assistant_message(&tool_events) {
                 state.transcript.push(message);
             }
-            if let Some((prompt, _)) = usage {
-                state.cumulative_input_tokens += prompt;
+            if let Some(usage) = usage {
+                state.cumulative_input_tokens += usage.prompt;
             }
             (
                 state.cumulative_input_tokens,
@@ -677,15 +699,25 @@ impl TurnTask {
             return;
         };
         let agent_id = &self.session.agent_id;
-        if let Some((prompt, completion)) = usage {
+        if let Some(usage) = usage {
+            let call = CallUsage {
+                call_key: self.attempt.intent_key.clone(),
+                model_key: self.model.clone(),
+                uncached_input_tokens: usage.prompt.saturating_sub(usage.cached),
+                cached_read_tokens: usage.cached,
+                output_tokens: usage.completion,
+                reasoning_tokens: usage.reasoning,
+                ..CallUsage::default()
+            };
             observer
                 .on_usage(
                     agent_id,
                     UsageSample {
-                        context_tokens: prompt + completion,
+                        context_tokens: usage.prompt + usage.completion,
                         cumulative_input_tokens: cumulative,
                         elapsed,
-                        session: None,
+                        session: Some(self.identity.clone()),
+                        call: Some(call),
                     },
                 )
                 .await;
@@ -712,13 +744,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
-            self.open_session(
-                uuid::Uuid::now_v7().to_string(),
-                &key.agent_id,
-                spec,
-                binding,
-                false,
-            )
+            self.open_session(uuid::Uuid::now_v7().to_string(), key, spec, binding, false)
         })
     }
 
@@ -730,13 +756,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
         binding: &'a SessionBinding,
     ) -> Io<'a, Result<SessionLaunch, PoolError>> {
         Box::pin(async move {
-            self.open_session(
-                external_session_id.to_owned(),
-                &key.agent_id,
-                spec,
-                binding,
-                true,
-            )
+            self.open_session(external_session_id.to_owned(), key, spec, binding, true)
         })
     }
 
@@ -798,10 +818,10 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             pending.push(json!({ "role": "user", "content": turn.text }));
             let model = session
                 .model
-                .as_deref()
-                .unwrap_or(self.config.model.as_str());
+                .clone()
+                .unwrap_or_else(|| self.config.model.clone());
             let body = serde_json::to_vec(&json!({
-                "model": model,
+                "model": &model,
                 "messages": pending,
                 "stream": true,
                 "stream_options": { "include_usage": true },
@@ -850,11 +870,14 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                 cancel: Some(cancel_tx),
             });
             drop(state);
+            let identity = session.identity.lock().clone();
             tokio::spawn(
                 TurnTask {
                     session,
                     observer: self.observer.clone(),
                     attempt: attempt.clone(),
+                    identity,
+                    model,
                     response: Some(response),
                     idle_timeout: self.config.request_timeout,
                     cancel: cancel_rx,

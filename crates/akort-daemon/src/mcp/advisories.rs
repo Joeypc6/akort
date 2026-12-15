@@ -95,6 +95,24 @@ pub struct UsageSample {
     pub elapsed: Duration,
     /// The producing session; `None` never arms a rotation.
     pub session: Option<SampleSession>,
+    /// The runtime-reported tokens behind this sample; `None` records no `usage_calls` row.
+    pub call: Option<CallUsage>,
+}
+
+/// Tokens of one runtime-reported usage unit (a model call, or a turn when the runtime only reports that); unreported fields stay 0/`None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CallUsage {
+    /// Unique within the producing session: the delivering `intent_key`, plus a step index for per-call runtimes.
+    pub call_key: String,
+    pub model_key: String,
+    pub uncached_input_tokens: u64,
+    pub cached_read_tokens: u64,
+    pub cache_write_5m_tokens: u64,
+    pub cache_write_1h_tokens: u64,
+    pub output_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub context_window_tokens: u64,
+    pub cost_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -691,7 +709,7 @@ mod tests {
             context_tokens: 10_000,
             cumulative_input_tokens: RESEARCH_CHECKIN_INPUT_TOKENS - 1,
             elapsed: RESEARCH_CHECKIN_ELAPSED - Duration::from_secs(1),
-            session: None,
+            ..Default::default()
         };
         assert!(
             tracker

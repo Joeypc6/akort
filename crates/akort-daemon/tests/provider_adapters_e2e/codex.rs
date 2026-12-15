@@ -312,7 +312,7 @@ async fn concurrent_sessions_multiplex_one_host_with_interleaved_streams() {
     let recorder = Arc::new(Recorder::default());
     let adapter = scratch.adapter(&recorder);
     let (a, b) = (key("agent-a"), key("agent-b"));
-    let (_, la) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let (binding_a, la) = spawn_session(&adapter, &scratch, &a, |b| b).await;
     let (_, lb) = spawn_session(&adapter, &scratch, &b, |b| b).await;
     assert_eq!(la.control_channel_uri, lb.control_channel_uri);
     assert_ne!(la.external_session_id, lb.external_session_id);
@@ -378,6 +378,21 @@ async fn concurrent_sessions_multiplex_one_host_with_interleaved_streams() {
             "no usage for {agent}: {seen:?}"
         );
     }
+    let usage_a = seen
+        .iter()
+        .find_map(|(who, s)| match s {
+            Seen::Usage(u) if who == "agent-a" => Some(u.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        usage_a.session,
+        Some(a.sample_session(binding_a.session_gen))
+    );
+    let call = usage_a.call.expect("codex reports per-call tokens");
+    assert_eq!(call.call_key, "intent-a1");
+    assert_eq!(call.uncached_input_tokens, 100 + text_a.len() as u64);
+    assert_eq!(call.output_tokens, text_a.split_whitespace().count() as u64);
 
     let retried = adapter.deliver_turn(&la, &turn(&ta, text_a)).await.unwrap();
     assert_eq!(retried, acked_a);
@@ -396,6 +411,45 @@ async fn concurrent_sessions_multiplex_one_host_with_interleaved_streams() {
         TurnReconcile::NotExecuted
     );
     assert_eq!(recorder.settles_of("turn-a1"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_usage_snapshot_is_counted_once_across_turns() {
+    let scratch = Scratch::new("cx-resend");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let mut calls = Vec::new();
+    for (name, text) in [("r1", "hello resend"), ("r2", "again")] {
+        let attempt = attempt(name);
+        adapter
+            .deliver_turn(&launch, &turn(&attempt, text))
+            .await
+            .unwrap();
+        let turn_id = format!("turn-{name}");
+        assert_eq!(recorder.settled(&turn_id).await, TurnOutcome::Completed);
+        let call = recorder
+            .seen
+            .lock()
+            .iter()
+            .filter_map(|(_, seen)| match seen {
+                Seen::Usage(usage) => usage.call.clone(),
+                _ => None,
+            })
+            .find(|call| call.call_key == attempt.intent_key)
+            .expect("usage for the turn");
+        calls.push((
+            call.uncached_input_tokens,
+            call.cached_read_tokens,
+            call.output_tokens,
+        ));
+    }
+    assert_eq!(
+        calls,
+        [(100 + 12, 0, 2), (100 + 5, 0, 1)],
+        "the resent snapshot (same last, unchanged total) adds nothing, in its turn or the next"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -444,6 +444,20 @@ pub(crate) fn inbox_holds(tx: &Tx, agent_id: &str, key: &str) -> bool {
         .is_some_and(|meta| meta.system_inbox.iter().any(|wake| wake.key == key))
 }
 
+/// A notice `enqueue_system_wake` wrote: its `continuation_ref` is an attachment its text names, never its body.
+pub(crate) fn is_system_notice(segment: &v1::TextSegment) -> bool {
+    segment.author_role == Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32)
+}
+
+/// An inbox notice no turn has carried: only a Send payload delivers it, never transcript replay.
+pub(crate) fn is_undelivered_wake(item: &v1::TranscriptItem) -> bool {
+    item.turn_id.is_empty()
+        && matches!(
+            &item.body,
+            Some(v1::transcript_item::Body::Text(segment)) if is_system_notice(segment)
+        )
+}
+
 /// Drops a queued wake that no longer applies.
 pub(crate) fn withdraw_system_wake(tx: &mut Tx, agent_id: &str, key: &str) {
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {

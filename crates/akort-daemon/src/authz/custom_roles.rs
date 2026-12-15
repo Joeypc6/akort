@@ -22,7 +22,12 @@ pub fn base_class(sql: &Connection, role_key: &str) -> Option<CanonicalRole> {
         .ok()?;
     match base {
         None => Some(CanonicalRole::Researcher),
-        Some(base) => CanonicalRole::parse(&base)
-            .filter(|role| !matches!(role, CanonicalRole::Root | CanonicalRole::SubCoordinator)),
+        Some(base) => permitted_base(&base),
     }
+}
+
+/// The class a custom role may be based on: any canonical role except `root` and `sub_coordinator`.
+pub fn permitted_base(raw: &str) -> Option<CanonicalRole> {
+    CanonicalRole::parse(raw)
+        .filter(|role| !matches!(role, CanonicalRole::Root | CanonicalRole::SubCoordinator))
 }

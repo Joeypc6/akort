@@ -596,14 +596,16 @@ pub fn settle_interrupted_effects(
     Ok(Some(keys))
 }
 
-/// Why a stopped or paused agent's session must not be relaunched.
+/// Why an agent's session must not be launched, resumed or fed now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResumeFence {
     Stopped,
     Paused,
+    /// The agent holds a REVOKING lease (H6): it may start no process and take no new turn.
+    Revoking,
 }
 
-/// The Stop or Pause fence that forbids relaunching `agent_id`'s session, if any.
+/// The Stop, lease-revocation or Pause fence on `agent_id`'s session, if any; every claim, launch and delivery checks it.
 pub fn resume_fence(tx: &Tx, agent_id: &str) -> Option<ResumeFence> {
     let stopped = tx
         .get::<v1::Agent>(agent_id)
@@ -616,6 +618,9 @@ pub fn resume_fence(tx: &Tx, agent_id: &str) -> Option<ResumeFence> {
             .is_some_and(|meta| meta.explicit_stop);
     if stopped {
         return Some(ResumeFence::Stopped);
+    }
+    if crate::process::admission_fenced(tx.state(), agent_id) {
+        return Some(ResumeFence::Revoking);
     }
     let mission_id = crate::mission::mission_of_agent(tx.state(), agent_id)?;
     tx.get::<v1::Mission>(&mission_id)
@@ -635,6 +640,8 @@ pub enum DispatchBlock {
     AmbiguousSession,
     /// Dispatch admission closed for graceful shutdown.
     ShuttingDown,
+    /// The agent holds a REVOKING lease; its work waits until the lease settles.
+    AdmissionFenced,
     ResumeFailed {
         reason: String,
     },
@@ -649,6 +656,7 @@ impl From<ResumeFence> for DispatchBlock {
         match fence {
             ResumeFence::Stopped => Self::Stopped,
             ResumeFence::Paused => Self::Paused,
+            ResumeFence::Revoking => Self::AdmissionFenced,
         }
     }
 }
@@ -1156,6 +1164,7 @@ fn replay_before(
         .iter()
         .copied()
         .filter(|item| (covered_from..=covered_to).contains(&ordinal(item.ordinal)))
+        .filter(|item| !crate::mission::waves::is_undelivered_wake(item))
         .collect();
     covered.sort_by_key(|item| item.ordinal);
     let mut messages = Vec::with_capacity(covered.len());
@@ -1206,8 +1215,10 @@ fn replay_message(
                 Some(v1::TranscriptSpeakerRole::TranscriptSpeakerAgent) | None => ReplayRole::Agent,
             };
             let text = match &segment.continuation_ref {
-                Some(full) => full_text(tx, agent_id, thread_id, full, item.ordinal)?,
-                None => segment.text.clone(),
+                Some(full) if !crate::mission::waves::is_system_notice(segment) => {
+                    full_text(tx, agent_id, thread_id, full, item.ordinal)?
+                }
+                _ => segment.text.clone(),
             };
             (role, text)
         }

@@ -1,5 +1,5 @@
 //! ROI telemetry writers (migration 0007 tables) and the server-side `GetMissionRoiSummary`.
-// Producers land with the Track A/B decisions and harness hook H1.
+// Review and guardrail producers land with the Track A/B decisions.
 #![allow(dead_code)]
 
 use std::sync::Arc;
@@ -63,7 +63,7 @@ pub struct ReviewRecord {
     pub fix_round_cost_micros: Option<u64>,
 }
 
-/// One `usage_calls` row (harness hook H1).
+/// One `usage_calls` row (harness hook H1); the writer assigns `call_ordinal`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct UsageCall {
     pub event_id: String,
@@ -76,7 +76,6 @@ pub struct UsageCall {
     pub account_key: String,
     pub harness_key: String,
     pub model_key: String,
-    pub call_ordinal: u64,
     pub uncached_in_tokens: u64,
     pub cached_read_tokens: u64,
     pub cache_write_5m_tokens: u64,
@@ -100,11 +99,25 @@ pub trait UsageCallSink: Send + Sync {
 /// Daemon-backed `UsageCallSink` writing `usage_calls`.
 pub struct UsageCallWriter {
     daemon: Arc<AkortDaemon>,
+    completion: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl UsageCallWriter {
     pub fn new(daemon: Arc<AkortDaemon>) -> Self {
-        Self { daemon }
+        Self {
+            daemon,
+            completion: None,
+        }
+    }
+
+    /// Sends each call's `event_id` once its write committed (a duplicate no-op included), for callers that must
+    /// observe the write landing.
+    pub fn with_completion(
+        mut self,
+        completion: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> Self {
+        self.completion = Some(completion);
+        self
     }
 
     /// Queues the write on the daemon writer; `None` when no runtime is available.
@@ -114,14 +127,15 @@ impl UsageCallWriter {
             return None;
         };
         let daemon = Arc::clone(&self.daemon);
+        let completion = self.completion.clone();
         let call = call.clone();
         Some(runtime.spawn(async move {
             let event_id = call.event_id.clone();
-            let outcome = daemon
-                .host(move |tx| insert_usage_call(tx.sql, &call).map_err(db_rejection))
-                .await;
+            let outcome = daemon.host(move |tx| record_usage_call(tx, &call)).await;
             if !matches!(outcome, Ok(Ok(()))) {
                 tracing::warn!(%event_id, ?outcome, "usage call not recorded");
+            } else if let Some(completion) = completion {
+                let _ = completion.send(event_id);
             }
         }))
     }
@@ -219,43 +233,76 @@ fn insert_guardrail(
     Ok(())
 }
 
-fn insert_usage_call(sql: &Connection, call: &UsageCall) -> rusqlite::Result<()> {
-    sql.prepare_cached(
-        "INSERT OR IGNORE INTO usage_calls (
+/// Inserts the `usage_calls` row under the agent's next `call_ordinal` and projects it as the `usage` row clients read; a repeated `event_id` changes nothing.
+fn record_usage_call(tx: &mut Tx, call: &UsageCall) -> Result<(), Rejection> {
+    if !insert_usage_call(tx.sql, call).map_err(db_rejection)? {
+        return Ok(());
+    }
+    tx.put(v1::UsageSample {
+        r#ref: Some(tx.make_ref("usage", &call.event_id, 1)),
+        event_id: call.event_id.clone(),
+        account_key: call.account_key.clone(),
+        agent_id: call.agent_id.clone(),
+        model_key: call.model_key.clone(),
+        input_tokens: call.uncached_in_tokens,
+        output_tokens: call.output_tokens,
+        cached_tokens: call.cached_read_tokens,
+        cost_micros: call.cost_micros,
+        occurred_at: Some(crate::clock::ts(call.occurred_at)),
+        cache_write_5m_tokens: call.cache_write_5m_tokens,
+        cache_write_1h_tokens: call.cache_write_1h_tokens,
+        reasoning_tokens: call.reasoning_tokens,
+        context_window_tokens: (call.context_window_tokens > 0)
+            .then_some(call.context_window_tokens),
+        long_context_tier_hit: call.long_ctx_tier_hit,
+        compaction_occurred: call.compaction_occurred,
+        role_key: call.role_key.clone(),
+        is_coordinator: call.is_coordinator,
+        root_model_cost_micros: call.root_model_cost_micros,
+    });
+    Ok(())
+}
+
+/// True when the row was new.
+fn insert_usage_call(sql: &Connection, call: &UsageCall) -> rusqlite::Result<bool> {
+    let inserted = sql
+        .prepare_cached(
+            "INSERT OR IGNORE INTO usage_calls (
             event_id, mission_id, agent_id, parent_agent_id, plan_node_id, role_key, is_coordinator,
             account_key, harness_key, model_key, call_ordinal, uncached_in_tokens, cached_read_tokens,
             cache_write_5m_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
             context_window_tokens, long_ctx_tier_hit, compaction_occurred, pre_compact_tokens,
             cost_micros, root_model_cost_micros, occurred_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
-    )?
-    .execute(params![
-        call.event_id,
-        call.mission_id,
-        call.agent_id,
-        call.parent_agent_id,
-        call.plan_node_id,
-        call.role_key,
-        call.is_coordinator,
-        call.account_key,
-        call.harness_key,
-        call.model_key,
-        db_int(call.call_ordinal),
-        db_int(call.uncached_in_tokens),
-        db_int(call.cached_read_tokens),
-        db_int(call.cache_write_5m_tokens),
-        db_int(call.cache_write_1h_tokens),
-        db_int(call.output_tokens),
-        db_int(call.reasoning_tokens),
-        db_int(call.context_window_tokens),
-        call.long_ctx_tier_hit,
-        call.compaction_occurred,
-        call.pre_compact_tokens.map(db_int),
-        call.cost_micros.map(db_int),
-        call.root_model_cost_micros.map(db_int),
-        call.occurred_at.to_rfc3339(),
-    ])?;
-    Ok(())
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+            (SELECT COALESCE(MAX(call_ordinal), 0) + 1 FROM usage_calls WHERE agent_id = ?3),
+            ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+        )?
+        .execute(params![
+            call.event_id,
+            call.mission_id,
+            call.agent_id,
+            call.parent_agent_id,
+            call.plan_node_id,
+            call.role_key,
+            call.is_coordinator,
+            call.account_key,
+            call.harness_key,
+            call.model_key,
+            db_int(call.uncached_in_tokens),
+            db_int(call.cached_read_tokens),
+            db_int(call.cache_write_5m_tokens),
+            db_int(call.cache_write_1h_tokens),
+            db_int(call.output_tokens),
+            db_int(call.reasoning_tokens),
+            db_int(call.context_window_tokens),
+            call.long_ctx_tier_hit,
+            call.compaction_occurred,
+            call.pre_compact_tokens.map(db_int),
+            call.cost_micros.map(db_int),
+            call.root_model_cost_micros.map(db_int),
+            call.occurred_at.to_rfc3339(),
+        ])?;
+    Ok(inserted > 0)
 }
 
 /// Writes one `review_telemetry` row in the deciding tx; `review_id` is the idempotency key.
@@ -499,7 +546,6 @@ mod tests {
             account_key: "acct".into(),
             harness_key: "claude".into(),
             model_key: "sonnet".into(),
-            call_ordinal: n,
             uncached_in_tokens: 10,
             cached_read_tokens: 90,
             output_tokens: 5,
@@ -774,15 +820,48 @@ mod tests {
             .expect("runtime")
             .await
             .expect("join");
-        let rows = daemon
-            .query_ledger(|sql| Ok(count(sql, "usage_calls")))
+        let ordinals = daemon
+            .query_ledger(|sql| {
+                let mut stmt = sql.prepare(
+                    "SELECT event_id, call_ordinal FROM usage_calls ORDER BY call_ordinal",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
             .await
             .expect("query");
-        assert_eq!(rows, 2, "same event_id is recorded once");
+        assert_eq!(
+            ordinals,
+            [("m1-call-1".to_owned(), 1), ("m1-call-2".to_owned(), 2)],
+            "same event_id is recorded once and never consumes an ordinal"
+        );
+        let projected = daemon.read(|state| {
+            state
+                .rows::<v1::UsageSample>()
+                .values()
+                .map(|sample| {
+                    (
+                        sample.event_id.clone(),
+                        sample.input_tokens,
+                        sample.cached_tokens,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            projected,
+            [
+                ("m1-call-1".to_owned(), 10, 90),
+                ("m1-call-2".to_owned(), 10, 90)
+            ],
+            "each new call is projected once for the Usage card"
+        );
         assert_eq!(
             daemon.head(),
-            head,
-            "telemetry does not advance the event log"
+            head + 2,
+            "only new calls advance the event log"
         );
         let _ = std::fs::remove_dir_all(dir);
     }

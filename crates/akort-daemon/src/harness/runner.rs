@@ -1,6 +1,6 @@
 //! `AgentRunner` backed by the harness pool's runtime adapters: the outbox worker's production runner.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use akort_proto::v1;
@@ -11,15 +11,24 @@ use super::pool::{
     AdapterRegistry, PoolError, RuntimeAdapter, SessionKey, SessionLaunch, TurnAttempt,
     TurnReconcile, TurnRequest,
 };
-use super::session_store::{self as store, DispatchBlock, HandleState, StoreError, TurnFence};
+use super::session_store::{
+    self as store, DispatchBlock, HandleState, SessionHandle, StoreError, TurnFence,
+};
 use super::settle::TurnLedger;
 use crate::Io;
+use crate::authz::{CanonicalRole, effective_role_class};
 use crate::daemon::AkortDaemon;
+use crate::mcp::preamble::{
+    DocHintSource, NoDocHints, RoleInstructionContext, build_role_instructions,
+};
 use crate::mission::{
     AgentDispatch, AgentDispatchAction, AgentRunner, DispatchAck, DispatchError, OutboxRetry,
     ReconcileOutcome,
 };
 use crate::storage::Tx;
+
+/// Bounds the parent walk that derives an agent's depth.
+const MAX_AGENT_DEPTH: u32 = 8;
 
 /// Reason recorded when an adapter proves it never started the provider runtime.
 pub const NOT_WIRED_REASON: &str = "provider runtime not wired";
@@ -76,6 +85,7 @@ fn block_error(block: DispatchBlock) -> DispatchError {
         | DispatchBlock::RecoveryHold
         | DispatchBlock::AmbiguousSession
         | DispatchBlock::ShuttingDown
+        | DispatchBlock::AdmissionFenced
         | DispatchBlock::ResumeFailed { .. } => {
             DispatchError::Transient(format!("delivery fenced: {block:?}"))
         }
@@ -98,13 +108,63 @@ struct Warm {
     launch: SessionLaunch,
 }
 
+/// What a session's first turn needs to build its role instructions, read in the delivery transaction.
+struct FirstTurn {
+    role: CanonicalRole,
+    ctx: RoleInstructionContext,
+}
+
 /// Delivers to the session the claim was authorized against; a session-less claim is first launched by the hibernator.
 pub struct PoolRunner {
     daemon: Arc<AkortDaemon>,
     adapters: BTreeMap<String, Arc<dyn RuntimeAdapter>>,
     launcher: Arc<Hibernator>,
     ledger: Arc<TurnLedger>,
+    docs: Arc<dyn DocHintSource>,
     attempts: Mutex<BTreeMap<String, Attempted>>,
+}
+
+/// The agent's turn-1 instruction inputs; `None` when its role class cannot be resolved.
+fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn> {
+    let agent = tx.get::<v1::Agent>(&key.agent_id)?;
+    let role = effective_role_class(tx.sql, &agent.role_key)?;
+    let mut depth = 0;
+    let mut parent = agent.parent_id.as_deref();
+    while let Some(id) = parent.filter(|_| depth < MAX_AGENT_DEPTH) {
+        depth += 1;
+        parent = tx
+            .get::<v1::Agent>(id)
+            .and_then(|ancestor| ancestor.parent_id.as_deref());
+    }
+    let lanes: BTreeSet<&str> = tx
+        .rows::<v1::PlanNode>()
+        .iter()
+        .filter(|(_, node)| node.owner == key.agent_id)
+        .map(|(id, _)| id.as_str())
+        .collect();
+    let meta = tx.internal_ref().agents.get(&key.agent_id);
+    let owned_files: BTreeSet<String> = tx
+        .rows::<v1::FileLock>()
+        .values()
+        .filter(|lock| lanes.contains(lock.holder_lane_id.as_str()))
+        .map(|lock| lock.canonical_path.clone())
+        .chain(
+            meta.into_iter()
+                .flat_map(|meta| meta.owned_files.iter().cloned()),
+        )
+        .collect();
+    let mission_id = meta.map(|meta| meta.mission_id.clone()).unwrap_or_default();
+    Some(FirstTurn {
+        role,
+        ctx: RoleInstructionContext {
+            mission_id,
+            agent_id: key.agent_id.clone(),
+            thread_id: agent.thread_id.clone(),
+            depth,
+            owned_files: owned_files.into_iter().collect(),
+            ..RoleInstructionContext::default()
+        },
+    })
 }
 
 impl PoolRunner {
@@ -123,8 +183,35 @@ impl PoolRunner {
             adapters,
             launcher,
             ledger,
+            docs: Arc::new(NoDocHints),
             attempts: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Where a session's first turn gets its doc pointers; without one it carries none.
+    pub fn with_doc_hints(mut self, docs: Arc<dyn DocHintSource>) -> Self {
+        self.docs = docs;
+        self
+    }
+
+    /// Turn-1 text: the role instructions with doc pointers for the agent's files, then the message.
+    async fn first_turn_text(
+        &self,
+        first: FirstTurn,
+        harness_key: &str,
+        text: String,
+    ) -> Result<String, DispatchError> {
+        let docs = self.docs.clone();
+        let harness_key = harness_key.to_owned();
+        let instructions = tokio::task::spawn_blocking(move || {
+            build_role_instructions(first.role, &[harness_key.as_str()])
+                .for_turn_one(&first.ctx, docs.as_ref())
+        })
+        .await
+        .map_err(|error| {
+            DispatchError::Transient(format!("turn-1 instructions failed: {error}"))
+        })?;
+        Ok(format!("{}\n\n## Message\n{text}", instructions.render()))
     }
 
     /// The authorized session, else a new key on the live pin's `(harness, account)`; `None` without a pin.
@@ -189,7 +276,7 @@ impl PoolRunner {
         &self,
         key: &SessionKey,
         session_gen: i64,
-        prepare: impl FnOnce(&Tx, &SessionKey) -> Result<P, StoreError> + Send + 'static,
+        prepare: impl FnOnce(&Tx, &SessionHandle) -> Result<P, StoreError> + Send + 'static,
     ) -> Result<(Warm, P), DispatchError> {
         let target = key.clone();
         let found = store::write(&self.daemon, move |tx| {
@@ -200,7 +287,7 @@ impl PoolRunner {
                 return Ok(None);
             }
             let process = store::session_process(tx, &target);
-            let prepared = prepare(tx, &target)?;
+            let prepared = prepare(tx, &handle)?;
             Ok(Some((handle, process, prepared)))
         })
         .await
@@ -259,10 +346,22 @@ impl PoolRunner {
         };
         let prepare_for = attempt.clone();
         let (warm, prepared) = self
-            .warm(&key, expected_gen, move |tx, key| {
-                store::prepare_delivery(tx, key, &prepare_for)
+            .warm(&key, expected_gen, move |tx, handle| {
+                let prepared = store::prepare_delivery(tx, &handle.key, &prepare_for)?;
+                let first = (handle.last_delivered_ordinal == 0 && prepared.replay.is_none())
+                    .then(|| first_turn_context(tx, &handle.key))
+                    .flatten();
+                Ok((prepared, first))
             })
             .await?;
+        let (prepared, first) = prepared;
+        let text = match first {
+            Some(first) => {
+                self.first_turn_text(first, &warm.key.harness_key, text)
+                    .await?
+            }
+            None => text,
+        };
         self.launcher
             .revalidate_delivery(auth, &warm.key, warm.session_gen, &warm.launch)
             .await
@@ -421,12 +520,10 @@ pub fn spawn_outbox_worker(
     gate: Arc<Hibernator>,
     ledger: Arc<TurnLedger>,
 ) -> Option<OutboxWorker> {
-    let runner = Arc::new(PoolRunner::new(
-        daemon.clone(),
-        registry,
-        gate.clone(),
-        ledger,
-    ));
+    let runner = Arc::new(
+        PoolRunner::new(daemon.clone(), registry, gate.clone(), ledger)
+            .with_doc_hints(Arc::new(crate::docs::DocHints::new(daemon.clone()))),
+    );
     daemon.spawn_stoppable_gated_outbox_worker(runner, gate, OutboxRetry::default())
 }
 

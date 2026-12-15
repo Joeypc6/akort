@@ -20,7 +20,7 @@ use akort_daemon::harness::pool::{
 };
 use akort_daemon::harness::session_store::{self as store, HandleState};
 use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
-use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
+use akort_daemon::mcp::advisories::{CallUsage, CommandSample, UsageSample};
 use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
 use akort_daemon::state::DaemonState;
 use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
@@ -252,6 +252,19 @@ fn key() -> SessionKey {
     }
 }
 
+/// The per-turn usage `fake-claude.sh` reports, on the launch's `--model`.
+fn fake_call(intent: &str) -> CallUsage {
+    CallUsage {
+        call_key: intent.into(),
+        model_key: "claude-haiku-5-5".into(),
+        uncached_input_tokens: 100,
+        cached_read_tokens: 30,
+        cache_write_5m_tokens: 20,
+        output_tokens: 7,
+        ..CallUsage::default()
+    }
+}
+
 fn turn(intent: &str, turn_id: &str, text: &str) -> TurnRequest {
     TurnRequest {
         attempt: TurnAttempt {
@@ -474,7 +487,8 @@ async fn streams_turns_and_survives_hibernation_with_native_resume() {
                 context_tokens: 150,
                 cumulative_input_tokens: 150,
                 elapsed: Duration::from_millis(1200),
-                session: None,
+                session: Some(k.sample_session(binding.session_gen)),
+                call: Some(fake_call("intent-1")),
             }),
             Seen::Settled("turn-1".into(), TurnOutcome::Completed),
         ]
@@ -607,18 +621,66 @@ async fn streams_turns_and_survives_hibernation_with_native_resume() {
         Some(&Seen::Text("turn-4".into(), "echo[4]: again".into())),
         "resumed session continues the stored transcript"
     );
-    assert!(seen.contains(&Seen::Usage(UsageSample {
-        context_tokens: 150,
-        cumulative_input_tokens: 150,
-        elapsed: Duration::from_millis(1200),
-        session: None,
-    })));
+    assert!(handle.session_gen > binding.session_gen);
+    assert!(
+        seen.contains(&Seen::Usage(UsageSample {
+            context_tokens: 150,
+            cumulative_input_tokens: 150,
+            elapsed: Duration::from_millis(1200),
+            session: Some(k.sample_session(handle.session_gen)),
+            call: Some(fake_call("intent-4")),
+        })),
+        "the resumed launch reports its own session_gen: {seen:?}"
+    );
 
     assert_eq!(
         rig.claude.terminate(&resumed).await,
         Ok(TerminateOutcome::NotRunning)
     );
     assert_gone(&resumed);
+}
+
+#[tokio::test]
+async fn context_tokens_track_the_latest_main_loop_request_not_the_turn_aggregate() {
+    let rig = Rig::new().await;
+    let k = key();
+    let launch = rig
+        .claude
+        .spawn(&k, &rig.spec, &fresh_binding())
+        .await
+        .unwrap();
+    rig.deliver(&launch, &turn("intent-m", "turn-m", "MULTI"))
+        .await;
+    rig.recorder.settled("turn-m").await;
+    let usage = rig
+        .recorder
+        .take()
+        .into_iter()
+        .find_map(|seen| match seen {
+            Seen::Usage(usage) => Some(usage),
+            _ => None,
+        })
+        .expect("the multi-step turn reports usage");
+    assert_eq!(
+        usage.context_tokens, 108_000,
+        "the last main-loop request (1k + 2k write + 105k read), not the 208k aggregate or the 180k subagent"
+    );
+    assert!(usage.context_tokens < 190_000);
+    assert_eq!(usage.cumulative_input_tokens, 208_000);
+    assert_eq!(
+        usage.call,
+        Some(CallUsage {
+            call_key: "intent-m".into(),
+            model_key: "claude-haiku-5-5".into(),
+            uncached_input_tokens: 91_000,
+            cached_read_tokens: 115_000,
+            cache_write_5m_tokens: 2_000,
+            output_tokens: 50,
+            ..CallUsage::default()
+        }),
+        "the usage_calls payload keeps the billed turn aggregate"
+    );
+    rig.claude.terminate(&launch).await.unwrap();
 }
 
 #[tokio::test]

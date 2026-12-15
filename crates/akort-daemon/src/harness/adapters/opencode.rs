@@ -31,7 +31,7 @@ use crate::harness::pool::{
     TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
     terminate_verified,
 };
-use crate::mcp::advisories::UsageSample;
+use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
 
 const ACCEPTED_INTENTS_KEPT: usize = 256;
@@ -720,6 +720,8 @@ struct ActiveTurn {
     message_id: String,
     /// Set once `session.inbox.delivered` names `message_id`; events before that are not this turn's.
     delivered: bool,
+    /// Model calls (`session.step.ended`) reported so far.
+    steps: u32,
 }
 
 #[derive(Default)]
@@ -732,6 +734,10 @@ struct TurnState {
 
 struct SessionSlot {
     agent_id: String,
+    /// The binding's own identity; every usage sample carries it, never the live session's.
+    identity: SampleSession,
+    /// The launch's `provider/model`; empty when reattached without a launch spec.
+    model: String,
     account_key: String,
     binding: SessionBinding,
     host: Arc<HostInstance<Arc<OpenCodeHost>>>,
@@ -761,11 +767,12 @@ impl SessionSlot {
             }
             return None;
         }
-        let attempt = turn
-            .active
-            .as_ref()
-            .filter(|active| active.delivered)
-            .map(|active| active.attempt.clone())?;
+        let active = turn.active.as_mut().filter(|active| active.delivered)?;
+        let attempt = active.attempt.clone();
+        if kind == "session.step.ended" {
+            active.steps += 1;
+        }
+        let step = active.steps;
         match kind {
             "session.text.delta" => {
                 let delta = data["delta"].as_str().filter(|delta| !delta.is_empty())?;
@@ -791,15 +798,32 @@ impl SessionSlot {
             "session.step.ended" => {
                 let tokens = &data["tokens"];
                 let count = |value: &Value| value.as_f64().unwrap_or(0.0) as u64;
-                let input = count(&tokens["input"])
-                    + count(&tokens["cache"]["read"])
-                    + count(&tokens["cache"]["write"]);
+                let call = CallUsage {
+                    call_key: format!("{}#{step}", attempt.intent_key),
+                    model_key: self.model.clone(),
+                    uncached_input_tokens: count(&tokens["input"]),
+                    cached_read_tokens: count(&tokens["cache"]["read"]),
+                    // opencode reports one cache-write count without a TTL; 5m is the provider default.
+                    cache_write_5m_tokens: count(&tokens["cache"]["write"]),
+                    output_tokens: count(&tokens["output"]),
+                    reasoning_tokens: count(&tokens["reasoning"]),
+                    // opencode reports 0 for an unpriced model, so only a positive cost is a price.
+                    cost_micros: data["cost"]
+                        .as_f64()
+                        .filter(|cost| *cost > 0.0)
+                        .map(|cost| (cost * 1_000_000.0).round() as u64),
+                    ..CallUsage::default()
+                };
+                let input = call.uncached_input_tokens
+                    + call.cached_read_tokens
+                    + call.cache_write_5m_tokens;
                 turn.cumulative_input_tokens += input;
                 Some(Effect::Usage(UsageSample {
-                    context_tokens: input + count(&tokens["output"]),
+                    context_tokens: input + call.output_tokens,
                     cumulative_input_tokens: turn.cumulative_input_tokens,
                     elapsed: self.started.elapsed(),
-                    session: None,
+                    session: Some(self.identity.clone()),
+                    call: Some(call),
                 }))
             }
             "session.execution.succeeded" => self.settle(&mut turn, TurnOutcome::Completed),
@@ -1017,11 +1041,14 @@ impl OpenCodeServe {
         &self,
         key: &SessionKey,
         binding: &SessionBinding,
+        model: Option<&str>,
         instance: Arc<HostInstance<Arc<OpenCodeHost>>>,
         external_session_id: &str,
     ) -> SessionLaunch {
         let slot = Arc::new(SessionSlot {
             agent_id: key.agent_id.clone(),
+            identity: key.sample_session(binding.session_gen),
+            model: model.unwrap_or_default().to_owned(),
             account_key: key.account_key.clone(),
             binding: binding.clone(),
             host: instance,
@@ -1184,7 +1211,13 @@ impl RuntimeAdapter for OpenCodeServe {
             let external_session_id = session["id"]
                 .as_str()
                 .ok_or_else(|| PoolError::Launch("created session has no id".into()))?;
-            let launch = self.register(key, binding, instance, external_session_id);
+            let launch = self.register(
+                key,
+                binding,
+                spec.model.as_deref(),
+                instance,
+                external_session_id,
+            );
             binding.check(RuntimeClass::Multiplexed, &launch)?;
             Ok(launch)
         })
@@ -1227,7 +1260,13 @@ impl RuntimeAdapter for OpenCodeServe {
             )
             .await?
             .launch_ok("tag session")?;
-            let launch = self.register(key, binding, instance, external_session_id);
+            let launch = self.register(
+                key,
+                binding,
+                spec.model.as_deref(),
+                instance,
+                external_session_id,
+            );
             binding.check(RuntimeClass::Multiplexed, &launch)?;
             Ok(launch)
         })
@@ -1243,7 +1282,13 @@ impl RuntimeAdapter for OpenCodeServe {
             self.ensure_stream(&target.instance)
                 .await
                 .map_err(|_| ReattachRefused::Mismatch)?;
-            let launch = self.register(key, binding, target.instance, &target.external_session_id);
+            let launch = self.register(
+                key,
+                binding,
+                None,
+                target.instance,
+                &target.external_session_id,
+            );
             Ok(Reattached {
                 launch,
                 session_gen: binding.session_gen,
@@ -1312,6 +1357,7 @@ impl RuntimeAdapter for OpenCodeServe {
                     attempt: turn.attempt.clone(),
                     message_id: message_id.clone(),
                     delivered: false,
+                    steps: 0,
                 });
             }
             let delivered = async {
@@ -1565,6 +1611,8 @@ mod tests {
         });
         SessionSlot {
             agent_id: "agent".into(),
+            identity: SampleSession::default(),
+            model: String::new(),
             account_key: "acct".into(),
             binding: SessionBinding {
                 resume_attempt_id: "a".into(),
@@ -1583,6 +1631,7 @@ mod tests {
                     },
                     message_id: message_id.into(),
                     delivered: false,
+                    steps: 0,
                 }),
                 ..TurnState::default()
             }),

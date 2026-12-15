@@ -21,7 +21,7 @@ use akort_daemon::mcp::preamble::{
 };
 use akort_daemon::mcp::tools::list_tools_for_role;
 use akort_daemon::mcp::{McpError, McpTokenAuthority, MintTokenSpec, dispatch_builtin_tool};
-use akort_daemon::mission::rotation::{RotationSink, seed_line};
+use akort_daemon::mission::rotation::{RotationSink, arm_rotation_in_tx, seed_line};
 use akort_daemon::plan_engine::scope::{check_scope_criteria, completion_gate};
 use akort_daemon::state::{AgentMeta, RotationState};
 use akort_daemon::{Actor, AkortDaemon, v1};
@@ -561,6 +561,18 @@ impl Rotation {
         flush(&self.daemon).await;
     }
 
+    /// Arms through the Wave 3C arming seam; production arms nowhere until Wave 4's settle-transaction state machine.
+    async fn arm(&self, tokens: u64, session_gen: Option<u64>) {
+        let lead = self.lead.clone();
+        self.daemon
+            .host(move |tx| {
+                arm_rotation_in_tx(tx, &lead, tokens, session_gen.map(session).as_ref()).map(|_| ())
+            })
+            .await
+            .expect("host")
+            .expect("arm");
+    }
+
     fn meta(&self) -> AgentMeta {
         self.daemon
             .read(|s| s.internal.agents.get(&self.lead).cloned().expect("meta"))
@@ -638,6 +650,11 @@ async fn rotation_preserves_identity(role_key: &str, role: CanonicalRole) {
     );
 
     rig.sample(191_000, 2).await;
+    assert!(
+        rig.meta().rotation.is_none(),
+        "past 190k the sink advises but never arms"
+    );
+    rig.arm(191_000, Some(2)).await;
     let intent = rig.meta().rotation.expect("pending intent past 190k");
     assert_eq!(
         (intent.rotation_gen, intent.state, intent.target_session_gen),
@@ -741,7 +758,15 @@ async fn a_stale_sample_from_before_a_fresh_restart_never_arms_the_new_session()
     );
     assert!(rig.marker_ids("advisory:").is_empty());
 
+    rig.arm(195_000, Some(2)).await;
+    assert!(
+        rig.meta().rotation.is_none(),
+        "nor does it arm through the arming seam"
+    );
+
     rig.sample(191_000, 3).await;
+    assert!(rig.meta().rotation.is_none(), "the sink never arms");
+    rig.arm(191_000, Some(3)).await;
     let intent = rig.meta().rotation.expect("the live session arms");
     assert_eq!(intent.target_session_gen, 4);
 
@@ -751,6 +776,7 @@ async fn a_stale_sample_from_before_a_fresh_restart_never_arms_the_new_session()
     };
     rig.tracker.record_usage(&rig.lead, rig.role, unsigned);
     flush(&rig.daemon).await;
+    rig.arm(230_000, None).await;
     assert_eq!(
         rig.meta().rotation.expect("intent").rotation_gen,
         1,

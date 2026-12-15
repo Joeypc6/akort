@@ -28,7 +28,7 @@ use crate::harness::pool::{
     TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, in_process_launch,
     terminate_verified,
 };
-use crate::mcp::advisories::{CommandSample, UsageSample};
+use crate::mcp::advisories::{CallUsage, CommandSample, SampleSession, UsageSample};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
 
 const SOCKET_FILE: &str = "app.sock";
@@ -892,6 +892,11 @@ struct Book {
 /// The part of a session its event pump needs; it holds no host reference, so a dropped adapter frees the host.
 struct Core {
     agent_id: String,
+    /// The binding's own identity; every usage sample carries it, never the live session's.
+    identity: SampleSession,
+    model: Mutex<String>,
+    /// The thread's cumulative `total.totalTokens` last counted; a snapshot that does not advance it repeats a call already counted.
+    counted_total: Mutex<u64>,
     thread_id: String,
     book: Mutex<Book>,
 }
@@ -1030,6 +1035,10 @@ impl CodexAppServer {
             Err(error) => tracing::warn!(%error, "codex binding record unreadable"),
         }
         let session = self.attach(key, binding, instance, thread_id, resume.is_none())?;
+        let model = str_at(&opened, "/model").map(str::to_owned);
+        if let Some(model) = model.or_else(|| spec.model.clone()) {
+            *session.core.model.lock() = model;
+        }
         Ok(session.launch())
     }
 
@@ -1047,6 +1056,9 @@ impl CodexAppServer {
         }
         let core = Arc::new(Core {
             agent_id: key.agent_id.clone(),
+            identity: key.sample_session(binding.session_gen),
+            model: Mutex::new(String::new()),
+            counted_total: Mutex::new(0),
             thread_id,
             book: Mutex::new(Book::default()),
         });
@@ -1122,10 +1134,13 @@ impl CodexAppServer {
             .filter(|resumed| {
                 str_at(resumed, "/thread/id") == Some(target.external_session_id.as_str())
             });
-        if subscribed.is_none() {
+        let Some(subscribed) = subscribed else {
             self.sessions.lock().remove(&binding.session_bind_token);
             self.detach(&session, "codex reattach could not subscribe");
             return Err(ReattachRefused::Mismatch);
+        };
+        if let Some(model) = str_at(&subscribed, "/model") {
+            model.clone_into(&mut session.core.model.lock());
         }
         Ok(Reattached {
             launch: session.launch(),
@@ -1409,6 +1424,38 @@ async fn deliver(session: Arc<Session>, turn: TurnRequest) -> Result<TurnAccepte
 struct LiveTurn {
     attempt: TurnAttempt,
     usage: Option<Value>,
+    /// Sum of every model call's `last` breakdown this turn.
+    calls: CallUsage,
+}
+
+impl LiveTurn {
+    fn new(attempt: TurnAttempt) -> Self {
+        Self {
+            attempt,
+            usage: None,
+            calls: CallUsage::default(),
+        }
+    }
+
+    /// Adds `last` only when the thread's cumulative total advanced past what was already counted.
+    fn add_call(&mut self, core: &Core, usage: &Value) {
+        let total = u64_at(usage, "/total/totalTokens");
+        {
+            let mut counted = core.counted_total.lock();
+            if total <= *counted {
+                return;
+            }
+            *counted = total;
+        }
+        let input = u64_at(usage, "/last/inputTokens");
+        let cached = u64_at(usage, "/last/cachedInputTokens");
+        let calls = &mut self.calls;
+        calls.uncached_input_tokens += input.saturating_sub(cached);
+        calls.cached_read_tokens += cached;
+        calls.output_tokens += u64_at(usage, "/last/outputTokens");
+        calls.reasoning_tokens += u64_at(usage, "/last/reasoningOutputTokens");
+        calls.context_window_tokens = u64_at(usage, "/modelContextWindow");
+    }
 }
 
 /// Applies a session's inbound events in order, reporting each to the observer under its claimed attempt.
@@ -1423,13 +1470,7 @@ async fn pump(
     while let Some(message) = inbound.recv().await {
         match message {
             Inbound::Claim(turn_id, attempt) => {
-                turns.insert(
-                    turn_id.clone(),
-                    LiveTurn {
-                        attempt,
-                        usage: None,
-                    },
-                );
+                turns.insert(turn_id.clone(), LiveTurn::new(attempt));
                 let (held, kept): (VecDeque<_>, VecDeque<_>) =
                     orphans.drain(..).partition(|(id, _)| *id == turn_id);
                 orphans = kept;
@@ -1458,13 +1499,7 @@ async fn pump(
                 inbound.close();
                 while let Ok(late) = inbound.try_recv() {
                     if let Inbound::Claim(turn_id, attempt) = late {
-                        turns.insert(
-                            turn_id,
-                            LiveTurn {
-                                attempt,
-                                usage: None,
-                            },
-                        );
+                        turns.insert(turn_id, LiveTurn::new(attempt));
                     }
                 }
                 for (turn_id, live) in turns.drain() {
@@ -1596,7 +1631,12 @@ async fn apply(
                 _ => {}
             }
         }
-        "thread/tokenUsage/updated" => live.usage = params.get("tokenUsage").cloned(),
+        "thread/tokenUsage/updated" => {
+            if let Some(usage) = params.get("tokenUsage") {
+                live.add_call(core, usage);
+                live.usage = Some(usage.clone());
+            }
+        }
         "turn/completed" => {
             let Some(live) = turns.remove(turn_id) else {
                 return;
@@ -1610,7 +1650,12 @@ async fn apply(
                     context_tokens: u64_at(usage, "/last/inputTokens"),
                     cumulative_input_tokens: u64_at(usage, "/total/inputTokens"),
                     elapsed: Duration::from_millis(u64_at(params, "/turn/durationMs")),
-                    session: None,
+                    session: Some(core.identity.clone()),
+                    call: Some(CallUsage {
+                        call_key: live.attempt.intent_key.clone(),
+                        model_key: core.model.lock().clone(),
+                        ..live.calls.clone()
+                    }),
                 };
                 observer.on_usage(agent_id, sample).await;
             }

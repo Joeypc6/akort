@@ -25,7 +25,7 @@ use crate::harness::pool::{
     TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, process_group_token,
     terminate_verified,
 };
-use crate::mcp::advisories::UsageSample;
+use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::mcp::gateway::MCP_SOCKET_FILE;
 use crate::process::{ProcessHost, ProcfsHost};
 
@@ -81,6 +81,10 @@ pub struct ClaudeCli {
 /// One live `claude` process, keyed in [`ClaudeCli`] by its `session_bind_token`.
 struct Session {
     agent_id: String,
+    /// The launch's own identity; every usage sample carries it, never the live session's.
+    identity: SampleSession,
+    /// The launch's `--model`, else the one claude's init reports.
+    model: Mutex<String>,
     external_session_id: String,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     child: tokio::sync::Mutex<Child>,
@@ -96,6 +100,8 @@ struct TurnBook {
     queue: VecDeque<Queued>,
     closed: Option<String>,
     cumulative_input_tokens: u64,
+    /// Prompt size of the latest main-loop request; the turn's `result` usage sums every request, so it is not the live context.
+    context_tokens: u64,
 }
 
 struct Queued {
@@ -227,6 +233,8 @@ impl ClaudeCli {
         };
         let session = Arc::new(Session {
             agent_id: key.agent_id.clone(),
+            identity: key.sample_session(binding.session_gen),
+            model: Mutex::new(spec.model.clone().unwrap_or_default()),
             external_session_id,
             stdin: Arc::new(tokio::sync::Mutex::new(Some(stdin))),
             child: tokio::sync::Mutex::new(child),
@@ -616,8 +624,17 @@ async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn Tu
                     "claude init reported a different session id"
                 );
             }
+            let mut model = session.model.lock();
+            if model.is_empty()
+                && let Some(reported) = str_at(event, "model")
+            {
+                reported.clone_into(&mut model);
+            }
         }
         (Some("assistant"), _) => {
+            if let Some(context) = main_loop_context(event) {
+                session.book.lock().context_tokens = context;
+            }
             let (Some(attempt), Some(observer)) = (running, observer) else {
                 return;
             };
@@ -654,6 +671,24 @@ async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn Tu
     }
 }
 
+/// Input + cache-read + cache-write of a main-loop assistant message; subagent (sidechain) requests have their own context.
+fn main_loop_context(event: &Value) -> Option<u64> {
+    let sidechain = event
+        .get("parent_tool_use_id")
+        .is_some_and(|id| !id.is_null())
+        || event.get("isSidechain").and_then(Value::as_bool) == Some(true);
+    if sidechain {
+        return None;
+    }
+    let usage = event.pointer("/message/usage")?;
+    let tokens = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
+    Some(
+        tokens("input_tokens")
+            + tokens("cache_read_input_tokens")
+            + tokens("cache_creation_input_tokens"),
+    )
+}
+
 async fn settle(
     session: &Session,
     event: &Value,
@@ -661,10 +696,22 @@ async fn settle(
     observer: Option<&dyn TurnObserver>,
 ) {
     let usage = event.get("usage").map(|usage| {
-        let tokens = |field: &str| usage.get(field).and_then(Value::as_u64).unwrap_or(0);
-        tokens("input_tokens")
-            + tokens("cache_creation_input_tokens")
-            + tokens("cache_read_input_tokens")
+        let tokens = |pointer: &str| usage.pointer(pointer).and_then(Value::as_u64);
+        let cache_write = tokens("/cache_creation_input_tokens").unwrap_or(0);
+        let call = CallUsage {
+            uncached_input_tokens: tokens("/input_tokens").unwrap_or(0),
+            cached_read_tokens: tokens("/cache_read_input_tokens").unwrap_or(0),
+            // Without claude's per-TTL split every write is the default 5m ephemeral cache.
+            cache_write_5m_tokens: tokens("/cache_creation/ephemeral_5m_input_tokens")
+                .unwrap_or(cache_write),
+            cache_write_1h_tokens: tokens("/cache_creation/ephemeral_1h_input_tokens").unwrap_or(0),
+            output_tokens: tokens("/output_tokens").unwrap_or(0),
+            ..CallUsage::default()
+        };
+        (
+            call.uncached_input_tokens + cache_write + call.cached_read_tokens,
+            call,
+        )
     });
     let (settled, next_cancelled, sample) = {
         let mut book = session.book.lock();
@@ -672,10 +719,10 @@ async fn settle(
             tracing::warn!(session = %session.external_session_id, "claude result with no delivered turn");
             return;
         };
-        let sample = usage.map(|context_tokens| {
-            book.cumulative_input_tokens += context_tokens;
+        let sample = usage.map(|(billed_input, call)| {
+            book.cumulative_input_tokens += billed_input;
             UsageSample {
-                context_tokens,
+                context_tokens: book.context_tokens,
                 cumulative_input_tokens: book.cumulative_input_tokens,
                 elapsed: Duration::from_millis(
                     event
@@ -683,7 +730,12 @@ async fn settle(
                         .and_then(Value::as_u64)
                         .unwrap_or(0),
                 ),
-                session: None,
+                session: Some(session.identity.clone()),
+                call: Some(CallUsage {
+                    call_key: settled.attempt.intent_key.clone(),
+                    model_key: session.model.lock().clone(),
+                    ..call
+                }),
             }
         });
         let next_cancelled = book.queue.front().is_some_and(|next| next.cancel_requested);
