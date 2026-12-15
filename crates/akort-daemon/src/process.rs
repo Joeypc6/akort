@@ -509,11 +509,28 @@ impl ProcfsHost {
     }
 }
 
+impl ProcfsHost {
+    /// A zombie (`Z`) or dead (`X`) task can neither run nor fork; it only waits to be reaped.
+    fn is_dead_state(after_comm: &str) -> bool {
+        matches!(after_comm.split_whitespace().next(), Some("Z" | "X"))
+    }
+
+    fn exited(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| Some(Self::is_dead_state(stat.rsplit_once(')')?.1)))
+            .unwrap_or(false)
+    }
+}
+
 impl ProcessHost for ProcfsHost {
     fn inspect(&self, pid: u32, start_identity: &str) -> Liveness {
         let found = Self::start_identity(pid);
         let absent = found.is_none() && Self::pid_absent(pid);
-        Self::classify(found, start_identity, absent)
+        match Self::classify(found, start_identity, absent) {
+            Liveness::Alive if Self::exited(pid) => Liveness::Exited,
+            liveness => liveness,
+        }
     }
 
     fn group_members(&self, pgid: u32) -> Option<Vec<(u32, String)>> {
@@ -531,6 +548,9 @@ impl ProcessHost for ProcfsHost {
             let Some(fields) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
                 continue;
             };
+            if Self::is_dead_state(fields) {
+                continue;
+            }
             let mut fields = fields.split_whitespace();
             if fields.nth(2).and_then(|group| group.parse::<u32>().ok()) != Some(pgid) {
                 continue;
