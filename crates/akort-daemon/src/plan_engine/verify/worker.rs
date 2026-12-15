@@ -42,6 +42,8 @@ const IDLE_TICK: Duration = Duration::from_secs(5);
 const ORPHAN_AGE_HOURS: i64 = 24;
 const MAX_FAILED_ENTRIES: usize = 20;
 const TRASH_DIR: &str = ".trash";
+/// Single-flight recovery: one pass owns every stranded claim from read through cleanup and requeue.
+static RECOVERY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub const SNAPSHOT_MUTATED: &str = "SNAPSHOT_MUTATED";
 pub const SNAPSHOT_UNAVAILABLE: &str = "SNAPSHOT_UNAVAILABLE";
@@ -50,6 +52,8 @@ pub const DIFF_MEMORY_LIMIT_EXCEEDED: &str = "DIFF_MEMORY_LIMIT_EXCEEDED";
 pub const REPO_UNBOUND: &str = "REPO_UNBOUND";
 pub const FAILED_ENTRIES: &str = "FAILED_ENTRIES";
 pub const BUDGET_EXCEEDED: &str = "BUDGET_EXCEEDED";
+/// A submitted id that names a tag (or other object) peeling to a different commit: settled as a failed verdict, because decide cannot inspect objects.
+pub const NOT_A_COMMIT: &str = "NOT_A_COMMIT";
 
 pub(super) fn wake() {
     WAKE.notify_one();
@@ -429,6 +433,9 @@ fn evaluate(
     ) else {
         return Ok(Verdict::failed(DIFF_UNAVAILABLE));
     };
+    if base != spec.base || head != spec.head {
+        return Ok(Verdict::failed(NOT_A_COMMIT));
+    }
     let entries_start = spool.position()?;
     let mut sink = ManifestSink {
         spool,
@@ -580,16 +587,17 @@ fn spool_path(manifest_root: &Path, attempt_id: &str) -> PathBuf {
 
 /// Append-only manifest spool, ~200 B per entry on disk and a fixed buffer in RAM.
 struct Spool {
+    dir: PathBuf,
     out: BufWriter<File>,
 }
 
 impl Spool {
     fn create(manifest_root: &Path, attempt_id: &str) -> io::Result<Self> {
         let path = spool_path(manifest_root, attempt_id);
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
+        let dir = path.parent().unwrap_or(manifest_root).to_owned();
+        durable_dir(&dir)?;
         Ok(Self {
+            dir,
             out: BufWriter::new(
                 fs::OpenOptions::new()
                     .read(true)
@@ -622,6 +630,7 @@ impl Spool {
     fn seal(self) -> io::Result<(String, u64)> {
         let mut file = self.out.into_inner().map_err(|error| error.into_error())?;
         file.sync_all()?;
+        sync_dir(&self.dir)?;
         file.seek(SeekFrom::Start(0))?;
         digest_reader(file)
     }
@@ -632,15 +641,61 @@ fn publish_manifest(config: &VerifyConfig, attempt_id: &str, digest: &str) -> io
     let (_, manifest_root) = roots(config)?;
     let target = manifest_path(config, digest)?;
     let spool = spool_path(manifest_root, attempt_id);
-    if !spool.exists() && target.exists() {
-        return Ok(());
-    }
-    if let Some(dir) = target.parent() {
-        fs::create_dir_all(dir)?;
+    let dir = target.parent().unwrap_or(manifest_root);
+    durable_dir(dir)?;
+    if !(target.exists() && !spool.exists()) {
+        if injected_publish_fault(attempt_id) {
+            return Err(io::Error::other("injected publish fault"));
+        }
         fs::rename(&spool, &target)?;
-        File::open(dir)?.sync_all()?;
     }
-    Ok(())
+    sync_dir(dir)?;
+    sync_dir(spool.parent().unwrap_or(manifest_root))
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+/// Creates `dir` and fsyncs it and its parent, so a new directory entry survives a crash.
+fn durable_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    sync_dir(dir)?;
+    dir.parent().map_or(Ok(()), sync_dir)
+}
+
+#[cfg(test)]
+static PUBLISH_FAULTS: Mutex<std::collections::BTreeMap<String, u32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn injected_publish_fault(attempt_id: &str) -> bool {
+    let mut faults = PUBLISH_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match faults.get_mut(attempt_id) {
+        Some(left) if *left > 0 => {
+            *left -= 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(not(test))]
+fn injected_publish_fault(_attempt_id: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
+static RECOVERY_EVENTS: Mutex<Vec<(String, &'static str)>> = Mutex::new(Vec::new());
+
+fn record_recovery(_attempt_id: &str, _event: &'static str) {
+    #[cfg(test)]
+    RECOVERY_EVENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push((_attempt_id.to_owned(), _event));
 }
 
 fn digest_reader(mut reader: impl Read) -> io::Result<(String, u64)> {
@@ -675,37 +730,45 @@ fn write_durable(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "journal has no parent"))?;
-    fs::create_dir_all(dir)?;
+    durable_dir(dir)?;
     let tmp = path.with_extension("tmp");
     let mut file = File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, path)?;
-    File::open(dir)?.sync_all()
+    sync_dir(dir)
 }
 
-/// A journaled outcome whose manifest hashes to its digest, finishing a publish the crash interrupted.
-fn read_journal(config: &VerifyConfig, attempt_id: &str) -> Option<AttemptOutcome> {
-    let bytes = fs::read(journal_path(config, attempt_id).ok()?).ok()?;
-    let outcome: AttemptOutcome = serde_json::from_slice(&bytes).ok()?;
-    if outcome.attempt_id != attempt_id {
-        return None;
-    }
-    let path = manifest_path(config, &outcome.manifest.digest).ok()?;
+/// The journaled outcome (finishing an interrupted publish); `Ok(None)` only when no usable result exists, any I/O error is `Err` so the claim is kept.
+fn read_journal(config: &VerifyConfig, attempt_id: &str) -> io::Result<Option<AttemptOutcome>> {
+    let bytes = match fs::read(journal_path(config, attempt_id)?) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(outcome) = serde_json::from_slice::<AttemptOutcome>(&bytes)
+        .ok()
+        .filter(|outcome| outcome.attempt_id == attempt_id)
+    else {
+        return Ok(None);
+    };
+    let sealed = (outcome.manifest.digest.clone(), outcome.manifest.size_bytes);
+    let path = manifest_path(config, &outcome.manifest.digest)?;
     if !path.exists() {
-        let spool = spool_path(roots(config).ok()?.1, attempt_id);
-        let sealed = digest_file(&spool).ok()?;
-        if sealed != (outcome.manifest.digest.clone(), outcome.manifest.size_bytes) {
-            return None;
+        let spool = spool_path(roots(config)?.1, attempt_id);
+        match digest_file(&spool) {
+            Ok(found) if found == sealed => {}
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
         }
-        publish_manifest(config, attempt_id, &outcome.manifest.digest).ok()?;
     }
-    let intact = digest_file(&path).ok()?
-        == (outcome.manifest.digest.clone(), outcome.manifest.size_bytes)
-        && super::read_manifest_counts(config, &outcome.manifest.digest).ok()?
+    publish_manifest(config, attempt_id, &outcome.manifest.digest)?;
+    let intact = digest_file(&path)? == sealed
+        && super::read_manifest_counts(config, &outcome.manifest.digest)?
             == outcome.manifest.counts;
-    intact.then_some(outcome)
+    Ok(intact.then_some(outcome))
 }
 
 fn git_ok(dir: &Path, home: &Path, args: &[&OsStr]) -> bool {
@@ -825,6 +888,7 @@ pub(crate) async fn recover(
     let Some(config) = config.resolved(daemon.state_dir()) else {
         return Ok(());
     };
+    let _single_flight = RECOVERY.lock().await;
     let stranded = daemon.host(stranded_claims).await?.map_err(issue_status)?;
     for claim in stranded {
         let journaled = {
@@ -832,6 +896,13 @@ pub(crate) async fn recover(
             tokio::task::spawn_blocking(move || read_journal(&config, &attempt_id))
                 .await
                 .map_err(|error| Status::internal(format!("verify recovery failed: {error}")))?
+        };
+        let journaled = match journaled {
+            Ok(journaled) => journaled,
+            Err(error) => {
+                tracing::warn!(attempt_id = %claim.attempt_id, %error, "verify journal unreadable; claim kept for the next pass");
+                continue;
+            }
         };
         if let Some(outcome) = journaled {
             settle_outcome(
@@ -852,7 +923,7 @@ pub(crate) async fn recover(
                 .map_err(|error| Status::internal(format!("verify recovery failed: {error}")))?;
         }
         let (key, generation) = (intent_key(&claim.attempt_id), claim.claim_generation);
-        daemon
+        let requeued = daemon
             .host(move |tx| {
                 tx.sql
                     .execute(
@@ -863,6 +934,9 @@ pub(crate) async fn recover(
             })
             .await?
             .map_err(issue_status)?;
+        if requeued == 1 {
+            record_recovery(&claim.attempt_id, "requeue");
+        }
         wake();
     }
     let referenced: BTreeSet<String> = daemon.read(|state| {
@@ -883,9 +957,26 @@ pub(crate) async fn recover(
             Ok(roots)
         })
         .await?;
-    tokio::task::spawn_blocking(move || sweep_files(&config, &referenced, &repos, now, &mut || {}))
-        .await
-        .map_err(|error| Status::internal(format!("verify sweep failed: {error}")))?;
+    let claimed: BTreeSet<String> = daemon
+        .store
+        .read_sql(|sql| {
+            let mut statement =
+                sql.prepare("SELECT intent_key FROM outbox WHERE kind = ?1 AND state = 'claimed'")?;
+            let keys = statement
+                .query_map(params![VERIFY_KIND], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(keys
+                .iter()
+                .filter_map(|key| attempt_of(key))
+                .map(str::to_owned)
+                .collect())
+        })
+        .await?;
+    tokio::task::spawn_blocking(move || {
+        sweep_files(&config, &referenced, &claimed, &repos, now, &mut || {})
+    })
+    .await
+    .map_err(|error| Status::internal(format!("verify sweep failed: {error}")))?;
     Ok(())
 }
 
@@ -926,6 +1017,7 @@ fn clean_attempt(config: &VerifyConfig, attempt_id: &str, repo_root: Option<Stri
     let Ok((snapshot_root, manifest_root)) = roots(config) else {
         return;
     };
+    record_recovery(attempt_id, "clean");
     let _ = fs::remove_file(spool_path(manifest_root, attempt_id));
     if let Ok(journal) = journal_path(config, attempt_id) {
         let _ = fs::remove_file(journal);
@@ -943,6 +1035,7 @@ fn clean_attempt(config: &VerifyConfig, attempt_id: &str, repo_root: Option<Stri
 fn sweep_files(
     config: &VerifyConfig,
     referenced: &BTreeSet<String>,
+    claimed: &BTreeSet<String>,
     repos: &[String],
     now: DateTime<Utc>,
     after_listing: &mut dyn FnMut(),
@@ -967,8 +1060,10 @@ fn sweep_files(
     let snapshots = dir_entries(snapshot_root);
     after_listing();
     for path in spools {
+        let attempt_id = stem(&path);
+        let journaled = journal_path(config, &attempt_id).is_ok_and(|journal| journal.exists());
         let flying = in_flight();
-        if !flying.contains(&stem(&path)) {
+        if !flying.contains(&attempt_id) && !journaled {
             let _ = fs::remove_file(&path);
         }
     }
@@ -984,8 +1079,9 @@ fn sweep_files(
     }
     let _ = fs::remove_dir_all(&trash);
     for path in dir_entries(&manifest_root.join("attempts")) {
+        let attempt_id = stem(&path);
         let flying = in_flight();
-        if !flying.contains(&stem(&path)) && older(&path) {
+        if !flying.contains(&attempt_id) && !claimed.contains(&attempt_id) && older(&path) {
             let _ = fs::remove_file(&path);
         }
     }
@@ -1149,7 +1245,10 @@ mod tests {
         assert_eq!(lines.len(), 4, "header, one entry, outcome, counts");
         assert_eq!(lines[1]["change_kind"], "R");
         assert_eq!(lines[1]["path"], "b.txt");
-        assert_eq!(read_journal(&config, &spec.attempt_id), Some(outcome));
+        assert_eq!(
+            read_journal(&config, &spec.attempt_id).expect("journal"),
+            Some(outcome)
+        );
         assert!(
             !root.0.join("verify/wt").join(&spec.attempt_id).exists(),
             "snapshot removed"
@@ -1563,7 +1662,7 @@ mod tests {
         assert_eq!(settled.diffstat, Some(outcome.manifest.counts));
         assert_eq!(outbox_state(&daemon, &attempt).await, "done");
         assert!(
-            read_journal(&config, &attempt).is_none(),
+            read_journal(&config, &attempt).expect("journal").is_none(),
             "journal consumed"
         );
         assert!(
@@ -1868,12 +1967,196 @@ mod tests {
             fs::write(&spool, "{}\n").expect("spool");
         }
         let claimed = live.clone();
-        sweep_files(&config, &BTreeSet::new(), &[], Utc::now(), &mut || {
-            in_flight().insert(claimed.clone());
-        });
+        sweep_files(
+            &config,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &[],
+            Utc::now(),
+            &mut || {
+                in_flight().insert(claimed.clone());
+            },
+        );
         assert!(snapshot_root.join(&live).exists() && spool_path(manifest_root, &live).exists());
         assert!(!snapshot_root.join(&dead).exists() && !spool_path(manifest_root, &dead).exists());
         assert!(!snapshot_root.join(TRASH_DIR).exists());
         in_flight().remove(&live);
+    }
+
+    async fn decide_state(
+        daemon: &AkortDaemon,
+    ) -> (String, Vec<u8>, Vec<(String, String, i64, Vec<u8>)>) {
+        use prost::Message;
+        let (meta, node) = daemon.read(|state| {
+            (
+                serde_json::to_string(&state.internal.nodes[LANE]).expect("meta"),
+                state
+                    .get::<v1::PlanNode>(LANE)
+                    .expect("node")
+                    .encode_to_vec(),
+            )
+        });
+        let outbox = daemon
+            .store
+            .read_sql(|sql| {
+                let mut statement = sql.prepare(
+                    "SELECT intent_key, state, claim_generation, payload FROM outbox ORDER BY intent_key",
+                )?;
+                let rows = statement
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .expect("outbox");
+        (meta, node, outbox)
+    }
+
+    #[tokio::test]
+    async fn a_decide_for_a_stale_pr_head_writes_nothing() {
+        let root = TempDir::new("stale-decide");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let pr_head = head.clone();
+        daemon
+            .host(move |tx| {
+                tx.put(v1::PullRequest {
+                    r#ref: Some(tx.make_ref("prs", "pr-verify", 1)),
+                    lane_id: LANE.into(),
+                    head_sha: pr_head,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("link pr");
+        verify(&daemon, &base, &head).await;
+        let before = decide_state(&daemon).await;
+        let receipt = daemon
+            .submit(&Actor::owner(), verify_request(&daemon, &base, &base))
+            .await
+            .expect("submit");
+        assert_eq!(
+            receipt.issue.and_then(|issue| issue.code),
+            Some(v1::IssueCode::StaleTurn as i32)
+        );
+        assert_eq!(
+            decide_state(&daemon).await,
+            before,
+            "meta, attestation and outbox are byte-identical"
+        );
+        daemon.shutdown();
+    }
+
+    #[test]
+    fn an_annotated_tag_id_is_not_a_commit() {
+        let root = TempDir::new("tag");
+        let (repo, base, head) = rename_repo(&root.0);
+        sh_git(&repo, &["tag", "-a", "v1", "-m", "release", &head]);
+        let tag = sh_git(&repo, &["rev-parse", "v1"]);
+        assert_ne!(tag, head);
+        let config = config(&root.0);
+        for (b, h) in [(base.as_str(), tag.as_str()), (tag.as_str(), head.as_str())] {
+            let outcome = run_attempt(&spec(&repo, b, h), &config).expect("attempt");
+            assert_eq!(
+                (outcome.passed, outcome.reason.as_deref()),
+                (false, Some(NOT_A_COMMIT))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_publish_keeps_the_claim_and_settles_once_on_retry() {
+        let root = TempDir::new("publish-fault");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let config = config(&root.0);
+        let attempt = verify(&daemon, &base, &head).await;
+        PUBLISH_FAULTS
+            .lock()
+            .expect("faults")
+            .insert(attempt.clone(), 2);
+        run_one(&daemon, &config, StopAt::Settled)
+            .await
+            .expect_err("publish fails");
+        let (_, manifest_root) = roots(&config).expect("roots");
+        for pass in 0..2 {
+            assert_eq!(
+                outbox_state(&daemon, &attempt).await,
+                "claimed",
+                "pass {pass}: claim kept"
+            );
+            assert!(
+                spool_path(manifest_root, &attempt).exists(),
+                "pass {pass}: spool kept"
+            );
+            assert!(
+                journal_path(&config, &attempt).expect("journal").exists(),
+                "pass {pass}: journal kept"
+            );
+            assert_eq!(attestation(&daemon).passed, None);
+            sweep_orphans(&daemon, &config, daemon.now())
+                .await
+                .expect("sweep");
+        }
+        let settled = attestation(&daemon);
+        assert_eq!(
+            (settled.passed, settled.claim_generation),
+            (Some(true), 1),
+            "settled on the first claim: no rerun"
+        );
+        assert_eq!(outbox_state(&daemon, &attempt).await, "done");
+        sweep_orphans(&daemon, &config, daemon.now())
+            .await
+            .expect("idle sweep");
+        assert_eq!(attestation(&daemon), settled, "settled exactly once");
+        assert!(
+            run_one(&daemon, &config, StopAt::Settled)
+                .await
+                .expect("run")
+                .is_none()
+        );
+        assert!(
+            RECOVERY_EVENTS
+                .lock()
+                .expect("events")
+                .iter()
+                .all(|(id, _)| *id != attempt),
+            "never cleaned or re-queued"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn overlapping_recoveries_clean_and_requeue_a_stranded_claim_once() {
+        let root = TempDir::new("single-flight");
+        let (repo, base, head) = rename_repo(&root.0);
+        let daemon = verify_daemon(&root.0, &repo, None).await;
+        let config = config(&root.0);
+        let attempt = verify(&daemon, &base, &head).await;
+        daemon
+            .host(claim_next)
+            .await
+            .expect("host")
+            .expect("claim")
+            .expect("pending");
+        in_flight().remove(&attempt);
+        let (first, second) = tokio::join!(
+            sweep_orphans(&daemon, &config, daemon.now()),
+            sweep_orphans(&daemon, &config, daemon.now()),
+        );
+        first.expect("first");
+        second.expect("second");
+        let events: Vec<&'static str> = RECOVERY_EVENTS
+            .lock()
+            .expect("events")
+            .iter()
+            .filter(|(id, _)| *id == attempt)
+            .map(|(_, event)| *event)
+            .collect();
+        assert_eq!(events, ["clean", "requeue"]);
+        assert_eq!(outbox_state(&daemon, &attempt).await, "pending");
+        daemon.shutdown();
     }
 }

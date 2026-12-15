@@ -336,11 +336,8 @@ pub(crate) fn current_attempt(
         .filter(|row| row.state != "done")
         .ok_or_else(stale)?;
     let policy = lane_policy(tx.state(), lane_id);
-    let pr_head = crate::plan_engine::review_gates::lane_pr(tx.state(), lane_id)
-        .map(|pr| pr.head_sha.as_str())
-        .filter(|head| !head.is_empty());
     let holds = git::is_sha_pair(&attestation.baseline_id, &attestation.head_sha)
-        && pr_head.is_none_or(|head| head == attestation.head_sha)
+        && pr_head_matches(tx.state(), lane_id, &attestation.head_sha)
         && attestation.scope_grant_version == node.ownership_version
         && attestation.policy_hash == policy_hash(policy.budget.as_ref())
         && attestation.commands_hash == commands_hash(&policy.commands)
@@ -353,6 +350,14 @@ pub(crate) fn current_attempt(
     Ok((attestation, row))
 }
 
+/// False when the lane links a PR whose head is a different commit; decide and every recheck share it.
+fn pr_head_matches(state: &DaemonState, lane_id: &str, head_sha: &str) -> bool {
+    crate::plan_engine::review_gates::lane_pr(state, lane_id)
+        .map(|pr| pr.head_sha.as_str())
+        .filter(|head| !head.is_empty())
+        .is_none_or(|head| head == head_sha)
+}
+
 /// `PlanVerifyLane`: mints a UUIDv7 attempt bound to the full tuple and enqueues `verify:<attempt_id>`.
 pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest) -> Decision {
     let lane_id = node_target(&request.meta)?;
@@ -360,6 +365,9 @@ pub(crate) fn plan_verify_lane(tx: &mut Tx, request: &v1::PlanVerifyLaneRequest)
     let baseline = request.baseline_ref.as_ref().ok_or_else(invalid)?;
     if !git::is_sha_pair(&baseline.id, &request.head_sha) {
         return Err(invalid());
+    }
+    if !pr_head_matches(tx.state(), &lane_id, &request.head_sha) {
+        return Err(stale());
     }
     let unmet = contracts::required_outputs_blockers(tx.state(), tx.env, &lane_id);
     if !unmet.is_empty() {
