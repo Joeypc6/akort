@@ -137,13 +137,10 @@ fn bind_evidence(
     {
         return Err(issue(IssueCode::StaleTurn));
     }
-    let head = lane_pr(tx.state(), lane_id).map(|pr| pr.head_sha.as_str());
-    if head != Some(attestation.head_sha.as_str()) {
-        return Err(issue(if head.is_some() {
-            IssueCode::StaleTurn
-        } else {
-            IssueCode::GateBlocked
-        }));
+    let head = lane_pr(tx.state(), lane_id)
+        .map_or(attestation.head_sha.as_str(), |pr| pr.head_sha.as_str());
+    if head != attestation.head_sha {
+        return Err(issue(IssueCode::StaleTurn));
     }
     if attestation.passed != Some(true) {
         return Err(issue(IssueCode::GateBlocked));
@@ -167,28 +164,10 @@ fn lane_in_scope(state: &DaemonState, stage: &v1::Stage, lane_id: &str) -> bool 
     }
 }
 
-/// An agent working for the stage's scope: the lane owner's subtree, the owner agent's subtree, or the mission.
-fn author_in_scope(state: &DaemonState, stage: &v1::Stage, author_id: &str) -> bool {
-    let (Some(owner), Some(mission)) = (stage.owner.as_ref(), stage_mission(state, stage)) else {
-        return false;
-    };
-    if canonical_agent_mission(state, author_id) != Some(mission) {
-        return false;
-    }
-    match owner.kind.as_str() {
-        "plan_nodes" => state
-            .get::<v1::PlanNode>(&owner.id)
-            .is_some_and(|node| is_same_or_descendant(state, &node.owner, author_id)),
-        "agents" => is_same_or_descendant(state, &owner.id, author_id),
-        "missions" => true,
-        _ => false,
-    }
-}
-
 /// Non-verification evidence must be a live row tied to the stage's scope, per kind:
 /// plan node, finding, PR and PR check by lane; contract by publisher lane and mission;
-/// artifact by an in-scope author, or by being linked from an in-scope lane's attestation,
-/// finding or contract. Every other kind is rejected.
+/// artifact only by being linked from an in-scope lane's attestation, finding or contract
+/// (authorship alone never binds it). Every other kind is rejected.
 fn evidence_in_scope(state: &DaemonState, stage: &v1::Stage, kind: &str, id: &str) -> bool {
     let lane = |lane_id: &str| lane_in_scope(state, stage, lane_id);
     match kind {
@@ -207,11 +186,9 @@ fn evidence_in_scope(state: &DaemonState, stage: &v1::Stage, kind: &str, id: &st
             stage_mission(state, stage) == Some(contract.mission_id.as_str())
                 && lane(&contract.publisher_node_id)
         }),
-        "artifacts" => state.get::<v1::Artifact>(id).is_some_and(|artifact| {
-            (!matches!(artifact.author_id.as_str(), "" | "owner" | "host")
-                && author_in_scope(state, stage, &artifact.author_id))
-                || artifact_linked_to_scope(state, stage, id)
-        }),
+        "artifacts" => {
+            state.get::<v1::Artifact>(id).is_some() && artifact_linked_to_scope(state, stage, id)
+        }
         _ => false,
     }
 }

@@ -305,8 +305,8 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
     daemon
         .host(|tx| {
             for (id, author) in [
-                ("art-unrelated", ids::AGENT_QUALITY),
-                ("art-owned", ids::AGENT_ROUTE_REPLAY),
+                ("art-same-author-elsewhere", ids::AGENT_MAP_VIEW),
+                ("art-authored-only", ids::AGENT_MAP_VIEW),
                 ("art-linked", "host"),
             ] {
                 tx.put(v1::Artifact {
@@ -321,32 +321,25 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
                 .and_then(|meta| meta.attestation.as_mut())
                 .expect("attestation")
                 .artifact_ref = Some("art-linked".into());
+            tx.internal()
+                .nodes
+                .get_mut(ids::NODE_LOCATION_STREAM)
+                .expect("other lane")
+                .attestation = Some(akort_daemon::state::Attestation {
+                artifact_ref: Some("art-same-author-elsewhere".into()),
+                ..Default::default()
+            });
             Ok(())
         })
         .await
         .expect("host")
         .expect("artifacts");
-    assert_rejected(
-        &update_stage(
-            &daemon,
-            &owner,
-            "check-art",
-            Some(artifact("art-unrelated")),
-            None,
-        )
-        .await,
-        v1::IssueCode::InvalidArgument,
-    );
-    assert_accepted(
-        &update_stage(
-            &daemon,
-            &owner,
-            "check-art",
-            Some(artifact("art-owned")),
-            None,
-        )
-        .await,
-    );
+    for unbound in ["art-authored-only", "art-same-author-elsewhere"] {
+        assert_rejected(
+            &update_stage(&daemon, &owner, "check-art", Some(artifact(unbound)), None).await,
+            v1::IssueCode::InvalidArgument,
+        );
+    }
     assert_accepted(
         &update_stage(
             &daemon,
@@ -374,6 +367,70 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
     assert_eq!(
         daemon.read(|s| s.get::<v1::Stage>("stage-bind").map(|s| s.satisfied)),
         Some(1)
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_lane_without_a_pr_verifies_against_its_own_attestation_tuple() {
+    let (_dir, daemon) = seeded("stage-no-pr");
+    let lane = ids::NODE_MOBILE_BUNDLE;
+    assert_eq!(
+        daemon.read(|s| s
+            .rows::<v1::PullRequest>()
+            .values()
+            .filter(|pr| pr.lane_id == lane)
+            .count()),
+        0,
+        "the lane has no PR"
+    );
+    seed_stage(
+        &daemon,
+        "stage-no-pr",
+        ("plan_nodes", lane),
+        &[("check-no-pr", "verification")],
+    )
+    .await;
+    daemon
+        .host(move |tx| {
+            let evidence_revision = tx
+                .get::<v1::PlanNode>(lane)
+                .map(|node| node.evidence_revision)
+                .expect("node");
+            tx.internal().nodes.get_mut(lane).expect("meta").attestation =
+                Some(akort_daemon::state::Attestation {
+                    head_sha: "deadbeef".into(),
+                    attempt_id: "attempt-no-pr".into(),
+                    passed: Some(true),
+                    evidence_revision,
+                    ..Default::default()
+                });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("attest");
+    let owner = owner();
+    assert_rejected(
+        &update_stage(
+            &daemon,
+            &owner,
+            "check-no-pr",
+            Some(attestation_ref("attempt-old")),
+            None,
+        )
+        .await,
+        v1::IssueCode::StaleTurn,
+    );
+    assert_accepted(
+        &update_stage(
+            &daemon,
+            &owner,
+            "check-no-pr",
+            Some(attestation_ref("attempt-no-pr")),
+            None,
+        )
+        .await,
     );
     shutdown(daemon);
 }
