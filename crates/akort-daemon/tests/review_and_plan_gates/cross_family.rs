@@ -447,6 +447,51 @@ async fn tier1_rollover_skips_a_same_family_account_and_leaves_a_readable_wait()
 }
 
 #[tokio::test]
+async fn a_green_report_keeps_the_cross_family_wait_until_a_route_recovers() {
+    let dir = TestDir::new("xfam-green-wait");
+    let daemon = open_seeded(&dir, clock());
+    let spawned = spawn(&daemon, review_spawn(None)).await;
+    let reviewer = spawned.result.expect("reviewer").id;
+    repin(&daemon, ids::AGENT_MAP_VIEW, claude()).await;
+    let (generation, account) = daemon.read(|s| {
+        let pin = s.get::<v1::Pin>(&reviewer).expect("pin");
+        (pin.generation, pin.account_key.clone())
+    });
+    daemon
+        .report_provider_error(
+            &reviewer,
+            generation,
+            v1::ProviderError {
+                class: Some(v1::ErrorClass::MacroQuotaExhausted as i32),
+                resets_at: Some(akort_daemon::clock::ts(akort_daemon::fixture::at(13, 0))),
+                reason_code: "weekly_cap".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("quota report");
+    let wait = |daemon: &AkortDaemon| {
+        daemon.read(|s| {
+            s.get::<v1::Agent>(&reviewer)
+                .and_then(|a| a.overlay.clone())
+                .and_then(|o| o.error)
+                .map(|e| e.reason_code)
+        })
+    };
+    let waiting = Some(review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned());
+    assert_eq!(wait(&daemon), waiting);
+
+    // The account is still cooling down and every reachable route is the author's family: green clears nothing.
+    daemon.report_green(&account).await.expect("green");
+    assert_eq!(wait(&daemon), waiting, "the wait outlives a green report");
+
+    // The author moves to another family, so the reviewer's own route admits again.
+    repin(&daemon, ids::AGENT_MAP_VIEW, codex()).await;
+    daemon.report_green(&account).await.expect("green");
+    assert_eq!(wait(&daemon), None, "a recovered route clears the wait");
+}
+
+#[tokio::test]
 async fn failback_will_not_return_a_reviewer_to_a_same_family_primary() {
     let dir = TestDir::new("xfam-failback");
     let daemon = open_seeded(&dir, clock());
@@ -941,6 +986,40 @@ async fn a_paired_device_may_not_review_delta() {
     let request = review_delta_request(&daemon, "dev", device.device.clone());
     let denied = daemon.submit(&device, request).await.expect_err("denied");
     assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
+}
+
+#[tokio::test]
+async fn a_paired_device_may_not_review_submit() {
+    let dir = TestDir::new("submit-device");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "dev-submit").await;
+    let device = akort_daemon::Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let current = plan_node(&daemon, "dev-submit");
+    let denied = daemon
+        .submit(
+            &device,
+            v1::ReviewSubmitRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: rid(),
+                    target: Some(node("dev-submit")),
+                    expected_revision: current.revision,
+                    device_id: device.device.clone(),
+                }),
+                reviewed_sha: "abc1234".into(),
+                review_slot_id: "slot-dev".into(),
+                review_generation: current.review_generation,
+                review_round: 1,
+                verdict: Some(v1::ReviewVerdict {
+                    verdict: Some(v1::Verdict::Approve as i32),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect_err("denied");
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{denied}");
+    let after = plan_node(&daemon, "dev-submit");
+    assert_eq!((after.verdict, after.review_count), (None, 0));
 }
 
 #[tokio::test]

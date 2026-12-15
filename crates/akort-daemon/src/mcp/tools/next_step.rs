@@ -234,29 +234,20 @@ fn rejection_step(
             ))
         }
         v1::IssueCode::GateBlocked => {
+            // Only a rejection that names the PR gap gets its hint; a `lane_blockers` ref carries no reason codes.
             let node_id = blockers("id").unwrap_or_default();
-            // A gate rejection names `lane_blockers`; the PR gap behind it is plan data, so it needs `plan_read`.
-            let gap = match blockers("kind") {
-                Some(kind @ (plan_engine::review_gates::CI_EVIDENCE_MISSING | NO_LINKED_PR)) => {
-                    Some(kind)
-                }
-                Some("lane_blockers") if view.can(BuiltInTool::PlanRead) => {
-                    pr_gap(state, node_id)
-                }
-                _ => None,
-            };
-            match gap {
+            match blockers("kind") {
                 Some(NO_LINKED_PR) => Some(view.step(
                     format!("no_linked_pr: node {node_id} has no linked PR; link its PR before land_lane"),
                     None,
                     None,
                 )),
-                Some(_) => Some(view.step(
+                Some(plan_engine::review_gates::CI_EVIDENCE_MISSING) => Some(view.step(
                     "ci_evidence_missing: no CI observed at head; wait for checks or set requires_pr=false".into(),
                     None,
                     None,
                 )),
-                None => None,
+                _ => None,
             }
         }
         _ => None,
@@ -264,24 +255,6 @@ fn rejection_step(
 }
 
 const NO_LINKED_PR: &str = "no_linked_pr";
-
-/// The PR gap that blocks a PR-requiring lane: no linked PR, or a PR with no check observed at its head.
-fn pr_gap(state: &DaemonState, node_id: &str) -> Option<&'static str> {
-    let node = state.get::<v1::PlanNode>(node_id)?;
-    if !plan_engine::review_gates::requires_pr(node) {
-        return None;
-    }
-    let Some(pr) = plan_engine::lane_pr(state, node_id) else {
-        return Some(NO_LINKED_PR);
-    };
-    let pr_id = ref_id(&pr.r#ref);
-    let observed = state
-        .tables
-        .pr_checks
-        .values()
-        .any(|check| check.pr_id == pr_id && check.head_sha == pr.head_sha);
-    (!observed).then_some(plan_engine::review_gates::CI_EVIDENCE_MISSING)
-}
 
 fn error_step(view: &RailView<'_>, tool: Option<McpTool>, err: &McpError) -> Option<NextStep> {
     let name = tool.map_or("this tool", McpTool::name);
@@ -926,9 +899,13 @@ mod tests {
             "{}",
             step.hint
         );
-        assert_eq!(
-            step.recommended_tool, None,
-            "escalate is not served until Wave 3C, so the rail names it in the hint only"
+        // Escalate is Track B's tool: the rail names it in the hint either way and recommends it only once it is served.
+        assert!(
+            matches!(
+                step.recommended_tool.as_deref(),
+                None | Some("akort.escalate")
+            ),
+            "{step:?}"
         );
         assert_eq!(step.recommended_args, None);
         let other = gate_blocked_payload("not_a_known_blocker", "agent-author");
@@ -975,7 +952,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rail_names_the_pr_gap_behind_a_gate_rejection() {
+    async fn rail_names_the_pr_gap_only_when_the_rejection_names_it() {
         let (_dir, daemon) = open();
         let mut pr_lane = lane("lane-ns-pr", WORKER);
         pr_lane.requires_pr = Some(true);
@@ -1001,8 +978,17 @@ mod tests {
         assert_eq!(direct.hint, ci);
         assert_eq!(direct.recommended_tool, None);
 
+        // A `lane_blockers` ref carries no reason codes (a compaction rejected for findings looks the same), so
+        // the rail never infers a PR or CI gap from plan state, whatever that state is.
         let gate = gate_blocked_payload("lane_blockers", "lane-ns-pr");
-        assert!(step(&gate).hint.starts_with("no_linked_pr"));
+        let silent = |gate: &Value| {
+            let hint = step(gate).hint;
+            assert!(
+                !hint.starts_with("ci_evidence_missing") && !hint.starts_with("no_linked_pr"),
+                "{hint}"
+            );
+        };
+        silent(&gate);
         daemon
             .host(|tx| {
                 tx.put(v1::PullRequest {
@@ -1016,33 +1002,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(step(&gate).hint, ci);
-        daemon
-            .host(|tx| {
-                tx.put(v1::PrCheck {
-                    r#ref: Some(tx.make_ref("pr_checks", "check-ns-1", 1)),
-                    pr_id: "pr-ns-1".into(),
-                    head_sha: "sha-pr-1".into(),
-                    ..Default::default()
-                });
-                Ok(())
-            })
-            .await
-            .unwrap()
-            .unwrap();
-        let observed = step(&gate);
-        assert!(
-            !observed.hint.starts_with("ci_evidence_missing")
-                && !observed.hint.starts_with("no_linked_pr"),
-            "{}",
-            observed.hint
-        );
-        let plain_node = step(&gate_blocked_payload("lane_blockers", "lane-ns-plain"));
-        assert!(
-            !plain_node.hint.starts_with("no_linked_pr"),
-            "a node that needs no PR is never told to link one: {}",
-            plain_node.hint
-        );
+        silent(&gate);
+        silent(&gate_blocked_payload("lane_blockers", "lane-ns-plain"));
         daemon.shutdown();
     }
 

@@ -489,6 +489,36 @@ fn cross_family_wait(state: &DaemonState, author: Option<&str>) -> Option<crate:
     ))
 }
 
+fn waits_on_cross_family_quota(state: &DaemonState, agent_id: &str) -> bool {
+    state
+        .get::<v1::Agent>(agent_id)
+        .and_then(|agent| agent.overlay.as_ref()?.error.as_ref())
+        .is_some_and(|error| error.reason_code == review_gates::WAITING_ON_CROSS_FAMILY_QUOTA)
+}
+
+/// A route the reviewer may run on (its pin or a policy entry) that an account now admits.
+/// A green report on one account says nothing about the cross-family rule, so the wait overlay outlives it until this holds.
+fn cross_family_route_recovered(state: &DaemonState, agent_id: &str, now_ms: i64) -> bool {
+    let author = reviewer_author(state, agent_id);
+    let policy = state
+        .internal
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.policy_id.as_ref())
+        .and_then(|id| state.get::<v1::FallbackPolicy>(id));
+    let pinned = state
+        .get::<v1::Pin>(agent_id)
+        .and_then(|pin| pin.route.clone());
+    let chain = policy.map(|policy| policy_routes(state, policy));
+    pinned
+        .into_iter()
+        .chain(chain.into_iter().flatten().map(|candidate| candidate.route))
+        .any(|route| {
+            cross_family_ok(state, author.as_deref(), &route).is_ok()
+                && !ranked_accounts(state, &route.pool_key, now_ms).is_empty()
+        })
+}
+
 /// A route with no admitting account: the typed cross-family wait for a reviewer, a plain `GATE_BLOCKED` otherwise.
 fn no_account(state: &DaemonState, agent_id: &str) -> crate::error::Rejection {
     cross_family_wait(state, reviewer_author(state, agent_id).as_deref())
@@ -1910,6 +1940,11 @@ pub(crate) fn report_green(
         .map(|pin| pin.agent_id.clone())
         .collect();
     for agent_id in &pinned {
+        if waits_on_cross_family_quota(tx.state(), agent_id)
+            && !cross_family_route_recovered(tx.state(), agent_id, now_ms(tx))
+        {
+            continue;
+        }
         clear_overlay(tx, agent_id);
     }
     if !active_after {
