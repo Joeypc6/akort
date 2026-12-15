@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -6,7 +7,7 @@ use akort_daemon::fixture::ids;
 use akort_daemon::process::revocation::{
     DrainReport, ProcessSignaler, drain_process_effects, spawn_process_effects_worker,
 };
-use akort_daemon::process::{Liveness, ProcessHost};
+use akort_daemon::process::{Liveness, ProcessHost, SignalOutcome, require_phase_lease};
 use akort_daemon::v1;
 use akort_daemon::v1::IssueCode;
 
@@ -14,36 +15,113 @@ use super::common::*;
 
 const RIG: &str = "rig";
 
-struct FakeHost(Mutex<Liveness>);
-
-impl FakeHost {
-    fn new(liveness: Liveness) -> Self {
-        Self(Mutex::new(liveness))
-    }
-
-    fn set(&self, liveness: Liveness) {
-        *self.0.lock().unwrap() = liveness;
-    }
+#[derive(Clone)]
+struct Entry {
+    identity: String,
+    pgid: u32,
+    unknown: bool,
 }
 
-impl ProcessHost for FakeHost {
-    fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
-        *self.0.lock().unwrap()
-    }
-}
-
+/// An identity-aware process table: the pid's *current* occupant decides liveness and who a signal reaches.
 #[derive(Default)]
-struct Recorder {
-    killed: Mutex<Vec<u32>>,
+struct Table {
+    procs: Mutex<BTreeMap<u32, Entry>>,
+    killed: Mutex<Vec<(u32, String)>>,
+    refused: Mutex<Vec<(u32, String)>>,
+    fail_signals: Mutex<bool>,
     wake: Option<tokio::sync::mpsc::UnboundedSender<u32>>,
 }
 
-impl ProcessSignaler for Recorder {
-    fn kill_group(&self, pid: u32) {
-        self.killed.lock().unwrap().push(pid);
-        if let Some(wake) = &self.wake {
-            let _ = wake.send(pid);
+impl Table {
+    fn spawn(&self, pid: u32, start: u64, pgid: u32) {
+        self.procs.lock().unwrap().insert(
+            pid,
+            Entry {
+                identity: format!("procfs:{start}"),
+                pgid,
+                unknown: false,
+            },
+        );
+    }
+
+    fn exit(&self, pid: u32) {
+        self.procs.lock().unwrap().remove(&pid);
+    }
+
+    fn mark_unknown(&self, pid: u32) {
+        self.procs.lock().unwrap().get_mut(&pid).unwrap().unknown = true;
+    }
+
+    fn killed(&self) -> Vec<u32> {
+        self.killed
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(pid, _)| *pid)
+            .collect()
+    }
+}
+
+impl ProcessHost for Table {
+    fn inspect(&self, pid: u32, start_identity: &str) -> Liveness {
+        match self.procs.lock().unwrap().get(&pid) {
+            None => Liveness::Exited,
+            Some(entry) if entry.unknown => Liveness::Unknown,
+            Some(entry) if entry.identity == start_identity => Liveness::Alive,
+            Some(_) => Liveness::Reused,
         }
+    }
+
+    fn group_members(&self, pgid: u32) -> Option<Vec<(u32, String)>> {
+        Some(
+            self.procs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, entry)| entry.pgid == pgid)
+                .map(|(pid, entry)| (*pid, entry.identity.clone()))
+                .collect(),
+        )
+    }
+}
+
+impl ProcessSignaler for Table {
+    fn kill(&self, pid: u32, start_identity: &str) -> SignalOutcome {
+        if *self.fail_signals.lock().unwrap() {
+            return SignalOutcome::Failed("EPERM".into());
+        }
+        let mut procs = self.procs.lock().unwrap();
+        match procs.get(&pid) {
+            Some(entry) if entry.unknown => SignalOutcome::Failed("identity unknown".into()),
+            Some(entry) if entry.identity == start_identity => {
+                procs.remove(&pid);
+                self.killed
+                    .lock()
+                    .unwrap()
+                    .push((pid, start_identity.to_owned()));
+                if let Some(wake) = &self.wake {
+                    let _ = wake.send(pid);
+                }
+                SignalOutcome::Signaled
+            }
+            Some(_) => {
+                self.refused
+                    .lock()
+                    .unwrap()
+                    .push((pid, start_identity.to_owned()));
+                SignalOutcome::NotRunning
+            }
+            None => SignalOutcome::NotRunning,
+        }
+    }
+}
+
+/// Crashes the worker between claim and settlement.
+struct PanicHost;
+
+impl ProcessHost for PanicHost {
+    fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+        panic!("worker crashed after claiming");
     }
 }
 
@@ -61,10 +139,11 @@ async fn declare(daemon: &AkortDaemon, key: &str, capacity: u32) -> v1::Receipt 
         .expect("declare resource")
 }
 
-async fn acquire(
+async fn acquire_slots(
     daemon: &AkortDaemon,
     key: &str,
     holder: &str,
+    slots: u32,
     phase: Option<v1::LeasePhase>,
     plan_node_id: &str,
 ) -> v1::Receipt {
@@ -75,13 +154,23 @@ async fn acquire(
                 meta: meta(local(), 0),
                 resource_key: key.into(),
                 holder_id: holder.into(),
-                slots: 1,
+                slots,
                 phase: phase.map(|p| p as i32),
                 plan_node_id: plan_node_id.into(),
             },
         )
         .await
         .expect("acquire lease")
+}
+
+async fn acquire(
+    daemon: &AkortDaemon,
+    key: &str,
+    holder: &str,
+    phase: Option<v1::LeasePhase>,
+    plan_node_id: &str,
+) -> v1::Receipt {
+    acquire_slots(daemon, key, holder, 1, phase, plan_node_id).await
 }
 
 async fn force(daemon: &AkortDaemon, lease_id: &str, fence: u64, confirm: bool) -> v1::Receipt {
@@ -118,24 +207,47 @@ async fn release(daemon: &AkortDaemon, lease_id: &str, fence: u64) -> v1::Receip
         .expect("release lease")
 }
 
-async fn register(daemon: &AkortDaemon, id: &str, agent: &str, pid: u32, env: &str) {
-    daemon
-        .register_process(v1::OwnedProcess {
-            r#ref: Some(v1::Ref {
-                kind: "processes".into(),
-                id: id.into(),
-                revision: 1,
-                environment_id: env.into(),
-            }),
+fn owned(id: &str, agent: &str, pid: u32, start: u64, env: &str) -> v1::OwnedProcess {
+    v1::OwnedProcess {
+        r#ref: Some(v1::Ref {
+            kind: "processes".into(),
+            id: id.into(),
+            revision: 1,
             environment_id: env.into(),
-            agent_id: agent.into(),
-            pid,
-            start_identity: format!("procfs:{pid}"),
-            command_label: "verify".into(),
-            started_at: None,
-        })
+        }),
+        environment_id: env.into(),
+        agent_id: agent.into(),
+        pid,
+        start_identity: format!("procfs:{start}"),
+        command_label: "verify".into(),
+        started_at: None,
+    }
+}
+
+async fn register(daemon: &AkortDaemon, id: &str, agent: &str, pid: u32, start: u64, env: &str) {
+    daemon
+        .register_process(owned(id, agent, pid, start, env))
         .await
         .expect("register process");
+}
+
+async fn kill_request(daemon: &AkortDaemon, id: &str, start: u64) -> v1::Receipt {
+    daemon
+        .submit(
+            &owner(),
+            v1::KillProcessRequest {
+                meta: meta(local(), 0),
+                process_ref: Some(v1::Ref {
+                    kind: "processes".into(),
+                    id: id.into(),
+                    revision: 1,
+                    environment_id: ids::ENV_LOCAL.into(),
+                }),
+                start_identity: format!("procfs:{start}"),
+            },
+        )
+        .await
+        .expect("kill process")
 }
 
 fn lease_ref(receipt: &v1::Receipt) -> (String, u64) {
@@ -148,11 +260,11 @@ fn lease(daemon: &AkortDaemon, id: &str) -> Option<v1::Lease> {
     daemon.read(|s| s.get::<v1::Lease>(id).cloned())
 }
 
-fn holder_lease(daemon: &AkortDaemon, holder: &str) -> Option<v1::Lease> {
+fn holder_lease(daemon: &AkortDaemon, key: &str, holder: &str) -> Option<v1::Lease> {
     daemon.read(|s| {
         s.rows::<v1::Lease>()
             .values()
-            .find(|l| l.holder_id == holder && l.resource_key == RIG)
+            .find(|l| l.holder_id == holder && l.resource_key == key)
             .cloned()
     })
 }
@@ -166,48 +278,62 @@ fn waiters(daemon: &AkortDaemon) -> usize {
     })
 }
 
-fn outbox_state(daemon: &AkortDaemon, key: &str) -> Option<String> {
-    let conn = rusqlite::Connection::open_with_flags(
+fn ledger_conn(daemon: &AkortDaemon) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
         daemon.database_path(),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .expect("open ledger");
-    conn.query_row(
-        "SELECT state FROM outbox WHERE intent_key = ?1",
-        [key],
-        |row| row.get(0),
-    )
-    .ok()
+    .expect("open ledger")
+}
+
+fn outbox_state(daemon: &AkortDaemon, key: &str) -> Option<String> {
+    ledger_conn(daemon)
+        .query_row(
+            "SELECT state FROM outbox WHERE intent_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .ok()
 }
 
 fn ledger(daemon: &AkortDaemon, key: &str) -> Option<(String, Option<String>)> {
-    let conn = rusqlite::Connection::open_with_flags(
-        daemon.database_path(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .expect("open ledger");
-    conn.query_row(
-        "SELECT state, outcome FROM effect_ledger WHERE effect_key = ?1",
-        [key],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )
-    .ok()
+    ledger_conn(daemon)
+        .query_row(
+            "SELECT state, outcome FROM effect_ledger WHERE effect_key = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
+}
+
+fn claim_generation(daemon: &AkortDaemon, key: &str) -> i64 {
+    ledger_conn(daemon)
+        .query_row(
+            "SELECT claim_generation FROM effect_ledger WHERE effect_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .expect("ledger row")
+}
+
+fn pending_kills(daemon: &AkortDaemon) -> Vec<String> {
+    let conn = ledger_conn(daemon);
+    let mut stmt = conn
+        .prepare("SELECT intent_key FROM outbox WHERE kind = 'kill_process' AND state = 'pending' ORDER BY intent_key")
+        .expect("prepare");
+    stmt.query_map([], |row| row.get(0))
+        .expect("query")
+        .collect::<Result<Vec<String>, _>>()
+        .expect("rows")
 }
 
 fn revoking(lease: &v1::Lease) -> bool {
     lease.revoking && lease.state == Some(v1::LeaseState::Revoking as i32)
 }
 
-/// A holder on `rig` (capacity 1) with a queued VERIFY waiter, forced into REVOKING.
-async fn forced_rig(
-    daemon: &AkortDaemon,
-    holder: &str,
-    process: Option<(&str, u32, &str)>,
-) -> (String, u64) {
+/// `holder` holds `rig` (capacity 1) with a queued VERIFY waiter, then is forced REVOKING.
+async fn forced_rig(daemon: &AkortDaemon, holder: &str) -> (String, u64) {
     assert_accepted(&declare(daemon, RIG, 1).await);
-    if let Some((id, pid, env)) = process {
-        register(daemon, id, holder, pid, env).await;
-    }
     let (lease_id, fence) = lease_ref(&acquire(daemon, RIG, holder, None, "").await);
     let queued = acquire(
         daemon,
@@ -224,42 +350,60 @@ async fn forced_rig(
     (lease_id, forced.revision)
 }
 
-async fn drain(
-    daemon: &AkortDaemon,
-    host: &FakeHost,
-    signaler: &Recorder,
-    retries: bool,
-) -> DrainReport {
-    drain_process_effects(daemon, host, signaler, retries)
+async fn drain(daemon: &AkortDaemon, table: &Table, retries: bool) -> DrainReport {
+    drain_process_effects(daemon, table, table, retries)
         .await
         .expect("drain process effects")
 }
 
+fn assert_promoted(daemon: &AkortDaemon) {
+    let promoted = holder_lease(daemon, RIG, "agent-rev-next").expect("waiter promoted");
+    assert_eq!(promoted.phase, Some(v1::LeasePhase::Verify as i32));
+    assert_eq!(promoted.plan_node_id, ids::NODE_MOBILE_BUNDLE);
+}
+
 #[tokio::test]
-async fn exclusive_resource_is_required_only_for_verify_and_gate_phases() {
+async fn build_is_optional_and_verify_gate_require_an_active_matching_lease() {
     let dir = TestDir::new("lease-phase");
     let daemon = open_seeded(&dir, clock());
+    let node = ids::NODE_MOBILE_BUNDLE;
+    let env = ids::ENV_LOCAL;
+    let check = |phase| daemon.read(|s| require_phase_lease(s, env, node, phase));
     assert_rejected(
         &declare(&daemon, "ios-01", 0).await,
         IssueCode::InvalidArgument,
     );
     assert_accepted(&declare(&daemon, "ios-01", 1).await);
-    let node = ids::NODE_MOBILE_BUNDLE;
-    for phase in [None, Some(v1::LeasePhase::Build)] {
-        assert_rejected(
-            &acquire(&daemon, "ios-01", "agent-rev-a", phase, node).await,
-            IssueCode::GateBlocked,
-        );
-    }
-    let build_compile = acquire(
+
+    assert!(check(v1::LeasePhase::Build).is_ok(), "BUILD needs no lease");
+    let unbound = daemon
+        .read(|s| require_phase_lease(s, env, ids::NODE_LOCATION_STREAM, v1::LeasePhase::Verify));
+    assert!(
+        unbound.is_ok(),
+        "a node without an exclusive_resource needs no lease"
+    );
+    let blocked = check(v1::LeasePhase::Verify).expect_err("VERIFY without a lease");
+    assert_eq!(blocked.code(), Some(IssueCode::GateBlocked));
+    assert_eq!(
+        blocked.issue().blockers.as_ref().map(|b| b.kind.as_str()),
+        Some("exclusive_resource_lease_required")
+    );
+
+    let build = acquire(
         &daemon,
-        "compile",
+        "ios-01",
         "agent-rev-a",
         Some(v1::LeasePhase::Build),
         node,
     )
     .await;
-    assert_eq!(phase(&build_compile), v1::ReceiptPhase::Completed);
+    let (build_id, build_fence) = lease_ref(&build);
+    assert!(
+        check(v1::LeasePhase::Verify).is_err(),
+        "a BUILD lease does not cover VERIFY"
+    );
+    assert_accepted(&release(&daemon, &build_id, build_fence).await);
+
     let verify = acquire(
         &daemon,
         "ios-01",
@@ -268,7 +412,9 @@ async fn exclusive_resource_is_required_only_for_verify_and_gate_phases() {
         node,
     )
     .await;
-    assert_eq!(phase(&verify), v1::ReceiptPhase::Completed);
+    let (verify_id, verify_fence) = lease_ref(&verify);
+    assert!(check(v1::LeasePhase::Verify).is_ok());
+    assert!(check(v1::LeasePhase::Gate).is_err(), "phase must match");
     let gate = acquire(
         &daemon,
         "ios-01",
@@ -283,30 +429,54 @@ async fn exclusive_resource_is_required_only_for_verify_and_gate_phases() {
         "queued behind capacity 1"
     );
 
-    assert_accepted(&declare(&daemon, "ios-01", 2).await);
-    let promoted = daemon.read(|s| {
-        s.rows::<v1::Lease>()
-            .values()
-            .find(|l| l.resource_key == "ios-01" && l.holder_id == "agent-rev-b")
-            .cloned()
-    });
-    let promoted = promoted.expect("raised capacity promotes the waiter");
+    assert_eq!(
+        phase(&force(&daemon, &verify_id, verify_fence, false).await),
+        v1::ReceiptPhase::Accepted
+    );
+    assert!(
+        check(v1::LeasePhase::Verify).is_err(),
+        "a REVOKING lease is not active"
+    );
+
+    assert_accepted(&declare(&daemon, "ios-01", 3).await);
+    let promoted =
+        holder_lease(&daemon, "ios-01", "agent-rev-b").expect("raised capacity promotes");
     assert_eq!(promoted.phase, Some(v1::LeasePhase::Gate as i32));
-    assert_eq!(promoted.plan_node_id, node);
+    assert!(check(v1::LeasePhase::Gate).is_ok());
     shutdown(daemon);
 }
 
 #[tokio::test]
-async fn force_release_fences_revoking_without_promotion() {
+async fn capacity_arithmetic_never_overflows_in_acquire_or_promotion() {
+    let dir = TestDir::new("lease-overflow");
+    let daemon = open_seeded(&dir, clock());
+    assert_accepted(&declare(&daemon, "huge", u32::MAX).await);
+    let (full_id, full_fence) =
+        lease_ref(&acquire_slots(&daemon, "huge", "agent-rev-a", u32::MAX, None, "").await);
+    let queued = acquire(&daemon, "huge", "agent-rev-b", None, "").await;
+    assert_eq!(
+        phase(&queued),
+        v1::ReceiptPhase::Accepted,
+        "no room left: queue"
+    );
+    assert_accepted(&declare(&daemon, "huge", u32::MAX).await);
+    assert!(holder_lease(&daemon, "huge", "agent-rev-b").is_none());
+    assert_accepted(&release(&daemon, &full_id, full_fence).await);
+    assert!(holder_lease(&daemon, "huge", "agent-rev-b").is_some());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn force_release_fences_revoking_without_promotion_and_fences_new_work() {
     let dir = TestDir::new("lease-revoking");
     let daemon = open_seeded(&dir, clock());
-    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a", None).await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
 
     let held = lease(&daemon, &lease_id).expect("lease still occupies capacity");
     assert!(revoking(&held));
     assert_eq!(held.fence, fence);
     assert!(
-        holder_lease(&daemon, "agent-rev-next").is_none(),
+        holder_lease(&daemon, RIG, "agent-rev-next").is_none(),
         "no promotion at force time"
     );
     assert_eq!(waiters(&daemon), 1);
@@ -334,75 +504,204 @@ async fn force_release_fences_revoking_without_promotion() {
         "other holders queue"
     );
     assert_eq!(waiters(&daemon), 2);
+    daemon
+        .register_process(owned(
+            "proc-late",
+            "agent-rev-a",
+            900_090,
+            90,
+            ids::ENV_LOCAL,
+        ))
+        .await
+        .expect_err("a REVOKING holder may not register new work");
     shutdown(daemon);
 }
 
 #[tokio::test]
-async fn exited_or_reused_holder_settles_and_promotes_preserving_phase() {
-    for (name, liveness, outcome) in [
-        ("exited", Liveness::Exited, "exited"),
-        ("reused", Liveness::Reused, "reused"),
-    ] {
-        let dir = TestDir::new(&format!("lease-settle-{name}"));
-        let daemon = open_seeded(&dir, clock());
-        let process = ("proc-rev-a", 900_001, ids::ENV_LOCAL);
-        let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a", Some(process)).await;
-        let (host, signaler) = (FakeHost::new(liveness), Recorder::default());
-
-        let report = drain(&daemon, &host, &signaler, false).await;
-        assert_eq!(report.retries_pending, 0);
-        assert!(lease(&daemon, &lease_id).is_none(), "{name}");
-        let promoted = holder_lease(&daemon, "agent-rev-next").expect("waiter promoted");
-        assert_eq!(promoted.phase, Some(v1::LeasePhase::Verify as i32));
-        assert_eq!(promoted.plan_node_id, ids::NODE_MOBILE_BUNDLE);
-        assert!(promoted.fence > fence);
-        let key = format!("lease_revocation:{lease_id}:{fence}");
-        assert_eq!(
-            ledger(&daemon, &key),
-            Some(("settled".into(), Some(outcome.into())))
-        );
-        assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("done"));
-        assert!(signaler.killed.lock().unwrap().is_empty());
-        shutdown(daemon);
-    }
-}
-
-#[tokio::test]
-async fn alive_holder_gets_an_identity_keyed_kill_and_a_retry_attempt() {
-    let dir = TestDir::new("lease-alive");
+async fn every_lease_bound_process_must_quiesce_before_promotion() {
+    let dir = TestDir::new("lease-all-processes");
     let daemon = open_seeded(&dir, clock());
-    let process = ("proc-rev-a", 900_002, ids::ENV_LOCAL);
-    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a", Some(process)).await;
-    let (host, signaler) = (FakeHost::new(Liveness::Alive), Recorder::default());
+    let table = Table::default();
+    table.spawn(900_001, 10, 900_001);
+    register(
+        &daemon,
+        "proc-old",
+        "agent-rev-a",
+        900_001,
+        10,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    register(
+        &daemon,
+        "proc-new",
+        "agent-rev-a",
+        900_002,
+        20,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
 
-    let report = drain(&daemon, &host, &signaler, false).await;
-    assert_eq!(report.retries_pending, 1);
-    let kill = "kill:proc-rev-a:procfs:900002";
-    let retry = format!("lease_revocation:{lease_id}:{fence}:1");
-    assert_eq!(outbox_state(&daemon, kill).as_deref(), Some("pending"));
-    assert_eq!(outbox_state(&daemon, &retry).as_deref(), Some("pending"));
-    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
-    assert!(holder_lease(&daemon, "agent-rev-next").is_none());
-
-    let report = drain(&daemon, &host, &signaler, false).await;
+    let report = drain(&daemon, &table, false).await;
     assert_eq!(
         report.retries_pending, 1,
-        "retries wait for the backoff timer"
+        "the older process is still alive"
     );
-    assert_eq!(*signaler.killed.lock().unwrap(), vec![900_002]);
+    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
+    assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
+    let old_kill = format!("kill:proc-old:procfs:10@{lease_id}:{fence}:0");
+    assert_eq!(pending_kills(&daemon), vec![old_kill.clone()]);
+
+    drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), vec![900_001]);
     assert_eq!(
-        ledger(&daemon, kill),
+        ledger(&daemon, &old_kill),
         Some(("settled".into(), Some("signaled".into())))
     );
 
-    host.set(Liveness::Exited);
-    let report = drain(&daemon, &host, &signaler, true).await;
+    let report = drain(&daemon, &table, true).await;
     assert_eq!(report.retries_pending, 0);
     assert!(lease(&daemon, &lease_id).is_none());
-    assert!(holder_lease(&daemon, "agent-rev-next").is_some());
+    assert_promoted(&daemon);
     assert_eq!(
-        ledger(&daemon, &retry),
-        Some(("settled".into(), Some("exited".into())))
+        ledger(&daemon, &format!("lease_revocation:{lease_id}:{fence}:1")),
+        Some(("settled".into(), Some("quiescent".into())))
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_dead_leader_with_a_surviving_child_is_not_quiescent_until_the_child_is_killed() {
+    let dir = TestDir::new("lease-orphan");
+    let daemon = open_seeded(&dir, clock());
+    let table = Table::default();
+    table.spawn(900_101, 150, 900_100);
+    table.spawn(900_102, 50, 900_100);
+    register(
+        &daemon,
+        "proc-leader",
+        "agent-rev-a",
+        900_100,
+        100,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+
+    let report = drain(&daemon, &table, false).await;
+    assert_eq!(report.retries_pending, 1);
+    assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
+    assert!(
+        pending_kills(&daemon).is_empty(),
+        "an older group member is unproven: nothing is signalled"
+    );
+
+    table.exit(900_102);
+    drain(&daemon, &table, true).await;
+    let child_kill = format!("kill:proc-leader:procfs:150@{lease_id}:{fence}:1");
+    assert_eq!(pending_kills(&daemon), vec![child_kill.clone()]);
+    drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), vec![900_101]);
+
+    drain(&daemon, &table, true).await;
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert_promoted(&daemon);
+    assert!(table.refused.lock().unwrap().is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_reused_pid_is_never_signalled() {
+    let dir = TestDir::new("lease-reused");
+    let daemon = open_seeded(&dir, clock());
+    let table = Table::default();
+    table.spawn(900_201, 999, 900_201);
+    table.spawn(900_202, 999, 900_202);
+    register(
+        &daemon,
+        "proc-kill",
+        "agent-rev-z",
+        900_201,
+        10,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    register(
+        &daemon,
+        "proc-holder",
+        "agent-rev-a",
+        900_202,
+        20,
+        ids::ENV_LOCAL,
+    )
+    .await;
+
+    assert_eq!(
+        phase(&kill_request(&daemon, "proc-kill", 10).await),
+        v1::ReceiptPhase::Accepted
+    );
+    let (lease_id, _) = forced_rig(&daemon, "agent-rev-a").await;
+    drain(&daemon, &table, true).await;
+    assert!(
+        table.killed().is_empty(),
+        "both pids now name different processes"
+    );
+    assert_eq!(
+        ledger(&daemon, "kill:proc-kill:procfs:10"),
+        Some(("settled".into(), Some("not_running".into())))
+    );
+    assert!(
+        lease(&daemon, &lease_id).is_none(),
+        "a reused holder pid proves quiescence"
+    );
+    assert_promoted(&daemon);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn transient_kill_failures_stay_retryable_and_ack_the_real_result() {
+    let dir = TestDir::new("lease-kill-retry");
+    let daemon = open_seeded(&dir, clock());
+    let table = Table::default();
+    table.spawn(900_301, 30, 900_301);
+    register(
+        &daemon,
+        "proc-k",
+        "agent-rev-a",
+        900_301,
+        30,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    assert_eq!(
+        phase(&kill_request(&daemon, "proc-k", 30).await),
+        v1::ReceiptPhase::Accepted
+    );
+
+    *table.fail_signals.lock().unwrap() = true;
+    let report = drain(&daemon, &table, false).await;
+    assert_eq!(report.retries_pending, 1);
+    assert_eq!(
+        ledger(&daemon, "kill:proc-k:procfs:30"),
+        Some(("settled".into(), Some("failed".into())))
+    );
+    assert_eq!(
+        outbox_state(&daemon, "kill:proc-k:procfs:30#1").as_deref(),
+        Some("pending")
+    );
+    assert_eq!(
+        drain(&daemon, &table, false).await.retries_pending,
+        1,
+        "retries wait for the timer"
+    );
+
+    *table.fail_signals.lock().unwrap() = false;
+    drain(&daemon, &table, true).await;
+    assert_eq!(table.killed(), vec![900_301]);
+    assert_eq!(
+        ledger(&daemon, "kill:proc-k:procfs:30#1"),
+        Some(("settled".into(), Some("signaled".into())))
     );
     shutdown(daemon);
 }
@@ -411,41 +710,59 @@ async fn alive_holder_gets_an_identity_keyed_kill_and_a_retry_attempt() {
 async fn unknown_local_liveness_stays_fenced_without_operator_escape() {
     let dir = TestDir::new("lease-unknown");
     let daemon = open_seeded(&dir, clock());
-    let process = ("proc-rev-a", 900_003, ids::ENV_LOCAL);
-    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a", Some(process)).await;
-    let (host, signaler) = (FakeHost::new(Liveness::Unknown), Recorder::default());
+    let table = Table::default();
+    table.spawn(900_003, 3, 900_003);
+    table.mark_unknown(900_003);
+    register(
+        &daemon,
+        "proc-rev-a",
+        "agent-rev-a",
+        900_003,
+        3,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
 
-    let report = drain(&daemon, &host, &signaler, true).await;
-    assert_eq!(report.retries_pending, 1);
+    for retries in [true, true] {
+        assert_eq!(drain(&daemon, &table, retries).await.retries_pending, 1);
+    }
     assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
-    assert!(signaler.killed.lock().unwrap().is_empty());
+    assert!(pending_kills(&daemon).is_empty(), "unknown never kills");
     assert_eq!(
-        outbox_state(&daemon, "kill:proc-rev-a:procfs:900003"),
-        None,
-        "unknown never kills"
+        outbox_state(&daemon, &format!("lease_revocation:{lease_id}:{fence}:2")).as_deref(),
+        Some("pending"),
+        "each unknown observation keeps a retry attempt"
     );
     assert_rejected(
         &force(&daemon, &lease_id, fence, true).await,
         IssueCode::GateBlocked,
     );
     assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
-    assert!(holder_lease(&daemon, "agent-rev-next").is_none());
+    assert!(holder_lease(&daemon, RIG, "agent-rev-next").is_none());
     shutdown(daemon);
 }
 
 #[tokio::test]
 async fn no_local_process_waits_for_confirm_quiesced_at_current_fence() {
-    for (name, process) in [
-        ("agent-only", None),
-        ("remote", Some(("proc-rev-remote", 900_004, "env-studio"))),
-    ] {
+    for (name, remote) in [("agent-only", false), ("remote", true)] {
         let dir = TestDir::new(&format!("lease-confirm-{name}"));
         let daemon = open_seeded(&dir, clock());
-        let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a", process).await;
-        let (host, signaler) = (FakeHost::new(Liveness::Exited), Recorder::default());
+        if remote {
+            register(
+                &daemon,
+                "proc-remote",
+                "agent-rev-a",
+                900_004,
+                4,
+                "env-studio",
+            )
+            .await;
+        }
+        let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+        let table = Table::default();
 
-        let report = drain(&daemon, &host, &signaler, true).await;
-        assert_eq!(report.retries_pending, 0);
+        assert_eq!(drain(&daemon, &table, true).await.retries_pending, 0);
         let key = format!("lease_revocation:{lease_id}:{fence}");
         assert!(
             revoking(&lease(&daemon, &lease_id).expect("awaits the operator")),
@@ -461,14 +778,187 @@ async fn no_local_process_waits_for_confirm_quiesced_at_current_fence() {
         assert!(lease(&daemon, &lease_id).is_some());
         assert_accepted(&force(&daemon, &lease_id, fence, true).await);
         assert!(lease(&daemon, &lease_id).is_none());
-        let promoted = holder_lease(&daemon, "agent-rev-next").expect("promoted");
-        assert_eq!(promoted.phase, Some(v1::LeasePhase::Verify as i32));
+        assert_promoted(&daemon);
         assert_eq!(
             ledger(&daemon, &key),
             Some(("settled".into(), Some("operator_quiesced".into())))
         );
         shutdown(daemon);
     }
+}
+
+#[tokio::test]
+async fn confirm_quiesced_rechecks_current_local_registrations() {
+    let dir = TestDir::new("lease-confirm-recheck");
+    let daemon = open_seeded(&dir, clock());
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "atlas-app",
+            v1::PlanNode {
+                id: "lane-rev".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                owner: "agent-rev-owner-a".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add lane");
+    register(
+        &daemon,
+        "proc-owner-b",
+        "agent-rev-owner-b",
+        900_401,
+        41,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "lane-rev").await;
+    let table = Table::default();
+    table.spawn(900_401, 41, 900_401);
+    drain(&daemon, &table, true).await;
+    assert!(revoking(
+        &lease(&daemon, &lease_id).expect("parked for the operator")
+    ));
+
+    let edit = daemon
+        .submit(
+            &owner(),
+            v1::EditNodeRequest {
+                meta: meta(node("lane-rev"), node_revision(&daemon, "lane-rev")),
+                patch_ref: Some(v1::Ref {
+                    kind: "owner".into(),
+                    id: "agent-rev-owner-b".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("edit owner");
+    assert_accepted(&edit);
+    assert_rejected(
+        &force(&daemon, &lease_id, fence, true).await,
+        IssueCode::GateBlocked,
+    );
+    assert!(revoking(
+        &lease(&daemon, &lease_id).expect("a local process is now bound")
+    ));
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn each_retry_rebinds_processes_registered_to_the_current_owner() {
+    let dir = TestDir::new("lease-rebind");
+    let daemon = open_seeded(&dir, clock());
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "atlas-app",
+            v1::PlanNode {
+                id: "lane-rebind".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                owner: "agent-rev-owner-a".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add lane");
+    register(
+        &daemon,
+        "proc-a",
+        "agent-rev-owner-a",
+        900_601,
+        61,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    register(
+        &daemon,
+        "proc-b",
+        "agent-rev-owner-b",
+        900_602,
+        62,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let table = Table::default();
+    table.spawn(900_601, 61, 900_601);
+    table.spawn(900_602, 62, 900_602);
+    let (lease_id, fence) = forced_rig(&daemon, "lane-rebind").await;
+    drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), Vec::<u32>::new());
+
+    let edit = daemon
+        .submit(
+            &owner(),
+            v1::EditNodeRequest {
+                meta: meta(node("lane-rebind"), node_revision(&daemon, "lane-rebind")),
+                patch_ref: Some(v1::Ref {
+                    kind: "owner".into(),
+                    id: "agent-rev-owner-b".into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("edit owner");
+    assert_accepted(&edit);
+    drain(&daemon, &table, true).await;
+    drain(&daemon, &table, false).await;
+    assert_eq!(
+        table.killed(),
+        vec![900_601, 900_602],
+        "the new owner's process is lease-bound too"
+    );
+    drain(&daemon, &table, true).await;
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert!(ledger(&daemon, &format!("lease_revocation:{lease_id}:{fence}:2")).is_some());
+    assert_promoted(&daemon);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_crashed_claim_is_reclaimed_and_settled() {
+    let dir = TestDir::new("lease-reclaim");
+    let daemon = open_seeded(&dir, clock());
+    register(
+        &daemon,
+        "proc-c",
+        "agent-rev-a",
+        900_501,
+        51,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+
+    let crashed = {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let signaler = Table::default();
+            drain_process_effects(&daemon, &PanicHost, &signaler, true).await
+        })
+        .await
+    };
+    assert!(crashed.expect_err("worker crashed").is_panic());
+    assert_eq!(outbox_state(&daemon, &key).as_deref(), Some("claimed"));
+    assert_eq!(ledger(&daemon, &key), Some(("claimed".into(), None)));
+
+    let table = Table::default();
+    drain(&daemon, &table, true).await;
+    assert_eq!(
+        claim_generation(&daemon, &key),
+        2,
+        "reclaimed under a new generation"
+    );
+    assert_eq!(
+        ledger(&daemon, &key),
+        Some(("settled".into(), Some("quiescent".into())))
+    );
+    assert!(lease(&daemon, &lease_id).is_none());
+    assert_promoted(&daemon);
+    shutdown(daemon);
 }
 
 #[tokio::test]
@@ -480,6 +970,7 @@ async fn kill_process_commit_wakes_the_worker_without_a_timer() {
         "proc-wake-1",
         "agent-rev-a",
         900_011,
+        11,
         ids::ENV_LOCAL,
     )
     .await;
@@ -488,36 +979,20 @@ async fn kill_process_commit_wakes_the_worker_without_a_timer() {
         "proc-wake-2",
         "agent-rev-a",
         900_012,
+        12,
         ids::ENV_LOCAL,
     )
     .await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let signaler = Arc::new(Recorder {
+    let table = Arc::new(Table {
         wake: Some(tx),
         ..Default::default()
     });
-    let worker = spawn_process_effects_worker(
-        daemon.clone(),
-        Arc::new(FakeHost::new(Liveness::Alive)),
-        signaler.clone(),
-    );
-    for (id, pid) in [("proc-wake-1", 900_011), ("proc-wake-2", 900_012)] {
-        let receipt = daemon
-            .submit(
-                &owner(),
-                v1::KillProcessRequest {
-                    meta: meta(local(), 0),
-                    process_ref: Some(v1::Ref {
-                        kind: "processes".into(),
-                        id: id.into(),
-                        revision: 1,
-                        environment_id: ids::ENV_LOCAL.into(),
-                    }),
-                    start_identity: format!("procfs:{pid}"),
-                },
-            )
-            .await
-            .expect("kill process");
+    table.spawn(900_011, 11, 900_011);
+    table.spawn(900_012, 12, 900_012);
+    let worker = spawn_process_effects_worker(daemon.clone(), table.clone(), table.clone());
+    for (id, pid, start) in [("proc-wake-1", 900_011, 11), ("proc-wake-2", 900_012, 12)] {
+        let receipt = kill_request(&daemon, id, start).await;
         assert_eq!(phase(&receipt), v1::ReceiptPhase::Accepted, "{receipt:?}");
         let signaled = tokio::time::timeout(Duration::from_secs(10), rx.recv())
             .await
@@ -530,4 +1005,113 @@ async fn kill_process_commit_wakes_the_worker_without_a_timer() {
         .await
         .expect("worker exits on shutdown")
         .expect("worker join");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn signal_verified_refuses_a_mismatched_identity_and_kills_the_verified_process() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    use akort_daemon::process::{ProcfsHost, signal_verified};
+
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .process_group(0)
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id();
+    let identity = ProcfsHost::start_identity(pid).expect("identity");
+    let members = ProcfsHost.group_members(pid).expect("enumerable /proc");
+    assert_eq!(members, vec![(pid, identity.clone())]);
+
+    let reused = "procfs:1";
+    assert_eq!(
+        signal_verified(pid, reused, rustix::process::Signal::KILL),
+        SignalOutcome::NotRunning
+    );
+    assert_eq!(
+        ProcfsHost.inspect(pid, &identity),
+        Liveness::Alive,
+        "never signalled"
+    );
+
+    assert_eq!(
+        signal_verified(pid, &identity, rustix::process::Signal::KILL),
+        SignalOutcome::Signaled
+    );
+    let status = child.wait().expect("reap");
+    assert_eq!(status.signal(), Some(9));
+}
+
+#[tokio::test]
+async fn mcp_lease_acquire_carries_phase_and_plan_node() {
+    let dir = TestDir::new("lease-mcp-phase");
+    let daemon = open_seeded(&dir, clock());
+    assert_accepted(&declare(&daemon, "ios-01", 1).await);
+    let node = ids::NODE_MOBILE_BUNDLE;
+    let result = akort_daemon::mcp::dispatch_builtin_tool(
+        &daemon,
+        &owner(),
+        "akort.lease_manage",
+        serde_json::json!({
+            "action": "acquire",
+            "resource_key": "ios-01",
+            "holder_id": "agent-rev-mcp",
+            "phase": "verify",
+            "plan_node_id": node,
+        }),
+    )
+    .await
+    .expect("mcp acquire");
+    assert!(!result.is_error, "{:?}", result.payload);
+    let lease = holder_lease(&daemon, "ios-01", "agent-rev-mcp").expect("granted");
+    assert_eq!(lease.phase, Some(v1::LeasePhase::Verify as i32));
+    assert_eq!(lease.plan_node_id, node);
+    assert!(
+        daemon
+            .read(|s| require_phase_lease(s, ids::ENV_LOCAL, node, v1::LeasePhase::Verify))
+            .is_ok()
+    );
+    let bad = akort_daemon::mcp::dispatch_builtin_tool(
+        &daemon,
+        &owner(),
+        "akort.lease_manage",
+        serde_json::json!({
+            "action": "acquire",
+            "resource_key": "ios-01",
+            "holder_id": "agent-rev-mcp-2",
+            "phase": "deploy",
+        }),
+    )
+    .await;
+    assert!(bad.is_err(), "unknown phase is rejected");
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn mcp_contract_publish_is_served() {
+    let dir = TestDir::new("lease-mcp-publish");
+    let daemon = open_seeded(&dir, clock());
+    let result = akort_daemon::mcp::dispatch_builtin_tool(
+        &daemon,
+        &owner(),
+        "akort.contract_manage",
+        serde_json::json!({
+            "action": "publish",
+            "node_id": ids::NODE_MOBILE_BUNDLE,
+            "name": "bundle-api",
+            "expected_version": 0,
+            "signature_ref": { "kind": "artifacts", "id": "sig-1" },
+        }),
+    )
+    .await
+    .expect("mcp publish dispatch");
+    assert!(!result.is_error, "{:?}", result.payload);
+    let published = daemon.read(|s| {
+        s.rows::<v1::Contract>()
+            .values()
+            .any(|c| c.name == "bundle-api" && c.version == 1)
+    });
+    assert!(published);
+    shutdown(daemon);
 }

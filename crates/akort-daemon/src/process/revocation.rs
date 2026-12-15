@@ -1,5 +1,6 @@
 //! Process-effects worker: sole consumer of `lease_revocation` and `kill_process`, woken by `process_effects_notify`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,9 +10,12 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tonic::Status;
 
-use super::{Liveness, ProcessHost, ProcfsHost, drop_lease, fenced_lease, is_revoking};
+use super::{
+    Liveness, ProcessHost, ProcfsHost, SignalOutcome, drop_lease, fenced_lease, holder_processes,
+    is_revoking, start_ticks,
+};
 use crate::daemon::AkortDaemon;
-use crate::error::{Rejection, invalid, issue, not_found};
+use crate::error::{Rejection, issue};
 use crate::state::ref_id;
 use crate::storage::Tx;
 
@@ -25,17 +29,34 @@ pub fn is_process_effect_kind(kind: &str) -> bool {
     matches!(kind, KIND_LEASE_REVOCATION | KIND_KILL_PROCESS)
 }
 
-/// The holder identity captured from `processes` when the lease was forced into REVOKING.
+/// One lease-bound process identity, captured from `processes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoundProcess {
+    pub process_ref: String,
+    pub environment_id: String,
+    pub pid: u32,
+    pub start_identity: String,
+}
+
+impl From<&v1::OwnedProcess> for BoundProcess {
+    fn from(process: &v1::OwnedProcess) -> Self {
+        Self {
+            process_ref: ref_id(&process.r#ref),
+            environment_id: process.environment_id.clone(),
+            pid: process.pid,
+            start_identity: process.start_identity.clone(),
+        }
+    }
+}
+
+/// Every process bound to the holder when the lease was forced REVOKING (re-read on each attempt).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevocationPayload {
     pub lease_id: String,
     pub fence: u64,
     pub attempt: u32,
     pub holder_id: String,
-    pub holder_environment_id: String,
-    pub holder_process_ref: Option<String>,
-    pub pid: Option<u32>,
-    pub start_identity: Option<String>,
+    pub processes: Vec<BoundProcess>,
 }
 
 impl RevocationPayload {
@@ -46,17 +67,31 @@ impl RevocationPayload {
             attempt => format!("{base}:{attempt}"),
         }
     }
+}
 
-    /// The pid and identity to inspect, only when the holder's process lives on this host.
-    fn local_process(&self, env: &str) -> Option<(&str, u32, &str)> {
-        if self.holder_environment_id != env {
-            return None;
-        }
-        Some((
-            self.holder_process_ref.as_deref()?,
-            self.pid?,
-            self.start_identity.as_deref()?,
-        ))
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KillOrigin {
+    /// `KillProcess`; a transient failure re-enqueues the next attempt.
+    Request { attempt: u32 },
+    /// A revocation attempt; its own next attempt re-assesses and re-kills.
+    Revocation {
+        lease_id: String,
+        fence: u64,
+        attempt: u32,
+    },
+}
+
+/// Kill exactly `(pid, start_identity)`: a registered process or a verified member of its group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KillPayload {
+    pub pid: u32,
+    pub start_identity: String,
+    pub origin: KillOrigin,
+}
+
+impl KillPayload {
+    fn is_retry(&self) -> bool {
+        matches!(self.origin, KillOrigin::Request { attempt } if attempt > 0)
     }
 }
 
@@ -64,8 +99,24 @@ fn revocation_key(lease_id: &str, fence: u64) -> String {
     format!("{KIND_LEASE_REVOCATION}:{lease_id}:{fence}")
 }
 
-fn kill_key(process_id: &str, start_identity: &str) -> String {
-    format!("kill:{process_id}:{start_identity}")
+fn is_revocation_key_of(key: &str, base: &str) -> bool {
+    key == base
+        || key
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with(':'))
+}
+
+pub fn kill_key(process_id: &str, payload: &KillPayload) -> String {
+    let identity = &payload.start_identity;
+    match &payload.origin {
+        KillOrigin::Request { attempt: 0 } => format!("kill:{process_id}:{identity}"),
+        KillOrigin::Request { attempt } => format!("kill:{process_id}:{identity}#{attempt}"),
+        KillOrigin::Revocation {
+            lease_id,
+            fence,
+            attempt,
+        } => format!("kill:{process_id}:{identity}@{lease_id}:{fence}:{attempt}"),
+    }
 }
 
 pub(crate) fn enqueue_revocation(tx: &mut Tx, payload: RevocationPayload) {
@@ -78,47 +129,91 @@ pub(crate) fn enqueue_revocation(tx: &mut Tx, payload: RevocationPayload) {
     );
 }
 
-pub(crate) fn enqueue_kill(tx: &mut Tx, process: &v1::OwnedProcess) {
-    let process_id = ref_id(&process.r#ref);
+pub(crate) fn enqueue_kill(tx: &mut Tx, process_id: &str, payload: KillPayload) {
+    let body = serde_json::to_vec(&payload).unwrap_or_default();
     tx.enqueue(
-        kill_key(&process_id, &process.start_identity),
+        kill_key(process_id, &payload),
         KIND_KILL_PROCESS,
-        ("processes", &process_id),
-        process.pid.to_le_bytes().to_vec(),
+        ("processes", process_id),
+        body,
     );
 }
 
-/// Terminates a process group whose identity the caller has just verified `Alive`.
+/// Signals exactly `(pid, start_identity)` or nothing; implementations must never signal by bare pid or PGID.
 pub trait ProcessSignaler: Send + Sync {
-    fn kill_group(&self, pid: u32);
+    fn kill(&self, pid: u32, start_identity: &str) -> SignalOutcome;
 }
 
-/// SIGKILL to the process group, falling back to the single process (`mcp/pool.rs` pattern).
+/// SIGKILL through `process::signal_verified` (pidfd-bound identity).
 #[derive(Debug, Default, Clone, Copy)]
-pub struct GroupKill;
+pub struct PidfdKill;
 
-impl ProcessSignaler for GroupKill {
+impl ProcessSignaler for PidfdKill {
     #[cfg(unix)]
-    fn kill_group(&self, pid: u32) {
-        let Some(pid) = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        else {
-            return;
-        };
-        let signal = rustix::process::Signal::KILL;
-        if rustix::process::kill_process_group(pid, signal).is_err() {
-            let _ = rustix::process::kill_process(pid, signal);
-        }
+    fn kill(&self, pid: u32, start_identity: &str) -> SignalOutcome {
+        super::signal_verified(pid, start_identity, rustix::process::Signal::KILL)
     }
 
     #[cfg(not(unix))]
-    fn kill_group(&self, _pid: u32) {}
+    fn kill(&self, _pid: u32, _start_identity: &str) -> SignalOutcome {
+        SignalOutcome::Failed("identity-bound signalling needs Linux pidfds".to_owned())
+    }
+}
+
+/// What one lease-bound process (and its surviving group) needs before the lease may move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Quiescence {
+    Quiescent,
+    /// Live identities to kill: the leader and/or verified group survivors.
+    Busy(Vec<(u32, String)>),
+    Unknown,
+}
+
+/// Enumerates group `pid` before inspecting the leader, so an `Alive` leader proves the snapshot is its group.
+fn assess(host: &dyn ProcessHost, process: &BoundProcess) -> Quiescence {
+    let members = host.group_members(process.pid);
+    let leader = host.inspect(process.pid, &process.start_identity);
+    match leader {
+        Liveness::Unknown => return Quiescence::Unknown,
+        // A PGID number is never reallocated while any member lives, so a reused pid means the group emptied.
+        Liveness::Reused => return Quiescence::Quiescent,
+        Liveness::Alive | Liveness::Exited => {}
+    }
+    let Some(members) = members else {
+        return match leader {
+            Liveness::Alive => {
+                Quiescence::Busy(vec![(process.pid, process.start_identity.clone())])
+            }
+            _ => Quiescence::Unknown,
+        };
+    };
+    let others: Vec<(u32, String)> = members
+        .into_iter()
+        .filter(|(pid, _)| *pid != process.pid)
+        .collect();
+    let leader_start = start_ticks(&process.start_identity);
+    // Dead leader: a survivor counts only with its own identity started no earlier than the leader.
+    let mut survivors = Vec::new();
+    for (pid, identity) in others {
+        match (leader_start, start_ticks(&identity)) {
+            (Some(leader), Some(start)) if start >= leader => survivors.push((pid, identity)),
+            _ if leader == Liveness::Alive => {}
+            _ => return Quiescence::Unknown,
+        }
+    }
+    if leader == Liveness::Alive {
+        survivors.insert(0, (process.pid, process.start_identity.clone()));
+    }
+    if survivors.is_empty() {
+        Quiescence::Quiescent
+    } else {
+        Quiescence::Busy(survivors)
+    }
 }
 
 /// Starts the process-effects worker; it exits on daemon shutdown.
 pub fn spawn_revocation_worker(daemon: Arc<AkortDaemon>) -> tokio::task::JoinHandle<()> {
-    spawn_process_effects_worker(daemon, Arc::new(ProcfsHost), Arc::new(GroupKill))
+    spawn_process_effects_worker(daemon, Arc::new(ProcfsHost), Arc::new(PidfdKill))
 }
 
 /// `spawn_revocation_worker` over an injected process host and signaler.
@@ -139,21 +234,20 @@ pub fn spawn_process_effects_worker(
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match drain_process_effects(&daemon, host.as_ref(), signaler.as_ref(), include_retries)
-                .await
-            {
-                Ok(report) if report.retries_pending == 0 => backoff = None,
-                Ok(_) => {
-                    backoff = Some(backoff.map_or(RETRY_BASE, |delay| (delay * 2).min(RETRY_CAP)));
-                }
+            let drained =
+                drain_process_effects(&daemon, host.as_ref(), signaler.as_ref(), include_retries)
+                    .await;
+            let retry = match drained {
+                Ok(report) => report.retries_pending > 0,
                 Err(status) => {
                     if *shutdown.borrow() {
                         break;
                     }
                     tracing::warn!(%status, "process-effects drain failed; retrying");
-                    backoff = Some(backoff.map_or(RETRY_BASE, |delay| (delay * 2).min(RETRY_CAP)));
+                    true
                 }
-            }
+            };
+            backoff = retry.then(|| backoff.map_or(RETRY_BASE, |delay| (delay * 2).min(RETRY_CAP)));
             include_retries = false;
             tokio::select! {
                 biased;
@@ -170,7 +264,7 @@ pub fn spawn_process_effects_worker(
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DrainReport {
     pub processed: usize,
-    /// Revocation retry attempts left pending for the backoff timer.
+    /// Retry attempts (revocation or kill) left pending for the backoff timer.
     pub retries_pending: usize,
 }
 
@@ -181,7 +275,7 @@ struct PendingEffect {
     payload: Vec<u8>,
 }
 
-/// One pass over pending process effects; `include_retries` also runs revocation retry attempts.
+/// One pass over pending process effects; `include_retries` also runs retry attempts.
 pub async fn drain_process_effects(
     daemon: &AkortDaemon,
     host: &dyn ProcessHost,
@@ -210,36 +304,50 @@ pub async fn drain_process_effects(
         .await?;
     let mut report = DrainReport::default();
     for effect in pending {
-        if effect.kind == KIND_KILL_PROCESS {
-            run_kill(daemon, host, signaler, &effect).await?;
-            report.processed += 1;
-            continue;
-        }
-        let Ok(payload) = serde_json::from_slice::<RevocationPayload>(&effect.payload) else {
-            tracing::warn!(key = %effect.key, "undecodable lease_revocation payload; parking it");
-            settle(
-                daemon,
-                &effect.key,
-                "leases",
-                &effect.target_id,
-                "undecodable",
-            )
-            .await?;
-            continue;
+        let retry = if effect.kind == KIND_KILL_PROCESS {
+            let Ok(payload) = serde_json::from_slice::<KillPayload>(&effect.payload) else {
+                settle(
+                    daemon,
+                    &effect.key,
+                    "processes",
+                    &effect.target_id,
+                    "undecodable",
+                )
+                .await?;
+                continue;
+            };
+            if payload.is_retry() && !include_retries {
+                report.retries_pending += 1;
+                continue;
+            }
+            run_kill(daemon, signaler, &effect, payload).await?
+        } else {
+            let Ok(payload) = serde_json::from_slice::<RevocationPayload>(&effect.payload) else {
+                settle(
+                    daemon,
+                    &effect.key,
+                    "leases",
+                    &effect.target_id,
+                    "undecodable",
+                )
+                .await?;
+                continue;
+            };
+            if payload.attempt > 0 && !include_retries {
+                report.retries_pending += 1;
+                continue;
+            }
+            run_revocation(daemon, host, &effect, payload).await?
         };
-        if payload.attempt > 0 && !include_retries {
-            report.retries_pending += 1;
-            continue;
-        }
-        if run_revocation(daemon, host, &effect, payload).await? {
-            report.retries_pending += 1;
-        }
         report.processed += 1;
+        if retry {
+            report.retries_pending += 1;
+        }
     }
     Ok(report)
 }
 
-/// Claims the intent and its `effect_ledger` row; `None` if it was settled meanwhile.
+/// Claims the intent and its `effect_ledger` row; `None` if it was settled meanwhile. A crashed claim is reclaimed.
 fn claim(
     tx: &mut Tx,
     key: &str,
@@ -276,6 +384,17 @@ fn claim(
     Ok(Some(next as u64))
 }
 
+fn observe(tx: &mut Tx, key: &str, observation: &str, outcome: &str) -> Result<(), Rejection> {
+    tx.sql
+        .execute(
+            "INSERT OR IGNORE INTO effect_observations (effect_key, observation_id, outcome, archived, conflicting, observed_cursor)
+             VALUES (?1, ?2, ?3, 0, 0, ?4)",
+            params![key, observation, outcome, tx.next_cursor as i64],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(())
+}
+
 /// Settles the ledger row with its observation (the durable ack) and retires the outbox intent.
 fn settle_effect(
     tx: &mut Tx,
@@ -296,13 +415,7 @@ fn settle_effect(
             params![key, target_kind, target_id, outcome, observation, cursor],
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
-    tx.sql
-        .execute(
-            "INSERT OR IGNORE INTO effect_observations (effect_key, observation_id, outcome, archived, conflicting, observed_cursor)
-             VALUES (?1, ?2, ?3, 0, 0, ?4)",
-            params![key, observation, outcome, cursor],
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
+    observe(tx, key, &observation, outcome)?;
     retire(tx, key)
 }
 
@@ -354,36 +467,46 @@ async fn settle(
     .await
 }
 
+/// Acks the actual signal result; a failed `KillProcess` request re-enqueues its next attempt.
 async fn run_kill(
     daemon: &AkortDaemon,
-    host: &dyn ProcessHost,
     signaler: &dyn ProcessSignaler,
     effect: &PendingEffect,
-) -> Result<(), Status> {
+    payload: KillPayload,
+) -> Result<bool, Status> {
     if !claim_effect(daemon, &effect.key, "processes", &effect.target_id).await? {
-        return Ok(());
+        return Ok(false);
     }
-    let start_identity = effect
-        .key
-        .strip_prefix(&format!("kill:{}:", effect.target_id))
-        .filter(|identity| !identity.is_empty());
-    let pid = <[u8; 4]>::try_from(effect.payload.as_slice()).map(u32::from_le_bytes);
-    let outcome = match (pid, start_identity) {
-        (Ok(pid), Some(identity)) => match host.inspect(pid, identity) {
-            Liveness::Alive => {
-                signaler.kill_group(pid);
-                "signaled"
+    let outcome = signaler.kill(payload.pid, &payload.start_identity);
+    let (key, process_id) = (effect.key.clone(), effect.target_id.clone());
+    host_tx(daemon, move |tx| {
+        let label = match &outcome {
+            SignalOutcome::Signaled => "signaled",
+            SignalOutcome::NotRunning => "not_running",
+            SignalOutcome::Failed(_) => "failed",
+        };
+        settle_effect(tx, &key, "processes", &process_id, label)?;
+        match (outcome, payload.origin) {
+            (SignalOutcome::Failed(_), KillOrigin::Request { attempt }) => {
+                enqueue_kill(
+                    tx,
+                    &process_id,
+                    KillPayload {
+                        origin: KillOrigin::Request {
+                            attempt: attempt + 1,
+                        },
+                        ..payload
+                    },
+                );
+                Ok(true)
             }
-            Liveness::Exited => "exited",
-            Liveness::Reused => "reused",
-            Liveness::Unknown => "unknown",
-        },
-        _ => "undecodable",
-    };
-    settle(daemon, &effect.key, "processes", &effect.target_id, outcome).await
+            _ => Ok(false),
+        }
+    })
+    .await
 }
 
-/// Proves the old holder quiescent or schedules the next step; `true` when a retry attempt was enqueued.
+/// Proves every lease-bound process quiescent or schedules the next step; `true` when a retry was enqueued.
 async fn run_revocation(
     daemon: &AkortDaemon,
     host: &dyn ProcessHost,
@@ -394,9 +517,26 @@ async fn run_revocation(
         return Ok(false);
     }
     let env = daemon.environment_id().to_owned();
-    let liveness = payload
-        .local_process(&env)
-        .map(|(_, pid, identity)| host.inspect(pid, identity));
+    let mut bound: BTreeMap<String, BoundProcess> = payload
+        .processes
+        .iter()
+        .map(|process| (process.process_ref.clone(), process.clone()))
+        .collect();
+    let current = daemon.read(|state| holder_processes(state, &payload.holder_id));
+    for process in &current {
+        let process = BoundProcess::from(process);
+        bound.entry(process.process_ref.clone()).or_insert(process);
+    }
+    let (local, remote): (Vec<BoundProcess>, Vec<BoundProcess>) = bound
+        .into_values()
+        .partition(|process| process.environment_id == env);
+    let assessed: Vec<(BoundProcess, Quiescence)> = local
+        .into_iter()
+        .map(|process| {
+            let quiescence = assess(host, &process);
+            (process, quiescence)
+        })
+        .collect();
     let key = effect.key.clone();
     host_tx(daemon, move |tx| {
         let still_revoking = tx
@@ -406,51 +546,68 @@ async fn run_revocation(
             settle_effect(tx, &key, "leases", &payload.lease_id, "superseded")?;
             return Ok(false);
         }
-        match liveness {
-            Some(Liveness::Exited | Liveness::Reused) => {
-                settle_revocation(tx, &payload.lease_id, payload.fence)?;
-                let outcome = if liveness == Some(Liveness::Exited) {
-                    "exited"
-                } else {
-                    "reused"
-                };
-                settle_effect(tx, &key, "leases", &payload.lease_id, outcome)?;
-                Ok(false)
-            }
-            Some(state @ (Liveness::Alive | Liveness::Unknown)) => {
-                if state == Liveness::Alive
-                    && let Some((process_id, pid, identity)) = payload.local_process(tx.env)
-                {
-                    tx.enqueue(
-                        kill_key(process_id, identity),
-                        KIND_KILL_PROCESS,
-                        ("processes", process_id),
-                        pid.to_le_bytes().to_vec(),
-                    );
-                }
-                let outcome = if state == Liveness::Alive {
-                    "alive"
-                } else {
-                    "unknown"
-                };
-                settle_effect(tx, &key, "leases", &payload.lease_id, outcome)?;
-                enqueue_revocation(
+        let mut unknown = false;
+        let mut busy = false;
+        for (process, quiescence) in &assessed {
+            match quiescence {
+                Quiescence::Quiescent => observe(
                     tx,
-                    RevocationPayload {
-                        attempt: payload.attempt + 1,
-                        ..payload
-                    },
-                );
-                Ok(true)
-            }
-            None => {
-                // No local process: the claimed ledger row waits for ForceRelease{confirm_quiesced}.
-                retire(tx, &key)?;
-                Ok(false)
+                    &key,
+                    &quiescent_observation(&process.process_ref, &process.start_identity),
+                    "quiescent",
+                )?,
+                Quiescence::Unknown => unknown = true,
+                Quiescence::Busy(targets) => {
+                    busy = true;
+                    for (pid, identity) in targets {
+                        enqueue_kill(
+                            tx,
+                            &process.process_ref,
+                            KillPayload {
+                                pid: *pid,
+                                start_identity: identity.clone(),
+                                origin: KillOrigin::Revocation {
+                                    lease_id: payload.lease_id.clone(),
+                                    fence: payload.fence,
+                                    attempt: payload.attempt,
+                                },
+                            },
+                        );
+                    }
+                }
             }
         }
+        if busy || unknown {
+            let outcome = if busy { "busy" } else { "unknown" };
+            settle_effect(tx, &key, "leases", &payload.lease_id, outcome)?;
+            enqueue_revocation(
+                tx,
+                RevocationPayload {
+                    attempt: payload.attempt + 1,
+                    processes: assessed
+                        .into_iter()
+                        .map(|(process, _)| process)
+                        .chain(remote)
+                        .collect(),
+                    ..payload
+                },
+            );
+            return Ok(true);
+        }
+        if assessed.is_empty() || !remote.is_empty() {
+            // Nothing local left to prove: the claimed ledger row awaits ForceRelease{confirm_quiesced} (D-11).
+            retire(tx, &key)?;
+            return Ok(false);
+        }
+        settle_revocation(tx, &payload.lease_id, payload.fence)?;
+        settle_effect(tx, &key, "leases", &payload.lease_id, "quiescent")?;
+        Ok(false)
     })
     .await
+}
+
+fn quiescent_observation(process_ref: &str, start_identity: &str) -> String {
+    format!("quiescent:{process_ref}:{start_identity}")
 }
 
 /// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node.
@@ -463,27 +620,73 @@ pub fn settle_revocation(tx: &mut Tx, lease_id: &str, fence: u64) -> Result<(), 
     Ok(())
 }
 
-/// Operator attestation (D-11): only a REVOKING lease whose captured holder has no local process.
+/// Operator attestation (D-11): every *current* local registration must already be proven quiescent.
 pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rejection> {
     if !is_revoking(lease) {
         return Err(issue(IssueCode::GateBlocked));
     }
     let lease_id = ref_id(&lease.r#ref);
     let base = revocation_key(&lease_id, lease.fence);
-    let body: Vec<u8> = tx
-        .sql
-        .query_row(
-            "SELECT payload FROM outbox WHERE intent_key = ?1",
-            params![base],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|_| issue(IssueCode::Unsupported))?
-        .ok_or_else(not_found)?;
-    let payload: RevocationPayload = serde_json::from_slice(&body).map_err(|_| invalid())?;
-    if payload.local_process(tx.env).is_some() {
-        return Err(issue(IssueCode::GateBlocked));
+    let keys: Vec<(String, String)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT effect_key, state FROM effect_ledger WHERE target_kind = 'leases' AND target_id = ?1",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        stmt.query_map(params![lease_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(Iterator::collect)
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    let keys: Vec<(String, String)> = keys
+        .into_iter()
+        .filter(|(key, _)| is_revocation_key_of(key, &base))
+        .collect();
+    let local: Vec<v1::OwnedProcess> = holder_processes(tx.state(), &lease.holder_id)
+        .into_iter()
+        .filter(|process| process.environment_id == tx.env)
+        .collect();
+    for process in &local {
+        let observation = quiescent_observation(&ref_id(&process.r#ref), &process.start_identity);
+        let proven = keys.iter().any(|(key, _)| {
+            tx.sql
+                .query_row(
+                    "SELECT 1 FROM effect_observations WHERE effect_key = ?1 AND observation_id = ?2",
+                    params![key, observation],
+                    |_| Ok(()),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some()
+        });
+        if !proven {
+            return Err(issue(IssueCode::GateBlocked));
+        }
     }
     settle_revocation(tx, &lease_id, lease.fence)?;
-    settle_effect(tx, &base, "leases", &lease_id, "operator_quiesced")
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done' WHERE kind = ?1 AND target_id = ?2 AND state != 'done'",
+            params![KIND_LEASE_REVOCATION, lease_id],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let base_recorded = keys.iter().any(|(key, _)| key == &base);
+    let open: Vec<String> = keys
+        .into_iter()
+        .filter(|(_, state)| state == "claimed")
+        .map(|(key, _)| key)
+        .collect();
+    if open.is_empty() {
+        let ack = if base_recorded {
+            format!("{base}:operator")
+        } else {
+            base
+        };
+        return settle_effect(tx, &ack, "leases", &lease_id, "operator_quiesced");
+    }
+    for key in open {
+        settle_effect(tx, &key, "leases", &lease_id, "operator_quiesced")?;
+    }
+    Ok(())
 }

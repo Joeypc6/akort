@@ -9,7 +9,7 @@ use crate::clock::ts;
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::required;
 use crate::plan_engine::canonical_path;
-use crate::state::{ResourceMeta, ref_id};
+use crate::state::{DaemonState, ResourceMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 use crate::telemetry::{GuardrailEvent, GuardrailKind};
 
@@ -35,12 +35,19 @@ fn resource(tx: &mut Tx, key: &str) -> Result<ResourceMeta, crate::error::Reject
     Ok(meta)
 }
 
-fn used(tx: &Tx, key: &str) -> u32 {
+fn used(tx: &Tx, key: &str) -> u64 {
     tx.rows::<v1::Lease>()
         .values()
         .filter(|lease| lease.resource_key == key && lease.environment_id == tx.env)
-        .map(|lease| lease.slots)
+        .map(|lease| u64::from(lease.slots))
         .sum()
+}
+
+/// Whether `slots` fit in what `capacity` leaves after `used`, without overflow.
+fn fits(used: u64, slots: u32, capacity: u32) -> bool {
+    u64::from(capacity)
+        .checked_sub(used)
+        .is_some_and(|remaining| u64::from(slots) <= remaining)
 }
 
 fn grant(
@@ -78,28 +85,36 @@ pub(crate) fn is_revoking(lease: &v1::Lease) -> bool {
     lease.revoking || lease.state == Some(v1::LeaseState::Revoking as i32)
 }
 
-/// A node's `exclusive_resource` is held only for the hardware-bound VERIFY and GATE phases.
-fn check_phase_scope(
-    tx: &Tx,
-    request: &v1::AcquireLeaseRequest,
+/// VERIFY/GATE work on a node with an `exclusive_resource` needs an active lease held for that node and phase.
+pub fn require_phase_lease(
+    state: &DaemonState,
+    env: &str,
+    node_id: &str,
+    phase: v1::LeasePhase,
 ) -> Result<(), crate::error::Rejection> {
-    if request.plan_node_id.is_empty() {
+    let node = state.get::<v1::PlanNode>(node_id).ok_or_else(not_found)?;
+    let Some(resource) = node.exclusive_resource.as_deref().filter(|r| !r.is_empty()) else {
+        return Ok(());
+    };
+    if !matches!(phase, v1::LeasePhase::Verify | v1::LeasePhase::Gate) {
         return Ok(());
     }
-    let node = tx
-        .get::<v1::PlanNode>(&request.plan_node_id)
-        .ok_or_else(not_found)?;
-    let exclusive = node.exclusive_resource.as_deref() == Some(request.resource_key.as_str());
-    let hardware_phase = matches!(
-        request
-            .phase
-            .and_then(|phase| v1::LeasePhase::try_from(phase).ok()),
-        Some(v1::LeasePhase::Verify | v1::LeasePhase::Gate)
-    );
-    if exclusive && !hardware_phase {
-        return Err(issue(IssueCode::GateBlocked));
+    let held = state.rows::<v1::Lease>().values().any(|lease| {
+        lease.resource_key == resource
+            && lease.environment_id == env
+            && lease.plan_node_id == node_id
+            && lease.phase == Some(phase as i32)
+            && !is_revoking(lease)
+    });
+    if held {
+        return Ok(());
     }
-    Ok(())
+    Err(issue(IssueCode::GateBlocked).with_blockers(v1::Ref {
+        kind: "exclusive_resource_lease_required".to_owned(),
+        id: resource.to_owned(),
+        revision: 0,
+        environment_id: env.to_owned(),
+    }))
 }
 
 /// Wakes waiters in FIFO order while capacity allows; a waiter that does not fit blocks those behind it.
@@ -118,7 +133,7 @@ fn promote_waiters(tx: &mut Tx, key: &str) {
         .map(|meta| meta.capacity)
         .unwrap_or_default();
     for waiter in waiting {
-        if used(tx, key) + waiter.slots > capacity {
+        if !fits(used(tx, key), waiter.slots, capacity) {
             break;
         }
         tx.remove::<v1::Waiter>(&ref_id(&waiter.r#ref));
@@ -144,7 +159,6 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
     if request.slots > meta.capacity {
         return Err(invalid());
     }
-    check_phase_scope(tx, request)?;
     if let Some(existing) = tx.rows::<v1::Lease>().values().find(|lease| {
         lease.resource_key == request.resource_key && lease.holder_id == request.holder_id
     }) {
@@ -157,7 +171,13 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
         .rows::<v1::Waiter>()
         .values()
         .any(|waiter| waiter.resource_key == request.resource_key);
-    if queue_empty && used(tx, &request.resource_key) + request.slots <= meta.capacity {
+    if queue_empty
+        && fits(
+            used(tx, &request.resource_key),
+            request.slots,
+            meta.capacity,
+        )
+    {
         let lease = grant(
             tx,
             &request.resource_key,
@@ -277,7 +297,10 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
         lease_ref.revision = lease.fence;
     }
     tx.put(lease.clone());
-    let process = holder_process(tx, &lease.holder_id);
+    let processes = holder_processes(tx.state(), &lease.holder_id)
+        .iter()
+        .map(revocation::BoundProcess::from)
+        .collect();
     revocation::enqueue_revocation(
         tx,
         revocation::RevocationPayload {
@@ -285,33 +308,35 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
             fence: lease.fence,
             attempt: 0,
             holder_id: lease.holder_id.clone(),
-            holder_environment_id: process
-                .as_ref()
-                .map_or_else(|| tx.env.to_owned(), |p| p.environment_id.clone()),
-            holder_process_ref: process.as_ref().map(|p| ref_id(&p.r#ref)),
-            pid: process.as_ref().map(|p| p.pid),
-            start_identity: process.map(|p| p.start_identity),
+            processes,
         },
     );
     Ok(Accepted::intent(lease.fence, lease.r#ref))
 }
 
-/// The holder's newest registered process: the holder agent itself, or the owner agent of a holder lane.
-fn holder_process(tx: &Tx, holder_id: &str) -> Option<v1::OwnedProcess> {
-    let owner = tx
+/// Every process bound to a lease holder: the holder agent's own, or the owner agent's of a holder lane.
+pub(crate) fn holder_processes(state: &DaemonState, holder_id: &str) -> Vec<v1::OwnedProcess> {
+    let owner = state
         .get::<v1::PlanNode>(holder_id)
-        .map(|node| node.owner.clone())
+        .map(|node| node.owner.as_str())
         .filter(|owner| !owner.is_empty());
-    tx.rows::<v1::OwnedProcess>()
+    state
+        .rows::<v1::OwnedProcess>()
         .values()
-        .filter(|process| {
-            process.agent_id == holder_id || owner.as_deref() == Some(process.agent_id.as_str())
-        })
-        .max_by_key(|process| {
-            let started = process.started_at.as_ref().map(|t| (t.seconds, t.nanos));
-            (started, ref_id(&process.r#ref))
-        })
+        .filter(|process| process.agent_id == holder_id || owner == Some(process.agent_id.as_str()))
         .cloned()
+        .collect()
+}
+
+/// An agent that holds a REVOKING lease, directly or as owner of the holder lane, may start no new work.
+fn agent_fenced(state: &DaemonState, agent_id: &str) -> bool {
+    state.rows::<v1::Lease>().values().any(|lease| {
+        is_revoking(lease)
+            && (lease.holder_id == agent_id
+                || state
+                    .get::<v1::PlanNode>(&lease.holder_id)
+                    .is_some_and(|node| node.owner == agent_id))
+    })
 }
 
 pub(crate) fn register_process(
@@ -320,6 +345,9 @@ pub(crate) fn register_process(
 ) -> Result<(), crate::error::Rejection> {
     if process.start_identity.is_empty() || ref_id(&process.r#ref).is_empty() {
         return Err(invalid());
+    }
+    if agent_fenced(tx.state(), &process.agent_id) {
+        return Err(issue(IssueCode::GateBlocked));
     }
     tx.put(process);
     Ok(())
@@ -360,7 +388,15 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
     if required(Some(&request.start_identity))? != process.start_identity {
         return Err(issue(IssueCode::GateBlocked));
     }
-    revocation::enqueue_kill(tx, &process);
+    revocation::enqueue_kill(
+        tx,
+        &ref_id(&process.r#ref),
+        revocation::KillPayload {
+            pid: process.pid,
+            start_identity: process.start_identity.clone(),
+            origin: revocation::KillOrigin::Request { attempt: 0 },
+        },
+    );
     Ok(Accepted::intent(1, process.r#ref))
 }
 
@@ -377,6 +413,66 @@ pub enum Liveness {
 /// Captured process identity seam; only verified handles may be quiesced or reaped.
 pub trait ProcessHost: Send + Sync {
     fn inspect(&self, pid: u32, start_identity: &str) -> Liveness;
+
+    /// `(pid, start identity)` of every process in group `pgid`; `None` when the host cannot enumerate.
+    fn group_members(&self, _pgid: u32) -> Option<Vec<(u32, String)>> {
+        None
+    }
+}
+
+/// The kernel start time inside a `procfs:<ticks>` identity; other identity schemes are not comparable.
+pub fn start_ticks(start_identity: &str) -> Option<u64> {
+    start_identity.strip_prefix("procfs:")?.parse().ok()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalOutcome {
+    Signaled,
+    /// The pid is gone or now names a different process; nothing was signalled.
+    NotRunning,
+    /// Identity could not be proven or the signal failed; nothing is known to have been signalled.
+    Failed(String),
+}
+
+/// Signals exactly `(pid, start_identity)`: pidfd first, identity verified after, `pidfd_send_signal`; never a PGID.
+#[cfg(target_os = "linux")]
+pub fn signal_verified(
+    pid: u32,
+    start_identity: &str,
+    signal: rustix::process::Signal,
+) -> SignalOutcome {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
+
+    let Some(typed) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return SignalOutcome::Failed(format!("invalid pid {pid}"));
+    };
+    let pidfd = match pidfd_open(typed, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::SRCH) => return SignalOutcome::NotRunning,
+        Err(err) => return SignalOutcome::Failed(format!("pidfd_open({pid}): {err}")),
+    };
+    match ProcfsHost.inspect(pid, start_identity) {
+        Liveness::Alive => {}
+        Liveness::Exited | Liveness::Reused => return SignalOutcome::NotRunning,
+        Liveness::Unknown => {
+            return SignalOutcome::Failed(format!("identity of pid {pid} unknown"));
+        }
+    }
+    match pidfd_send_signal(&pidfd, signal) {
+        Ok(()) => SignalOutcome::Signaled,
+        Err(Errno::SRCH) => SignalOutcome::NotRunning,
+        Err(err) => SignalOutcome::Failed(format!("pidfd_send_signal({pid}): {err}")),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn signal_verified(
+    _pid: u32,
+    _start_identity: &str,
+    _signal: rustix::process::Signal,
+) -> SignalOutcome {
+    SignalOutcome::Failed("identity-bound signalling needs Linux pidfds".to_owned())
 }
 
 /// Linux `/proc` identity: the kernel start time (field 22 of `/proc/<pid>/stat`).
@@ -425,6 +521,32 @@ impl ProcessHost for ProcfsHost {
         let found = Self::start_identity(pid);
         let absent = found.is_none() && Self::pid_absent(pid);
         Self::classify(found, start_identity, absent)
+    }
+
+    fn group_members(&self, pgid: u32) -> Option<Vec<(u32, String)>> {
+        let mut members = Vec::new();
+        for entry in std::fs::read_dir("/proc").ok()? {
+            let Some(pid) = entry
+                .ok()
+                .and_then(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(fields) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+                continue;
+            };
+            let mut fields = fields.split_whitespace();
+            if fields.nth(2).and_then(|group| group.parse::<u32>().ok()) != Some(pgid) {
+                continue;
+            }
+            if let Some(start) = fields.nth(16) {
+                members.push((pid, format!("procfs:{start}")));
+            }
+        }
+        Some(members)
     }
 }
 
