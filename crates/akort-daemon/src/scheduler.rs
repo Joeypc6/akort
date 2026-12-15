@@ -1876,6 +1876,19 @@ pub(crate) fn turn_boundary(
     turn_generation: u64,
     pin_generation: u64,
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
+    let next = settle_turn_boundary(tx, agent_id, turn_id, turn_generation, pin_generation)?;
+    // After any route switch, so the wake Send is fenced to the refreshed pin like an owner Send.
+    crate::mission::waves::on_turn_settled(tx, agent_id)?;
+    Ok(next)
+}
+
+fn settle_turn_boundary(
+    tx: &mut Tx,
+    agent_id: &str,
+    turn_id: &str,
+    turn_generation: u64,
+    pin_generation: u64,
+) -> Result<Option<v1::Pin>, crate::error::Rejection> {
     let meta = tx
         .internal_ref()
         .agents
@@ -1901,7 +1914,6 @@ pub(crate) fn turn_boundary(
         meta.turn_settled = true;
     }
     crate::mission::control::on_turn_end(tx, agent_id)?;
-    crate::mission::waves::on_turn_settled(tx, agent_id)?;
     let pending_route = tx
         .internal()
         .agents

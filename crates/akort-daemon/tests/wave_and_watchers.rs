@@ -145,7 +145,7 @@ fn continuations(daemon: &AkortDaemon, agent: &str, state: &str) -> Vec<String> 
     let mut stmt = conn
         .prepare(
             "SELECT intent_key FROM outbox WHERE kind = 'send_agent' AND target_id = ?1
-             AND intent_key LIKE '%:wake-%' AND state = ?2 ORDER BY created_cursor",
+             AND intent_key LIKE 'wake:%' AND state = ?2 ORDER BY created_cursor",
         )
         .expect("prepare");
     stmt.query_map([agent, state], |row| row.get(0))
@@ -159,6 +159,7 @@ fn continuations(daemon: &AkortDaemon, agent: &str, state: &str) -> Vec<String> 
 struct Recorder {
     texts: std::sync::Mutex<Vec<String>>,
     stop_during_dispatch: std::sync::Mutex<Option<(Arc<AkortDaemon>, String)>>,
+    dispatched: tokio::sync::Notify,
 }
 
 impl Recorder {
@@ -211,6 +212,7 @@ impl akort_daemon::AgentRunner for Recorder {
             {
                 self.texts.lock().expect("texts").push(payload_text.clone());
             }
+            self.dispatched.notify_one();
             let stop = self.stop_during_dispatch.lock().expect("stop").take();
             if let Some((daemon, agent)) = stop {
                 assert_accepted(&stop_agent(&daemon, &agent).await);
@@ -1487,28 +1489,35 @@ async fn a_wake_survives_daemon_reopen() {
 }
 
 #[tokio::test]
-async fn a_stale_ack_never_drains_entries_pushed_after_the_claim() {
-    let (_dir, daemon) = seeded_with_pool("wake-stale-ack").await;
+async fn an_uncertain_wake_keeps_its_entries_until_a_later_turn_starts() {
+    let (_dir, daemon) = seeded_with_pool("wake-uncertain").await;
     let agent = idle_agent(&daemon).await;
     push_wake(&daemon, &agent, "nudge:1", "First body.").await;
+    // The runtime never acks; reconcile cannot prove an outcome and closes the Send as uncertain.
     let runner = Scripted::answering(&[Answer::Transient]);
     daemon.drain_agent_outbox(&runner).await.expect("drain");
     push_wake(&daemon, &agent, "nudge:2", "Second body.").await;
     assert_eq!(
         inbox(&daemon, &agent),
-        ["nudge:2"],
-        "the claim drained only 1"
+        ["nudge:1", "nudge:2"],
+        "copied, not drained"
+    );
+    assert_eq!(
+        continuations(&daemon, &agent, "claimed").len(),
+        1,
+        "no second wake in flight"
     );
 
-    // Reconcile closes the lost ack as uncertain; that settlement drains nothing.
     daemon.drain_agent_outbox(&runner).await.expect("reconcile");
-    assert_eq!(inbox(&daemon, &agent), ["nudge:2"]);
+    assert_eq!(continuations(&daemon, &agent, "done").len(), 1);
+    assert_eq!(inbox(&daemon, &agent), ["nudge:1", "nudge:2"]);
     push_wake(&daemon, &agent, "nudge:3", "Third body.").await;
     daemon.drain_agent_outbox(&runner).await.expect("drain");
     let sent = runner.sent();
     assert_eq!(sent.len(), 2);
-    assert!(sent[1].1.contains("Second body.") && sent[1].1.contains("Third body."));
-    assert!(!sent[1].1.contains("First body."));
+    for body in ["First body.", "Second body.", "Third body."] {
+        assert!(sent[1].1.contains(body), "{body}");
+    }
     assert!(inbox(&daemon, &agent).is_empty());
     shutdown(daemon);
 }
@@ -1566,5 +1575,162 @@ async fn disable_then_reenable_never_delivers_an_old_generation_wake() {
     let rec = Recorder::default();
     daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!(rec.delivered("generation 1): state changed"), 0);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn an_idle_worker_wakes_for_a_committed_wake() {
+    let (_dir, daemon) = seeded_with_pool("wake-idle-worker").await;
+    let agent = idle_agent(&daemon).await;
+    let rec = Arc::new(Recorder::default());
+    let worker = daemon
+        .spawn_agent_outbox_worker(rec.clone())
+        .expect("worker");
+    let bound = std::time::Duration::from_secs(10);
+    push_wake(&daemon, &agent, "nudge:first", "First body.").await;
+    tokio::time::timeout(bound, rec.dispatched.notified())
+        .await
+        .expect("first wake");
+    // The worker has drained everything and now waits only on the commit notify.
+    settle_turn(&daemon, &agent).await;
+    push_wake(&daemon, &agent, "nudge:idle", "Idle body.").await;
+    tokio::time::timeout(bound, rec.dispatched.notified())
+        .await
+        .expect("the commit notify wakes the idle worker");
+    assert_eq!(
+        (rec.delivered("First body."), rec.delivered("Idle body.")),
+        (1, 1)
+    );
+    worker.abort();
+    let _ = worker.await;
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn an_owner_message_with_the_placeholder_text_is_dispatched() {
+    let (_dir, daemon) = seeded_with_pool("wake-placeholder-owner").await;
+    let agent = wave_parent(&daemon).await;
+    queue_user_send(&daemon, &agent, "[system wake]").await;
+    let rec = Recorder::default();
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.dispatches(), 1);
+    assert_eq!(rec.delivered("[system wake]"), 1);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_watcher_toggled_between_claim_and_dispatch_drops_its_old_wake() {
+    let (_dir, daemon) = seeded("watcher-toggle-in-flight");
+    let watcher = ids::WATCHER_PRS;
+    let actor = owner();
+    let toggle = |action| set_watcher(&daemon, &actor, watcher, action);
+    assert_accepted(&toggle(v1::WatcherAction::Enable).await.expect("enable"));
+    run_due(&daemon, now0()).await.expect("run due");
+    let run_id = runs(&daemon, watcher)[0].0.clone();
+    let runner = Scripted::answering(&[Answer::Transient]);
+    runner
+        .reconcile_not_executed
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    daemon.drain_agent_outbox(&runner).await.expect("claim");
+    assert_eq!(runner.sent().len(), 1);
+
+    assert_accepted(&toggle(v1::WatcherAction::Disable).await.expect("disable"));
+    assert_accepted(&toggle(v1::WatcherAction::Enable).await.expect("re-enable"));
+    push_wake(
+        &daemon,
+        ids::AGENT_PR_WATCH,
+        &run_intent_key(&run_id),
+        "Watcher watcher-prs trigger stale (generation 1): state changed; stale.",
+    )
+    .await;
+    // Proven not executed: the requeued Send is re-claimed and re-copies only current wakes.
+    for _ in 0..3 {
+        daemon.drain_agent_outbox(&runner).await.expect("drain");
+    }
+    let stale = runner
+        .sent()
+        .iter()
+        .skip(1)
+        .filter(|(_, text, _)| text.contains("generation 1): state changed"))
+        .count();
+    assert_eq!(stale, 0);
+    assert!(!inbox(&daemon, ids::AGENT_PR_WATCH).contains(&run_intent_key(&run_id)));
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_wake_survives_a_next_turn_route_change() {
+    let (_dir, daemon) = seeded("wake-route-change");
+    install_probe_policy(&daemon).await;
+    let agent = daemon
+        .submit(
+            &owner(),
+            v1::SpawnRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 0),
+                parent_id: ids::AGENT_COORDINATOR.into(),
+                role_key: ids::ROLE_PROBE.into(),
+                stages_ref: Some(v1::Ref {
+                    kind: "stages".into(),
+                    id: "guided".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("spawn");
+    assert_accepted(&agent);
+    let agent = agent.result.expect("agent").id;
+    let running = agent.clone();
+    daemon
+        .host(move |tx| {
+            tx.internal()
+                .agents
+                .get_mut(&running)
+                .expect("meta")
+                .turn_settled = false;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("mid-turn");
+    push_wake(&daemon, &agent, "nudge:route", "Route body.").await;
+    assert!(
+        continuations(&daemon, &agent, "pending").is_empty(),
+        "mid-turn"
+    );
+    let queued = daemon
+        .submit(
+            &owner(),
+            v1::SetAgentRouteRequest {
+                meta: meta(entity(&agent), 0),
+                agent_id: agent.clone(),
+                target_route: Some(v1::RouteTarget {
+                    environment_id: ids::ENV_LOCAL.into(),
+                    harness_key: ids::HARNESS_CODEX.into(),
+                    model_key: ids::MODEL_GPT5.into(),
+                    pool_key: ids::POOL_CODEX_ATLAS.into(),
+                    effort_key: None,
+                    execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
+                }),
+                context_policy: Some(v1::ContextPolicy::Keep as i32),
+                apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
+                expected_generation: 1,
+                target_account_key: Some(ids::ACCOUNT_CODEX_TEAM.into()),
+            },
+        )
+        .await
+        .expect("next-turn route");
+    assert_eq!(queued.phase, Some(v1::ReceiptPhase::Accepted as i32));
+    let switched = end_turn(&daemon, &agent)
+        .await
+        .expect("boundary")
+        .expect("route applied");
+    assert_eq!(switched.generation, 2);
+
+    let rec = Recorder::default();
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.delivered("Route body."), 1);
+    assert!(inbox(&daemon, &agent).is_empty());
     shutdown(daemon);
 }

@@ -2,7 +2,7 @@
 
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode};
-use rusqlite::params;
+use rusqlite::OptionalExtension;
 use sha2::Digest;
 
 use super::{AgentOutboxPayload, OUTBOX_KIND_SEND, bump, encode_intent, pause_phase};
@@ -382,11 +382,6 @@ pub(crate) fn wake_deliverable(tx: &Tx, agent_id: &str) -> bool {
         .is_none_or(|mission| pause_phase(mission) == v1::PausePhase::Live)
 }
 
-/// The text of a wake Send; the claim replaces it with the inbox drained into that turn.
-pub const WAKE_TEXT: &str = "[system wake]";
-
-const WAKE_ACTOR: &str = "system";
-
 /// Pushes a system wake into the agent's durable inbox; it is appended to the input of the agent's next turn.
 /// `key` makes the push idempotent; `attachment` is linked from the transcript notice.
 pub fn enqueue_system_wake(
@@ -436,6 +431,7 @@ pub fn enqueue_system_wake(
             key: key.to_owned(),
             text,
             transcript_id: id,
+            claimed_by: None,
         });
     wake_if_idle(tx, agent_id)
 }
@@ -460,6 +456,29 @@ pub fn on_turn_settled(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     wake_if_idle(tx, agent_id)
 }
 
+/// Placeholder text of a wake Send; its claim carries the inbox instead.
+pub const WAKE_TEXT: &str = "[system wake]";
+
+const WAKE_ACTOR: &str = "system";
+
+/// Intent-key prefix of wake Sends; owner Sends are keyed `send:` and can never produce it.
+pub const WAKE_KEY_PREFIX: &str = "wake:";
+
+fn is_wake_send(intent_key: &str) -> bool {
+    intent_key.starts_with(WAKE_KEY_PREFIX)
+}
+
+fn outbox_state(tx: &Tx, intent_key: &str) -> Result<Option<String>, Rejection> {
+    tx.sql
+        .query_row(
+            "SELECT state FROM outbox WHERE intent_key = ?1",
+            [intent_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_err)
+}
+
 /// Gives an idle agent with a non-empty inbox one ordinary Send; a queued or running turn drains it instead.
 fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
@@ -472,6 +491,12 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         || !meta.turn_settled
         || meta.explicit_stop
         || is_terminal(agent_state(&agent))
+    {
+        return Ok(());
+    }
+    // A wake staged earlier in this tx has no outbox row yet, so `unsettled_send` cannot see it.
+    if let Some(key) = &meta.wake_send
+        && outbox_state(tx, key)?.as_deref() != Some("done")
     {
         return Ok(());
     }
@@ -489,24 +514,16 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         hasher.update(wake.transcript_id.as_bytes());
     }
     let hash = &hex::encode(hasher.finalize())[..16];
-    // Earlier wakes for these entries are all settled here; a Stop-closed one gets a successor key.
-    let attempt: i64 = tx
-        .sql
-        .query_row(
-            "SELECT COUNT(*) FROM outbox WHERE kind = ?1 AND target_id = ?2 AND intent_key LIKE ?3",
-            params![OUTBOX_KIND_SEND, agent_id, format!("%:wake-{hash}-%")],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let command_id = format!("wake-{hash}-{attempt}");
+    let command_id = format!("{hash}-{}", tx.next_id("wake"));
+    let intent_key = format!("{WAKE_KEY_PREFIX}{agent_id}:{command_id}");
     let turn_generation = meta.turn_generation + 1;
     let payload = AgentOutboxPayload::Send {
         agent_id: agent_id.to_owned(),
         thread_id: agent.thread_id,
-        turn_id: format!("turn-{agent_id}-{command_id}"),
+        turn_id: format!("turn-{agent_id}-wake-{command_id}"),
         turn_generation,
         payload_text: WAKE_TEXT.to_owned(),
-        command_id: command_id.clone(),
+        command_id,
         actor: WAKE_ACTOR.to_owned(),
         device_id: String::new(),
         target_bytes: Vec::new(),
@@ -514,83 +531,88 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         revision: turn_generation,
     };
     let bytes = encode_intent(tx, agent_id, &payload)?;
-    // Written in-tx, not staged, so a second push in this tx sees it as the unsettled Send.
-    tx.sql
-        .execute(
-            "INSERT OR IGNORE INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
-             VALUES (?1, ?2, 'agents', ?3, ?4, 'pending', (SELECT COALESCE(MAX(created_cursor), 0) + 1 FROM outbox))",
-            params![
-                super::send_intent_key(agent_id, WAKE_ACTOR, "", &command_id),
-                OUTBOX_KIND_SEND,
-                agent_id,
-                bytes
-            ],
-        )
-        .map_err(sql_err)?;
+    tx.enqueue(
+        intent_key.clone(),
+        OUTBOX_KIND_SEND,
+        ("agents", agent_id),
+        bytes,
+    );
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.wake_send = Some(intent_key);
+    }
     Ok(())
 }
 
-/// Claim-tx hook for every Send: drains the inbox into its text, stamped with its turn; false if a wake has nothing left.
-pub(super) fn drain_into_send(
+/// Claim-tx hook for every Send: copies the inbox entries no other in-flight Send holds into its text and
+/// marks them held by it; false for a wake Send with nothing to deliver. Entries leave only when it starts.
+pub(super) fn copy_into_send(
     tx: &mut Tx,
     intent_key: &str,
     agent_id: &str,
-    turn_id: &str,
     payload_text: &mut String,
 ) -> Result<bool, Rejection> {
     let entries = tx
-        .internal()
+        .internal_ref()
         .agents
-        .get_mut(agent_id)
-        .map(|meta| std::mem::take(&mut meta.system_inbox))
+        .get(agent_id)
+        .map(|meta| meta.system_inbox.clone())
         .unwrap_or_default();
+    let mut kept = Vec::with_capacity(entries.len());
     let mut texts = Vec::new();
-    for wake in entries {
+    for mut wake in entries {
         if !super::watchers::wake_is_current(tx, &wake.key)? {
             continue;
         }
-        if let Some(mut item) = tx.get::<v1::TranscriptItem>(&wake.transcript_id).cloned() {
-            item.turn_id = turn_id.to_owned();
-            bump(&mut item.r#ref);
-            tx.put(item);
+        let held_elsewhere = match &wake.claimed_by {
+            Some(other) if other != intent_key => {
+                outbox_state(tx, other)?.as_deref() == Some("claimed")
+            }
+            _ => false,
+        };
+        if !held_elsewhere {
+            wake.claimed_by = Some(intent_key.to_owned());
+            texts.push(wake.text.clone());
         }
-        texts.push(wake.text);
+        kept.push(wake);
     }
-    let base = (payload_text != WAKE_TEXT).then_some(payload_text.as_str());
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.system_inbox = kept;
+    }
+    let base = (!is_wake_send(intent_key)).then_some(payload_text.as_str());
     if base.is_none() && texts.is_empty() {
         return Ok(false);
-    }
-    if texts.is_empty() {
-        return Ok(true);
     }
     let full = base
         .into_iter()
         .chain(texts.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join("\n\n");
-    let row: Vec<u8> = tx
-        .sql
-        .query_row(
-            "SELECT payload FROM outbox WHERE intent_key = ?1",
-            [intent_key],
-            |row| row.get(0),
-        )
-        .map_err(sql_err)?;
-    let mut value: serde_json::Value =
-        serde_json::from_slice(&row).map_err(|_| issue(IssueCode::Unsupported))?;
-    value
-        .as_object_mut()
-        .ok_or_else(|| issue(IssueCode::Unsupported))?
-        .insert("payload_text".to_owned(), full.clone().into());
-    let bytes = serde_json::to_vec(&value).map_err(|_| issue(IssueCode::Unsupported))?;
-    tx.sql
-        .execute(
-            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
-            params![intent_key, bytes],
-        )
-        .map_err(sql_err)?;
     *payload_text = full;
     Ok(true)
+}
+
+/// Settle hook for a Send whose turn started: the entries it carried leave the inbox, stamped with its turn.
+pub(super) fn on_send_started(
+    tx: &mut Tx,
+    agent_id: &str,
+    intent_key: &str,
+    turn_id: &str,
+) -> Result<(), Rejection> {
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return Ok(());
+    };
+    let (delivered, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut meta.system_inbox)
+        .into_iter()
+        .partition(|wake| wake.claimed_by.as_deref() == Some(intent_key));
+    meta.system_inbox = kept;
+    for wake in delivered {
+        if let Some(mut item) = tx.get::<v1::TranscriptItem>(&wake.transcript_id).cloned() {
+            item.turn_id = turn_id.to_owned();
+            bump(&mut item.r#ref);
+            tx.put(item);
+        }
+    }
+    Ok(())
 }
 
 fn sql_err(_: rusqlite::Error) -> Rejection {

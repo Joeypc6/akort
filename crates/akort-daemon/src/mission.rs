@@ -1734,13 +1734,7 @@ fn claim_intent(
         return Ok(IntentClaim::Stale);
     }
     if let AgentDispatchAction::Send { payload_text } = &mut intent.dispatch.action
-        && !waves::drain_into_send(
-            tx,
-            intent_key,
-            &intent.dispatch.agent_id,
-            &intent.dispatch.turn_id,
-            payload_text,
-        )?
+        && !waves::copy_into_send(tx, intent_key, &intent.dispatch.agent_id, payload_text)?
     {
         finish_claim(tx, intent_key, next_gen, "done")?;
         return Ok(IntentClaim::Gone);
@@ -1888,6 +1882,7 @@ fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::err
         tx.remove::<v1::QueueItem>(&qid);
     }
     if let Some((agent_id, turn_id)) = s.started_turn {
+        waves::on_send_started(tx, &agent_id, &s.intent_key, &turn_id)?;
         start_turn(tx, &agent_id, turn_id)?;
     }
     settle_outbox_receipt(

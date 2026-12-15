@@ -186,6 +186,9 @@ pub struct AgentMeta {
     /// System wakes (wave wakes, nudges, answers) awaiting the agent's next turn.
     #[serde(default)]
     pub system_inbox: Vec<SystemWake>,
+    /// The last wake Send minted for this inbox; a new one waits until it is done.
+    #[serde(default)]
+    pub wake_send: Option<String>,
 }
 
 /// One queued system wake; `key` makes pushes idempotent.
@@ -196,6 +199,9 @@ pub struct SystemWake {
     /// The transcript notice stamped with the turn that drains it.
     #[serde(default)]
     pub transcript_id: String,
+    /// The in-flight Send carrying this entry; it leaves the inbox only when that Send's turn starts.
+    #[serde(default)]
+    pub claimed_by: Option<String>,
 }
 
 /// Lifecycle of a [`RotationIntent`].
@@ -261,6 +267,7 @@ impl Default for AgentMeta {
             rotation: None,
             runtime_mode: None,
             system_inbox: Vec::new(),
+            wake_send: None,
         }
     }
 }
