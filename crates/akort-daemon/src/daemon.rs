@@ -1866,6 +1866,7 @@ mod tests {
         );
         daemon
             .host(move |tx| {
+                let node = tx.get::<v1::PlanNode>(&lane_id).cloned().expect("lane");
                 let meta = tx
                     .internal()
                     .agents
@@ -1876,6 +1877,8 @@ mod tests {
                     head_sha,
                     review_slot_id,
                     round: 1,
+                    structural_revision: node.structural_revision,
+                    review_generation: node.review_generation,
                     ..Default::default()
                 });
                 Ok(())

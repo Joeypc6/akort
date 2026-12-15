@@ -137,7 +137,7 @@ pub(crate) fn rail(
     outcome: Result<&Value, &McpError>,
 ) -> NextStep {
     if let Some(code) = rejection_code(outcome)
-        && let Some(step) = rejection_step(view, code, outcome.ok())
+        && let Some(step) = rejection_step(state, view, code, outcome.ok())
     {
         return step;
     }
@@ -158,10 +158,16 @@ pub(crate) fn rail(
 }
 
 fn rejection_step(
+    state: &DaemonState,
     view: &RailView<'_>,
     code: v1::IssueCode,
     payload: Option<&Value>,
 ) -> Option<NextStep> {
+    let blockers = |field: &str| {
+        payload
+            .and_then(|p| p.pointer(&format!("/issue/blockers/{field}")))
+            .and_then(Value::as_str)
+    };
     let next_call = payload
         .and_then(|p| p.get("next_call"))
         .and_then(Value::as_str)
@@ -198,6 +204,35 @@ fn rejection_step(
             Some(McpTool::AskParent),
             None,
         )),
+        v1::IssueCode::GateBlocked
+            if blockers("kind") == Some(plan_engine::review_gates::WAITING_ON_CROSS_FAMILY_QUOTA) =>
+        {
+            Some(view.step(
+                "waiting_on_cross_family_quota: no reviewer route outside the author's model family has quota; escalate".into(),
+                Some(McpTool::Escalate),
+                None,
+            ))
+        }
+        v1::IssueCode::GateBlocked
+            if blockers("kind") == Some(plan_engine::review_gates::USE_LAND_LANE) =>
+        {
+            let node_id = blockers("id").unwrap_or_default();
+            // The PR head is plan data: without `plan_read` it stays out of the arguments.
+            let head_sha = view
+                .can(BuiltInTool::PlanRead)
+                .then(|| plan_engine::lane_pr(state, node_id))
+                .flatten()
+                .map(|pr| pr.head_sha.clone())
+                .filter(|sha| !sha.is_empty());
+            let args = head_sha.map(|head_sha| {
+                json!({ "action": "land_lane", "node_id": node_id, "head_sha": head_sha })
+            });
+            Some(view.step(
+                format!("use_land_lane: node {node_id} completes through land_lane once its PR merges"),
+                Some(McpTool::LaneComplete),
+                args,
+            ))
+        }
         _ => None,
     }
 }
@@ -385,28 +420,8 @@ fn approved_at(lane: &v1::PlanNode, head_sha: &str) -> bool {
 }
 
 fn open_stage_check(state: &DaemonState, agent_id: &str) -> Option<(String, String)> {
-    let stage_ids: Vec<String> = state
-        .tables
-        .stages
-        .values()
-        .filter(|stage| {
-            stage
-                .owner
-                .as_ref()
-                .is_some_and(|owner| owner.id == agent_id)
-        })
-        .map(|stage| ref_id(&stage.r#ref))
-        .collect();
-    state
-        .tables
-        .stage_checks
-        .values()
-        .filter(|check| {
-            stage_ids.contains(&check.stage_id)
-                && check.required
-                && !check.satisfied
-                && check.waiver.is_none()
-        })
+    plan_engine::review_gates::unmet_stage_checks(state, agent_id)
+        .into_iter()
         .min_by(|a, b| (&a.stage_id, a.ordinal).cmp(&(&b.stage_id, b.ordinal)))
         .map(|check| (ref_id(&check.r#ref), check.name.clone()))
 }
