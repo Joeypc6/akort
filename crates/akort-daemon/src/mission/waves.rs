@@ -1,10 +1,17 @@
-//! Wave membership rules shared by spawn placement and wave lifecycle commands.
+//! Wave membership, sealing and the once-per-generation barrier that wakes the parent.
 
 use akort_proto::v1;
-use akort_proto::v1::IssueCode;
+use akort_proto::v1::{AgentState, IssueCode};
+use prost::Message;
+use sha2::Digest;
 
-use crate::error::{Rejection, issue, not_found, revision_conflict, unsupported};
-use crate::storage::{Decision, Tx};
+use super::{AgentOutboxPayload, OUTBOX_KIND_SEND, bump, encode_intent, pause_phase};
+use crate::clock::ts;
+use crate::error::{Rejection, invalid, issue, not_found, revision_conflict};
+use crate::state::{WakeRecord, WaveMeta, agent_state, ref_id};
+use crate::storage::{Accepted, Decision, Tx};
+
+const RESULTS_CHUNK_BYTES: usize = 64 * 1024;
 
 /// A wave placement must name an open wave opened under the spawning parent, at the expected generation.
 pub(crate) fn validate_placement(
@@ -24,33 +31,445 @@ pub(crate) fn validate_placement(
     {
         return Err(revision_conflict(wave.generation));
     }
-    if wave.sealed {
+    if wave.sealed || at_capacity(tx.internal_ref().wave_meta.get(wave_id)) {
         return Err(issue(IssueCode::GateBlocked));
     }
     Ok(())
 }
 
+fn at_capacity(meta: Option<&WaveMeta>) -> bool {
+    meta.is_some_and(|m| m.expected_count.is_some_and(|n| m.member_count >= n))
+}
+
 /// `OpenWave`: a fresh UUIDv7 wave under the caller or a descendant, armed when `expected_count` is set.
-pub fn open_wave(_tx: &mut Tx, _request: &v1::OpenWaveRequest) -> Decision {
-    Err(unsupported())
+pub fn open_wave(tx: &mut Tx, request: &v1::OpenWaveRequest) -> Decision {
+    let wave_id = request.wave_id.as_str();
+    let is_v7 = uuid::Uuid::parse_str(wave_id).is_ok_and(|id| id.get_version_num() == 7);
+    if !is_v7 || request.expected_count == Some(0) {
+        return Err(invalid());
+    }
+    if tx.get::<v1::Wave>(wave_id).is_some() || tx.internal_ref().wave_meta.contains_key(wave_id) {
+        return Err(issue(IssueCode::RevisionConflict));
+    }
+    let rule = optional_enum::<v1::WaveRule>(request.rule)?.unwrap_or(v1::WaveRule::All);
+    let policy = optional_enum::<v1::WaveFailurePolicy>(request.failure_policy)?
+        .unwrap_or(v1::WaveFailurePolicy::FailFast);
+    if tx.get::<v1::Agent>(&request.parent_id).is_none() {
+        return Err(not_found());
+    }
+    let caller_is_agent = tx.get::<v1::Agent>(tx.actor).is_some();
+    if caller_is_agent
+        && !crate::authz::is_same_or_descendant(tx.state(), tx.actor, &request.parent_id)
+    {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let wave = v1::Wave {
+        r#ref: Some(tx.make_ref("waves", wave_id, 1)),
+        parent_id: request.parent_id.clone(),
+        generation: 1,
+        rule: Some(rule as i32),
+        members_ref: Some(tx.make_ref("wave_members", wave_id, 1)),
+        finished_count: 0,
+        required_count: request.expected_count.unwrap_or_default(),
+        wake_receipt: None,
+        sealed: false,
+        failure_policy: Some(policy as i32),
+    };
+    let result = wave.r#ref.clone();
+    tx.put(wave);
+    tx.internal().wave_meta.insert(
+        wave_id.to_owned(),
+        WaveMeta {
+            armed: request.expected_count.is_some(),
+            expected_count: request.expected_count,
+            ..Default::default()
+        },
+    );
+    Ok(Accepted::completed(1, result))
+}
+
+fn optional_enum<E: TryFrom<i32>>(raw: Option<i32>) -> Result<Option<E>, Rejection> {
+    raw.map(|v| E::try_from(v).map_err(|_| invalid()))
+        .transpose()
 }
 
 /// `SealWave`: CAS on `expected_generation`, fixes `required_count` and evaluates the barrier.
-pub fn seal_wave(_tx: &mut Tx, _request: &v1::SealWaveRequest) -> Decision {
-    Err(unsupported())
+pub fn seal_wave(tx: &mut Tx, request: &v1::SealWaveRequest) -> Decision {
+    let wave = tx
+        .get::<v1::Wave>(&request.wave_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    if wave.generation != request.expected_generation {
+        return Err(revision_conflict(wave.generation));
+    }
+    if wave.sealed {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    let member_count = tx
+        .internal_ref()
+        .wave_meta
+        .get(&request.wave_id)
+        .map_or(0, |m| m.member_count);
+    if member_count == 0 {
+        return Err(invalid());
+    }
+    let sealed = seal(tx, wave, member_count);
+    evaluate_barrier(tx, &request.wave_id)?;
+    Ok(Accepted::completed(sealed.generation, sealed.r#ref))
+}
+
+/// Locks `required_count`, arms and bumps the generation; the caller evaluates the barrier.
+fn seal(tx: &mut Tx, mut wave: v1::Wave, required_count: u64) -> v1::Wave {
+    let wave_id = ref_id(&wave.r#ref);
+    wave.required_count = required_count;
+    wave.sealed = true;
+    wave.generation += 1;
+    bump(&mut wave.r#ref);
+    tx.put(wave.clone());
+    tx.internal().wave_meta.entry(wave_id).or_default().armed = true;
+    wave
 }
 
 /// `set_agent_state` hook on Done/Failed/Stopped: evaluates the member's wave barrier.
-pub fn on_member_terminal(_tx: &mut Tx, _agent_id: &str) -> Result<(), Rejection> {
-    Ok(())
+pub fn on_member_terminal(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    let Some(wave_id) = tx
+        .get::<v1::Agent>(agent_id)
+        .and_then(|agent| agent.wave_id.clone())
+    else {
+        return Ok(());
+    };
+    evaluate_barrier(tx, &wave_id)
 }
 
-/// Resume hook: delivers a parked `wake_pending` exactly once.
-pub fn on_parent_resumed(_tx: &mut Tx, _agent_id: &str) -> Result<(), Rejection> {
+/// Resume hook: delivers a parked `wake_pending` exactly once and re-evaluates the parent's sealed waves.
+pub fn on_parent_resumed(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    let is_parent = tx
+        .get::<v1::Agent>(agent_id)
+        .is_some_and(|agent| agent.child_count > 0);
+    if !is_parent || !wake_deliverable(tx, agent_id) {
+        return Ok(());
+    }
+    let waves: Vec<String> = tx
+        .rows::<v1::Wave>()
+        .iter()
+        .filter(|(_, wave)| wave.parent_id == agent_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for wave_id in waves {
+        let pending = tx
+            .internal()
+            .wave_meta
+            .get_mut(&wave_id)
+            .and_then(|meta| meta.wake_pending.take());
+        match pending {
+            Some(record) => deliver_wake(tx, agent_id, &wave_id, &record)?,
+            None => evaluate_barrier(tx, &wave_id)?,
+        }
+    }
     Ok(())
 }
 
 /// Spawn-tx hook: the only `member_count` writer; auto-seals at `expected_count`, rejects over capacity.
-pub fn on_member_spawned(_tx: &mut Tx, _wave_id: &str, _agent_id: &str) -> Result<(), Rejection> {
+pub fn on_member_spawned(tx: &mut Tx, wave_id: &str, _agent_id: &str) -> Result<(), Rejection> {
+    let wave = tx.get::<v1::Wave>(wave_id).cloned().ok_or_else(not_found)?;
+    let meta = tx
+        .internal_ref()
+        .wave_meta
+        .get(wave_id)
+        .cloned()
+        .unwrap_or_default();
+    if wave.sealed || meta.retired || at_capacity(Some(&meta)) {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    let member_count = meta.member_count + 1;
+    tx.internal()
+        .wave_meta
+        .entry(wave_id.to_owned())
+        .or_default()
+        .member_count = member_count;
+    if meta.armed && meta.expected_count == Some(member_count) {
+        seal(tx, wave, member_count);
+        evaluate_barrier(tx, wave_id)?;
+    }
+    Ok(())
+}
+
+struct MemberResult {
+    agent_id: String,
+    state: Option<AgentState>,
+    excused: bool,
+    result_ref: Option<v1::Ref>,
+}
+
+/// Fires a sealed wave's barrier at most once per `(parent, wave, generation)` under its failure policy.
+fn evaluate_barrier(tx: &mut Tx, wave_id: &str) -> Result<(), Rejection> {
+    let Some(mut wave) = tx.get::<v1::Wave>(wave_id).cloned() else {
+        return Ok(());
+    };
+    let members = wave_members(tx, wave_id);
+    let finished = members.iter().filter(|m| is_terminal(m.state)).count() as u64;
+    if finished != wave.finished_count {
+        wave.finished_count = finished;
+        bump(&mut wave.r#ref);
+        tx.put(wave.clone());
+    }
+    if !wave.sealed || wave.wake_receipt.is_some() {
+        return Ok(());
+    }
+    let Some(outcome) = barrier_outcome(&wave, &members) else {
+        return Ok(());
+    };
+    // Agents are never deleted, so a missing parent is corrupt state, not a parked wake.
+    tx.get::<v1::Agent>(&wave.parent_id).ok_or_else(not_found)?;
+    let results_ref = write_child_results(tx, &wave, outcome, &members);
+    let receipt = v1::Receipt {
+        client_request_id: format!("wave-wake:{wave_id}:{}", wave.generation),
+        phase: Some(v1::ReceiptPhase::Completed as i32),
+        revision: wave.generation,
+        result: Some(results_ref.clone()),
+        ..Default::default()
+    };
+    wave.wake_receipt = Some(receipt);
+    bump(&mut wave.r#ref);
+    tx.put(wave.clone());
+    let record = WakeRecord {
+        generation: wave.generation,
+        receipt_ref: format!("wave-wake:{wave_id}:{}", wave.generation),
+        child_results_ref: results_ref.id.clone(),
+    };
+    let parent = wave.parent_id.clone();
+    let deliverable = wake_deliverable(tx, &parent);
+    {
+        let meta = tx
+            .internal()
+            .wave_meta
+            .entry(wave_id.to_owned())
+            .or_default();
+        meta.retired = true;
+        if !deliverable {
+            meta.wake_pending = Some(record.clone());
+        }
+    }
+    if deliverable {
+        deliver_wake(tx, &parent, wave_id, &record)?;
+    }
+    super::control::nudge_unmet(tx, &parent)?;
+    Ok(())
+}
+
+fn is_terminal(state: Option<AgentState>) -> bool {
+    matches!(
+        state,
+        Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
+    )
+}
+
+/// `None` keeps waiting; otherwise the outcome label recorded with the child results.
+fn barrier_outcome(wave: &v1::Wave, members: &[MemberResult]) -> Option<&'static str> {
+    let rule = wave
+        .rule
+        .and_then(|r| v1::WaveRule::try_from(r).ok())
+        .unwrap_or(v1::WaveRule::All);
+    let policy = wave
+        .failure_policy
+        .and_then(|p| v1::WaveFailurePolicy::try_from(p).ok())
+        .unwrap_or(v1::WaveFailurePolicy::FailFast);
+    let required = wave.required_count.max(1);
+    let threshold = match rule {
+        v1::WaveRule::All => required,
+        v1::WaveRule::Any => 1,
+        v1::WaveRule::Quorum => required / 2 + 1,
+    };
+    let count =
+        |pred: &dyn Fn(&MemberResult) -> bool| members.iter().filter(|m| pred(m)).count() as u64;
+    let done = count(&|m| m.state == Some(AgentState::Done));
+    let failed = count(&|m| m.state == Some(AgentState::Failed));
+    let unexcused =
+        count(&|m| matches!(m.state, Some(AgentState::Failed | AgentState::Stopped)) && !m.excused);
+    let all_terminal =
+        members.len() as u64 >= required && members.iter().all(|m| is_terminal(m.state));
+    match policy {
+        v1::WaveFailurePolicy::FailFast if failed > 0 => Some("failed_fast"),
+        v1::WaveFailurePolicy::FailFast if done >= threshold => Some("satisfied"),
+        v1::WaveFailurePolicy::FailFast => all_terminal.then_some("unsatisfied"),
+        _ if !all_terminal => None,
+        v1::WaveFailurePolicy::RequireExcuse if unexcused > 0 => Some("excuse_required"),
+        _ if done >= threshold => Some("satisfied"),
+        _ => Some("unsatisfied"),
+    }
+}
+
+/// Members with their latest transcript item as the result; an explicit stop counts as an excuse.
+fn wave_members(tx: &Tx, wave_id: &str) -> Vec<MemberResult> {
+    let mut members = Vec::new();
+    let mut by_thread = std::collections::HashMap::new();
+    for (id, agent) in tx.rows::<v1::Agent>() {
+        if agent.wave_id.as_deref() != Some(wave_id) {
+            continue;
+        }
+        let excused = agent_state(agent) == Some(AgentState::Stopped)
+            && tx
+                .internal_ref()
+                .agents
+                .get(id)
+                .is_some_and(|meta| meta.explicit_stop);
+        by_thread.insert(agent.thread_id.as_str(), members.len());
+        members.push(MemberResult {
+            agent_id: id.clone(),
+            state: agent_state(agent),
+            excused,
+            result_ref: None,
+        });
+    }
+    let mut latest = vec![0u64; members.len()];
+    for item in tx.rows::<v1::TranscriptItem>().values() {
+        if let Some(&index) = by_thread.get(item.thread_id.as_str())
+            && item.ordinal >= latest[index]
+        {
+            latest[index] = item.ordinal;
+            members[index].result_ref = item.r#ref.clone();
+        }
+    }
+    members
+}
+
+fn write_child_results(
+    tx: &mut Tx,
+    wave: &v1::Wave,
+    outcome: &str,
+    members: &[MemberResult],
+) -> v1::Ref {
+    let wave_id = ref_id(&wave.r#ref);
+    let body = serde_json::json!({
+        "wave_id": wave_id,
+        "generation": wave.generation,
+        "outcome": outcome,
+        "members": members.iter().map(|m| serde_json::json!({
+            "agent_id": m.agent_id,
+            "state": m.state.map(|s| s.as_str_name()),
+            "result_ref": m.result_ref.as_ref().map(|r| r.id.clone()),
+        })).collect::<Vec<_>>(),
+    });
+    let bytes = body.to_string().into_bytes();
+    let artifact_id = format!("wave-results-{wave_id}-{}", wave.generation);
+    let artifact_ref = tx.make_ref("artifacts", &artifact_id, 1);
+    tx.put(v1::Artifact {
+        r#ref: Some(artifact_ref.clone()),
+        source_revision: format!("wave:{wave_id}:{}", wave.generation),
+        digest: sha256_prefixed(&bytes),
+        media_type: "application/json".to_owned(),
+        size_bytes: bytes.len() as u64,
+        author_id: wave.parent_id.clone(),
+    });
+    for (ordinal, slice) in bytes.chunks(RESULTS_CHUNK_BYTES).enumerate() {
+        tx.put(v1::Chunk {
+            r#ref: Some(tx.make_ref("chunks", &format!("{artifact_id}/{ordinal}"), 1)),
+            ordinal: ordinal as u64,
+            data: slice.to_vec(),
+            digest: sha256_prefixed(slice),
+        });
+    }
+    artifact_ref
+}
+
+fn sha256_prefixed(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
+}
+
+/// A Stopped, Done or Failed parent, or one in a paused mission, parks the wake until resume.
+fn wake_deliverable(tx: &Tx, agent_id: &str) -> bool {
+    let Some(agent) = tx.get::<v1::Agent>(agent_id) else {
+        return false;
+    };
+    if is_terminal(agent_state(agent)) {
+        return false;
+    }
+    let mission_id = super::mission_of_agent(tx.state(), agent_id).unwrap_or_default();
+    tx.get::<v1::Mission>(&mission_id)
+        .is_none_or(|mission| pause_phase(mission) == v1::PausePhase::Live)
+}
+
+fn deliver_wake(
+    tx: &mut Tx,
+    parent: &str,
+    wave_id: &str,
+    record: &WakeRecord,
+) -> Result<(), Rejection> {
+    let results = tx.make_ref("artifacts", &record.child_results_ref, 1);
+    let text = format!(
+        "Wave {wave_id} finished (generation {}). Child results: artifact {}.",
+        record.generation, record.child_results_ref
+    );
+    enqueue_system_wake(
+        tx,
+        parent,
+        &format!("wave_wake:{wave_id}:{}", record.generation),
+        text,
+        Some(results),
+    )
+}
+
+/// Starts a system-authored turn on `agent_id` through the Send outbox; `intent_key` dedups the wake.
+pub(crate) fn enqueue_system_wake(
+    tx: &mut Tx,
+    agent_id: &str,
+    intent_key: &str,
+    text: String,
+    attachment: Option<v1::Ref>,
+) -> Result<(), Rejection> {
+    let agent = tx
+        .get::<v1::Agent>(agent_id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let ordinal = tx
+        .rows::<v1::TranscriptItem>()
+        .values()
+        .filter(|item| item.thread_id == agent.thread_id)
+        .map(|item| item.ordinal)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let turn_id = format!("turn-{agent_id}-{ordinal}");
+    let id = tx.next_id("transcript");
+    let item = v1::TranscriptItem {
+        r#ref: Some(tx.make_ref("transcript", &id, 1)),
+        thread_id: agent.thread_id.clone(),
+        turn_id: turn_id.clone(),
+        ordinal,
+        occurred_at: Some(ts(tx.now)),
+        body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+            author_id: "system".to_owned(),
+            text: text.clone(),
+            continuation_ref: attachment,
+            author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerSystem as i32),
+            author_label: Some("System".to_owned()),
+        })),
+        ..Default::default()
+    };
+    let result = item.r#ref.clone();
+    tx.put(item);
+    let turn_generation = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .map_or(1, |meta| meta.turn_generation + 1);
+    let payload = AgentOutboxPayload::Send {
+        agent_id: agent_id.to_owned(),
+        thread_id: agent.thread_id,
+        turn_id,
+        turn_generation,
+        payload_text: text,
+        command_id: intent_key.to_owned(),
+        actor: String::new(),
+        device_id: String::new(),
+        target_bytes: Vec::new(),
+        result_ref_bytes: result
+            .as_ref()
+            .map(Message::encode_to_vec)
+            .unwrap_or_default(),
+        revision: turn_generation,
+    };
+    let bytes = encode_intent(tx, agent_id, &payload)?;
+    tx.enqueue(intent_key, OUTBOX_KIND_SEND, ("agents", agent_id), bytes);
     Ok(())
 }
