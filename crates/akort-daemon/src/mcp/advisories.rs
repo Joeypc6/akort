@@ -84,6 +84,8 @@ pub struct UsageSample {
     pub context_tokens: u64,
     pub cumulative_input_tokens: u64,
     pub elapsed: Duration,
+    /// `session_handles.session_gen` of the session that produced the sample; `None` never arms a rotation.
+    pub session_gen: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +252,7 @@ impl AdvisoryTracker {
             .collect()
         };
         if let Some(sink) = self.context_sink.get() {
-            sink.observe(agent_id, role, sample.context_tokens);
+            sink.observe(agent_id, role, sample.context_tokens, sample.session_gen);
         }
         triggers
     }
@@ -545,14 +547,22 @@ mod tests {
         }
     }
 
+    type Observed = (String, CanonicalRole, u64, Option<u64>);
+
     #[derive(Default)]
-    struct RecordingContextSink(Mutex<Vec<(String, CanonicalRole, u64)>>);
+    struct RecordingContextSink(Mutex<Vec<Observed>>);
 
     impl ContextSink for RecordingContextSink {
-        fn observe(&self, agent_id: &str, role: CanonicalRole, context_tokens: u64) {
+        fn observe(
+            &self,
+            agent_id: &str,
+            role: CanonicalRole,
+            context_tokens: u64,
+            session_gen: Option<u64>,
+        ) {
             self.0
                 .lock()
-                .push((agent_id.to_owned(), role, context_tokens));
+                .push((agent_id.to_owned(), role, context_tokens, session_gen));
         }
     }
 
@@ -568,9 +578,20 @@ mod tests {
         tracker.set_context_sink(sink.clone());
         tracker.set_context_sink(Arc::new(RecordingContextSink::default()));
         tracker.record_usage("lead", CanonicalRole::Lead, sample(250_000));
+        tracker.record_usage(
+            "lead",
+            CanonicalRole::Lead,
+            UsageSample {
+                session_gen: Some(4),
+                ..sample(260_000)
+            },
+        );
         assert_eq!(
             *sink.0.lock(),
-            [("lead".to_owned(), CanonicalRole::Lead, 250_000)]
+            [
+                ("lead".to_owned(), CanonicalRole::Lead, 250_000, None),
+                ("lead".to_owned(), CanonicalRole::Lead, 260_000, Some(4))
+            ]
         );
     }
 
@@ -645,6 +666,7 @@ mod tests {
             context_tokens: 10_000,
             cumulative_input_tokens: RESEARCH_CHECKIN_INPUT_TOKENS - 1,
             elapsed: RESEARCH_CHECKIN_ELAPSED - Duration::from_secs(1),
+            session_gen: None,
         };
         assert!(
             tracker

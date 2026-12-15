@@ -26,7 +26,14 @@ use akort_proto::v1::IssueCode;
 
 /// Receives each usage sample's context size from `AdvisoryTracker::record_usage`.
 pub trait ContextSink: Send + Sync {
-    fn observe(&self, agent_id: &str, role: CanonicalRole, context_tokens: u64);
+    /// `session_gen` identifies the producing session; only a sample from the live session may arm a rotation.
+    fn observe(
+        &self,
+        agent_id: &str,
+        role: CanonicalRole,
+        context_tokens: u64,
+        session_gen: Option<u64>,
+    );
 }
 
 /// The existing lead direct-work telemetry seam; `RotationSink` writes `lead_direct_work_counters`.
@@ -130,13 +137,18 @@ fn upcoming_gen(intent: Option<&RotationIntent>, live_pending: bool) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sample {
+    tokens: u64,
+    session_gen: Option<u64>,
+    seq: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Observation {
-    /// Newest sample as `(context_tokens, seq)`; a lower seq never replaces it.
-    latest: Option<(u64, u64)>,
-    written: Option<u64>,
-    /// Set by the writer while the agent sits at or above its cap: every sample is re-evaluated there.
-    reevaluate: bool,
+    /// Newest sample; a lower seq never replaces it.
+    latest: Option<Sample>,
+    written: Option<(u64, Option<u64>)>,
     in_flight: bool,
     dirty: bool,
 }
@@ -166,25 +178,26 @@ impl RotationSink {
 
 impl SinkInner {
     /// In-memory gate, never touching the projection; true when the caller must start the agent's single drain.
-    fn admit(&self, agent_id: &str, tokens: u64, seq: u64) -> bool {
+    /// A session change, an 8k token move or a threshold-band crossing makes a sample due.
+    fn admit(&self, agent_id: &str, sample: Sample) -> bool {
         let mut observed = self.observed.lock();
         let obs = observed.entry(agent_id.to_owned()).or_default();
-        if obs.latest.is_some_and(|(_, newest)| newest > seq) {
+        if obs.latest.is_some_and(|newest| newest.seq > sample.seq) {
             return false;
         }
-        obs.latest = Some((tokens, seq));
+        obs.latest = Some(sample);
         let due = match obs.written {
             None => true,
-            Some(written) => {
-                obs.reevaluate
-                    || written.abs_diff(tokens) >= PERSIST_COALESCE_TOKENS
-                    || band(written) != band(tokens)
+            Some((tokens, session_gen)) => {
+                session_gen != sample.session_gen
+                    || tokens.abs_diff(sample.tokens) >= PERSIST_COALESCE_TOKENS
+                    || band(tokens) != band(sample.tokens)
             }
         };
         if !due {
             return false;
         }
-        obs.written = Some(tokens);
+        obs.written = Some((sample.tokens, sample.session_gen));
         if obs.in_flight {
             obs.dirty = true;
             return false;
@@ -197,11 +210,11 @@ impl SinkInner {
     async fn drain(self: Arc<Self>, mut slot: DrainSlot) {
         let agent_id = slot.agent_id.clone();
         let mut next = self.take_latest(&agent_id);
-        while let Some(tokens) = next {
+        while let Some(sample) = next {
             let agent = agent_id.clone();
             let result = self
                 .daemon
-                .host(move |tx| observe_in_tx(tx, &agent, tokens))
+                .host(move |tx| observe_in_tx(tx, &agent, sample.tokens, sample.session_gen))
                 .await
                 .and_then(|r| r.map_err(issue_status));
             if let Err(status) = &result {
@@ -211,9 +224,8 @@ impl SinkInner {
             let Some(obs) = observed.get_mut(&agent_id) else {
                 return;
             };
-            match result {
-                Ok(outcome) => obs.reevaluate = outcome.reevaluate,
-                Err(_) => obs.written = None,
+            if result.is_err() {
+                obs.written = None;
             }
             // Released under the same lock as the dirty check, so no admitted sample is orphaned.
             if !obs.dirty {
@@ -222,15 +234,15 @@ impl SinkInner {
                 return;
             }
             obs.dirty = false;
-            next = obs.latest.map(|(tokens, _)| tokens);
+            next = obs.latest;
         }
     }
 
-    fn take_latest(&self, agent_id: &str) -> Option<u64> {
+    fn take_latest(&self, agent_id: &str) -> Option<Sample> {
         let mut observed = self.observed.lock();
         let obs = observed.get_mut(agent_id)?;
         obs.dirty = false;
-        obs.latest.map(|(tokens, _)| tokens)
+        obs.latest
     }
 
     async fn record_direct_work(
@@ -286,9 +298,19 @@ fn spawn_write<T>(
 }
 
 impl ContextSink for RotationSink {
-    fn observe(&self, agent_id: &str, _role: CanonicalRole, context_tokens: u64) {
-        let seq = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        if !self.inner.admit(agent_id, context_tokens, seq) {
+    fn observe(
+        &self,
+        agent_id: &str,
+        _role: CanonicalRole,
+        context_tokens: u64,
+        session_gen: Option<u64>,
+    ) {
+        let sample = Sample {
+            tokens: context_tokens,
+            session_gen,
+            seq: self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1,
+        };
+        if !self.inner.admit(agent_id, sample) {
             return;
         }
         let slot = DrainSlot {
@@ -319,18 +341,21 @@ impl DirectWorkSink for RotationSink {
 pub struct ObserveOutcome {
     pub advised_gen: Option<u64>,
     pub recorded: Option<RotationIntent>,
-    /// The agent is a rotating role at or above its cap, so the sink re-evaluates every further sample.
-    pub reevaluate: bool,
 }
 
-/// Stores `last_context_tokens` and, for leads and sub-coordinators, evaluates the rotation thresholds.
-/// Role, fences and state are read here under the writer, never at sampling time.
-// Context only grows within a session, so a sample from turn N still signals during turn N+1; intents fence on the
-// turn current at record time (re-checked by apply), and an old session's late samples are held off by the Applied guard.
+/// The `session_gen` of the agent's live (non-closed) session row; `None` without exactly one.
+pub fn live_session_gen(tx: &Tx, agent_id: &str) -> Option<u64> {
+    let handle = crate::harness::session_store::live_session(tx, agent_id).ok()??;
+    u64::try_from(handle.session_gen).ok()
+}
+
+/// Stores `last_context_tokens`; for leads and sub-coordinators, evaluates the thresholds only for a sample
+/// from the agent's live session, so a queued sample of a replaced session can never arm a rotation.
 pub fn observe_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     tokens: u64,
+    session_gen: Option<u64>,
 ) -> Result<ObserveOutcome, Rejection> {
     let Some(meta) = tx.internal_ref().agents.get(agent_id).cloned() else {
         return Ok(ObserveOutcome::default());
@@ -347,15 +372,27 @@ pub fn observe_in_tx(
     if !role.is_some_and(rotates) {
         return Ok(outcome);
     }
-    let cap = hard_cap(tx.state(), agent_id);
-    outcome.reevaluate = tokens >= cap;
-    if awaiting_post_rotation_turn(&meta) || rotation_blocked(tx.state(), agent_id, &meta) {
+    if rotation_blocked(tx.state(), agent_id, &meta) {
         return Ok(outcome);
     }
-    let live_pending = meta
+    let Some(session_gen) =
+        session_gen.filter(|live| live_session_gen(tx, agent_id) == Some(*live))
+    else {
+        return Ok(outcome);
+    };
+    if meta
         .rotation
         .as_ref()
-        .is_some_and(|r| r.state == RotationState::Pending && fences_hold(tx.state(), agent_id, r));
+        .is_some_and(|r| r.state == RotationState::Applied && r.target_session_gen > session_gen)
+    {
+        return Ok(outcome);
+    }
+    let cap = hard_cap(tx.state(), agent_id);
+    let live_pending = meta.rotation.as_ref().is_some_and(|r| {
+        r.state == RotationState::Pending
+            && r.target_session_gen == session_gen + 1
+            && fences_hold(tx.state(), agent_id, r)
+    });
     if tokens >= ROTATION_ADVISORY_TOKENS {
         let rotation_gen = upcoming_gen(meta.rotation.as_ref(), live_pending);
         if write_rotation_advisory(tx, agent_id, rotation_gen, tokens, cap) {
@@ -363,16 +400,9 @@ pub fn observe_in_tx(
         }
     }
     if tokens >= cap && !live_pending {
-        outcome.recorded = Some(record_rotation_intent(tx, agent_id, tokens)?);
+        outcome.recorded = Some(record_rotation_intent(tx, agent_id, tokens, session_gen)?);
     }
     Ok(outcome)
-}
-
-/// Samples carry no generation, so after a rotation only a turn past the restart turn proves a fresh session.
-fn awaiting_post_rotation_turn(meta: &AgentMeta) -> bool {
-    meta.rotation.as_ref().is_some_and(|r| {
-        r.state == RotationState::Applied && meta.turn_generation <= r.turn_generation
-    })
 }
 
 /// Writes the one-shot normal-stream advisory for `rotation_gen` into the agent's own thread.
@@ -427,11 +457,13 @@ fn next_ordinal(tx: &Tx, thread_id: &str) -> u64 {
         + 1
 }
 
-/// Records a Pending intent fenced on the current turn and pin generations, with its seed stored durably.
+/// Records a Pending intent for live session `session_gen`, fenced on the current turn and pin generations,
+/// with its seed stored durably under the session it seeds (`session_gen + 1`).
 pub fn record_rotation_intent(
     tx: &mut Tx,
     agent_id: &str,
     observed_tokens: u64,
+    session_gen: u64,
 ) -> Result<RotationIntent, Rejection> {
     let meta = tx
         .internal_ref()
@@ -444,19 +476,10 @@ pub fn record_rotation_intent(
     }
     let previous = meta.rotation.as_ref();
     let rotation_gen = previous.map_or(0, |r| r.rotation_gen) + 1;
-    let max_session_gen: u64 = tx
-        .sql
-        .query_row(
-            "SELECT COALESCE(MAX(session_gen), 0) FROM session_handles WHERE agent_id = ?1",
-            params![agent_id],
-            |row| row.get::<_, i64>(0),
-        )
-        .map_err(sql_failed)?
-        .try_into()
-        .unwrap_or(0);
-    // A prior intent whose session never started must not share (and overwrite) its seed record.
-    let target_session_gen =
-        (max_session_gen + 1).max(previous.map_or(0, |r| r.target_session_gen + 1));
+    if live_session_gen(tx, agent_id) != Some(session_gen) {
+        return Err(issue(IssueCode::StaleTurn));
+    }
+    let target_session_gen = session_gen + 1;
     let seed = render_seed(tx, &meta.mission_id, agent_id, rotation_gen)?;
     let record_id = seed_record_id(agent_id, target_session_gen);
     tx.put(v1::Artifact {
@@ -597,7 +620,10 @@ pub fn apply_rotation_in_tx(
     if rotation_blocked(tx.state(), agent_id, &meta) {
         return Err(issue(IssueCode::GateBlocked));
     }
-    if !fences_hold(tx.state(), agent_id, &intent) {
+    let recorded_against = intent.target_session_gen.checked_sub(1);
+    if !fences_hold(tx.state(), agent_id, &intent)
+        || live_session_gen(tx, agent_id) != recorded_against
+    {
         return Err(issue(IssueCode::StaleTurn));
     }
     if !meta.turn_settled {
@@ -636,12 +662,13 @@ pub fn apply_rotation_in_tx(
             label: format!("{SEED_LABEL_PREFIX}{rotation_gen}"),
         })),
     });
-    if let Some(meta) = tx.internal().agents.get_mut(agent_id)
-        && let Some(rotation) = meta.rotation.as_mut()
+    if let Some(rotation) = tx
+        .internal()
+        .agents
+        .get_mut(agent_id)
+        .and_then(|meta| meta.rotation.as_mut())
     {
         rotation.state = RotationState::Applied;
-        // Once Applied the fence is spent; it now records the restart turn for the stale-sample guard.
-        rotation.turn_generation = meta.turn_generation;
     }
     Ok(true)
 }
@@ -757,6 +784,7 @@ mod tests {
                         model_key: "opus".into(),
                         ..Default::default()
                     }),
+                    account_key: "acct".into(),
                     generation: 3,
                     ..Default::default()
                 });
@@ -815,20 +843,47 @@ mod tests {
         }
     }
 
+    const LIVE_SESSION: u64 = 2;
+
     async fn observe_agent(
         daemon: &AkortDaemon,
         agent: &'static str,
         tokens: u64,
+        session_gen: Option<u64>,
     ) -> ObserveOutcome {
         daemon
-            .host(move |tx| observe_in_tx(tx, agent, tokens))
+            .host(move |tx| observe_in_tx(tx, agent, tokens, session_gen))
             .await
             .unwrap()
             .unwrap()
     }
 
     async fn observe(daemon: &AkortDaemon, tokens: u64) -> ObserveOutcome {
-        observe_agent(daemon, LEAD, tokens).await
+        observe_agent(daemon, LEAD, tokens, Some(LIVE_SESSION)).await
+    }
+
+    async fn set_live_session(daemon: &AkortDaemon, session_gen: u64) {
+        daemon
+            .host(move |tx| {
+                tx.sql
+                    .execute(
+                        "UPDATE session_handles SET session_gen = ?2 WHERE agent_id = ?1",
+                        params![LEAD, session_gen as i64],
+                    )
+                    .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    fn sample(tokens: u64, session_gen: Option<u64>, seq: u64) -> Sample {
+        Sample {
+            tokens,
+            session_gen,
+            seq,
+        }
     }
 
     fn quiet(outcome: &ObserveOutcome) -> bool {
@@ -906,14 +961,14 @@ mod tests {
     }
 
     #[test]
-    fn coalesces_to_one_write_per_8k_except_threshold_bands_and_reevaluation() {
+    fn coalesces_to_one_write_per_8k_except_threshold_bands_and_session_changes() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (_dir, daemon) = rt.block_on(setup("ship"));
         let sink = RotationSink::new(daemon.clone());
         let mut seq = 0;
-        let mut admit = |tokens| {
+        let mut admit = |tokens, session_gen| {
             seq += 1;
-            let due = sink.inner.admit(LEAD, tokens, seq);
+            let due = sink.inner.admit(LEAD, sample(tokens, session_gen, seq));
             release(&sink, LEAD);
             due
         };
@@ -933,13 +988,17 @@ mod tests {
             (227_999, false),
         ];
         for (tokens, due) in steps {
-            assert_eq!(admit(tokens), due, "sample {tokens}");
+            assert_eq!(admit(tokens, Some(2)), due, "sample {tokens}");
         }
-        sink.inner.observed.lock().get_mut(LEAD).unwrap().reevaluate = true;
         assert!(
-            admit(228_000),
-            "at the cap every sample is re-evaluated under the writer"
+            !admit(222_000, Some(2)),
+            "no writer tx per sample above the cap"
         );
+        assert!(
+            admit(222_100, Some(3)),
+            "a session change is always evaluated"
+        );
+        assert!(admit(222_200, None), "so is losing the session identity");
         daemon.shutdown();
     }
 
@@ -948,16 +1007,22 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (_dir, daemon) = rt.block_on(setup("ship"));
         let sink = RotationSink::new(daemon.clone());
-        assert!(sink.inner.admit(LEAD, 196_000, 2));
+        assert!(sink.inner.admit(LEAD, sample(196_000, Some(3), 2)));
         assert!(
-            !sink.inner.admit(LEAD, 120_000, 1),
+            !sink.inner.admit(LEAD, sample(120_000, Some(2), 1)),
             "older callback resumes late"
         );
-        assert_eq!(observation(&sink, LEAD).latest, Some((196_000, 2)));
-        assert!(!sink.inner.admit(LEAD, 205_000, 3), "one drain in flight");
+        assert_eq!(
+            observation(&sink, LEAD).latest,
+            Some(sample(196_000, Some(3), 2))
+        );
+        assert!(
+            !sink.inner.admit(LEAD, sample(205_000, Some(3), 3)),
+            "one drain in flight"
+        );
         let obs = observation(&sink, LEAD);
         assert!(obs.in_flight && obs.dirty);
-        assert_eq!(obs.latest, Some((205_000, 3)));
+        assert_eq!(obs.latest, Some(sample(205_000, Some(3), 3)));
         daemon.shutdown();
     }
 
@@ -965,25 +1030,17 @@ mod tests {
     async fn drain_evaluates_the_newest_sample_under_the_writer() {
         let (_dir, daemon) = setup("ship").await;
         let sink = RotationSink::new(daemon.clone());
-        assert!(sink.inner.admit(LEAD, 120_000, 1));
-        assert!(!sink.inner.admit(LEAD, 140_000, 2));
+        assert!(sink.inner.admit(LEAD, sample(120_000, Some(2), 1)));
+        assert!(!sink.inner.admit(LEAD, sample(140_000, Some(2), 2)));
         drain(&sink, LEAD).await;
         assert_eq!(meta(&daemon).last_context_tokens, 140_000);
         let obs = observation(&sink, LEAD);
-        assert!(!obs.in_flight && !obs.dirty && !obs.reevaluate);
+        assert!(!obs.in_flight && !obs.dirty);
 
-        assert!(sink.inner.admit(LEAD, 195_000, 3));
-        drain(&sink, LEAD).await;
-        assert_eq!(meta(&daemon).rotation.unwrap().rotation_gen, 1);
-        assert!(observation(&sink, LEAD).reevaluate);
-        edit_meta(&daemon, |m| m.turn_generation += 1).await;
-        assert!(
-            sink.inner.admit(LEAD, 195_500, 4),
-            "a 500-token move at the cap is still evaluated, so the stale intent is replaced"
-        );
+        assert!(sink.inner.admit(LEAD, sample(195_000, Some(2), 3)));
         drain(&sink, LEAD).await;
         let intent = meta(&daemon).rotation.unwrap();
-        assert_eq!((intent.rotation_gen, intent.turn_generation), (2, 2));
+        assert_eq!((intent.rotation_gen, intent.target_session_gen), (1, 3));
         daemon.shutdown();
     }
 
@@ -992,7 +1049,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (_dir, daemon) = rt.block_on(setup("ship"));
         let sink = RotationSink::new(daemon.clone());
-        sink.observe(LEAD, CanonicalRole::Lead, 100_000);
+        sink.observe(LEAD, CanonicalRole::Lead, 100_000, Some(2));
         assert!(observation(&sink, LEAD).latest.is_some());
         assert!(
             !observation(&sink, LEAD).in_flight,
@@ -1000,11 +1057,85 @@ mod tests {
         );
         assert_eq!(observation(&sink, LEAD).written, None);
         assert!(
-            sink.inner.admit(LEAD, 100_500, 99),
+            sink.inner.admit(LEAD, sample(100_500, Some(2), 99)),
             "the next sample is due again"
         );
         drop(slot(&sink, LEAD));
         assert!(!observation(&sink, LEAD).in_flight);
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_queued_sample_from_before_a_fresh_restart_never_arms_the_fresh_session() {
+        let (_dir, daemon) = setup("ship").await;
+        daemon
+            .host(|tx| {
+                restart_in_tx(tx, LEAD.into(), v1::ContextPolicy::Fresh, None, None).map(|_| ())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        set_live_session(&daemon, 3).await;
+        let late = observe_agent(&daemon, LEAD, 195_000, Some(2)).await;
+        assert!(quiet(&late), "old session's queued 195k sample");
+        assert_eq!(
+            meta(&daemon).last_context_tokens,
+            195_000,
+            "tokens still persist"
+        );
+        assert_eq!(meta(&daemon).rotation, None);
+
+        let fresh = observe_agent(&daemon, LEAD, 190_000, Some(3)).await;
+        assert_eq!(
+            fresh.recorded.unwrap().target_session_gen,
+            4,
+            "the live session arms at 190k"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn an_intent_recorded_before_the_session_moved_is_never_applied_to_the_new_one() {
+        let (_dir, daemon) = setup("ship").await;
+        observe(&daemon, 195_000).await.recorded.unwrap();
+        edit_meta(&daemon, |m| m.turn_settled = true).await;
+        set_live_session(&daemon, 3).await;
+        let before = markers(&daemon);
+        assert_eq!(apply(&daemon, 1).await, Err(Some(IssueCode::StaleTurn)));
+        assert_eq!(markers(&daemon), before, "the new session is not restarted");
+        assert_eq!(
+            meta(&daemon).rotation.unwrap().state,
+            RotationState::Pending
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_sample_without_session_identity_persists_tokens_only() {
+        let (_dir, daemon) = setup("ship").await;
+        let outcome = observe_agent(&daemon, LEAD, 230_000, None).await;
+        assert!(quiet(&outcome));
+        assert_eq!(meta(&daemon).last_context_tokens, 230_000);
+        assert_eq!(meta(&daemon).rotation, None);
+        assert_eq!(advisories(&daemon), 0);
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn the_replaced_session_cannot_arm_again_after_an_applied_rotation() {
+        let (_dir, daemon) = setup("ship").await;
+        observe(&daemon, 195_000).await.recorded.unwrap();
+        edit_meta(&daemon, |m| m.turn_settled = true).await;
+        daemon.apply_rotation(LEAD, 1).await.unwrap();
+        assert!(
+            quiet(&observe(&daemon, 200_000).await),
+            "session 2 was rotated away even though its row has not moved yet"
+        );
+        assert_eq!(meta(&daemon).rotation.unwrap().rotation_gen, 1);
+        set_live_session(&daemon, 3).await;
+        let next = observe_agent(&daemon, LEAD, 191_000, Some(3)).await;
+        assert_eq!(next.advised_gen, Some(2));
+        assert_eq!(next.recorded.unwrap().rotation_gen, 2);
         daemon.shutdown();
     }
 
@@ -1042,7 +1173,7 @@ mod tests {
             let handle = rt.handle().clone();
             std::thread::spawn(move || {
                 let _enter = handle.enter();
-                sink.observe(LEAD, CanonicalRole::Lead, 195_000);
+                sink.observe(LEAD, CanonicalRole::Lead, 195_000, Some(2));
                 done_tx.send(()).unwrap();
             })
         };
@@ -1130,7 +1261,7 @@ mod tests {
         assert_eq!(meta(&daemon).rotation, Some(intent));
         let at_cap = observe(&daemon, 220_000).await;
         assert!(
-            quiet(&at_cap) && at_cap.reevaluate,
+            quiet(&at_cap),
             "a live pending intent is not re-recorded and the advisory stays one-shot"
         );
         assert_eq!(advisories(&daemon), 1);
@@ -1141,7 +1272,7 @@ mod tests {
     async fn non_rotating_roles_only_store_tokens() {
         let (_dir, daemon) = setup("ship").await;
         assert_eq!(
-            observe_agent(&daemon, CHILD, 250_000).await,
+            observe_agent(&daemon, CHILD, 250_000, None).await,
             ObserveOutcome::default(),
             "the role comes from the agent row under the writer"
         );
@@ -1237,8 +1368,8 @@ mod tests {
             (2, 2)
         );
         assert_eq!(
-            superseded.target_session_gen, 4,
-            "never reuses the stale intent's seed record"
+            superseded.target_session_gen, 3,
+            "same live session; the never-applied seed record is replaced"
         );
         assert_eq!(
             apply(&daemon, 1).await,
@@ -1332,40 +1463,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_samples_after_apply_wait_for_the_next_turn() {
-        let (_dir, daemon) = setup("ship").await;
-        observe(&daemon, 170_000).await;
-        observe(&daemon, 191_000).await.recorded.unwrap();
-        edit_meta(&daemon, |m| m.turn_settled = true).await;
-        daemon.apply_rotation(LEAD, 1).await.unwrap();
-
-        let late = observe(&daemon, 200_000).await;
-        assert!(quiet(&late), "replaced session's late sample");
-        assert_eq!(
-            meta(&daemon).last_context_tokens,
-            200_000,
-            "tokens still persist"
-        );
-        assert_eq!(
-            meta(&daemon).rotation.unwrap().state,
-            RotationState::Applied
-        );
-        assert_eq!(advisories(&daemon), 1);
-
-        edit_meta(&daemon, |m| m.turn_generation += 1).await;
-        let fresh = observe(&daemon, 195_000).await;
-        assert_eq!(
-            fresh.advised_gen,
-            Some(2),
-            "the advisory re-arms for the next rotation_gen"
-        );
-        let intent = fresh.recorded.unwrap();
-        assert_eq!((intent.rotation_gen, intent.turn_generation), (2, 3));
-        assert_eq!(advisories(&daemon), 2);
-        daemon.shutdown();
-    }
-
-    #[tokio::test]
     async fn stopped_or_recovery_paused_agents_neither_record_nor_apply() {
         let (_dir, daemon) = setup("ship").await;
         observe(&daemon, 195_000).await.recorded.unwrap();
@@ -1445,8 +1542,8 @@ mod tests {
             .await
             .unwrap();
 
-        edit_meta(&daemon, |m| m.turn_generation += 1).await;
-        let next = observe(&daemon, 170_000).await;
+        set_live_session(&daemon, 3).await;
+        let next = observe_agent(&daemon, LEAD, 170_000, Some(3)).await;
         assert_eq!(next.advised_gen, Some(2));
         let later = builder.build(&daemon, LEAD, None).await.unwrap();
         assert!(
@@ -1518,6 +1615,29 @@ mod tests {
         observe(&daemon, 195_000).await.recorded.unwrap();
         edit_meta(&daemon, |m| m.turn_settled = true).await;
         daemon.apply_rotation(LEAD, 1).await.unwrap();
+        daemon
+            .host(|tx| {
+                for i in 0..6u64 {
+                    let id = format!("handoff-after-seed-{i}");
+                    let ordinal = next_ordinal(tx, THREAD);
+                    tx.put(v1::TranscriptItem {
+                        r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                        thread_id: THREAD.into(),
+                        ordinal,
+                        body: Some(v1::transcript_item::Body::Handoff(v1::HandoffNotice {
+                            pin_generation: 100 + i,
+                            from_account_key: "account-before-the-handoff".into(),
+                            to_account_key: "account-after-the-handoff".into(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    });
+                }
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
         let built = DeltaPreambleBuilder::new()
             .build(&daemon, LEAD, None)
             .await
@@ -1538,7 +1658,10 @@ mod tests {
             text.contains(&inline),
             "near-budget seed rendered whole: {text}"
         );
-        assert_eq!(*deferred_critical_count, 0);
+        assert!(
+            *deferred_critical_count > 0 && text.contains("[OVERFLOW]"),
+            "a real overflow pointer is rendered after the seed: {text}"
+        );
         assert!(built.estimated_tokens() <= MAX_DELTA_PREAMBLE_TOKENS);
         daemon.shutdown();
     }
