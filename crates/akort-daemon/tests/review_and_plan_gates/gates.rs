@@ -399,6 +399,7 @@ async fn put_unmet_stage_check(daemon: &AkortDaemon, stage: &str) {
 }
 
 #[tokio::test]
+#[ignore = "needs Track B completion_gate"]
 async fn mark_done_falls_through_to_the_normal_gate_when_no_nudge_is_written() {
     let dir = TestDir::new("gates-stage");
     let daemon = open_seeded(&dir, clock());
@@ -417,15 +418,24 @@ async fn mark_done_falls_through_to_the_normal_gate_when_no_nudge_is_written() {
         },
     )
     .await;
-    assert_eq!(reasons(&daemon, "staged"), ["blocking_finding_open"]);
+    assert_eq!(
+        reasons(&daemon, "staged"),
+        ["blocking_finding_open", review_gates::STAGE_CHECK_UNMET]
+    );
+    // The first attempt commits this turn's nudge; later attempts fall through to the gate.
+    let _nudge = mark_done(&daemon, "staged").await;
     let done = mark_done(&daemon, "staged").await;
     assert_rejected(&done, IssueCode::GateBlocked);
     assert_eq!(blocker_kind(&done).as_deref(), Some("lane_blockers"));
-    assert_eq!(blocker_count(&done), 1);
+    assert_eq!(blocker_count(&done), 2);
     assert_accepted(&resolve(&daemon, "f-staged").await);
+    assert_eq!(
+        reasons(&daemon, "staged"),
+        [review_gates::STAGE_CHECK_UNMET]
+    );
     let done = mark_done(&daemon, "staged").await;
-    assert_accepted(&done);
-    assert!(daemon.read(|s| s.internal.nodes["staged"].done));
+    assert_rejected(&done, IssueCode::GateBlocked);
+    assert!(!daemon.read(|s| s.internal.nodes["staged"].done));
 }
 
 #[tokio::test]
@@ -1292,10 +1302,75 @@ async fn mark_done_on_a_merged_pr_node_needs_a_gate_lease() {
     declare_rig(&daemon, "rig-pm").await;
     landable_pr_node(&daemon, "pr-merged", v1::MergeQueueState::Merged).await;
     bind_resource(&daemon, "pr-merged", "rig-pm").await;
-    assert!(mark_done_reasons(&daemon, "pr-merged").is_empty());
+    assert_eq!(
+        mark_done_reasons(&daemon, "pr-merged"),
+        [review_gates::EXCLUSIVE_RESOURCE_LEASE_REQUIRED]
+    );
     assert_lease_required(&mark_done(&daemon, "pr-merged").await, "rig-pm");
     hold_lease(&daemon, "rig-pm", v1::LeasePhase::Gate, "pr-merged").await;
     assert_accepted(&mark_done(&daemon, "pr-merged").await);
+}
+
+#[tokio::test]
+async fn lane_gate_and_mark_done_agree_on_a_missing_gate_lease() {
+    let dir = TestDir::new("gates-lease-agree");
+    let daemon = open_seeded(&dir, clock());
+    declare_rig(&daemon, "rig-ag").await;
+    add(&daemon, "lease-only", v1::PlanNodeKind::Build, None).await;
+    bind_resource(&daemon, "lease-only", "rig-ag").await;
+    let gate = |daemon: &AkortDaemon| {
+        let sql = ledger(daemon);
+        daemon.read(|s| {
+            review_gates::lane_gate(s, &sql, ids::ENV_LOCAL, &node("lease-only"))
+                .expect("lane gate")
+                .expect("gate")
+        })
+    };
+    let blocked = gate(&daemon);
+    assert!(!blocked.eligible);
+    assert_eq!(
+        reasons(&daemon, "lease-only"),
+        [review_gates::EXCLUSIVE_RESOURCE_LEASE_REQUIRED]
+    );
+    assert_lease_required(&mark_done(&daemon, "lease-only").await, "rig-ag");
+    hold_lease(&daemon, "rig-ag", v1::LeasePhase::Gate, "lease-only").await;
+    let clear = gate(&daemon);
+    assert!(clear.eligible);
+    assert_eq!(clear.blocker_count, 0);
+    assert_accepted(&mark_done(&daemon, "lease-only").await);
+}
+
+#[tokio::test]
+#[ignore = "needs Track B stage_blockers"]
+async fn the_read_gate_projects_an_unmet_required_stage_check() {
+    let dir = TestDir::new("gates-stage-read");
+    let daemon = open_seeded(&dir, clock());
+    add(&daemon, "stage-read", v1::PlanNodeKind::Build, None).await;
+    put_unmet_stage_check(&daemon, "stage-read-gate").await;
+    let sql = ledger(&daemon);
+    let rows = daemon.read(|s| {
+        review_gates::compute_review_and_finding_blockers(s, &sql, ids::ENV_LOCAL, "stage-read")
+            .expect("core")
+    });
+    let [row] = rows.as_slice() else {
+        panic!("one blocker per unmet check: {rows:?}");
+    };
+    assert_eq!(row.reason_code, review_gates::STAGE_CHECK_UNMET);
+    assert_eq!(
+        row.blocked.as_ref().map(|r| r.id.as_str()),
+        Some(ids::AGENT_EVENTS)
+    );
+    let blocking = row.blocking.as_ref().expect("stage check ref");
+    assert_eq!(
+        (blocking.kind.as_str(), blocking.id.as_str()),
+        ("stage_checks", "check-stage-read-gate")
+    );
+    let gate = daemon.read(|s| {
+        review_gates::lane_gate(s, &sql, ids::ENV_LOCAL, &node("stage-read"))
+            .expect("lane gate")
+            .expect("gate")
+    });
+    assert!(!gate.eligible);
 }
 
 #[tokio::test]

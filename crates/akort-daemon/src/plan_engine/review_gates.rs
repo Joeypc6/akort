@@ -18,7 +18,7 @@ use crate::storage::{Accepted, Decision, Tx};
 use crate::telemetry;
 
 pub const UNTRIAGED: &str = "untriaged_follow_up";
-pub const STAGE_CHECK_UNMET: &str = "stage_check_unmet";
+pub use crate::mission::control::STAGE_CHECK_UNMET;
 pub const FIX_NOW_UNRESOLVED: &str = "fix_now_unresolved";
 pub const FIX_NOW_REREVIEW_REQUIRED: &str = "fix_now_rereview_required";
 pub const USE_LAND_LANE: &str = "use_land_lane";
@@ -26,6 +26,7 @@ pub const BLOCKING_FINDING_OPEN: &str = "blocking_finding_open";
 pub const CI_EVIDENCE_MISSING: &str = "ci_evidence_missing";
 pub const WAITING_ON_CROSS_FAMILY_QUOTA: &str = "waiting_on_cross_family_quota";
 pub const REVIEW_ROUND_CAP: &str = "review_round_cap";
+pub const EXCLUSIVE_RESOURCE_LEASE_REQUIRED: &str = "exclusive_resource_lease_required";
 
 fn mission_of_node(state: &DaemonState, node_id: &str) -> String {
     state
@@ -269,7 +270,12 @@ fn check_submit_binding(
     node: &v1::PlanNode,
     request: &v1::ReviewSubmitRequest,
 ) -> Result<Option<ReviewBinding>, Rejection> {
+    // Tx carries no actor kind: authz denies paired devices ReviewSubmit and fences agents on their row,
+    // so a caller without an Agent row here is the authenticated Owner. An agent-device caller fails closed.
     if tx.get::<v1::Agent>(tx.actor).is_none() {
+        if tx.device == crate::authz::agent_device_id(tx.actor) {
+            return Err(issue(IssueCode::PermissionDenied));
+        }
         return Ok(None);
     }
     let binding = tx
@@ -668,6 +674,20 @@ pub fn compute_review_and_finding_blockers(
     }
     out.extend(contracts::required_outputs_blockers(state, env, node_id));
     out.extend(scope::completion_gate(state, sql, env, node_id)?);
+    if let Some(node) = state.get::<v1::PlanNode>(node_id) {
+        out.extend(control::stage_blockers(state, env, &node.owner));
+    }
+    if let Err(rejection) =
+        crate::process::require_phase_lease(state, env, node_id, v1::LeasePhase::Gate)
+        && let Some(resource) = rejection.issue().blockers.clone()
+    {
+        out.push(blocker(
+            env,
+            node_id,
+            resource,
+            EXCLUSIVE_RESOURCE_LEASE_REQUIRED,
+        ));
+    }
     Ok(out)
 }
 
