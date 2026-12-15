@@ -512,26 +512,15 @@ fn parser_heap_is_bounded_on_a_rename_with_a_42_kb_and_55_kb_line() {
 }
 
 #[test]
-fn parser_heap_is_bounded_on_renames_with_42_kb_and_55_kb_paths() {
+fn parser_heap_is_bounded_on_renames_with_42_kb_and_55_kb_destination_paths() {
     let _serial = serial();
-    let mut patch = Vec::new();
-    for (len, fill) in [(42_000usize, 'x'), (55_000, 'y')] {
-        let src = format!("{}.old", "s".repeat(len - 4));
-        let dst = format!("{}.new", fill.to_string().repeat(len - 4));
-        assert_eq!((src.len(), dst.len()), (len, len));
-        write!(
-            patch,
-            "diff --git a/{src} b/{dst}\nsimilarity index 80%\nrename from {src}\nrename to {dst}\nindex 1234567..89abcde 100644\n--- a/{src}\n+++ b/{dst}\n@@ -1 +1 @@\n-old\n+new\n"
-        )
-        .expect("vec write");
-    }
+    let patch = rename_patch(&[(10, 42_000), (10, 55_000)]);
     let max_rule = VerifyConfig::default().max_rule_match_bytes;
     let (scanned, peak) = heap_peak_of(|| scan_patch_stats(patch.as_slice(), max_rule));
     println!(
-        "PERF: parser peak heap (42,000 + 55,000 byte rename paths) = {} KiB (budget {} KiB, scan {})",
+        "PERF: parser peak heap (renames to 42,000 and 55,000 byte paths, 10-byte sources) = {} KiB (budget {} KiB)",
         peak / 1024,
-        PARSER_HEAP_BUDGET / 1024,
-        if scanned.is_ok() { "ok" } else { "rejected" }
+        PARSER_HEAP_BUDGET / 1024
     );
     let (counts, added, sections) = scanned.expect("two valid rename sections scan");
     assert_eq!(
@@ -542,6 +531,43 @@ fn parser_heap_is_bounded_on_renames_with_42_kb_and_55_kb_paths() {
         peak <= PARSER_HEAP_BUDGET,
         "parser peak {peak} B over budget"
     );
+}
+
+#[test]
+fn a_diff_git_header_line_over_64_kib_is_rejected_as_unavailable() {
+    let _serial = serial();
+    let patch = rename_patch(&[(42_000, 42_000), (55_000, 55_000)]);
+    let max_rule = VerifyConfig::default().max_rule_match_bytes;
+    let (scanned, peak) = heap_peak_of(|| scan_patch_stats(patch.as_slice(), max_rule));
+    println!(
+        "PERF: parser peak heap (header cap rejection, 84 KB and 110 KB header lines) = {} KiB (budget {} KiB)",
+        peak / 1024,
+        PARSER_HEAP_BUDGET / 1024
+    );
+    assert_eq!(
+        scanned.expect_err("the 64 KiB header cap is enforced"),
+        v1::VerificationEntryStatus::DiffUnavailable
+    );
+    assert!(
+        peak <= PARSER_HEAP_BUDGET,
+        "parser peak {peak} B over budget"
+    );
+}
+
+/// One valid rename section per `(source length, destination length)`, each with a one-line hunk.
+fn rename_patch(paths: &[(usize, usize)]) -> Vec<u8> {
+    let name = |len: usize, fill: &str, ext: &str| format!("{}{ext}", fill.repeat(len - ext.len()));
+    let mut patch = Vec::new();
+    for (index, (src_len, dst_len)) in paths.iter().enumerate() {
+        let src = name(*src_len, "s", ".old");
+        let dst = name(*dst_len, if index == 0 { "x" } else { "y" }, ".new");
+        write!(
+            patch,
+            "diff --git a/{src} b/{dst}\nsimilarity index 80%\nrename from {src}\nrename to {dst}\nindex 1234567..89abcde 100644\n--- a/{src}\n+++ b/{dst}\n@@ -1 +1 @@\n-old\n+new\n"
+        )
+        .expect("vec write");
+    }
+    patch
 }
 
 // ---------------------------------------------------------------------------
