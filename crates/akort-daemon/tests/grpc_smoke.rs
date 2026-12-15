@@ -3394,6 +3394,154 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
 }
 
 #[tokio::test]
+#[ignore = "needs Track A mission_fenced blockers"]
+async fn uncertain_fenced_intent_is_listed_as_mission_blocker_across_two_restarts() {
+    use akort_daemon::mission::{
+        AgentDispatch, AgentRunner, DispatchAck, DispatchError, ReconcileOutcome,
+    };
+    use std::sync::Arc;
+
+    struct UncertainRunner;
+    impl AgentRunner for UncertainRunner {
+        fn dispatch(
+            &self,
+            _intent: AgentDispatch,
+        ) -> akort_daemon::Io<'_, Result<DispatchAck, DispatchError>> {
+            Box::pin(async { Err(DispatchError::Permanent("must not dispatch".into())) })
+        }
+        fn reconcile(
+            &self,
+            _intent_key: &str,
+        ) -> akort_daemon::Io<'_, Result<ReconcileOutcome, DispatchError>> {
+            Box::pin(async {
+                Ok(ReconcileOutcome::Uncertain(
+                    "provider session outcome unknowable".into(),
+                ))
+            })
+        }
+    }
+
+    async fn mission_fenced_blockers(daemon: &Arc<akort_daemon::AkortDaemon>) -> Vec<v1::Blocker> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+            listener,
+            daemon.clone(),
+            async {
+                let _ = stopped.await;
+            },
+        ));
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        let rows = MissionServiceClient::with_interceptor(channel, owner_auth(daemon))
+            .list_blockers(v1::ListBlockersRequest {
+                window: Some(v1::Window {
+                    target: Some(mission(ids::MISSION_LIVE)),
+                    page: Some(v1::PageRequest {
+                        page_size: 10,
+                        page_token: String::new(),
+                    }),
+                    ..Default::default()
+                }),
+                blockers: Some(v1::Ref {
+                    kind: format!("mission_fenced:{}", ids::MISSION_LIVE),
+                    id: ids::MISSION_LIVE.into(),
+                    ..Default::default()
+                }),
+            })
+            .await
+            .expect("list_blockers")
+            .into_inner()
+            .rows;
+        let _ = stop.send(());
+        server.await.expect("join server").expect("serve");
+        rows
+    }
+
+    fn assert_fenced_blocker(rows: &[v1::Blocker], intent_key: &str, when: &str) {
+        let matching: Vec<_> = rows
+            .iter()
+            .filter(|b| b.r#ref.as_ref().is_some_and(|r| r.id == intent_key))
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "{when}: fenced intent must be listed once, got {rows:?}"
+        );
+        assert_eq!(matching[0].reason_code, "uncertain_fenced", "{when}");
+    }
+
+    let dir = TestDir::new("grpc-fenced-blockers");
+    let daemon = open_seeded(&dir, clock());
+    let receipt = daemon
+        .submit(
+            &owner(),
+            v1::RestartAgentRequest {
+                meta: meta(entity(ids::AGENT_CLIENT), 0),
+                context_policy: Some(v1::ContextPolicy::Compact as i32),
+            },
+        )
+        .await
+        .expect("restart for uncertain fence");
+    let intent_key = akort_daemon::mission::restart_intent_key(
+        ids::AGENT_CLIENT,
+        &owner().principal,
+        &owner().device,
+        &receipt.client_request_id,
+    );
+    let claimed_key = intent_key.clone();
+    daemon
+        .host(move |tx| {
+            tx.sql
+                .execute(
+                    "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = ?1",
+                    [claimed_key],
+                )
+                .expect("simulate uncertain claimed row");
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("mark claimed");
+    daemon
+        .drain_agent_outbox(&UncertainRunner)
+        .await
+        .expect("drain fences uncertain claim");
+    assert!(daemon.uncertain_outbox_intents().contains_key(&intent_key));
+    shutdown(daemon);
+
+    let reopened = open_plain(&dir, ids::ENV_LOCAL, clock());
+    assert_fenced_blocker(
+        &mission_fenced_blockers(&reopened).await,
+        &intent_key,
+        "after first restart",
+    );
+    shutdown(reopened);
+
+    let reopened2 = open_plain(&dir, ids::ENV_LOCAL, clock());
+    assert_fenced_blocker(
+        &mission_fenced_blockers(&reopened2).await,
+        &intent_key,
+        "after second restart",
+    );
+    shutdown(reopened2);
+
+    let reopened3 = open_plain(&dir, ids::ENV_LOCAL, clock());
+    assert_fenced_blocker(
+        &mission_fenced_blockers(&reopened3).await,
+        &intent_key,
+        "after third restart",
+    );
+    shutdown(reopened3);
+}
+
+#[tokio::test]
 async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_drain() {
     use akort_daemon::mission::{
         AgentDispatch, AgentDispatchAction, AgentRunner, DispatchAck, DispatchError,
