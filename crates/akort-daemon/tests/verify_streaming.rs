@@ -168,24 +168,6 @@ fn vm_hwm_kib() -> u64 {
         .expect("number")
 }
 
-fn vm_rss_kib() -> u64 {
-    let status = fs::read_to_string("/proc/self/status").expect("status");
-    let line = status
-        .lines()
-        .find(|line| line.starts_with("VmRSS:"))
-        .expect("VmRSS");
-    line.split_whitespace()
-        .nth(1)
-        .expect("kb")
-        .parse()
-        .expect("number")
-}
-
-/// Restarts `VmHWM` at the current RSS (`clear_refs` 5); `false` where the kernel refuses.
-fn reset_vm_hwm() -> bool {
-    fs::write("/proc/self/clear_refs", "5").is_ok()
-}
-
 // ---------------------------------------------------------------------------
 // 16 MiB / 1,000 paths: wall time, VmHWM, allocator peak, disk-spooled manifest
 // ---------------------------------------------------------------------------
@@ -215,60 +197,20 @@ fn big_repo(root: &Path) -> (PathBuf, String, String) {
     (repo, base, head)
 }
 
-#[test]
-fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
-    let _serial = serial();
-    let dir = TestDir::new("big");
-    let (repo, base, head) = big_repo(dir.path());
-    let config = verify_config(dir.path());
-    let total_added = (BIG_FILES * BIG_LINES) as u64;
-    let diff_bytes = total_added * LINE_BYTES as u64;
-    assert!(
-        diff_bytes >= 16 * MIB as u64,
-        "fixture is a 16 MiB diff: {diff_bytes}"
-    );
+const TOTAL_ADDED: u64 = (BIG_FILES * BIG_LINES) as u64;
 
-    // Best-of-N empty-diff attempts warm caches and price the snapshot checkout every full attempt also pays.
-    let mut snapshot_only = Duration::MAX;
-    for _ in 0..TIMED_RUNS {
-        let started = Instant::now();
-        let empty = attempt(&repo, &head, &head, &config);
-        snapshot_only = snapshot_only.min(started.elapsed());
-        assert!(empty.passed, "{empty:?}");
-    }
-
-    // Reset the kernel's peak to the current RSS; if that is refused, the floor is the post-warm-up VmHWM.
-    let hwm_reset = reset_vm_hwm();
-    let hwm_floor = if hwm_reset {
-        vm_rss_kib()
-    } else {
-        vm_hwm_kib()
-    };
-    akort_test_alloc::reset_peak();
-    let heap_before = akort_test_alloc::current();
-    let mut walls = Vec::new();
-    let mut last = None;
-    for _ in 0..TIMED_RUNS {
-        let started = Instant::now();
-        last = Some(attempt(&repo, &base, &head, &config));
-        walls.push(started.elapsed());
-    }
-    let outcome = last.expect("at least one timed run");
-    let wall = *walls.iter().min().expect("walls");
-    let net = wall.saturating_sub(snapshot_only);
-    let heap_peak = akort_test_alloc::peak().saturating_sub(heap_before);
-    let hwm_delta = vm_hwm_kib().saturating_sub(hwm_floor);
-
+/// A timed or warm-up attempt only counts once it succeeded with the exact expected diff.
+fn assert_big_outcome(config: &VerifyConfig, outcome: &AttemptOutcome) {
     assert!(outcome.passed, "{:?}", outcome.reason);
     assert_eq!(
         outcome.manifest.counts,
         DiffCounts {
             files: BIG_FILES as u64,
-            added: total_added,
+            added: TOTAL_ADDED,
             removed: 0
         }
     );
-    let lines = manifest_lines(&config, &outcome);
+    let lines = manifest_lines(config, outcome);
     assert_eq!(
         lines.len(),
         BIG_FILES + 3,
@@ -281,9 +223,119 @@ fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
         "the untouched legacy file is never listed or scanned"
     );
     assert_eq!(
-        read_manifest_counts(&config, &outcome.manifest.digest).expect("counts"),
+        read_manifest_counts(config, &outcome.manifest.digest).expect("counts"),
         outcome.manifest.counts
     );
+}
+
+fn assert_empty_outcome(config: &VerifyConfig, outcome: &AttemptOutcome) {
+    assert!(outcome.passed, "{:?}", outcome.reason);
+    assert_eq!(outcome.manifest.counts, DiffCounts::default());
+    assert_eq!(
+        manifest_lines(config, outcome).len(),
+        3,
+        "header + outcome + counts, no entries"
+    );
+}
+
+const PROBE_ENV: &str = "AKORT_VERIFY_RSS_PROBE";
+
+/// Re-execs this test binary so `VmHWM` starts from a fresh process; returns `(before, after)` KiB.
+fn fresh_process_vm_hwm(dir: &Path, repo: &Path, base: &str, head: &str) -> (u64, u64) {
+    let output = Command::new(std::env::current_exe().expect("current exe"))
+        .args([
+            "--exact",
+            "rss_probe_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(
+            PROBE_ENV,
+            format!("{}\n{}\n{base}\n{head}", dir.display(), repo.display()),
+        )
+        .output()
+        .expect("spawn the RSS probe child");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "RSS probe child failed: {stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = stdout
+        .lines()
+        .find_map(|line| line.split_once("RSS_PROBE ").map(|(_, probe)| probe))
+        .unwrap_or_else(|| panic!("the probe child did not run its test: {stdout}"));
+    let field = |name: &str| -> u64 {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(name))
+            .unwrap_or_else(|| panic!("{name} missing in {line:?}"))
+            .parse()
+            .expect("KiB number")
+    };
+    (field("before_kib="), field("after_kib="))
+}
+
+/// Child half of the RSS probe: only runs when the parent set `PROBE_ENV`, so a plain run is a no-op.
+#[test]
+fn rss_probe_child() {
+    let Ok(spec) = std::env::var(PROBE_ENV) else {
+        return;
+    };
+    let [dir, repo, base, head] = spec.lines().collect::<Vec<_>>()[..] else {
+        panic!("malformed {PROBE_ENV}: {spec:?}");
+    };
+    let (dir, repo) = (PathBuf::from(dir), PathBuf::from(repo));
+    let config = verify_config(&dir);
+    for _ in 0..2 {
+        assert_empty_outcome(&config, &attempt(&repo, head, head, &config));
+    }
+    let before = vm_hwm_kib();
+    let outcome = attempt(&repo, base, head, &config);
+    assert_big_outcome(&config, &outcome);
+    println!("RSS_PROBE before_kib={before} after_kib={}", vm_hwm_kib());
+}
+
+#[test]
+fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
+    let _serial = serial();
+    let dir = TestDir::new("big");
+    let (repo, base, head) = big_repo(dir.path());
+    let config = verify_config(dir.path());
+    let total_added = TOTAL_ADDED;
+    let diff_bytes = total_added * LINE_BYTES as u64;
+    assert!(
+        diff_bytes >= 16 * MIB as u64,
+        "fixture is a 16 MiB diff: {diff_bytes}"
+    );
+
+    // Best-of-N empty-diff attempts warm caches and price the snapshot checkout every full attempt also pays.
+    let mut snapshot_only = Duration::MAX;
+    for _ in 0..TIMED_RUNS {
+        let started = Instant::now();
+        let empty = attempt(&repo, &head, &head, &config);
+        let elapsed = started.elapsed();
+        assert_empty_outcome(&config, &empty);
+        snapshot_only = snapshot_only.min(elapsed);
+    }
+
+    akort_test_alloc::reset_peak();
+    let heap_before = akort_test_alloc::current();
+    let mut walls = Vec::new();
+    let mut last = None;
+    for _ in 0..TIMED_RUNS {
+        let started = Instant::now();
+        let outcome = attempt(&repo, &base, &head, &config);
+        let elapsed = started.elapsed();
+        assert_big_outcome(&config, &outcome);
+        walls.push(elapsed);
+        last = Some(outcome);
+    }
+    let outcome = last.expect("at least one timed run");
+    let wall = *walls.iter().min().expect("walls");
+    let net = wall.saturating_sub(snapshot_only);
+    let heap_peak = akort_test_alloc::peak().saturating_sub(heap_before);
+    let (hwm_before, hwm_after) = fresh_process_vm_hwm(dir.path(), &repo, &base, &head);
+    let hwm_delta = hwm_after.saturating_sub(hwm_before);
 
     let manifest_file = manifest_path(&config, &outcome.manifest.digest).expect("path");
     let on_disk = fs::metadata(&manifest_file)
@@ -323,7 +375,7 @@ fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
         diff_bytes as f64 / MIB as f64,
     );
     println!(
-        "PERF: VmHWM delta = {hwm_delta} KiB (budget {VMHWM_BUDGET_KIB} KiB, clear_refs reset = {hwm_reset})"
+        "PERF: VmHWM delta (fresh process, after warm-up) = {hwm_delta} KiB (budget {VMHWM_BUDGET_KIB} KiB; {hwm_before} -> {hwm_after} KiB)"
     );
     println!(
         "PERF: allocator peak across attempt = {} KiB; manifest {on_disk} B ({per_entry} B/entry)",
@@ -339,7 +391,7 @@ fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
     );
     assert!(
         hwm_delta <= VMHWM_BUDGET_KIB,
-        "VmHWM grew {hwm_delta} KiB over {VMHWM_BUDGET_KIB} KiB (clear_refs reset = {hwm_reset})"
+        "VmHWM grew {hwm_delta} KiB over {VMHWM_BUDGET_KIB} KiB ({hwm_before} -> {hwm_after} KiB)"
     );
 }
 
