@@ -1863,3 +1863,41 @@ async fn a_watcher_toggled_during_an_earlier_dispatch_in_the_batch_drops_its_wak
     );
     shutdown(daemon);
 }
+
+#[tokio::test]
+async fn a_wake_held_behind_a_failed_owner_send_is_rearmed_by_maintenance() {
+    let (_dir, daemon) = seeded_with_pool("wake-behind-owner-send").await;
+    let agent = idle_agent(&daemon).await;
+    queue_user_send(&daemon, &agent, "owner text").await;
+    push_wake(&daemon, &agent, "nudge:held", "Held body.").await;
+    assert!(
+        continuations(&daemon, &agent, "pending").is_empty(),
+        "the owner Send carries it"
+    );
+    assert!(daemon.read(|s| s.internal.agents[&agent].wake_retry_at_ms.is_some()));
+
+    let runner = Scripted::answering(&[Answer::NotExecuted]);
+    for _ in 0..3 {
+        daemon.drain_agent_outbox(&runner).await.expect("drain");
+    }
+    let sent = runner.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("owner text") && sent[0].1.contains("Held body."));
+    assert_eq!(
+        inbox(&daemon, &agent),
+        ["nudge:held"],
+        "released with the failed Send"
+    );
+
+    let t0 = akort_daemon::fixture::at(10, 50);
+    akort_daemon::mission::waves::rearm_released_wakes(&daemon, t0 + Duration::seconds(31))
+        .await
+        .expect("maintenance tick");
+    daemon.drain_agent_outbox(&runner).await.expect("drain");
+    let sent = runner.sent();
+    assert_eq!(sent.len(), 2, "delivered with no new push");
+    assert_eq!(sent[1].2, Answer::Ack);
+    assert!(sent[1].1.contains("Held body.") && !sent[1].1.contains("owner text"));
+    assert!(inbox(&daemon, &agent).is_empty());
+    shutdown(daemon);
+}

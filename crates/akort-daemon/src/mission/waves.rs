@@ -505,6 +505,13 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         .values()
         .any(|item| item.thread_id == agent.thread_id && item.claim_id.is_none());
     if backlog || super::unsettled_send(tx, agent_id)? {
+        // If that Send fails, maintenance still owes this inbox a wake.
+        if meta.wake_retry_at_ms.is_none() {
+            let at = tx.now.timestamp_millis() + retry_backoff_ms(meta.wake_attempts + 1);
+            if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+                meta.wake_retry_at_ms = Some(at);
+            }
+        }
         return Ok(());
     }
     let mut hasher = sha2::Sha256::new();
