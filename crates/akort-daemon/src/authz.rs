@@ -1836,9 +1836,6 @@ fn authorize_agent_command(
             Ok(())
         }
         CommandAction::AnswerRequest { request_id } => {
-            if !has(BuiltInTool::Escalate) {
-                return Err(Status::permission_denied("escalate capability required"));
-            }
             let Some(request) = state.get::<v1::OwnerRequest>(request_id) else {
                 return Err(Status::permission_denied("request not found"));
             };

@@ -244,6 +244,26 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
         .await
         .expect("host")
         .expect("evidence restored");
+    let move_head = |head: &'static str| {
+        daemon.host(move |tx| {
+            let mut pr = tx.get::<v1::PullRequest>(ids::PR_248).cloned().expect("pr");
+            pr.head_sha = head.into();
+            tx.put(pr);
+            Ok(())
+        })
+    };
+    move_head("a-newer-head")
+        .await
+        .expect("host")
+        .expect("push");
+    assert_rejected(
+        &update_stage(&daemon, &owner, "check-verify", Some(good.clone()), None).await,
+        v1::IssueCode::StaleTurn,
+    );
+    move_head(ids::HEAD_248)
+        .await
+        .expect("host")
+        .expect("revert");
     assert_accepted(&update_stage(&daemon, &owner, "check-verify", Some(good), None).await);
     let satisfied = check(&daemon, "check-verify");
     assert!(satisfied.satisfied && satisfied.verified_by.is_some());
@@ -265,28 +285,78 @@ async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
         .await,
         v1::IssueCode::InvalidArgument,
     );
-    let artifact = v1::Ref {
+    let artifact = |id: &str| v1::Ref {
         kind: "artifacts".into(),
-        id: "art-missing".into(),
+        id: id.into(),
         revision: 1,
         ..Default::default()
     };
     assert_rejected(
-        &update_stage(&daemon, &owner, "check-art", Some(artifact.clone()), None).await,
+        &update_stage(
+            &daemon,
+            &owner,
+            "check-art",
+            Some(artifact("art-missing")),
+            None,
+        )
+        .await,
         v1::IssueCode::InvalidArgument,
     );
     daemon
         .host(|tx| {
-            tx.put(v1::Artifact {
-                r#ref: Some(tx.make_ref("artifacts", "art-missing", 1)),
-                ..Default::default()
-            });
+            for (id, author) in [
+                ("art-unrelated", ids::AGENT_QUALITY),
+                ("art-owned", ids::AGENT_ROUTE_REPLAY),
+                ("art-linked", "host"),
+            ] {
+                tx.put(v1::Artifact {
+                    r#ref: Some(tx.make_ref("artifacts", id, 1)),
+                    author_id: author.into(),
+                    ..Default::default()
+                });
+            }
+            tx.internal()
+                .nodes
+                .get_mut(LANE)
+                .and_then(|meta| meta.attestation.as_mut())
+                .expect("attestation")
+                .artifact_ref = Some("art-linked".into());
             Ok(())
         })
         .await
         .expect("host")
-        .expect("artifact");
-    assert_accepted(&update_stage(&daemon, &owner, "check-art", Some(artifact), None).await);
+        .expect("artifacts");
+    assert_rejected(
+        &update_stage(
+            &daemon,
+            &owner,
+            "check-art",
+            Some(artifact("art-unrelated")),
+            None,
+        )
+        .await,
+        v1::IssueCode::InvalidArgument,
+    );
+    assert_accepted(
+        &update_stage(
+            &daemon,
+            &owner,
+            "check-art",
+            Some(artifact("art-owned")),
+            None,
+        )
+        .await,
+    );
+    assert_accepted(
+        &update_stage(
+            &daemon,
+            &owner,
+            "check-art",
+            Some(artifact("art-linked")),
+            None,
+        )
+        .await,
+    );
 
     daemon
         .host(|tx| control::reopen_checks_for(tx, LANE))
@@ -719,15 +789,14 @@ async fn wave_open_retry_with_the_same_request_id_returns_the_same_wave() {
 async fn answer_over_mcp(
     daemon: &AkortDaemon,
     actor: &Actor,
-    id: &str,
+    tool: &str,
+    args: serde_json::Value,
 ) -> Result<akort_daemon::mcp::tools::ToolCallResult, akort_daemon::mcp::McpError> {
-    dispatch_builtin_tool(
-        daemon,
-        actor,
-        "akort.escalate",
-        json!({ "action": "answer", "request_id": id, "option_key": "go" }),
-    )
-    .await
+    dispatch_builtin_tool(daemon, actor, tool, args).await
+}
+
+fn answer_args(id: &str) -> serde_json::Value {
+    json!({ "action": "answer", "request_id": id, "option_key": "go", "expected_revision": 1 })
 }
 
 fn answer_turns(daemon: &AkortDaemon) -> i64 {
@@ -756,7 +825,9 @@ async fn a_parent_answers_a_routed_question_over_mcp_and_the_child_gets_a_turn()
     assert_accepted(&asked);
     let id = asked.result.expect("request ref").id;
     assert!(
-        answer_over_mcp(&daemon, &stranger, &id).await.is_err(),
+        answer_over_mcp(&daemon, &stranger, "akort.escalate", answer_args(&id))
+            .await
+            .is_err(),
         "only the addressee answers"
     );
     assert_eq!(
@@ -765,7 +836,7 @@ async fn a_parent_answers_a_routed_question_over_mcp_and_the_child_gets_a_turn()
     );
     assert_eq!(answer_turns(&daemon), 0);
 
-    let answered = answer_over_mcp(&daemon, &parent, &id)
+    let answered = answer_over_mcp(&daemon, &parent, "akort.escalate", answer_args(&id))
         .await
         .expect("parent answers");
     assert!(!answered.is_error, "{}", answered.payload);
@@ -778,6 +849,73 @@ async fn a_parent_answers_a_routed_question_over_mcp_and_the_child_gets_a_turn()
         answer_turns(&daemon),
         1,
         "the child's continuation turn is scheduled"
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn an_implementer_parent_answers_through_ask_parent_and_a_retry_replays() {
+    let (_dir, daemon) = seeded("ask-parent-answer");
+    daemon
+        .host(|tx| {
+            for (id, parent, role) in [
+                ("agent-impl-parent", ids::AGENT_COORDINATOR, "implementer"),
+                ("agent-impl-child", "agent-impl-parent", "researcher"),
+            ] {
+                tx.internal()
+                    .agents
+                    .entry(id.into())
+                    .or_default()
+                    .mission_id = ids::MISSION_LIVE.into();
+                tx.put(v1::Agent {
+                    r#ref: Some(tx.make_ref("agents", id, 1)),
+                    parent_id: Some(parent.into()),
+                    thread_id: format!("thread-{id}"),
+                    role_key: role.into(),
+                    state: Some(v1::AgentState::Running as i32),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("seed agents");
+    let child = agent_actor(&daemon, "tok-ichild", "agent-impl-child", "researcher").await;
+    let parent = agent_actor(&daemon, "tok-iparent", "agent-impl-parent", "implementer").await;
+    let asked = daemon
+        .submit(
+            &child,
+            v1::AskParentRequest {
+                meta: as_actor(&child),
+                context_ref: None,
+            },
+        )
+        .await
+        .expect("ask");
+    assert_accepted(&asked);
+    let id = asked.result.expect("request ref").id;
+
+    let denied = answer_over_mcp(&daemon, &parent, "akort.escalate", answer_args(&id)).await;
+    assert!(denied.is_err(), "an implementer holds no escalate tool");
+    let mut args = answer_args(&id);
+    args["client_request_id"] = json!(akort_proto::new_request_id());
+    let first = answer_over_mcp(&daemon, &parent, "akort.ask_parent", args.clone())
+        .await
+        .expect("answer through ask_parent");
+    assert!(!first.is_error, "{}", first.payload);
+    let retry = answer_over_mcp(&daemon, &parent, "akort.ask_parent", args)
+        .await
+        .expect("a retry with the same client_request_id replays");
+    assert_eq!(retry.payload, first.payload);
+    assert_eq!(
+        answer_turns(&daemon),
+        1,
+        "answered, and the child resumed, once"
+    );
+    assert_eq!(
+        agent_state(&daemon, "agent-impl-child"),
+        Some(v1::AgentState::Running)
     );
     shutdown(daemon);
 }

@@ -19,6 +19,7 @@ use crate::clock::ts;
 use crate::error::{
     Rejection, conflict_with, gate_blocked, invalid, issue, not_found, revision_conflict,
 };
+use crate::plan_engine::review_gates::lane_pr;
 use crate::state::{DaemonState, ScopedMode, agent_state};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -107,7 +108,7 @@ fn bind_evidence(
     }
     if check.expected_kind != "verification" {
         return (kind_matches(&check.expected_kind, &evidence.kind)
-            && evidence_exists(tx.state(), &evidence.kind, &evidence.id))
+            && evidence_in_scope(tx.state(), stage, &evidence.kind, &evidence.id))
         .then_some(())
         .ok_or_else(invalid);
     }
@@ -133,25 +134,107 @@ fn bind_evidence(
     {
         return Err(issue(IssueCode::StaleTurn));
     }
+    let head = lane_pr(tx.state(), lane_id).map(|pr| pr.head_sha.as_str());
+    if head != Some(attestation.head_sha.as_str()) {
+        return Err(issue(if head.is_some() {
+            IssueCode::StaleTurn
+        } else {
+            IssueCode::GateBlocked
+        }));
+    }
     if attestation.passed != Some(true) {
         return Err(issue(IssueCode::GateBlocked));
     }
     Ok(())
 }
 
-/// Whether `kind`/`id` names a live row; kinds outside this list cannot be stage evidence.
-fn evidence_exists(state: &DaemonState, kind: &str, id: &str) -> bool {
-    match kind {
-        "artifacts" => state.get::<v1::Artifact>(id).is_some(),
-        "plan_nodes" => state.get::<v1::PlanNode>(id).is_some(),
-        "findings" => state.get::<v1::Finding>(id).is_some(),
-        "contracts" => state.get::<v1::Contract>(id).is_some(),
-        "prs" => state.get::<v1::PullRequest>(id).is_some(),
-        "pr_checks" => state.get::<v1::PrCheck>(id).is_some(),
-        "log_chunks" => state.get::<v1::LogChunk>(id).is_some(),
-        "host_receipts" => state.get::<v1::HostReceipt>(id).is_some(),
+/// A lane inside the stage's scope: the stage's own lane, a lane its owner agent supervises, or any lane of its mission.
+fn lane_in_scope(state: &DaemonState, stage: &v1::Stage, lane_id: &str) -> bool {
+    let (Some(owner), Some(mission)) = (stage.owner.as_ref(), stage_mission(state, stage)) else {
+        return false;
+    };
+    if canonical_node_mission(state, lane_id) != Some(mission) {
+        return false;
+    }
+    match owner.kind.as_str() {
+        "plan_nodes" => owner.id == lane_id,
+        "agents" => node_in_subtree(state, &owner.id, lane_id),
+        "missions" => true,
         _ => false,
     }
+}
+
+/// An agent working for the stage's scope: the lane owner's subtree, the owner agent's subtree, or the mission.
+fn author_in_scope(state: &DaemonState, stage: &v1::Stage, author_id: &str) -> bool {
+    let (Some(owner), Some(mission)) = (stage.owner.as_ref(), stage_mission(state, stage)) else {
+        return false;
+    };
+    if canonical_agent_mission(state, author_id) != Some(mission) {
+        return false;
+    }
+    match owner.kind.as_str() {
+        "plan_nodes" => state
+            .get::<v1::PlanNode>(&owner.id)
+            .is_some_and(|node| is_same_or_descendant(state, &node.owner, author_id)),
+        "agents" => is_same_or_descendant(state, &owner.id, author_id),
+        "missions" => true,
+        _ => false,
+    }
+}
+
+/// Non-verification evidence must be a live row tied to the stage's scope, per kind:
+/// plan node, finding, PR and PR check by lane; contract by publisher lane and mission;
+/// artifact by an in-scope author, or by being linked from an in-scope lane's attestation,
+/// finding or contract. Every other kind is rejected.
+fn evidence_in_scope(state: &DaemonState, stage: &v1::Stage, kind: &str, id: &str) -> bool {
+    let lane = |lane_id: &str| lane_in_scope(state, stage, lane_id);
+    match kind {
+        "plan_nodes" => state.get::<v1::PlanNode>(id).is_some() && lane(id),
+        "findings" => state
+            .get::<v1::Finding>(id)
+            .is_some_and(|finding| lane(&finding.lane_id)),
+        "prs" => state
+            .get::<v1::PullRequest>(id)
+            .is_some_and(|pr| lane(&pr.lane_id)),
+        "pr_checks" => state
+            .get::<v1::PrCheck>(id)
+            .and_then(|check| state.get::<v1::PullRequest>(&check.pr_id))
+            .is_some_and(|pr| lane(&pr.lane_id)),
+        "contracts" => state.get::<v1::Contract>(id).is_some_and(|contract| {
+            stage_mission(state, stage) == Some(contract.mission_id.as_str())
+                && lane(&contract.publisher_node_id)
+        }),
+        "artifacts" => state.get::<v1::Artifact>(id).is_some_and(|artifact| {
+            (!matches!(artifact.author_id.as_str(), "" | "owner" | "host")
+                && author_in_scope(state, stage, &artifact.author_id))
+                || artifact_linked_to_scope(state, stage, id)
+        }),
+        _ => false,
+    }
+}
+
+fn artifact_linked_to_scope(state: &DaemonState, stage: &v1::Stage, artifact_id: &str) -> bool {
+    let is_it = |reference: &Option<v1::Ref>| {
+        reference
+            .as_ref()
+            .is_some_and(|r| r.kind == "artifacts" && r.id == artifact_id)
+    };
+    let attested = state.internal.nodes.iter().any(|(lane_id, meta)| {
+        meta.attestation
+            .as_ref()
+            .and_then(|attestation| attestation.artifact_ref.as_deref())
+            == Some(artifact_id)
+            && lane_in_scope(state, stage, lane_id)
+    });
+    attested
+        || state.rows::<v1::Finding>().values().any(|finding| {
+            is_it(&finding.evidence_ref) && lane_in_scope(state, stage, &finding.lane_id)
+        })
+        || state.rows::<v1::Contract>().values().any(|contract| {
+            is_it(&contract.signature_ref)
+                && stage_mission(state, stage) == Some(contract.mission_id.as_str())
+                && lane_in_scope(state, stage, &contract.publisher_node_id)
+        })
 }
 
 /// Recomputes `Stage.{satisfied, required}` from its checks; writes only on change.

@@ -43,19 +43,74 @@ pub(in crate::mcp::tools) async fn dispatch_ask_parent(
     args: &Map<String, Value>,
     request_id: &str,
 ) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(args, &["context_ref", "client_request_id"])?;
-    let context_ref = opt_ref(args, "context_ref")?;
-    let self_agent = match &actor.kind {
-        ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
-        ActorKind::Owner | ActorKind::Device => None,
+    match opt_str(args, "action")?.unwrap_or("ask") {
+        "ask" => {
+            reject_unknown_keys(args, &["action", "context_ref", "client_request_id"])?;
+            let context_ref = opt_ref(args, "context_ref")?;
+            let self_agent = match &actor.kind {
+                ActorKind::Agent { agent_id, .. } => Some(agent_id.as_str()),
+                ActorKind::Owner | ActorKind::Device => None,
+            };
+            let target = default_target(daemon, actor, None, None, None, None, self_agent);
+            let receipt = daemon
+                .submit(
+                    actor,
+                    v1::AskParentRequest {
+                        meta: build_meta(request_id, actor, target, 0),
+                        context_ref,
+                    },
+                )
+                .await?;
+            Ok(receipt_to_json(&receipt))
+        }
+        "answer" => submit_answer(daemon, actor, args, request_id).await,
+        other => Err(McpError::InvalidArgument(format!(
+            "unknown ask_parent action {other:?}"
+        ))),
+    }
+}
+
+/// Builds `AnswerRequest` from the arguments alone, so a retry with the same `client_request_id` replays.
+async fn submit_answer(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    args: &Map<String, Value>,
+    request_id: &str,
+) -> Result<(Value, bool), McpError> {
+    reject_unknown_keys(
+        args,
+        &[
+            "action",
+            "request_id",
+            "option_key",
+            "answer_ref",
+            "expected_revision",
+            "client_request_id",
+        ],
+    )?;
+    let owner_request_id = req_str(args, "request_id")?.to_owned();
+    let answer = match (opt_str(args, "option_key")?, opt_ref(args, "answer_ref")?) {
+        (Some(key), None) if !key.is_empty() => {
+            v1::request_answer::Answer::OptionKey(key.to_owned())
+        }
+        (None, Some(custom)) => v1::request_answer::Answer::CustomRef(custom),
+        _ => {
+            return Err(McpError::InvalidArgument(
+                "answer needs exactly one of option_key or answer_ref".into(),
+            ));
+        }
     };
-    let target = default_target(daemon, actor, None, None, None, None, self_agent);
+    let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
+    let target = default_target(daemon, actor, None, None, None, None, None);
     let receipt = daemon
         .submit(
             actor,
-            v1::AskParentRequest {
-                meta: build_meta(request_id, actor, target, 0),
-                context_ref,
+            v1::AnswerRequestRequest {
+                meta: build_meta(request_id, actor, target, expected_revision),
+                request_id: owner_request_id,
+                answer: Some(v1::RequestAnswer {
+                    answer: Some(answer),
+                }),
             },
         )
         .await?;
@@ -68,23 +123,16 @@ pub(in crate::mcp::tools) async fn dispatch_escalate(
     args: &Map<String, Value>,
     request_id: &str,
 ) -> Result<(Value, bool), McpError> {
-    reject_unknown_keys(
-        args,
-        &[
-            "action",
-            "request_id",
-            "entity_id",
-            "option_key",
-            "answer_ref",
-            "client_request_id",
-        ],
-    )?;
-    let owner_request_id = req_str(args, "request_id")?.to_owned();
-    let entity_id = opt_str(args, "entity_id")?;
-    let target = default_target(daemon, actor, None, None, None, None, entity_id);
-    let receipt = match opt_str(args, "action")?.unwrap_or("escalate") {
+    match opt_str(args, "action")?.unwrap_or("escalate") {
         "escalate" => {
-            daemon
+            reject_unknown_keys(
+                args,
+                &["action", "request_id", "entity_id", "client_request_id"],
+            )?;
+            let owner_request_id = req_str(args, "request_id")?.to_owned();
+            let entity_id = opt_str(args, "entity_id")?;
+            let target = default_target(daemon, actor, None, None, None, None, entity_id);
+            let receipt = daemon
                 .submit(
                     actor,
                     v1::EscalateRequest {
@@ -92,49 +140,14 @@ pub(in crate::mcp::tools) async fn dispatch_escalate(
                         request_id: owner_request_id,
                     },
                 )
-                .await?
+                .await?;
+            Ok(receipt_to_json(&receipt))
         }
-        "answer" => {
-            let answer = match (opt_str(args, "option_key")?, opt_ref(args, "answer_ref")?) {
-                (Some(key), None) if !key.is_empty() => {
-                    v1::request_answer::Answer::OptionKey(key.to_owned())
-                }
-                (None, Some(custom)) => v1::request_answer::Answer::CustomRef(custom),
-                _ => {
-                    return Err(McpError::InvalidArgument(
-                        "answer needs exactly one of option_key or answer_ref".into(),
-                    ));
-                }
-            };
-            let revision = daemon
-                .read(|state| {
-                    state
-                        .get::<v1::OwnerRequest>(&owner_request_id)
-                        .map(|open| open.r#ref.as_ref().map_or(0, |r| r.revision))
-                })
-                .ok_or_else(|| {
-                    McpError::NotFound(format!("request {owner_request_id} not found"))
-                })?;
-            daemon
-                .submit(
-                    actor,
-                    v1::AnswerRequestRequest {
-                        meta: build_meta(request_id, actor, target, revision),
-                        request_id: owner_request_id,
-                        answer: Some(v1::RequestAnswer {
-                            answer: Some(answer),
-                        }),
-                    },
-                )
-                .await?
-        }
-        other => {
-            return Err(McpError::InvalidArgument(format!(
-                "unknown escalate action {other:?}"
-            )));
-        }
-    };
-    Ok(receipt_to_json(&receipt))
+        "answer" => submit_answer(daemon, actor, args, request_id).await,
+        other => Err(McpError::InvalidArgument(format!(
+            "unknown escalate action {other:?}"
+        ))),
+    }
 }
 
 #[cfg(test)]
