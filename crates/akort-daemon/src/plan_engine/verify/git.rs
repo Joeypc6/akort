@@ -88,6 +88,7 @@ pub(crate) fn diff_entries(
             parser::scan_patch(
                 &mut patch_out,
                 config.max_rule_match_bytes,
+                &mut |_| Ok(()),
                 &mut |path, bytes| pairing.borrow_mut().sink.on_added(path, bytes),
                 &mut |src, entry| pairing.borrow_mut().on_section(src, entry),
             )

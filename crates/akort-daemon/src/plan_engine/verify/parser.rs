@@ -2,40 +2,96 @@
 #![allow(dead_code)]
 
 use std::io::{BufRead, ErrorKind};
+use std::ops::Range;
 
 use akort_proto::v1;
 
 use super::DiffCounts;
 
 type Status = v1::VerificationEntryStatus;
-type PathPair = (Vec<u8>, Vec<u8>);
 
 const SCRATCH_BYTES: usize = 64 * 1024;
 const MAX_OVERLAP_BYTES: usize = SCRATCH_BYTES / 2;
-const ZERO_MODE: &str = "000000";
 const PRIVATE_KEY_LABEL_MAX: usize = 32;
 /// Longest literal rule match (`-----BEGIN ` + 32-byte label + `PRIVATE KEY`).
 const LONGEST_RULE_BYTES: usize = 11 + PRIVATE_KEY_LABEL_MAX + 11;
+const NO_NEWLINE: &[u8] = b"\\ No newline at end of file";
+const GITLINK_MODE: u32 = 0o160000;
+const SYMLINK_MODE: u32 = 0o120000;
 
-/// Parses one `git diff -p` stream (`a/`/`b/` prefixes pinned) with heap bounded by one 64 KiB scratch buffer.
+/// Non-text change class shared by the parser and the raw-record pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetadataKind {
+    Submodule,
+    Symlink,
+    Mode,
+}
+
+impl MetadataKind {
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::Submodule => "submodule",
+            Self::Symlink => "symlink",
+            Self::Mode => "mode",
+        }
+    }
+}
+
+/// Classifies a mode pair (`0` = absent side): submodule > symlink > mode change.
+pub(crate) fn classify_modes(old: u32, new: u32) -> Option<MetadataKind> {
+    let has = |mode| old == mode || new == mode;
+    if has(GITLINK_MODE) {
+        Some(MetadataKind::Submodule)
+    } else if has(SYMLINK_MODE) {
+        Some(MetadataKind::Symlink)
+    } else if old != 0 && new != 0 && old != new {
+        Some(MetadataKind::Mode)
+    } else {
+        None
+    }
+}
+
+/// One section's extended headers, surfaced before any of its hunk bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SectionHeader<'a> {
+    /// Unquoted `a/` path, prefix stripped.
+    pub src: &'a str,
+    /// Unquoted `b/` path, prefix stripped.
+    pub dst: &'a str,
+    /// `None` when the stream never states it; `Some(0)` for the absent side of an add/delete.
+    pub old_mode: Option<u32>,
+    pub new_mode: Option<u32>,
+    /// Abbreviated oids from the `index` line; `""` when absent.
+    pub old_oid: &'a str,
+    pub new_oid: &'a str,
+    /// `A`, `D`, `M`, `R` or `C`.
+    pub kind: u8,
+    pub binary: bool,
+    /// No `---`/`+++` lines follow, so `on_added` gets nothing for this section.
+    pub hunkless: bool,
+}
+
+/// Parses one `git diff -p` stream (`a/`/`b/` prefixes pinned) with heap bounded by two 64 KiB buffers.
 ///
 /// Contract for callers:
-/// - `on_entry(src, entry)` fires exactly once per `diff --git` section, in stream order, after the
-///   section ends. `src` is the unquoted `a/` header path (prefix stripped); `entry.path` is the unquoted
-///   `b/` path. A raw `T` record yields two sections (D then A on the same path). `change_kind` is one of
-///   `A`/`D`/`M`/`R`/`C`; a mode the stream never states is `""`, an absent side is `000000`.
-///   Status is `FAILED` with reason `secret:<rule>`/`conflict_marker` on a scanner hit, else
-///   `METADATA_CHANGED` with reason `binary`/`submodule`/`symlink`/`mode`, else `PASSED`.
+/// - `on_header` fires once per `diff --git` section after its extended headers and before any of its
+///   hunk bytes reach `on_added`. `on_entry(src, entry)` fires once per section at its end; both in stream
+///   order. A raw `T` record yields two sections (D then A on the same path).
+/// - `entry`: `path` is the `b/` path, `change_kind` is the header `kind`, modes are 6-digit octal (`""`
+///   when unstated). Status is `FAILED` with `secret:<rule>`/`conflict_marker` on a scanner hit, else
+///   `METADATA_CHANGED` with `binary`/`submodule`/`symlink`/`mode`, else `PASSED`.
 /// - `on_added(dst, bytes)` receives added hunk lines only, without the leading `+` and with the line's
-///   `\n` as streamed (`\ No newline` markers are not forwarded), possibly in several chunks per line.
-///   Concatenating all calls for a path yields its added lines, each `\n`-terminated.
+///   `\n` as streamed (the exact `\ No newline at end of file` marker is not forwarded), possibly in
+///   several chunks per line. Concatenating all calls for a path yields its added lines, `\n`-terminated.
 /// - Garbage, truncated lines/hunks, counts that disagree with the hunk header, inconsistent paths,
-///   non-UTF-8 paths or a header line over 64 KiB return `Err(DiffUnavailable)`. An `Err` from
-///   `on_entry` stops parsing and is returned as is. Any `Err` invalidates entries already emitted.
+///   non-UTF-8 paths, or more than 64 KiB in one header line or one section's metadata return
+///   `Err(DiffUnavailable)`. An `Err` from `on_header`/`on_entry` stops parsing and is returned as is.
+///   Any `Err` invalidates everything already emitted.
 /// - `max_rule_match_bytes` is clamped to `[54, 32 KiB]` so the scratch buffer bounds the overlap.
 pub(crate) fn scan_patch<R: BufRead>(
     mut reader: R,
     max_rule_match_bytes: usize,
+    on_header: &mut dyn FnMut(&SectionHeader<'_>) -> Result<(), Status>,
     on_added: &mut dyn FnMut(&str, &[u8]),
     on_entry: &mut dyn FnMut(&str, v1::VerificationEntry) -> Result<(), Status>,
 ) -> Result<DiffCounts, Status> {
@@ -43,16 +99,27 @@ pub(crate) fn scan_patch<R: BufRead>(
         scratch: Vec::with_capacity(SCRATCH_BYTES),
         scanner: Scanner::new(max_rule_match_bytes.clamp(LONGEST_RULE_BYTES, MAX_OVERLAP_BYTES)),
         counts: DiffCounts::default(),
-        section: None,
+        section: Section::new(),
         state: State::Start,
         after_hunk_line: false,
     };
-    parser.run(&mut reader, on_added, on_entry)?;
+    let mut callbacks = Callbacks {
+        on_header,
+        on_added,
+        on_entry,
+    };
+    parser.run(&mut reader, &mut callbacks)?;
     Ok(parser.counts)
 }
 
 fn unavailable() -> Status {
     Status::DiffUnavailable
+}
+
+struct Callbacks<'c> {
+    on_header: &'c mut dyn FnMut(&SectionHeader<'_>) -> Result<(), Status>,
+    on_added: &'c mut dyn FnMut(&str, &[u8]),
+    on_entry: &'c mut dyn FnMut(&str, v1::VerificationEntry) -> Result<(), Status>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +139,7 @@ struct Parser {
     scratch: Vec<u8>,
     scanner: Scanner,
     counts: DiffCounts,
-    section: Option<Section>,
+    section: Section,
     state: State,
     after_hunk_line: bool,
 }
@@ -81,8 +148,7 @@ impl Parser {
     fn run<R: BufRead>(
         &mut self,
         reader: &mut R,
-        on_added: &mut dyn FnMut(&str, &[u8]),
-        on_entry: &mut dyn FnMut(&str, v1::VerificationEntry) -> Result<(), Status>,
+        callbacks: &mut Callbacks<'_>,
     ) -> Result<(), Status> {
         loop {
             if let State::InHunk {
@@ -94,7 +160,10 @@ impl Parser {
                     return Err(unavailable());
                 };
                 if first == b'\\' && self.after_hunk_line {
-                    self.read_no_newline(reader)?;
+                    if !read_line(reader, &mut self.scratch)? || self.scratch != NO_NEWLINE {
+                        return Err(unavailable());
+                    }
+                    self.after_hunk_line = false;
                     continue;
                 }
                 let (old_remaining, new_remaining) = match first {
@@ -108,7 +177,7 @@ impl Parser {
                 reader.consume(1);
                 if first == b'+' {
                     self.counts.added += 1;
-                    self.stream_added(reader, on_added)?;
+                    self.stream_added(reader, callbacks.on_added)?;
                 } else {
                     if first == b'-' {
                         self.counts.removed += 1;
@@ -129,20 +198,12 @@ impl Parser {
             if !read_line(reader, &mut self.scratch)? {
                 return match self.state {
                     State::Start => Ok(()),
-                    State::FileHeader | State::AfterHunk => self.finish_section(on_entry),
+                    State::FileHeader | State::AfterHunk => self.finish_section(callbacks),
                     _ => Err(unavailable()),
                 };
             }
-            self.header_line(on_entry)?;
+            self.header_line(callbacks)?;
         }
-    }
-
-    fn read_no_newline<R: BufRead>(&mut self, reader: &mut R) -> Result<(), Status> {
-        if !read_line(reader, &mut self.scratch)? || !self.scratch.starts_with(b"\\ ") {
-            return Err(unavailable());
-        }
-        self.after_hunk_line = false;
-        Ok(())
     }
 
     fn stream_added<R: BufRead>(
@@ -150,11 +211,7 @@ impl Parser {
         reader: &mut R,
         on_added: &mut dyn FnMut(&str, &[u8]),
     ) -> Result<(), Status> {
-        let path = self
-            .section
-            .as_ref()
-            .and_then(|section| section.dst.as_deref())
-            .ok_or_else(unavailable)?;
+        let path = self.section.dst()?;
         let scanner = &mut self.scanner;
         let carry = &mut self.scratch;
         scanner.begin_line(carry);
@@ -166,40 +223,27 @@ impl Parser {
         Ok(())
     }
 
-    fn header_line(
-        &mut self,
-        on_entry: &mut dyn FnMut(&str, v1::VerificationEntry) -> Result<(), Status>,
-    ) -> Result<(), Status> {
-        let line = self.scratch.as_slice();
-        if let Some(rest) = line.strip_prefix(b"diff --git ") {
-            if !matches!(
-                self.state,
-                State::Start | State::FileHeader | State::AfterHunk
-            ) {
-                return Err(unavailable());
+    fn header_line(&mut self, callbacks: &mut Callbacks<'_>) -> Result<(), Status> {
+        const DIFF_GIT: &[u8] = b"diff --git ";
+        if self.scratch.starts_with(DIFF_GIT) {
+            match self.state {
+                State::Start => {}
+                State::FileHeader | State::AfterHunk => self.finish_section(callbacks)?,
+                _ => return Err(unavailable()),
             }
-            let section = Section {
-                header: rest.to_vec(),
-                ..Section::default()
-            };
-            if self.section.is_some() {
-                self.finish_section(on_entry)?;
-            }
-            self.section = Some(section);
+            self.section.start(&self.scratch[DIFF_GIT.len()..])?;
             self.scanner.finding = None;
             self.counts.files += 1;
             self.state = State::FileHeader;
             self.after_hunk_line = false;
             return Ok(());
         }
-        let section = self.section.as_mut().ok_or_else(unavailable)?;
+        let line = self.scratch.as_slice();
+        let section = &mut self.section;
         match self.state {
             State::FileHeader => {
                 if let Some(rest) = line.strip_prefix(b"--- ") {
-                    if section.binary {
-                        return Err(unavailable());
-                    }
-                    section.minus = Some(diff_side_path(rest, b"a/")?);
+                    section.side_line(rest, Side::Old)?;
                     self.state = State::MinusSeen;
                     Ok(())
                 } else {
@@ -208,16 +252,13 @@ impl Parser {
             }
             State::MinusSeen => {
                 let rest = line.strip_prefix(b"+++ ").ok_or_else(unavailable)?;
-                section.plus = Some(diff_side_path(rest, b"b/")?);
-                section.resolve()?;
+                section.side_line(rest, Side::New)?;
+                (callbacks.on_header)(&section.header(false)?)?;
                 self.state = State::HunkHeader;
                 Ok(())
             }
             State::HunkHeader | State::AfterHunk => {
-                if self.state == State::AfterHunk
-                    && line.starts_with(b"\\ ")
-                    && self.after_hunk_line
-                {
+                if self.state == State::AfterHunk && self.after_hunk_line && line == NO_NEWLINE {
                     self.after_hunk_line = false;
                     return Ok(());
                 }
@@ -233,31 +274,44 @@ impl Parser {
         }
     }
 
-    fn finish_section(
-        &mut self,
-        on_entry: &mut dyn FnMut(&str, v1::VerificationEntry) -> Result<(), Status>,
-    ) -> Result<(), Status> {
-        let mut section = self.section.take().ok_or_else(unavailable)?;
-        section.resolve()?;
+    fn finish_section(&mut self, callbacks: &mut Callbacks<'_>) -> Result<(), Status> {
+        if self.state == State::FileHeader {
+            (callbacks.on_header)(&self.section.header(true)?)?;
+        }
         let finding = self.scanner.finding.take();
-        let (src, entry) = section.into_entry(finding)?;
-        on_entry(&src, entry)
+        let header = self.section.header(self.state == State::FileHeader)?;
+        let entry = self.section.entry(&header, finding);
+        (callbacks.on_entry)(header.src, entry)
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Old,
+    New,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resolution {
+    Unresolved,
+    /// `a/P b/P` split of a raw header; a `rename/copy from` line may still re-split it.
+    Symmetric,
+    Exact,
+}
+
+/// Per-section metadata; every path and oid is a range into one reused, bounded `meta` buffer.
 struct Section {
-    header: Vec<u8>,
-    src: Option<String>,
-    dst: Option<String>,
-    rename_from: Option<Vec<u8>>,
-    rename_to: Option<Vec<u8>>,
-    copy_from: Option<Vec<u8>>,
-    copy_to: Option<Vec<u8>>,
-    minus: Option<Option<Vec<u8>>>,
-    plus: Option<Option<Vec<u8>>>,
-    old_mode: Option<String>,
-    new_mode: Option<String>,
+    meta: Vec<u8>,
+    raw_header: Option<Range<usize>>,
+    src: Range<usize>,
+    dst: Range<usize>,
+    resolution: Resolution,
+    old_oid: Range<usize>,
+    new_oid: Range<usize>,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+    moved: Option<u8>,
+    moved_to_seen: bool,
     new_file: bool,
     deleted: bool,
     binary: bool,
@@ -265,6 +319,105 @@ struct Section {
 }
 
 impl Section {
+    fn new() -> Self {
+        Self {
+            meta: Vec::with_capacity(SCRATCH_BYTES),
+            ..Self::blank()
+        }
+    }
+
+    fn blank() -> Self {
+        Self {
+            meta: Vec::new(),
+            raw_header: None,
+            src: 0..0,
+            dst: 0..0,
+            resolution: Resolution::Unresolved,
+            old_oid: 0..0,
+            new_oid: 0..0,
+            old_mode: None,
+            new_mode: None,
+            moved: None,
+            moved_to_seen: false,
+            new_file: false,
+            deleted: false,
+            binary: false,
+            submodule: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<Range<usize>, Status> {
+        let start = self.meta.len();
+        if start + bytes.len() > SCRATCH_BYTES {
+            return Err(unavailable());
+        }
+        self.meta.extend_from_slice(bytes);
+        Ok(start..self.meta.len())
+    }
+
+    fn push_unquoted(&mut self, input: &[u8]) -> Result<(Range<usize>, usize), Status> {
+        let start = self.meta.len();
+        let meta = &mut self.meta;
+        let used = unquote_with(input, |byte| {
+            if meta.len() >= SCRATCH_BYTES {
+                return Err(unavailable());
+            }
+            meta.push(byte);
+            Ok(())
+        })?;
+        Ok((start..self.meta.len(), used))
+    }
+
+    fn start(&mut self, rest: &[u8]) -> Result<(), Status> {
+        let mut meta = std::mem::take(&mut self.meta);
+        meta.clear();
+        *self = Self {
+            meta,
+            ..Self::blank()
+        };
+        if rest.first() == Some(&b'"') {
+            let (src, used) = self.push_unquoted(rest)?;
+            let tail = rest[used..].strip_prefix(b" ").ok_or_else(unavailable)?;
+            let dst = self.push_token(tail)?;
+            self.set_split(src, dst)
+        } else if let Some(at) = rest.iter().position(|&b| b == b'"') {
+            if at < 2 || rest[at - 1] != b' ' {
+                return Err(unavailable());
+            }
+            let src = self.push(&rest[..at - 1])?;
+            let dst = self.push_token(&rest[at..])?;
+            self.set_split(src, dst)
+        } else {
+            let raw = self.push(rest)?;
+            self.raw_header = Some(raw.clone());
+            if let Some((src, dst)) = symmetric_split(&self.meta[raw.clone()]) {
+                self.src = raw.start + src.start..raw.start + src.end;
+                self.dst = raw.start + dst.start..raw.start + dst.end;
+                self.resolution = Resolution::Symmetric;
+            }
+            Ok(())
+        }
+    }
+
+    fn push_token(&mut self, input: &[u8]) -> Result<Range<usize>, Status> {
+        if input.first() == Some(&b'"') {
+            let (range, used) = self.push_unquoted(input)?;
+            if used != input.len() {
+                return Err(unavailable());
+            }
+            Ok(range)
+        } else {
+            self.push(input)
+        }
+    }
+
+    fn set_split(&mut self, src: Range<usize>, dst: Range<usize>) -> Result<(), Status> {
+        self.src = strip_side(&self.meta, src, b"a/")?;
+        self.dst = strip_side(&self.meta, dst, b"b/")?;
+        self.resolution = Resolution::Exact;
+        Ok(())
+    }
+
     fn extended_header(&mut self, line: &[u8]) -> Result<(), Status> {
         if let Some(mode) = line.strip_prefix(b"old mode ") {
             set_once(&mut self.old_mode, parse_mode(mode)?)
@@ -273,10 +426,10 @@ impl Section {
         } else if let Some(mode) = line.strip_prefix(b"deleted file mode ") {
             self.deleted = true;
             set_once(&mut self.old_mode, parse_mode(mode)?)?;
-            set_once(&mut self.new_mode, ZERO_MODE.to_owned())
+            set_once(&mut self.new_mode, 0)
         } else if let Some(mode) = line.strip_prefix(b"new file mode ") {
             self.new_file = true;
-            set_once(&mut self.old_mode, ZERO_MODE.to_owned())?;
+            set_once(&mut self.old_mode, 0)?;
             set_once(&mut self.new_mode, parse_mode(mode)?)
         } else if let Some(pct) = line
             .strip_prefix(b"similarity index ")
@@ -288,13 +441,13 @@ impl Section {
             }
             Ok(())
         } else if let Some(path) = line.strip_prefix(b"rename from ") {
-            set_once(&mut self.rename_from, header_path(path)?)
+            self.moved_from(b'R', path)
         } else if let Some(path) = line.strip_prefix(b"rename to ") {
-            set_once(&mut self.rename_to, header_path(path)?)
+            self.moved_to(b'R', path)
         } else if let Some(path) = line.strip_prefix(b"copy from ") {
-            set_once(&mut self.copy_from, header_path(path)?)
+            self.moved_from(b'C', path)
         } else if let Some(path) = line.strip_prefix(b"copy to ") {
-            set_once(&mut self.copy_to, header_path(path)?)
+            self.moved_to(b'C', path)
         } else if let Some(rest) = line.strip_prefix(b"index ") {
             self.index_line(rest)
         } else if line.starts_with(b"Binary files ") && line.ends_with(b" differ") {
@@ -308,6 +461,46 @@ impl Section {
         }
     }
 
+    fn moved_from(&mut self, kind: u8, path: &[u8]) -> Result<(), Status> {
+        if self.moved.is_some() || path.is_empty() {
+            return Err(unavailable());
+        }
+        self.moved = Some(kind);
+        if self.resolution != Resolution::Exact && path.first() != Some(&b'"') {
+            let raw = self.raw_header.clone().ok_or_else(unavailable)?;
+            let header = &self.meta[raw.clone()];
+            let src_end = 2 + path.len();
+            if header.starts_with(b"a/")
+                && header.get(2..src_end) == Some(path)
+                && header[src_end..].starts_with(b" b/")
+                && header.len() > src_end + 3
+            {
+                self.src = raw.start + 2..raw.start + src_end;
+                self.dst = raw.start + src_end + 3..raw.end;
+                self.resolution = Resolution::Exact;
+                return Ok(());
+            }
+        }
+        if self.resolution != Resolution::Exact
+            || !path_eq(path, b"", &self.meta[self.src.clone()])?
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    fn moved_to(&mut self, kind: u8, path: &[u8]) -> Result<(), Status> {
+        if self.moved != Some(kind)
+            || self.moved_to_seen
+            || self.resolution != Resolution::Exact
+            || !path_eq(path, b"", &self.meta[self.dst.clone()])?
+        {
+            return Err(unavailable());
+        }
+        self.moved_to_seen = true;
+        Ok(())
+    }
+
     fn index_line(&mut self, rest: &[u8]) -> Result<(), Status> {
         let (hashes, mode) = match rest.iter().position(|&b| b == b' ') {
             Some(at) => (&rest[..at], Some(&rest[at + 1..])),
@@ -318,119 +511,106 @@ impl Section {
             .position(|w| w == b"..")
             .ok_or_else(unavailable)?;
         let (old, new) = (&hashes[..at], &hashes[at + 2..]);
-        if old.is_empty() || new.is_empty() || !old.iter().chain(new).all(u8::is_ascii_hexdigit) {
+        let valid = |oid: &[u8]| {
+            !oid.is_empty() && oid.len() <= 64 && oid.iter().all(u8::is_ascii_hexdigit)
+        };
+        if !valid(old) || !valid(new) || !self.old_oid.is_empty() {
             return Err(unavailable());
         }
+        self.old_oid = self.push(old)?;
+        self.new_oid = self.push(new)?;
         if let Some(mode) = mode {
             let mode = parse_mode(mode)?;
-            set_once(&mut self.old_mode, mode.clone())?;
+            set_once(&mut self.old_mode, mode)?;
             set_once(&mut self.new_mode, mode)?;
         }
         Ok(())
     }
 
-    fn resolve(&mut self) -> Result<(), Status> {
-        if self.dst.is_some() {
-            return Ok(());
-        }
-        let moved = match (
-            &self.rename_from,
-            &self.rename_to,
-            &self.copy_from,
-            &self.copy_to,
-        ) {
-            (None, None, None, None) => None,
-            (Some(from), Some(to), None, None) | (None, None, Some(from), Some(to)) => {
-                Some((from.clone(), to.clone()))
-            }
-            _ => return Err(unavailable()),
-        };
-        let (src, dst) = match split_header(&self.header)? {
-            Some(paths) => paths,
-            None => match moved.clone() {
-                Some((from, to)) => {
-                    if self.header != joined_header(&from, &to) {
-                        return Err(unavailable());
-                    }
-                    (from, to)
-                }
-                None => symmetric_header(&self.header)?,
-            },
-        };
-        match &moved {
-            Some((from, to)) if *from != src || *to != dst => return Err(unavailable()),
-            None if src != dst => return Err(unavailable()),
-            _ => {}
-        }
-        match &self.minus {
-            Some(Some(path)) if *path != src => return Err(unavailable()),
-            Some(None) if !self.new_file => return Err(unavailable()),
-            _ => {}
-        }
-        match &self.plus {
-            Some(Some(path)) if *path != dst => return Err(unavailable()),
-            Some(None) if !self.deleted => return Err(unavailable()),
-            _ => {}
-        }
-        if self.new_file && self.deleted {
+    fn side_line(&mut self, rest: &[u8], side: Side) -> Result<(), Status> {
+        if self.binary {
             return Err(unavailable());
         }
-        self.src = Some(String::from_utf8(src).map_err(|_| unavailable())?);
-        self.dst = Some(String::from_utf8(dst).map_err(|_| unavailable())?);
+        let (null_ok, prefix, path) = match side {
+            Side::Old => (self.new_file, b"a/", &self.src),
+            Side::New => (self.deleted, b"b/", &self.dst),
+        };
+        if rest == b"/dev/null" {
+            return if null_ok { Ok(()) } else { Err(unavailable()) };
+        }
+        let rest = rest.strip_suffix(b"\t").unwrap_or(rest);
+        if self.resolution == Resolution::Unresolved
+            || !path_eq(rest, prefix, &self.meta[path.clone()])?
+        {
+            return Err(unavailable());
+        }
         Ok(())
     }
 
-    fn into_entry(
-        self,
-        finding: Option<&'static str>,
-    ) -> Result<(String, v1::VerificationEntry), Status> {
-        let (Some(src), Some(path)) = (self.src, self.dst) else {
+    fn dst(&self) -> Result<&str, Status> {
+        std::str::from_utf8(&self.meta[self.dst.clone()]).map_err(|_| unavailable())
+    }
+
+    fn header(&self, hunkless: bool) -> Result<SectionHeader<'_>, Status> {
+        let consistent = match self.moved {
+            Some(_) => self.moved_to_seen,
+            None => self.meta[self.src.clone()] == self.meta[self.dst.clone()],
+        };
+        if self.resolution == Resolution::Unresolved
+            || !consistent
+            || (self.new_file && self.deleted)
+        {
             return Err(unavailable());
+        }
+        let text = |range: &Range<usize>| {
+            std::str::from_utf8(&self.meta[range.clone()]).map_err(|_| unavailable())
         };
-        let change_kind = if self.new_file {
-            "A"
-        } else if self.deleted {
-            "D"
-        } else if self.rename_from.is_some() {
-            "R"
-        } else if self.copy_from.is_some() {
-            "C"
-        } else {
-            "M"
+        let kind = match (self.new_file, self.deleted, self.moved) {
+            (true, _, _) => b'A',
+            (_, true, _) => b'D',
+            (_, _, Some(kind)) => kind,
+            _ => b'M',
         };
-        let old_mode = self.old_mode.unwrap_or_default();
-        let new_mode = self.new_mode.unwrap_or_default();
-        let has_mode = |mode: &str| old_mode == mode || new_mode == mode;
+        Ok(SectionHeader {
+            src: text(&self.src)?,
+            dst: text(&self.dst)?,
+            old_mode: self.old_mode,
+            new_mode: self.new_mode,
+            old_oid: text(&self.old_oid)?,
+            new_oid: text(&self.new_oid)?,
+            kind,
+            binary: self.binary,
+            hunkless,
+        })
+    }
+
+    fn entry(
+        &self,
+        header: &SectionHeader<'_>,
+        finding: Option<&'static str>,
+    ) -> v1::VerificationEntry {
         let metadata = if self.binary {
             Some("binary")
-        } else if self.submodule || has_mode("160000") {
-            Some("submodule")
-        } else if has_mode("120000") {
-            Some("symlink")
-        } else if !old_mode.is_empty()
-            && !new_mode.is_empty()
-            && old_mode != ZERO_MODE
-            && new_mode != ZERO_MODE
-            && old_mode != new_mode
-        {
-            Some("mode")
+        } else if self.submodule {
+            Some(MetadataKind::Submodule.reason())
         } else {
-            None
+            classify_modes(self.old_mode.unwrap_or(0), self.new_mode.unwrap_or(0))
+                .map(MetadataKind::reason)
         };
         let (status, reason) = match (finding, metadata) {
             (Some(rule), _) => (Status::Failed, Some(rule)),
             (None, Some(kind)) => (Status::MetadataChanged, Some(kind)),
             (None, None) => (Status::Passed, None),
         };
-        let entry = v1::VerificationEntry {
-            path,
-            old_mode,
-            new_mode,
-            change_kind: change_kind.to_owned(),
+        let mode = |mode: Option<u32>| mode.map(|m| format!("{m:06o}")).unwrap_or_default();
+        v1::VerificationEntry {
+            path: header.dst.to_owned(),
+            old_mode: mode(self.old_mode),
+            new_mode: mode(self.new_mode),
+            change_kind: char::from(header.kind).to_string(),
             status: Some(status as i32),
             reason: reason.map(str::to_owned),
-        };
-        Ok((src, entry))
+        }
     }
 }
 
@@ -444,11 +624,90 @@ fn set_once<T: PartialEq>(slot: &mut Option<T>, value: T) -> Result<(), Status> 
     }
 }
 
-fn parse_mode(mode: &[u8]) -> Result<String, Status> {
+fn parse_mode(mode: &[u8]) -> Result<u32, Status> {
     if mode.len() != 6 || !mode.iter().all(|b| (b'0'..=b'7').contains(b)) {
         return Err(unavailable());
     }
-    String::from_utf8(mode.to_vec()).map_err(|_| unavailable())
+    Ok(mode.iter().fold(0, |acc, b| acc * 8 + u32::from(b - b'0')))
+}
+
+fn strip_side(meta: &[u8], range: Range<usize>, prefix: &[u8]) -> Result<Range<usize>, Status> {
+    if meta[range.clone()].starts_with(prefix) && range.len() > prefix.len() {
+        Ok(range.start + prefix.len()..range.end)
+    } else {
+        Err(unavailable())
+    }
+}
+
+/// `a/P b/P` with raw tokens: the only split where both sides agree; ranges are relative to `rest`.
+fn symmetric_split(rest: &[u8]) -> Option<(Range<usize>, Range<usize>)> {
+    if rest.len() < 7 || rest.len().is_multiple_of(2) {
+        return None;
+    }
+    let mid = (rest.len() - 1) / 2;
+    let symmetric = rest.starts_with(b"a/")
+        && rest[mid] == b' '
+        && rest[mid + 1..].starts_with(b"b/")
+        && rest[2..mid] == rest[mid + 3..];
+    symmetric.then(|| (2..mid, mid + 3..rest.len()))
+}
+
+/// Compares a raw or C-quoted path token to `prefix + expected` without allocating.
+fn path_eq(token: &[u8], prefix: &[u8], expected: &[u8]) -> Result<bool, Status> {
+    if token.first() != Some(&b'"') {
+        return Ok(token.len() == prefix.len() + expected.len()
+            && token.starts_with(prefix)
+            && &token[prefix.len()..] == expected);
+    }
+    let mut want = prefix.iter().chain(expected);
+    let mut equal = true;
+    let used = unquote_with(token, |byte| {
+        equal &= want.next() == Some(&byte);
+        Ok(())
+    })?;
+    Ok(used == token.len() && equal && want.next().is_none())
+}
+
+/// Decodes git's C-style quoting (`quote_c_style`) into `sink`; returns the bytes consumed.
+fn unquote_with(
+    input: &[u8],
+    mut sink: impl FnMut(u8) -> Result<(), Status>,
+) -> Result<usize, Status> {
+    let mut i = 1;
+    let mut empty = true;
+    loop {
+        let byte = *input.get(i).ok_or_else(unavailable)?;
+        i += 1;
+        let decoded = match byte {
+            b'"' => return if empty { Err(unavailable()) } else { Ok(i) },
+            b'\\' => {
+                let esc = *input.get(i).ok_or_else(unavailable)?;
+                i += 1;
+                match esc {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b't' => b'\t',
+                    b'n' => b'\n',
+                    b'v' => 0x0b,
+                    b'f' => 0x0c,
+                    b'r' => b'\r',
+                    b'"' | b'\\' => esc,
+                    b'0'..=b'3' => {
+                        let digits = input.get(i..i + 2).ok_or_else(unavailable)?;
+                        if !digits.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                            return Err(unavailable());
+                        }
+                        i += 2;
+                        ((esc - b'0') << 6) | ((digits[0] - b'0') << 3) | (digits[1] - b'0')
+                    }
+                    _ => return Err(unavailable()),
+                }
+            }
+            _ => byte,
+        };
+        empty = false;
+        sink(decoded)?;
+    }
 }
 
 /// `@@ -a[,b] +c[,d] @@[ context]` → `(b, d)`; omitted counts are 1.
@@ -481,120 +740,6 @@ fn parse_number(input: &[u8]) -> Result<(u64, &[u8]), Status> {
         .iter()
         .fold(0u64, |acc, b| acc * 10 + u64::from(b - b'0'));
     Ok((value, &input[len..]))
-}
-
-/// A `rename/copy from|to` path: C-quoted or raw to end of line.
-fn header_path(input: &[u8]) -> Result<Vec<u8>, Status> {
-    if input.first() == Some(&b'"') {
-        let (path, used) = unquote(input)?;
-        if used != input.len() {
-            return Err(unavailable());
-        }
-        Ok(path)
-    } else if input.is_empty() {
-        Err(unavailable())
-    } else {
-        Ok(input.to_vec())
-    }
-}
-
-/// A `---`/`+++` path: `/dev/null` → `None`, else `<prefix><path>` with git's optional trailing tab.
-fn diff_side_path(input: &[u8], prefix: &[u8]) -> Result<Option<Vec<u8>>, Status> {
-    if input == b"/dev/null" {
-        return Ok(None);
-    }
-    let input = input.strip_suffix(b"\t").unwrap_or(input);
-    let full = header_path(input)?;
-    full.strip_prefix(prefix)
-        .filter(|path| !path.is_empty())
-        .map(|path| Some(path.to_vec()))
-        .ok_or_else(unavailable)
-}
-
-/// Splits `a/<src> b/<dst>` when quoting makes it unambiguous; `None` for two raw tokens.
-fn split_header(rest: &[u8]) -> Result<Option<PathPair>, Status> {
-    let (src, dst) = if rest.first() == Some(&b'"') {
-        let (src, used) = unquote(rest)?;
-        let tail = rest[used..].strip_prefix(b" ").ok_or_else(unavailable)?;
-        (src, header_path(tail)?)
-    } else if let Some(at) = rest.iter().position(|&b| b == b'"') {
-        if at < 2 || rest[at - 1] != b' ' {
-            return Err(unavailable());
-        }
-        (rest[..at - 1].to_vec(), header_path(&rest[at..])?)
-    } else {
-        return Ok(None);
-    };
-    Ok(Some((strip_side(src, b"a/")?, strip_side(dst, b"b/")?)))
-}
-
-fn strip_side(path: Vec<u8>, prefix: &[u8]) -> Result<Vec<u8>, Status> {
-    match path.strip_prefix(prefix) {
-        Some(rest) if !rest.is_empty() => Ok(rest.to_vec()),
-        _ => Err(unavailable()),
-    }
-}
-
-fn joined_header(src: &[u8], dst: &[u8]) -> Vec<u8> {
-    [b"a/", src, b" b/", dst].concat()
-}
-
-/// `a/P b/P` with raw tokens: the only split where both sides agree.
-fn symmetric_header(rest: &[u8]) -> Result<PathPair, Status> {
-    if rest.len() < 7 || rest.len().is_multiple_of(2) {
-        return Err(unavailable());
-    }
-    let mid = (rest.len() - 1) / 2;
-    let (left, right) = (&rest[..mid], &rest[mid + 1..]);
-    match (left.strip_prefix(b"a/"), right.strip_prefix(b"b/")) {
-        (Some(src), Some(dst)) if rest[mid] == b' ' && src == dst => {
-            Ok((src.to_vec(), dst.to_vec()))
-        }
-        _ => Err(unavailable()),
-    }
-}
-
-/// Decodes git's C-style quoting (`quote_c_style`); returns the path and bytes consumed.
-fn unquote(input: &[u8]) -> Result<(Vec<u8>, usize), Status> {
-    let mut out = Vec::new();
-    let mut i = 1;
-    loop {
-        let byte = *input.get(i).ok_or_else(unavailable)?;
-        i += 1;
-        match byte {
-            b'"' => {
-                return if out.is_empty() {
-                    Err(unavailable())
-                } else {
-                    Ok((out, i))
-                };
-            }
-            b'\\' => {
-                let esc = *input.get(i).ok_or_else(unavailable)?;
-                i += 1;
-                out.push(match esc {
-                    b'a' => 0x07,
-                    b'b' => 0x08,
-                    b't' => b'\t',
-                    b'n' => b'\n',
-                    b'v' => 0x0b,
-                    b'f' => 0x0c,
-                    b'r' => b'\r',
-                    b'"' | b'\\' => esc,
-                    b'0'..=b'3' => {
-                        let digits = input.get(i..i + 2).ok_or_else(unavailable)?;
-                        if !digits.iter().all(|b| (b'0'..=b'7').contains(b)) {
-                            return Err(unavailable());
-                        }
-                        i += 2;
-                        ((esc - b'0') << 6) | ((digits[0] - b'0') << 3) | (digits[1] - b'0')
-                    }
-                    _ => return Err(unavailable()),
-                });
-            }
-            _ => out.push(byte),
-        }
-    }
 }
 
 fn fill<R: BufRead>(reader: &mut R) -> Result<&[u8], Status> {
@@ -786,8 +931,30 @@ mod tests {
 
     use super::*;
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct OwnedHeader {
+        src: String,
+        dst: String,
+        old_mode: Option<u32>,
+        new_mode: Option<u32>,
+        old_oid: String,
+        new_oid: String,
+        kind: u8,
+        binary: bool,
+        hunkless: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Event {
+        Header(String),
+        Added(String),
+        Entry(String),
+    }
+
     #[derive(Debug, Default)]
     struct Run {
+        headers: Vec<OwnedHeader>,
+        events: Vec<Event>,
         entries: Vec<(String, v1::VerificationEntry)>,
         added: Vec<(String, Vec<u8>)>,
         result: Option<Result<DiffCounts, Status>>,
@@ -808,22 +975,45 @@ mod tests {
     }
 
     fn scan(input: &[u8], capacity: usize, overlap: usize) -> Run {
-        let mut run = Run::default();
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut headers = Vec::new();
         let mut added = Vec::new();
         let mut entries = Vec::new();
         let result = scan_patch(
             BufReader::with_capacity(capacity, input),
             overlap,
-            &mut |path, bytes| added.push((path.to_owned(), bytes.to_vec())),
+            &mut |h| {
+                events.borrow_mut().push(Event::Header(h.dst.to_owned()));
+                headers.push(OwnedHeader {
+                    src: h.src.to_owned(),
+                    dst: h.dst.to_owned(),
+                    old_mode: h.old_mode,
+                    new_mode: h.new_mode,
+                    old_oid: h.old_oid.to_owned(),
+                    new_oid: h.new_oid.to_owned(),
+                    kind: h.kind,
+                    binary: h.binary,
+                    hunkless: h.hunkless,
+                });
+                Ok(())
+            },
+            &mut |path, bytes| {
+                events.borrow_mut().push(Event::Added(path.to_owned()));
+                added.push((path.to_owned(), bytes.to_vec()));
+            },
             &mut |src, entry| {
+                events.borrow_mut().push(Event::Entry(entry.path.clone()));
                 entries.push((src.to_owned(), entry));
                 Ok(())
             },
         );
-        run.added = added;
-        run.entries = entries;
-        run.result = Some(result);
-        run
+        Run {
+            headers,
+            events: events.into_inner(),
+            entries,
+            added,
+            result: Some(result),
+        }
     }
 
     fn ok(input: &[u8]) -> Run {
@@ -939,6 +1129,7 @@ index bca70f3..4286f42 100644
             let run = scan(PROBE, capacity, 4096);
             assert_eq!(run.result, reference.result, "capacity {capacity}");
             assert_eq!(run.entries, reference.entries, "capacity {capacity}");
+            assert_eq!(run.headers, reference.headers, "capacity {capacity}");
             for (path, _) in &reference.entries {
                 assert_eq!(
                     run.added_for(path),
@@ -1180,10 +1371,127 @@ index 0000000..8ba3a16
     #[test]
     fn on_entry_error_stops_the_scan() {
         let mut calls = 0;
-        let result = scan_patch(PROBE, 4096, &mut |_, _| {}, &mut |_, _| {
+        let result = scan_patch(PROBE, 4096, &mut |_| Ok(()), &mut |_, _| {}, &mut |_, _| {
             calls += 1;
             Err(Status::OutOfScope)
         });
         assert_eq!((result, calls), (Err(Status::OutOfScope), 1));
+    }
+
+    #[test]
+    fn header_fires_before_hunk_bytes_and_carries_raw_fields() {
+        let run = ok(PROBE);
+        let f = run
+            .events
+            .iter()
+            .position(|e| *e == Event::Header("f".into()))
+            .unwrap();
+        assert_eq!(run.events[f + 1], Event::Added("f".into()));
+        assert_eq!(run.events[f + 2], Event::Entry("f".into()));
+        assert_eq!(run.headers.len(), 9);
+        let rename = &run.headers[4];
+        assert_eq!(
+            rename,
+            &OwnedHeader {
+                src: "old.txt".into(),
+                dst: "new.txt".into(),
+                old_mode: Some(0o100644),
+                new_mode: Some(0o100644),
+                old_oid: "6532a12".into(),
+                new_oid: "9a8cbfd".into(),
+                kind: b'R',
+                binary: false,
+                hunkless: false,
+            }
+        );
+        let bin = &run.headers[0];
+        assert_eq!(
+            (
+                bin.kind,
+                bin.binary,
+                bin.hunkless,
+                bin.old_mode,
+                bin.new_mode
+            ),
+            (b'A', true, true, Some(0), Some(0o100644))
+        );
+        let mode_only = &run.headers[7];
+        assert_eq!(
+            (
+                mode_only.kind,
+                mode_only.hunkless,
+                mode_only.old_oid.as_str()
+            ),
+            (b'M', true, "")
+        );
+        let deleted = &run.headers[2];
+        assert_eq!(
+            (deleted.kind, deleted.old_mode, deleted.new_mode),
+            (b'D', Some(0o120000), Some(0))
+        );
+    }
+
+    #[test]
+    fn on_header_error_aborts_before_any_added_byte() {
+        let mut added = 0;
+        let mut entries = 0;
+        let result = scan_patch(
+            &b"diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n+x\n"[..],
+            4096,
+            &mut |_| Err(Status::OutOfScope),
+            &mut |_, _| added += 1,
+            &mut |_, _| {
+                entries += 1;
+                Ok(())
+            },
+        );
+        assert_eq!((result, added, entries), (Err(Status::OutOfScope), 0, 0));
+    }
+
+    #[test]
+    fn only_the_exact_no_newline_marker_is_accepted() {
+        err(b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n\\ Kein Zeilenumbruch\n+b\n");
+        err(b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+a\n\\ No newline at end of filex\n");
+        err(b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+a\n\\ No newline at end of file\n\\ No newline at end of file\n");
+        ok(b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+a\n\\ No newline at end of file\n");
+    }
+
+    #[test]
+    fn long_rename_paths_stay_within_section_bounds() {
+        let (old, new) = ("o".repeat(30_000), "n".repeat(30_000));
+        let input = format!(
+            "diff --git a/{old} b/{new}\nsimilarity index 90%\nrename from {old}\nrename to {new}\nindex 1111111..2222222 100644\n--- a/{old}\n+++ b/{new}\n@@ -1,0 +2 @@\n+x\n"
+        );
+        let run = ok(input.as_bytes());
+        assert_eq!(
+            (run.headers[0].src.len(), run.headers[0].dst.len()),
+            (30_000, 30_000)
+        );
+        assert_eq!(run.added_for(&new), b"x\n");
+        let (old, new) = ("o".repeat(33_000), "n".repeat(33_000));
+        err(format!("diff --git a/{old} b/{new}\nrename from {old}\nrename to {new}\n").as_bytes());
+        let quoted = "\\303\\251".repeat(4_000);
+        let run = ok(format!("diff --git \"a/{quoted}\" \"b/{quoted}x\"\nrename from \"{quoted}\"\nrename to \"{quoted}x\"\n").as_bytes());
+        assert_eq!(
+            (run.headers[0].src.clone(), run.headers[0].dst.len()),
+            ("é".repeat(4_000), 8_001)
+        );
+    }
+
+    #[test]
+    fn classify_modes_orders_submodule_symlink_mode() {
+        assert_eq!(
+            classify_modes(0o160000, 0o120000),
+            Some(MetadataKind::Submodule)
+        );
+        assert_eq!(
+            classify_modes(0o120000, 0o100644),
+            Some(MetadataKind::Symlink)
+        );
+        assert_eq!(classify_modes(0, 0o120000), Some(MetadataKind::Symlink));
+        assert_eq!(classify_modes(0o100644, 0o100755), Some(MetadataKind::Mode));
+        assert_eq!(classify_modes(0, 0o100755), None);
+        assert_eq!(classify_modes(0o100644, 0o100644), None);
+        assert_eq!(MetadataKind::Symlink.reason(), "symlink");
     }
 }
