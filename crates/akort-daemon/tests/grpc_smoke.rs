@@ -3450,7 +3450,7 @@ async fn uncertain_fenced_intent_is_listed_as_mission_blocker_across_two_restart
                     ..Default::default()
                 }),
                 blockers: Some(v1::Ref {
-                    kind: format!("mission_fenced:{}", ids::MISSION_LIVE),
+                    kind: "mission_fenced".into(),
                     id: ids::MISSION_LIVE.into(),
                     ..Default::default()
                 }),
