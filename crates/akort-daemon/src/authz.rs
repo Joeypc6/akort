@@ -1214,6 +1214,17 @@ fn authorize_agent_read(
             {
                 return Err(Status::permission_denied("cross-mission scope read denied"));
             }
+            let own_line = |lead: &str| {
+                is_same_or_descendant(state, agent_id, lead)
+                    || is_same_or_descendant(state, lead, agent_id)
+            };
+            if role != CanonicalRole::Root
+                && non_empty(lead.as_ref()).is_some_and(|lead| !own_line(lead))
+            {
+                return Err(Status::permission_denied(
+                    "scope read restricted to own ancestry line",
+                ));
+            }
             Ok(())
         }
         ReadScope::Docs {

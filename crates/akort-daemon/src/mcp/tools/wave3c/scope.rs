@@ -56,19 +56,45 @@ fn parse_criteria(
             let item = item.as_object().ok_or_else(|| {
                 McpError::InvalidArgument("acceptance_criteria items must be objects".into())
             })?;
-            reject_unknown_keys(item, &["id", "description", "status", "evidence_ref"])?;
+            reject_unknown_keys(
+                item,
+                &[
+                    "id",
+                    "description",
+                    "status",
+                    "evidence_ref",
+                    "waived_by",
+                    "reason",
+                ],
+            )?;
             let state = opt_str(item, "status")?
                 .map(parse_criterion_state)
                 .transpose()?
                 .unwrap_or(v1::ScopeCriterionState::Open);
+            let reason = opt_str(item, "reason")?.map(str::trim);
+            if reason.is_some_and(str::is_empty) {
+                return Err(McpError::InvalidArgument(
+                    "criterion reason must be non-empty".into(),
+                ));
+            }
+            let waiving = state == v1::ScopeCriterionState::Waived;
+            if waiving && reason.is_none() {
+                return Err(McpError::InvalidArgument(
+                    "a waived criterion requires a reason".into(),
+                ));
+            }
+            if opt_str(item, "waived_by")?.is_some_and(|by| by != actor.principal) {
+                return Err(McpError::InvalidArgument(
+                    "waived_by must be the calling principal".into(),
+                ));
+            }
             Ok(v1::ScopeCriterion {
                 id: req_str(item, "id")?.to_owned(),
                 description: opt_str(item, "description")?.unwrap_or_default().to_owned(),
                 state: Some(state as i32),
                 evidence_ref: opt_ref(item, "evidence_ref")?,
-                waived_by: (state == v1::ScopeCriterionState::Waived)
-                    .then(|| actor.principal.clone()),
-                reason: None,
+                waived_by: waiving.then(|| actor.principal.clone()),
+                reason: reason.map(str::to_owned),
             })
         })
         .collect()
@@ -133,7 +159,7 @@ fn scope_json(scope: &v1::LeadScope) -> Value {
     })
 }
 
-/// `akort.scope_manage`: the caller's own ledger in its mission (or `mission_id`).
+/// `akort.scope_manage`: the ledger of `agent_id` (default: the caller) in the caller's mission (or `mission_id`).
 pub(in crate::mcp::tools) async fn dispatch_scope_manage(
     daemon: &AkortDaemon,
     actor: &Actor,
@@ -141,7 +167,7 @@ pub(in crate::mcp::tools) async fn dispatch_scope_manage(
     args: &Map<String, Value>,
     request_id: &str,
 ) -> Result<(Value, bool), McpError> {
-    let mut allowed = vec!["action", "mission_id", "client_request_id"];
+    let mut allowed = vec!["action", "mission_id", "agent_id", "client_request_id"];
     if action == "update" {
         allowed.push("expected_revision");
         allowed.extend_from_slice(SCOPE_UPDATE_KEYS);
@@ -152,7 +178,16 @@ pub(in crate::mcp::tools) async fn dispatch_scope_manage(
         ActorKind::Owner | ActorKind::Device => None,
     };
     let mission_id = opt_str(args, "mission_id")?;
-    let target = default_target(daemon, actor, mission_id, None, None, None, self_agent);
+    let ledger_agent = opt_str(args, "agent_id")?.filter(|id| !id.is_empty());
+    let target = default_target(
+        daemon,
+        actor,
+        mission_id,
+        None,
+        None,
+        None,
+        ledger_agent.or(self_agent),
+    );
     match action {
         "update" => {
             let expected_revision = req_u64(args, "expected_revision")?;
@@ -350,6 +385,212 @@ pub(in crate::mcp::tools) mod tests {
             1,
             pin,
         )
+    }
+
+    async fn scope_call(
+        daemon: &AkortDaemon,
+        actor: &Actor,
+        access: Access,
+        args: Value,
+    ) -> Result<Value, McpError> {
+        dispatch_mcp_tool(daemon, actor, McpTool::ScopeManage, access, &args).await
+    }
+
+    #[tokio::test]
+    async fn scope_manage_agent_id_reaches_child_ledgers_and_denies_non_ancestors() {
+        let (daemon, dir) = open_daemon("scope-agent-id");
+        let coordinator = live_agent(&daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+        let parent = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
+        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_CLIENT).await;
+        let sibling = live_agent(&daemon, ids::AGENT_CLIENT, "lead").await;
+        let child = ids::AGENT_EVENTS;
+
+        let update = scope_call(
+            &daemon,
+            &coordinator,
+            Access::Full,
+            json!({ "action": "update", "agent_id": child, "expected_revision": 0, "objective": "coordinator set" }),
+        )
+        .await
+        .expect("coordinator updates child ledger");
+        assert_eq!(update["phase"], "completed", "{update}");
+        let read = |actor: &Actor, action: &'static str| {
+            let (daemon, actor) = (daemon.clone(), actor.clone());
+            async move {
+                scope_call(
+                    &daemon,
+                    &actor,
+                    Access::Subtree,
+                    json!({ "action": action, "agent_id": child }),
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            read(&coordinator, "get").await.expect("coordinator get")["objective"],
+            "coordinator set"
+        );
+        assert_eq!(
+            read(&parent, "get").await.expect("ancestor lead get")["agent_id"],
+            child
+        );
+        assert_eq!(
+            read(&parent, "check_criteria")
+                .await
+                .expect("ancestor check")["complete"],
+            true
+        );
+        let parent_update = scope_call(
+            &daemon,
+            &parent,
+            Access::Subtree,
+            json!({ "action": "update", "agent_id": child, "expected_revision": 1, "objective": "lead set" }),
+        )
+        .await
+        .expect("ancestor lead updates descendant ledger");
+        assert_eq!(parent_update["phase"], "completed", "{parent_update}");
+
+        for action in ["get", "check_criteria"] {
+            let denied = read(&sibling, action).await.expect_err("sibling read");
+            assert_eq!(denied.code(), "PERMISSION_DENIED", "{action}");
+        }
+        let denied = scope_call(
+            &daemon,
+            &sibling,
+            Access::Subtree,
+            json!({ "action": "update", "agent_id": child, "expected_revision": 2, "objective": "x" }),
+        )
+        .await
+        .expect_err("sibling update");
+        assert_eq!(denied.code(), "PERMISSION_DENIED");
+
+        let own = scope_call(
+            &daemon,
+            &sibling,
+            Access::Subtree,
+            json!({ "action": "get" }),
+        )
+        .await;
+        assert_eq!(own.expect_err("own ledger absent").code(), "NOT_FOUND");
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn scope_read_allows_descendant_reading_its_ancestor_line_over_grpc_path() {
+        let (daemon, dir) = open_daemon("scope-ancestor-read");
+        let coordinator = live_agent(&daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+        crate::mcp::tools::tests::install_live_pin(&daemon, ids::AGENT_ROUTE_REPLAY).await;
+        let reviewer = live_agent(&daemon, ids::AGENT_ROUTE_REPLAY, "reviewer").await;
+        let sibling = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
+        let parent = ids::AGENT_MAP_VIEW;
+        let set = scope_call(
+            &daemon,
+            &coordinator,
+            Access::Full,
+            json!({ "action": "update", "agent_id": parent, "expected_revision": 0, "objective": "parent scope" }),
+        )
+        .await
+        .expect("seed");
+        assert_eq!(set["phase"], "completed", "{set}");
+
+        let reviewer_read = scope_call(
+            &daemon,
+            &reviewer,
+            Access::ReadOnly,
+            json!({ "action": "get", "agent_id": parent }),
+        )
+        .await
+        .expect("child reviewer reads its parent lead's ledger");
+        assert_eq!(reviewer_read["objective"], "parent scope");
+
+        let target = default_target(&daemon, &sibling, None, None, None, None, Some(parent));
+        for actor in [&reviewer, &sibling] {
+            let scope = ReadScope::Scope {
+                mission_id: target.mission_id.clone(),
+                agent_id: target.entity_id.clone(),
+            };
+            let target = target.clone();
+            let result = daemon
+                .read_sql_authorized(actor, scope, move |sql| {
+                    plan_engine::scope::get_scope(sql, &target)
+                })
+                .await;
+            if std::ptr::eq(actor, &reviewer) {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                assert_eq!(
+                    result.expect_err("sibling").code(),
+                    tonic::Code::PermissionDenied
+                );
+            }
+        }
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn criterion_waive_over_mcp_is_root_only_and_needs_a_reason() {
+        let (daemon, dir) = open_daemon("scope-waive");
+        let root = live_agent(&daemon, ids::AGENT_COORDINATOR, "coordinator").await;
+        let lead = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
+        let waive = |reason: Value| {
+            json!({
+                "action": "update",
+                "expected_revision": 0,
+                "acceptance_criteria": [{ "id": "c1", "status": "waived", "waived_by": null, "reason": reason }],
+            })
+        };
+
+        let denied = scope_call(&daemon, &lead, Access::Subtree, waive(json!("not needed")))
+            .await
+            .expect("typed rejection");
+        assert_eq!(denied["phase"], "rejected", "{denied}");
+        assert!(
+            denied["issue"]["code"]
+                .as_str()
+                .is_some_and(|c| c.contains("PERMISSION_DENIED")),
+            "{denied}"
+        );
+
+        for bad in [json!(""), json!("   "), Value::Null] {
+            let err = scope_call(&daemon, &root, Access::Full, {
+                let mut args = waive(bad);
+                args["agent_id"] = json!(ids::AGENT_LOCATION_STREAM);
+                args
+            })
+            .await
+            .expect_err("reason required");
+            assert_eq!(err.code(), "INVALID_ARGUMENT");
+        }
+        let spoof = scope_call(&daemon, &root, Access::Full, json!({
+            "action": "update", "agent_id": ids::AGENT_LOCATION_STREAM, "expected_revision": 0,
+            "acceptance_criteria": [{ "id": "c1", "status": "waived", "waived_by": "someone-else", "reason": "r" }],
+        }))
+        .await
+        .expect_err("waived_by must be the caller");
+        assert_eq!(spoof.code(), "INVALID_ARGUMENT");
+
+        let mut ok = waive(json!("superseded by c2"));
+        ok["agent_id"] = json!(ids::AGENT_LOCATION_STREAM);
+        ok["acceptance_criteria"][0]["waived_by"] = json!(root.principal);
+        let waived = scope_call(&daemon, &root, Access::Full, ok)
+            .await
+            .expect("root waives");
+        assert_eq!(waived["phase"], "completed", "{waived}");
+        let report = scope_call(
+            &daemon,
+            &root,
+            Access::Full,
+            json!({ "action": "check_criteria", "agent_id": ids::AGENT_LOCATION_STREAM }),
+        )
+        .await
+        .expect("check");
+        assert_eq!(report["waived"][0]["reason"], "superseded by c2");
+        assert_eq!(report["waived"][0]["waived_by"], json!(root.principal));
+        assert_eq!(report["complete"], true);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
