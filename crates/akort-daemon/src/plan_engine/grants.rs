@@ -1,6 +1,7 @@
 //! File-ownership grants: exclusive path locks per lane and their release.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
@@ -54,6 +55,49 @@ fn batch_paths(
         return Err(invalid());
     }
     Ok(paths)
+}
+
+/// Canonical paths overlap when equal or one is a directory prefix of the other at a segment boundary.
+pub(crate) fn paths_overlap(a: &str, b: &str) -> bool {
+    let nested = |outer: &str, inner: &str| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    a == b || nested(a, b) || nested(b, a)
+}
+
+/// Locks in `repo_id` overlapping any of the canonical `paths`, each lock once.
+/// Cost per requested path of depth d: d ancestor lookups plus one range scan over its descendants, O((d + k) log N) for N locks and k hits, so a 4,096-path batch never scans every lock.
+fn overlapping_locks<'a>(
+    tx: &'a Tx,
+    repo_id: &str,
+    paths: &BTreeSet<String>,
+) -> Vec<&'a v1::FileLock> {
+    let locks = tx.rows::<v1::FileLock>();
+    let mut hits: BTreeMap<&str, &v1::FileLock> = BTreeMap::new();
+    for path in paths {
+        let mut candidates = vec![lock_key(repo_id, path)];
+        candidates.extend(
+            path.match_indices('/')
+                .map(|(at, _)| lock_key(repo_id, &path[..at])),
+        );
+        let ancestors = candidates
+            .iter()
+            .filter_map(|key| locks.get_key_value(key.as_str()));
+        let below = format!("{}/", lock_key(repo_id, path));
+        let above = format!("{}0", lock_key(repo_id, path));
+        let range = (
+            Bound::Included(below.as_str()),
+            Bound::Excluded(above.as_str()),
+        );
+        for (key, lock) in ancestors.chain(locks.range::<str, _>(range)) {
+            if lock.repo_id == repo_id && paths_overlap(path, &lock.canonical_path) {
+                hits.insert(key, lock);
+            }
+        }
+    }
+    hits.into_values().collect()
 }
 
 /// Bumps the node's ownership, evidence and structural revisions after a lock-scope change.
@@ -111,9 +155,8 @@ pub(crate) fn grant_files(tx: &mut Tx, request: &v1::GrantFilesRequest) -> Decis
     for path in &raw_paths {
         paths.insert(canonical_path(path).ok_or_else(invalid)?);
     }
-    let conflicts: Vec<&v1::FileLock> = paths
-        .iter()
-        .filter_map(|path| tx.get::<v1::FileLock>(&lock_key(&request.repo_id, path)))
+    let conflicts: Vec<&v1::FileLock> = overlapping_locks(tx, &request.repo_id, &paths)
+        .into_iter()
         .filter(|lock| lock.holder_lane_id != lane_id)
         .collect();
     if let Some(first) = conflicts.first() {

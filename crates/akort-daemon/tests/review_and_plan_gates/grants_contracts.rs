@@ -770,3 +770,117 @@ async fn structural_revision_moves_with_scope_and_structure_changes_only() {
         "edges rewired to the milestone bump the surviving endpoints"
     );
 }
+
+#[tokio::test]
+async fn grant_conflicts_use_segment_prefix_overlap_in_both_directions() {
+    let dir = TestDir::new("grant-prefix");
+    let daemon = open_seeded(&dir, clock());
+    for lane in ["pre-a", "pre-b"] {
+        add_lane(&daemon, lane).await;
+    }
+
+    // Directory lock first, then a file beneath it.
+    assert_accepted(&grant(&daemon, "pre-a", REPO, 0, &["src/a/"], None).await);
+    assert!(daemon.read(|s| s.get::<v1::FileLock>("atlas-app:src/a").is_some()));
+    assert_rejected(
+        &grant(&daemon, "pre-b", REPO, 0, &["src/a/b.rs"], None).await,
+        IssueCode::GateBlocked,
+    );
+    assert_rejected(
+        &grant(
+            &daemon,
+            "pre-b",
+            REPO,
+            0,
+            &["src/a/deep/er/c.rs", "src/free.rs"],
+            None,
+        )
+        .await,
+        IssueCode::GateBlocked,
+    );
+    assert!(daemon.read(|s| s.get::<v1::FileLock>("atlas-app:src/free.rs").is_none()));
+
+    // File lock first, then its directory or an ancestor.
+    assert_accepted(&grant(&daemon, "pre-a", REPO, 1, &["src/c/d.rs"], None).await);
+    assert_rejected(
+        &grant(&daemon, "pre-b", REPO, 0, &["src/c/"], None).await,
+        IssueCode::GateBlocked,
+    );
+    assert_rejected(
+        &grant(&daemon, "pre-b", REPO, 0, &["src"], None).await,
+        IssueCode::GateBlocked,
+    );
+
+    // Segment boundaries: siblings sharing a name prefix do not overlap.
+    assert_accepted(
+        &grant(
+            &daemon,
+            "pre-b",
+            REPO,
+            0,
+            &["src/ab.rs", "src/cd/e.rs"],
+            None,
+        )
+        .await,
+    );
+    // The holder itself may nest inside its own directory lock.
+    assert_accepted(&grant(&daemon, "pre-a", REPO, 2, &["src/a/b.rs"], None).await);
+}
+
+#[tokio::test]
+async fn grant_overlap_check_stays_fast_for_a_full_batch_against_many_locks() {
+    let dir = TestDir::new("grant-prefix-scale");
+    let daemon = open_seeded(&dir, clock());
+    for lane in ["big-a", "big-b"] {
+        add_lane(&daemon, lane).await;
+    }
+    let owned: String = (0..4096)
+        .map(|i| format!("pkg{}/m{}/f.rs\n", i % 64, i))
+        .collect();
+    let owned = stage(
+        &daemon,
+        "big-a",
+        v1::StagePurpose::FileGrantPaths,
+        owned.into_bytes(),
+    )
+    .await;
+    assert_accepted(&grant(&daemon, "big-a", REPO, 0, &[], Some(owned)).await);
+
+    let disjoint: String = (0..4096)
+        .map(|i| format!("lib{}/m{}/g.rs\n", i % 64, i))
+        .collect();
+    let disjoint = stage(
+        &daemon,
+        "big-b",
+        v1::StagePurpose::FileGrantPaths,
+        disjoint.into_bytes(),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    assert_accepted(&grant(&daemon, "big-b", REPO, 0, &[], Some(disjoint)).await);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "4096 paths against ~4100 locks took {:?}",
+        started.elapsed()
+    );
+
+    let clashing: String = (0..4096)
+        .map(|i| format!("pkg{}/m{}/f.rs/x{}\n", i % 64, i, i))
+        .collect();
+    let clashing = stage(
+        &daemon,
+        "big-b",
+        v1::StagePurpose::FileGrantPaths,
+        clashing.into_bytes(),
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let rejected = grant(&daemon, "big-b", REPO, 1, &[], Some(clashing)).await;
+    assert_rejected(&rejected, IssueCode::GateBlocked);
+    assert_eq!(blocker_count(&rejected), 4096);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}

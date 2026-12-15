@@ -986,16 +986,6 @@ fn record_approval(tx: &mut Tx, node_id: &str, generation: u64) {
     meta.approved_ownership_version = Some(meta.ownership_version);
 }
 
-/// Segment-wise: equal paths, or one is a directory prefix of the other.
-fn paths_overlap(a: &str, b: &str) -> bool {
-    let nested = |outer: &str, inner: &str| {
-        inner
-            .strip_prefix(outer)
-            .is_some_and(|rest| rest.starts_with('/'))
-    };
-    a == b || nested(a, b) || nested(b, a)
-}
-
 /// Locks granted to the node after its approval snapshot, all disjoint from every other node's locks in the same repo.
 fn ownership_delta_disjoint(state: &DaemonState, node_id: &str) -> bool {
     let Some(snapshot) = state
@@ -1014,7 +1004,7 @@ fn ownership_delta_disjoint(state: &DaemonState, node_id: &str) -> bool {
             locks.values().all(|other| {
                 other.holder_lane_id == node_id
                     || other.repo_id != added.repo_id
-                    || !paths_overlap(&added.canonical_path, &other.canonical_path)
+                    || !super::grants::paths_overlap(&added.canonical_path, &other.canonical_path)
             })
         })
 }
