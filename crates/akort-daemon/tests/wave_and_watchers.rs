@@ -1278,6 +1278,8 @@ enum Answer {
     Ack,
     /// The claim survives (a lost ack); the next drain reconciles it.
     Transient,
+    /// Proven never executed: the Send is retired as failed.
+    NotExecuted,
 }
 
 /// A runtime that answers dispatches from a script (`Ack` once it runs out) and records what it was sent.
@@ -1289,6 +1291,8 @@ struct Scripted {
     sent: std::sync::Mutex<Vec<(String, String, Answer)>>,
     /// Stops this agent during the next dispatch.
     stop_during_dispatch: std::sync::Mutex<Option<(Arc<AkortDaemon>, String)>>,
+    /// Disables then re-enables this watcher during the next dispatch.
+    toggle_during_dispatch: std::sync::Mutex<Option<(Arc<AkortDaemon>, String)>>,
 }
 
 impl Scripted {
@@ -1330,12 +1334,20 @@ impl akort_daemon::AgentRunner for Scripted {
             if let Some((daemon, agent)) = stop {
                 assert_accepted(&stop_agent(&daemon, &agent).await);
             }
+            let toggle = self.toggle_during_dispatch.lock().expect("toggle").take();
+            if let Some((daemon, watcher)) = toggle {
+                for action in [v1::WatcherAction::Disable, v1::WatcherAction::Enable] {
+                    let receipt = set_watcher(&daemon, &owner(), &watcher, action).await;
+                    assert_accepted(&receipt.expect("toggle"));
+                }
+            }
             match answer {
                 Answer::Ack => Ok(akort_daemon::DispatchAck::new(format!(
                     "ack:{}",
                     intent.intent_key
                 ))),
                 Answer::Transient => Err(DispatchError::Transient("lost ack".into())),
+                Answer::NotExecuted => Err(DispatchError::NotExecuted("not executed".into())),
             }
         })
     }
@@ -1587,20 +1599,14 @@ async fn an_idle_worker_wakes_for_a_committed_wake() {
         .spawn_agent_outbox_worker(rec.clone())
         .expect("worker");
     let bound = std::time::Duration::from_secs(10);
-    push_wake(&daemon, &agent, "nudge:first", "First body.").await;
-    tokio::time::timeout(bound, rec.dispatched.notified())
+    tokio::time::timeout(bound, daemon.outbox_worker_parked())
         .await
-        .expect("first wake");
-    // The worker has drained everything and now waits only on the commit notify.
-    settle_turn(&daemon, &agent).await;
+        .expect("the worker drained an empty outbox and parked on its armed notify");
     push_wake(&daemon, &agent, "nudge:idle", "Idle body.").await;
     tokio::time::timeout(bound, rec.dispatched.notified())
         .await
-        .expect("the commit notify wakes the idle worker");
-    assert_eq!(
-        (rec.delivered("First body."), rec.delivered("Idle body.")),
-        (1, 1)
-    );
+        .expect("only the commit notify can wake the parked worker");
+    assert_eq!(rec.delivered("Idle body."), 1);
     worker.abort();
     let _ = worker.await;
     shutdown(daemon);
@@ -1658,11 +1664,10 @@ async fn a_watcher_toggled_between_claim_and_dispatch_drops_its_old_wake() {
     shutdown(daemon);
 }
 
-#[tokio::test]
-async fn a_wake_survives_a_next_turn_route_change() {
-    let (_dir, daemon) = seeded("wake-route-change");
-    install_probe_policy(&daemon).await;
-    let agent = daemon
+/// A probe agent pinned at generation 1, mid-turn, with no wake pending.
+async fn mid_turn_probe(daemon: &AkortDaemon) -> String {
+    install_probe_policy(daemon).await;
+    let spawned = daemon
         .submit(
             &owner(),
             v1::SpawnRequest {
@@ -1679,8 +1684,8 @@ async fn a_wake_survives_a_next_turn_route_change() {
         )
         .await
         .expect("spawn");
-    assert_accepted(&agent);
-    let agent = agent.result.expect("agent").id;
+    assert_accepted(&spawned);
+    let agent = spawned.result.expect("agent").id;
     let running = agent.clone();
     daemon
         .host(move |tx| {
@@ -1694,17 +1699,17 @@ async fn a_wake_survives_a_next_turn_route_change() {
         .await
         .expect("host")
         .expect("mid-turn");
-    push_wake(&daemon, &agent, "nudge:route", "Route body.").await;
-    assert!(
-        continuations(&daemon, &agent, "pending").is_empty(),
-        "mid-turn"
-    );
+    agent
+}
+
+/// Queues a next-turn route switch, then ends the turn so the boundary applies it (pin generation 2).
+async fn switch_route_at_boundary(daemon: &AkortDaemon, agent: &str) {
     let queued = daemon
         .submit(
             &owner(),
             v1::SetAgentRouteRequest {
-                meta: meta(entity(&agent), 0),
-                agent_id: agent.clone(),
+                meta: meta(entity(agent), 0),
+                agent_id: agent.to_owned(),
                 target_route: Some(v1::RouteTarget {
                     environment_id: ids::ENV_LOCAL.into(),
                     harness_key: ids::HARNESS_CODEX.into(),
@@ -1722,15 +1727,139 @@ async fn a_wake_survives_a_next_turn_route_change() {
         .await
         .expect("next-turn route");
     assert_eq!(queued.phase, Some(v1::ReceiptPhase::Accepted as i32));
-    let switched = end_turn(&daemon, &agent)
+    let switched = end_turn(daemon, agent)
         .await
         .expect("boundary")
         .expect("route applied");
     assert_eq!(switched.generation, 2);
+}
+
+#[tokio::test]
+async fn a_wake_survives_a_next_turn_route_change() {
+    let (_dir, daemon) = seeded("wake-route-change");
+    let agent = mid_turn_probe(&daemon).await;
+    push_wake(&daemon, &agent, "nudge:route", "Route body.").await;
+    assert!(
+        continuations(&daemon, &agent, "pending").is_empty(),
+        "mid-turn"
+    );
+    switch_route_at_boundary(&daemon, &agent).await;
 
     let rec = Recorder::default();
     daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!(rec.delivered("Route body."), 1);
     assert!(inbox(&daemon, &agent).is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_stage_nudge_raised_at_a_route_change_boundary_is_delivered() {
+    let (_dir, daemon) = seeded("nudge-route-change");
+    let agent = mid_turn_probe(&daemon).await;
+    let owner_id = agent.clone();
+    daemon
+        .host(move |tx| {
+            tx.put(v1::Stage {
+                r#ref: Some(tx.make_ref("stages", "stage-route", 1)),
+                owner: Some(tx.make_ref("agents", &owner_id, 1)),
+                ordinal: 1,
+                name: "stage-route".into(),
+                ..Default::default()
+            });
+            tx.put(v1::StageCheck {
+                r#ref: Some(tx.make_ref("stage_checks", "check-route", 1)),
+                stage_id: "stage-route".into(),
+                ordinal: 1,
+                name: "check-route".into(),
+                expected_kind: "artifact".into(),
+                required: true,
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("seed unmet check");
+    switch_route_at_boundary(&daemon, &agent).await;
+
+    let rec = Recorder::default();
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(
+        rec.delivered("Required stage checks are still unmet in: stage-route"),
+        1
+    );
+    assert!(inbox(&daemon, &agent).is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_released_wake_is_rearmed_after_its_backoff_without_a_new_push() {
+    let (_dir, daemon) = seeded_with_pool("wake-rearm").await;
+    let agent = idle_agent(&daemon).await;
+    push_wake(&daemon, &agent, "nudge:retry", "Retry body.").await;
+    let runner = Scripted::answering(&[Answer::NotExecuted]);
+    for _ in 0..3 {
+        daemon.drain_agent_outbox(&runner).await.expect("drain");
+    }
+    assert_eq!(runner.sent().len(), 1, "the failure path never re-enqueues");
+    assert_eq!(
+        inbox(&daemon, &agent),
+        ["nudge:retry"],
+        "released, not lost"
+    );
+
+    let t0 = akort_daemon::fixture::at(10, 50);
+    let tick = |seconds| {
+        akort_daemon::mission::waves::rearm_released_wakes(&daemon, t0 + Duration::seconds(seconds))
+    };
+    tick(29).await.expect("tick before backoff");
+    daemon.drain_agent_outbox(&runner).await.expect("drain");
+    assert_eq!(runner.sent().len(), 1, "backoff holds");
+    tick(31).await.expect("tick after backoff");
+    tick(31).await.expect("second tick re-arms nothing more");
+    for _ in 0..3 {
+        daemon.drain_agent_outbox(&runner).await.expect("drain");
+    }
+    let sent = runner.sent();
+    assert_eq!(sent.len(), 2, "one re-armed attempt");
+    assert_eq!(sent[1].2, Answer::Ack);
+    assert!(sent[1].1.contains("Retry body."));
+    assert_ne!(sent[0].0, sent[1].0, "the attempt is in the key");
+    assert!(inbox(&daemon, &agent).is_empty());
+    assert_eq!(
+        daemon.read(|s| s.internal.agents[&agent].wake_retry_at_ms),
+        None,
+        "delivery clears the backoff"
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_watcher_toggled_during_an_earlier_dispatch_in_the_batch_drops_its_wake() {
+    let (_dir, daemon) = seeded("watcher-toggle-batch");
+    let watcher = ids::WATCHER_PRS;
+    assert_accepted(
+        &set_watcher(&daemon, &owner(), watcher, v1::WatcherAction::Enable)
+            .await
+            .expect("enable"),
+    );
+    run_due(&daemon, now0()).await.expect("run due");
+    assert_eq!(
+        continuations(&daemon, ids::AGENT_PR_WATCH, "pending").len(),
+        1
+    );
+    queue_user_send(&daemon, ids::AGENT_COORDINATOR, "earlier in the batch").await;
+
+    let runner = Scripted::default();
+    *runner.toggle_during_dispatch.lock().expect("toggle") =
+        Some((daemon.clone(), watcher.to_owned()));
+    daemon.drain_agent_outbox(&runner).await.expect("drain");
+    let sent = runner.sent();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1, "earlier in the batch");
+    assert!(
+        continuations(&daemon, ids::AGENT_PR_WATCH, "done").len() == 1,
+        "the wake Send was retired with nothing current to deliver"
+    );
     shutdown(daemon);
 }

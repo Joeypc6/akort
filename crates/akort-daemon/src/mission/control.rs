@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode, PermissionScope, RuntimeMode};
 use rusqlite::params;
+use sha2::Digest;
 
 use super::waves::enqueue_system_wake;
 use super::{
@@ -587,7 +588,22 @@ enum StageGate {
     Spent(String),
 }
 
-/// Writes the one-per-stage/turn nudge for unmet required checks, in the caller's tx.
+/// Hash of one stage's unmet required checks at their revisions: the blocker state a nudge is for.
+fn blocker_state(state: &DaemonState, agent_id: &str, stage_id: &str) -> String {
+    let mut checks: Vec<(String, u64)> = unmet_checks(state, agent_id)
+        .into_iter()
+        .filter(|check| check.stage_id == stage_id)
+        .map(|check| (ref_id(&check.r#ref), revision(&check.r#ref)))
+        .collect();
+    checks.sort();
+    let mut hasher = sha2::Sha256::new();
+    for (id, rev) in checks {
+        hasher.update(format!("{id}@{rev}\0").as_bytes());
+    }
+    format!("blockers:{}", &hex::encode(hasher.finalize())[..16])
+}
+
+/// Writes one nudge per stage and unmet blocker state, in the caller's tx; an unchanged state never re-nudges.
 fn evaluate_stages(tx: &mut Tx, agent_id: &str) -> Result<StageGate, Rejection> {
     let unmet = unmet_required_stages(tx.state(), agent_id);
     let Some(first_unmet) = unmet.first().cloned() else {
@@ -596,35 +612,32 @@ fn evaluate_stages(tx: &mut Tx, agent_id: &str) -> Result<StageGate, Rejection> 
     if tx.get::<v1::Agent>(agent_id).is_none() {
         return Ok(StageGate::Spent(first_unmet));
     }
-    let turn_id = tx
-        .internal_ref()
-        .agents
-        .get(agent_id)
-        .map(|meta| meta.turn_id.clone())
-        .unwrap_or_default();
     let mut fresh = Vec::new();
     for stage_id in unmet {
+        let state_key = blocker_state(tx.state(), agent_id, &stage_id);
+        // The `turn_id` column holds the blocker-state key, so later turns of an unchanged state stay spent.
         let inserted = tx
             .sql
             .execute(
                 "INSERT INTO stage_nudges (agent_id, stage_id, turn_id, nudge_count)
                  VALUES (?1, ?2, ?3, 1) ON CONFLICT (agent_id, stage_id, turn_id) DO NOTHING",
-                params![agent_id, stage_id, turn_id],
+                params![agent_id, stage_id, state_key],
             )
             .map_err(sql_err)?;
         if inserted == 1 {
-            fresh.push(stage_id);
+            fresh.push((stage_id, state_key));
         }
     }
-    let Some(first) = fresh.first() else {
+    let Some((first, first_state)) = fresh.first().cloned() else {
         return Ok(StageGate::Spent(first_unmet));
     };
+    let stages: Vec<&str> = fresh.iter().map(|(id, _)| id.as_str()).collect();
     let text = format!(
         "Required stage checks are still unmet in: {}. Satisfy them with stage_update, or ask \
          your coordinator to waive them, before finishing.",
-        fresh.join(", ")
+        stages.join(", ")
     );
-    let intent_key = format!("stage_nudge:{agent_id}:{turn_id}:{first}");
+    let intent_key = format!("stage_nudge:{agent_id}:{first_state}:{first}");
     enqueue_system_wake(tx, agent_id, &intent_key, text, None)?;
     Ok(StageGate::Nudged)
 }

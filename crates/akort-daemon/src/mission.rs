@@ -1733,14 +1733,31 @@ fn claim_intent(
         )?;
         return Ok(IntentClaim::Stale);
     }
-    if let AgentDispatchAction::Send { payload_text } = &mut intent.dispatch.action
-        && !waves::copy_into_send(tx, intent_key, &intent.dispatch.agent_id, payload_text)?
-    {
-        finish_claim(tx, intent_key, next_gen, "done")?;
-        return Ok(IntentClaim::Gone);
-    }
     intent.dispatch.authorization = Some(auth.clone());
     Ok(IntentClaim::Claimed(Box::new(intent), auth))
+}
+
+/// The dispatch-time revalidation tx: a still-authorized Send takes the system inbox as it stands now.
+/// `Ok(None)` retires a wake Send with nothing left to deliver.
+fn revalidate_for_dispatch(
+    tx: &mut Tx,
+    mut item: Box<ClaimedAgentIntent>,
+    auth: &DispatchAuthorization,
+) -> Result<Result<Option<Box<ClaimedAgentIntent>>, DispatchBlock>, crate::error::Rejection> {
+    let (intent_key, claim_generation) = (
+        item.dispatch.intent_key.clone(),
+        item.dispatch.claim_generation,
+    );
+    if let Err(block) = revalidate_claim(tx, &intent_key, claim_generation, auth)? {
+        return Ok(Err(block));
+    }
+    if let AgentDispatchAction::Send { payload_text } = &mut item.dispatch.action
+        && !waves::copy_into_send(tx, &intent_key, &item.dispatch.agent_id, payload_text)?
+    {
+        finish_claim(tx, &intent_key, claim_generation, "done")?;
+        return Ok(Ok(None));
+    }
+    Ok(Ok(Some(item)))
 }
 
 /// Re-checks a claim's authorization right before runtime dispatch; a moved fence requeues it undispatched.
@@ -2262,15 +2279,12 @@ impl AkortDaemon {
         }
         report.claimed = claimed.len();
         for (item, auth) in claimed {
-            let (intent_key, claim_generation) = (
-                item.dispatch.intent_key.clone(),
-                item.dispatch.claim_generation,
-            );
             let checked = self
-                .settle(move |tx| revalidate_claim(tx, &intent_key, claim_generation, &auth))
+                .settle(move |tx| revalidate_for_dispatch(tx, item, &auth))
                 .await?;
             match checked {
-                Ok(()) => self.dispatch_claimed(runner, *item, &mut report).await?,
+                Ok(Some(item)) => self.dispatch_claimed(runner, *item, &mut report).await?,
+                Ok(None) => {}
                 Err(reason) => {
                     tracing::debug!(?reason, "dispatch fence moved after claim; intent requeued");
                     report.retryable += 1;
@@ -2332,6 +2346,11 @@ impl AkortDaemon {
         decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
     ) -> Result<R, Status> {
         self.host(decide).await?.map_err(issue_status)
+    }
+
+    /// Resolves once the outbox worker has drained with no retry pending and parked on its armed notify.
+    pub async fn outbox_worker_parked(&self) {
+        self.outbox_parked.notified().await;
     }
 
     /// Spawns the exclusive background outbox worker for this daemon; returns `None` if one is already active.
@@ -2464,6 +2483,7 @@ impl AkortDaemon {
                         }
                     }
                     None => {
+                        daemon.outbox_parked.notify_one();
                         tokio::select! {
                             biased;
                             _ = wait_worker_stop(&mut daemon_shutdown, &mut local_stop) => break,

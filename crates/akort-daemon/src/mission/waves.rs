@@ -514,7 +514,8 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         hasher.update(wake.transcript_id.as_bytes());
     }
     let hash = &hex::encode(hasher.finalize())[..16];
-    let command_id = format!("{hash}-{}", tx.next_id("wake"));
+    let attempt = meta.wake_attempts + 1;
+    let command_id = format!("{hash}-{attempt}");
     let intent_key = format!("{WAKE_KEY_PREFIX}{agent_id}:{command_id}");
     let turn_generation = meta.turn_generation + 1;
     let payload = AgentOutboxPayload::Send {
@@ -530,6 +531,7 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
         result_ref_bytes: Vec::new(),
         revision: turn_generation,
     };
+    let now_ms = tx.now.timestamp_millis();
     let bytes = encode_intent(tx, agent_id, &payload)?;
     tx.enqueue(
         intent_key.clone(),
@@ -539,6 +541,9 @@ fn wake_if_idle(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     );
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.wake_send = Some(intent_key);
+        meta.wake_attempts = attempt;
+        // Stamped per attempt, never on the failure path: a released wake waits this long for the maintenance re-arm.
+        meta.wake_retry_at_ms = Some(now_ms + retry_backoff_ms(attempt));
     }
     Ok(())
 }
@@ -605,6 +610,10 @@ pub(super) fn on_send_started(
         .into_iter()
         .partition(|wake| wake.claimed_by.as_deref() == Some(intent_key));
     meta.system_inbox = kept;
+    if !delivered.is_empty() {
+        meta.wake_attempts = 0;
+        meta.wake_retry_at_ms = None;
+    }
     for wake in delivered {
         if let Some(mut item) = tx.get::<v1::TranscriptItem>(&wake.transcript_id).cloned() {
             item.turn_id = turn_id.to_owned();
@@ -617,4 +626,42 @@ pub(super) fn on_send_started(
 
 fn sql_err(_: rusqlite::Error) -> Rejection {
     issue(IssueCode::Unsupported)
+}
+
+const RETRY_BASE_MS: i64 = 30_000;
+const RETRY_CAP_MS: i64 = 10 * 60 * 1000;
+
+fn retry_backoff_ms(attempt: u32) -> i64 {
+    (RETRY_BASE_MS << attempt.saturating_sub(1).min(16)).min(RETRY_CAP_MS)
+}
+
+/// Maintenance: re-arms a released wake whose backoff has elapsed; pushes, boundaries and resume re-arm sooner.
+pub async fn rearm_released_wakes(
+    daemon: &crate::daemon::AkortDaemon,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), tonic::Status> {
+    let now_ms = now.timestamp_millis();
+    let due: Vec<String> = daemon.read(|s| {
+        s.internal
+            .agents
+            .iter()
+            .filter(|(_, meta)| {
+                !meta.system_inbox.is_empty()
+                    && meta.wake_retry_at_ms.is_some_and(|at| at <= now_ms)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    });
+    if due.is_empty() {
+        return Ok(());
+    }
+    daemon
+        .host(move |tx| {
+            for agent_id in &due {
+                wake_if_idle(tx, agent_id)?;
+            }
+            Ok(())
+        })
+        .await?
+        .map_err(crate::error::issue_status)
 }

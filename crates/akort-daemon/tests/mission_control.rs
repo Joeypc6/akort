@@ -582,8 +582,30 @@ async fn first_incomplete_attempt_commits_the_nudge_and_later_attempts_find_it_s
         .expect("next turn");
     assert_eq!(
         (nudges(&daemon), wakes(&daemon)),
+        (1, 1),
+        "an unchanged blocker state never re-nudges on a later turn"
+    );
+
+    daemon
+        .host(move |tx| {
+            let mut changed = tx
+                .get::<v1::StageCheck>("check-n1")
+                .cloned()
+                .expect("check");
+            if let Some(r) = changed.r#ref.as_mut() {
+                r.revision += 1;
+            }
+            tx.put(changed);
+            tx.internal().agents.get_mut(agent).expect("meta").turn_id = "turn-changed".into();
+            control::on_turn_end(tx, agent)
+        })
+        .await
+        .expect("host")
+        .expect("changed state");
+    assert_eq!(
+        (nudges(&daemon), wakes(&daemon)),
         (2, 2),
-        "one nudge per stage per turn, each queued once in the agent's inbox"
+        "a changed blocker state nudges once more"
     );
 
     update_stage(&daemon, &owner(), "check-n1", None, Some("not needed")).await;

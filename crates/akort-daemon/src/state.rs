@@ -189,6 +189,12 @@ pub struct AgentMeta {
     /// The last wake Send minted for this inbox; a new one waits until it is done.
     #[serde(default)]
     pub wake_send: Option<String>,
+    /// Wake Sends minted since entries were last delivered; keys the next attempt and its backoff.
+    #[serde(default)]
+    pub wake_attempts: u32,
+    /// When maintenance may re-arm a released wake; cleared on delivery.
+    #[serde(default)]
+    pub wake_retry_at_ms: Option<i64>,
 }
 
 /// One queued system wake; `key` makes pushes idempotent.
@@ -268,6 +274,8 @@ impl Default for AgentMeta {
             runtime_mode: None,
             system_inbox: Vec::new(),
             wake_send: None,
+            wake_attempts: 0,
+            wake_retry_at_ms: None,
         }
     }
 }
