@@ -11,6 +11,7 @@ use crate::mission::required;
 use crate::plan_engine::canonical_path;
 use crate::state::{ResourceMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
+use crate::telemetry::{GuardrailEvent, GuardrailKind};
 
 pub mod revocation;
 
@@ -67,10 +68,38 @@ fn grant(
         revoking: false,
         phase,
         plan_node_id: plan_node_id.to_owned(),
-        state: None,
+        state: Some(v1::LeaseState::Active as i32),
     };
     tx.put(lease.clone());
     lease
+}
+
+pub(crate) fn is_revoking(lease: &v1::Lease) -> bool {
+    lease.revoking || lease.state == Some(v1::LeaseState::Revoking as i32)
+}
+
+/// A node's `exclusive_resource` is held only for the hardware-bound VERIFY and GATE phases.
+fn check_phase_scope(
+    tx: &Tx,
+    request: &v1::AcquireLeaseRequest,
+) -> Result<(), crate::error::Rejection> {
+    if request.plan_node_id.is_empty() {
+        return Ok(());
+    }
+    let node = tx
+        .get::<v1::PlanNode>(&request.plan_node_id)
+        .ok_or_else(not_found)?;
+    let exclusive = node.exclusive_resource.as_deref() == Some(request.resource_key.as_str());
+    let hardware_phase = matches!(
+        request
+            .phase
+            .and_then(|phase| v1::LeasePhase::try_from(phase).ok()),
+        Some(v1::LeasePhase::Verify | v1::LeasePhase::Gate)
+    );
+    if exclusive && !hardware_phase {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    Ok(())
 }
 
 /// Wakes waiters in FIFO order while capacity allows; a waiter that does not fit blocks those behind it.
@@ -115,9 +144,13 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
     if request.slots > meta.capacity {
         return Err(invalid());
     }
+    check_phase_scope(tx, request)?;
     if let Some(existing) = tx.rows::<v1::Lease>().values().find(|lease| {
         lease.resource_key == request.resource_key && lease.holder_id == request.holder_id
     }) {
+        if is_revoking(existing) {
+            return Err(issue(IssueCode::GateBlocked));
+        }
         return Ok(Accepted::completed(existing.fence, existing.r#ref.clone()));
     }
     let queue_empty = !tx
@@ -158,11 +191,27 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
     };
     let result = waiter.r#ref.clone();
     tx.put(waiter);
+    let mission_id = tx
+        .internal_ref()
+        .nodes
+        .get(&request.plan_node_id)
+        .map(|meta| meta.mission_id.clone())
+        .unwrap_or_default();
+    crate::telemetry::record_guardrail(
+        tx,
+        &GuardrailEvent {
+            kind: GuardrailKind::ExclusiveResourceQueued,
+            mission_id,
+            plan_node_id: (!request.plan_node_id.is_empty()).then(|| request.plan_node_id.clone()),
+            detail: Some(request.resource_key.clone()),
+        },
+    )?;
     Ok(Accepted::intent(0, result))
 }
 
-fn take_lease(
-    tx: &mut Tx,
+/// The live lease at exactly `fence`; a moved fence is a `REVISION_CONFLICT` carrying the current one.
+pub(crate) fn fenced_lease(
+    tx: &Tx,
     lease_id: &str,
     fence: u64,
 ) -> Result<v1::Lease, crate::error::Rejection> {
@@ -173,13 +222,21 @@ fn take_lease(
     if lease.fence != fence {
         return Err(revision_conflict(lease.fence));
     }
-    tx.remove::<v1::Lease>(lease_id);
     Ok(lease)
 }
 
-pub(crate) fn release_lease(tx: &mut Tx, request: &v1::ReleaseLeaseRequest) -> Decision {
-    let lease = take_lease(tx, &request.lease_id, request.fence)?;
+/// Removes a lease and promotes the waiters its capacity was blocking.
+pub(crate) fn drop_lease(tx: &mut Tx, lease: &v1::Lease) {
+    tx.remove::<v1::Lease>(&ref_id(&lease.r#ref));
     promote_waiters(tx, &lease.resource_key);
+}
+
+pub(crate) fn release_lease(tx: &mut Tx, request: &v1::ReleaseLeaseRequest) -> Decision {
+    let lease = fenced_lease(tx, &request.lease_id, request.fence)?;
+    if is_revoking(&lease) {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    drop_lease(tx, &lease);
     Ok(Accepted::completed(lease.fence, lease.r#ref))
 }
 
@@ -191,21 +248,70 @@ pub(crate) fn cancel_wait(tx: &mut Tx, request: &v1::CancelWaitRequest) -> Decis
     Ok(Accepted::completed(waiter.position, waiter.r#ref))
 }
 
-/// Operator-confirmed revocation; the fence advances on regrant so the old holder's claims go stale.
+/// Two-phase revocation: REVOKING + fence bump + proof intent, never promotion; `confirm_quiesced` is D-11.
 pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> Decision {
     let confirmation = request.confirmation_ref.clone().ok_or_else(invalid)?;
     if confirmation.id.is_empty() {
         return Err(invalid());
     }
-    let lease = take_lease(tx, &request.lease_id, request.fence)?;
-    tx.enqueue(
-        format!("revoke:{}:{}", request.lease_id, request.fence),
-        "lease_revocation",
-        ("leases", &request.lease_id),
-        Vec::new(),
+    let mut lease = fenced_lease(tx, &request.lease_id, request.fence)?;
+    if request.confirm_quiesced {
+        revocation::confirm_quiesced(tx, &lease)?;
+        return Ok(Accepted::completed(lease.fence, lease.r#ref));
+    }
+    if is_revoking(&lease) {
+        return Ok(Accepted::intent(lease.fence, lease.r#ref));
+    }
+    lease.fence = {
+        let meta = tx
+            .internal()
+            .resources
+            .entry(lease.resource_key.clone())
+            .or_default();
+        meta.fence = meta.fence.max(lease.fence) + 1;
+        meta.fence
+    };
+    lease.revoking = true;
+    lease.state = Some(v1::LeaseState::Revoking as i32);
+    if let Some(lease_ref) = lease.r#ref.as_mut() {
+        lease_ref.revision = lease.fence;
+    }
+    tx.put(lease.clone());
+    let process = holder_process(tx, &lease.holder_id);
+    revocation::enqueue_revocation(
+        tx,
+        revocation::RevocationPayload {
+            lease_id: request.lease_id.clone(),
+            fence: lease.fence,
+            attempt: 0,
+            holder_id: lease.holder_id.clone(),
+            holder_environment_id: process
+                .as_ref()
+                .map_or_else(|| tx.env.to_owned(), |p| p.environment_id.clone()),
+            holder_process_ref: process.as_ref().map(|p| ref_id(&p.r#ref)),
+            pid: process.as_ref().map(|p| p.pid),
+            start_identity: process.map(|p| p.start_identity),
+        },
     );
-    promote_waiters(tx, &lease.resource_key);
-    Ok(Accepted::completed(lease.fence, lease.r#ref))
+    Ok(Accepted::intent(lease.fence, lease.r#ref))
+}
+
+/// The holder's newest registered process: the holder agent itself, or the owner agent of a holder lane.
+fn holder_process(tx: &Tx, holder_id: &str) -> Option<v1::OwnedProcess> {
+    let owner = tx
+        .get::<v1::PlanNode>(holder_id)
+        .map(|node| node.owner.clone())
+        .filter(|owner| !owner.is_empty());
+    tx.rows::<v1::OwnedProcess>()
+        .values()
+        .filter(|process| {
+            process.agent_id == holder_id || owner.as_deref() == Some(process.agent_id.as_str())
+        })
+        .max_by_key(|process| {
+            let started = process.started_at.as_ref().map(|t| (t.seconds, t.nanos));
+            (started, ref_id(&process.r#ref))
+        })
+        .cloned()
 }
 
 pub(crate) fn register_process(
@@ -219,13 +325,29 @@ pub(crate) fn register_process(
     Ok(())
 }
 
-/// Records the kill intent only for a verified handle with a matching start identity; the signal is
-/// sent by the effect worker after commit, never inferred from a process name.
-/// `DeclareResource` (OwnerOnly): upserts `ResourceMeta.capacity`.
-pub fn declare_resource(_tx: &mut Tx, _request: &v1::DeclareResourceRequest) -> Decision {
-    Err(crate::error::unsupported())
+/// `DeclareResource` (OwnerOnly): upserts `ResourceMeta.capacity`; raised capacity promotes waiters.
+pub fn declare_resource(tx: &mut Tx, request: &v1::DeclareResourceRequest) -> Decision {
+    if request.resource_key.trim().is_empty() || request.capacity == 0 {
+        return Err(invalid());
+    }
+    let revision = {
+        let meta = tx
+            .internal()
+            .resources
+            .entry(request.resource_key.clone())
+            .or_default();
+        meta.capacity = request.capacity;
+        meta.fence
+    };
+    promote_waiters(tx, &request.resource_key);
+    Ok(Accepted::completed(
+        revision,
+        Some(tx.make_ref("resources", &request.resource_key, revision)),
+    ))
 }
 
+/// Records the kill intent only for a verified handle with a matching start identity; the signal is
+/// sent by the effect worker after commit, never inferred from a process name.
 pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Decision {
     let process_ref = request.process_ref.clone().ok_or_else(invalid)?;
     let process = tx
@@ -238,12 +360,7 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
     if required(Some(&request.start_identity))? != process.start_identity {
         return Err(issue(IssueCode::GateBlocked));
     }
-    tx.enqueue(
-        format!("kill:{}:{}", process_ref.id, process.start_identity),
-        "kill_process",
-        ("processes", &process_ref.id),
-        process.pid.to_le_bytes().to_vec(),
-    );
+    revocation::enqueue_kill(tx, &process);
     Ok(Accepted::intent(1, process.r#ref))
 }
 
