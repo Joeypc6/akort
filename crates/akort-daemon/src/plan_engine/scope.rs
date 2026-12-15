@@ -120,9 +120,14 @@ enum Standing {
 }
 
 /// Server authz has already scoped the command; this re-derives the writer from daemon state so the decide holds on its own.
+/// Decide sees only the principal: owner-principal devices and host calls are the owner; other paired devices may edit but never waive.
 fn standing(state: &DaemonState, actor: &str, lead: &str) -> Result<Standing, Rejection> {
     let Some(agent) = state.tables.agents.get(actor) else {
-        return Ok(Standing::Root);
+        return match actor {
+            "owner" | "host" => Ok(Standing::Root),
+            "" => Err(issue(IssueCode::PermissionDenied)),
+            _ => Ok(Standing::Writer),
+        };
     };
     if CanonicalRole::parse(&agent.role_key) == Some(CanonicalRole::Root) {
         return Ok(Standing::Root);
@@ -674,6 +679,17 @@ mod tests {
             assert!(report.complete);
             assert_eq!(report.waived.len(), 1);
             assert_eq!(report.waived[0].waived_by.as_deref(), Some("root-1"));
+            tx.actor = "paired-device-principal";
+            let device = update_scope(
+                tx,
+                &request(
+                    "lead-1",
+                    2,
+                    criteria_patch(vec![criterion("c1", ScopeCriterionState::Open)]),
+                ),
+            )
+            .expect_err("paired device cannot undo a waiver");
+            assert_eq!(code(device), Some(IssueCode::PermissionDenied));
             tx.actor = "host";
             update_scope(
                 tx,
