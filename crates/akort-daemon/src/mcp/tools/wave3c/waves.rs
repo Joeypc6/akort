@@ -158,9 +158,7 @@ pub(in crate::mcp::tools) async fn dispatch_wave_manage(
                 "require_excuse" => v1::WaveFailurePolicy::RequireExcuse,
                 _ => v1::WaveFailurePolicy::FailFast,
             });
-            let wave_id = wave_id
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+            let wave_id = wave_id.unwrap_or_default();
             let target = default_target(daemon, actor, None, None, None, None, Some(&parent_id));
             let receipt = daemon
                 .submit(

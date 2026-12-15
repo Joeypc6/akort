@@ -623,6 +623,69 @@ async fn ask_parent_routes_to_the_parent_and_escalate_walks_up_to_the_owner() {
 }
 
 #[tokio::test]
+async fn answering_an_ask_parent_resumes_the_waiting_asker() {
+    let (_dir, daemon) = seeded("ask-answer");
+    let asker = ids::AGENT_MAP_VIEW;
+    let asked = as_agent(&daemon, asker, |tx| {
+        control::ask_parent(
+            tx,
+            &v1::AskParentRequest {
+                meta: None,
+                context_ref: None,
+            },
+        )
+    })
+    .await
+    .expect("ask");
+    let id = asked.result.expect("request ref").id;
+    assert_eq!(agent_state(&daemon, asker), Some(v1::AgentState::Waiting));
+
+    let answered = daemon
+        .submit(
+            &owner(),
+            v1::AnswerRequestRequest {
+                meta: meta(mission(ids::MISSION_LIVE), 1),
+                request_id: id,
+                answer: Some(v1::RequestAnswer {
+                    answer: Some(v1::request_answer::Answer::OptionKey("go".into())),
+                }),
+            },
+        )
+        .await
+        .expect("submit");
+    assert_accepted(&answered);
+    assert_eq!(agent_state(&daemon, asker), Some(v1::AgentState::Running));
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn wave_open_retry_with_the_same_request_id_returns_the_same_wave() {
+    let (_dir, daemon) = seeded("wave-open-replay");
+    let args = json!({
+        "action": "open",
+        "parent_id": ids::AGENT_COORDINATOR,
+        "expected_count": 2,
+        "client_request_id": akort_proto::new_request_id(),
+    });
+    let waves = |daemon: &AkortDaemon| daemon.read(|s| s.tables.waves.len());
+    let before = waves(&daemon);
+    let owner = owner();
+    let call = || dispatch_builtin_tool(&daemon, &owner, "akort.wave_manage", args.clone());
+    let first = call().await.expect("open");
+    assert!(!first.is_error, "{}", first.payload);
+    let replay = call().await.expect("replayed open");
+    assert!(!replay.is_error, "{}", replay.payload);
+    assert_eq!(replay.payload["result"], first.payload["result"]);
+    assert_eq!(waves(&daemon), before + 1);
+    let wave_id = first.payload["result"]["id"].as_str().expect("wave id");
+    assert!(
+        uuid::Uuid::parse_str(wave_id).is_ok_and(|id| id.get_version_num() == 7),
+        "{wave_id}"
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
 async fn ask_parent_through_the_gateway_authz_reaches_the_decide() {
     let (_dir, daemon) = seeded("ask-e2e");
     let lead = agent_actor(&daemon, "tok-mv", ids::AGENT_MAP_VIEW, "lead").await;

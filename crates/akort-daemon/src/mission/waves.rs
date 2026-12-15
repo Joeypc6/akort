@@ -42,8 +42,17 @@ fn at_capacity(meta: Option<&WaveMeta>) -> bool {
 }
 
 /// `OpenWave`: a fresh UUIDv7 wave under the caller or a descendant, armed when `expected_count` is set.
+/// An empty `wave_id` is minted here so a replayed request stays byte-identical.
 pub fn open_wave(tx: &mut Tx, request: &v1::OpenWaveRequest) -> Decision {
-    let wave_id = request.wave_id.as_str();
+    let minted = request.wave_id.is_empty().then(|| {
+        let at = uuid::Timestamp::from_unix(
+            uuid::NoContext,
+            tx.now.timestamp().max(0) as u64,
+            tx.now.timestamp_subsec_nanos(),
+        );
+        uuid::Uuid::new_v7(at).to_string()
+    });
+    let wave_id = minted.as_deref().unwrap_or(&request.wave_id);
     let is_v7 = uuid::Uuid::parse_str(wave_id).is_ok_and(|id| id.get_version_num() == 7);
     if !is_v7 || request.expected_count == Some(0) {
         return Err(invalid());
@@ -377,7 +386,7 @@ fn sha256_prefixed(bytes: &[u8]) -> String {
 }
 
 /// A Stopped, Done or Failed parent, or one in a paused mission, parks the wake until resume.
-fn wake_deliverable(tx: &Tx, agent_id: &str) -> bool {
+pub(crate) fn wake_deliverable(tx: &Tx, agent_id: &str) -> bool {
     let Some(agent) = tx.get::<v1::Agent>(agent_id) else {
         return false;
     };

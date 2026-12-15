@@ -186,15 +186,11 @@ fn without(args: &Map<String, Value>, keys: &[&str]) -> Map<String, Value> {
     out
 }
 
-/// Entry points whose backend stays `not_served` until Wave 3C; they fail before any service call.
+/// Entry points whose backend stays `not_served` until their Wave 3C track lands; they fail before any service call.
 pub(super) fn is_wave3c_gated(tool: McpTool, action: &str) -> bool {
     match tool {
-        McpTool::StageUpdate | McpTool::AskParent | McpTool::Escalate | McpTool::WatcherNotify => {
-            true
-        }
         McpTool::PlanManage => action == "review_delta",
         McpTool::ContractManage => action == "publish",
-        McpTool::WaveManage => matches!(action, "open" | "seal"),
         _ => false,
     }
 }

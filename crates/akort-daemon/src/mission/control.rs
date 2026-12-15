@@ -6,10 +6,10 @@ use akort_proto::v1;
 use akort_proto::v1::{AgentState, IssueCode, PermissionScope, RuntimeMode};
 use rusqlite::params;
 
-use super::waves::enqueue_system_wake;
+use super::waves::{enqueue_system_wake, wake_deliverable};
 use super::{
-    bump, enum_field, mission_of_agent, pause_phase, refresh_mission, required, revision,
-    set_agent_state, target,
+    bump, enum_field, mission_of_agent, refresh_mission, required, revision, set_agent_state,
+    target,
 };
 use crate::authz::{
     CanonicalRole, canonical_agent_mission, canonical_node_mission, is_same_or_descendant,
@@ -436,21 +436,6 @@ pub fn unmet_required_stages(state: &DaemonState, agent_id: &str) -> Vec<String>
     unmet.into_iter().map(str::to_owned).collect()
 }
 
-fn nudge_deliverable(tx: &Tx, agent_id: &str) -> bool {
-    let Some(agent) = tx.get::<v1::Agent>(agent_id) else {
-        return false;
-    };
-    if matches!(
-        agent_state(agent),
-        Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
-    ) {
-        return false;
-    }
-    let mission_id = mission_of_agent(tx.state(), agent_id).unwrap_or_default();
-    tx.get::<v1::Mission>(&mission_id)
-        .is_none_or(|mission| pause_phase(mission) == v1::PausePhase::Live)
-}
-
 /// `turn_boundary` hook: evaluates required stage checks after the settle write.
 pub fn on_turn_end(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
     nudge_unmet(tx, agent_id).map(|_| ())
@@ -462,7 +447,7 @@ pub fn on_turn_end(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
 /// when this returns `false` while [`unmet_required_stages`] is still non-empty.
 pub fn nudge_unmet(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
     let unmet = unmet_required_stages(tx.state(), agent_id);
-    if unmet.is_empty() || !nudge_deliverable(tx, agent_id) {
+    if unmet.is_empty() || !wake_deliverable(tx, agent_id) {
         return Ok(false);
     }
     let turn_id = tx

@@ -1037,15 +1037,24 @@ pub(crate) fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) ->
     let rev = bump(&mut owner_request.r#ref);
     let source = owner_request.source_id.clone();
     let result = owner_request.r#ref.clone();
+    let was_ask_parent = matches!(
+        owner_request.body,
+        Some(v1::owner_request::Body::Escalation(_))
+    );
     tx.put(owner_request);
     let still_blocked = tx
         .rows::<v1::OwnerRequest>()
         .values()
         .any(|other| other.source_id == source && other.blocking && other.resolution.is_none());
     if !still_blocked
-        && tx
-            .get::<v1::Agent>(&source)
-            .is_some_and(|agent| agent_state(agent) == Some(AgentState::NeedsYou))
+        && tx.get::<v1::Agent>(&source).is_some_and(|agent| {
+            match agent_state(agent) {
+                Some(AgentState::NeedsYou) => true,
+                // `ask_parent` parks the asker in Waiting until its parent answers.
+                Some(AgentState::Waiting) => was_ask_parent,
+                _ => false,
+            }
+        })
     {
         set_agent_state(tx, &source, AgentState::Running)?;
     }
