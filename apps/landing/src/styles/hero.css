@@ -259,49 +259,70 @@
   margin: var(--space-10) auto 0;
 }
 
-.hero-leader {
-  display: none;
-}
-
-.hero-callout {
-  margin-top: var(--space-3);
-  padding: var(--space-4) var(--space-5);
-  border: 1px solid var(--amber-edge);
-  border-radius: var(--radius-lg);
-  background: var(--surface-card);
-  box-shadow: var(--shadow-raised);
-}
-
-.hero-callout-label {
+.hero-switcher-bar {
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.hero-switcher {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 5px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--surface-card) 82%, transparent);
+}
+
+.hero-tab {
+  display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
-  font-size: var(--text-caption);
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--amber-text);
+  gap: 7px;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--text-small);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-base) var(--ease-out),
+    border-color var(--dur-base) var(--ease-out),
+    color var(--dur-base) var(--ease-out);
 }
 
-.hero-callout-label .hero-pin {
-  width: 8px;
-  height: 8px;
-  margin: 0;
+.hero-tab:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--surface-elevated) 60%, transparent);
 }
 
-.hero-callout-text {
-  margin-top: var(--space-2);
-  font-size: 1.125rem;
-  font-weight: 600;
-  line-height: 1.35;
+.hero-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-strong);
+  transition: background-color var(--dur-base) var(--ease-out);
+}
+
+.hero-tab--active {
+  border-color: var(--amber-edge);
+  background: var(--surface-elevated);
   color: var(--text-primary);
 }
 
-.hero-callout-expand {
-  display: none;
+.hero-tab--active .hero-tab-dot {
+  background: var(--amber);
 }
 
-.shot--hero .shot-overlay {
-  position: static;
+.hero-switcher-caption {
+  font-size: var(--text-small);
+  line-height: 1.5;
+  color: var(--text-muted);
 }
 
 @media (min-width: 640px) {
@@ -339,56 +360,19 @@
   }
 
   .hero-shot-wrap {
-    margin-top: var(--space-16);
+    margin-top: var(--space-14, 56px);
+  }
+
+  .hero-switcher-bar {
+    align-items: center;
+    text-align: center;
+    margin-bottom: var(--space-5);
   }
 
   .shot--hero .shot-expand {
-    display: none;
-  }
-
-  .shot--hero .shot-overlay {
-    position: absolute;
-  }
-
-  .hero-leader {
-    display: block;
-    position: absolute;
-    left: 48.33%;
-    top: 39.47%;
-    width: 5.42%;
-    height: 2px;
-    background: var(--amber);
-  }
-
-  .hero-callout {
-    position: absolute;
-    left: 53.75%;
-    top: 31.5%;
-    width: 31.7%;
-    margin: 0;
-    padding: 0.9em 1.05em;
-    border-radius: 0.7em;
-    font-size: clamp(0.8125rem, 1.67cqw, 1.25rem);
-    text-align: left;
-  }
-
-  .hero-callout-label {
-    gap: 0.6em;
-    font-size: max(12px, 0.6em);
-  }
-
-  .hero-callout-text {
-    margin-top: 0.5em;
-    font-size: 1em;
-  }
-
-  .hero-callout-expand {
-    display: flex;
-    align-items: center;
-    gap: 0.5em;
-    margin-top: 0.5em;
-    font-size: 0.8em;
-    color: var(--text-primary);
+    left: auto;
+    right: 14px;
+    bottom: 14px;
   }
 }
 

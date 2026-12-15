@@ -1,9 +1,25 @@
-import { ExpandIcon, GitHubIcon } from "./components/Icons";
-import { GITHUB_URL } from "./content/en";
-import { HERO_COPY, SHOT_COPY } from "./content/hero";
-import { ExpandableShot } from "./ExpandableShot";
+import { useState } from "react";
+import { GitHubIcon } from "./components/Icons";
+import { GITHUB_URL, type ShowcaseSlug } from "./content/en";
+import { HERO_COPY } from "./content/hero";
+import { ExpandableShot, type MobileCrop, type ShotRing } from "./ExpandableShot";
+
+type HeroView = {
+  readonly id: ShowcaseSlug;
+  readonly label: string;
+  readonly caption: string;
+  readonly alt: string;
+  readonly ring?: ShotRing;
+  readonly mobileCrop?: MobileCrop;
+};
+
+const HERO_VIEWS: readonly HeroView[] = HERO_COPY.views;
+const DEFAULT_VIEW: HeroView = HERO_COPY.views[0];
 
 export function Hero() {
+  const [activeId, setActiveId] = useState<ShowcaseSlug>(DEFAULT_VIEW.id);
+  const activeView = HERO_VIEWS.find((view) => view.id === activeId) ?? DEFAULT_VIEW;
+
   return (
     <section id="hero" className="hero" aria-labelledby="hero-heading">
       <div className="hero-inner">
@@ -33,28 +49,46 @@ export function Hero() {
       </div>
 
       <div className="hero-shot-wrap">
-        <ExpandableShot
-          slug="agent-tree"
-          alt={HERO_COPY.shotAlt}
-          className="shot--hero"
-          priority
-          ring={{ x: 17, y: 36.27, w: 31.33, h: 6.4 }}
-          mobileCrop={{ width: 1022, height: 639, x: -168, y: -64 }}
-          mobileHeight={340}
-        >
-          <span className="hero-leader" aria-hidden="true" />
-          <div className="hero-callout">
-            <p className="hero-callout-label mono">
-              <span className="hero-pin" aria-hidden="true" />
-              {HERO_COPY.callout.label}
-            </p>
-            <p className="hero-callout-text">{HERO_COPY.callout.text}</p>
-            <p className="hero-callout-expand" aria-hidden="true">
-              {SHOT_COPY.expand}
-              <ExpandIcon size={16} />
-            </p>
+        <div className="hero-switcher-bar">
+          <div className="hero-switcher" role="tablist" aria-label={HERO_COPY.switcherLabel}>
+            {HERO_VIEWS.map((view) => {
+              const selected = view.id === activeView.id;
+              return (
+                <button
+                  key={view.id}
+                  id={`hero-tab-${view.id}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls="hero-showcase-panel"
+                  className={selected ? "hero-tab hero-tab--active" : "hero-tab"}
+                  onClick={() => setActiveId(view.id)}
+                >
+                  <span className="hero-tab-dot" aria-hidden="true" />
+                  {view.label}
+                </button>
+              );
+            })}
           </div>
-        </ExpandableShot>
+          <p className="hero-switcher-caption">{activeView.caption}</p>
+        </div>
+
+        <div
+          id="hero-showcase-panel"
+          role="tabpanel"
+          aria-labelledby={`hero-tab-${activeView.id}`}
+        >
+          <ExpandableShot
+            key={activeView.id}
+            slug={activeView.id}
+            alt={activeView.alt}
+            className={activeView.id === "plan" ? "shot--hero shot--mission" : "shot--hero"}
+            priority
+            ring={activeView.ring}
+            mobileCrop={activeView.mobileCrop}
+            mobileHeight={340}
+          />
+        </div>
       </div>
     </section>
   );

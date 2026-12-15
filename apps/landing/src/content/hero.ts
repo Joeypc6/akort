@@ -2,24 +2,55 @@ export const HERO_COPY = {
   pill: "Open source · AGPL-3.0",
   titleLine1: "Write higher-quality software.",
   titleLine2: "Cheaper, and faster",
-  sub: "Akort turns one coding mission into parallel scoped agents — enforced cross-family reviews for quality, small role-routed contexts for cost, and file-locked Plan DAGs for speed.",
+  sub: "One native workspace for coding-agent teams — chat and steer parallel agents, review code diffs and PR gates, watch the live Agent Tree, and run file-locked Plan DAGs.",
   primaryCta: { label: "Get Akort", href: "#install" },
   githubCta: "View on GitHub",
   harnesses: "Claude Code · Codex · Antigravity (Gemini) · OpenCode · Local /v1",
-  shotAlt:
-    "Akort coordinator thread with four lead agents beside an inline agent chat; one lead is marked Needs you.",
-  callout: {
-    label: "Needs you",
-    text: "1 agent waits on your call. The other 3 keep shipping.",
-  },
+  switcherLabel: "Workspace views",
+  views: [
+    {
+      id: "agent-tree",
+      label: "Workspace & Tree",
+      caption:
+        "Chat with your coordinator on the left, track every parallel agent on the right — step in only when one needs you.",
+      alt: "Akort workspace showing the Coordinator coding thread beside the live branching Agent Tree, with Location stream marked Needs you while sibling leads keep running.",
+      ring: { x: 63.3, y: 31.1, w: 11.9, h: 12.2 },
+      mobileCrop: { width: 960, height: 600, x: -460, y: -120 },
+    },
+    {
+      id: "diffs",
+      label: "Diffs & PRs",
+      caption:
+        "Inspect code diffs inline, quote lines straight back to the owning agent, and gate merges on cross-family review.",
+      alt: "Akort workspace showing the Coordinator thread beside a Rust code diff in src/delivery/map.rs with quote selection and PR merge gate.",
+      mobileCrop: { width: 920, height: 575, x: -460, y: -150 },
+    },
+    {
+      id: "plan",
+      label: "Plan DAG",
+      caption:
+        "Slice a mission into dependent seams and parallel lanes — file-lock conflicts are caught before Run, not at merge.",
+      alt: "Akort Plan DAG canvas showing dependent seams, parallel lanes, a file-conflict warning, and Run ready.",
+      ring: { x: 68.9, y: 51.4, w: 13.25, h: 11.4 },
+      mobileCrop: { width: 864, height: 540, x: -447, y: -168 },
+    },
+    {
+      id: "inline-chat",
+      label: "Live Steer",
+      caption:
+        "Open any delegated agent inline to inspect tool calls, test runs, and lossless model handoffs — or steer mid-turn.",
+      alt: "Akort workspace showing the Coordinator thread beside an active Map view agent running file edits, cargo tests, and a lossless context handoff.",
+      mobileCrop: { width: 920, height: 575, x: -460, y: -110 },
+    },
+  ] as const,
 } as const;
 
 export const MISSION_COPY = {
   id: "mission",
-  eyebrow: "Plan DAG",
+  eyebrow: "Plan DAG · File Locks",
   titleLead: "Conflicts caught before Run,",
   titleTail: "not at merge.",
-  body: "Slice a mission into dependent seams and parallel lanes. File locks stop sibling agents from clobbering each other; UI lanes enforce design sign-off before coding starts.",
+  body: "Slice a mission into a visual Plan DAG of dependent seams and parallel lanes. File locks stop sibling agents from clobbering each other; UI lanes enforce design sign-off before coding starts.",
   shotAlt:
     "Akort plan canvas with per-node status, a file-conflict warning on the Location stream lane and a Run ready action.",
   annotation: { label: "Conflict", text: "Conflict caught before Run" },
