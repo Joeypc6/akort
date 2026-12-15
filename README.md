@@ -81,6 +81,7 @@ Start with [docs/architecture/00-workspace-and-seams.md](docs/architecture/00-wo
 - [06 · Landing Site](docs/architecture/06-landing-site.md)
 - [07 · Agent Tooling, MCP Gateway & Verification Gates](docs/architecture/07-agent-tooling-and-mcp.md)
 - [08 · Coordination Server & Sovereign Mesh](docs/architecture/08-coordination-server-and-mesh.md)
+- [09 · Wave 4 Runtime Completions, Strict Model Governance, Unified Account Pools & Zero-Disruption Updates](docs/architecture/09-wave4-runtime-updater-and-integrations.md)
 
 ---
 
