@@ -99,7 +99,13 @@ pub(crate) fn diff_entries(
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", LIMIT_THEN_EXEC, "sh"])
-            .arg(config.child_as_limit_bytes.div_ceil(1024).max(1).to_string())
+            .arg(
+                config
+                    .child_as_limit_bytes
+                    .div_ceil(1024)
+                    .max(1)
+                    .to_string(),
+            )
             .arg(git_binary().unwrap_or(Path::new("git")))
             .arg(format!("--attr-source={empty_tree}"))
             .args(["--no-replace-objects", "--literal-pathspecs"]);
@@ -110,7 +116,11 @@ pub(crate) fn diff_entries(
             .arg("diff")
             .args(mode_flags)
             .args(SHARED_DIFF_FLAGS)
-            .args([format!("{base}^{{commit}}"), format!("{head}^{{commit}}"), "--".to_owned()])
+            .args([
+                format!("{base}^{{commit}}"),
+                format!("{head}^{{commit}}"),
+                "--".to_owned(),
+            ])
             .current_dir(repo);
         pin_object_policy(&mut command, home.path())
             .stdout(Stdio::piped())
@@ -125,7 +135,11 @@ pub(crate) fn diff_entries(
             return Err(unavailable_abort());
         }
     };
-    let pairing = RefCell::new(Pairing::new(BufReader::new(raw_child.take_stdout()), sink, empty_blob));
+    let pairing = RefCell::new(Pairing::new(
+        BufReader::new(raw_child.take_stdout()),
+        sink,
+        empty_blob,
+    ));
     let mut patch_out = BufReader::new(patch_child.take_stdout());
     let announced = pairing.borrow_mut().announce();
     let scanned = announced
@@ -156,7 +170,10 @@ pub(crate) fn diff_entries(
             return Err(VerifyAbort::Status(Status::DiffMemoryLimitExceeded));
         }
     }
-    raw_exit.and(patch_exit).and(scanned).map_err(VerifyAbort::Status)
+    raw_exit
+        .and(patch_exit)
+        .and(scanned)
+        .map_err(VerifyAbort::Status)
 }
 
 fn unavailable() -> Status {
@@ -263,7 +280,9 @@ impl GitChild {
         {
             SPAWNED_CHILDREN.with(|count| count.set(count.get() + 1));
             SPAWNED_ARGV.with(|argv| {
-                let args = command.get_args().map(|arg| arg.to_string_lossy().into_owned());
+                let args = command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned());
                 argv.borrow_mut().push(args.collect());
             });
         }
@@ -292,7 +311,11 @@ impl GitChild {
         }
         drop(self.child.stdout.take());
         let status = self.child.wait();
-        let tail = self.stderr.take().and_then(|handle| handle.join().ok()).unwrap_or_default();
+        let tail = self
+            .stderr
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
         classify_exit(status, &tail)
     }
 }
@@ -302,7 +325,9 @@ fn git_binary() -> Option<&'static Path> {
     static GIT: OnceLock<Option<PathBuf>> = OnceLock::new();
     GIT.get_or_init(|| {
         let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|dir| dir.join("git")).find(|candidate| candidate.is_file())
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("git"))
+            .find(|candidate| candidate.is_file())
     })
     .as_deref()
 }
@@ -346,7 +371,10 @@ struct RawStream<R> {
 
 impl<R: BufRead> RawStream<R> {
     fn new(reader: R) -> Self {
-        Self { reader, field: Vec::new() }
+        Self {
+            reader,
+            field: Vec::new(),
+        }
     }
 
     fn next_record(&mut self) -> Result<Option<RawRecord>, Status> {
@@ -380,7 +408,11 @@ impl<R: BufRead> RawStream<R> {
                 Err(_) => return Err(unavailable()),
             };
             if available.is_empty() {
-                return if self.field.is_empty() { Ok(false) } else { Err(unavailable()) };
+                return if self.field.is_empty() {
+                    Ok(false)
+                } else {
+                    Err(unavailable())
+                };
             }
             let (take, done) = match available.iter().position(|&b| b == 0) {
                 Some(at) => (at, true),
@@ -392,7 +424,11 @@ impl<R: BufRead> RawStream<R> {
             self.field.extend_from_slice(&available[..take]);
             self.reader.consume(take + usize::from(done));
             if done {
-                return if self.field.is_empty() { Err(unavailable()) } else { Ok(true) };
+                return if self.field.is_empty() {
+                    Err(unavailable())
+                } else {
+                    Ok(true)
+                };
             }
         }
     }
@@ -419,9 +455,19 @@ fn parse_raw_header(field: &[u8]) -> Result<RawRecord, Status> {
     let (&letter, score) = status.split_first().ok_or_else(unavailable)?;
     let similarity = match (letter, score) {
         (b'A' | b'D' | b'M' | b'T', []) => None,
-        (b'R' | b'C', digits) if (1..=3).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit) => {
-            let value: u16 = std::str::from_utf8(digits).ok().and_then(|s| s.parse().ok()).ok_or_else(unavailable)?;
-            Some(u8::try_from(value).ok().filter(|v| *v <= 100).ok_or_else(unavailable)?)
+        (b'R' | b'C', digits)
+            if (1..=3).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit) =>
+        {
+            let value: u16 = std::str::from_utf8(digits)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(unavailable)?;
+            Some(
+                u8::try_from(value)
+                    .ok()
+                    .filter(|v| *v <= 100)
+                    .ok_or_else(unavailable)?,
+            )
         }
         _ => return Err(unavailable()),
     };
@@ -471,24 +517,41 @@ enum Half {
 }
 
 /// Checks a section's extended headers against its raw record before any hunk bytes are forwarded.
-fn header_matches(raw: &RawRecord, header: &parser::SectionHeader<'_>, half: &Half, empty_blob: &str) -> bool {
+fn header_matches(
+    raw: &RawRecord,
+    header: &parser::SectionHeader<'_>,
+    half: &Half,
+    empty_blob: &str,
+) -> bool {
     let entry = &raw.entry;
     let zero = "0".repeat(raw.src_oid.len());
     let (old_mode, new_mode, old_oid, new_oid) = match half {
-        Half::Whole => (entry.src_mode, entry.dst_mode, raw.src_oid.as_str(), raw.dst_oid.as_str()),
+        Half::Whole => (
+            entry.src_mode,
+            entry.dst_mode,
+            raw.src_oid.as_str(),
+            raw.dst_oid.as_str(),
+        ),
         Half::TypeDelete => (entry.src_mode, 0, raw.src_oid.as_str(), zero.as_str()),
         Half::TypeAdd(_) => (0, entry.dst_mode, zero.as_str(), raw.dst_oid.as_str()),
     };
     let unchanged_content = *half == Half::Whole && raw.src_oid == raw.dst_oid;
     let oids_match = match (header.old_oid, header.new_oid) {
         ("", "") => unchanged_content,
-        (old, new) => !old.is_empty() && !new.is_empty() && old_oid.starts_with(old) && new_oid.starts_with(new),
+        (old, new) => {
+            !old.is_empty()
+                && !new.is_empty()
+                && old_oid.starts_with(old)
+                && new_oid.starts_with(new)
+        }
     };
     // A text change always has hunks, so a hunkless section must be one of the shapes git emits without them.
     let hunkless_ok = !header.hunkless
         || header.binary
         || unchanged_content
-        || [old_oid, new_oid].iter().all(|oid| *oid == zero || *oid == empty_blob)
+        || [old_oid, new_oid]
+            .iter()
+            .all(|oid| *oid == zero || *oid == empty_blob)
         || old_mode == 0o160000
         || new_mode == 0o160000;
     header.src == entry.src_path
@@ -587,7 +650,10 @@ impl<'s, R: BufRead> Pairing<'s, R> {
                 let first_wins = (severity(&first), first.reason.as_deref() == Some("binary"))
                     > (severity(&entry), entry.reason.as_deref() == Some("binary"));
                 let merged = if first_wins {
-                    v1::VerificationEntry { path: entry.path, ..first }
+                    v1::VerificationEntry {
+                        path: entry.path,
+                        ..first
+                    }
                 } else {
                     entry
                 };
@@ -621,7 +687,11 @@ impl<'s, R: BufRead> Pairing<'s, R> {
 
     /// Ends pairing: every raw record must have been matched and the raw stream must be at EOF.
     fn finish(&mut self) -> Result<u64, Status> {
-        if self.next.is_some() || self.active.is_some() || self.type_delete_done.is_some() || self.unpaired_bytes {
+        if self.next.is_some()
+            || self.active.is_some()
+            || self.type_delete_done.is_some()
+            || self.unpaired_bytes
+        {
             return Err(unavailable());
         }
         Ok(self.records)
@@ -659,7 +729,9 @@ mod tests {
         fn on_added(&mut self, path: &str, bytes: &[u8]) {
             match self.events.last_mut() {
                 Some(Event::Added(last, buf)) if last == path => buf.extend_from_slice(bytes),
-                _ => self.events.push(Event::Added(path.to_owned(), bytes.to_vec())),
+                _ => self
+                    .events
+                    .push(Event::Added(path.to_owned(), bytes.to_vec())),
             }
         }
 
@@ -710,14 +782,28 @@ mod tests {
             let output = Command::new("git")
                 .arg("-C")
                 .arg(self.path())
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
                 .args(args)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .output()
                 .expect("run git");
-            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
-            String::from_utf8(output.stdout).expect("utf8").trim().to_owned()
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout)
+                .expect("utf8")
+                .trim()
+                .to_owned()
         }
 
         fn write(&self, rel: &str, contents: &[u8]) {
@@ -731,7 +817,13 @@ mod tests {
         }
     }
 
-    fn run(repo: &Repo, base: &str, head: &str, config: &VerifyConfig, sink: &mut Recorder) -> Result<DiffCounts, VerifyAbort> {
+    fn run(
+        repo: &Repo,
+        base: &str,
+        head: &str,
+        config: &VerifyConfig,
+        sink: &mut Recorder,
+    ) -> Result<DiffCounts, VerifyAbort> {
         diff_entries(repo.path(), base, head, config, sink)
     }
 
@@ -749,21 +841,54 @@ mod tests {
         repo.write("old.txt", numbered_lines(20).as_bytes());
         let base = repo.commit("base");
         repo.git(&["mv", "old.txt", "new.txt"]);
-        repo.write("new.txt", numbered_lines(20).replace("line number 7\n", "edited seven\n").as_bytes());
+        repo.write(
+            "new.txt",
+            numbered_lines(20)
+                .replace("line number 7\n", "edited seven\n")
+                .as_bytes(),
+        );
         let head = repo.commit("head");
         let mut sink = Recorder::default();
         let before = SPAWNED_CHILDREN.with(std::cell::Cell::get);
         let counts = run(&repo, &base, &head, &VerifyConfig::default(), &mut sink).expect("diff");
-        assert_eq!(SPAWNED_CHILDREN.with(std::cell::Cell::get) - before, 2, "exactly raw + patch children");
-        assert_eq!(counts, DiffCounts { files: 1, added: 1, removed: 1 });
-        let [Event::Raw(raw), Event::Added(path, bytes), Event::Entry(entry)] = sink.events.as_slice() else {
+        assert_eq!(
+            SPAWNED_CHILDREN.with(std::cell::Cell::get) - before,
+            2,
+            "exactly raw + patch children"
+        );
+        assert_eq!(
+            counts,
+            DiffCounts {
+                files: 1,
+                added: 1,
+                removed: 1
+            }
+        );
+        let [
+            Event::Raw(raw),
+            Event::Added(path, bytes),
+            Event::Entry(entry),
+        ] = sink.events.as_slice()
+        else {
             panic!("unexpected events {:?}", sink.events);
         };
-        assert_eq!((raw.status, raw.src_path.as_str(), raw.dst_path.as_str()), (b'R', "old.txt", "new.txt"));
+        assert_eq!(
+            (raw.status, raw.src_path.as_str(), raw.dst_path.as_str()),
+            (b'R', "old.txt", "new.txt")
+        );
         assert!(raw.similarity.is_some_and(|s| s >= 90));
-        assert_eq!((path.as_str(), bytes.as_slice()), ("new.txt", b"edited seven\n".as_slice()));
-        assert_eq!((entry.path.as_str(), entry.change_kind.as_str()), ("new.txt", "R"));
-        assert_eq!((entry.old_mode.as_str(), entry.new_mode.as_str()), ("100644", "100644"));
+        assert_eq!(
+            (path.as_str(), bytes.as_slice()),
+            ("new.txt", b"edited seven\n".as_slice())
+        );
+        assert_eq!(
+            (entry.path.as_str(), entry.change_kind.as_str()),
+            ("new.txt", "R")
+        );
+        assert_eq!(
+            (entry.old_mode.as_str(), entry.new_mode.as_str()),
+            ("100644", "100644")
+        );
         assert_eq!(status_of(entry), (Status::Passed, None));
     }
 
@@ -796,15 +921,22 @@ mod tests {
                 "--literal-pathspecs".to_owned(),
             ];
             for global in &globals {
-                let index = at(global).unwrap_or_else(|| panic!("{name}: missing {global}: {args:?}"));
+                let index =
+                    at(global).unwrap_or_else(|| panic!("{name}: missing {global}: {args:?}"));
                 assert!(index < diff, "{name}: {global} must precede `diff`");
             }
             for pin in PINNED_CONFIG {
                 let pair = args.windows(2).position(|w| w[0] == "-c" && w[1] == pin);
-                assert!(pair.is_some_and(|index| index < diff), "{name}: -c {pin} must precede `diff`");
+                assert!(
+                    pair.is_some_and(|index| index < diff),
+                    "{name}: -c {pin} must precede `diff`"
+                );
             }
             for flag in SHARED_DIFF_FLAGS {
-                assert!(at(flag).is_some_and(|index| index > diff), "{name}: {flag} must follow `diff`");
+                assert!(
+                    at(flag).is_some_and(|index| index > diff),
+                    "{name}: {flag} must follow `diff`"
+                );
             }
             assert!(
                 args.windows(2).any(|w| w[0] == "-M" && w[1] == "-C"),
@@ -813,7 +945,11 @@ mod tests {
             let tail = &args[args.len() - 3..];
             assert_eq!(
                 tail,
-                [format!("{base}^{{commit}}"), format!("{head}^{{commit}}"), "--".to_owned()],
+                [
+                    format!("{base}^{{commit}}"),
+                    format!("{head}^{{commit}}"),
+                    "--".to_owned()
+                ],
                 "{name}: trailing revisions and `--`, no pathspec"
             );
         }
@@ -840,19 +976,34 @@ mod tests {
         repo.write("a.txt", b"a\nb\n");
         repo.write("secret.txt", b"x\n");
         let head = repo.commit("head");
-        let mut sink = Recorder { reject_raw_path: Some("a.txt".into()), ..Recorder::default() };
+        let mut sink = Recorder {
+            reject_raw_path: Some("a.txt".into()),
+            ..Recorder::default()
+        };
         let result = run(&repo, &base, &head, &VerifyConfig::default(), &mut sink);
         assert_eq!(result, Err(VerifyAbort::OutOfScope("a.txt".into())));
-        assert!(matches!(sink.events.as_slice(), [Event::Raw(_)]), "{:?}", sink.events);
+        assert!(
+            matches!(sink.events.as_slice(), [Event::Raw(_)]),
+            "{:?}",
+            sink.events
+        );
     }
 
     #[test]
     fn repo_local_noprefix_and_submodule_ignore_are_overridden() {
         let repo = Repo::new();
         let gitlink = |sha: &str| {
-            repo.git(&["update-index", "--add", "--cacheinfo", &format!("160000,{sha},sub")]);
+            repo.git(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sha},sub"),
+            ]);
         };
-        repo.write(".gitmodules", b"[submodule \"x\"]\n\tpath = sub\n\turl = ./nowhere\n");
+        repo.write(
+            ".gitmodules",
+            b"[submodule \"x\"]\n\tpath = sub\n\turl = ./nowhere\n",
+        );
         gitlink("1111111111111111111111111111111111111111");
         repo.git(&["commit", "-q", "-m", "base"]);
         let base = repo.git(&["rev-parse", "HEAD"]);
@@ -870,8 +1021,14 @@ mod tests {
         let entries = sink.entries();
         let paths: Vec<_> = entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["file.txt", "sub"]);
-        assert_eq!((entries[1].old_mode.as_str(), entries[1].new_mode.as_str()), ("160000", "160000"));
-        assert_eq!(status_of(entries[1]), (Status::MetadataChanged, Some("submodule")));
+        assert_eq!(
+            (entries[1].old_mode.as_str(), entries[1].new_mode.as_str()),
+            ("160000", "160000")
+        );
+        assert_eq!(
+            status_of(entries[1]),
+            (Status::MetadataChanged, Some("submodule"))
+        );
         assert_eq!(sink.added("file.txt"), b"hello\n");
     }
 
@@ -884,7 +1041,11 @@ mod tests {
         repo.write("exec.sh", b"echo hi\n");
         symlink("exec.sh", repo.path().join("link")).expect("symlink");
         let base = repo.commit("base");
-        std::fs::set_permissions(repo.path().join("exec.sh"), std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(
+            repo.path().join("exec.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("chmod");
         std::fs::remove_file(repo.path().join("link")).expect("rm link");
         repo.write("link", b"plain\n");
         symlink("elsewhere", repo.path().join("new link")).expect("symlink");
@@ -894,15 +1055,33 @@ mod tests {
         let mut sink = Recorder::default();
         let counts = run(&repo, &base, &head, &VerifyConfig::default(), &mut sink).expect("diff");
         assert_eq!(counts.files, 5);
-        let raws = sink.events.iter().filter(|e| matches!(e, Event::Raw(_))).count();
+        let raws = sink
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::Raw(_)))
+            .count();
         assert_eq!(raws, 5);
         let typed: Vec<_> = sink
             .entries()
             .iter()
-            .map(|e| (e.path.clone(), e.change_kind.clone(), e.old_mode.clone(), e.new_mode.clone(), e.reason.clone()))
+            .map(|e| {
+                (
+                    e.path.clone(),
+                    e.change_kind.clone(),
+                    e.old_mode.clone(),
+                    e.new_mode.clone(),
+                    e.reason.clone(),
+                )
+            })
             .collect();
         let row = |p: &str, k: &str, o: &str, n: &str, r: Option<&str>| {
-            (p.to_owned(), k.to_owned(), o.to_owned(), n.to_owned(), r.map(str::to_owned))
+            (
+                p.to_owned(),
+                k.to_owned(),
+                o.to_owned(),
+                n.to_owned(),
+                r.map(str::to_owned),
+            )
         };
         assert_eq!(
             typed,
@@ -926,15 +1105,37 @@ mod tests {
         let unavailable = Err(VerifyAbort::Status(Status::DiffUnavailable));
         let missing = "0123456789abcdef0123456789abcdef01234567";
         let upper = head.to_ascii_uppercase();
-        let cases = [(missing, head.as_str()), ("HEAD~1", head.as_str()), (head.as_str(), "--output=/tmp/x"), (upper.as_str(), head.as_str())];
+        let cases = [
+            (missing, head.as_str()),
+            ("HEAD~1", head.as_str()),
+            (head.as_str(), "--output=/tmp/x"),
+            (upper.as_str(), head.as_str()),
+        ];
         for (base, head) in cases {
             let mut sink = Recorder::default();
-            assert_eq!(run(&repo, base, head, &VerifyConfig::default(), &mut sink), unavailable, "{base}..{head}");
+            assert_eq!(
+                run(&repo, base, head, &VerifyConfig::default(), &mut sink),
+                unavailable,
+                "{base}..{head}"
+            );
         }
         let before = SPAWNED_CHILDREN.with(std::cell::Cell::get);
         let mut sink = Recorder::default();
-        assert_eq!(run(&repo, upper.as_str(), &head, &VerifyConfig::default(), &mut sink), unavailable);
-        assert_eq!(SPAWNED_CHILDREN.with(std::cell::Cell::get), before, "malformed revs never spawn");
+        assert_eq!(
+            run(
+                &repo,
+                upper.as_str(),
+                &head,
+                &VerifyConfig::default(),
+                &mut sink
+            ),
+            unavailable
+        );
+        assert_eq!(
+            SPAWNED_CHILDREN.with(std::cell::Cell::get),
+            before,
+            "malformed revs never spawn"
+        );
     }
 
     #[test]
@@ -948,7 +1149,14 @@ mod tests {
         let clone = Repo(TempHome::new().expect("clone dir"));
         let url = format!("file://{}", source.path().display());
         let clone_path = clone.path().to_str().expect("utf8 path");
-        source.git(&["clone", "-q", "--filter=blob:none", "--no-checkout", &url, clone_path]);
+        source.git(&[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            &url,
+            clone_path,
+        ]);
         let blob = clone.git(&["rev-parse", &format!("{head}:a.txt")]);
         let blob_present = || {
             Command::new("git")
@@ -966,7 +1174,10 @@ mod tests {
         let result = run(&clone, &base, &head, &VerifyConfig::default(), &mut sink);
         assert_eq!(result, Err(VerifyAbort::Status(Status::DiffUnavailable)));
         assert_eq!(SPAWNED_CHILDREN.with(std::cell::Cell::get) - before, 2);
-        assert!(!blob_present(), "no lazy fetch may have filled the missing blob");
+        assert!(
+            !blob_present(),
+            "no lazy fetch may have filled the missing blob"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -976,7 +1187,10 @@ mod tests {
         let base = repo.commit("base");
         repo.write("big.txt", numbered_lines(1_000_000).as_bytes());
         let head = repo.commit("big");
-        let limited = |bytes: u64| VerifyConfig { child_as_limit_bytes: bytes, ..VerifyConfig::default() };
+        let limited = |bytes: u64| VerifyConfig {
+            child_as_limit_bytes: bytes,
+            ..VerifyConfig::default()
+        };
         // At 8 MiB the dynamic loader cannot map libc (exit 127, no ENOMEM text), so this is not memory evidence.
         let mut sink = Recorder::default();
         assert_eq!(
@@ -989,7 +1203,10 @@ mod tests {
             Err(VerifyAbort::Status(Status::DiffMemoryLimitExceeded))
         );
         let mut sink = Recorder::default();
-        assert_eq!(run(&repo, &base, &head, &VerifyConfig::default(), &mut sink).map(|c| c.added), Ok(1_000_000));
+        assert_eq!(
+            run(&repo, &base, &head, &VerifyConfig::default(), &mut sink).map(|c| c.added),
+            Ok(1_000_000)
+        );
     }
 
     #[cfg(unix)]
@@ -1000,13 +1217,37 @@ mod tests {
         let fatal = ExitStatus::from_raw(128 << 8);
         let sigkill = ExitStatus::from_raw(9);
         assert_eq!(classify_exit(Ok(ok), b"Out of memory"), Ok(()));
-        assert_eq!(classify_exit(Ok(fatal), b"fatal: Out of memory, malloc failed"), Err(Status::DiffMemoryLimitExceeded));
-        assert_eq!(classify_exit(Ok(fatal), b"fatal: mmap failed: Cannot allocate memory"), Err(Status::DiffMemoryLimitExceeded));
-        assert_eq!(classify_exit(Ok(fatal), b"fatal: bad revision"), Err(Status::DiffUnavailable));
-        assert_eq!(classify_exit(Ok(sigkill), b""), Err(Status::DiffUnavailable));
-        assert_eq!(classify_exit(Ok(sigkill), b"Out of memory"), Err(Status::DiffUnavailable));
-        assert_eq!(classify_exit(Ok(ExitStatus::from_raw(125 << 8)), b"Cannot allocate memory"), Err(Status::DiffUnavailable));
-        assert_eq!(classify_exit(Err(io::Error::other("wait")), b"Out of memory"), Err(Status::DiffUnavailable));
+        assert_eq!(
+            classify_exit(Ok(fatal), b"fatal: Out of memory, malloc failed"),
+            Err(Status::DiffMemoryLimitExceeded)
+        );
+        assert_eq!(
+            classify_exit(Ok(fatal), b"fatal: mmap failed: Cannot allocate memory"),
+            Err(Status::DiffMemoryLimitExceeded)
+        );
+        assert_eq!(
+            classify_exit(Ok(fatal), b"fatal: bad revision"),
+            Err(Status::DiffUnavailable)
+        );
+        assert_eq!(
+            classify_exit(Ok(sigkill), b""),
+            Err(Status::DiffUnavailable)
+        );
+        assert_eq!(
+            classify_exit(Ok(sigkill), b"Out of memory"),
+            Err(Status::DiffUnavailable)
+        );
+        assert_eq!(
+            classify_exit(
+                Ok(ExitStatus::from_raw(125 << 8)),
+                b"Cannot allocate memory"
+            ),
+            Err(Status::DiffUnavailable)
+        );
+        assert_eq!(
+            classify_exit(Err(io::Error::other("wait")), b"Out of memory"),
+            Err(Status::DiffUnavailable)
+        );
     }
 
     #[test]
@@ -1021,10 +1262,19 @@ mod tests {
         let head = repo.commit("base");
         let blob = repo.git(&["rev-parse", &format!("{head}:{bogus_base}")]);
         let unavailable = Err(VerifyAbort::Status(Status::DiffUnavailable));
-        let cases = [(bogus_base, bogus_head), (bogus_base, head.as_str()), (blob.as_str(), head.as_str()), (bogus_wide, bogus_wide)];
+        let cases = [
+            (bogus_base, bogus_head),
+            (bogus_base, head.as_str()),
+            (blob.as_str(), head.as_str()),
+            (bogus_wide, bogus_wide),
+        ];
         for (base, head) in cases {
             let mut sink = Recorder::default();
-            assert_eq!(run(&repo, base, head, &VerifyConfig::default(), &mut sink), unavailable, "{base}..{head}");
+            assert_eq!(
+                run(&repo, base, head, &VerifyConfig::default(), &mut sink),
+                unavailable,
+                "{base}..{head}"
+            );
             assert!(sink.events.is_empty());
         }
     }
@@ -1045,8 +1295,16 @@ mod tests {
         let mut sink = Recorder::default();
         run(&repo, &base, &head, &VerifyConfig::default(), &mut sink).expect("diff");
         let entries = sink.entries();
-        assert_eq!(entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), [".gitattributes", "a.txt"]);
-        assert!(entries.iter().all(|e| e.reason.as_deref() != Some("binary")), "{entries:?}");
+        assert_eq!(
+            entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+            [".gitattributes", "a.txt"]
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|e| e.reason.as_deref() != Some("binary")),
+            "{entries:?}"
+        );
         assert_eq!(sink.added("a.txt"), b"SECRET=1\n");
     }
 
@@ -1059,7 +1317,12 @@ mod tests {
         }
     }
 
-    fn header<'a>(path: &'a str, kind: u8, modes: (Option<u32>, Option<u32>), oids: (&'a str, &'a str)) -> parser::SectionHeader<'a> {
+    fn header<'a>(
+        path: &'a str,
+        kind: u8,
+        modes: (Option<u32>, Option<u32>),
+        oids: (&'a str, &'a str),
+    ) -> parser::SectionHeader<'a> {
         parser::SectionHeader {
             src: path,
             dst: path,
@@ -1091,18 +1354,42 @@ mod tests {
         };
         let modified = format!(":100644 100644 {one} {two} M\0a\0");
         let truncated = hunkless(header("a", b'M', (None, None), ("1111111", "2222222")));
-        assert_eq!(pair_one(modified.as_bytes(), &truncated), Err(Status::DiffUnavailable));
-        let binary = parser::SectionHeader { binary: true, ..truncated };
+        assert_eq!(
+            pair_one(modified.as_bytes(), &truncated),
+            Err(Status::DiffUnavailable)
+        );
+        let binary = parser::SectionHeader {
+            binary: true,
+            ..truncated
+        };
         assert_eq!(pair_one(modified.as_bytes(), &binary), Ok(()));
         let mode_only = format!(":100644 100755 {one} {one} M\0a\0");
-        let mode_header = hunkless(header("a", b'M', (Some(0o100644), Some(0o100755)), ("", "")));
+        let mode_header = hunkless(header(
+            "a",
+            b'M',
+            (Some(0o100644), Some(0o100755)),
+            ("", ""),
+        ));
         assert_eq!(pair_one(mode_only.as_bytes(), &mode_header), Ok(()));
         let empty_add = format!(":000000 100644 {zero} {EMPTY_BLOB_SHA1} A\0a\0");
-        let empty_header = hunkless(header("a", b'A', (Some(0), Some(0o100644)), ("0000000", "e69de29")));
+        let empty_header = hunkless(header(
+            "a",
+            b'A',
+            (Some(0), Some(0o100644)),
+            ("0000000", "e69de29"),
+        ));
         assert_eq!(pair_one(empty_add.as_bytes(), &empty_header), Ok(()));
         let full_add = format!(":000000 100644 {zero} {two} A\0a\0");
-        let full_header = hunkless(header("a", b'A', (Some(0), Some(0o100644)), ("0000000", "2222222")));
-        assert_eq!(pair_one(full_add.as_bytes(), &full_header), Err(Status::DiffUnavailable));
+        let full_header = hunkless(header(
+            "a",
+            b'A',
+            (Some(0), Some(0o100644)),
+            ("0000000", "2222222"),
+        ));
+        assert_eq!(
+            pair_one(full_add.as_bytes(), &full_header),
+            Err(Status::DiffUnavailable)
+        );
         let gitlink = format!(":160000 160000 {one} {two} M\0a\0");
         assert_eq!(pair_one(gitlink.as_bytes(), &truncated), Ok(()));
     }
@@ -1113,18 +1400,32 @@ mod tests {
         let mut sink = Recorder::default();
         let mut pairing = Pairing::new(&raw[..], &mut sink, EMPTY_BLOB_SHA1);
         pairing.announce().expect("announce");
-        let delete = parser::SectionHeader { binary: true, hunkless: true, ..header("t", b'D', (Some(0o100644), Some(0)), ("1111111", "0000000")) };
+        let delete = parser::SectionHeader {
+            binary: true,
+            hunkless: true,
+            ..header("t", b'D', (Some(0o100644), Some(0)), ("1111111", "0000000"))
+        };
         pairing.on_header(&delete).expect("delete");
         let mut first = section("t", "D");
         first.set_status(Status::MetadataChanged);
         first.reason = Some("binary".into());
         pairing.on_section("t", first).expect("delete half");
-        pairing.on_header(&header("t", b'A', (Some(0), Some(0o120000)), ("0000000", "2222222"))).expect("add");
+        pairing
+            .on_header(&header(
+                "t",
+                b'A',
+                (Some(0), Some(0o120000)),
+                ("0000000", "2222222"),
+            ))
+            .expect("add");
         let mut second = section("t", "A");
         second.set_status(Status::MetadataChanged);
         second.reason = Some("symlink".into());
         pairing.on_section("t", second).expect("add half");
-        assert_eq!(status_of(sink.entries()[0]), (Status::MetadataChanged, Some("binary")));
+        assert_eq!(
+            status_of(sink.entries()[0]),
+            (Status::MetadataChanged, Some("binary"))
+        );
     }
 
     const PAIRING_RAW: &[u8] = b":100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 M\0a\0\
@@ -1142,11 +1443,24 @@ mod tests {
 :000000 120000 0000000000000000000000000000000000000000 3333333333333333333333333333333333333333 A\0l\0";
         let mut raw = RawStream::new(&stream[..]);
         let first = raw.next_record().expect("first").expect("some");
-        assert_eq!((first.entry.status, first.entry.similarity), (b'R', Some(87)));
-        assert_eq!((first.entry.src_path.as_str(), first.entry.dst_path.as_str()), ("old name", "new\tname"));
+        assert_eq!(
+            (first.entry.status, first.entry.similarity),
+            (b'R', Some(87))
+        );
+        assert_eq!(
+            (first.entry.src_path.as_str(), first.entry.dst_path.as_str()),
+            ("old name", "new\tname")
+        );
         assert_eq!(first.dst_oid, "2222222222222222222222222222222222222222");
         let second = raw.next_record().expect("second").expect("some");
-        assert_eq!((second.entry.src_mode, second.entry.dst_mode, second.entry.dst_path.as_str()), (0, 0o120000, "l"));
+        assert_eq!(
+            (
+                second.entry.src_mode,
+                second.entry.dst_mode,
+                second.entry.dst_path.as_str()
+            ),
+            (0, 0o120000, "l")
+        );
         assert_eq!(raw.next_record(), Ok(None));
         let full = "1111111111111111111111111111111111111111";
         for garbage in [
@@ -1156,7 +1470,11 @@ mod tests {
             "x\0p\0".to_owned(),
             format!(":100644 100644 {full} {full} M\0p"),
         ] {
-            assert_eq!(RawStream::new(garbage.as_bytes()).next_record(), Err(Status::DiffUnavailable), "{garbage:?}");
+            assert_eq!(
+                RawStream::new(garbage.as_bytes()).next_record(),
+                Err(Status::DiffUnavailable),
+                "{garbage:?}"
+            );
         }
     }
 
@@ -1172,14 +1490,21 @@ mod tests {
         ];
         for bad in rejected {
             let mut sink = Recorder::default();
-            assert_eq!(fresh(&mut sink).on_header(&bad), Err(Status::DiffUnavailable), "{bad:?}");
+            assert_eq!(
+                fresh(&mut sink).on_header(&bad),
+                Err(Status::DiffUnavailable),
+                "{bad:?}"
+            );
         }
 
         let mut sink = Recorder::default();
         let mut pairing = fresh(&mut sink);
         pairing.on_added("a", b"early\n");
         pairing.on_header(&modified).expect("header");
-        assert_eq!(pairing.on_section("a", section("a", "M")), Err(Status::DiffUnavailable));
+        assert_eq!(
+            pairing.on_section("a", section("a", "M")),
+            Err(Status::DiffUnavailable)
+        );
         assert!(sink.added("a").is_empty());
 
         let mut sink = Recorder::default();
@@ -1187,25 +1512,68 @@ mod tests {
         pairing.on_header(&modified).expect("a header");
         pairing.on_added("a", b"x\n");
         pairing.on_section("a", section("a", "M")).expect("a");
-        pairing.on_header(&header("t", b'D', (Some(0o120000), Some(0)), ("3333333", "0000000"))).expect("t delete");
-        pairing.on_section("t", section("t", "D")).expect("t delete half");
+        pairing
+            .on_header(&header(
+                "t",
+                b'D',
+                (Some(0o120000), Some(0)),
+                ("3333333", "0000000"),
+            ))
+            .expect("t delete");
+        pairing
+            .on_section("t", section("t", "D"))
+            .expect("t delete half");
         assert_eq!(pairing.finish(), Err(Status::DiffUnavailable));
-        pairing.on_header(&header("t", b'A', (Some(0), Some(0o100644)), ("0000000", "4444444"))).expect("t add");
+        pairing
+            .on_header(&header(
+                "t",
+                b'A',
+                (Some(0), Some(0o100644)),
+                ("0000000", "4444444"),
+            ))
+            .expect("t add");
         pairing.on_added("t", b"plain\n");
-        pairing.on_section("t", section("t", "A")).expect("t add half");
+        pairing
+            .on_section("t", section("t", "A"))
+            .expect("t add half");
         assert_eq!(pairing.finish(), Ok(2));
         assert_eq!(pairing.on_header(&modified), Err(Status::DiffUnavailable));
-        let typed: Vec<_> = sink.entries().iter().map(|e| (e.change_kind.clone(), e.reason.clone())).collect();
-        assert_eq!(typed, [("M".to_owned(), None), ("T".to_owned(), Some("symlink".to_owned()))]);
-        assert_eq!((sink.added("a"), sink.added("t")), (b"x\n".to_vec(), b"plain\n".to_vec()));
+        let typed: Vec<_> = sink
+            .entries()
+            .iter()
+            .map(|e| (e.change_kind.clone(), e.reason.clone()))
+            .collect();
+        assert_eq!(
+            typed,
+            [
+                ("M".to_owned(), None),
+                ("T".to_owned(), Some("symlink".to_owned()))
+            ]
+        );
+        assert_eq!(
+            (sink.added("a"), sink.added("t")),
+            (b"x\n".to_vec(), b"plain\n".to_vec())
+        );
 
         let mut sink = Recorder::default();
         let mut pairing = fresh(&mut sink);
         pairing.on_header(&modified).expect("a header");
         pairing.on_section("a", section("a", "M")).expect("a");
-        pairing.on_header(&header("t", b'D', (Some(0o120000), Some(0)), ("3333333", "0000000"))).expect("t delete");
-        pairing.on_section("t", section("t", "D")).expect("t delete half");
-        assert_eq!(pairing.on_header(&header("t", b'M', (None, None), ("3333333", "4444444"))), Err(Status::DiffUnavailable));
+        pairing
+            .on_header(&header(
+                "t",
+                b'D',
+                (Some(0o120000), Some(0)),
+                ("3333333", "0000000"),
+            ))
+            .expect("t delete");
+        pairing
+            .on_section("t", section("t", "D"))
+            .expect("t delete half");
+        assert_eq!(
+            pairing.on_header(&header("t", b'M', (None, None), ("3333333", "4444444"))),
+            Err(Status::DiffUnavailable)
+        );
     }
 
     #[test]
@@ -1214,12 +1582,26 @@ mod tests {
         let mut sink = Recorder::default();
         let mut pairing = Pairing::new(&raw[..], &mut sink, EMPTY_BLOB_SHA1);
         pairing.announce().expect("announce");
-        pairing.on_header(&header("s", b'D', (Some(0o160000), Some(0)), ("1111111", "0000000"))).expect("delete");
+        pairing
+            .on_header(&header(
+                "s",
+                b'D',
+                (Some(0o160000), Some(0)),
+                ("1111111", "0000000"),
+            ))
+            .expect("delete");
         let mut first = section("s", "D");
         first.set_status(Status::MetadataChanged);
         first.reason = Some("submodule".into());
         pairing.on_section("s", first).expect("delete half");
-        pairing.on_header(&header("s", b'A', (Some(0), Some(0o120000)), ("0000000", "2222222"))).expect("add");
+        pairing
+            .on_header(&header(
+                "s",
+                b'A',
+                (Some(0), Some(0o120000)),
+                ("0000000", "2222222"),
+            ))
+            .expect("add");
         let mut second = section("s", "A");
         second.set_status(Status::MetadataChanged);
         second.reason = Some("symlink".into());
@@ -1227,7 +1609,17 @@ mod tests {
         assert_eq!(pairing.finish(), Ok(1));
         let entries = sink.entries();
         assert_eq!(entries.len(), 1);
-        assert_eq!((entries[0].old_mode.as_str(), entries[0].new_mode.as_str(), entries[0].change_kind.as_str()), ("160000", "120000", "T"));
-        assert_eq!(status_of(entries[0]), (Status::MetadataChanged, Some("submodule")));
+        assert_eq!(
+            (
+                entries[0].old_mode.as_str(),
+                entries[0].new_mode.as_str(),
+                entries[0].change_kind.as_str()
+            ),
+            ("160000", "120000", "T")
+        );
+        assert_eq!(
+            status_of(entries[0]),
+            (Status::MetadataChanged, Some("submodule"))
+        );
     }
 }

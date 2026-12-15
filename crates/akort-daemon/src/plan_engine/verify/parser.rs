@@ -1497,9 +1497,16 @@ index 0000000..8ba3a16
         };
         let input = section("a", &first) + &section("b", &second);
         let run = ok(input.as_bytes());
-        let paths: Vec<_> = run.entries.iter().map(|(src, e)| (src.as_str(), e.path.len(), e.path.capacity())).collect();
+        let paths: Vec<_> = run
+            .entries
+            .iter()
+            .map(|(src, e)| (src.as_str(), e.path.len(), e.path.capacity()))
+            .collect();
         assert_eq!(paths, [("a", 42_000, 42_000), ("b", 55_000, 55_000)]);
-        assert_eq!((run.added_for(&first), run.added_for(&second)), (b"a\n".to_vec(), b"b\n".to_vec()));
+        assert_eq!(
+            (run.added_for(&first), run.added_for(&second)),
+            (b"a\n".to_vec(), b"b\n".to_vec())
+        );
     }
 
     #[test]
