@@ -1,155 +1,102 @@
 import { COPY } from "./content/en";
 
+const BOX = { fill: "#0A0A0B", stroke: "#262629" } as const;
+const TITLE = { fill: "#F4F4F5", fontSize: 14, fontWeight: 600, fontFamily: "Inter, sans-serif" } as const;
+const MONO = { fill: "#A1A1AA", fontSize: 12, fontFamily: "JetBrains Mono, monospace" } as const;
+
 export function Architecture() {
   return (
     <div className="arch-grid">
       <div className="arch-diagram-wrap">
         <svg
           className="arch-svg"
-          viewBox="0 0 860 320"
+          viewBox="0 0 860 280"
           role="img"
           aria-labelledby="arch-svg-title arch-svg-desc"
         >
-          <title id="arch-svg-title">
-            Akort sovereign multi-machine architecture diagram
-          </title>
+          <title id="arch-svg-title">Akort architecture</title>
           <desc id="arch-svg-desc">
-            Native macOS and Linux desktops and iOS and Android phones connect over LAN,
-            Tailscale, SSH, or an optional self-hosted relay to your own Akort daemon, which
-            holds the durable mission record and drives selected harnesses, worktrees, and
-            local GPUs.
+            Akort Desktop clients connect over an end-to-end encrypted mesh to your own Akort daemon.
+            The daemon stores state in SQLite WAL and runs agents in bwrap and cgroup v2 sandboxes
+            against hosted model providers or local /v1 endpoints.
           </desc>
 
-          <rect x="16" y="24" width="210" height="118" rx="10" fill="#121214" stroke="#2A2A2C" />
-          <text x="32" y="52" fill="#F4F4F5" fontSize="14" fontWeight="600" fontFamily="Inter, sans-serif">
-            Desktop clients
+          <rect x="16" y="80" width="200" height="120" rx="6" {...BOX} />
+          <text x="32" y="110" {...TITLE}>
+            Akort Desktop
           </text>
-          <text x="32" y="74" fill="#A1A1AA" fontSize="12" fontFamily="JetBrains Mono, monospace">
-            macOS · Linux (GPUI)
+          <text x="32" y="134" {...MONO}>
+            Rust + GPUI · 120fps
           </text>
-          <text x="32" y="98" fill="#D4D4DC" fontSize="12" fontFamily="Inter, sans-serif">
-            Live tree, diffs, policy edits
+          <text x="32" y="158" {...MONO}>
+            Agent tree · Plan DAG
           </text>
-          <text x="32" y="118" fill="#8E8E98" fontSize="11" fontFamily="JetBrains Mono, monospace">
-            Direct local socket or remote
-          </text>
-
-          <rect x="16" y="176" width="210" height="120" rx="10" fill="#121214" stroke="#2A2A2C" />
-          <text x="32" y="204" fill="#F4F4F5" fontSize="14" fontWeight="600" fontFamily="Inter, sans-serif">
-            Mobile clients
-          </text>
-          <text x="32" y="226" fill="#A1A1AA" fontSize="12" fontFamily="JetBrains Mono, monospace">
-            iOS SwiftUI · Android Compose
-          </text>
-          <text x="32" y="250" fill="#D4D4DC" fontSize="12" fontFamily="Inter, sans-serif">
-            Answer Needs you, inspect tree
-          </text>
-          <text x="32" y="272" fill="#8E8E98" fontSize="11" fontFamily="JetBrains Mono, monospace">
-            On-device offline drafts + outbox
+          <text x="32" y="182" {...MONO}>
+            Routing · Usage
           </text>
 
-          <rect x="268" y="88" width="150" height="144" rx="10" fill="#0A0A0B" stroke="#262629" strokeDasharray="4 4" />
-          <text x="284" y="116" fill="#F4F4F5" fontSize="13" fontWeight="600" fontFamily="Inter, sans-serif">
-            Your transport
+          <rect x="268" y="104" width="130" height="72" rx="6" {...BOX} strokeDasharray="4 4" />
+          <text x="284" y="134" {...TITLE}>
+            E2EE mesh
           </text>
-          <text x="284" y="140" fill="#D4D4DC" fontSize="12" fontFamily="JetBrains Mono, monospace">
-            • Direct LAN
-          </text>
-          <text x="284" y="162" fill="#D4D4DC" fontSize="12" fontFamily="JetBrains Mono, monospace">
-            • Tailscale
-          </text>
-          <text x="284" y="184" fill="#D4D4DC" fontSize="12" fontFamily="JetBrains Mono, monospace">
-            • SSH tunnel
-          </text>
-          <text x="284" y="206" fill="#A1A1AA" fontSize="12" fontFamily="JetBrains Mono, monospace">
-            • Self-hosted relay
+          <text x="284" y="156" {...MONO}>
+            Sovereign
           </text>
 
-          <rect x="460" y="42" width="186" height="236" rx="10" fill="#18181B" stroke="#3D3D3F" />
-          <text x="476" y="72" fill="#F4F4F5" fontSize="14" fontWeight="600" fontFamily="Inter, sans-serif">
+          <rect x="450" y="40" width="200" height="200" rx="6" fill="#121214" stroke="#3D3D3F" />
+          <text x="466" y="70" {...TITLE}>
             Your Akort daemon
           </text>
-          <text x="476" y="94" fill="#72E0B0" fontSize="11" fontFamily="JetBrains Mono, monospace">
-            Owning host · studio-m4
+          <line x1="466" y1="84" x2="634" y2="84" stroke="#262629" />
+          <text x="466" y="112" {...MONO}>
+            SQLite (WAL)
           </text>
-          <line x1="476" y1="110" x2="630" y2="110" stroke="#262629" />
-          <text x="476" y="134" fill="#D4D4DC" fontSize="12" fontFamily="Inter, sans-serif">
-            Durable mission log
+          <text x="466" y="136" {...MONO}>
+            bwrap sandbox
           </text>
-          <text x="476" y="156" fill="#D4D4DC" fontSize="12" fontFamily="Inter, sans-serif">
-            Provider & account profiles
+          <text x="466" y="160" {...MONO}>
+            cgroup v2 limits
           </text>
-          <text x="476" y="178" fill="#D4D4DC" fontSize="12" fontFamily="Inter, sans-serif">
-            Sticky pin & fallback engine
+          <text x="466" y="184" {...MONO}>
+            Sticky account routing
           </text>
-          <text x="476" y="200" fill="#D4D4DC" fontSize="12" fontFamily="Inter, sans-serif">
-            Git worktrees & receipts
-          </text>
-          <text x="476" y="242" fill="#8E8E98" fontSize="11" fontFamily="JetBrains Mono, monospace">
-            No hosted login or cloud DB
+          <text x="466" y="222" fill="#72E0B0" fontSize="11" fontFamily="JetBrains Mono, monospace">
+            No hosted login
           </text>
 
-          <rect x="684" y="24" width="160" height="80" rx="10" fill="#121214" stroke="#2A2A2C" />
-          <text x="700" y="52" fill="#F4F4F5" fontSize="13" fontWeight="600" fontFamily="Inter, sans-serif">
-            Hosted harnesses
+          <rect x="702" y="56" width="142" height="72" rx="6" {...BOX} />
+          <text x="718" y="86" {...TITLE}>
+            Model providers
           </text>
-          <text x="700" y="74" fill="#A1A1AA" fontSize="11" fontFamily="JetBrains Mono, monospace">
-            Claude · Codex · ACP
-          </text>
-          <text x="700" y="92" fill="#8E8E98" fontSize="11" fontFamily="Inter, sans-serif">
-            Calls chosen provider API
+          <text x="718" y="108" {...MONO}>
+            Hosted APIs
           </text>
 
-          <rect x="684" y="120" width="160" height="80" rx="10" fill="#121214" stroke="#2A2A2C" />
-          <text x="700" y="148" fill="#F4F4F5" fontSize="13" fontWeight="600" fontFamily="Inter, sans-serif">
-            Local GPU /v1
+          <rect x="702" y="152" width="142" height="72" rx="6" {...BOX} />
+          <text x="718" y="182" {...TITLE}>
+            Local /v1
           </text>
-          <text x="700" y="170" fill="#A1A1AA" fontSize="11" fontFamily="JetBrains Mono, monospace">
-            vLLM · Ollama · llama.cpp
-          </text>
-          <text x="700" y="188" fill="#8E8E98" fontSize="11" fontFamily="Inter, sans-serif">
-            Stays on your hardware
+          <text x="718" y="204" {...MONO}>
+            On your hardware
           </text>
 
-          <rect x="684" y="216" width="160" height="80" rx="10" fill="#121214" stroke="#2A2A2C" />
-          <text x="700" y="244" fill="#F4F4F5" fontSize="13" fontWeight="600" fontFamily="Inter, sans-serif">
-            Local worktrees
-          </text>
-          <text x="700" y="266" fill="#A1A1AA" fontSize="11" fontFamily="JetBrains Mono, monospace">
-            Git repos · test runners
-          </text>
-          <text x="700" y="284" fill="#8E8E98" fontSize="11" fontFamily="Inter, sans-serif">
-            Never uploaded to Akort
-          </text>
-
-          <path d="M 226 83 C 247 83, 247 132, 268 132" fill="none" stroke="#7A7B8A" strokeWidth="1.5" />
-          <path d="M 226 236 C 247 236, 247 188, 268 188" fill="none" stroke="#7A7B8A" strokeWidth="1.5" />
-          <path d="M 418 160 L 460 160" fill="none" stroke="#7A7B8A" strokeWidth="1.8" />
-          <path d="M 646 110 C 665 110, 665 64, 684 64" fill="none" stroke="#747682" strokeWidth="1.5" />
-          <path d="M 646 160 L 684 160" fill="none" stroke="#747682" strokeWidth="1.5" />
-          <path d="M 646 210 C 665 210, 665 256, 684 256" fill="none" stroke="#747682" strokeWidth="1.5" />
+          <path d="M 216 140 L 268 140" fill="none" stroke="#7A7B8A" strokeWidth="1.5" />
+          <path d="M 398 140 L 450 140" fill="none" stroke="#7A7B8A" strokeWidth="1.5" />
+          <path d="M 650 110 C 676 110, 676 92, 702 92" fill="none" stroke="#747682" strokeWidth="1.5" />
+          <path d="M 650 170 C 676 170, 676 188, 702 188" fill="none" stroke="#747682" strokeWidth="1.5" />
         </svg>
       </div>
 
       <div className="arch-legend">
-        <ol className="arch-steps">
-          <li>
-            <strong>Clients connect to your host.</strong> Native macOS, Linux, iOS, and Android
-            apps speak directly to your Akort daemon over local socket, LAN, Tailscale, SSH, or an
-            optional self-hosted relay you control.
-          </li>
-          <li>
-            <strong>State lives on the owning machine.</strong> Durable mission logs, provider
-            credentials, account pools, and git worktrees stay on your workstation or build server.
-          </li>
-          <li>
-            <strong>Mobile stays useful offline.</strong> Drafts and queued answers sit in an
-            on-device outbox and reconcile cleanly when your phone reconnects.
-          </li>
-          <li>
-            <strong>Explicit model boundary.</strong> {COPY.architecture.sovereignNote}
-          </li>
-        </ol>
+        <dl className="arch-stack">
+          {COPY.architecture.stack.map((item) => (
+            <div key={item.term} className="arch-stack-row">
+              <dt className="mono">{item.term}</dt>
+              <dd>{item.detail}</dd>
+            </div>
+          ))}
+        </dl>
+        <p className="arch-note">{COPY.architecture.sovereignNote}</p>
       </div>
     </div>
   );

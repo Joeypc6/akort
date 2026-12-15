@@ -1,26 +1,27 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Architecture } from "./Architecture";
 import { PinBlockLockup, PinBlockMark } from "./Brand";
-import { CheckIcon, CloseIcon, CopyIcon, MenuIcon } from "./components/Icons";
-import { COPY } from "./content/en";
-import { createInitialExampleState, reduceExampleState } from "./demo/scenario";
+import { CloseIcon, GitHubIcon, MenuIcon } from "./components/Icons";
+import { COPY, GITHUB_URL } from "./content/en";
 import { Downloads } from "./Downloads";
 import { CapabilityMatrix } from "./matrix/CapabilityMatrix";
-import { RELEASE_CATALOG, stripShellPrompt } from "./releases";
 import { DelegationCalculator } from "./routing/DelegationCalculator";
-import { RoutingStory } from "./routing/RoutingStory";
-import { AgentTree } from "./tree/AgentTree";
+import { Showcase } from "./Showcase";
+
+function SectionHead({ id, heading, summary }: { id: string; heading: string; summary: string }) {
+  return (
+    <div className="section-head">
+      <h2 id={id} className="section-title">
+        {heading}
+      </h2>
+      <p className="section-summary">{summary}</p>
+    </div>
+  );
+}
 
 export function App() {
-  const [state, dispatch] = useReducer(
-    reduceExampleState,
-    undefined,
-    createInitialExampleState,
-  );
   const [menuOpen, setMenuOpen] = useState(false);
-  const [heroCopy, setHeroCopy] = useState<"idle" | "copied" | "failed">("idle");
   const menuButtonRef = useRef<HTMLButtonElement | null>(null);
-  const heroCodeRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -34,27 +35,6 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [menuOpen]);
 
-  async function handleHeroCopy() {
-    const clean = stripShellPrompt(RELEASE_CATALOG.cli.launchCommand);
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(clean);
-        setHeroCopy("copied");
-        return;
-      }
-      throw new Error("Clipboard unavailable");
-    } catch {
-      setHeroCopy("failed");
-      if (heroCodeRef.current && typeof window !== "undefined") {
-        const range = document.createRange();
-        range.selectNodeContents(heroCodeRef.current);
-        const selection = window.getSelection();
-        selection?.removeAllRanges();
-        selection?.addRange(range);
-      }
-    }
-  }
-
   return (
     <div id="top" className="page-root">
       <a className="skip-link" href="#main-content">
@@ -64,7 +44,7 @@ export function App() {
       <header className="site-header">
         <div className="container header-inner">
           <a href="#top" className="brand-link" aria-label={COPY.brandHomeLabel}>
-            <PinBlockMark size={32} decorative />
+            <PinBlockMark size={28} decorative />
             <span className="brand-wordmark" aria-hidden="true">
               Akort
             </span>
@@ -79,13 +59,14 @@ export function App() {
           </nav>
 
           <div className="header-actions">
-            <button
-              type="button"
-              className="btn-ghost mono"
-              onClick={() => dispatch({ type: "reset" })}
+            <a
+              href={GITHUB_URL}
+              className="icon-link"
+              rel="noopener noreferrer"
+              aria-label={COPY.github.ariaLabel}
             >
-              {COPY.resetExample}
-            </button>
+              <GitHubIcon size={18} />
+            </a>
             <button
               ref={menuButtonRef}
               type="button"
@@ -96,17 +77,12 @@ export function App() {
               onClick={() => setMenuOpen((open) => !open)}
             >
               {menuOpen ? <CloseIcon size={18} /> : <MenuIcon size={18} />}
-              <span>{menuOpen ? "Close" : "Menu"}</span>
             </button>
           </div>
         </div>
 
         {menuOpen ? (
-          <nav
-            id="mobile-nav-drawer"
-            className="mobile-nav"
-            aria-label="Mobile navigation"
-          >
+          <nav id="mobile-nav-drawer" className="mobile-nav" aria-label="Mobile navigation">
             <div className="container mobile-nav-inner">
               {COPY.nav.map((item) => (
                 <a
@@ -118,74 +94,21 @@ export function App() {
                   {item.label}
                 </a>
               ))}
-              <button
-                type="button"
-                className="btn-ghost mono"
-                onClick={() => {
-                  dispatch({ type: "reset" });
-                  setMenuOpen(false);
-                  menuButtonRef.current?.focus();
-                }}
+              <a
+                href={GITHUB_URL}
+                className="mobile-nav-link"
+                rel="noopener noreferrer"
+                onClick={() => setMenuOpen(false)}
               >
-                {COPY.resetExample}
-              </button>
+                {COPY.github.label}
+              </a>
             </div>
           </nav>
         ) : null}
       </header>
 
       <main id="main-content">
-        <section id="tree" className="hero-section" aria-labelledby="hero-heading">
-          <div className="container hero-grid">
-            <div className="hero-copy">
-              <div className="hero-lockup">
-                <PinBlockLockup height={34} decorative />
-              </div>
-
-              <h1 id="hero-heading" className="hero-title">
-                {COPY.hero.headline}
-              </h1>
-
-              <p className="hero-subcopy">{COPY.hero.subcopy}</p>
-
-              <div className="hero-cta-row">
-                <a href="#download" className="btn-primary">
-                  {COPY.hero.primaryCta}
-                </a>
-
-                <div className="hero-cli-chip mono" aria-label={COPY.hero.cliLabel}>
-                  <span className="cli-prompt" aria-hidden="true">
-                    $
-                  </span>
-                  <code ref={heroCodeRef}>
-                    {stripShellPrompt(RELEASE_CATALOG.cli.launchCommand)}
-                  </code>
-                  <button
-                    type="button"
-                    className="cli-copy-btn mono"
-                    aria-label={COPY.hero.copyCli}
-                    onClick={() => void handleHeroCopy()}
-                  >
-                    {heroCopy === "copied" ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-                    <span>
-                      {heroCopy === "copied"
-                        ? COPY.hero.copied
-                        : heroCopy === "failed"
-                          ? COPY.hero.copyFailed
-                          : "Copy"}
-                    </span>
-                  </button>
-                </div>
-              </div>
-
-              <p className="hero-disclaimer mono">{COPY.hero.disclaimer}</p>
-            </div>
-
-            <div className="hero-tree-col">
-              <AgentTree state={state} dispatch={dispatch} />
-            </div>
-          </div>
-        </section>
+        <Showcase />
 
         <section
           id="capabilities"
@@ -193,28 +116,19 @@ export function App() {
           aria-labelledby="capabilities-heading"
         >
           <div className="container">
-            <div className="section-head">
-              <h2 id="capabilities-heading" className="section-title">
-                {COPY.capabilities.heading}
-              </h2>
-              <p className="section-summary">{COPY.capabilities.summary}</p>
-            </div>
-            <CapabilityMatrix state={state} dispatch={dispatch} />
+            <SectionHead
+              id="capabilities-heading"
+              heading={COPY.capabilities.heading}
+              summary={COPY.capabilities.summary}
+            />
+            <CapabilityMatrix />
           </div>
         </section>
 
-        <section id="routing" className="content-section" aria-labelledby="routing-heading">
+        <section id="roi" className="content-section" aria-labelledby="roi-heading">
           <div className="container">
-            <div className="section-head">
-              <h2 id="routing-heading" className="section-title">
-                {COPY.routing.heading}
-              </h2>
-              <p className="section-summary">{COPY.routing.summary}</p>
-            </div>
-            <div className="routing-stack">
-              <RoutingStory state={state} dispatch={dispatch} />
-              <DelegationCalculator />
-            </div>
+            <SectionHead id="roi-heading" heading={COPY.roi.heading} summary={COPY.roi.summary} />
+            <DelegationCalculator />
           </div>
         </section>
 
@@ -224,24 +138,22 @@ export function App() {
           aria-labelledby="architecture-heading"
         >
           <div className="container">
-            <div className="section-head">
-              <h2 id="architecture-heading" className="section-title">
-                {COPY.architecture.heading}
-              </h2>
-              <p className="section-summary">{COPY.architecture.summary}</p>
-            </div>
+            <SectionHead
+              id="architecture-heading"
+              heading={COPY.architecture.heading}
+              summary={COPY.architecture.summary}
+            />
             <Architecture />
           </div>
         </section>
 
         <section id="download" className="content-section" aria-labelledby="download-heading">
           <div className="container">
-            <div className="section-head">
-              <h2 id="download-heading" className="section-title">
-                {COPY.downloads.heading}
-              </h2>
-              <p className="section-summary">{COPY.downloads.summary}</p>
-            </div>
+            <SectionHead
+              id="download-heading"
+              heading={COPY.downloads.heading}
+              summary={COPY.downloads.summary}
+            />
             <Downloads />
           </div>
         </section>
@@ -249,7 +161,7 @@ export function App() {
 
       <footer className="site-footer">
         <div className="container footer-inner">
-          <PinBlockLockup height={24} decorative />
+          <PinBlockLockup height={22} decorative />
           <p className="footer-note mono">{COPY.footer.note}</p>
         </div>
       </footer>

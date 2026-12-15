@@ -25,7 +25,7 @@ export function getHeadlineDeltaReadouts(result: DelegationComparison): {
   cost: DeltaReadout;
   compactionsAvoided: number;
 } {
-  const copy = COPY.routing.calculator;
+  const copy = COPY.roi.calculator;
 
   const cost: DeltaReadout =
     result.costDeltaUsd > 0
@@ -66,7 +66,7 @@ export function DelegationCalculator({
   const ceilingGroupId = useId();
   const routingGroupId = useId();
 
-  const copy = COPY.routing.calculator;
+  const copy = COPY.roi.calculator;
   const result = computeDelegationComparison(input);
   const headlines = getHeadlineDeltaReadouts(result);
   const isDefault =

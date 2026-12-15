@@ -1,60 +1,81 @@
-import type { AgentState, CapabilitySupport } from "../demo/atlas";
+import type { CapabilitySupport } from "../matrix/capabilities";
+
+export const GITHUB_URL = "https://github.com/akort-org/akort";
+
+export const SHOWCASE_SLUGS = ["agent-tree", "plan", "routing", "connect"] as const;
+export type ShowcaseSlug = (typeof SHOWCASE_SLUGS)[number];
 
 export const COPY = {
   skipToContent: "Skip to content",
   brandHomeLabel: "Akort home",
-  interactiveBadge: "Interactive example · Atlas",
-  resetExample: "Reset example",
   nav: [
-    { href: "#tree", label: "Agent tree" },
+    { href: "#showcase", label: "Showcase" },
     { href: "#capabilities", label: "Capabilities" },
-    { href: "#routing", label: "Routing" },
+    { href: "#roi", label: "ROI" },
     { href: "#architecture", label: "Architecture" },
     { href: "#download", label: "Download" },
   ],
+  github: {
+    label: "GitHub",
+    ariaLabel: "Akort on GitHub",
+    license: "AGPL-3.0",
+    licenseAriaLabel: "Akort source on GitHub, licensed AGPL-3.0",
+  },
   hero: {
-    headline: "One mission. Many agents.",
+    headline: "Run a team of coding agents on your own machines.",
     subcopy:
-      "Follow the work from your desktop or phone. See what’s waiting, answer a question and keep each agent on its account.",
-    primaryCta: "Get Akort",
+      "Akort Desktop is a native Rust and GPUI workspace for multi-agent missions: an agent tree, a plan DAG, sticky account routing and a sovereign daemon you host yourself.",
+    primaryCta: "Download",
     cliLabel: "CLI launch",
     copyCli: "Copy launch",
     copied: "Copied",
     copyFailed: "Select and copy",
-    disclaimer:
-      "Public local example. No account, daemon, or live provider call is made from this page.",
+    copy: "Copy",
   },
-  tree: {
-    heading: "Follow the left-to-right Agent Tree",
-    summary:
-      "Inspect a 126-agent mission without losing your place. Active branches stay readable from coordinator to leaf while completed milestones stay folded until you open them.",
-    canvasLabel: "Atlas live courier tracking agent tree",
-    outlineLabel: "Agent tree outline",
-    viewCanvas: "Canvas",
-    viewOutline: "Outline",
-    fit: "Fit",
-    zoomIn: "Zoom in",
-    zoomOut: "Zoom out",
-    simulateOutage: "Simulate outage",
-    clearOutage: "Restore connection",
-    foldedExpand: (count: number) => `+${count} folded`,
-    foldedCollapse: "Refold milestones",
-    showMore: "Show more",
-    trayInspect: "Inspect",
-    trayFocusBranch: "Focus branch",
-    trayQuestion: "View question",
+  showcase: {
+    label: "Akort Desktop screenshots",
+    note: "Real Akort Desktop captures, rendered with demo data.",
+    tabs: [
+      {
+        slug: "agent-tree",
+        label: "Agent tree",
+        caption: "Coordinator thread with four lead agents beside an inline agent chat.",
+        alt: "Akort Desktop showing a coordinator thread with four lead agents beside an inline agent chat.",
+      },
+      {
+        slug: "plan",
+        label: "Plan DAG",
+        caption: "Plan canvas with per-node status, a file-conflict warning and Run ready.",
+        alt: "Akort Desktop plan canvas with per-node status, a file-conflict warning and a Run ready action.",
+      },
+      {
+        slug: "routing",
+        label: "Routing",
+        caption:
+          "Role routing: an Implementer role with a four-step fallback chain and trigger rules.",
+        alt: "Akort Desktop role routing settings showing an Implementer role with a four-step fallback chain and trigger rules.",
+      },
+      {
+        slug: "connect",
+        label: "Remote connect",
+        caption: "Connect a machine over Tailscale with a pairing code, or use a sync server.",
+        alt: "Akort Desktop remote connect screen with a Tailscale pairing code and a sync server option.",
+      },
+    ] as const satisfies readonly {
+      slug: ShowcaseSlug;
+      label: string;
+      caption: string;
+      alt: string;
+    }[],
   },
   capabilities: {
-    heading: "Compare harness capabilities",
-    badge: "Example capabilities",
+    heading: "Harness capabilities",
     summary:
-      "Akort tracks nine normalized capabilities per harness. Live capabilities depend on adapter discovery, model, account, host policy, and turn. Local models require discovery and handshake; Custom ACP requires permission review.",
-    searchLabel: "Filter harnesses",
-    searchPlaceholder: "Search harness or model...",
-    clearFilters: "Clear filters",
-    showMore: "Show more harnesses",
-    viewTable: "Table",
-    viewCards: "Cards",
+      "Akort normalizes nine capabilities per harness. Live support depends on adapter discovery, model, account, host policy, and turn; local models require discovery and a handshake, and Custom ACP requires permission review.",
+    tableLabel: "Harness capability comparison table",
+    footnote:
+      "Static reference. Hover a cell for the reason. This page never runs adapter discovery.",
+    harness: "Harness",
     columns: [
       { key: "tools", label: "Tools" },
       { key: "mcp", label: "MCP" },
@@ -67,19 +88,12 @@ export const COPY = {
       { key: "low_memory", label: "Low memory" },
     ] as const,
   },
-  routing: {
-    heading: "Sticky cache-affinity, multi-tier fallback and automatic failback",
+  roi: {
+    heading: "Delegation ROI",
     summary:
-      "Each agent stays pinned to its assigned account across turns and burst retries. Only confirmed macro quota exhaustion or a sustained outage rolls to the next eligible route—never cascading a provider blip into failed siblings.",
-    tabPools: "Account pools",
-    tabPolicy: "Roles & guidelines",
-    prevStep: "Previous",
-    nextStep: "Next",
-    resetStep: "Reset scenario",
-    offlineToggle: "Offline local scene",
-    exitOffline: "Return to outage scene",
+      "Estimate what scoped agents save against one long thread, net of coordinator and cache-write overhead.",
     calculator: {
-      badge: "Interactive calculator · Empirical two-lever model",
+      badge: "Calculator · Empirical two-lever model",
       reset: "Reset defaults",
       title: "1-Thread vs. Delegated Team",
       summary:
@@ -142,35 +156,32 @@ export const COPY = {
     },
   },
   architecture: {
-    heading: "Your machines run the work",
+    heading: "Native core, your machines",
     summary:
-      "Native macOS and Linux desktops and iOS and Android phones connect directly to your own Akort daemon. Durable mission records, worktrees, and provider profiles stay on the owning host.",
+      "A Rust workspace with a GPUI desktop client that renders at 120fps. State lives in SQLite (WAL) on the host that owns it; agents run inside bwrap and cgroup v2 sandboxes; devices pair over an end-to-end encrypted mesh.",
     sovereignNote:
-      "Akort requires no hosted account, Clerk, or managed cloud relay. Choosing a hosted model sends that turn’s prompt and context to that model provider; local /v1 routes stay on your machine.",
+      "Akort needs no hosted account or managed cloud relay. Choosing a hosted model sends that turn’s prompt and context to that model provider; local /v1 routes stay on your machine.",
+    stack: [
+      { term: "UI", detail: "Rust + GPUI, 120fps native rendering" },
+      { term: "Storage", detail: "SQLite in WAL mode, on the owning host" },
+      { term: "Sandbox", detail: "bwrap + cgroup v2 per agent" },
+      { term: "Mesh", detail: "Sovereign, end-to-end encrypted (E2EE)" },
+      { term: "License", detail: "AGPL-3.0" },
+    ],
   },
   downloads: {
-    heading: "Get Akort",
+    heading: "Download",
     summary:
-      "Native clients for desktop and mobile plus the local daemon CLI. Every platform choice remains selectable on every device.",
+      "Native clients for desktop and mobile plus the local daemon CLI. Release channels are listed below with their current status.",
     cliHeading: "CLI & daemon",
     copyInstall: "Copy install",
     copyLaunch: "Copy launch",
     checksum: "SHA-256 checksum",
   },
   footer: {
-    note: "Akort · Native agent orchestration · Static fixture data shown for demonstration; not live telemetry.",
+    note: "Akort · Native agent orchestration · AGPL-3.0",
   },
 } as const;
-
-export const STATE_LABELS: Record<AgentState, string> = {
-  running: "Running",
-  waiting: "Waiting",
-  needs_you: "Needs you",
-  queued: "Queued",
-  done: "Done",
-  failed: "Failed",
-  stopped: "Stopped",
-};
 
 export const SUPPORT_LABELS: Record<CapabilitySupport, { glyph: string; label: string }> = {
   supported: { glyph: "●", label: "Supported" },
@@ -178,7 +189,3 @@ export const SUPPORT_LABELS: Record<CapabilitySupport, { glyph: string; label: s
   unavailable: { glyph: "—", label: "Unavailable" },
   unknown: { glyph: "?", label: "Unknown" },
 };
-
-export function pluralize(count: number, singular: string, plural = `${singular}s`): string {
-  return `${count} ${count === 1 ? singular : plural}`;
-}
