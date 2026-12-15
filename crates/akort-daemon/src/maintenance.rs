@@ -1,5 +1,4 @@
 //! Periodic and boot-time housekeeping: staged GC, verify orphans, docs reconcile, watcher runs.
-// stub until Track E (E4)
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +39,46 @@ pub fn spawn_maintenance(
     verify: VerifyConfig,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    let _ = (daemon, verify, interval);
-    tokio::spawn(async {})
+    let mut shutdown = daemon.shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The first tick fires immediately; boot_pass already covered startup.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown.wait_for(|stopped| *stopped) => return,
+                _ = ticker.tick() => {}
+            }
+            if let Err(status) = run_maintenance(&daemon, &verify, daemon.now()).await {
+                tracing::warn!(%status, "maintenance tick failed; retrying next tick");
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::ManualClock;
+    use crate::daemon::DaemonConfig;
+    use crate::fixture::at;
+
+    #[tokio::test]
+    async fn maintenance_loop_exits_on_shutdown() {
+        let dir = std::env::temp_dir().join(format!("akort-maintenance-{}", uuid::Uuid::now_v7()));
+        let clock = Arc::new(ManualClock::new(at(10, 0)));
+        let daemon =
+            AkortDaemon::open(DaemonConfig::new(&dir).with_clock(clock)).expect("open daemon");
+        let handle = spawn_maintenance(
+            daemon.clone(),
+            VerifyConfig::default(),
+            DEFAULT_MAINTENANCE_INTERVAL,
+        );
+        tokio::task::yield_now().await;
+        assert!(!handle.is_finished());
+        daemon.shutdown();
+        handle.await.expect("maintenance task exits cleanly");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
