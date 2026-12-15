@@ -2,7 +2,7 @@ export const HERO_COPY = {
   pill: "Open source · AGPL-3.0",
   titleLine1: "Write higher-quality software.",
   titleLine2: "Cheaper, and faster",
-  sub: "One native workspace for coding-agent teams — chat and steer parallel agents, review code diffs and PR gates, watch the live Agent Tree, and run file-locked Plan DAGs.",
+  sub: "One native workspace for coding-agent teams — direct your coordinator, track the live Agent Tree, run file-locked Plan DAGs, and let cross-family AI reviewers gate every merge.",
   primaryCta: { label: "Get Akort", href: "#install" },
   githubCta: "View on GitHub",
   harnesses: "Claude Code · Codex · Antigravity (Gemini) · OpenCode · Local /v1",
@@ -12,18 +12,10 @@ export const HERO_COPY = {
       id: "agent-tree",
       label: "Workspace & Tree",
       caption:
-        "Chat with your coordinator on the left, track every parallel agent on the right — step in only when one needs you.",
+        "Chat with your coordinator on the left, track every parallel agent on the right — step in only when one needs your call.",
       alt: "Akort workspace showing the Coordinator coding thread beside the live branching Agent Tree, with Location stream marked Needs you while sibling leads keep running.",
       ring: { x: 63.3, y: 31.1, w: 11.9, h: 12.2 },
       mobileCrop: { width: 960, height: 600, x: -460, y: -120 },
-    },
-    {
-      id: "diffs",
-      label: "Diffs & PRs",
-      caption:
-        "Inspect code diffs inline, quote lines straight back to the owning agent, and gate merges on cross-family review.",
-      alt: "Akort workspace showing the Coordinator thread beside a Rust code diff in src/delivery/map.rs with quote selection and PR merge gate.",
-      mobileCrop: { width: 920, height: 575, x: -460, y: -150 },
     },
     {
       id: "plan",
@@ -38,9 +30,17 @@ export const HERO_COPY = {
       id: "inline-chat",
       label: "Live Steer",
       caption:
-        "Open any delegated agent inline to inspect tool calls, test runs, and lossless model handoffs — or steer mid-turn.",
+        "Open any delegated agent inline to watch tool runs, tests, and lossless model handoffs — or steer direction mid-turn.",
       alt: "Akort workspace showing the Coordinator thread beside an active Map view agent running file edits, cargo tests, and a lossless context handoff.",
       mobileCrop: { width: 920, height: 575, x: -460, y: -110 },
+    },
+    {
+      id: "prs",
+      label: "AI Review Gates",
+      caption:
+        "Never read raw diffs line by line — cross-family AI reviewers summarize risk, catch failing checks, and gate merges automatically.",
+      alt: "Akort workspace showing the Coordinator thread beside an AI review narrative, failing CI check, and cross-family merge gate.",
+      mobileCrop: { width: 920, height: 575, x: -460, y: -120 },
     },
   ] as const,
 } as const;

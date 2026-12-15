@@ -2,9 +2,9 @@ export const GITHUB_URL = "https://github.com/akort-org/akort";
 
 export const SHOWCASE_SLUGS = [
   "agent-tree",
-  "diffs",
   "plan",
   "inline-chat",
+  "prs",
   "routing",
   "connect",
 ] as const;
