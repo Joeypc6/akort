@@ -42,6 +42,12 @@ pub fn nudge_unmet(_tx: &mut Tx, _agent_id: &str) -> Result<bool, Rejection> {
     Ok(false)
 }
 
+/// Completion stage gate: Ok(true) = nudge just committed (non-completion), Ok(false) = nothing unmet, Err = blocked.
+// replaced by Track B at merge
+pub fn completion_gate(_tx: &mut Tx, _agent_id: &str) -> Result<bool, Rejection> {
+    Ok(false)
+}
+
 /// Marks satisfied stage checks bound to `node_id` unsatisfied after its evidence changed.
 pub fn reopen_checks_for(_tx: &mut Tx, _node_id: &str) -> Result<(), Rejection> {
     Ok(())
