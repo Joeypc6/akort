@@ -1382,6 +1382,8 @@ async fn upgrade_0004_to_0008_preserves_old_checksums_and_adds_nullable_columns(
     let dir = TestDir::new("migration-upgrade-0004-0008");
     let db_path = dir.path().join(DATABASE_FILE);
 
+    // The binding outlives `stmt`; returning the chain directly would borrow a dropped statement.
+    #[allow(clippy::let_and_return)]
     let before_checksums: Vec<(i64, String)> = {
         let conn = Connection::open(&db_path).expect("create 0004 db");
         seed_0004_schema(&conn);
