@@ -77,6 +77,7 @@ const WAVE_ACTIONS: &[ActionSpec] = &[
     write_action("open"),
     write_action("seal"),
 ];
+const ESCALATE_ACTIONS: &[ActionSpec] = &[write_action("escalate"), write_action("answer")];
 const AGENT_CONTROL_ACTIONS: &[ActionSpec] = &[
     write_action("send"),
     write_action("queue"),
@@ -125,6 +126,7 @@ pub(super) const fn tool_actions(tool: McpTool) -> Option<&'static [ActionSpec]>
         McpTool::ScopeManage => Some(SCOPE_ACTIONS),
         McpTool::Docs => Some(DOCS_ACTIONS),
         McpTool::WaveManage => Some(WAVE_ACTIONS),
+        McpTool::Escalate => Some(ESCALATE_ACTIONS),
         McpTool::AgentControl => Some(AGENT_CONTROL_ACTIONS),
         McpTool::SubtreeRead => Some(SUBTREE_ACTIONS),
         McpTool::FileGrant => Some(FILE_GRANT_ACTIONS),
@@ -141,6 +143,7 @@ pub(super) const fn tool_actions(tool: McpTool) -> Option<&'static [ActionSpec]>
 const fn default_action(tool: McpTool) -> Option<&'static str> {
     match tool {
         McpTool::SubtreeRead => Some("subtree"),
+        McpTool::Escalate => Some("escalate"),
         McpTool::LaneVerify => Some("verify"),
         _ => None,
     }

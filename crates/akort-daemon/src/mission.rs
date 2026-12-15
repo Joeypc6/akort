@@ -1057,6 +1057,28 @@ pub(crate) fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) ->
         })
     {
         set_agent_state(tx, &source, AgentState::Running)?;
+        if waves::wake_deliverable(tx, &source) {
+            let summary = match request.answer.as_ref().and_then(|a| a.answer.as_ref()) {
+                Some(v1::request_answer::Answer::OptionKey(key)) => format!("option {key}"),
+                Some(v1::request_answer::Answer::CustomRef(r)) => {
+                    format!("{} {}", r.kind, r.id)
+                }
+                Some(v1::request_answer::Answer::Approval(raw)) => {
+                    format!("approval decision {raw}")
+                }
+                None => "no answer".to_owned(),
+            };
+            waves::enqueue_system_wake(
+                tx,
+                &source,
+                &format!("request_answer:{}", request.request_id),
+                format!(
+                    "Your request {} was answered: {summary}.",
+                    request.request_id
+                ),
+                None,
+            )?;
+        }
     }
     if let Some(mission_id) = mission_of_agent(tx.state(), &source) {
         refresh_mission(tx, &mission_id);

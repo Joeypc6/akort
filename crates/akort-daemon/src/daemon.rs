@@ -362,7 +362,9 @@ commands! {
         queue_item_id: None,
         allow_thread_fallback: true,
     };
-    AnswerRequestRequest => mission::answer_request;
+    AnswerRequestRequest => mission::answer_request, auth |r, _id| CommandAction::AnswerRequest {
+        request_id: r.request_id.clone(),
+    };
     UpdateStageRequest => mission::control::update_stage, auth |r, _id| CommandAction::UpdateStage {
         check_id: r.check_id.clone(),
         waive: r.waive_reason.as_deref().is_some_and(|reason| !reason.trim().is_empty()),

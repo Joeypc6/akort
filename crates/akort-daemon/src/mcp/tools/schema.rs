@@ -113,6 +113,7 @@ const AGENT_FULL: &[&str] = &[
     "pause_tree",
     "resume_tree",
 ];
+const ESCALATE: &[&str] = &["escalate", "answer"];
 const SUBTREE: &[&str] = &["subtree", "ancestors", "list_waves"];
 const WATCHER: &[&str] = &["enable", "disable", "remove"];
 const FILE_GRANT: &[&str] = &["grant", "release"];
@@ -141,6 +142,7 @@ pub(super) fn action_universe(tool: McpTool) -> Option<&'static [&'static str]> 
         M::ScopeManage => Some(SCOPE_WRITE),
         M::Docs => Some(DOCS_FULL),
         M::WaveManage => Some(WAVE),
+        M::Escalate => Some(ESCALATE),
         M::AgentControl => Some(AGENT_FULL),
         M::SubtreeRead => Some(SUBTREE),
         M::WatcherSet => Some(WATCHER),
@@ -399,7 +401,12 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
         M::AskParent => object(&[], json!({ "context_ref": ref_schema() })),
         M::Escalate => object(
             &["request_id"],
-            json!({ "request_id": string(), "entity_id": string() }),
+            json!({
+                "request_id": string(),
+                "entity_id": string(),
+                "option_key": string(),
+                "answer_ref": ref_schema()
+            }),
         ),
         M::SpawnCoordinator => object(
             &["task", "systems"],

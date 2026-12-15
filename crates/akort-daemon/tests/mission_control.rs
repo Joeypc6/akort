@@ -13,7 +13,7 @@ use common::*;
 use serde_json::json;
 
 const LANE: &str = ids::NODE_MAP_VIEW;
-const HEAD: &str = ids::HEAD_248;
+const ATTEMPT: &str = "attempt-map-view-01";
 
 fn seeded(name: &str) -> (TestDir, Arc<AkortDaemon>) {
     let dir = TestDir::new(name);
@@ -159,7 +159,7 @@ fn check(daemon: &AkortDaemon, id: &str) -> v1::StageCheck {
 }
 
 #[tokio::test]
-async fn stage_evidence_binds_to_lane_head_revision_and_kind() {
+async fn stage_evidence_binds_to_the_current_attempt_revision_and_kind() {
     let (_dir, daemon) = seeded("stage-binding");
     seed_stage(
         &daemon,
@@ -169,7 +169,7 @@ async fn stage_evidence_binds_to_lane_head_revision_and_kind() {
     )
     .await;
     let owner = owner();
-    let good = attestation_ref(&format!("{LANE}@{HEAD}"));
+    let good = attestation_ref(ATTEMPT);
 
     let wrong_kind = v1::Ref {
         kind: "artifacts".into(),
@@ -184,18 +184,7 @@ async fn stage_evidence_binds_to_lane_head_revision_and_kind() {
             &daemon,
             &owner,
             "check-verify",
-            Some(attestation_ref("node-other@abc")),
-            None,
-        )
-        .await,
-        v1::IssueCode::InvalidArgument,
-    );
-    assert_rejected(
-        &update_stage(
-            &daemon,
-            &owner,
-            "check-verify",
-            Some(attestation_ref(&format!("{LANE}@stale-head"))),
+            Some(attestation_ref("attempt-from-an-older-head")),
             None,
         )
         .await,
@@ -278,10 +267,25 @@ async fn stage_evidence_binds_to_lane_head_revision_and_kind() {
     );
     let artifact = v1::Ref {
         kind: "artifacts".into(),
-        id: "art-1".into(),
+        id: "art-missing".into(),
         revision: 1,
         ..Default::default()
     };
+    assert_rejected(
+        &update_stage(&daemon, &owner, "check-art", Some(artifact.clone()), None).await,
+        v1::IssueCode::InvalidArgument,
+    );
+    daemon
+        .host(|tx| {
+            tx.put(v1::Artifact {
+                r#ref: Some(tx.make_ref("artifacts", "art-missing", 1)),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("artifact");
     assert_accepted(&update_stage(&daemon, &owner, "check-art", Some(artifact), None).await);
 
     daemon
@@ -655,6 +659,11 @@ async fn answering_an_ask_parent_resumes_the_waiting_asker() {
         .expect("submit");
     assert_accepted(&answered);
     assert_eq!(agent_state(&daemon, asker), Some(v1::AgentState::Running));
+    assert_eq!(
+        answer_turns(&daemon),
+        1,
+        "the asker's next turn is scheduled"
+    );
     shutdown(daemon);
 }
 
@@ -682,6 +691,169 @@ async fn wave_open_retry_with_the_same_request_id_returns_the_same_wave() {
         uuid::Uuid::parse_str(wave_id).is_ok_and(|id| id.get_version_num() == 7),
         "{wave_id}"
     );
+    shutdown(daemon);
+}
+
+async fn answer_over_mcp(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    id: &str,
+) -> Result<akort_daemon::mcp::tools::ToolCallResult, akort_daemon::mcp::McpError> {
+    dispatch_builtin_tool(
+        daemon,
+        actor,
+        "akort.escalate",
+        json!({ "action": "answer", "request_id": id, "option_key": "go" }),
+    )
+    .await
+}
+
+fn answer_turns(daemon: &AkortDaemon) -> i64 {
+    count(
+        daemon,
+        "SELECT COUNT(*) FROM outbox WHERE intent_key LIKE 'request_answer:%'",
+    )
+}
+
+#[tokio::test]
+async fn a_parent_answers_a_routed_question_over_mcp_and_the_child_gets_a_turn() {
+    let (_dir, daemon) = seeded("parent-answers");
+    let asker = agent_actor(&daemon, "tok-asker", ids::AGENT_MAP_VIEW, "lead").await;
+    let parent = agent_actor(&daemon, "tok-parent", ids::AGENT_CLIENT, "lead").await;
+    let stranger = agent_actor(&daemon, "tok-stranger", ids::AGENT_QUALITY, "lead").await;
+    let asked = daemon
+        .submit(
+            &asker,
+            v1::AskParentRequest {
+                meta: as_actor(&asker),
+                context_ref: None,
+            },
+        )
+        .await
+        .expect("ask");
+    assert_accepted(&asked);
+    let id = asked.result.expect("request ref").id;
+    assert!(
+        answer_over_mcp(&daemon, &stranger, &id).await.is_err(),
+        "only the addressee answers"
+    );
+    assert_eq!(
+        agent_state(&daemon, ids::AGENT_MAP_VIEW),
+        Some(v1::AgentState::Waiting)
+    );
+    assert_eq!(answer_turns(&daemon), 0);
+
+    let answered = answer_over_mcp(&daemon, &parent, &id)
+        .await
+        .expect("parent answers");
+    assert!(!answered.is_error, "{}", answered.payload);
+    assert!(request(&daemon, &id).resolution.is_some());
+    assert_eq!(
+        agent_state(&daemon, ids::AGENT_MAP_VIEW),
+        Some(v1::AgentState::Running)
+    );
+    assert_eq!(
+        answer_turns(&daemon),
+        1,
+        "the child's continuation turn is scheduled"
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn coordinators_may_waive_and_devices_may_not() {
+    let (_dir, daemon) = seeded("waiver-roles");
+    seed_stage(
+        &daemon,
+        "stage-roles",
+        ("agents", ids::AGENT_ROUTE_REPLAY),
+        &[("check-lead", "artifact"), ("check-device", "artifact")],
+    )
+    .await;
+    let lead = agent_actor(&daemon, "tok-waiver", ids::AGENT_CLIENT, "lead").await;
+    assert_accepted(&update_stage(&daemon, &lead, "check-lead", None, Some("covered")).await);
+    assert!(check(&daemon, "check-lead").waiver.is_some());
+
+    let device = Actor::device("principal-owner", ids::DEVICE_PHONE);
+    let denied = daemon
+        .submit(
+            &device,
+            v1::UpdateStageRequest {
+                meta: as_actor(&device),
+                check_id: "check-device".into(),
+                evidence_ref: None,
+                waive_reason: Some("phone says so".into()),
+            },
+        )
+        .await
+        .expect_err("devices cannot waive");
+    assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    assert!(!check(&daemon, "check-device").satisfied);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn stage_ref_selects_the_stage_tree_and_the_completion_gate_commits_one_nudge_then_rejects() {
+    let (_dir, daemon) = seeded("stage-ref");
+    let agent = ids::AGENT_MAP_VIEW;
+    seed_stage(
+        &daemon,
+        "s-root",
+        ("missions", ids::MISSION_LIVE),
+        &[("c-root", "artifact")],
+    )
+    .await;
+    seed_stage(
+        &daemon,
+        "s-child",
+        ("missions", ids::MISSION_LIVE),
+        &[("c-child", "artifact")],
+    )
+    .await;
+    seed_stage(
+        &daemon,
+        "s-owned",
+        ("agents", agent),
+        &[("c-owned", "artifact")],
+    )
+    .await;
+    daemon
+        .host(move |tx| {
+            let mut child = tx.get::<v1::Stage>("s-child").cloned().expect("child");
+            child.parent_stage = Some(tx.make_ref("stages", "s-root", 1));
+            tx.put(child);
+            let mut row = tx.get::<v1::Agent>(agent).cloned().expect("agent");
+            row.stage_ref = Some(tx.make_ref("stages", "s-root", 1));
+            tx.put(row);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("bind stage_ref");
+    assert_eq!(
+        daemon.read(|s| control::unmet_required_stages(s, agent)),
+        ["s-child", "s-root"],
+        "stage_ref wins over ownership"
+    );
+
+    let gate = || daemon.host(move |tx| control::completion_gate(tx, agent));
+    assert!(
+        gate()
+            .await
+            .expect("host")
+            .expect("first attempt is an Ok non-completion")
+    );
+    let spent = gate()
+        .await
+        .expect("host")
+        .expect_err("later attempts reject");
+    assert_eq!(spent.code(), Some(v1::IssueCode::GateBlocked));
+    assert_eq!(count(&daemon, "SELECT COUNT(*) FROM stage_nudges"), 2);
+
+    for check_id in ["c-root", "c-child"] {
+        update_stage(&daemon, &owner(), check_id, None, Some("done elsewhere")).await;
+    }
+    assert!(!gate().await.expect("host").expect("all met"));
     shutdown(daemon);
 }
 

@@ -16,7 +16,9 @@ use crate::authz::{
     node_in_subtree,
 };
 use crate::clock::ts;
-use crate::error::{Rejection, conflict_with, invalid, issue, not_found, revision_conflict};
+use crate::error::{
+    Rejection, conflict_with, gate_blocked, invalid, issue, not_found, revision_conflict,
+};
 use crate::state::{DaemonState, ScopedMode, agent_state};
 use crate::storage::{Accepted, Decision, Tx};
 
@@ -104,9 +106,10 @@ fn bind_evidence(
         return Err(invalid());
     }
     if check.expected_kind != "verification" {
-        return kind_matches(&check.expected_kind, &evidence.kind)
-            .then_some(())
-            .ok_or_else(invalid);
+        return (kind_matches(&check.expected_kind, &evidence.kind)
+            && evidence_exists(tx.state(), &evidence.kind, &evidence.id))
+        .then_some(())
+        .ok_or_else(invalid);
     }
     let lane_id = stage
         .owner
@@ -121,10 +124,11 @@ fn bind_evidence(
         .get(lane_id)
         .and_then(|meta| meta.attestation.as_ref())
         .ok_or_else(|| issue(IssueCode::GateBlocked))?;
-    if evidence.kind != "attestations" || !evidence.id.starts_with(&format!("{lane_id}@")) {
+    if evidence.kind != "attestations" {
         return Err(invalid());
     }
-    if evidence.id != format!("{lane_id}@{}", attestation.head_sha)
+    if attestation.attempt_id.is_empty()
+        || evidence.id != attestation.attempt_id
         || attestation.evidence_revision != node.evidence_revision
     {
         return Err(issue(IssueCode::StaleTurn));
@@ -133,6 +137,21 @@ fn bind_evidence(
         return Err(issue(IssueCode::GateBlocked));
     }
     Ok(())
+}
+
+/// Whether `kind`/`id` names a live row; kinds outside this list cannot be stage evidence.
+fn evidence_exists(state: &DaemonState, kind: &str, id: &str) -> bool {
+    match kind {
+        "artifacts" => state.get::<v1::Artifact>(id).is_some(),
+        "plan_nodes" => state.get::<v1::PlanNode>(id).is_some(),
+        "findings" => state.get::<v1::Finding>(id).is_some(),
+        "contracts" => state.get::<v1::Contract>(id).is_some(),
+        "prs" => state.get::<v1::PullRequest>(id).is_some(),
+        "pr_checks" => state.get::<v1::PrCheck>(id).is_some(),
+        "log_chunks" => state.get::<v1::LogChunk>(id).is_some(),
+        "host_receipts" => state.get::<v1::HostReceipt>(id).is_some(),
+        _ => false,
+    }
 }
 
 /// Recomputes `Stage.{satisfied, required}` from its checks; writes only on change.
@@ -415,15 +434,44 @@ fn owns_stage(state: &DaemonState, agent_id: &str, stage: &v1::Stage) -> bool {
     }
 }
 
-/// Stages owned by `agent_id` that still have a required check neither satisfied nor waived.
+/// The one stage-selection rule: the `Agent.stage_ref` stage tree when it resolves, else stages the agent owns.
+fn applicable_stages(state: &DaemonState, agent_id: &str) -> BTreeSet<String> {
+    let stages = state.rows::<v1::Stage>();
+    let root = state
+        .get::<v1::Agent>(agent_id)
+        .and_then(|agent| agent.stage_ref.as_ref())
+        .filter(|stage_ref| stages.contains_key(&stage_ref.id));
+    let Some(root) = root else {
+        return stages
+            .iter()
+            .filter(|(_, stage)| owns_stage(state, agent_id, stage))
+            .map(|(id, _)| id.clone())
+            .collect();
+    };
+    let mut tree = BTreeSet::from([root.id.clone()]);
+    loop {
+        let children: Vec<String> = stages
+            .iter()
+            .filter(|(id, stage)| {
+                !tree.contains(*id)
+                    && stage
+                        .parent_stage
+                        .as_ref()
+                        .is_some_and(|parent| tree.contains(&parent.id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if children.is_empty() {
+            return tree;
+        }
+        tree.extend(children);
+    }
+}
+
+/// Applicable stages of `agent_id` that still have a required check neither satisfied nor waived.
 pub fn unmet_required_stages(state: &DaemonState, agent_id: &str) -> Vec<String> {
-    let owned: BTreeSet<&str> = state
-        .rows::<v1::Stage>()
-        .iter()
-        .filter(|(_, stage)| owns_stage(state, agent_id, stage))
-        .map(|(id, _)| id.as_str())
-        .collect();
-    if owned.is_empty() {
+    let applicable = applicable_stages(state, agent_id);
+    if applicable.is_empty() {
         return Vec::new();
     }
     let unmet: BTreeSet<&str> = state
@@ -431,24 +479,26 @@ pub fn unmet_required_stages(state: &DaemonState, agent_id: &str) -> Vec<String>
         .values()
         .filter(|check| check.required && !check.satisfied && check.waiver.is_none())
         .map(|check| check.stage_id.as_str())
-        .filter(|stage_id| owned.contains(stage_id))
+        .filter(|stage_id| applicable.contains(*stage_id))
         .collect();
     unmet.into_iter().map(str::to_owned).collect()
 }
 
-/// `turn_boundary` hook: evaluates required stage checks after the settle write.
-pub fn on_turn_end(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
-    nudge_unmet(tx, agent_id).map(|_| ())
+/// What one evaluation of the agent's required stage checks did.
+enum StageGate {
+    Met,
+    Nudged,
+    Spent(String),
 }
 
-/// Enqueues the one-per-stage/turn nudge for unmet required checks; true when a new nudge was written.
-///
-/// A completion gate commits on `true` and returns a non-completion `Ok` receipt; it rejects only
-/// when this returns `false` while [`unmet_required_stages`] is still non-empty.
-pub fn nudge_unmet(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+/// Writes the one-per-stage/turn nudge for unmet required checks, in the caller's tx.
+fn evaluate_stages(tx: &mut Tx, agent_id: &str) -> Result<StageGate, Rejection> {
     let unmet = unmet_required_stages(tx.state(), agent_id);
-    if unmet.is_empty() || !wake_deliverable(tx, agent_id) {
-        return Ok(false);
+    let Some(first_unmet) = unmet.first().cloned() else {
+        return Ok(StageGate::Met);
+    };
+    if !wake_deliverable(tx, agent_id) {
+        return Ok(StageGate::Spent(first_unmet));
     }
     let turn_id = tx
         .internal_ref()
@@ -471,7 +521,7 @@ pub fn nudge_unmet(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
         }
     }
     let Some(first) = fresh.first() else {
-        return Ok(false);
+        return Ok(StageGate::Spent(first_unmet));
     };
     let text = format!(
         "Required stage checks are still unmet in: {}. Satisfy them with stage_update, or ask \
@@ -480,7 +530,29 @@ pub fn nudge_unmet(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
     );
     let intent_key = format!("stage_nudge:{agent_id}:{turn_id}:{first}");
     enqueue_system_wake(tx, agent_id, &intent_key, text, None)?;
-    Ok(true)
+    Ok(StageGate::Nudged)
+}
+
+/// `turn_boundary` hook: evaluates required stage checks after the settle write.
+pub fn on_turn_end(tx: &mut Tx, agent_id: &str) -> Result<(), Rejection> {
+    evaluate_stages(tx, agent_id).map(|_| ())
+}
+
+/// Enqueues the one-per-stage/turn nudge for unmet required checks; true when a new nudge was written.
+pub fn nudge_unmet(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    Ok(matches!(evaluate_stages(tx, agent_id)?, StageGate::Nudged))
+}
+
+/// The completion gate for MarkDone: the one place that decides whether required stage checks block completion.
+///
+/// `Ok(false)`: nothing unmet, complete. `Ok(true)`: the first incomplete attempt committed its nudge,
+/// so the caller returns an `Ok` non-completion receipt. `Err(GateBlocked)`: still unmet after the nudge.
+pub fn completion_gate(tx: &mut Tx, agent_id: &str) -> Result<bool, Rejection> {
+    match evaluate_stages(tx, agent_id)? {
+        StageGate::Met => Ok(false),
+        StageGate::Nudged => Ok(true),
+        StageGate::Spent(stage_id) => Err(gate_blocked(tx.make_ref("stages", &stage_id, 1), 1)),
+    }
 }
 
 /// Marks satisfied stage checks bound to `node_id` unsatisfied after its evidence changed.
