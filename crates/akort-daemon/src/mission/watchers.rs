@@ -19,9 +19,11 @@ const DEFAULT_INTERVAL_MS: i64 = 30 * 60 * 1000;
 const WATCHER_TIMEOUT_MS: i64 = 30 * 60 * 1000;
 const MAX_QUIET_BACKOFF_SHIFT: i64 = 3;
 
+const RUN_WAKE_PREFIX: &str = "watcher_run:";
+
 /// The watcher-agent wake for one run; recovery derives the same key from `run_id`.
 pub fn run_intent_key(run_id: &str) -> String {
-    format!("watcher_run:{run_id}")
+    format!("{RUN_WAKE_PREFIX}{run_id}")
 }
 
 /// The parent wake for one notified run.
@@ -31,6 +33,26 @@ pub fn notify_intent_key(run_id: &str) -> String {
 
 fn sql_err(_: rusqlite::Error) -> Rejection {
     issue(IssueCode::Unsupported)
+}
+
+/// Drain-time fence: a run wake is delivered only while its run is woken at the watcher's current generation.
+pub(crate) fn wake_is_current(tx: &Tx, wake_key: &str) -> Result<bool, Rejection> {
+    let Some(run_id) = wake_key.strip_prefix(RUN_WAKE_PREFIX) else {
+        return Ok(true);
+    };
+    let run: Option<(String, i64, String)> = tx
+        .sql
+        .query_row(
+            "SELECT watcher_id, watcher_generation, state FROM watcher_runs WHERE run_id = ?1",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_err)?;
+    let Some((watcher_id, generation, state)) = run else {
+        return Ok(false);
+    };
+    Ok(state == "woken" && cursor_generation(tx, &watcher_id)? == Some(generation as u64))
 }
 
 fn cursor_generation(tx: &Tx, watcher_id: &str) -> Result<Option<u64>, Rejection> {

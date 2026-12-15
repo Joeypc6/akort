@@ -186,18 +186,6 @@ pub struct AgentMeta {
     /// System wakes (wave wakes, nudges, answers) awaiting the agent's next turn.
     #[serde(default)]
     pub system_inbox: Vec<SystemWake>,
-    /// Advances each time a continuation carrier retires; keys the one continuation per generation.
-    #[serde(default)]
-    pub inbox_generation: u64,
-    /// The claimed Send currently carrying the first `count` inbox entries.
-    #[serde(default)]
-    pub inbox_claim: Option<InboxClaim>,
-    /// Consecutive carriers proven not executed; drives the maintenance retry backoff.
-    #[serde(default)]
-    pub inbox_failures: u32,
-    /// Earliest maintenance retry after a not-executed carrier.
-    #[serde(default)]
-    pub inbox_retry_at_ms: Option<i64>,
 }
 
 /// One queued system wake; `key` makes pushes idempotent.
@@ -208,12 +196,6 @@ pub struct SystemWake {
     /// The transcript notice stamped with the turn that drains it.
     #[serde(default)]
     pub transcript_id: String,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InboxClaim {
-    pub intent_key: String,
-    pub count: usize,
 }
 
 /// Lifecycle of a [`RotationIntent`].
@@ -279,10 +261,6 @@ impl Default for AgentMeta {
             rotation: None,
             runtime_mode: None,
             system_inbox: Vec::new(),
-            inbox_generation: 0,
-            inbox_claim: None,
-            inbox_failures: 0,
-            inbox_retry_at_ms: None,
         }
     }
 }

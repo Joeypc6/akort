@@ -1375,7 +1375,6 @@ pub(crate) fn restart_in_tx(
         ("agents", &agent_id),
         payload_bytes,
     );
-    waves::on_parent_resumed(tx, &agent_id)?;
     Ok(Accepted::intent(rev, result))
 }
 
@@ -1731,13 +1730,19 @@ fn claim_intent(
             tx,
             intent.settlement(),
             issue(IssueCode::StaleTurn).into_issue(),
-            waves::SendRetired::Superseded,
         )?;
         return Ok(IntentClaim::Stale);
     }
-    if !waves::attach_inbox(tx, &mut intent)? {
+    if let AgentDispatchAction::Send { payload_text } = &mut intent.dispatch.action
+        && !waves::drain_into_send(
+            tx,
+            intent_key,
+            &intent.dispatch.agent_id,
+            &intent.dispatch.turn_id,
+            payload_text,
+        )?
+    {
         finish_claim(tx, intent_key, next_gen, "done")?;
-        waves::on_send_retired(tx, intent_key, waves::SendRetired::Superseded)?;
         return Ok(IntentClaim::Gone);
     }
     intent.dispatch.authorization = Some(auth.clone());
@@ -1855,7 +1860,7 @@ fn finish_claim(
     Ok(updated == 1)
 }
 
-/// Returns an undispatched claim to `pending` so a later drain retries it; an inbox snapshot stays frozen on it.
+/// Returns an undispatched claim to `pending` so a later drain retries it.
 fn requeue_claim(
     tx: &mut Tx,
     intent_key: &str,
@@ -1884,7 +1889,6 @@ fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::err
     }
     if let Some((agent_id, turn_id)) = s.started_turn {
         start_turn(tx, &agent_id, turn_id)?;
-        waves::on_send_retired(tx, &s.intent_key, waves::SendRetired::Started)?;
     }
     settle_outbox_receipt(
         tx,
@@ -1915,7 +1919,7 @@ fn fail_dispatched(
         }),
         ..issue(IssueCode::ProviderFailure).into_issue()
     };
-    fail_claim(tx, s, failure, waves::SendRetired::NotDelivered)
+    fail_claim(tx, s, failure)
 }
 
 /// Marks a claim done without running it: restores a promoted item's rank and fails the receipt with `failure`.
@@ -1923,12 +1927,10 @@ fn fail_claim(
     tx: &mut Tx,
     s: ClaimSettlement,
     failure: v1::Issue,
-    retired: waves::SendRetired,
 ) -> Result<bool, crate::error::Rejection> {
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
         return Ok(false);
     }
-    waves::on_send_retired(tx, &s.intent_key, retired)?;
     if let Some(qid) = s.promoted_item_id
         && let Some(mut q) = tx.get::<v1::QueueItem>(&qid).cloned()
         && q.claim_id.as_deref() == Some(s.command_id.as_str())
@@ -2070,11 +2072,6 @@ fn close_send(
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
     tx.internal().uncertain_outbox_intents.remove(intent_key);
-    let retired = match claimed {
-        true => waves::SendRetired::Uncertain,
-        false => waves::SendRetired::Superseded,
-    };
-    waves::on_send_retired(tx, intent_key, retired)?;
     let s = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?.settlement();
     let (code, label) = match claimed {
         true => (
@@ -2203,16 +2200,6 @@ impl AkortDaemon {
                         .await?
                     {
                         report.settled += 1;
-                    }
-                }
-                // A Send proven not executed retires like a direct NotExecuted, so it backs off instead of redispatching now.
-                Ok(ReconcileOutcome::NotExecuted) if settlement.started_turn.is_some() => {
-                    let reason = "reconciled_not_executed".to_owned();
-                    if self
-                        .settle(move |tx| fail_dispatched(tx, settlement, reason))
-                        .await?
-                    {
-                        report.failed += 1;
                     }
                 }
                 Ok(ReconcileOutcome::NotExecuted) => {

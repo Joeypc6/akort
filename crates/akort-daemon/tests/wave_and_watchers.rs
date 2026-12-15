@@ -135,7 +135,7 @@ fn inbox(daemon: &AkortDaemon, agent: &str) -> Vec<String> {
     })
 }
 
-/// The agent's continuation carriers in `state`.
+/// The agent's wake Sends in `state`.
 fn continuations(daemon: &AkortDaemon, agent: &str, state: &str) -> Vec<String> {
     let conn = rusqlite::Connection::open_with_flags(
         daemon.database_path(),
@@ -145,7 +145,7 @@ fn continuations(daemon: &AkortDaemon, agent: &str, state: &str) -> Vec<String> 
     let mut stmt = conn
         .prepare(
             "SELECT intent_key FROM outbox WHERE kind = 'send_agent' AND target_id = ?1
-             AND intent_key LIKE 'system_carrier:%' AND state = ?2 ORDER BY created_cursor",
+             AND intent_key LIKE '%:wake-%' AND state = ?2 ORDER BY created_cursor",
         )
         .expect("prepare");
     stmt.query_map([agent, state], |row| row.get(0))
@@ -159,16 +159,6 @@ fn continuations(daemon: &AkortDaemon, agent: &str, state: &str) -> Vec<String> 
 struct Recorder {
     texts: std::sync::Mutex<Vec<String>>,
     stop_during_dispatch: std::sync::Mutex<Option<(Arc<AkortDaemon>, String)>>,
-    /// Dispatches that fail before the runtime receives anything.
-    fail_unreceived: std::sync::Mutex<Option<FailMode>>,
-}
-
-#[derive(Clone, Copy)]
-enum FailMode {
-    /// Once: the claim survives (as a crash before receipt would leave it) and reconcile is uncertain.
-    TransientOnce,
-    /// Always: no turn-delivery path, as `runner.rs` reports today.
-    NotExecuted,
 }
 
 impl Recorder {
@@ -184,30 +174,6 @@ impl Recorder {
     fn dispatches(&self) -> usize {
         self.texts.lock().expect("texts").len()
     }
-
-    /// The `[system_inbox:…]` delivery key each dispatched text carried, in dispatch order.
-    fn keys(&self) -> Vec<String> {
-        self.texts
-            .lock()
-            .expect("texts")
-            .iter()
-            .filter_map(|text| {
-                let start = text.find("[system_inbox:")?;
-                let end = start + text[start..].find(']')?;
-                Some(text[start..=end].to_owned())
-            })
-            .collect()
-    }
-}
-
-/// Runs the maintenance retry `seconds` after the fixture clock.
-async fn retry_at(daemon: &AkortDaemon, seconds: i64) {
-    akort_daemon::mission::waves::retry_parked_inboxes(
-        daemon,
-        akort_daemon::fixture::at(10, 50) + Duration::seconds(seconds),
-    )
-    .await
-    .expect("retry parked inboxes");
 }
 
 /// Pins `agent` (if unpinned) and records the end of its active turn.
@@ -240,27 +206,6 @@ impl akort_daemon::AgentRunner for Recorder {
     ) -> akort_daemon::Io<'_, Result<akort_daemon::DispatchAck, akort_daemon::mission::DispatchError>>
     {
         Box::pin(async move {
-            let mode = {
-                let mut slot = self.fail_unreceived.lock().expect("mode");
-                let mode = *slot;
-                if matches!(mode, Some(FailMode::TransientOnce)) {
-                    *slot = None;
-                }
-                mode
-            };
-            match mode {
-                Some(FailMode::TransientOnce) => {
-                    return Err(akort_daemon::mission::DispatchError::Transient(
-                        "crashed before the runtime received it".into(),
-                    ));
-                }
-                Some(FailMode::NotExecuted) => {
-                    return Err(akort_daemon::mission::DispatchError::NotExecuted(
-                        "no turn delivery".into(),
-                    ));
-                }
-                None => {}
-            }
             if let akort_daemon::mission::AgentDispatchAction::Send { payload_text } =
                 &intent.action
             {
@@ -446,13 +391,17 @@ async fn a_stopped_parent_holds_its_inbox_and_resume_delivers_exactly_once() {
         "held while stopped"
     );
 
+    // Resume continues the turn; its boundary wakes the parent, as it would admit an owner Send.
     resume(&daemon, &parent).await;
+    assert!(continuations(&daemon, &parent, "pending").is_empty());
+    settle_turn(&daemon, &parent).await;
     assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
-    // Stop cancels the undispatched carrier; the entry stays and resume mints the next generation's.
+    // Stop closes the undispatched wake Send; the entry stays and resume mints a successor.
     assert_accepted(&stop(&daemon, &parent).await);
     assert!(continuations(&daemon, &parent, "pending").is_empty());
     assert_eq!(inbox(&daemon, &parent).len(), 1);
     resume(&daemon, &parent).await;
+    settle_turn(&daemon, &parent).await;
     assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
 
     let rec = Recorder::default();
@@ -461,6 +410,7 @@ async fn a_stopped_parent_holds_its_inbox_and_resume_delivers_exactly_once() {
     assert!(inbox(&daemon, &parent).is_empty());
     assert_accepted(&stop(&daemon, &parent).await);
     resume(&daemon, &parent).await;
+    settle_turn(&daemon, &parent).await;
     daemon.drain_agent_outbox(&rec).await.expect("drain again");
     assert_eq!(rec.delivered(&wake_text(&id)), 1, "never re-sent");
     shutdown(daemon);
@@ -492,6 +442,7 @@ async fn two_waves_and_a_nudge_drain_in_one_turn() {
     assert_eq!(inbox(&daemon, &parent).len(), 3);
 
     resume(&daemon, &parent).await;
+    settle_turn(&daemon, &parent).await;
     let rec = Recorder::default();
     let report = daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!((report.settled, rec.dispatches()), (1, 1), "one turn");
@@ -512,118 +463,20 @@ async fn a_user_send_and_a_wave_wake_claimed_together_are_both_delivered() {
     let parent = wave_parent(&daemon).await;
     let (early, m1) = sealed_wave(&daemon, &parent).await;
     let (late, m2) = sealed_wave(&daemon, &parent).await;
-    // A continuation is minted first, then an owner Send queues behind it.
+    // A wake Send is pending, then an older owner Send row is claimed ahead of it.
     assert_accepted(&stop(&daemon, &m1).await);
     assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
     queue_user_send(&daemon, &parent, "user says hello").await;
-    // Older user Send first, wake second: the wake rides on the user's turn.
     assert_accepted(&stop(&daemon, &m2).await);
 
     let rec = Recorder::default();
     daemon.drain_agent_outbox(&rec).await.expect("drain");
-    // The user's turn adopted the frozen snapshot; the later wake waits for that turn to settle.
-    assert_eq!(inbox(&daemon, &parent), [format!("wave_wake:{late}:2")]);
-    settle_turn(&daemon, &parent).await;
-    daemon
-        .drain_agent_outbox(&rec)
-        .await
-        .expect("drain leftovers");
+    // The owner's turn drains both wakes; the wake Send then has nothing to say.
+    assert_eq!(rec.dispatches(), 1);
     assert_eq!(rec.delivered("user says hello"), 1);
     assert_eq!(rec.delivered(&wake_text(&early)), 1);
     assert_eq!(rec.delivered(&wake_text(&late)), 1);
     assert!(inbox(&daemon, &parent).is_empty());
-    shutdown(daemon);
-}
-
-#[tokio::test]
-async fn an_uncertain_carrier_is_redelivered_under_the_same_delivery_key() {
-    let (_dir, daemon) = seeded_with_pool("wave-uncertain").await;
-    let parent = wave_parent(&daemon).await;
-    let (id, member) = sealed_wave(&daemon, &parent).await;
-    assert_accepted(&stop(&daemon, &member).await);
-    let rec = Recorder::default();
-    // The parent is stopped while its continuation is claimed, so the Send closes as outcome-unknown.
-    *rec.stop_during_dispatch.lock().expect("stop") = Some((daemon.clone(), parent.clone()));
-    daemon.drain_agent_outbox(&rec).await.expect("drain");
-    assert_eq!(rec.delivered(&wake_text(&id)), 1);
-    assert_eq!(inbox(&daemon, &parent).len(), 1, "uncertain never drains");
-
-    resume(&daemon, &parent).await;
-    daemon
-        .drain_agent_outbox(&rec)
-        .await
-        .expect("drain after resume");
-    assert_eq!(rec.delivered(&wake_text(&id)), 2, "at least once");
-    let keys = rec.keys();
-    assert_eq!(keys.len(), 2);
-    assert_eq!(keys[0], keys[1], "both attempts carry one delivery key");
-    assert!(inbox(&daemon, &parent).is_empty());
-    shutdown(daemon);
-}
-
-#[tokio::test]
-async fn a_crash_before_the_runtime_receives_the_wake_still_delivers_it() {
-    let (_dir, daemon) = seeded_with_pool("wave-pre-receipt-crash").await;
-    let parent = wave_parent(&daemon).await;
-    let (id, member) = sealed_wave(&daemon, &parent).await;
-    assert_accepted(&stop(&daemon, &member).await);
-    let rec = Recorder::default();
-    *rec.fail_unreceived.lock().expect("mode") = Some(FailMode::TransientOnce);
-    daemon.drain_agent_outbox(&rec).await.expect("drain");
-    assert_eq!(rec.dispatches(), 0, "the runtime never saw it");
-    assert_eq!(
-        continuations(&daemon, &parent, "claimed").len(),
-        1,
-        "claim survives the crash"
-    );
-
-    // Recovery cannot prove either outcome: the claim closes as uncertain and is resent after the backoff.
-    daemon.drain_agent_outbox(&rec).await.expect("reconcile");
-    assert_eq!(rec.dispatches(), 0, "no resend inside the reconcile pass");
-    retry_at(&daemon, 31).await;
-    daemon.drain_agent_outbox(&rec).await.expect("redeliver");
-    assert_eq!(rec.delivered(&wake_text(&id)), 1);
-    assert!(inbox(&daemon, &parent).is_empty());
-    shutdown(daemon);
-}
-
-#[tokio::test]
-async fn a_not_executed_carrier_parks_the_inbox_until_a_backed_off_retry() {
-    let (_dir, daemon) = seeded_with_pool("wave-not-executed").await;
-    let parent = wave_parent(&daemon).await;
-    let (id, member) = sealed_wave(&daemon, &parent).await;
-    assert_accepted(&stop(&daemon, &member).await);
-    let rec = Recorder::default();
-    *rec.fail_unreceived.lock().expect("mode") = Some(FailMode::NotExecuted);
-    for _ in 0..3 {
-        daemon.drain_agent_outbox(&rec).await.expect("drain");
-    }
-    assert_eq!(
-        count(
-            &daemon,
-            "SELECT COUNT(*) FROM outbox WHERE intent_key LIKE 'system_carrier:%'"
-        ),
-        1,
-        "no re-enqueue from the failure path"
-    );
-    assert_eq!(inbox(&daemon, &parent).len(), 1);
-
-    let t0 = akort_daemon::fixture::at(10, 50);
-    akort_daemon::mission::waves::retry_parked_inboxes(&daemon, t0 + Duration::seconds(10))
-        .await
-        .expect("retry before backoff");
-    assert!(
-        continuations(&daemon, &parent, "pending").is_empty(),
-        "backoff holds"
-    );
-    akort_daemon::mission::waves::retry_parked_inboxes(&daemon, t0 + Duration::seconds(31))
-        .await
-        .expect("retry after backoff");
-    assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
-
-    *rec.fail_unreceived.lock().expect("mode") = None;
-    daemon.drain_agent_outbox(&rec).await.expect("drain");
-    assert_eq!(rec.delivered(&wake_text(&id)), 1);
     shutdown(daemon);
 }
 
@@ -715,10 +568,10 @@ async fn an_answer_during_pause_continues_the_asker_on_resume() {
             .expect("answer"),
     );
     assert_eq!(inbox(&daemon, &asker), ["request_answer:req-paused"]);
-    assert!(
-        continuations(&daemon, &asker, "pending").is_empty(),
-        "held through the pause"
-    );
+    assert_eq!(continuations(&daemon, &asker, "pending").len(), 1);
+    let rec = Recorder::default();
+    daemon.drain_agent_outbox(&rec).await.expect("drain paused");
+    assert_eq!(rec.dispatches(), 0, "pause holds it like an owner Send");
 
     let revision = daemon.read(|s| {
         s.get::<v1::Mission>(ids::MISSION_LIVE)
@@ -736,8 +589,6 @@ async fn an_answer_during_pause_continues_the_asker_on_resume() {
             .await
             .expect("resume tree"),
     );
-    assert_eq!(continuations(&daemon, &asker, "pending").len(), 1);
-    let rec = Recorder::default();
     daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!(rec.delivered("Your request req-paused was answered"), 1);
     shutdown(daemon);
@@ -757,11 +608,9 @@ async fn a_wake_queued_mid_dispatch_is_delivered_next_turn() {
     let rec = Recorder::default();
     *rec.stop_during_dispatch.lock().expect("stop") = Some((daemon.clone(), m3));
     daemon.drain_agent_outbox(&rec).await.expect("drain");
-    // The carrier froze only w1 at creation; later wakes wait for the next carrier after the turn settles.
-    assert_eq!(
-        inbox(&daemon, &parent),
-        [format!("wave_wake:{w2}:2"), format!("wave_wake:{w3}:2")]
-    );
+    // The claim drained w1 and w2; w3 landed mid-turn and waits for the next one.
+    assert_eq!(inbox(&daemon, &parent), [format!("wave_wake:{w3}:2")]);
+    assert_eq!(rec.dispatches(), 1);
     settle_turn(&daemon, &parent).await;
     daemon
         .drain_agent_outbox(&rec)
@@ -809,6 +658,12 @@ async fn restart_delivers_a_wake_parked_for_a_done_parent() {
             .expect("restart"),
     );
     let rec = Recorder::default();
+    daemon
+        .drain_agent_outbox(&rec)
+        .await
+        .expect("drain restart");
+    assert_eq!(rec.dispatches(), 0, "restart carries no wake");
+    settle_turn(&daemon, &parent).await;
     daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!(rec.delivered(&wake_text(&id)), 1);
     assert!(inbox(&daemon, &parent).is_empty());
@@ -1421,8 +1276,6 @@ enum Answer {
     Ack,
     /// The claim survives (a lost ack); the next drain reconciles it.
     Transient,
-    NotExecuted,
-    Permanent,
 }
 
 /// A runtime that answers dispatches from a script (`Ack` once it runs out) and records what it was sent.
@@ -1432,7 +1285,7 @@ struct Scripted {
     reconcile_not_executed: std::sync::atomic::AtomicBool,
     /// `(command_id, payload_text, answer)` per dispatch.
     sent: std::sync::Mutex<Vec<(String, String, Answer)>>,
-    /// Stops this agent during the next dispatch, so its wake lands while the carrier is in flight.
+    /// Stops this agent during the next dispatch.
     stop_during_dispatch: std::sync::Mutex<Option<(Arc<AkortDaemon>, String)>>,
 }
 
@@ -1481,8 +1334,6 @@ impl akort_daemon::AgentRunner for Scripted {
                     intent.intent_key
                 ))),
                 Answer::Transient => Err(DispatchError::Transient("lost ack".into())),
-                Answer::NotExecuted => Err(DispatchError::NotExecuted("not executed".into())),
-                Answer::Permanent => Err(DispatchError::Permanent("rejected".into())),
             }
         })
     }
@@ -1507,15 +1358,13 @@ impl akort_daemon::AgentRunner for Scripted {
 }
 
 /// Every Send outbox row targeting `agent`, in any state.
+
+/// Every Send outbox row targeting `agent`, in any state.
 fn send_rows(daemon: &AkortDaemon, agent: &str) -> i64 {
     count(
         daemon,
         &format!("SELECT COUNT(*) FROM outbox WHERE kind = 'send_agent' AND target_id = '{agent}'"),
     )
-}
-
-fn retry_at_ms(daemon: &AkortDaemon, agent: &str) -> Option<i64> {
-    daemon.read(|s| s.internal.agents[agent].inbox_retry_at_ms)
 }
 
 async fn push_wake(daemon: &AkortDaemon, agent: &str, key: &str, text: &str) {
@@ -1529,152 +1378,165 @@ async fn push_wake(daemon: &AkortDaemon, agent: &str, key: &str, text: &str) {
         .expect("push wake");
 }
 
+/// Pins `agent` and settles its current turn, so it is idle for a wake.
+async fn idle_agent(daemon: &AkortDaemon) -> String {
+    let agent = wave_parent(daemon).await;
+    settle_turn(daemon, &agent).await;
+    agent
+}
+
 #[tokio::test]
-async fn a_reconciled_not_executed_carrier_backs_off_instead_of_redispatching() {
-    let (_dir, daemon) = seeded_with_pool("carrier-reconciled-not-executed").await;
-    let parent = wave_parent(&daemon).await;
-    let (_, member) = sealed_wave(&daemon, &parent).await;
-    assert_accepted(&stop(&daemon, &member).await);
-    let runner = Scripted::answering(&[Answer::Transient; 4]);
+async fn an_owner_send_reconciled_not_executed_is_retried() {
+    let (_dir, daemon) = seeded_with_pool("send-reconciled-not-executed").await;
+    let agent = wave_parent(&daemon).await;
+    queue_user_send(&daemon, &agent, "user says hello").await;
+    let runner = Scripted::answering(&[Answer::Transient]);
     runner
         .reconcile_not_executed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-
-    for _ in 0..12 {
+    for _ in 0..3 {
         daemon.drain_agent_outbox(&runner).await.expect("drain");
     }
-    assert_eq!(runner.sent().len(), 1, "reconcile never redispatches");
-    assert!(
-        retry_at_ms(&daemon, &parent).is_some(),
-        "parked with backoff"
-    );
-    assert_eq!(inbox(&daemon, &parent).len(), 1);
-
-    retry_at(&daemon, 29).await;
-    daemon.drain_agent_outbox(&runner).await.expect("drain");
-    assert_eq!(runner.sent().len(), 1, "backoff holds");
-    retry_at(&daemon, 31).await;
-    for _ in 0..4 {
-        daemon.drain_agent_outbox(&runner).await.expect("drain");
-    }
-    assert_eq!(runner.sent().len(), 2, "one dispatch per elapsed backoff");
-    assert_eq!(send_rows(&daemon, &parent), 1);
-    shutdown(daemon);
-}
-
-#[tokio::test]
-async fn a_retry_resends_the_frozen_snapshot_and_its_ack_drains_only_that() {
-    let (_dir, daemon) = seeded_with_pool("carrier-frozen-snapshot").await;
-    let parent = wave_parent(&daemon).await;
-    let (a, m1) = sealed_wave(&daemon, &parent).await;
-    let (b, m2) = sealed_wave(&daemon, &parent).await;
-    assert_accepted(&stop(&daemon, &m1).await);
-    let runner = Scripted::answering(&[Answer::Transient]);
-    *runner.stop_during_dispatch.lock().expect("stop") = Some((daemon.clone(), m2));
-    daemon.drain_agent_outbox(&runner).await.expect("drain");
-    assert_eq!(
-        inbox(&daemon, &parent).len(),
-        2,
-        "B arrived while A was in flight"
-    );
-
-    daemon.drain_agent_outbox(&runner).await.expect("reconcile");
-    assert_eq!(runner.sent().len(), 1, "uncertain backs off");
-    retry_at(&daemon, 31).await;
-    daemon.drain_agent_outbox(&runner).await.expect("resend");
     let sent = runner.sent();
-    assert_eq!(sent.len(), 2);
-    assert_eq!(sent[0].0, sent[1].0, "the resend keeps A's delivery key");
-    assert_eq!(sent[0].1, sent[1].1, "the resend is exactly A's snapshot");
-    assert!(sent[1].1.contains(&wake_text(&a)));
-    assert!(!sent[1].1.contains(&wake_text(&b)));
+    assert_eq!(sent.len(), 2, "requeued and redispatched");
+    assert!(sent.iter().all(|(_, text, _)| text == "user says hello"));
+    assert_eq!(sent[1].2, Answer::Ack);
     assert_eq!(
-        inbox(&daemon, &parent),
-        [format!("wave_wake:{b}:2")],
-        "the ack drains only A"
+        count(
+            &daemon,
+            "SELECT COUNT(*) FROM outbox WHERE intent_key = 'user-send-1' AND state = 'done'"
+        ),
+        1
     );
-
-    settle_turn(&daemon, &parent).await;
-    daemon
-        .drain_agent_outbox(&runner)
-        .await
-        .expect("next carrier");
-    let sent = runner.sent();
-    assert_eq!(sent.len(), 3);
-    assert_ne!(sent[2].0, sent[0].0, "B travels under its own key");
-    assert!(sent[2].1.contains(&wake_text(&b)) && !sent[2].1.contains(&wake_text(&a)));
-    assert!(inbox(&daemon, &parent).is_empty());
     shutdown(daemon);
 }
 
 #[tokio::test]
-async fn repeated_uncertain_and_permanent_failures_keep_one_carrier_row() {
-    let (_dir, daemon) = seeded_with_pool("carrier-one-row").await;
-    let parent = wave_parent(&daemon).await;
-    let (id, member) = sealed_wave(&daemon, &parent).await;
-    assert_accepted(&stop(&daemon, &member).await);
-    let answers: Vec<Answer> = (0..12)
-        .map(|i| match i % 3 {
-            0 => Answer::Transient,
-            1 => Answer::Permanent,
-            _ => Answer::NotExecuted,
-        })
-        .collect();
-    let runner = Scripted::answering(&answers);
-    for round in 0..12 {
-        daemon.drain_agent_outbox(&runner).await.expect("drain");
-        daemon.drain_agent_outbox(&runner).await.expect("reconcile");
-        retry_at(&daemon, 60 * 60 * (round + 1)).await;
-        assert_eq!(send_rows(&daemon, &parent), 1, "round {round}");
-    }
-    assert_eq!(runner.sent().len(), 12);
-    assert_eq!(inbox(&daemon, &parent).len(), 1);
-    daemon.drain_agent_outbox(&runner).await.expect("drain");
-    assert_eq!(runner.sent().last().map(|s| s.2), Some(Answer::Ack));
-    assert!(inbox(&daemon, &parent).is_empty());
-    assert_eq!(rec_count(&runner, &wake_text(&id)), 13);
-    assert_eq!(send_rows(&daemon, &parent), 1);
-    shutdown(daemon);
-}
+async fn a_restart_staged_while_a_wake_is_pending_still_restarts() {
+    let (_dir, daemon) = seeded_with_pool("wake-restart").await;
+    let parent = idle_agent(&daemon).await;
+    push_wake(&daemon, &parent, "nudge:restart", "Restart nudge.").await;
+    assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
 
-fn rec_count(runner: &Scripted, needle: &str) -> usize {
-    runner
-        .sent()
-        .iter()
-        .filter(|(_, text, _)| text.contains(needle))
-        .count()
-}
-
-#[tokio::test]
-async fn no_carrier_is_minted_while_the_previous_turn_is_unsettled() {
-    let (_dir, daemon) = seeded_with_pool("carrier-unsettled-turn").await;
-    let parent = wave_parent(&daemon).await;
-    let (_first, m1) = sealed_wave(&daemon, &parent).await;
-    let (second, m2) = sealed_wave(&daemon, &parent).await;
-    assert_accepted(&stop(&daemon, &m1).await);
+    assert_accepted(
+        &daemon
+            .submit(
+                &owner(),
+                v1::RestartAgentRequest {
+                    meta: meta(entity(&parent), 0),
+                    context_policy: Some(v1::ContextPolicy::Keep as i32),
+                },
+            )
+            .await
+            .expect("restart"),
+    );
     let rec = Recorder::default();
     daemon.drain_agent_outbox(&rec).await.expect("drain");
-    let previous = daemon.read(|s| s.internal.agents[&parent].clone());
-    assert!(!previous.turn_settled);
-
-    assert_accepted(&stop(&daemon, &m2).await);
-    assert!(continuations(&daemon, &parent, "pending").is_empty());
-    daemon.drain_agent_outbox(&rec).await.expect("drain");
-    assert_eq!(rec.delivered(&wake_text(&second)), 0);
     assert_eq!(
-        daemon.read(|s| s.internal.agents[&parent].turn_id.clone()),
-        previous.turn_id
+        count(
+            &daemon,
+            &format!(
+                "SELECT COUNT(*) FROM outbox WHERE kind = 'restart_agent' AND target_id = '{parent}' AND state = 'done'"
+            )
+        ),
+        1,
+        "the restart dispatched"
+    );
+    assert_eq!(
+        daemon.read(|s| s.get::<v1::Agent>(&parent).and_then(|a| a.state)),
+        Some(v1::AgentState::Running as i32)
+    );
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn duplicate_pushes_produce_one_send() {
+    let (_dir, daemon) = seeded_with_pool("wake-dedupe").await;
+    let agent = idle_agent(&daemon).await;
+    let before = send_rows(&daemon, &agent);
+    push_wake(&daemon, &agent, "nudge:a", "Body A.").await;
+    push_wake(&daemon, &agent, "nudge:a", "Body A.").await;
+    push_wake(&daemon, &agent, "nudge:b", "Body B.").await;
+    assert_eq!(send_rows(&daemon, &agent) - before, 1);
+    assert_eq!(inbox(&daemon, &agent), ["nudge:a", "nudge:b"]);
+
+    let rec = Recorder::default();
+    daemon.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.dispatches(), 1);
+    assert_eq!((rec.delivered("Body A."), rec.delivered("Body B.")), (1, 1));
+    assert_eq!(rec.delivered(akort_daemon::mission::waves::WAKE_TEXT), 0);
+    assert!(inbox(&daemon, &agent).is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_wake_survives_daemon_reopen() {
+    let (dir, daemon) = seeded_with_pool("wake-reopen").await;
+    let agent = idle_agent(&daemon).await;
+    push_wake(&daemon, &agent, "nudge:durable", "Durable body.").await;
+    shutdown(daemon);
+
+    let reopened = open_seeded(&dir, clock());
+    assert_eq!(inbox(&reopened, &agent), ["nudge:durable"]);
+    assert_eq!(continuations(&reopened, &agent, "pending").len(), 1);
+    let rec = Recorder::default();
+    reopened.drain_agent_outbox(&rec).await.expect("drain");
+    assert_eq!(rec.delivered("Durable body."), 1);
+    assert!(inbox(&reopened, &agent).is_empty());
+    shutdown(reopened);
+}
+
+#[tokio::test]
+async fn a_stale_ack_never_drains_entries_pushed_after_the_claim() {
+    let (_dir, daemon) = seeded_with_pool("wake-stale-ack").await;
+    let agent = idle_agent(&daemon).await;
+    push_wake(&daemon, &agent, "nudge:1", "First body.").await;
+    let runner = Scripted::answering(&[Answer::Transient]);
+    daemon.drain_agent_outbox(&runner).await.expect("drain");
+    push_wake(&daemon, &agent, "nudge:2", "Second body.").await;
+    assert_eq!(
+        inbox(&daemon, &agent),
+        ["nudge:2"],
+        "the claim drained only 1"
     );
 
-    // The settle hook pends the next carrier itself; no maintenance tick runs here.
-    settle_turn(&daemon, &parent).await;
-    assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
+    // Reconcile closes the lost ack as uncertain; that settlement drains nothing.
+    daemon.drain_agent_outbox(&runner).await.expect("reconcile");
+    assert_eq!(inbox(&daemon, &agent), ["nudge:2"]);
+    push_wake(&daemon, &agent, "nudge:3", "Third body.").await;
+    daemon.drain_agent_outbox(&runner).await.expect("drain");
+    let sent = runner.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].1.contains("Second body.") && sent[1].1.contains("Third body."));
+    assert!(!sent[1].1.contains("First body."));
+    assert!(inbox(&daemon, &agent).is_empty());
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_wake_drained_by_an_earlier_turn_skips_its_send() {
+    let (_dir, daemon) = seeded_with_pool("wake-empty-skip").await;
+    let agent = idle_agent(&daemon).await;
+    push_wake(&daemon, &agent, "nudge:skip", "Skip body.").await;
+    let drained = agent.clone();
+    daemon
+        .host(move |tx| {
+            tx.internal()
+                .agents
+                .get_mut(&drained)
+                .expect("meta")
+                .system_inbox
+                .clear();
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("drain elsewhere");
+    let rec = Recorder::default();
     daemon.drain_agent_outbox(&rec).await.expect("drain");
-    assert_eq!(rec.delivered(&wake_text(&second)), 1);
-    assert_ne!(
-        daemon.read(|s| s.internal.agents[&parent].turn_id.clone()),
-        previous.turn_id
-    );
+    assert_eq!(rec.dispatches(), 0, "nothing to say");
+    assert!(continuations(&daemon, &agent, "pending").is_empty());
+    assert_eq!(continuations(&daemon, &agent, "done").len(), 1);
     shutdown(daemon);
 }
 
@@ -1693,145 +1555,16 @@ async fn disable_then_reenable_never_delivers_an_old_generation_wake() {
     assert_eq!(runs(&daemon, watcher)[0].2, "expired");
     assert!(!inbox(&daemon, ids::AGENT_PR_WATCH).contains(&run_intent_key(&run_id)));
     assert_accepted(&toggle(v1::WatcherAction::Enable).await.expect("re-enable"));
+    // Drain fences by generation even if the old run wake were still queued.
+    push_wake(
+        &daemon,
+        ids::AGENT_PR_WATCH,
+        &run_intent_key(&run_id),
+        "Watcher watcher-prs trigger stale (generation 1): state changed; stale.",
+    )
+    .await;
     let rec = Recorder::default();
     daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!(rec.delivered("generation 1): state changed"), 0);
     shutdown(daemon);
-}
-
-/// xorshift64: deterministic, so a failing seed replays.
-fn next(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
-
-/// The body a payload delivered for its snapshot: everything after the `[system_inbox:…]` header.
-fn snapshot_body(text: &str) -> &str {
-    text.find("]\n\n").map_or("", |end| &text[end + 3..])
-}
-
-#[tokio::test]
-async fn random_outcome_sequences_keep_one_row_a_frozen_snapshot_and_backoff() {
-    const ANSWERS: [Answer; 4] = [
-        Answer::Ack,
-        Answer::Transient,
-        Answer::NotExecuted,
-        Answer::Permanent,
-    ];
-    let (mut drains, mut failed, mut resends) = (0, 0, 0);
-    for seed in 1..=16u64 {
-        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let (_dir, daemon) = seeded_with_pool(&format!("carrier-property-{seed}")).await;
-        let parent = wave_parent(&daemon).await;
-        let runner = Scripted::default();
-        let mut pushed = 0;
-        let mut clock_s = 0i64;
-        // Set by a failed retirement; only a tick at or past its retry time clears it.
-        let mut blocked = false;
-        let mut keyed: std::collections::BTreeMap<String, String> = Default::default();
-        for step in 0..30 {
-            let ctx = format!("seed {seed} step {step}");
-            match next(&mut rng) % 5 {
-                0 | 1 => {
-                    pushed += 1;
-                    let key = format!("prop:{pushed}");
-                    push_wake(&daemon, &parent, &key, &format!("wake body {key}.")).await;
-                }
-                2 => {
-                    clock_s += (next(&mut rng) % 900) as i64;
-                    retry_at(&daemon, clock_s).await;
-                    let now_ms = (akort_daemon::fixture::at(10, 50) + Duration::seconds(clock_s))
-                        .timestamp_millis();
-                    if retry_at_ms(&daemon, &parent).is_none_or(|at| at <= now_ms) {
-                        blocked = false;
-                    }
-                }
-                3 => {
-                    if !daemon.read(|s| s.internal.agents[&parent].turn_settled) {
-                        settle_turn(&daemon, &parent).await;
-                    }
-                }
-                _ => {
-                    let answer = ANSWERS[(next(&mut rng) % 4) as usize];
-                    runner.script.lock().expect("script").push_back(answer);
-                    runner.reconcile_not_executed.store(
-                        next(&mut rng) % 2 == 0,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    let before: Vec<(String, String)> = daemon.read(|s| {
-                        s.internal.agents[&parent]
-                            .system_inbox
-                            .iter()
-                            .map(|w| (w.key.clone(), w.text.clone()))
-                            .collect()
-                    });
-                    let sent_before = runner.sent().len();
-                    let reconciling = fresh_ack_pending(&daemon, &parent);
-                    let failures_before = failures(&daemon, &parent);
-                    daemon.drain_agent_outbox(&runner).await.expect("drain");
-                    let sent = runner.sent();
-                    let fresh = &sent[sent_before..];
-                    assert!(fresh.len() <= 1, "{ctx}: one carrier dispatch per pass");
-                    if !fresh.is_empty() {
-                        assert!(
-                            !reconciling,
-                            "{ctx}: redispatched inside the reconcile pass"
-                        );
-                        assert!(!blocked, "{ctx}: dispatched inside backoff");
-                    }
-                    if failures(&daemon, &parent) > failures_before {
-                        blocked = true;
-                        failed += 1;
-                    }
-                    resends += fresh
-                        .iter()
-                        .filter(|(k, _, _)| keyed.contains_key(k))
-                        .count();
-                    runner.script.lock().expect("script").clear();
-                    for (key, text, _) in fresh {
-                        let body = snapshot_body(text).to_owned();
-                        let first = keyed.entry(key.clone()).or_insert_with(|| body.clone());
-                        assert_eq!(*first, body, "{ctx}: one key, one frozen snapshot");
-                    }
-                    let after = inbox(&daemon, &parent);
-                    let drained: Vec<&(String, String)> =
-                        before.iter().filter(|(k, _)| !after.contains(k)).collect();
-                    if !drained.is_empty() {
-                        drains += 1;
-                        let acked = fresh
-                            .iter()
-                            .find(|(_, _, a)| *a == Answer::Ack)
-                            .map(|(_, text, _)| snapshot_body(text).to_owned())
-                            .unwrap_or_else(|| panic!("{ctx}: drained without an ack"));
-                        for (_, text) in &drained {
-                            assert!(acked.contains(text.as_str()), "{ctx}: drained ⊆ snapshot");
-                        }
-                        let acked_wakes = acked.split("\n\n").count();
-                        assert_eq!(
-                            drained.len(),
-                            acked_wakes,
-                            "{ctx}: an ack drains the snapshot"
-                        );
-                    }
-                }
-            }
-            assert!(send_rows(&daemon, &parent) <= 1, "{ctx}: one carrier row");
-        }
-        shutdown(daemon);
-    }
-    assert!(
-        drains > 0 && failed > 0 && resends > 0,
-        "coverage: {drains} drains, {failed} failures, {resends} resends"
-    );
-}
-
-fn failures(daemon: &AkortDaemon, agent: &str) -> u32 {
-    daemon.read(|s| s.internal.agents[agent].inbox_failures)
-}
-
-/// Whether a carrier is still claimed (a lost ack awaiting reconciliation).
-fn fresh_ack_pending(daemon: &AkortDaemon, agent: &str) -> bool {
-    !continuations(daemon, agent, "claimed").is_empty()
 }
