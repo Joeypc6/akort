@@ -1307,6 +1307,9 @@ mod tests {
         SettlementBridge::new(rig.ledger.clone())
             .on_turn_settled("a1", &attempt, TurnOutcome::Completed)
             .await;
+        if let Some(ticket) = rig.ledger.ticket(&attempt.intent_key) {
+            ticket.wait().await;
+        }
 
         assert_eq!(
             turn_state(&rig.daemon),
@@ -1330,6 +1333,14 @@ mod tests {
         SettlementBridge::new(rig.ledger.clone())
             .on_turn_settled("a1", &first, TurnOutcome::Completed)
             .await;
+        let ticket = rig
+            .ledger
+            .ticket(&first.intent_key)
+            .expect("first attempt in the ledger");
+        assert_eq!(
+            ticket.wait().await,
+            Some(crate::harness::settle::Settled::Dropped)
+        );
 
         assert_eq!(
             turn_state(&rig.daemon),
@@ -1346,6 +1357,10 @@ mod tests {
         rig.enqueue_command("cmd-1", "one").await;
 
         assert_eq!(rig.drain().await.settled, 1);
+        let intent_key = rig.adapter.turns()[0].1.attempt.intent_key.clone();
+        if let Some(ticket) = rig.ledger.ticket(&intent_key) {
+            ticket.wait().await;
+        }
 
         assert_eq!(
             turn_state(&rig.daemon),

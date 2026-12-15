@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::Observed;
@@ -23,11 +23,12 @@ use super::shared_host::{
 };
 use crate::Io;
 use crate::harness::pool::{
-    LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass,
-    SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted,
-    TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, in_process_launch,
-    terminate_verified,
+    CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached, RuntimeAdapter,
+    RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome, ToolCallEvent,
+    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
+    in_process_launch, terminate_verified,
 };
+use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, CommandSample, SampleSession, UsageSample};
 use crate::process::{Liveness, ProcessHost, ProcfsHost};
 
@@ -51,7 +52,18 @@ pub struct CodexConfig {
     pub env: BTreeMap<String, String>,
     pub startup_timeout: Duration,
     pub request_timeout: Duration,
+    /// Oldest app-server version verified to implement `turn/steer`; `None` keeps steering unsupported.
+    pub steer_since: Option<Version>,
+    /// Notification bytes queued per session before the socket reader stops reading.
+    pub ingress_bytes: usize,
+    /// Bytes a session may queue past `ingress_bytes` while a request awaits its reply; beyond it the connection is dropped.
+    pub ingress_spill_bytes: usize,
+    /// How long a closed control socket may wait for its host process to be seen exiting.
+    pub exit_grace: Duration,
 }
+
+/// An app-server `major.minor.patch`, taken from the `userAgent` its `initialize` answers with.
+pub type Version = (u64, u64, u64);
 
 impl Default for CodexConfig {
     fn default() -> Self {
@@ -65,8 +77,40 @@ impl Default for CodexConfig {
             env: BTreeMap::new(),
             startup_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(30),
+            steer_since: Some((0, 177, 3)),
+            ingress_bytes: 4 * 1024 * 1024,
+            ingress_spill_bytes: 32 * 1024 * 1024,
+            exit_grace: Duration::from_secs(2),
         }
     }
+}
+
+impl CodexConfig {
+    fn ingress(&self) -> Ingress {
+        Ingress {
+            soft: self.ingress_bytes,
+            spill: self.ingress_spill_bytes.max(self.ingress_bytes),
+        }
+    }
+}
+
+/// The version in a `name/1.2.3 (...)` user agent; absent components count as 0.
+fn agent_version(user_agent: &str) -> Option<Version> {
+    let version = user_agent.split_whitespace().find_map(|token| {
+        token
+            .split_once('/')
+            .map(|(_, version)| version)
+            .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+    })?;
+    let numeric = version
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
+    let parts = numeric
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let part = |index: usize| parts.get(index).copied().unwrap_or(0);
+    Some((part(0), part(1), part(2)))
 }
 
 fn socket_uri(path: &Path) -> String {
@@ -180,8 +224,10 @@ mod ws {
     }
 
     /// The next complete message, reassembling fragments and skipping pongs.
+    /// No frame, and no message reassembled from fragments, may exceed `max_message` bytes.
     pub(super) async fn read_message<R: AsyncBufRead + Unpin>(
         reader: &mut R,
+        max_message: u64,
     ) -> std::io::Result<Message> {
         let mut assembled: Option<Vec<u8>> = None;
         loop {
@@ -195,8 +241,12 @@ mod ws {
                 127 => reader.read_u64().await?,
                 len => u64::from(len),
             };
-            if len > MAX_FRAME_BYTES {
-                return Err(invalid(format!("frame of {len} bytes")));
+            let held = assembled.as_ref().map_or(0, |buffer| buffer.len() as u64);
+            if len.saturating_add(held) > max_message {
+                return Err(invalid(format!(
+                    "message of {} bytes exceeds the {max_message} byte bound",
+                    len.saturating_add(held)
+                )));
             }
             let mut mask = [0u8; 4];
             if masked {
@@ -234,8 +284,8 @@ mod ws {
 enum RpcError {
     /// The request never left this daemon, so the host provably did not act on it.
     NotSent(String),
-    /// The host answered with a JSON-RPC error `code`.
-    Rejected(i64, String),
+    /// The host answered with a JSON-RPC error `code`, `message` and structured `data`.
+    Rejected(i64, String, Option<Value>),
     /// The request was sent but its answer was lost; the host may have acted on it.
     Lost(String),
 }
@@ -248,15 +298,16 @@ fn invalid_request(code: i64) -> bool {
 impl RpcError {
     fn into_pool(self, method: &str) -> PoolError {
         match self {
-            Self::Rejected(code, detail) if method == "thread/resume" => {
+            Self::Rejected(code, detail, _) if method == "thread/resume" => {
                 PoolError::ResumeUnsupported(format!("codex thread/resume ({code}): {detail}"))
             }
-            Self::Rejected(code, detail)
-                if matches!(method, "turn/start" | "turn/interrupt") && invalid_request(code) =>
+            Self::Rejected(code, detail, _)
+                if matches!(method, "turn/start" | "turn/interrupt" | "turn/steer")
+                    && invalid_request(code) =>
             {
                 PoolError::TurnRejected(format!("codex {method} ({code}): {detail}"))
             }
-            Self::Rejected(code, detail) => {
+            Self::Rejected(code, detail, _) => {
                 PoolError::Launch(format!("codex {method}: rejected ({code}): {detail}"))
             }
             Self::NotSent(detail) => {
@@ -271,17 +322,110 @@ impl RpcError {
 
 /// What a connection routes to the session that owns a thread, in arrival order.
 enum Inbound {
-    Event(Value),
+    /// A notification and the bytes it occupied on the wire.
+    Event(Value, usize),
     /// The daemon accepted `turn_id` for `attempt`; its earlier events were held until now.
     Claim(String, TurnAttempt),
-    Closed(String),
+    /// The stream ended; `remote` when the host closed it, not this daemon.
+    Closed { reason: String, remote: bool },
+}
+
+#[derive(Default)]
+struct InboxState {
+    queue: VecDeque<(Inbound, usize)>,
+    /// Bytes of queued events; control messages are not counted.
+    bytes: usize,
+    closed: bool,
+}
+
+/// A session's ordered ingress: events are bounded by bytes, control messages never wait.
+struct Inbox {
+    state: Mutex<InboxState>,
+    ready: Notify,
+    /// Wakes the socket reader when room frees up.
+    space: Arc<Notify>,
+}
+
+impl Inbox {
+    fn new(space: Arc<Notify>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(InboxState::default()),
+            ready: Notify::new(),
+            space,
+        })
+    }
+
+    /// Queues a control message; `false` once closed.
+    fn control(&self, message: Inbound) -> bool {
+        let mut state = self.state.lock();
+        if state.closed {
+            return false;
+        }
+        state.queue.push_back((message, 0));
+        drop(state);
+        self.ready.notify_one();
+        true
+    }
+
+    /// Queues an event of `size` bytes unless that would pass `limit`; hands it back when full.
+    fn offer(&self, event: Inbound, size: usize, limit: usize) -> Result<(), Inbound> {
+        let mut state = self.state.lock();
+        if state.closed {
+            return Ok(());
+        }
+        if state.bytes > 0 && state.bytes + size > limit {
+            return Err(event);
+        }
+        state.bytes += size;
+        state.queue.push_back((event, size));
+        drop(state);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn try_recv(&self) -> Option<Inbound> {
+        let mut state = self.state.lock();
+        let (message, size) = state.queue.pop_front()?;
+        state.bytes -= size;
+        drop(state);
+        if size > 0 {
+            self.space.notify_waiters();
+        }
+        Some(message)
+    }
+
+    async fn recv(&self) -> Option<Inbound> {
+        loop {
+            let ready = self.ready.notified();
+            if let Some(message) = self.try_recv() {
+                return Some(message);
+            }
+            if self.state.lock().closed {
+                return None;
+            }
+            ready.await;
+        }
+    }
+
+    fn close(&self) {
+        self.state.lock().closed = true;
+        self.ready.notify_one();
+        self.space.notify_waiters();
+    }
 }
 
 #[derive(Default)]
 struct ConnState {
     closed: Option<String>,
     pending: HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>,
-    routes: HashMap<String, mpsc::UnboundedSender<Inbound>>,
+    routes: HashMap<String, Arc<Inbox>>,
+}
+
+/// How much notification traffic a connection holds back before it stops reading its socket.
+#[derive(Debug, Clone, Copy)]
+struct Ingress {
+    soft: usize,
+    spill: usize,
 }
 
 /// One initialized JSON-RPC connection to a host; requests multiplex by id, notifications route by `threadId`.
@@ -291,10 +435,16 @@ struct Conn {
     next_id: AtomicU64,
     timeout: Duration,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    version: Mutex<Option<Version>>,
+    ingress: Ingress,
+    /// Set once the connection is closed: both socket halves stop and are dropped, so the host sees the end.
+    halt: tokio::sync::watch::Sender<bool>,
+    /// Signalled when queued events drain or a request starts waiting, so a blocked reader re-evaluates.
+    space: Arc<Notify>,
 }
 
 impl Conn {
-    async fn open(socket: &Path, timeout: Duration) -> Result<Arc<Self>, String> {
+    async fn open(socket: &Path, timeout: Duration, ingress: Ingress) -> Result<Arc<Self>, String> {
         let stream = UnixStream::connect(socket)
             .await
             .map_err(|error| format!("connect {}: {error}", socket.display()))?;
@@ -309,19 +459,35 @@ impl Conn {
             next_id: AtomicU64::new(1),
             timeout,
             tasks: Mutex::new(Vec::new()),
+            version: Mutex::new(None),
+            ingress,
+            halt: tokio::sync::watch::channel(false).0,
+            space: Arc::new(Notify::new()),
         });
-        let write = tokio::spawn(write_loop(writer, frames));
-        let read = tokio::spawn(read_loop(Arc::downgrade(&conn), reader));
+        let write = tokio::spawn(write_loop(writer, frames, conn.halt.subscribe()));
+        let max_message = (ingress.spill as u64).clamp(1, MAX_FRAME_BYTES);
+        let read = tokio::spawn(read_loop(
+            Arc::downgrade(&conn),
+            reader,
+            conn.halt.subscribe(),
+            max_message,
+        ));
         conn.tasks.lock().extend([write, read]);
         let client_info = json!({
             "clientInfo": { "name": "akort", "version": env!("CARGO_PKG_VERSION") },
             "capabilities": { "experimentalApi": false },
         });
-        conn.request("initialize", client_info)
+        let initialized = conn
+            .request("initialize", client_info)
             .await
             .map_err(|error| format!("initialize: {error:?}"))?;
+        *conn.version.lock() = str_at(&initialized, "/userAgent").and_then(agent_version);
         conn.notify("initialized", Value::Null);
         Ok(conn)
+    }
+
+    fn version(&self) -> Option<Version> {
+        *self.version.lock()
     }
 
     fn is_open(&self) -> bool {
@@ -351,6 +517,7 @@ impl Conn {
             }
             state.pending.insert(id, answer);
         }
+        self.space.notify_waiters();
         if !self.send(&json!({ "id": id, "method": method, "params": params })) {
             self.state.lock().pending.remove(&id);
             return Err(RpcError::NotSent("connection writer stopped".into()));
@@ -366,7 +533,7 @@ impl Conn {
     }
 
     /// Routes `thread_id`'s notifications to `route`; refuses on a closed connection.
-    fn route(&self, thread_id: &str, route: mpsc::UnboundedSender<Inbound>) -> bool {
+    fn route(&self, thread_id: &str, route: Arc<Inbox>) -> bool {
         let mut state = self.state.lock();
         if state.closed.is_some() {
             return false;
@@ -375,11 +542,11 @@ impl Conn {
         true
     }
 
-    fn unroute(&self, thread_id: &str) -> Option<mpsc::UnboundedSender<Inbound>> {
+    fn unroute(&self, thread_id: &str) -> Option<Arc<Inbox>> {
         self.state.lock().routes.remove(thread_id)
     }
 
-    fn dispatch(&self, text: &str) {
+    async fn dispatch(&self, text: &str) {
         let Ok(message) = serde_json::from_str::<Value>(text) else {
             tracing::debug!(%text, "unparsed codex message");
             return;
@@ -403,6 +570,7 @@ impl Conn {
                     Some(error) => Err(RpcError::Rejected(
                         error.get("code").and_then(Value::as_i64).unwrap_or(0),
                         str_at(error, "/message").unwrap_or("error").to_owned(),
+                        error.get("data").cloned(),
                     )),
                     None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                 };
@@ -414,10 +582,41 @@ impl Conn {
                 };
                 let route = self.state.lock().routes.get(thread_id).cloned();
                 if let Some(route) = route {
-                    let _ = route.send(Inbound::Event(message));
+                    self.enqueue(&route, Inbound::Event(message, text.len()), text.len())
+                        .await;
                 }
             }
             (None, None) => {}
+        }
+    }
+
+    /// Queues one notification without ever starving replies: past the soft bound the reader waits for the
+    /// session to drain, but while a request is pending it keeps reading (up to the spill bound) so the
+    /// reply behind the burst can arrive. Past the spill bound the connection is dropped, never the event.
+    async fn enqueue(&self, route: &Inbox, event: Inbound, size: usize) {
+        let mut event = event;
+        loop {
+            let space = self.space.notified();
+            let (spill, closed) = {
+                let state = self.state.lock();
+                (!state.pending.is_empty(), state.closed.is_some())
+            };
+            if closed {
+                return;
+            }
+            let limit = match spill {
+                true => self.ingress.spill,
+                false => self.ingress.soft,
+            };
+            match route.offer(event, size, limit) {
+                Ok(()) => return,
+                Err(_) if spill => {
+                    self.close("codex event ingress exceeded its bound");
+                    return;
+                }
+                Err(held) => event = held,
+            }
+            space.await;
         }
     }
 
@@ -434,12 +633,17 @@ impl Conn {
                 std::mem::take(&mut state.routes),
             )
         };
+        self.halt.send_replace(true);
         for (_, answer) in pending {
             let _ = answer.send(Err(RpcError::Lost(reason.to_owned())));
         }
         for (_, route) in routes {
-            let _ = route.send(Inbound::Closed(reason.to_owned()));
+            route.control(Inbound::Closed {
+                reason: reason.to_owned(),
+                remote: true,
+            });
         }
+        self.space.notify_waiters();
     }
 }
 
@@ -452,23 +656,54 @@ impl Drop for Conn {
     }
 }
 
-async fn write_loop(mut writer: OwnedWriteHalf, mut frames: mpsc::UnboundedReceiver<Vec<u8>>) {
-    while let Some(frame) = frames.recv().await {
-        if writer.write_all(&frame).await.is_err() {
+async fn halted(halt: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = halt.wait_for(|halted| *halted).await;
+}
+
+async fn write_loop(
+    mut writer: OwnedWriteHalf,
+    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut halt: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        let frame = tokio::select! {
+            biased;
+            _ = halted(&mut halt) => break,
+            frame = frames.recv() => match frame {
+                Some(frame) => frame,
+                None => break,
+            },
+        };
+        // A write blocked on a peer that stopped reading must end with the connection too.
+        let written = tokio::select! {
+            biased;
+            _ = halted(&mut halt) => break,
+            written = writer.write_all(&frame) => written,
+        };
+        if written.is_err() {
             break;
         }
     }
     let _ = writer.shutdown().await;
 }
 
-async fn read_loop(conn: Weak<Conn>, mut reader: BufReader<OwnedReadHalf>) {
+async fn read_loop(
+    conn: Weak<Conn>,
+    mut reader: BufReader<OwnedReadHalf>,
+    mut halt: tokio::sync::watch::Receiver<bool>,
+    max_message: u64,
+) {
     let reason = loop {
-        let message = ws::read_message(&mut reader).await;
+        let message = tokio::select! {
+            biased;
+            _ = halted(&mut halt) => return,
+            message = ws::read_message(&mut reader, max_message) => message,
+        };
         let Some(conn) = conn.upgrade() else {
             return;
         };
         match message {
-            Ok(ws::Message::Text(text)) => conn.dispatch(&text),
+            Ok(ws::Message::Text(text)) => conn.dispatch(&text).await,
             Ok(ws::Message::Ping(payload)) => {
                 let _ = conn.outbound.send(ws::client_frame(ws::OP_PONG, &payload));
             }
@@ -643,7 +878,9 @@ impl CodexLauncher {
         let deadline = Instant::now() + self.config.startup_timeout;
         let mut delay = Duration::from_millis(10);
         loop {
-            let last = match Conn::open(socket, self.config.request_timeout).await {
+            let last = match Conn::open(socket, self.config.request_timeout, self.config.ingress())
+                .await
+            {
                 Ok(conn) => return Ok(conn),
                 Err(error) => error,
             };
@@ -780,7 +1017,7 @@ impl HostLauncher for CodexLauncher {
                 .parent()
                 .ok_or_else(|| PoolError::Launch(format!("codex: no instance dir in {uri}")))?
                 .to_path_buf();
-            let conn = Conn::open(&socket, self.config.request_timeout)
+            let conn = Conn::open(&socket, self.config.request_timeout, self.config.ingress())
                 .await
                 .map_err(|error| PoolError::Launch(format!("codex: {error}")))?;
             Ok(CodexHost { dir, conn })
@@ -897,8 +1134,70 @@ struct Core {
     model: Mutex<String>,
     /// The thread's cumulative `total.totalTokens` last counted; a snapshot that does not advance it repeats a call already counted.
     counted_total: Mutex<u64>,
+    /// What proves the host process gone when the control socket closes.
+    host: Option<HostProof>,
+    /// Bytes of events for unclaimed turns held back; older ones are dropped past it.
+    orphan_bytes_max: usize,
     thread_id: String,
     book: Mutex<Book>,
+}
+
+struct HostProof {
+    host: Arc<dyn ProcessHost>,
+    pid: u32,
+    start_identity: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    grace: Duration,
+}
+
+impl HostProof {
+    /// Whether the host process was seen exiting. Identity evidence (exited or pid reused) counts everywhere; on Linux a still-alive host is also watched through its pidfd for the grace period.
+    async fn exited(&self) -> bool {
+        match self.host.inspect(self.pid, &self.start_identity) {
+            Liveness::Exited | Liveness::Reused => true,
+            Liveness::Alive => self.watch_exit().await,
+            Liveness::Unknown => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn watch_exit(&self) -> bool {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        use tokio::io::Interest;
+        use tokio::io::unix::AsyncFd;
+
+        let Some(pid) = i32::try_from(self.pid).ok().and_then(Pid::from_raw) else {
+            return false;
+        };
+        let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
+            Ok(pidfd) => pidfd,
+            Err(Errno::SRCH) => return true,
+            Err(_) => return false,
+        };
+        // The pidfd must name the recorded process, not a pid reused before it was opened.
+        match self.host.inspect(self.pid, &self.start_identity) {
+            Liveness::Alive => {}
+            Liveness::Exited | Liveness::Reused => return true,
+            Liveness::Unknown => return false,
+        }
+        // The pidfd is owned outright here, which is what the replacement `unsafe` constructor asks callers to promise.
+        #[allow(deprecated)]
+        let watch = AsyncFd::with_interest(pidfd, Interest::READABLE);
+        let Ok(watch) = watch else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(self.grace, watch.readable()).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// Without pidfds an alive host is never assumed gone; its turns stay open for reattach.
+    #[cfg(not(target_os = "linux"))]
+    async fn watch_exit(&self) -> bool {
+        false
+    }
 }
 
 /// One codex thread bound to an akort session, keyed in [`CodexAppServer`] by its `session_bind_token`.
@@ -907,13 +1206,13 @@ struct Session {
     account_key: String,
     binding: SessionBinding,
     instance: Arc<HostInstance<CodexHost>>,
-    events: mpsc::UnboundedSender<Inbound>,
+    events: Arc<Inbox>,
     observer: Option<Arc<dyn TurnObserver>>,
     /// Created by this daemon, so it cannot hold a turn this daemon did not deliver.
     fresh: bool,
     /// Serialises `turn/start` per session so a retried intent is never sent twice.
     delivery: tokio::sync::Mutex<()>,
-    pump: JoinHandle<()>,
+    pump: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Session {
@@ -926,14 +1225,17 @@ pub struct CodexAppServer {
     supervisor: SharedHostSupervisor<CodexLauncher>,
     observer: Option<Arc<dyn TurnObserver>>,
     sessions: Mutex<BTreeMap<String, Arc<Session>>>,
+    steer_since: Option<Version>,
 }
 
 impl CodexAppServer {
     pub fn new(host: Arc<dyn ProcessHost>, config: CodexConfig) -> Self {
+        let steer_since = config.steer_since;
         Self {
             supervisor: SharedHostSupervisor::new(CodexLauncher { config, host }),
             observer: None,
             sessions: Mutex::new(BTreeMap::new()),
+            steer_since,
         }
     }
 
@@ -1034,12 +1336,30 @@ impl CodexAppServer {
             }
             Err(error) => tracing::warn!(%error, "codex binding record unreadable"),
         }
-        let session = self.attach(key, binding, instance, thread_id, resume.is_none())?;
+        let counted = self.counted_before(key, &thread_id).await;
+        let session = self.attach(key, binding, instance, thread_id, resume.is_none(), counted)?;
         let model = str_at(&opened, "/model").map(str::to_owned);
         if let Some(model) = model.or_else(|| spec.model.clone()) {
             *session.core.model.lock() = model;
         }
         Ok(session.launch())
+    }
+
+    /// The thread total already counted: the committed watermark, or a live session's own count when its settle has not committed yet.
+    async fn counted_before(&self, key: &SessionKey, thread_id: &str) -> u64 {
+        let committed = match &self.observer {
+            Some(observer) => observer.thread_watermark(&key.account_key, thread_id).await,
+            None => 0,
+        };
+        let live = self
+            .sessions
+            .lock()
+            .values()
+            .filter(|session| session.core.thread_id == thread_id)
+            .map(|session| *session.core.counted_total.lock())
+            .max()
+            .unwrap_or(0);
+        committed.max(live)
     }
 
     fn attach(
@@ -1049,20 +1369,32 @@ impl CodexAppServer {
         instance: Arc<HostInstance<CodexHost>>,
         thread_id: String,
         fresh: bool,
+        counted: u64,
     ) -> Result<Arc<Session>, PoolError> {
-        let (events, inbound) = mpsc::unbounded_channel();
+        let events = Inbox::new(instance.handle.conn.space.clone());
         if !instance.handle.conn.route(&thread_id, events.clone()) {
             return Err(PoolError::Launch("codex host connection closed".into()));
         }
+        let launcher = self.supervisor.launcher();
+        let host = CodexLauncher::record_of(&instance.handle.dir)
+            .ok()
+            .map(|record| HostProof {
+                host: launcher.host.clone(),
+                pid: record.pid,
+                start_identity: record.start_identity,
+                grace: launcher.config.exit_grace,
+            });
         let core = Arc::new(Core {
             agent_id: key.agent_id.clone(),
             identity: key.sample_session(binding.session_gen),
             model: Mutex::new(String::new()),
-            counted_total: Mutex::new(0),
+            counted_total: Mutex::new(counted),
+            host,
+            orphan_bytes_max: launcher.config.ingress().spill,
             thread_id,
             book: Mutex::new(Book::default()),
         });
-        let pump = tokio::spawn(pump(core.clone(), inbound, self.observer.clone()));
+        let pump = tokio::spawn(pump(core.clone(), events.clone(), self.observer.clone()));
         let session = Arc::new(Session {
             core,
             account_key: key.account_key.clone(),
@@ -1072,14 +1404,14 @@ impl CodexAppServer {
             observer: self.observer.clone(),
             fresh,
             delivery: tokio::sync::Mutex::new(()),
-            pump,
+            pump: Mutex::new(Some(pump)),
         });
         let replaced = self
             .sessions
             .lock()
             .insert(binding.session_bind_token.clone(), session.clone());
-        if let Some(replaced) = replaced {
-            replaced.pump.abort();
+        if let Some(pump) = replaced.and_then(|replaced| replaced.pump.lock().take()) {
+            pump.abort();
         }
         Ok(session)
     }
@@ -1088,7 +1420,10 @@ impl CodexAppServer {
     fn detach(&self, session: &Session, reason: &str) {
         let conn = &session.instance.handle.conn;
         if conn.unroute(&session.core.thread_id).is_some() {
-            let _ = session.events.send(Inbound::Closed(reason.to_owned()));
+            session.events.control(Inbound::Closed {
+                reason: reason.to_owned(),
+                remote: false,
+            });
         }
     }
 
@@ -1116,6 +1451,7 @@ impl CodexAppServer {
         }
         let target = self.supervisor.reattach(&key.account_key, binding).await?;
         let conn = target.instance.handle.conn.clone();
+        let counted = self.counted_before(key, &target.external_session_id).await;
         let session = self
             .attach(
                 key,
@@ -1123,6 +1459,7 @@ impl CodexAppServer {
                 target.instance,
                 target.external_session_id.clone(),
                 false,
+                counted,
             )
             .map_err(|_| ReattachRefused::Mismatch)?;
         // A new connection only sees a loaded thread's events once it resumes (subscribes to) it.
@@ -1221,6 +1558,10 @@ impl RuntimeAdapter for CodexAppServer {
                 return Ok(TerminateOutcome::NotRunning);
             };
             self.detach(&session, "codex session terminated");
+            let pump = session.pump.lock().take();
+            if let Some(pump) = pump {
+                let _ = pump.await;
+            }
             let conn = &session.instance.handle.conn;
             let unsubscribe = json!({ "threadId": session.core.thread_id });
             if let Err(error) = conn.request("thread/unsubscribe", unsubscribe).await {
@@ -1314,6 +1655,232 @@ impl RuntimeAdapter for CodexAppServer {
             }
         })
     }
+
+    /// Injects `text` into the attempt's running codex turn with `turn/steer`, on a host at or above the pinned version.
+    fn steer_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        text: &'a str,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let session = self.session(launch)?;
+            let conn = &session.instance.handle.conn;
+            if !matches!((self.steer_since, conn.version()), (Some(pin), Some(host)) if host >= pin)
+            {
+                return Err(PoolError::Unsupported("steer_turn"));
+            }
+            let turn_id = {
+                let _delivery = session.delivery.lock().await;
+                let book = session.core.book.lock();
+                match book.delivered.get(&attempt.intent_key) {
+                    Some(delivered) if delivered.attempt == *attempt && !delivered.settled => {
+                        delivered.turn_id.clone()
+                    }
+                    _ => {
+                        return Err(PoolError::TurnRejected(
+                            "codex: the attempt is not a running turn".into(),
+                        ));
+                    }
+                }
+            };
+            let steer = json!({
+                "threadId": session.core.thread_id,
+                "expectedTurnId": turn_id,
+                "input": [{ "type": "text", "text": text }],
+            });
+            let answered = conn
+                .request("turn/steer", steer)
+                .await
+                .map_err(|error| error.into_pool("turn/steer"))?;
+            match str_at(&answered, "/turnId") == Some(turn_id.as_str()) {
+                true => Ok(()),
+                false => Err(PoolError::Launch(
+                    "codex: turn/steer answered for another turn".into(),
+                )),
+            }
+        })
+    }
+
+    fn turn_identity<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+    ) -> Io<'a, Option<String>> {
+        Box::pin(async move {
+            let session = self.session(launch).ok()?;
+            let book = session.core.book.lock();
+            book.delivered
+                .get(&attempt.intent_key)
+                .filter(|delivered| delivered.attempt == *attempt)
+                .map(|delivered| delivered.turn_id.clone())
+        })
+    }
+
+    /// Adopts the persisted `provider_turn_id` into a reattached session: a turn still running settles through the pump, one that already ended is reported now.
+    fn resume_tracking<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: Option<&'a str>,
+    ) -> Io<'a, Result<(), PoolError>> {
+        Box::pin(async move {
+            let session = self.session(launch)?;
+            let Some(turn_id) = provider_turn_id else {
+                return Err(PoolError::Unsupported(
+                    "resume_tracking without a provider turn id",
+                ));
+            };
+            let _delivery = session.delivery.lock().await;
+            if let Some(delivered) = session.core.book.lock().delivered.get(&attempt.intent_key) {
+                return match delivered.attempt == *attempt && delivered.turn_id == turn_id {
+                    true => Ok(()),
+                    false => Err(PoolError::BindingMismatch(format!(
+                        "codex: {} already tracks another turn",
+                        attempt.intent_key
+                    ))),
+                };
+            }
+            let conn = &session.instance.handle.conn;
+            let turn = find_turn(conn, &session.core.thread_id, turn_id)
+                .await
+                .map_err(|error| error.into_pool("thread/turns/list"))?
+                .ok_or_else(|| {
+                    PoolError::Launch(format!("codex: the thread has no turn {turn_id}"))
+                })?;
+            let Some(status) = turn_status(&turn) else {
+                return Err(PoolError::Launch(format!(
+                    "codex: turn {turn_id} has no known status"
+                )));
+            };
+            let ended = status != TurnStatus::InProgress;
+            {
+                let mut book = session.core.book.lock();
+                if let Some(reason) = &book.closed {
+                    return Err(PoolError::Launch(format!(
+                        "codex: session closed: {reason}"
+                    )));
+                }
+                book.delivered.insert(
+                    attempt.intent_key.clone(),
+                    Delivered {
+                        attempt: attempt.clone(),
+                        accepted: TurnAccepted {
+                            runtime_ack_id: ack_id(&session.core.thread_id, turn_id),
+                        },
+                        turn_id: turn_id.to_owned(),
+                        cancel_requested: false,
+                        settled: ended,
+                    },
+                );
+                if !ended
+                    && !session
+                        .events
+                        .control(Inbound::Claim(turn_id.to_owned(), attempt.clone()))
+                {
+                    book.delivered.remove(&attempt.intent_key);
+                    return Err(PoolError::Launch("codex session closed".into()));
+                }
+            }
+            if let Some(outcome) = turn_outcome(&turn, false)
+                && let Some(observer) = &session.observer
+            {
+                let agent_id = &session.core.agent_id;
+                if let Some(signal) = turn_signal(&turn) {
+                    observer.on_provider_error(agent_id, attempt, signal).await;
+                }
+                observer.on_turn_settled(agent_id, attempt, outcome).await;
+            }
+            Ok(())
+        })
+    }
+
+    /// Interrupts `provider_turn_id` only after the thread proves it is running; an unproven turn is never reported as cancelled.
+    fn cancel_provider_turn<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+        attempt: &'a TurnAttempt,
+        provider_turn_id: &'a str,
+    ) -> Io<'a, CancelOutcome> {
+        Box::pin(async move {
+            let Ok(session) = self.session(launch) else {
+                return CancelOutcome::Unknown;
+            };
+            {
+                let _delivery = session.delivery.lock().await;
+                let mut book = session.core.book.lock();
+                if let Some(delivered) = book.delivered.get_mut(&attempt.intent_key) {
+                    if delivered.attempt != *attempt || delivered.turn_id != provider_turn_id {
+                        return CancelOutcome::Unknown;
+                    }
+                    if delivered.settled {
+                        return CancelOutcome::AlreadyTerminal;
+                    }
+                    delivered.cancel_requested = true;
+                }
+            }
+            let conn = &session.instance.handle.conn;
+            let thread_id = &session.core.thread_id;
+            let running = |turn: Result<Option<Value>, RpcError>| match turn {
+                Ok(Some(turn)) => turn_status(&turn).map(|status| status == TurnStatus::InProgress),
+                _ => None,
+            };
+            match running(find_turn(conn, thread_id, provider_turn_id).await) {
+                Some(true) => {}
+                Some(false) => return CancelOutcome::AlreadyTerminal,
+                None => return CancelOutcome::Unknown,
+            }
+            let interrupt = json!({ "threadId": thread_id, "turnId": provider_turn_id });
+            match conn.request("turn/interrupt", interrupt).await {
+                Ok(_) => CancelOutcome::Cancelled,
+                Err(_) => match running(find_turn(conn, thread_id, provider_turn_id).await) {
+                    Some(false) => CancelOutcome::AlreadyTerminal,
+                    _ => CancelOutcome::Unknown,
+                },
+            }
+        })
+    }
+}
+
+const TURN_LIST_PAGE: u32 = 25;
+const TURN_LIST_PAGES: usize = 8;
+
+fn ack_id(thread_id: &str, turn_id: &str) -> String {
+    format!("codex:{thread_id}:{turn_id}")
+}
+
+/// `turn_id` as the thread lists it, newest first, within the bounded recent history.
+async fn find_turn(conn: &Conn, thread_id: &str, turn_id: &str) -> Result<Option<Value>, RpcError> {
+    let mut cursor = Value::Null;
+    for _ in 0..TURN_LIST_PAGES {
+        let page = conn
+            .request(
+                "thread/turns/list",
+                json!({
+                    "threadId": thread_id,
+                    "itemsView": "notLoaded",
+                    "limit": TURN_LIST_PAGE,
+                    "cursor": cursor,
+                }),
+            )
+            .await?;
+        let found = page
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|turns| {
+                turns
+                    .iter()
+                    .find(|turn| str_at(turn, "/id") == Some(turn_id))
+            });
+        if let Some(turn) = found {
+            return Ok(Some(turn.clone()));
+        }
+        match str_at(&page, "/nextCursor") {
+            Some(next) => cursor = json!(next),
+            None => return Ok(None),
+        }
+    }
+    Ok(None)
 }
 
 fn turn_input(turn: &TurnRequest) -> Value {
@@ -1366,7 +1933,17 @@ async fn deliver(session: Arc<Session>, turn: TurnRequest) -> Result<TurnAccepte
                 .insert(intent_key.clone());
             return Err(RpcError::Lost(detail).into_pool("turn/start"));
         }
-        Err(error) => return Err(error.into_pool("turn/start")),
+        Err(error) => {
+            if let (RpcError::Rejected(_, message, data), Some(observer)) =
+                (&error, &session.observer)
+                && let Some(signal) = rejection_signal(message, data.as_ref())
+            {
+                observer
+                    .on_provider_error(&session.core.agent_id, &turn.attempt, signal)
+                    .await;
+            }
+            return Err(error.into_pool("turn/start"));
+        }
     };
     let Some(turn_id) = turn_id else {
         session
@@ -1380,11 +1957,10 @@ async fn deliver(session: Arc<Session>, turn: TurnRequest) -> Result<TurnAccepte
         ));
     };
     let accepted = TurnAccepted {
-        runtime_ack_id: format!("codex:{}:{turn_id}", session.core.thread_id),
+        runtime_ack_id: ack_id(&session.core.thread_id, &turn_id),
     };
-    let closed = {
+    {
         let mut book = session.core.book.lock();
-        let settled = book.closed.is_some();
         book.delivered.insert(
             intent_key.clone(),
             Delivered {
@@ -1392,31 +1968,13 @@ async fn deliver(session: Arc<Session>, turn: TurnRequest) -> Result<TurnAccepte
                 accepted: accepted.clone(),
                 turn_id: turn_id.clone(),
                 cancel_requested: false,
-                settled,
+                settled: false,
             },
         );
-        match book.closed.clone() {
-            Some(reason) => Some(reason),
-            None => {
-                let claim = Inbound::Claim(turn_id, turn.attempt.clone());
-                session
-                    .events
-                    .send(claim)
-                    .err()
-                    .map(|_| "codex session closed".to_owned())
-            }
-        }
-    };
-    if let Some(reason) = closed
-        && let Some(observer) = &session.observer
-    {
-        observer
-            .on_turn_settled(
-                &session.core.agent_id,
-                &turn.attempt,
-                TurnOutcome::Failed(reason),
-            )
-            .await;
+        // A session that closed meanwhile cannot claim the turn; it stays open until its outcome is proven.
+        session
+            .events
+            .control(Inbound::Claim(turn_id, turn.attempt.clone()));
     }
     Ok(accepted)
 }
@@ -1459,26 +2017,24 @@ impl LiveTurn {
 }
 
 /// Applies a session's inbound events in order, reporting each to the observer under its claimed attempt.
-async fn pump(
-    core: Arc<Core>,
-    mut inbound: mpsc::UnboundedReceiver<Inbound>,
-    observer: Option<Arc<dyn TurnObserver>>,
-) {
+async fn pump(core: Arc<Core>, inbound: Arc<Inbox>, observer: Option<Arc<dyn TurnObserver>>) {
     let observer = observer.as_deref();
     let mut turns: HashMap<String, LiveTurn> = HashMap::new();
-    let mut orphans: VecDeque<(String, Value)> = VecDeque::new();
+    let mut orphans: VecDeque<(String, Value, usize)> = VecDeque::new();
+    let mut orphan_bytes = 0usize;
     while let Some(message) = inbound.recv().await {
         match message {
             Inbound::Claim(turn_id, attempt) => {
                 turns.insert(turn_id.clone(), LiveTurn::new(attempt));
                 let (held, kept): (VecDeque<_>, VecDeque<_>) =
-                    orphans.drain(..).partition(|(id, _)| *id == turn_id);
+                    orphans.drain(..).partition(|(id, ..)| *id == turn_id);
                 orphans = kept;
-                for (_, event) in held {
+                orphan_bytes = orphans.iter().map(|(.., size)| size).sum();
+                for (_, event, _) in held {
                     apply(&core, &mut turns, &turn_id, &event, observer).await;
                 }
             }
-            Inbound::Event(event) => {
+            Inbound::Event(event, size) => {
                 let Some(turn_id) = str_at(&event, "/params/turnId")
                     .or_else(|| str_at(&event, "/params/turn/id"))
                     .map(str::to_owned)
@@ -1488,19 +2044,35 @@ async fn pump(
                 if turns.contains_key(&turn_id) {
                     apply(&core, &mut turns, &turn_id, &event, observer).await;
                 } else {
-                    if orphans.len() >= ORPHAN_EVENTS_KEPT {
-                        orphans.pop_front();
+                    orphan_bytes += size;
+                    orphans.push_back((turn_id, event, size));
+                    while orphans.len() > ORPHAN_EVENTS_KEPT || orphan_bytes > core.orphan_bytes_max
+                    {
+                        let Some((.., dropped)) = orphans.pop_front() else {
+                            break;
+                        };
+                        orphan_bytes -= dropped;
                     }
-                    orphans.push_back((turn_id, event));
                 }
             }
-            Inbound::Closed(reason) => {
+            Inbound::Closed { reason, remote } => {
                 core.book.lock().closed = Some(reason.clone());
                 inbound.close();
-                while let Ok(late) = inbound.try_recv() {
+                while let Some(late) = inbound.try_recv() {
                     if let Inbound::Claim(turn_id, attempt) = late {
                         turns.insert(turn_id, LiveTurn::new(attempt));
                     }
+                }
+                // A closed stream says nothing about the turn: only a host seen exiting ends it.
+                let host_gone = match (&core.host, remote && !turns.is_empty()) {
+                    (Some(proof), true) => proof.exited().await,
+                    _ => false,
+                };
+                if !host_gone {
+                    if !turns.is_empty() {
+                        tracing::warn!(%reason, open = turns.len(), "codex stream closed with the host still running; turns stay open for reattach");
+                    }
+                    return;
                 }
                 for (turn_id, live) in turns.drain() {
                     let outcome = match settle(&core, &turn_id) {
@@ -1517,6 +2089,14 @@ async fn pump(
             }
         }
     }
+}
+
+fn cancel_requested(core: &Core, turn_id: &str) -> bool {
+    core.book
+        .lock()
+        .delivered
+        .values()
+        .any(|delivered| delivered.turn_id == turn_id && delivered.cancel_requested)
 }
 
 /// Marks `turn_id` settled before it is reported; returns whether a cancel was requested for it.
@@ -1538,6 +2118,160 @@ fn settled(core: &Core, intent_key: &str) -> bool {
         .delivered
         .get(intent_key)
         .is_some_and(|delivered| delivered.settled)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnStatus {
+    InProgress,
+    Completed,
+    Interrupted,
+    Failed,
+}
+
+/// The turn's status when codex named one this adapter knows; anything else proves nothing.
+fn turn_status(turn: &Value) -> Option<TurnStatus> {
+    match str_at(turn, "/status")? {
+        "inProgress" => Some(TurnStatus::InProgress),
+        "completed" => Some(TurnStatus::Completed),
+        "interrupted" => Some(TurnStatus::Interrupted),
+        "failed" => Some(TurnStatus::Failed),
+        _ => None,
+    }
+}
+
+/// The terminal outcome the turn proves, or `None` while it runs or its status is unknown.
+fn turn_outcome(turn: &Value, cancelled: bool) -> Option<TurnOutcome> {
+    match turn_status(turn)? {
+        TurnStatus::InProgress => None,
+        TurnStatus::Interrupted => Some(TurnOutcome::Cancelled),
+        TurnStatus::Failed => Some(TurnOutcome::Failed(
+            str_at(turn, "/error/message")
+                .unwrap_or("codex turn failed")
+                .to_owned(),
+        )),
+        TurnStatus::Completed if cancelled => Some(TurnOutcome::Cancelled),
+        TurnStatus::Completed => Some(TurnOutcome::Completed),
+    }
+}
+
+/// The classified provider evidence of a failed turn, if codex attributed the failure to the provider.
+fn turn_signal(turn: &Value) -> Option<ProviderSignal> {
+    match turn_status(turn) {
+        Some(TurnStatus::Failed) => provider_signal(turn.get("error")?, chrono::Utc::now()),
+        _ => None,
+    }
+}
+
+/// The provider evidence in a JSON-RPC error's structured `data`, if the host attached any.
+fn rejection_signal(message: &str, data: Option<&Value>) -> Option<ProviderSignal> {
+    let info = data?
+        .get("codexErrorInfo")
+        .or_else(|| data?.get("codex_error_info"))?;
+    provider_signal(
+        &json!({ "message": message, "codexErrorInfo": info }),
+        chrono::Utc::now(),
+    )
+}
+
+fn provider_signal(error: &Value, now: chrono::DateTime<chrono::Utc>) -> Option<ProviderSignal> {
+    let (kind, status) = match error.get("codexErrorInfo")? {
+        Value::String(kind) => (kind.as_str(), None),
+        Value::Object(info) => {
+            let (kind, detail) = info.iter().next()?;
+            let status = detail
+                .get("httpStatusCode")
+                .and_then(Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok());
+            (kind.as_str(), status)
+        }
+        _ => return None,
+    };
+    let wait = retry_hint(str_at(error, "/message").unwrap_or_default());
+    let mut signal = ProviderSignal {
+        reason_code: format!("codex:{kind}"),
+        ..ProviderSignal::default()
+    };
+    match kind {
+        "usageLimitExceeded"
+        | "sessionBudgetExceeded"
+        | "apiKeySpendLimitExceeded"
+        | "projectSpendLimitExceeded"
+        | "organizationSpendLimitExceeded" => {
+            signal.http_status = Some(429);
+            signal.retry_after_ms = wait;
+            signal.resets_at = wait.and_then(|ms| {
+                now.checked_add_signed(chrono::Duration::milliseconds(i64::try_from(ms).ok()?))
+            });
+            signal.quota_window = Some(match wait {
+                Some(ms) if ms <= FIVE_HOURS_MS => QuotaWindowKind::FiveHour,
+                _ => QuotaWindowKind::Weekly,
+            });
+        }
+        "rateLimitExceeded" => {
+            signal.http_status = Some(429);
+            signal.retry_after_ms = wait;
+            signal.quota_window = Some(QuotaWindowKind::Burst);
+        }
+        "serverOverloaded" => signal.http_status = Some(529),
+        "internalServerError" => signal.http_status = Some(500),
+        "unauthorized" => {
+            signal.http_status = Some(401);
+            signal.credential_rejected = true;
+        }
+        "modelNotFound" => signal.unknown_model = true,
+        "httpConnectionFailed"
+        | "responseStreamConnectionFailed"
+        | "responseStreamDisconnected"
+        | "responseTooManyFailedAttempts" => {
+            signal.http_status = status;
+            signal.network_failure = status.is_none();
+        }
+        _ => return None,
+    }
+    Some(signal)
+}
+
+const FIVE_HOURS_MS: u64 = 5 * 3_600_000;
+
+/// The wait codex's message names after "in", such as "in 2 days 3 hours 5 minutes" or "in 20s", in milliseconds.
+fn retry_hint(message: &str) -> Option<u64> {
+    let lower = message.to_ascii_lowercase();
+    let mut words = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .skip_while(|word| *word != "in")
+        .skip(1)
+        .peekable();
+    let mut total: Option<u64> = None;
+    while let Some(word) = words.next() {
+        let digits = word
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(word.len());
+        let Ok(count) = word[..digits].parse::<u64>() else {
+            continue;
+        };
+        let attached = digits < word.len();
+        let unit = match attached {
+            true => &word[digits..],
+            false => words.peek().copied().unwrap_or_default(),
+        };
+        let unit_ms: u64 = match unit {
+            "d" | "day" | "days" => 86_400_000,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600_000,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60_000,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000,
+            _ => continue,
+        };
+        if !attached {
+            words.next();
+        }
+        total = Some(
+            total
+                .unwrap_or(0)
+                .saturating_add(count.saturating_mul(unit_ms)),
+        );
+    }
+    total
 }
 
 fn changed_lines(diff: &str) -> u64 {
@@ -1638,10 +2372,18 @@ async fn apply(
             }
         }
         "turn/completed" => {
+            let turn = params.get("turn").unwrap_or(&Value::Null);
+            let Some(outcome) = turn_outcome(turn, cancel_requested(core, turn_id)) else {
+                tracing::warn!(
+                    turn_id,
+                    "codex ended a turn without a known terminal status; it stays open"
+                );
+                return;
+            };
             let Some(live) = turns.remove(turn_id) else {
                 return;
             };
-            let cancelled = settle(core, turn_id);
+            settle(core, turn_id);
             let Some(observer) = observer else {
                 return;
             };
@@ -1657,18 +2399,25 @@ async fn apply(
                         ..live.calls.clone()
                     }),
                 };
-                observer.on_usage(agent_id, sample).await;
+                let counted = *core.counted_total.lock();
+                observer
+                    .on_thread_watermark(
+                        agent_id,
+                        &live.attempt,
+                        &core.identity.account_key,
+                        &core.thread_id,
+                        counted,
+                    )
+                    .await;
+                observer
+                    .on_attempt_usage(agent_id, &live.attempt, sample)
+                    .await;
             }
-            let outcome = match str_at(params, "/turn/status") {
-                Some("interrupted") => TurnOutcome::Cancelled,
-                Some("failed") => TurnOutcome::Failed(
-                    str_at(params, "/turn/error/message")
-                        .unwrap_or("codex turn failed")
-                        .to_owned(),
-                ),
-                _ if cancelled => TurnOutcome::Cancelled,
-                _ => TurnOutcome::Completed,
-            };
+            if let Some(signal) = turn_signal(turn) {
+                observer
+                    .on_provider_error(agent_id, &live.attempt, signal)
+                    .await;
+            }
             observer
                 .on_turn_settled(agent_id, &live.attempt, outcome)
                 .await;
@@ -1684,7 +2433,7 @@ mod tests {
     async fn decode(bytes: Vec<u8>) -> Vec<String> {
         let mut reader = BufReader::new(std::io::Cursor::new(bytes));
         let mut texts = Vec::new();
-        while let Ok(message) = ws::read_message(&mut reader).await {
+        while let Ok(message) = ws::read_message(&mut reader, MAX_FRAME_BYTES).await {
             match message {
                 ws::Message::Text(text) => texts.push(text),
                 ws::Message::Ping(payload) => texts.push(format!("ping:{}", payload.len())),
@@ -1711,6 +2460,411 @@ mod tests {
         let mut expected: Vec<String> = lengths.iter().map(|len| "x".repeat(*len)).collect();
         expected.extend(["ping:2".into(), "fragmented".into(), "close".into()]);
         assert_eq!(decode(stream).await, expected);
+    }
+
+    struct FixedHost(Liveness);
+
+    impl ProcessHost for FixedHost {
+        fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+            self.0
+        }
+    }
+
+    #[derive(Default)]
+    struct Settles(Mutex<Vec<TurnOutcome>>, Mutex<Vec<String>>);
+
+    impl TurnObserver for Settles {
+        fn on_usage<'a>(&'a self, _: &'a str, _: UsageSample) -> Io<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_file_edit<'a>(&'a self, _: &'a str, _: &'a str, _: u64) -> Io<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_command<'a>(&'a self, _: &'a str, _: CommandSample) -> Io<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn on_text<'a>(&'a self, _: &'a str, _: &'a TurnAttempt, delta: &'a str) -> Io<'a, ()> {
+            Box::pin(async move { self.1.lock().push(delta.to_owned()) })
+        }
+
+        fn on_turn_settled<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a TurnAttempt,
+            outcome: TurnOutcome,
+        ) -> Io<'a, ()> {
+            Box::pin(async move { self.0.lock().push(outcome) })
+        }
+    }
+
+    /// Runs a pump over one claimed turn and a closure, returning what it reported.
+    async fn settles_after_close(liveness: Liveness, remote: bool) -> Vec<TurnOutcome> {
+        let key = SessionKey {
+            agent_id: "agent".into(),
+            harness_key: "codex".into(),
+            provider_key: "openai".into(),
+            account_key: "acct".into(),
+        };
+        let core = Arc::new(Core {
+            agent_id: key.agent_id.clone(),
+            identity: key.sample_session(1),
+            model: Mutex::new(String::new()),
+            counted_total: Mutex::new(0),
+            orphan_bytes_max: 1024,
+            host: Some(HostProof {
+                host: Arc::new(FixedHost(liveness)),
+                pid: std::process::id(),
+                start_identity: "test".into(),
+                grace: Duration::from_millis(50),
+            }),
+            thread_id: "thread".into(),
+            book: Mutex::new(Book::default()),
+        });
+        let inbox = Inbox::new(Arc::new(Notify::new()));
+        let attempt = TurnAttempt {
+            intent_key: "intent".into(),
+            turn_id: "turn".into(),
+            turn_generation: 1,
+        };
+        inbox.control(Inbound::Claim("t1".into(), attempt));
+        inbox.control(Inbound::Closed {
+            reason: "closed".into(),
+            remote,
+        });
+        let settles = Arc::new(Settles::default());
+        pump(core, inbox, Some(settles.clone())).await;
+        settles.0.lock().clone()
+    }
+
+    #[tokio::test]
+    async fn a_closed_stream_ends_turns_only_when_the_host_is_seen_gone() {
+        assert_eq!(
+            settles_after_close(Liveness::Exited, true).await,
+            [TurnOutcome::Failed("closed".into())]
+        );
+        assert_eq!(
+            settles_after_close(Liveness::Reused, true).await,
+            [TurnOutcome::Failed("closed".into())]
+        );
+        for liveness in [Liveness::Alive, Liveness::Unknown] {
+            assert!(
+                settles_after_close(liveness, true).await.is_empty(),
+                "{liveness:?}: a live or unproven host may still run the turn"
+            );
+        }
+        assert!(
+            settles_after_close(Liveness::Exited, false)
+                .await
+                .is_empty(),
+            "a local unsubscribe never ends a turn"
+        );
+    }
+
+    fn server_frame(payload: &str) -> Vec<u8> {
+        let bytes = payload.as_bytes();
+        let mut frame = vec![0x81];
+        match bytes.len() {
+            len @ 0..=125 => frame.push(len as u8),
+            len @ 126..=0xFFFF => {
+                frame.push(126);
+                frame.extend_from_slice(&(len as u16).to_be_bytes());
+            }
+            len => {
+                frame.push(127);
+                frame.extend_from_slice(&(len as u64).to_be_bytes());
+            }
+        }
+        frame.extend_from_slice(bytes);
+        frame
+    }
+
+    /// Accepts one client, upgrades it and answers `initialize`; returns once `initialized` arrived.
+    async fn accept_ws(
+        listener: &tokio::net::UnixListener,
+    ) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" {
+                break;
+            }
+        }
+        write
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\n\r\n")
+            .await
+            .unwrap();
+        let ws::Message::Text(init) = ws::read_message(&mut reader, MAX_FRAME_BYTES)
+            .await
+            .unwrap()
+        else {
+            panic!("initialize expected");
+        };
+        let id = serde_json::from_str::<Value>(&init).unwrap()["id"].clone();
+        let answer = json!({ "id": id, "result": { "userAgent": "x/1.0.0" } });
+        write
+            .write_all(&server_frame(&answer.to_string()))
+            .await
+            .unwrap();
+        ws::read_message(&mut reader, MAX_FRAME_BYTES)
+            .await
+            .unwrap();
+        (reader, write)
+    }
+
+    fn scratch_socket(label: &str) -> PathBuf {
+        PathBuf::from(format!(
+            "/tmp/akx-{label}-{}.sock",
+            &uuid::Uuid::now_v7().simple().to_string()[20..]
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_halt_ends_a_write_blocked_on_a_peer_that_stopped_reading() {
+        let path = scratch_socket("halt-write");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let (started, started_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel::<()>();
+        let peer = tokio::spawn(async move {
+            let (mut reader, _write) = accept_ws(&listener).await;
+            // The first byte of the big frame proves the client's write is under way; then the peer stops reading.
+            reader.read_u8().await.unwrap();
+            let _ = started.send(());
+            let _ = release_rx.await;
+            let mut sink = [0u8; 64 * 1024];
+            loop {
+                match reader.read(&mut sink).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let ingress = Ingress {
+            soft: 8 * 1024,
+            spill: 32 * 1024,
+        };
+        let conn = Conn::open(&path, Duration::from_secs(5), ingress)
+            .await
+            .unwrap();
+        conn.send(&json!({ "blob": "x".repeat(16 * 1024 * 1024) }));
+        started_rx.await.unwrap();
+
+        conn.close("codex event ingress exceeded its bound");
+        let writer = conn.tasks.lock().remove(0);
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("the blocked write ended with the connection")
+            .unwrap();
+        let _ = release.send(());
+        tokio::time::timeout(Duration::from_secs(10), peer)
+            .await
+            .expect("the peer saw the connection close")
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn fragments_count_against_the_message_bound() {
+        let fragments = |total_fin: bool| {
+            let mut stream = Vec::new();
+            let mut first = ws::client_frame(ws::OP_TEXT, &[b'a'; 10]);
+            first[0] &= 0x7F;
+            stream.extend(first);
+            let mut middle = ws::client_frame(ws::OP_CONTINUATION, &[b'b'; 10]);
+            middle[0] &= 0x7F;
+            stream.extend(middle);
+            let mut last = ws::client_frame(ws::OP_CONTINUATION, &[b'c'; 10]);
+            if !total_fin {
+                last[0] &= 0x7F;
+            }
+            stream.extend(last);
+            stream
+        };
+        let read = |limit: u64| async move {
+            let mut reader = BufReader::new(std::io::Cursor::new(fragments(true)));
+            ws::read_message(&mut reader, limit).await
+        };
+        assert!(matches!(read(30).await, Ok(ws::Message::Text(text)) if text.len() == 30));
+        assert!(
+            read(29).await.is_err(),
+            "30 reassembled bytes pass a 29 byte bound"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_sees_the_connection_end_once_the_spill_bound_is_passed() {
+        let path = scratch_socket("spill");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut reader, mut write) = accept_ws(&listener).await;
+            let delta = json!({ "method": "item/agentMessage/delta", "params": {
+                "threadId": "t", "turnId": "t1", "delta": "x".repeat(4096) } });
+            for _ in 0..256 {
+                if write
+                    .write_all(&server_frame(&delta.to_string()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            let mut buf = [0u8; 256];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        });
+        let ingress = Ingress {
+            soft: 8 * 1024,
+            spill: 32 * 1024,
+        };
+        let conn = Conn::open(&path, Duration::from_secs(5), ingress)
+            .await
+            .unwrap();
+        let inbox = Inbox::new(conn.space.clone());
+        assert!(conn.route("t", inbox));
+        let pending = conn.request("noop", json!({})).await;
+        assert!(matches!(pending, Err(RpcError::Lost(_))), "{pending:?}");
+        assert!(!conn.is_open());
+        tokio::time::timeout(Duration::from_secs(10), peer)
+            .await
+            .expect("the peer saw both socket halves close")
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn unclaimed_turn_events_are_held_only_up_to_their_byte_bound() {
+        let core = Arc::new(Core {
+            agent_id: "agent".into(),
+            identity: SessionKey {
+                agent_id: "agent".into(),
+                harness_key: "codex".into(),
+                provider_key: "openai".into(),
+                account_key: "acct".into(),
+            }
+            .sample_session(1),
+            model: Mutex::new(String::new()),
+            counted_total: Mutex::new(0),
+            orphan_bytes_max: 1024,
+            host: None,
+            thread_id: "thread".into(),
+            book: Mutex::new(Book::default()),
+        });
+        let inbox = Inbox::new(Arc::new(Notify::new()));
+        let delta = |text: &str| {
+            json!({ "method": "item/agentMessage/delta",
+                "params": { "threadId": "t", "turnId": "t1", "delta": text } })
+        };
+        for index in 0..5 {
+            inbox.control(Inbound::Event(delta(&index.to_string()), 500));
+        }
+        let attempt = TurnAttempt {
+            intent_key: "intent".into(),
+            turn_id: "turn".into(),
+            turn_generation: 1,
+        };
+        inbox.control(Inbound::Claim("t1".into(), attempt));
+        inbox.control(Inbound::Closed {
+            reason: "done".into(),
+            remote: false,
+        });
+        let seen = Arc::new(Settles::default());
+        pump(core, inbox, Some(seen.clone())).await;
+        assert_eq!(
+            *seen.1.lock(),
+            ["3", "4"],
+            "only the newest 1024 bytes were kept"
+        );
+    }
+
+    #[test]
+    fn agent_versions_parse_from_the_user_agent() {
+        assert_eq!(
+            agent_version("codex_cli_rs/0.177.3 (Arch Linux; x86_64) tty"),
+            Some((0, 177, 3))
+        );
+        assert_eq!(agent_version("mock-codex/0"), Some((0, 0, 0)));
+        assert_eq!(agent_version("x/1.2.3-alpha.1"), Some((1, 2, 3)));
+        assert_eq!(agent_version("Codex Desktop"), None);
+        assert!((0, 177, 3) < (0, 178, 0) && (0, 177, 3) < (1, 0, 0));
+    }
+
+    #[test]
+    fn retry_hints_read_the_wait_after_in() {
+        let hour = 3_600_000;
+        assert_eq!(
+            retry_hint("Try again in 2 days 3 hours 5 minutes."),
+            Some(48 * hour + 3 * hour + 5 * 60_000)
+        );
+        assert_eq!(retry_hint("Please try again in 20s."), Some(20_000));
+        assert_eq!(retry_hint("try again in 1h 5m"), Some(hour + 300_000));
+        assert_eq!(retry_hint("Try again at 5:00 PM."), None);
+        assert_eq!(retry_hint("You've hit your usage limit."), None);
+    }
+
+    #[test]
+    fn provider_errors_classify_through_the_shared_classifier() {
+        use akort_proto::v1::ErrorClass;
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let signal = |info: Value, message: &str| {
+            provider_signal(&json!({ "message": message, "codexErrorInfo": info }), now)
+        };
+        let classed = |signal: Option<ProviderSignal>| signal.map(|s| crate::harness::classify(&s));
+
+        let weekly = signal(
+            json!("usageLimitExceeded"),
+            "You've hit your usage limit. Try again in 2 days 3 hours.",
+        )
+        .unwrap();
+        assert_eq!(weekly.retry_after_ms, Some(51 * 3_600_000));
+        assert_eq!(weekly.resets_at, Some(now + chrono::Duration::hours(51)));
+        assert_eq!(
+            crate::harness::classify(&weekly),
+            ErrorClass::MacroQuotaExhausted
+        );
+        let rate = signal(json!("rateLimitExceeded"), "Retry in 20s").unwrap();
+        assert_eq!(rate.retry_after_ms, Some(20_000));
+        assert_eq!(crate::harness::classify(&rate), ErrorClass::MicroRateLimit);
+        assert_eq!(
+            classed(signal(json!("unauthorized"), "bad key")),
+            Some(ErrorClass::FatalConfig)
+        );
+        assert_eq!(
+            classed(signal(json!("serverOverloaded"), "busy")),
+            Some(ErrorClass::ProviderOutage)
+        );
+        assert_eq!(
+            classed(signal(
+                json!({ "httpConnectionFailed": { "httpStatusCode": null } }),
+                "no route"
+            )),
+            Some(ErrorClass::TransientNetwork)
+        );
+        assert_eq!(
+            classed(signal(
+                json!({ "responseStreamDisconnected": { "httpStatusCode": 503 } }),
+                "stream cut"
+            )),
+            Some(ErrorClass::ProviderOutage)
+        );
+        for not_the_provider in [
+            "badRequest",
+            "contextWindowExceeded",
+            "sandboxError",
+            "other",
+        ] {
+            assert_eq!(signal(json!(not_the_provider), "x"), None);
+        }
+        let completed = json!({ "status": "completed" });
+        assert_eq!(turn_signal(&completed), None);
     }
 
     #[test]

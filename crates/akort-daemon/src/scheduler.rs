@@ -983,7 +983,7 @@ pub(crate) fn complete_pending_disconnect(
     Ok(())
 }
 
-fn turn_reconciled(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+pub(crate) fn turn_reconciled(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
     if tx
         .get::<v1::Agent>(agent_id)
         .is_some_and(|agent| agent.overlay.is_some())

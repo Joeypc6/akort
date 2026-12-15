@@ -260,8 +260,18 @@ pub enum HoldReason {
         #[serde(default)]
         resets_at: Option<i64>,
     },
-    /// The attempt's settle failed in isolation; only an Owner `ResumeAgent` clears it.
-    SettleFailed { attempt: ActiveAttempt },
+    /// The DB refused the attempt's settle; it is never settled, and only an Owner `ResumeAgent` clears it.
+    SettleFailed {
+        attempt: ActiveAttempt,
+        /// The attempt's usage, never written to `usage_calls`; the Owner resume replays it.
+        #[serde(default)]
+        usage: Vec<crate::mcp::advisories::UsageSample>,
+        /// The transcript tail that was never written.
+        #[serde(default)]
+        truncated_bytes: u64,
+        #[serde(default)]
+        truncated_rows: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +478,9 @@ pub struct AccountMeta {
     /// Bumped whenever a hold is recorded for the account; a probe result carrying an older epoch is stale.
     #[serde(default)]
     pub probe_epoch: u64,
+    /// Native codex thread id to the cumulative token total already counted for it; one u64 per thread per account, pruned when sessions retire (L4b follow-up).
+    #[serde(default)]
+    pub codex_thread_totals: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -751,7 +764,15 @@ mod tests {
                 retry_after_until_ms: Some(10),
                 resets_at: Some(20),
             },
-            HoldReason::SettleFailed { attempt },
+            HoldReason::SettleFailed {
+                attempt: attempt.clone(),
+                usage: vec![crate::mcp::advisories::UsageSample {
+                    context_tokens: 3,
+                    ..Default::default()
+                }],
+                truncated_bytes: 9,
+                truncated_rows: 2,
+            },
         ] {
             let hold = AgentHold {
                 reason,
@@ -761,5 +782,20 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&hold).unwrap()).unwrap();
             assert_eq!(back, hold);
         }
+        let old = format!(
+            r#"{{"reason":{{"SettleFailed":{{"attempt":{}}}}},"since_ms":5}}"#,
+            serde_json::to_string(&attempt).unwrap()
+        );
+        let decoded: AgentHold =
+            serde_json::from_str(&old).expect("pre-evidence settle-failed hold");
+        assert_eq!(
+            decoded.reason,
+            HoldReason::SettleFailed {
+                attempt,
+                usage: Vec::new(),
+                truncated_bytes: 0,
+                truncated_rows: 0,
+            }
+        );
     }
 }

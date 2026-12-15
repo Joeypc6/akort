@@ -1,126 +1,1038 @@
-//! Ends dispatched turns: a runtime's terminal event becomes `settle_turn` on the pin generation the claim was authorized at.
+//! The one bounded writer for turn output and settlement: one host tx per tick, each attempt in its own savepoint so a failure is only its own.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use parking_lot::Mutex;
+use tokio::sync::{Notify, oneshot};
 
 use super::ProviderSignal;
 use super::pool::{ToolCallEvent, TurnAttempt, TurnObserver, TurnOutcome};
+use super::transcript::{Cursor, Ordinals, Output, RowWrites, SEGMENT_BYTES, write_in_tx};
 use crate::Io;
 use crate::daemon::AkortDaemon;
+use crate::error::{DaemonError, Rejection};
 use crate::mcp::advisories::{CommandSample, UsageSample};
+use crate::state::{ActiveAttempt, AgentHold, AttemptKey, AttemptKind, AttemptPhase, HoldReason};
+use crate::storage::Tx;
 
-/// A delivered attempt awaiting its terminal event.
-struct Expected {
+/// One host tx per tick, committed or rolled back, recovery included.
+pub const TICK: Duration = Duration::from_millis(250);
+/// Budget one attempt may write per tick, in [`cost`] units: text bytes, and [`TOOL_COST`] per tool row.
+pub const TICK_BYTES: usize = 64 * 1024;
+/// Tool rows per attempt per tick.
+pub const TICK_TOOLS: usize = 16;
+/// A tool row's share of the tick budget, so it caps rows as well as bytes.
+pub const TOOL_COST: usize = TICK_BYTES / TICK_TOOLS;
+/// A healthy attempt settles within this many ticks of its terminal, plus one per unattributable whole-tx rollback, whatever its batchmates do.
+pub const DRAIN_TICKS: usize = 16;
+/// Producers of one attempt wait at this buffered cost; a tick that does not drain consumes more than `TICK_BYTES - TOOL_COST`.
+pub const ATTEMPT_CAP: usize = DRAIN_TICKS * (TICK_BYTES - TOOL_COST);
+/// Producers of every attempt wait at this buffered cost.
+pub const TOTAL_CAP: usize = 32 * 1024 * 1024;
+/// Consecutive own-savepoint failures that poison an attempt: its output is only counted from then on, and with its terminal that tick's tx writes the hold (≤ N+1 ticks after its last committed slice).
+pub const POISON_AFTER: u32 = 2;
+/// Failed hold savepoints after which an attempt is quarantined in memory and no longer retried.
+pub const HOLD_ATTEMPTS: u32 = 3;
+
+/// What one unit of output charges against the caps and the tick budget.
+pub fn cost(output: &Output) -> usize {
+    match output {
+        Output::Text(text) => text.len(),
+        Output::Tool { .. } => TOOL_COST,
+    }
+}
+
+/// What L7a's outage close receives instead of the normal settle when a provider signal was recorded for the attempt.
+pub struct OutageClose<'a> {
+    pub agent_id: &'a str,
+    pub attempt: &'a TurnAttempt,
+    pub pin_generation: u64,
+    pub signal: &'a ProviderSignal,
+}
+
+pub type OutageTerminal = Arc<dyn Fn(&mut Tx, &OutageClose) -> Result<(), Rejection> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Normal,
+    /// Its own savepoint failed [`POISON_AFTER`] ticks running; output is only counted, and once the terminal arrives each tick retries only its hold.
+    Poisoned,
+    /// Every hold write failed; only a compact record stays in memory, never retried.
+    Quarantined,
+}
+
+/// A delivered attempt: its buffered output, attempt-keyed usage and terminal event.
+struct Entry {
     agent_id: String,
     attempt: TurnAttempt,
     pin_generation: u64,
-    /// The outbox committed the dispatch, so the turn has started and may be settled.
+    /// The outbox committed the dispatch; output is persisted and the turn settled only from then on.
     started: bool,
-    /// A terminal event that arrived before the turn started; applied once it does.
-    held: Option<TurnOutcome>,
+    pending: VecDeque<Output>,
+    pending_cost: usize,
+    cursor: Cursor,
+    /// Every usage sample of the attempt; written with its settle so accounting and watermark commit together.
+    usage: Vec<UsageSample>,
+    watermark: Option<Watermark>,
+    signal: Option<ProviderSignal>,
+    /// The terminal event; held until `started` and until the output drains.
+    terminal: Option<TurnOutcome>,
+    tickets: Vec<oneshot::Sender<Settled>>,
+    /// Consecutive committed ticks in which the attempt's own savepoint failed.
+    strikes: u32,
+    phase: Phase,
+    hold_failures: u32,
+    /// Set once poisoned: what the dropped tail would have written.
+    truncated: Option<Tally>,
+}
+
+/// How a terminal event left the ledger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    Settled,
+    /// A fence proved the turn moved on (stale or ownership-uncertain); never retried, output kept.
+    Dropped,
+    OutageClosed,
+    /// Its own settle failed [`POISON_AFTER`] ticks running; the agent carries a durable `SettleFailed` hold.
+    Held,
+}
+
+/// Resolves when the attempt's terminal event leaves the ledger in a committed tick; `None` if it was forgotten.
+pub struct SettleTicket(oneshot::Receiver<Settled>);
+
+impl SettleTicket {
+    pub async fn wait(self) -> Option<Settled> {
+        self.0.await.ok()
+    }
+
+    /// The outcome if a committed tick already resolved it, without waiting.
+    pub fn try_settled(&mut self) -> Option<Settled> {
+        self.0.try_recv().ok()
+    }
+}
+
+/// What one tick did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TickReport {
+    /// Host txs the tick ran, committed or rolled back: at most one.
+    pub transactions: usize,
+    /// The tx rolled back whole without blame (commit or IO); every attempt replays next tick, unstruck.
+    pub failed: bool,
+    /// Attempts whose own savepoint, slice or hold, failed in this committed tick.
+    pub faults: Vec<String>,
+    pub writes: RowWrites,
+    /// Time spent inside the tick tx, savepoint flushes included, before the final flush and commit.
+    pub in_tx: Duration,
+    pub terminals: Vec<(String, Settled)>,
+}
+
+/// The next piece of an attempt's output and, once it drains, its terminal.
+struct Slice {
+    cursor: Cursor,
+    rows: Vec<Output>,
+    /// Whole front units consumed, then bytes of a partly consumed front text.
+    whole: usize,
+    partial: usize,
+    terminal: Option<Terminal>,
+}
+
+struct Terminal {
+    usage: Vec<UsageSample>,
+    watermark: Option<Watermark>,
+    signal: Option<ProviderSignal>,
+}
+
+/// What a `SettleFailed` hold records instead of the settle: the usage and the size of the unwritten tail.
+struct HoldPlan {
+    usage: Vec<UsageSample>,
+    truncated: Tally,
+}
+
+/// Bytes and rows output would have written, packed on UTF-8 boundaries exactly as the transcript writer packs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Tally {
+    bytes: u64,
+    rows: u32,
+    /// Room left in the open text segment.
+    room: usize,
+}
+
+impl Tally {
+    /// Continues the attempt's committed open segment, as its next slice would.
+    fn after(cursor: &Cursor) -> Self {
+        Self {
+            room: cursor
+                .open
+                .as_ref()
+                .map_or(0, |open| SEGMENT_BYTES.saturating_sub(open.len)),
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, output: &Output) {
+        match output {
+            Output::Text(text) => {
+                self.bytes += text.len() as u64;
+                let mut rest = text.as_str();
+                while !rest.is_empty() {
+                    let take = rest.floor_char_boundary(self.room);
+                    if take == 0 {
+                        self.rows += 1;
+                        self.room = SEGMENT_BYTES;
+                        continue;
+                    }
+                    self.room -= take;
+                    rest = &rest[take..];
+                }
+            }
+            Output::Tool { key, summary } => {
+                self.bytes += (key.len() + summary.len()) as u64;
+                self.rows += 1;
+                self.room = 0;
+            }
+        }
+    }
+}
+
+/// One attempt's work in a tick: its slice, then the hold if the slice fails and that poisons it; a poisoned attempt has no slice.
+struct Plan {
+    key: String,
+    agent_id: String,
+    attempt: TurnAttempt,
+    pin_generation: u64,
+    slice: Option<Slice>,
+    hold: Option<HoldPlan>,
+}
+
+enum Outcome {
+    Wrote {
+        cursor: Cursor,
+        writes: RowWrites,
+        settled: Option<Settled>,
+    },
+    Struck,
+    Hold(HoldOutcome),
+}
+
+enum HoldOutcome {
+    Resolved(Settled),
+    /// Same turn and pin, ownership not reconciled yet.
+    Deferred,
+    Failed,
+}
+
+struct Inner {
+    daemon: Arc<AkortDaemon>,
+    entries: Mutex<Ledger>,
+    space: Notify,
+    /// Serializes ticks.
+    tick: tokio::sync::Mutex<()>,
+    outage: Mutex<Option<OutageTerminal>>,
+}
+
+#[derive(Default)]
+struct Ledger {
+    entries: HashMap<String, Entry>,
+    total: usize,
+}
+
+impl Ledger {
+    fn remove(&mut self, key: &str) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        self.total -= entry.pending_cost;
+        Some(entry)
+    }
+
+    /// Resolves the terminal after its tx committed; a hold's unwritten tail and usage leave memory, recorded only in the hold.
+    fn finish(&mut self, key: &str, settled: Settled) {
+        if let Some(entry) = self.remove(key) {
+            for ticket in entry.tickets {
+                let _ = ticket.send(settled);
+            }
+        }
+    }
 }
 
 /// Attempts the runner delivered, keyed by `intent_key`; in memory, so turns in flight across a restart are not settled here.
 pub struct TurnLedger {
-    daemon: Arc<AkortDaemon>,
-    expected: Mutex<HashMap<String, Expected>>,
+    inner: Arc<Inner>,
+    flusher: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for TurnLedger {
+    fn drop(&mut self) {
+        if let Some(flusher) = &self.flusher {
+            flusher.abort();
+        }
+    }
 }
 
 impl TurnLedger {
+    /// A ledger flushed every [`TICK`] by its own task on the current runtime.
     pub fn new(daemon: Arc<AkortDaemon>) -> Self {
+        let mut ledger = Self::manual(daemon);
+        let weak = Arc::downgrade(&ledger.inner);
+        ledger.flusher = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => Some(runtime.spawn(flush_every_tick(weak)).abort_handle()),
+            Err(_) => {
+                tracing::error!("turn ledger created outside a runtime; nothing flushes it");
+                None
+            }
+        };
+        ledger
+    }
+
+    /// A ledger flushed only by [`Self::tick`].
+    pub fn manual(daemon: Arc<AkortDaemon>) -> Self {
         Self {
-            daemon,
-            expected: Mutex::new(HashMap::new()),
+            inner: Arc::new(Inner {
+                daemon,
+                entries: Mutex::new(Ledger::default()),
+                space: Notify::new(),
+                tick: tokio::sync::Mutex::new(()),
+                outage: Mutex::new(None),
+            }),
+            flusher: None,
         }
+    }
+
+    /// The outage close L7a installs; without it a recorded signal settles normally.
+    pub fn set_outage_terminal(&self, hook: OutageTerminal) {
+        *self.inner.outage.lock() = Some(hook);
     }
 
     /// Recorded before `deliver_turn`, with the pin generation the claim was authorized at.
     pub fn expect(&self, agent_id: &str, attempt: &TurnAttempt, pin_generation: u64) {
-        self.expected.lock().insert(
+        let mut ledger = self.inner.entries.lock();
+        ledger.remove(&attempt.intent_key);
+        ledger.entries.insert(
             attempt.intent_key.clone(),
-            Expected {
+            Entry {
                 agent_id: agent_id.to_owned(),
                 attempt: attempt.clone(),
                 pin_generation,
                 started: false,
-                held: None,
+                pending: VecDeque::new(),
+                pending_cost: 0,
+                cursor: Cursor::default(),
+                usage: Vec::new(),
+                watermark: None,
+                signal: None,
+                terminal: None,
+                tickets: Vec::new(),
+                strikes: 0,
+                phase: Phase::Normal,
+                hold_failures: 0,
+                truncated: None,
             },
         );
     }
 
-    /// The dispatch ended without the runtime owning the turn; any held terminal event is dropped.
+    /// The dispatch ended without the runtime owning the turn; its buffers and any held terminal event are dropped unwritten.
     pub fn forget(&self, intent_key: &str) {
-        self.expected.lock().remove(intent_key);
-    }
-
-    /// The outbox committed the dispatch; a terminal event already held is applied now.
-    pub async fn started(&self, intent_key: &str) {
-        let held = {
-            let mut expected = self.expected.lock();
-            let Some(entry) = expected.get_mut(intent_key) else {
-                return;
-            };
-            entry.started = true;
-            match entry.held.take() {
-                Some(outcome) => expected.remove(intent_key).map(|entry| (entry, outcome)),
-                None => None,
-            }
-        };
-        if let Some((entry, outcome)) = held {
-            self.apply(entry, outcome).await;
+        if self.inner.entries.lock().remove(intent_key).is_some() {
+            self.inner.space.notify_waiters();
         }
     }
 
-    async fn settled(&self, agent_id: &str, attempt: &TurnAttempt, outcome: TurnOutcome) {
-        let ready = {
-            let mut expected = self.expected.lock();
-            match expected.get_mut(&attempt.intent_key) {
-                Some(entry) if entry.agent_id == agent_id && entry.attempt == *attempt => {
-                    if entry.started {
-                        expected.remove(&attempt.intent_key)
-                    } else {
-                        entry.held = Some(outcome.clone());
-                        None
-                    }
-                }
-                _ => {
+    /// The outbox committed the dispatch; buffered output and a held terminal event flush from the next tick. Never waits.
+    pub async fn started(&self, intent_key: &str) {
+        if let Some(entry) = self.inner.entries.lock().entries.get_mut(intent_key) {
+            entry.started = true;
+        }
+    }
+
+    /// Resolves once the attempt's terminal event is applied by a committed tick; `None` for an attempt not in the ledger.
+    pub fn ticket(&self, intent_key: &str) -> Option<SettleTicket> {
+        let mut ledger = self.inner.entries.lock();
+        let entry = ledger.entries.get_mut(intent_key)?;
+        let (done, wait) = oneshot::channel();
+        entry.tickets.push(done);
+        Some(SettleTicket(wait))
+    }
+
+    /// Buffers `attempt`'s output, reserving its cost first; text is admitted in UTF-8-whole pieces as room frees. Never drops.
+    pub async fn push_output(&self, agent_id: &str, attempt: &TurnAttempt, output: Output) {
+        let mut rest = Some(output);
+        while let Some(output) = rest.take() {
+            let space = self.inner.space.notified();
+            tokio::pin!(space);
+            space.as_mut().enable();
+            {
+                let mut ledger = self.inner.entries.lock();
+                let total = ledger.total;
+                let Some(entry) = matching(&mut ledger, agent_id, attempt) else {
+                    tracing::debug!(
+                        agent_id,
+                        ?attempt,
+                        "output for an attempt this daemon did not deliver; ignored"
+                    );
+                    return;
+                };
+                if entry.terminal.is_some() {
                     tracing::warn!(
                         agent_id,
                         ?attempt,
-                        "terminal event for an attempt this daemon did not deliver; ignored"
+                        "output after the terminal event; ignored"
                     );
-                    None
+                    return;
                 }
+                if let Some(truncated) = entry.truncated.as_mut() {
+                    truncated.add(&output);
+                    return;
+                }
+                let room = (ATTEMPT_CAP - entry.pending_cost).min(TOTAL_CAP.saturating_sub(total));
+                let (admitted, left) = match output {
+                    Output::Text(mut text) => {
+                        let take = text.floor_char_boundary(room);
+                        let tail = text.split_off(take);
+                        (
+                            (take > 0).then_some(Output::Text(text)),
+                            (!tail.is_empty()).then_some(Output::Text(tail)),
+                        )
+                    }
+                    tool if room >= TOOL_COST => (Some(tool), None),
+                    tool => (None, Some(tool)),
+                };
+                if let Some(admitted) = admitted {
+                    let charged = cost(&admitted);
+                    entry.pending_cost += charged;
+                    match (entry.pending.back_mut(), admitted) {
+                        (Some(Output::Text(back)), Output::Text(delta)) => back.push_str(&delta),
+                        (_, admitted) => entry.pending.push_back(admitted),
+                    }
+                    ledger.total += charged;
+                }
+                rest = left;
             }
-        };
-        if let Some(entry) = ready {
-            self.apply(entry, outcome).await;
+            if rest.is_some() {
+                space.await;
+            }
         }
     }
 
-    /// Never retried: a stale or ownership-uncertain settle means the turn moved on without it.
-    async fn apply(&self, entry: Expected, outcome: TurnOutcome) {
-        if let TurnOutcome::Failed(reason) = &outcome {
-            tracing::warn!(agent_id = %entry.agent_id, attempt = ?entry.attempt, %reason, "turn failed in the runtime");
+    /// Keeps the attempt's own usage samples for the settle; a sample of any other attempt is dropped.
+    pub fn record_usage(&self, agent_id: &str, attempt: &TurnAttempt, sample: UsageSample) {
+        if let Some(entry) = matching(&mut self.inner.entries.lock(), agent_id, attempt) {
+            entry.usage.push(sample);
         }
-        if let Err(status) = self
+    }
+
+    /// Keeps the thread total counted through the attempt; it commits in the tick that settles the attempt.
+    pub fn record_watermark(&self, agent_id: &str, attempt: &TurnAttempt, watermark: Watermark) {
+        if let Some(entry) = matching(&mut self.inner.entries.lock(), agent_id, attempt) {
+            entry.watermark = Some(watermark);
+        }
+    }
+
+    /// The total committed for `thread_id` under `account_key`; in-flight attempts are not part of it.
+    pub fn committed_watermark(&self, account_key: &str, thread_id: &str) -> u64 {
+        self.inner.daemon.read(|state| {
+            state
+                .internal
+                .accounts
+                .get(account_key)
+                .and_then(|account| account.codex_thread_totals.get(thread_id))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    /// HealthBridge's slot: the signal routes this attempt's terminal through the outage close.
+    pub fn record_provider_signal(
+        &self,
+        agent_id: &str,
+        attempt: &TurnAttempt,
+        signal: ProviderSignal,
+    ) {
+        if let Some(entry) = matching(&mut self.inner.entries.lock(), agent_id, attempt) {
+            entry.signal = Some(signal);
+        }
+    }
+
+    /// Enqueues the terminal event and returns; a tick applies it once the attempt started and drained ([`Self::ticket`] awaits that).
+    pub fn settled(&self, agent_id: &str, attempt: &TurnAttempt, outcome: TurnOutcome) {
+        let mut ledger = self.inner.entries.lock();
+        let Some(entry) = matching(&mut ledger, agent_id, attempt) else {
+            tracing::warn!(
+                agent_id,
+                ?attempt,
+                "terminal event for an attempt this daemon did not deliver; ignored"
+            );
+            return;
+        };
+        if let TurnOutcome::Failed(reason) = &outcome {
+            tracing::warn!(agent_id, ?attempt, %reason, "turn failed in the runtime");
+        }
+        entry.terminal = Some(outcome);
+    }
+
+    /// One flush, one host tx: every ready attempt in its own savepoint.
+    pub async fn tick(&self) -> TickReport {
+        self.inner.tick().await
+    }
+
+    /// An attempt of `agent` whose hold could not be written; the agent stays Running in the DB and must not be claimed.
+    pub fn quarantined(&self, agent_id: &str) -> bool {
+        self.inner
+            .entries
+            .lock()
+            .entries
+            .values()
+            .any(|entry| entry.agent_id == agent_id && entry.phase == Phase::Quarantined)
+    }
+}
+
+async fn flush_every_tick(inner: Weak<Inner>) {
+    let mut ticker = tokio::time::interval(TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticker.tick().await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        inner.tick().await;
+    }
+}
+
+fn matching<'a>(
+    ledger: &'a mut Ledger,
+    agent_id: &str,
+    attempt: &TurnAttempt,
+) -> Option<&'a mut Entry> {
+    ledger
+        .entries
+        .get_mut(&attempt.intent_key)
+        .filter(|entry| entry.agent_id == agent_id && entry.attempt == *attempt)
+}
+
+/// The next slice of `entry`'s output within [`TICK_BYTES`]; text splits only on UTF-8 boundaries, tool rows never overrun.
+fn slice(entry: &Entry) -> Slice {
+    let mut slice = Slice {
+        cursor: entry.cursor.clone(),
+        rows: Vec::new(),
+        whole: 0,
+        partial: 0,
+        terminal: None,
+    };
+    let mut budget = TICK_BYTES;
+    let last = entry.pending.len().saturating_sub(1);
+    for (index, output) in entry.pending.iter().enumerate() {
+        match output {
+            // The back text may still grow by coalescing, so it is consumed by length, never as a whole unit.
+            Output::Text(text) if text.len() > budget || index == last => {
+                let take = text.floor_char_boundary(budget);
+                if take > 0 {
+                    slice.rows.push(Output::Text(text[..take].to_owned()));
+                    slice.partial = take;
+                }
+                break;
+            }
+            output if cost(output) > budget => break,
+            output => {
+                budget -= cost(output);
+                slice.rows.push(output.clone());
+                slice.whole += 1;
+            }
+        }
+    }
+    let drains = slice.whole == entry.pending.len()
+        || (slice.whole == last
+            && matches!(entry.pending.back(), Some(Output::Text(text)) if text.len() == slice.partial));
+    if drains {
+        slice.terminal = entry.terminal.as_ref().map(|_| Terminal {
+            usage: entry.usage.clone(),
+            watermark: entry.watermark.clone(),
+            signal: entry.signal.clone(),
+        });
+    }
+    slice
+}
+
+/// The hold that replaces the settle: every usage sample, and the whole unwritten tail counted, never written.
+fn hold_plan(entry: &Entry) -> HoldPlan {
+    let mut truncated = entry
+        .truncated
+        .unwrap_or_else(|| Tally::after(&entry.cursor));
+    for output in &entry.pending {
+        truncated.add(output);
+    }
+    HoldPlan {
+        usage: entry.usage.clone(),
+        truncated,
+    }
+}
+
+/// Stops buffering a poisoned attempt: its tail becomes counts, so producers never wait on it; returns the released charge.
+fn truncate(entry: &mut Entry) -> usize {
+    let truncated = entry
+        .truncated
+        .get_or_insert_with(|| Tally::after(&entry.cursor));
+    for output in entry.pending.drain(..) {
+        truncated.add(&output);
+    }
+    std::mem::take(&mut entry.pending_cost)
+}
+
+/// What `entry` does this tick, if anything; the hold is planned only when one more own failure poisons it.
+fn plan(key: &str, entry: &Entry) -> Option<Plan> {
+    let ready = entry.started && entry.terminal.is_some();
+    let (slice, hold) = match entry.phase {
+        Phase::Quarantined => return None,
+        _ if !entry.started => return None,
+        Phase::Poisoned if ready => (None, Some(hold_plan(entry))),
+        Phase::Poisoned => return None,
+        Phase::Normal if entry.pending.is_empty() && !ready => return None,
+        Phase::Normal => (
+            Some(slice(entry)),
+            (ready && entry.strikes + 1 >= POISON_AFTER).then(|| hold_plan(entry)),
+        ),
+    };
+    Some(Plan {
+        key: key.to_owned(),
+        agent_id: entry.agent_id.clone(),
+        attempt: entry.attempt.clone(),
+        pin_generation: entry.pin_generation,
+        slice,
+        hold,
+    })
+}
+
+/// A tx the savepoint machinery could not keep is rolled back whole and replayed, blaming no attempt.
+fn abandon(error: DaemonError) -> Rejection {
+    tracing::error!(%error, "transcript tick tx unusable; rolled back whole");
+    crate::error::issue(akort_proto::v1::IssueCode::Unsupported)
+}
+
+/// The attempt's slice and, once it drains, its usage, watermark, settle and rotation arming; all or nothing in its savepoint.
+fn write_slice(
+    tx: &mut Tx,
+    ordinals: &mut Ordinals,
+    plan: &Plan,
+    slice: &Slice,
+    outage: Option<&OutageTerminal>,
+) -> Result<Outcome, DaemonError> {
+    let (cursor, writes) = write_in_tx(
+        tx,
+        ordinals,
+        &plan.agent_id,
+        &plan.attempt,
+        slice.cursor.clone(),
+        &slice.rows,
+    )?;
+    let settled = match &slice.terminal {
+        Some(terminal) => {
+            account_in_tx(tx, &plan.agent_id, terminal)?;
+            Some(settle_in_tx(
+                tx,
+                &plan.agent_id,
+                &plan.attempt,
+                plan.pin_generation,
+                terminal,
+                outage,
+            )?)
+        }
+        None => None,
+    };
+    Ok(Outcome::Wrote {
+        cursor,
+        writes,
+        settled,
+    })
+}
+
+fn hold_savepoint(tx: &mut Tx, plan: &Plan, hold: &HoldPlan) -> Result<HoldOutcome, DaemonError> {
+    let held = tx.savepoint(|tx| {
+        hold_in_tx(tx, &plan.agent_id, &plan.attempt, plan.pin_generation, hold)
+            .map_err(DaemonError::from)
+    })?;
+    Ok(match held {
+        Ok(Some(settled)) => HoldOutcome::Resolved(settled),
+        Ok(None) => HoldOutcome::Deferred,
+        Err(fault) => {
+            tracing::warn!(key = %plan.key, %fault, "settle-failed hold refused; retried next tick");
+            HoldOutcome::Failed
+        }
+    })
+}
+
+/// Every plan in order, each in its own savepoint; only an unusable tx fails the whole tick.
+fn run_tick(
+    tx: &mut Tx,
+    plans: &[Plan],
+    outage: Option<&OutageTerminal>,
+) -> Result<Vec<Outcome>, Rejection> {
+    let writers = || {
+        plans
+            .iter()
+            .filter(|plan| plan.slice.as_ref().is_some_and(|s| !s.rows.is_empty()))
+            .map(|plan| plan.agent_id.as_str())
+    };
+    let mut ordinals = Ordinals::scan(tx, writers());
+    let mut outcomes = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let failed = match &plan.slice {
+            Some(slice) => {
+                match tx
+                    .savepoint(|tx| write_slice(tx, &mut ordinals, plan, slice, outage))
+                    .map_err(abandon)?
+                {
+                    Ok(wrote) => {
+                        outcomes.push(wrote);
+                        continue;
+                    }
+                    Err(fault) => {
+                        tracing::warn!(key = %plan.key, %fault, "attempt savepoint rolled back; struck");
+                        // The rolled-back rows may have advanced a thread's cached ordinal.
+                        ordinals = Ordinals::scan(tx, writers());
+                        true
+                    }
+                }
+            }
+            None => false,
+        };
+        outcomes.push(match &plan.hold {
+            Some(hold) => Outcome::Hold(hold_savepoint(tx, plan, hold).map_err(abandon)?),
+            None if failed => Outcome::Struck,
+            None => unreachable!("a plan without a slice always carries its hold"),
+        });
+    }
+    Ok(outcomes)
+}
+
+impl Inner {
+    async fn tick(&self) -> TickReport {
+        let _serial = self.tick.lock().await;
+        let plans: Vec<Plan> = {
+            let ledger = self.entries.lock();
+            ledger
+                .entries
+                .iter()
+                .filter_map(|(key, entry)| plan(key, entry))
+                .collect()
+        };
+        let mut report = TickReport::default();
+        if plans.is_empty() {
+            return report;
+        }
+        report.transactions = 1;
+        let ticked = std::time::Instant::now();
+        let outage = self.outage.lock().clone();
+        let committed = self
             .daemon
-            .settle_turn(
-                &entry.agent_id,
-                &entry.attempt.turn_id,
-                entry.attempt.turn_generation,
-                entry.pin_generation,
-            )
-            .await
-        {
-            tracing::warn!(agent_id = %entry.agent_id, attempt = ?entry.attempt, %status, "turn settle rejected");
+            .host(move |tx| {
+                let begun = std::time::Instant::now();
+                let outcomes = run_tick(tx, &plans, outage.as_ref())?;
+                Ok((plans, outcomes, begun.elapsed()))
+            })
+            .await;
+        let outcome = match committed {
+            Ok(Ok(done)) => Ok(done),
+            Ok(Err(rejection)) => Err(format!("{:?}", rejection.issue())),
+            Err(status) => Err(status.to_string()),
+        };
+        let (plans, outcomes, in_tx) = match outcome {
+            Ok(done) => done,
+            Err(reason) => {
+                tracing::warn!(%reason, "transcript tick rolled back whole; its buffers replay next tick, no attempt struck");
+                report.failed = true;
+                return report;
+            }
+        };
+        report.in_tx = in_tx;
+        tracing::debug!(?in_tx, total = ?ticked.elapsed(), "transcript tick committed");
+        let mut ledger = self.entries.lock();
+        for (plan, outcome) in plans.iter().zip(outcomes) {
+            let Some(entry) = ledger.entries.get_mut(&plan.key) else {
+                continue;
+            };
+            let mut released = 0;
+            let settled = match outcome {
+                Outcome::Wrote {
+                    cursor,
+                    writes,
+                    settled,
+                } => {
+                    let slice = plan.slice.as_ref().expect("a written plan has a slice");
+                    let drained = entry
+                        .pending
+                        .drain(..slice.whole)
+                        .map(|o| cost(&o))
+                        .sum::<usize>()
+                        + slice.partial;
+                    if slice.partial > 0
+                        && let Some(Output::Text(front)) = entry.pending.front_mut()
+                    {
+                        front.drain(..slice.partial);
+                        if front.is_empty() {
+                            entry.pending.pop_front();
+                        }
+                    }
+                    entry.pending_cost -= drained;
+                    entry.cursor = cursor;
+                    entry.strikes = 0;
+                    ledger.total -= drained;
+                    report.writes.segments += writes.segments;
+                    report.writes.tools += writes.tools;
+                    settled
+                }
+                Outcome::Struck => {
+                    entry.strikes += 1;
+                    report.faults.push(plan.key.clone());
+                    if entry.strikes >= POISON_AFTER {
+                        tracing::warn!(key = %plan.key, "output keeps failing; counting it instead of buffering until the terminal");
+                        entry.phase = Phase::Poisoned;
+                        released = truncate(entry);
+                    }
+                    None
+                }
+                Outcome::Hold(held) => {
+                    if plan.slice.is_some() || matches!(held, HoldOutcome::Failed) {
+                        report.faults.push(plan.key.clone());
+                    }
+                    entry.phase = Phase::Poisoned;
+                    released = truncate(entry);
+                    match held {
+                        HoldOutcome::Resolved(settled) => Some(settled),
+                        HoldOutcome::Deferred => None,
+                        HoldOutcome::Failed => {
+                            entry.hold_failures += 1;
+                            if entry.hold_failures >= HOLD_ATTEMPTS {
+                                tracing::error!(key = %plan.key, "settle-failed hold could not be written; quarantined, the turn stays open");
+                                entry.phase = Phase::Quarantined;
+                                entry.watermark = None;
+                                entry.signal = None;
+                            }
+                            None
+                        }
+                    }
+                }
+            };
+            ledger.total -= released;
+            if let Some(settled) = settled {
+                report.terminals.push((plan.key.clone(), settled));
+                ledger.finish(&plan.key, settled);
+            }
+        }
+        drop(ledger);
+        self.space.notify_waiters();
+        report
+    }
+}
+
+/// The cumulative total a runtime thread had counted when an attempt ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watermark {
+    pub account_key: String,
+    pub thread_id: String,
+    pub total: u64,
+}
+
+/// Writes the attempt's usage rows and raises its thread watermark in the settling tx, so neither commits without the other.
+fn account_in_tx(tx: &mut Tx, agent_id: &str, terminal: &Terminal) -> Result<(), Rejection> {
+    record_usage_in_tx(tx, agent_id, &terminal.usage)?;
+    if let Some(watermark) = &terminal.watermark {
+        advance_watermark_in_tx(tx, watermark);
+    }
+    Ok(())
+}
+
+/// Writes attempt-keyed usage rows, deduped by `event_id`; never touches the watermark.
+fn record_usage_in_tx(tx: &mut Tx, agent_id: &str, usage: &[UsageSample]) -> Result<(), Rejection> {
+    for sample in usage {
+        match crate::telemetry::usage_call_for(tx.state(), agent_id, sample, tx.now) {
+            Some(call) => crate::telemetry::record_usage_call(tx, &call)?,
+            None => tracing::warn!(
+                agent_id,
+                "usage sample without session or agent; not recorded"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Raises the thread's committed total, never lowering it, in the tx that settles the attempt.
+fn advance_watermark_in_tx(tx: &mut Tx, watermark: &Watermark) {
+    match tx.internal().accounts.get_mut(&watermark.account_key) {
+        Some(account) => {
+            let total = account
+                .codex_thread_totals
+                .entry(watermark.thread_id.clone())
+                .or_default();
+            *total = (*total).max(watermark.total);
+        }
+        None => {
+            tracing::warn!(account = %watermark.account_key, "usage watermark for an unknown account dropped")
         }
     }
 }
 
-/// Feeds runtime terminal events to the [`TurnLedger`].
+/// Why a settle or hold may not proceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    Current,
+    /// A different turn, generation or pin: the attempt is over.
+    Superseded,
+    /// Same turn and pin, but ownership is not reconciled yet (an overlay or claimed effect); may pass later.
+    Unreconciled,
+}
+
+/// Read-only mirror of `settle_turn_boundary`'s fences.
+fn fence(
+    tx: &Tx,
+    agent_id: &str,
+    attempt: &TurnAttempt,
+    pin_generation: u64,
+) -> Result<Fence, Rejection> {
+    let Some(meta) = tx.internal_ref().agents.get(agent_id) else {
+        return Ok(Fence::Superseded);
+    };
+    let pin = tx
+        .get::<akort_proto::v1::Pin>(agent_id)
+        .map(|pin| pin.generation);
+    if attempt.turn_id.is_empty()
+        || meta.turn_id != attempt.turn_id
+        || attempt.turn_generation == 0
+        || meta.turn_generation != attempt.turn_generation
+        || pin != Some(pin_generation)
+    {
+        return Ok(Fence::Superseded);
+    }
+    Ok(match crate::scheduler::turn_reconciled(tx, agent_id)? {
+        true => Fence::Current,
+        false => Fence::Unreconciled,
+    })
+}
+
+/// Settles after the read-only pre-check: the outage close, or the turn boundary and its hooks, the attempt cleared, rotation armed.
+fn settle_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &TurnAttempt,
+    pin_generation: u64,
+    terminal: &Terminal,
+    outage: Option<&OutageTerminal>,
+) -> Result<Settled, Rejection> {
+    if fence(tx, agent_id, attempt, pin_generation)? != Fence::Current {
+        tracing::warn!(
+            agent_id,
+            ?attempt,
+            "stale or ownership-uncertain settle; dropped"
+        );
+        return Ok(Settled::Dropped);
+    }
+    if let (Some(signal), Some(close)) = (&terminal.signal, outage) {
+        close(
+            tx,
+            &OutageClose {
+                agent_id,
+                attempt,
+                pin_generation,
+                signal,
+            },
+        )?;
+        return Ok(Settled::OutageClosed);
+    }
+    crate::mission::settle_turn(
+        tx,
+        agent_id,
+        &attempt.turn_id,
+        attempt.turn_generation,
+        pin_generation,
+    )?;
+    let active = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.active_attempt.clone())
+        .filter(|active| active.intent_key == attempt.intent_key);
+    if let Some(active) = active {
+        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+            meta.active_attempt = None;
+        }
+        crate::mission::rotation::arm_on_settle_in_tx(
+            tx,
+            agent_id,
+            &active,
+            terminal.usage.last(),
+        )?;
+    }
+    Ok(Settled::Settled)
+}
+
+/// Durable `SettleFailed` hold, fenced like the settle it replaces; `None` defers it to a later tick.
+fn hold_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &TurnAttempt,
+    pin_generation: u64,
+    hold: &HoldPlan,
+) -> Result<Option<Settled>, Rejection> {
+    match fence(tx, agent_id, attempt, pin_generation)? {
+        Fence::Current => {}
+        Fence::Unreconciled => {
+            tracing::warn!(
+                agent_id,
+                ?attempt,
+                "settle-failed hold waits for ownership to reconcile"
+            );
+            return Ok(None);
+        }
+        Fence::Superseded => {
+            tracing::warn!(
+                agent_id,
+                ?attempt,
+                "turn moved on before its settle-failed hold; usage kept, tail discarded"
+            );
+            record_usage_in_tx(tx, agent_id, &hold.usage)?;
+            return Ok(Some(Settled::Dropped));
+        }
+    }
+    let since_ms = tx.now.timestamp_millis();
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return Ok(Some(Settled::Dropped));
+    };
+    let recorded = meta
+        .active_attempt
+        .clone()
+        .filter(|active| active.intent_key == attempt.intent_key);
+    // Before L4a records active attempts the ledger's own identity is all that is known.
+    let attempt = recorded.unwrap_or_else(|| ActiveAttempt {
+        intent_key: attempt.intent_key.clone(),
+        turn_id: attempt.turn_id.clone(),
+        turn_generation: attempt.turn_generation,
+        kind: AttemptKind::Send,
+        key: AttemptKey::default(),
+        session_gen: 0,
+        session_bind_token: String::new(),
+        pin_generation,
+        phase: AttemptPhase::Accepted {
+            provider_turn_id: None,
+        },
+    });
+    let (truncated_bytes, truncated_rows) = (hold.truncated.bytes, hold.truncated.rows);
+    tracing::error!(
+        agent_id,
+        ?attempt,
+        truncated_bytes,
+        truncated_rows,
+        "settle refused; holding the agent with its unwritten usage and tail"
+    );
+    meta.hold = Some(AgentHold {
+        reason: HoldReason::SettleFailed {
+            attempt,
+            usage: hold.usage.clone(),
+            truncated_bytes,
+            truncated_rows,
+        },
+        since_ms,
+    });
+    Ok(Some(Settled::Held))
+}
+
+/// Feeds runtime terminal events and attempt-keyed usage to the [`TurnLedger`].
 pub struct SettlementBridge {
     ledger: Arc<TurnLedger>,
 }
@@ -149,13 +1061,46 @@ impl TurnObserver for SettlementBridge {
         Box::pin(async {})
     }
 
+    fn on_attempt_usage<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        sample: UsageSample,
+    ) -> Io<'a, ()> {
+        self.ledger.record_usage(agent_id, attempt, sample);
+        Box::pin(async {})
+    }
+
+    fn on_thread_watermark<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        account_key: &'a str,
+        thread_id: &'a str,
+        total: u64,
+    ) -> Io<'a, ()> {
+        let watermark = Watermark {
+            account_key: account_key.to_owned(),
+            thread_id: thread_id.to_owned(),
+            total,
+        };
+        self.ledger.record_watermark(agent_id, attempt, watermark);
+        Box::pin(async {})
+    }
+
+    fn thread_watermark<'a>(&'a self, account_key: &'a str, thread_id: &'a str) -> Io<'a, u64> {
+        let total = self.ledger.committed_watermark(account_key, thread_id);
+        Box::pin(async move { total })
+    }
+
     fn on_turn_settled<'a>(
         &'a self,
         agent_id: &'a str,
         attempt: &'a TurnAttempt,
         outcome: TurnOutcome,
     ) -> Io<'a, ()> {
-        Box::pin(self.ledger.settled(agent_id, attempt, outcome))
+        self.ledger.settled(agent_id, attempt, outcome);
+        Box::pin(async {})
     }
 }
 
@@ -204,6 +1149,33 @@ impl TurnObserver for FanOut {
                     .on_attempt_usage(agent_id, attempt, sample.clone())
                     .await;
             }
+        })
+    }
+
+    fn on_thread_watermark<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        account_key: &'a str,
+        thread_id: &'a str,
+        total: u64,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            for observer in &self.0 {
+                observer
+                    .on_thread_watermark(agent_id, attempt, account_key, thread_id, total)
+                    .await;
+            }
+        })
+    }
+
+    fn thread_watermark<'a>(&'a self, account_key: &'a str, thread_id: &'a str) -> Io<'a, u64> {
+        Box::pin(async move {
+            let mut total = 0;
+            for observer in &self.0 {
+                total = total.max(observer.thread_watermark(account_key, thread_id).await);
+            }
+            total
         })
     }
 
@@ -261,5 +1233,141 @@ impl TurnObserver for FanOut {
                     .await;
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(pending: Vec<Output>, terminal: bool) -> Entry {
+        Entry {
+            agent_id: "a1".into(),
+            attempt: TurnAttempt {
+                intent_key: "i1".into(),
+                turn_id: "t1".into(),
+                turn_generation: 1,
+            },
+            pin_generation: 1,
+            started: true,
+            pending_cost: pending.iter().map(cost).sum(),
+            pending: pending.into(),
+            cursor: Cursor::default(),
+            usage: Vec::new(),
+            watermark: None,
+            signal: None,
+            terminal: terminal.then_some(TurnOutcome::Completed),
+            tickets: Vec::new(),
+            strikes: 0,
+            phase: Phase::Normal,
+            hold_failures: 0,
+            truncated: None,
+        }
+    }
+
+    fn tool() -> Output {
+        Output::Tool {
+            key: "bash".into(),
+            summary: "ls".into(),
+        }
+    }
+
+    #[test]
+    fn back_text_is_consumed_by_length_so_coalesced_appends_survive() {
+        let batch = slice(&entry(vec![tool(), Output::Text("abc".into())], true));
+        assert_eq!((batch.whole, batch.partial), (1, 3));
+        assert!(batch.terminal.is_some(), "the whole buffer drains");
+    }
+
+    #[test]
+    fn slice_caps_text_at_tick_bytes_and_withholds_the_terminal() {
+        let text = "é".repeat(TICK_BYTES);
+        let batch = slice(&entry(vec![Output::Text(text), tool()], true));
+        assert_eq!((batch.whole, batch.partial), (0, TICK_BYTES));
+        assert!(batch.terminal.is_none());
+    }
+
+    #[test]
+    fn a_tool_row_never_overruns_the_remaining_budget() {
+        let text = "x".repeat(TICK_BYTES - TOOL_COST + 1);
+        let batch = slice(&entry(vec![Output::Text(text), tool()], false));
+        assert_eq!((batch.whole, batch.rows.len()), (1, 1));
+    }
+
+    #[test]
+    fn tool_rows_per_tick_are_capped() {
+        let batch = slice(&entry(vec![tool(); 3 * TICK_TOOLS], true));
+        assert_eq!(batch.whole, TICK_TOOLS);
+        assert!(batch.terminal.is_none());
+    }
+
+    #[test]
+    fn a_full_buffer_drains_within_the_bound() {
+        let worst = (TICK_BYTES - TOOL_COST + 1) * DRAIN_TICKS;
+        assert!(ATTEMPT_CAP < worst);
+    }
+
+    #[test]
+    fn the_hold_is_planned_only_when_one_more_failure_poisons_a_terminal() {
+        let mut struck = entry(vec![Output::Text("tail".into()), tool()], true);
+        struck.strikes = POISON_AFTER - 2;
+        assert!(plan("i1", &struck).is_some_and(|p| p.hold.is_none()));
+        struck.strikes = POISON_AFTER - 1;
+        let poisons = plan("i1", &struck).expect("planned");
+        assert!(poisons.slice.is_some());
+        assert_eq!(
+            poisons.hold.map(|h| (h.truncated.bytes, h.truncated.rows)),
+            Some((4 + 4 + 2, 2))
+        );
+        struck.terminal = None;
+        assert!(
+            plan("i1", &struck).is_some_and(|p| p.hold.is_none()),
+            "no hold before the terminal"
+        );
+    }
+
+    #[test]
+    fn a_poisoned_attempt_plans_only_its_hold_and_a_quarantined_one_nothing() {
+        let mut poisoned = entry(Vec::new(), true);
+        poisoned.phase = Phase::Poisoned;
+        assert!(plan("i1", &poisoned).is_some_and(|p| p.slice.is_none() && p.hold.is_some()));
+        poisoned.phase = Phase::Quarantined;
+        assert!(plan("i1", &poisoned).is_none());
+    }
+
+    #[test]
+    fn held_rows_are_counted_with_the_utf8_packer() {
+        let mut tally = Tally::default();
+        tally.add(&Output::Text("é".repeat(SEGMENT_BYTES / 2 + 1)));
+        assert_eq!(
+            (tally.bytes, tally.rows),
+            (SEGMENT_BYTES as u64 + 2, 2),
+            "a 2-byte char never straddles a segment"
+        );
+        let mut open = entry(Vec::new(), true);
+        open.cursor.open = Some(super::super::transcript::OpenSegment {
+            item_id: "t".into(),
+            ordinal: 1,
+            len: SEGMENT_BYTES - 3,
+        });
+        let mut tally = Tally::after(&open.cursor);
+        tally.add(&Output::Text("abc".into()));
+        tally.add(&Output::Text("d".into()));
+        assert_eq!(
+            (tally.bytes, tally.rows),
+            (4, 1),
+            "fills the open segment first"
+        );
+    }
+
+    #[test]
+    fn truncation_releases_the_charge_and_keeps_counting() {
+        let mut struck = entry(vec![Output::Text("x".repeat(100)), tool()], false);
+        assert_eq!(truncate(&mut struck), 100 + TOOL_COST);
+        assert!(struck.pending.is_empty());
+        assert_eq!(
+            struck.truncated.map(|t| (t.bytes, t.rows)),
+            Some((100 + 4 + 2, 2))
+        );
     }
 }

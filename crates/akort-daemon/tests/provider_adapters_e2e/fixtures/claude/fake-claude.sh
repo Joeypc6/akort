@@ -62,6 +62,29 @@ result() {
   printf '{"type":"result","subtype":"%s","is_error":%s,"duration_ms":1200,"session_id":"%s","result":"%s",%s}\n' "$1" "$2" "$session" "$3" "$usage"
 }
 
+# Native SDK shapes: a failed result carries `errors[]` and no `result` text.
+result_errors() {
+  printf '{"type":"result","subtype":"error_during_execution","is_error":true,"duration_ms":1200,"session_id":"%s","errors":["%s"],%s}\n' "$session" "$1" "$usage"
+}
+
+# SDKRateLimitEvent: rate_limit_info.{status,resetsAt,rateLimitType}.
+rate_limit() {
+  printf '{"type":"rate_limit_event","rate_limit_info":{"status":"%s","resetsAt":%s,"rateLimitType":"%s"},"uuid":"u-%s","session_id":"%s"}\n' "$1" "$2" "$3" "$1" "$session"
+}
+
+api_retry() {
+  printf '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":2,"retry_delay_ms":%s,"error_status":%s,"error":"%s","session_id":"%s"}\n' "$1" "$2" "$3" "$session"
+}
+
+# SDKAssistantMessage carrying the top-level `error` code.
+assistant_error() {
+  printf '{"type":"assistant","error":"%s","parent_tool_use_id":null,"session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"API Error"}]}}\n' "$1" "$session"
+}
+
+assistant_ok() {
+  printf '{"type":"assistant","parent_tool_use_id":%s,"session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"recovered"}]}}\n' "$1" "$session"
+}
+
 # A tool-loop turn: two main-loop requests near 100k and a 180k subagent request; the result sums them past the cap.
 multi() {
   printf '{"type":"assistant","parent_tool_use_id":null,"session_id":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_m1","name":"Task","input":{}}],"usage":{"input_tokens":90000,"cache_read_input_tokens":10000,"output_tokens":20}}}\n' "$session"
@@ -95,6 +118,56 @@ while IFS= read -r line; do
   printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"text","text":"echo[%s]: %s"}],%s}}\n' "$session" "$n" "$text" "$usage"
   printf '{"type":"assistant","session_id":"%s","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_%s","name":"mcp__akort__status","input":{"turn":%s}}],%s}}\n' "$session" "$n" "$n" "$usage"
   case "$text" in
+  ERR429*)
+    printf '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":1,"retry_delay_ms":2500,"error_status":429,"session_id":"%s"}\n' "$session"
+    result success true "API Error: 429 rate_limit_error"
+    ;;
+  ERR529*) result success true "API Error: 529 overloaded_error" ;;
+  ERR401*) result success true "API Error: 401 authentication_error" ;;
+  ERRNET*) result success true "API Error: Unable to connect to API (ECONNREFUSED)" ;;
+  ERRLIMIT*) result success true "Claude AI usage limit reached|1900000000" ;;
+  ERRTOOL*) result error_during_execution true "tool exploded" ;;
+  RLFIVE*)
+    rate_limit rejected 1900000000 five_hour
+    result_errors "You have hit your limit"
+    ;;
+  RLWEEK*)
+    rate_limit rejected 1900100000 seven_day_opus
+    result_errors "You have hit your limit"
+    ;;
+  RLMS*)
+    rate_limit rejected 1900000000000 five_hour
+    result_errors "You have hit your limit"
+    ;;
+  ASSISTRL*)
+    api_retry 4000 null rate_limit
+    assistant_error rate_limit
+    result_errors "request failed"
+    ;;
+  ASSISTERR_*)
+    code=${text#ASSISTERR_}
+    assistant_error "${code%% *}"
+    result_errors "request failed"
+    ;;
+  ERRARR*) result_errors "API Error: 529 overloaded_error" ;;
+  RECOVERA*)
+    api_retry 9000 429 rate_limit
+    rate_limit rejected 1900000000 five_hour
+    assistant_error rate_limit
+    assistant_ok null
+    result_errors "API Error: 529 overloaded_error"
+    ;;
+  RECOVERB*)
+    api_retry 9000 429 rate_limit
+    rate_limit rejected 1900000000 five_hour
+    rate_limit allowed 1900000000 five_hour
+    result_errors "API Error: 529 overloaded_error"
+    ;;
+  KEEPSIDE*)
+    rate_limit rejected 1900000000 five_hour
+    assistant_ok '"toolu_sub"'
+    result_errors "request failed"
+    ;;
   SLOW*) slow=1 ;;
   FAIL*) result error_during_execution true boom ;;
   *) result success false done ;;

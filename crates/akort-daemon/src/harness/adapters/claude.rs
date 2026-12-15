@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -25,6 +26,7 @@ use crate::harness::pool::{
     TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, process_group_token,
     terminate_verified,
 };
+use crate::harness::{ProviderSignal, QuotaWindowKind};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::mcp::gateway::MCP_SOCKET_FILE;
 use crate::process::{ProcessHost, ProcfsHost};
@@ -107,6 +109,24 @@ struct TurnBook {
 struct Queued {
     attempt: TurnAttempt,
     cancel_requested: bool,
+    /// Provider failure evidence seen while this attempt ran.
+    evidence: Evidence,
+}
+
+/// Structured outage evidence of one attempt; any later healthy event of the attempt clears it.
+#[derive(Debug, Default)]
+struct Evidence {
+    retry_status: Option<u16>,
+    retry_delay_ms: Option<u64>,
+    /// The SDK's assistant error code (`rate_limit`, `server_error`, ...).
+    error_code: Option<String>,
+    rejected_limit: Option<RejectedLimit>,
+}
+
+#[derive(Debug)]
+struct RejectedLimit {
+    resets_at: Option<DateTime<Utc>>,
+    window: Option<QuotaWindowKind>,
 }
 
 impl ClaudeCli {
@@ -380,6 +400,7 @@ impl RuntimeAdapter for ClaudeCli {
                     book.queue.push_back(Queued {
                         attempt: attempt.clone(),
                         cancel_requested: false,
+                        evidence: Evidence::default(),
                     });
                 }
                 let written = match stdin.as_mut() {
@@ -608,12 +629,13 @@ async fn read_stream(
 }
 
 async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn TurnObserver>) {
-    let running = session
-        .book
-        .lock()
-        .queue
-        .front()
-        .map(|queued| queued.attempt.clone());
+    let running = {
+        let mut book = session.book.lock();
+        book.queue.front_mut().map(|queued| {
+            note_evidence(&mut queued.evidence, event);
+            queued.attempt.clone()
+        })
+    };
     match (str_at(event, "type"), str_at(event, "subtype")) {
         (Some("system"), Some("init")) => {
             let reported = str_at(event, "session_id");
@@ -673,11 +695,7 @@ async fn handle_event(session: &Session, event: &Value, observer: Option<&dyn Tu
 
 /// Input + cache-read + cache-write of a main-loop assistant message; subagent (sidechain) requests have their own context.
 fn main_loop_context(event: &Value) -> Option<u64> {
-    let sidechain = event
-        .get("parent_tool_use_id")
-        .is_some_and(|id| !id.is_null())
-        || event.get("isSidechain").and_then(Value::as_bool) == Some(true);
-    if sidechain {
+    if is_sidechain(event) {
         return None;
     }
     let usage = event.pointer("/message/usage")?;
@@ -687,6 +705,65 @@ fn main_loop_context(event: &Value) -> Option<u64> {
             + tokens("cache_read_input_tokens")
             + tokens("cache_creation_input_tokens"),
     )
+}
+
+fn is_sidechain(event: &Value) -> bool {
+    event
+        .get("parent_tool_use_id")
+        .is_some_and(|id| !id.is_null())
+        || event.get("isSidechain").and_then(Value::as_bool) == Some(true)
+}
+
+/// Folds one stream event into the running attempt's evidence: failures record it, a healthy main-loop event clears it.
+fn note_evidence(evidence: &mut Evidence, event: &Value) {
+    match (str_at(event, "type"), str_at(event, "subtype")) {
+        (Some("system"), Some("api_retry")) => {
+            evidence.retry_status = event
+                .get("error_status")
+                .and_then(Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok());
+            evidence.retry_delay_ms = event.get("retry_delay_ms").and_then(Value::as_u64);
+            if let Some(code) = str_at(event, "error") {
+                evidence.error_code = Some(code.to_owned());
+            }
+        }
+        (Some("rate_limit_event"), _) => {
+            let info = event.get("rate_limit_info");
+            let field = |name: &str| info.and_then(|info| info.get(name));
+            if field("status").and_then(Value::as_str) == Some("rejected") {
+                evidence.rejected_limit = Some(RejectedLimit {
+                    resets_at: field("resetsAt")
+                        .and_then(Value::as_i64)
+                        .and_then(epoch_to_utc),
+                    window: match field("rateLimitType").and_then(Value::as_str) {
+                        Some("five_hour") => Some(QuotaWindowKind::FiveHour),
+                        Some(kind) if kind.starts_with("seven_day") => {
+                            Some(QuotaWindowKind::Weekly)
+                        }
+                        _ => None,
+                    },
+                });
+            } else {
+                *evidence = Evidence::default();
+            }
+        }
+        (Some("assistant"), _) => match str_at(event, "error") {
+            Some(code) => evidence.error_code = Some(code.to_owned()),
+            None if !is_sidechain(event) => *evidence = Evidence::default(),
+            None => {}
+        },
+        _ => {}
+    }
+}
+
+/// Epoch seconds, or milliseconds when the value is too large to be seconds.
+fn epoch_to_utc(raw: i64) -> Option<DateTime<Utc>> {
+    let seconds = if raw > 100_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    };
+    DateTime::from_timestamp(seconds, 0)
 }
 
 async fn settle(
@@ -713,12 +790,13 @@ async fn settle(
             call,
         )
     });
-    let (settled, next_cancelled, sample) = {
+    let (settled, next_cancelled, sample, evidence) = {
         let mut book = session.book.lock();
-        let Some(settled) = book.queue.pop_front() else {
+        let Some(mut settled) = book.queue.pop_front() else {
             tracing::warn!(session = %session.external_session_id, "claude result with no delivered turn");
             return;
         };
+        let evidence = std::mem::take(&mut settled.evidence);
         let sample = usage.map(|(billed_input, call)| {
             book.cumulative_input_tokens += billed_input;
             UsageSample {
@@ -739,7 +817,7 @@ async fn settle(
             }
         });
         let next_cancelled = book.queue.front().is_some_and(|next| next.cancel_requested);
-        (settled, next_cancelled, sample)
+        (settled, next_cancelled, sample, evidence)
     };
     if next_cancelled && let Err(error) = send_interrupt(session).await {
         tracing::warn!(session = %session.external_session_id, %error, "could not interrupt a cancelled turn");
@@ -748,23 +826,137 @@ async fn settle(
         return;
     };
     if let Some(sample) = sample {
-        observer.on_usage(&session.agent_id, sample).await;
+        observer
+            .on_attempt_usage(&session.agent_id, &settled.attempt, sample)
+            .await;
     }
     let failed = event.get("is_error").and_then(Value::as_bool) == Some(true)
         || subtype.is_some_and(|subtype| subtype != "success");
+    if !settled.cancel_requested
+        && let Some(signal) = provider_signal(event, &evidence)
+    {
+        observer
+            .on_provider_error(&session.agent_id, &settled.attempt, signal)
+            .await;
+    }
     let outcome = match (settled.cancel_requested, failed) {
         (true, _) => TurnOutcome::Cancelled,
         (false, true) => TurnOutcome::Failed(
-            str_at(event, "result")
-                .or(subtype)
-                .unwrap_or("claude turn failed")
-                .to_owned(),
+            failure_text(event)
+                .or_else(|| subtype.map(str::to_owned))
+                .unwrap_or_else(|| "claude turn failed".to_owned()),
         ),
         (false, false) => TurnOutcome::Completed,
     };
     observer
         .on_turn_settled(&session.agent_id, &settled.attempt, outcome)
         .await;
+}
+
+const NETWORK_MARKERS: [&str; 7] = [
+    "econnreset",
+    "econnrefused",
+    "enotfound",
+    "etimedout",
+    "connection error",
+    "unable to connect",
+    "request timed out",
+];
+
+/// The failed `result`'s message: `result`, else the SDK's `errors[]`.
+fn failure_text(event: &Value) -> Option<String> {
+    let text = str_at(event, "result")
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned);
+    text.or_else(|| {
+        let errors: Vec<&str> = event
+            .get("errors")
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        (!errors.is_empty()).then(|| errors.join("; "))
+    })
+}
+
+/// The HTTP status an SDK assistant error code stands for.
+fn code_status(code: &str) -> Option<u16> {
+    match code {
+        "rate_limit" => Some(429),
+        "authentication_failed" => Some(401),
+        "billing_error" => Some(402),
+        "invalid_request" => Some(400),
+        "server_error" => Some(500),
+        _ => None,
+    }
+}
+
+/// The provider evidence behind a failed `result`, structured fields first and message text last; `None` for failures claude itself reports (turn limits, tool errors).
+fn provider_signal(event: &Value, evidence: &Evidence) -> Option<ProviderSignal> {
+    if event.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let text = failure_text(event).unwrap_or_default();
+    let code = evidence.error_code.as_deref();
+    let status = event
+        .get("api_error_status")
+        .and_then(Value::as_u64)
+        .and_then(|status| u16::try_from(status).ok())
+        .or_else(|| code.and_then(code_status))
+        .or(evidence.retry_status)
+        .or_else(|| api_error_status(&text));
+    let mut signal = ProviderSignal {
+        http_status: status,
+        retry_after_ms: evidence.retry_delay_ms,
+        credential_rejected: matches!(status, Some(401 | 403)) || code == Some("billing_error"),
+        invalid_route: code == Some("invalid_request"),
+        ..ProviderSignal::default()
+    };
+    if matches!(status, None | Some(429)) {
+        let limit = evidence.rejected_limit.as_ref();
+        let reset = limit
+            .and_then(|limit| limit.resets_at)
+            .map(|at| (at, limit.and_then(|limit| limit.window)))
+            .or_else(|| usage_limit_reset(&text).map(|at| (at, Some(QuotaWindowKind::FiveHour))));
+        if limit.is_some() || reset.is_some() {
+            signal.http_status = Some(429);
+            if let Some((resets_at, window)) = reset {
+                signal.resets_at = Some(resets_at);
+                signal.quota_window = window;
+            }
+            "claude:rate_limit".clone_into(&mut signal.reason_code);
+            return Some(signal);
+        }
+    }
+    match status {
+        Some(status) => signal.reason_code = format!("claude:{status}"),
+        None => {
+            let lowered = text.to_ascii_lowercase();
+            if !NETWORK_MARKERS
+                .iter()
+                .any(|marker| lowered.contains(marker))
+            {
+                return None;
+            }
+            signal.network_failure = true;
+            "claude:network".clone_into(&mut signal.reason_code);
+        }
+    }
+    Some(signal)
+}
+
+/// The status of claude's `API Error: <status> …` result text.
+fn api_error_status(text: &str) -> Option<u16> {
+    let rest = text.strip_prefix("API Error: ")?;
+    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok()
+}
+
+/// The reset instant of claude's `Claude AI usage limit reached|<epoch seconds>` result text.
+fn usage_limit_reset(text: &str) -> Option<DateTime<Utc>> {
+    let (head, epoch) = text.split_once('|')?;
+    head.contains("usage limit reached")
+        .then(|| DateTime::from_timestamp(epoch.trim().parse().ok()?, 0))?
 }
 
 fn str_at<'v>(value: &'v Value, field: &str) -> Option<&'v str> {

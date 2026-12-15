@@ -3,13 +3,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon::harness::pool::{
-    AdapterRegistry, CodexAppServer, CodexConfig, LaunchSpec, PoolError, Prepared, ReattachRefused,
-    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
-    TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest,
-    new_bind_token,
+    AdapterRegistry, CancelOutcome, CodexAppServer, CodexConfig, LaunchSpec, PoolError, Prepared,
+    ReattachRefused, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
+    TerminateOutcome, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
+    TurnRequest, new_bind_token,
 };
+use akort_daemon::harness::{ProviderSignal, classify};
 use akort_daemon::mcp::advisories::{CommandSample, UsageSample};
 use akort_daemon::process::ProcfsHost;
+use akort_daemon::v1::ErrorClass;
 use akort_daemon::{Io, v1};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -53,6 +55,16 @@ impl Scratch {
         CodexAppServer::new(Arc::new(ProcfsHost), self.config()).with_observer(recorder.clone())
     }
 
+    fn adapter_with(
+        &self,
+        recorder: &Arc<Recorder>,
+        tweak: impl FnOnce(&mut CodexConfig),
+    ) -> CodexAppServer {
+        let mut config = self.config();
+        tweak(&mut config);
+        CodexAppServer::new(Arc::new(ProcfsHost), config).with_observer(recorder.clone())
+    }
+
     fn spec(&self) -> LaunchSpec {
         LaunchSpec {
             cwd: self.0.clone(),
@@ -62,7 +74,11 @@ impl Scratch {
 
     fn host_dirs(&self) -> Vec<PathBuf> {
         match std::fs::read_dir(self.0.join("h")) {
-            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+            Ok(entries) => entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.file_name().is_some_and(|name| name != "usage"))
+                .collect(),
             Err(_) => Vec::new(),
         }
     }
@@ -129,6 +145,15 @@ fn turn_starts(uri: &str, intent_key: &str) -> usize {
         .count()
 }
 
+fn requests(uri: &str, method: &str) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(instance_dir(uri).join("requests.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|request| request["method"] == method)
+        .collect()
+}
+
 fn key(agent_id: &str) -> SessionKey {
     SessionKey {
         agent_id: agent_id.into(),
@@ -162,13 +187,40 @@ enum Seen {
     Command(String),
     FileEdit(String, u64),
     Usage(UsageSample),
+    /// Usage reported through `on_attempt_usage`, with the attempt's turn id.
+    AttemptUsage(String),
+    ProviderError(String, ProviderSignal),
     Settled(String, TurnOutcome),
 }
 
-#[derive(Default)]
 struct Recorder {
     seen: Mutex<Vec<(String, Seen)>>,
     changed: Notify,
+    /// While closed, `on_text` records the delta and then waits, stalling the session's pump.
+    gate: tokio::sync::watch::Sender<bool>,
+    /// Stands in for the committed per-thread totals the ledger keeps; shared by recorders of one daemon lifetime.
+    marks: Arc<Mutex<std::collections::BTreeMap<(String, String), u64>>>,
+}
+
+impl Recorder {
+    /// A recorder of a restarted daemon: nothing seen yet, the committed totals kept.
+    fn reopened(&self) -> Arc<Self> {
+        Arc::new(Self {
+            marks: self.marks.clone(),
+            ..Self::default()
+        })
+    }
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self {
+            seen: Mutex::default(),
+            changed: Notify::new(),
+            gate: tokio::sync::watch::channel(true).0,
+            marks: Arc::default(),
+        }
+    }
 }
 
 impl Recorder {
@@ -241,6 +293,59 @@ impl TurnObserver for Recorder {
         Box::pin(async move { self.push(agent_id, Seen::Usage(sample)) })
     }
 
+    fn on_attempt_usage<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        sample: UsageSample,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            self.push(agent_id, Seen::AttemptUsage(attempt.turn_id.clone()));
+            self.push(agent_id, Seen::Usage(sample));
+        })
+    }
+
+    fn on_thread_watermark<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        account_key: &'a str,
+        thread_id: &'a str,
+        total: u64,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            let mut marks = self.marks.lock();
+            let mark = marks
+                .entry((account_key.into(), thread_id.into()))
+                .or_default();
+            *mark = (*mark).max(total);
+        })
+    }
+
+    fn thread_watermark<'a>(&'a self, account_key: &'a str, thread_id: &'a str) -> Io<'a, u64> {
+        Box::pin(async move {
+            self.marks
+                .lock()
+                .get(&(account_key.to_owned(), thread_id.to_owned()))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    fn on_provider_error<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        signal: ProviderSignal,
+    ) -> Io<'a, ()> {
+        Box::pin(async move {
+            self.push(
+                agent_id,
+                Seen::ProviderError(attempt.turn_id.clone(), signal),
+            )
+        })
+    }
+
     fn on_file_edit<'a>(
         &'a self,
         agent_id: &'a str,
@@ -260,9 +365,10 @@ impl TurnObserver for Recorder {
         attempt: &'a TurnAttempt,
         delta: &'a str,
     ) -> Io<'a, ()> {
-        Box::pin(
-            async move { self.push(agent_id, Seen::Text(attempt.turn_id.clone(), delta.into())) },
-        )
+        Box::pin(async move {
+            self.push(agent_id, Seen::Text(attempt.turn_id.clone(), delta.into()));
+            let _ = self.gate.subscribe().wait_for(|open| *open).await;
+        })
     }
 
     fn on_tool_call<'a>(
@@ -774,4 +880,658 @@ async fn terminate_unbinds_one_session_and_resume_reloads_its_thread() {
         "handoff fallback spawns on the same binding"
     );
     assert_eq!(scratch.host_dirs().len(), 1);
+}
+
+fn usage_call(recorder: &Recorder, intent_key: &str) -> akort_daemon::mcp::advisories::CallUsage {
+    recorder
+        .seen()
+        .into_iter()
+        .find_map(|(_, seen)| match seen {
+            Seen::Usage(usage) => usage.call.filter(|call| call.call_key == intent_key),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no usage for {intent_key}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_is_reported_under_its_attempt() {
+    let scratch = Scratch::new("cx-attempt-usage");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    for name in ["u1", "u2"] {
+        adapter
+            .deliver_turn(&launch, &turn(&attempt(name), "count me"))
+            .await
+            .unwrap();
+        assert_eq!(
+            recorder.settled(&format!("turn-{name}")).await,
+            TurnOutcome::Completed
+        );
+    }
+    let attempts: Vec<String> = recorder
+        .seen()
+        .into_iter()
+        .filter_map(|(_, seen)| match seen {
+            Seen::AttemptUsage(turn_id) => Some(turn_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(attempts, ["turn-u1", "turn-u2"]);
+    assert_eq!(usage_call(&recorder, "intent-u2").output_tokens, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn provider_errors_are_classified_with_their_retry_evidence() {
+    let scratch = Scratch::new("cx-errors");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let cases = [
+        ("usage", ErrorClass::MacroQuotaExhausted),
+        ("rate", ErrorClass::MicroRateLimit),
+        ("net", ErrorClass::TransientNetwork),
+        ("auth", ErrorClass::FatalConfig),
+        ("overload", ErrorClass::ProviderOutage),
+    ];
+    for (kind, class) in cases {
+        let attempt = attempt(kind);
+        adapter
+            .deliver_turn(&launch, &turn(&attempt, &format!("go fail:{kind}")))
+            .await
+            .unwrap();
+        let outcome = recorder.settled(&attempt.turn_id).await;
+        assert!(
+            matches!(outcome, TurnOutcome::Failed(_)),
+            "{kind}: {outcome:?}"
+        );
+        let seen = recorder.seen();
+        let error_at = seen
+            .iter()
+            .position(|(_, s)| matches!(s, Seen::ProviderError(id, _) if *id == attempt.turn_id))
+            .unwrap_or_else(|| panic!("{kind}: no provider error: {seen:?}"));
+        let settled_at = seen
+            .iter()
+            .position(|(_, s)| matches!(s, Seen::Settled(id, _) if *id == attempt.turn_id))
+            .unwrap();
+        assert!(
+            error_at < settled_at,
+            "{kind}: the signal precedes the terminal event"
+        );
+        let Seen::ProviderError(_, signal) = &seen[error_at].1 else {
+            unreachable!()
+        };
+        assert_eq!(classify(signal), class, "{kind}: {signal:?}");
+        assert!(signal.reason_code.starts_with("codex:"));
+        match kind {
+            "usage" => {
+                assert_eq!(signal.retry_after_ms, Some(51 * 3_600_000 + 300_000));
+                assert!(signal.resets_at.is_some());
+            }
+            "rate" => assert_eq!(signal.retry_after_ms, Some(20_000)),
+            _ => assert_eq!(signal.retry_after_ms, None),
+        }
+    }
+    let healthy = attempt("healthy");
+    adapter
+        .deliver_turn(&launch, &turn(&healthy, "all good"))
+        .await
+        .unwrap();
+    recorder.settled("turn-healthy").await;
+    assert!(
+        !recorder
+            .seen()
+            .iter()
+            .any(|(_, s)| matches!(s, Seen::ProviderError(id, _) if id == "turn-healthy")),
+        "a completed turn is no provider error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_injects_into_the_running_turn_when_the_version_is_pinned() {
+    let scratch = Scratch::new("cx-steer");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let uri = launch.control_channel_uri.clone().unwrap();
+    let running = attempt("steered");
+    adapter
+        .deliver_turn(&launch, &turn(&running, "slow stream"))
+        .await
+        .unwrap();
+    recorder.first_text("turn-steered").await;
+
+    adapter
+        .steer_turn(&launch, &running, "redirect now")
+        .await
+        .unwrap();
+    recorder
+        .until(|seen| {
+            seen.iter().any(|(_, s)| {
+                matches!(s, Seen::Text(id, delta) if id == "turn-steered" && delta.contains("steer<redirect now>"))
+            })
+        })
+        .await;
+    let steers = requests(&uri, "turn/steer");
+    assert_eq!(steers.len(), 1);
+    assert_eq!(
+        Some(
+            steers[0]["params"]["expectedTurnId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        ),
+        adapter.turn_identity(&launch, &running).await
+    );
+
+    let never = attempt("never-delivered");
+    assert!(matches!(
+        adapter.steer_turn(&launch, &never, "x").await,
+        Err(PoolError::TurnRejected(_))
+    ));
+    adapter.cancel_turn(&launch, &running).await.unwrap();
+    assert_eq!(
+        recorder.settled("turn-steered").await,
+        TurnOutcome::Cancelled
+    );
+    assert!(
+        matches!(
+            adapter.steer_turn(&launch, &running, "too late").await,
+            Err(PoolError::TurnRejected(_))
+        ),
+        "a settled turn cannot be steered"
+    );
+    assert_eq!(requests(&uri, "turn/steer").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_is_unsupported_without_a_pin_or_below_it() {
+    let scratch = Scratch::new("cx-nosteer");
+    for pin in [None, Some((9, 0, 0))] {
+        let recorder = Arc::new(Recorder::default());
+        let adapter = scratch.adapter_with(&recorder, |config| config.steer_since = pin);
+        let a = key("agent-a");
+        let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+        let running = attempt("plain");
+        adapter
+            .deliver_turn(&launch, &turn(&running, "slow stream"))
+            .await
+            .unwrap();
+        recorder.first_text("turn-plain").await;
+        assert_eq!(
+            adapter.steer_turn(&launch, &running, "redirect").await,
+            Err(PoolError::Unsupported("steer_turn")),
+            "pin {pin:?}"
+        );
+        let uri = launch.control_channel_uri.clone().unwrap();
+        assert!(requests(&uri, "turn/steer").is_empty());
+        adapter.cancel_turn(&launch, &running).await.unwrap();
+        assert_eq!(recorder.settled("turn-plain").await, TurnOutcome::Cancelled);
+        adapter.terminate(&launch).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_of_a_persisted_turn_id_after_reopen_is_proved_never_assumed() {
+    let scratch = Scratch::new("cx-reopen-cancel");
+    let a = key("agent-a");
+    let first_recorder = Arc::new(Recorder::default());
+    let first = scratch.adapter(&first_recorder);
+    let (binding, launch) = spawn_session(&first, &scratch, &a, |b| b).await;
+    let uri = launch.control_channel_uri.clone().unwrap();
+    let (done, live) = (attempt("done"), attempt("live"));
+    first
+        .deliver_turn(&launch, &turn(&done, "quick"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first_recorder.settled("turn-done").await,
+        TurnOutcome::Completed
+    );
+    first
+        .deliver_turn(&launch, &turn(&live, "slow stream"))
+        .await
+        .unwrap();
+    first_recorder.first_text("turn-live").await;
+    let done_id = first.turn_identity(&launch, &done).await.unwrap();
+    let live_id = first.turn_identity(&launch, &live).await.unwrap();
+    assert_ne!(done_id, live_id);
+    assert_eq!(first.turn_identity(&launch, &attempt("other")).await, None);
+    drop(first);
+
+    let reopened = scratch.adapter(&Arc::new(Recorder::default()));
+    assert_eq!(
+        reopened
+            .cancel_provider_turn(&launch, &live, &live_id)
+            .await,
+        CancelOutcome::Unknown,
+        "no live session in this daemon"
+    );
+    assert_eq!(reopened.turn_identity(&launch, &live).await, None);
+
+    reopened.reattach(&a, &binding).await.unwrap();
+    assert_eq!(
+        reopened.turn_identity(&launch, &live).await,
+        None,
+        "the reopened book is empty"
+    );
+    assert_eq!(
+        reopened
+            .cancel_provider_turn(&launch, &live, "no-such-turn")
+            .await,
+        CancelOutcome::Unknown
+    );
+    assert_eq!(
+        reopened
+            .cancel_provider_turn(&launch, &done, &done_id)
+            .await,
+        CancelOutcome::AlreadyTerminal
+    );
+    assert!(
+        requests(&uri, "turn/interrupt").is_empty(),
+        "nothing unproven or ended was interrupted"
+    );
+
+    assert_eq!(
+        reopened
+            .cancel_provider_turn(&launch, &live, &live_id)
+            .await,
+        CancelOutcome::Cancelled
+    );
+    let interrupts = requests(&uri, "turn/interrupt");
+    assert_eq!(interrupts.len(), 1);
+    assert_eq!(interrupts[0]["params"]["turnId"], live_id.as_str());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_tracking_adopts_a_persisted_turn_after_reopen() {
+    let scratch = Scratch::new("cx-track");
+    let a = key("agent-a");
+    let first_recorder = Arc::new(Recorder::default());
+    let first = scratch.adapter(&first_recorder);
+    let (binding, launch) = spawn_session(&first, &scratch, &a, |b| b).await;
+    let (quick, tracked) = (attempt("quick"), attempt("tracked"));
+    first
+        .deliver_turn(&launch, &turn(&quick, "quick"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first_recorder.settled("turn-quick").await,
+        TurnOutcome::Completed
+    );
+    first
+        .deliver_turn(&launch, &turn(&tracked, "slow stream"))
+        .await
+        .unwrap();
+    first_recorder.first_text("turn-tracked").await;
+    let quick_id = first.turn_identity(&launch, &quick).await.unwrap();
+    let tracked_id = first.turn_identity(&launch, &tracked).await.unwrap();
+    drop(first);
+
+    let recorder = Arc::new(Recorder::default());
+    let reopened = scratch.adapter(&recorder);
+    reopened.reattach(&a, &binding).await.unwrap();
+    assert!(matches!(
+        reopened.resume_tracking(&launch, &tracked, None).await,
+        Err(PoolError::Unsupported(_))
+    ));
+    assert!(matches!(
+        reopened
+            .resume_tracking(&launch, &tracked, Some("no-such-turn"))
+            .await,
+        Err(PoolError::Launch(_))
+    ));
+
+    reopened
+        .resume_tracking(&launch, &tracked, Some(&tracked_id))
+        .await
+        .unwrap();
+    reopened
+        .resume_tracking(&launch, &tracked, Some(&tracked_id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened
+            .resume_tracking(&launch, &tracked, Some(&quick_id))
+            .await,
+        Err(PoolError::BindingMismatch(_))
+    ));
+    assert_eq!(
+        reopened.turn_identity(&launch, &tracked).await.as_deref(),
+        Some(tracked_id.as_str())
+    );
+    assert!(matches!(
+        reopened.reconcile_turn(&launch, "intent-tracked").await,
+        TurnReconcile::Accepted(_)
+    ));
+
+    reopened
+        .resume_tracking(&launch, &quick, Some(&quick_id))
+        .await
+        .unwrap();
+    assert_eq!(recorder.settled("turn-quick").await, TurnOutcome::Completed);
+    reopened
+        .resume_tracking(&launch, &quick, Some(&quick_id))
+        .await
+        .unwrap();
+    assert_eq!(recorder.settles_of("turn-quick"), 1);
+
+    reopened.cancel_turn(&launch, &tracked).await.unwrap();
+    assert_eq!(
+        recorder.settled("turn-tracked").await,
+        TurnOutcome::Cancelled
+    );
+    assert_eq!(recorder.settles_of("turn-tracked"), 1);
+}
+
+async fn second_turn_usage(
+    recorder: &Recorder,
+    adapter: &CodexAppServer,
+    launch: &SessionLaunch,
+) -> akort_daemon::mcp::advisories::CallUsage {
+    let second = attempt("again");
+    adapter
+        .deliver_turn(launch, &turn(&second, "again replay"))
+        .await
+        .unwrap();
+    assert_eq!(recorder.settled("turn-again").await, TurnOutcome::Completed);
+    usage_call(recorder, "intent-again")
+}
+
+fn replay_off(config: &mut CodexConfig) {
+    config.env.insert("MOCK_RESUME_REPLAY".into(), "0".into());
+}
+
+/// The second turn repeats the first one's snapshot under its own id (a replay arriving late); only its own call counts.
+fn assert_own_call_only(call: &akort_daemon::mcp::advisories::CallUsage) {
+    assert_eq!(
+        (call.uncached_input_tokens, call.output_tokens),
+        (100 + "again replay".len() as u64, 2)
+    );
+}
+
+async fn native_resume_baseline(replays_on_resume: bool) {
+    let scratch = Scratch::new("cx-base-resume");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter_with(&recorder, |config| {
+        if !replays_on_resume {
+            replay_off(config)
+        }
+    });
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    adapter
+        .deliver_turn(&launch, &turn(&attempt("first"), "first"))
+        .await
+        .unwrap();
+    assert_eq!(recorder.settled("turn-first").await, TurnOutcome::Completed);
+    adapter.terminate(&launch).await.unwrap();
+
+    let prepared = adapter.prepare(&a, &scratch.spec()).await.unwrap();
+    let binding = SessionBinding {
+        session_gen: 2,
+        ..SessionBinding::fresh(prepared)
+    };
+    let resumed = adapter
+        .resume(&a, &scratch.spec(), &launch.external_session_id, &binding)
+        .await
+        .unwrap();
+    assert_own_call_only(&second_turn_usage(&recorder, &adapter, &resumed).await);
+}
+
+async fn reattach_baseline(replays_on_resume: bool) {
+    let scratch = Scratch::new("cx-base-reattach");
+    let a = key("agent-a");
+    let first_recorder = Arc::new(Recorder::default());
+    let tweak = |config: &mut CodexConfig| {
+        if !replays_on_resume {
+            replay_off(config)
+        }
+    };
+    let first = scratch.adapter_with(&first_recorder, tweak);
+    let (binding, launch) = spawn_session(&first, &scratch, &a, |b| b).await;
+    first
+        .deliver_turn(&launch, &turn(&attempt("first"), "first"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first_recorder.settled("turn-first").await,
+        TurnOutcome::Completed
+    );
+    drop(first);
+
+    let recorder = first_recorder.reopened();
+    let reopened = scratch.adapter_with(&recorder, tweak);
+    let reattached = reopened.reattach(&a, &binding).await.unwrap();
+    assert_own_call_only(&second_turn_usage(&recorder, &reopened, &reattached.launch).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_usage_baseline_kept() {
+    native_resume_baseline(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumed_usage_baseline_kept_without_a_replay() {
+    native_resume_baseline(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reattached_usage_baseline_kept() {
+    reattach_baseline(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reattached_usage_baseline_kept_without_a_replay() {
+    reattach_baseline(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_notification_burst_past_the_bound_never_starves_a_reply() {
+    let scratch = Scratch::new("cx-burst");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter_with(&recorder, |config| {
+        config.ingress_bytes = 16 * 1024;
+        config.ingress_spill_bytes = 512 * 1024;
+    });
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let running = attempt("burst");
+    recorder.gate.send_replace(false);
+    adapter
+        .deliver_turn(&launch, &turn(&running, "slow burst"))
+        .await
+        .unwrap();
+    recorder.first_text("turn-burst").await;
+
+    // The pump is stalled and the 128 KiB burst is past the 16 KiB bound, yet this reply still arrives.
+    adapter
+        .steer_turn(&launch, &running, "redirect")
+        .await
+        .expect("a reply queued behind the burst is still read");
+
+    recorder.gate.send_replace(true);
+    recorder
+        .until(|seen| {
+            ["steer<redirect>", "burst#15"].iter().all(|marker| {
+                seen.iter().any(|(_, s)| {
+                    matches!(s, Seen::Text(id, delta) if id == "turn-burst" && delta.contains(marker))
+                })
+            })
+        })
+        .await;
+    let text = recorder.text_of("turn-burst");
+    let burst: Vec<&str> = text
+        .split(' ')
+        .filter(|word| word.starts_with("burst#"))
+        .collect();
+    assert_eq!(
+        burst.iter().take(16).copied().collect::<Vec<_>>(),
+        (0..16).map(|i| format!("burst#{i}")).collect::<Vec<_>>(),
+        "no delta of the burst was lost or reordered"
+    );
+    assert_eq!(text.matches('x').count(), 16 * 8192);
+    adapter.cancel_turn(&launch, &running).await.unwrap();
+    assert_eq!(recorder.settled("turn-burst").await, TurnOutcome::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_burst_past_the_spill_bound_drops_the_connection_not_events() {
+    let scratch = Scratch::new("cx-spill");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter_with(&recorder, |config| {
+        config.ingress_bytes = 16 * 1024;
+        config.ingress_spill_bytes = 32 * 1024;
+        config.exit_grace = Duration::from_millis(50);
+    });
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let running = attempt("flood");
+    recorder.gate.send_replace(false);
+    adapter
+        .deliver_turn(&launch, &turn(&running, "slow burst"))
+        .await
+        .unwrap();
+    recorder.first_text("turn-flood").await;
+    let steered = adapter.steer_turn(&launch, &running, "redirect").await;
+    assert!(
+        steered.is_err(),
+        "the reply cannot outrun a flood past the spill bound: {steered:?}"
+    );
+    recorder.gate.send_replace(true);
+    let _ = adapter.terminate(&launch).await;
+    assert!(
+        !recorder
+            .seen()
+            .iter()
+            .any(|(_, s)| matches!(s, Seen::Settled(..))),
+        "a dropped connection proves nothing about the turn"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminate_with_a_running_turn_reports_no_terminal() {
+    let scratch = Scratch::new("cx-term-open");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let uri = launch.control_channel_uri.clone().unwrap();
+    let pid = mock_pid_in(&instance_dir(&uri)).unwrap();
+    let open = attempt("open");
+    adapter
+        .deliver_turn(&launch, &turn(&open, "slow stream"))
+        .await
+        .unwrap();
+    recorder.first_text("turn-open").await;
+    // Terminate only unsubscribes and joins the pump; the shared host keeps running the turn.
+    adapter.terminate(&launch).await.unwrap();
+    assert!(mock_alive(pid));
+    assert_eq!(recorder.settles_of("turn-open"), 0);
+    assert!(requests(&uri, "turn/interrupt").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_turn_status_is_never_terminal() {
+    let scratch = Scratch::new("cx-status");
+    let a = key("agent-a");
+    let first_recorder = Arc::new(Recorder::default());
+    let first = scratch.adapter(&first_recorder);
+    let (binding, launch) = spawn_session(&first, &scratch, &a, |b| b).await;
+    let uri = launch.control_channel_uri.clone().unwrap();
+    let (weird, after) = (attempt("weird"), attempt("after"));
+    first
+        .deliver_turn(&launch, &turn(&weird, "status:mystery"))
+        .await
+        .unwrap();
+    first
+        .deliver_turn(&launch, &turn(&after, "plain"))
+        .await
+        .unwrap();
+    assert_eq!(
+        first_recorder.settled("turn-after").await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(
+        first_recorder.settles_of("turn-weird"),
+        0,
+        "the unknown status ended nothing"
+    );
+    let weird_id = first.turn_identity(&launch, &weird).await.unwrap();
+    assert_eq!(
+        first.cancel_provider_turn(&launch, &weird, &weird_id).await,
+        CancelOutcome::Unknown
+    );
+    drop(first);
+
+    let recorder = Arc::new(Recorder::default());
+    let reopened = scratch.adapter(&recorder);
+    reopened.reattach(&a, &binding).await.unwrap();
+    assert!(matches!(
+        reopened
+            .resume_tracking(&launch, &weird, Some(&weird_id))
+            .await,
+        Err(PoolError::Launch(_))
+    ));
+    assert_eq!(reopened.turn_identity(&launch, &weird).await, None);
+    assert_eq!(
+        reopened
+            .cancel_provider_turn(&launch, &weird, &weird_id)
+            .await,
+        CancelOutcome::Unknown
+    );
+    assert!(requests(&uri, "turn/interrupt").is_empty());
+    assert_eq!(recorder.settles_of("turn-weird"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejected_turn_start_is_classified_before_acceptance() {
+    let scratch = Scratch::new("cx-reject");
+    let recorder = Arc::new(Recorder::default());
+    let adapter = scratch.adapter(&recorder);
+    let a = key("agent-a");
+    let (_, launch) = spawn_session(&adapter, &scratch, &a, |b| b).await;
+    let limited = attempt("limited");
+    let refused = adapter
+        .deliver_turn(&launch, &turn(&limited, "go reject:usage"))
+        .await;
+    assert!(
+        matches!(refused, Err(PoolError::TurnRejected(_))),
+        "{refused:?}"
+    );
+    let signal = recorder
+        .seen()
+        .into_iter()
+        .find_map(|(_, seen)| match seen {
+            Seen::ProviderError(id, signal) if id == "turn-limited" => Some(signal),
+            _ => None,
+        })
+        .expect("the rejection is reported through on_provider_error");
+    assert_eq!(classify(&signal), ErrorClass::MacroQuotaExhausted);
+    assert_eq!(signal.retry_after_ms, Some(51 * 3_600_000 + 300_000));
+    assert_eq!(
+        recorder.settles_of("turn-limited"),
+        0,
+        "it was never accepted"
+    );
+    assert_eq!(
+        adapter.reconcile_turn(&launch, "intent-limited").await,
+        TurnReconcile::NotExecuted
+    );
+
+    let plain = attempt("plain");
+    let refused = adapter
+        .deliver_turn(&launch, &turn(&plain, "reject this"))
+        .await;
+    assert!(matches!(refused, Err(PoolError::TurnRejected(_))));
+    assert!(
+        !recorder
+            .seen()
+            .iter()
+            .any(|(_, s)| matches!(s, Seen::ProviderError(id, _) if id == "turn-plain")),
+        "a rejection without provider evidence is not a provider error"
+    );
 }

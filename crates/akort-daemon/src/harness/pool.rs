@@ -44,6 +44,23 @@ pub trait TurnObserver: Send + Sync {
         self.on_usage(agent_id, sample)
     }
 
+    /// The thread's cumulative token total counted through `attempt`, reported just before its usage; consumers that persist it do so with the attempt's settle.
+    fn on_thread_watermark<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _account_key: &'a str,
+        _thread_id: &'a str,
+        _total: u64,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// The total committed for `thread_id` under `account_key`; 0 when none was.
+    fn thread_watermark<'a>(&'a self, _account_key: &'a str, _thread_id: &'a str) -> Io<'a, u64> {
+        Box::pin(async { 0 })
+    }
+
     /// The provider rejected or failed `attempt`; `signal` is its classified evidence.
     fn on_provider_error<'a>(
         &'a self,
@@ -261,48 +278,11 @@ impl UsageRecorder {
         Self { daemon, sink }
     }
 
-    /// Mission, role and parent come from daemon state; harness, account and model from the producing session.
     fn usage_call(&self, agent_id: &str, sample: &UsageSample) -> Option<UsageCall> {
-        let (session, call) = (sample.session.as_ref()?, sample.call.as_ref()?);
-        let (mission_id, role_key, parent_agent_id) = self.daemon.read(|state| {
-            let agent = state.get::<v1::Agent>(agent_id)?;
-            let meta = state.internal.agents.get(agent_id)?;
-            Some((
-                meta.mission_id.clone(),
-                agent.role_key.clone(),
-                agent.parent_id.clone(),
-            ))
-        })?;
-        Some(UsageCall {
-            event_id: usage_event_id(agent_id, session, &call.call_key),
-            mission_id,
-            agent_id: agent_id.to_owned(),
-            parent_agent_id,
-            plan_node_id: None,
-            is_coordinator: CanonicalRole::parse(&role_key).is_some_and(coordinates),
-            role_key,
-            account_key: session.account_key.clone(),
-            harness_key: session.harness_key.clone(),
-            model_key: call.model_key.clone(),
-            uncached_in_tokens: call.uncached_input_tokens,
-            cached_read_tokens: call.cached_read_tokens,
-            cache_write_5m_tokens: call.cache_write_5m_tokens,
-            cache_write_1h_tokens: call.cache_write_1h_tokens,
-            output_tokens: call.output_tokens,
-            reasoning_tokens: call.reasoning_tokens,
-            context_window_tokens: call.context_window_tokens,
-            cost_micros: call.cost_micros,
-            occurred_at: chrono::Utc::now(),
-            ..UsageCall::default()
+        self.daemon.read(|state| {
+            crate::telemetry::usage_call_for(state, agent_id, sample, chrono::Utc::now())
         })
     }
-}
-
-fn coordinates(role: CanonicalRole) -> bool {
-    matches!(
-        role,
-        CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
-    )
 }
 
 /// Hex sha256 over the agent, the producing session and its call key, each length-prefixed so a repeat report of one call keeps one id.
@@ -331,6 +311,16 @@ impl TurnObserver for UsageRecorder {
                 self.sink.record_usage_call(&call);
             }
         })
+    }
+
+    // The turn ledger owns attempt-keyed usage: written in the settle tx, or kept in the SettleFailed hold.
+    fn on_attempt_usage<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _sample: UsageSample,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
     }
 
     fn on_file_edit<'a>(

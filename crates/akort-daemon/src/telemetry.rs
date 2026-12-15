@@ -233,8 +233,49 @@ fn insert_guardrail(
     Ok(())
 }
 
+/// The `usage_calls` row for `agent_id`'s `sample`: mission, role and parent from `state`, harness, account and model from the producing session.
+pub(crate) fn usage_call_for(
+    state: &crate::DaemonState,
+    agent_id: &str,
+    sample: &crate::mcp::advisories::UsageSample,
+    occurred_at: DateTime<Utc>,
+) -> Option<UsageCall> {
+    let (session, call) = (sample.session.as_ref()?, sample.call.as_ref()?);
+    let agent = state.get::<v1::Agent>(agent_id)?;
+    let meta = state.internal.agents.get(agent_id)?;
+    Some(UsageCall {
+        event_id: crate::harness::pool::usage_event_id(agent_id, session, &call.call_key),
+        mission_id: meta.mission_id.clone(),
+        agent_id: agent_id.to_owned(),
+        parent_agent_id: agent.parent_id.clone(),
+        plan_node_id: None,
+        is_coordinator: crate::authz::CanonicalRole::parse(&agent.role_key).is_some_and(|role| {
+            matches!(
+                role,
+                crate::authz::CanonicalRole::Root
+                    | crate::authz::CanonicalRole::SubCoordinator
+                    | crate::authz::CanonicalRole::Lead
+            )
+        }),
+        role_key: agent.role_key.clone(),
+        account_key: session.account_key.clone(),
+        harness_key: session.harness_key.clone(),
+        model_key: call.model_key.clone(),
+        uncached_in_tokens: call.uncached_input_tokens,
+        cached_read_tokens: call.cached_read_tokens,
+        cache_write_5m_tokens: call.cache_write_5m_tokens,
+        cache_write_1h_tokens: call.cache_write_1h_tokens,
+        output_tokens: call.output_tokens,
+        reasoning_tokens: call.reasoning_tokens,
+        context_window_tokens: call.context_window_tokens,
+        cost_micros: call.cost_micros,
+        occurred_at,
+        ..UsageCall::default()
+    })
+}
+
 /// Inserts the `usage_calls` row under the agent's next `call_ordinal` and projects it as the `usage` row clients read; a repeated `event_id` changes nothing.
-fn record_usage_call(tx: &mut Tx, call: &UsageCall) -> Result<(), Rejection> {
+pub(crate) fn record_usage_call(tx: &mut Tx, call: &UsageCall) -> Result<(), Rejection> {
     if !insert_usage_call(tx.sql, call).map_err(db_rejection)? {
         return Ok(());
     }

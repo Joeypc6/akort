@@ -179,7 +179,7 @@ async fn fan_out_forwards_attempt_usage_and_provider_errors_to_every_observer() 
     for seam in [first, second] {
         assert_eq!(
             *seam.usage.lock(),
-            [sample.clone()],
+            std::slice::from_ref(&sample),
             "the default on_attempt_usage forwards the sample to on_usage"
         );
         assert_eq!(

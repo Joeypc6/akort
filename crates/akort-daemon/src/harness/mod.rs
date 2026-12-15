@@ -6,6 +6,7 @@ pub mod pool;
 pub mod runner;
 pub mod session_store;
 pub mod settle;
+pub mod transcript;
 pub mod workspace;
 
 use std::collections::BTreeSet;
