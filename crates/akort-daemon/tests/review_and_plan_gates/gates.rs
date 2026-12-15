@@ -422,12 +422,13 @@ async fn mark_done_falls_through_to_the_normal_gate_when_no_nudge_is_written() {
         reasons(&daemon, "staged"),
         ["blocking_finding_open", review_gates::STAGE_CHECK_UNMET]
     );
-    // The first attempt commits this turn's nudge; later attempts fall through to the gate.
+    // The first attempt commits this turn's nudge; later attempts are rejected by Track B's
+    // completion_gate on the spent nudge, before the normal blocker set.
     let _nudge = mark_done(&daemon, "staged").await;
     let done = mark_done(&daemon, "staged").await;
     assert_rejected(&done, IssueCode::GateBlocked);
-    assert_eq!(blocker_kind(&done).as_deref(), Some("lane_blockers"));
-    assert_eq!(blocker_count(&done), 2);
+    assert_eq!(blocker_kind(&done).as_deref(), Some("stages"));
+    assert_eq!(blocker_count(&done), 1);
     assert_accepted(&resolve(&daemon, "f-staged").await);
     assert_eq!(
         reasons(&daemon, "staged"),
@@ -450,7 +451,10 @@ async fn first_incomplete_stage_attempt_commits_the_nudge_despite_other_blockers
         .await
         .expect("edge");
     put_unmet_stage_check(&daemon, "stage-nudge").await;
-    assert_eq!(reasons(&daemon, "nudged"), ["prerequisite_unmet"]);
+    assert_eq!(
+        reasons(&daemon, "nudged"),
+        ["prerequisite_unmet", review_gates::STAGE_CHECK_UNMET]
+    );
     let first = mark_done(&daemon, "nudged").await;
     assert_eq!(phase(&first), v1::ReceiptPhase::Accepted);
     assert_eq!(
