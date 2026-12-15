@@ -391,7 +391,7 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
                 )
             })
         {
-            set_agent_state(tx, &owner, v1::AgentState::Running);
+            set_agent_state(tx, &owner, v1::AgentState::Running)?;
             woke_agent = true;
         }
     }
@@ -516,7 +516,7 @@ pub(crate) fn watch_pr(tx: &mut Tx, request: &v1::WatchPrRequest) -> Decision {
         } else {
             v1::AgentState::Stopped
         };
-        set_agent_state(tx, &agent_id, next_state);
+        set_agent_state(tx, &agent_id, next_state)?;
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
             refresh_mission(tx, &mission_id);
         }

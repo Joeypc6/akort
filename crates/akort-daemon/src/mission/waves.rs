@@ -41,7 +41,9 @@ pub fn seal_wave(_tx: &mut Tx, _request: &v1::SealWaveRequest) -> Decision {
 }
 
 /// `set_agent_state` hook on Done/Failed/Stopped: evaluates the member's wave barrier.
-pub fn on_member_terminal(_tx: &mut Tx, _agent_id: &str) {}
+pub fn on_member_terminal(_tx: &mut Tx, _agent_id: &str) -> Result<(), Rejection> {
+    Ok(())
+}
 
 /// Resume hook: delivers a parked `wake_pending` exactly once.
 pub fn on_parent_resumed(_tx: &mut Tx, _agent_id: &str) -> Result<(), Rejection> {

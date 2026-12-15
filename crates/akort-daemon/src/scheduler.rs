@@ -1615,7 +1615,7 @@ pub(crate) fn rollover(
             return Ok(Some(next));
         }
     }
-    set_agent_state(tx, agent_id, AgentState::Queued);
+    set_agent_state(tx, agent_id, AgentState::Queued)?;
     Ok(None)
 }
 
@@ -2292,7 +2292,7 @@ fn force_migrate_pins(
             .flatten()
             .is_none()
         {
-            set_agent_state(tx, &agent_id, AgentState::Stopped);
+            set_agent_state(tx, &agent_id, AgentState::Stopped)?;
             release_pin(tx, &agent_id, RouteEventKind::Stopped, reason)?;
         }
         if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
@@ -2446,7 +2446,7 @@ pub(crate) fn recovery_pause(
         if tx.get::<v1::Agent>(lead_id).is_none() {
             return Err(not_found());
         }
-        set_agent_state(tx, lead_id, AgentState::Stopped);
+        set_agent_state(tx, lead_id, AgentState::Stopped)?;
         if let Some(meta) = tx.internal().agents.get_mut(lead_id) {
             meta.recovery_paused = true;
         }
@@ -2548,8 +2548,13 @@ fn decide_lead(tx: &mut Tx, recovery_id: &str, lead_id: &str) -> v1::RecoveryLea
                 Some(class),
                 "pinned account is not healthy yet",
             ),
+            None if set_agent_state(tx, lead_id, AgentState::Running).is_err() => outcome(
+                lead_id,
+                S::RecoveryOutcomeFailedRetryable,
+                None,
+                "agent state write rejected",
+            ),
             None => {
-                set_agent_state(tx, lead_id, AgentState::Running);
                 continue_turn(tx, lead_id);
                 if let Some(meta) = tx.internal().agents.get_mut(lead_id) {
                     meta.recovery_paused = false;
@@ -3178,7 +3183,7 @@ pub(crate) mod tests {
         let old = submit_spawn(&daemon, spawn()).await.result.expect("old").id;
         let done = old.clone();
         daemon
-            .host(move |tx| Ok(crate::mission::set_agent_state(tx, &done, AgentState::Done)))
+            .host(move |tx| crate::mission::set_agent_state(tx, &done, AgentState::Done))
             .await
             .expect("host")
             .expect("mark done");
@@ -3573,7 +3578,7 @@ pub(crate) mod tests {
                 for id in waves {
                     tx.remove::<v1::Wave>(&id);
                 }
-                set_agent_state(tx, &a, AgentState::Waiting);
+                set_agent_state(tx, &a, AgentState::Waiting)?;
                 Ok(())
             })
             .await

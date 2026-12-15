@@ -17,7 +17,7 @@ pub fn notify_watcher_parent(_tx: &mut Tx, _request: &v1::NotifyWatcherParentReq
 /// `set_watcher` hook: ENABLE upserts the cursor; DISABLE/REMOVE bump its generation.
 pub fn on_set_watcher(
     _tx: &mut Tx,
-    _rule_id: &str,
+    _watcher_id: &str,
     _action: v1::WatcherAction,
 ) -> Result<(), Rejection> {
     Ok(())

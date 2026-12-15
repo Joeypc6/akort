@@ -373,10 +373,16 @@ pub(crate) fn refresh_mission(tx: &mut Tx, mission_id: &str) {
     }
 }
 
-pub(crate) fn set_agent_state(tx: &mut Tx, agent_id: &str, state: AgentState) -> Option<u64> {
-    let mut agent = tx.get::<v1::Agent>(agent_id).cloned()?;
+pub(crate) fn set_agent_state(
+    tx: &mut Tx,
+    agent_id: &str,
+    state: AgentState,
+) -> Result<Option<u64>, crate::error::Rejection> {
+    let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
+        return Ok(None);
+    };
     if agent_state(&agent) == Some(state) && agent.overlay.is_none() {
-        return Some(revision(&agent.r#ref));
+        return Ok(Some(revision(&agent.r#ref)));
     }
     agent.state = Some(state as i32);
     if !matches!(
@@ -391,9 +397,9 @@ pub(crate) fn set_agent_state(tx: &mut Tx, agent_id: &str, state: AgentState) ->
         state,
         AgentState::Done | AgentState::Failed | AgentState::Stopped
     ) {
-        waves::on_member_terminal(tx, agent_id);
+        waves::on_member_terminal(tx, agent_id)?;
     }
-    Some(rev)
+    Ok(Some(rev))
 }
 
 pub(crate) fn create_project(tx: &mut Tx, request: &v1::CreateProjectRequest) -> Decision {
@@ -1041,7 +1047,7 @@ pub(crate) fn answer_request(tx: &mut Tx, request: &v1::AnswerRequestRequest) ->
             .get::<v1::Agent>(&source)
             .is_some_and(|agent| agent_state(agent) == Some(AgentState::NeedsYou))
     {
-        set_agent_state(tx, &source, AgentState::Running);
+        set_agent_state(tx, &source, AgentState::Running)?;
     }
     if let Some(mission_id) = mission_of_agent(tx.state(), &source) {
         refresh_mission(tx, &mission_id);
@@ -1095,7 +1101,7 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
     ) {
         return Ok(false);
     }
-    set_agent_state(tx, agent_id, AgentState::Stopped);
+    set_agent_state(tx, agent_id, AgentState::Stopped)?;
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.explicit_stop = true;
     }
@@ -1219,7 +1225,7 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
     {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
+    let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
     scheduler::continue_turn(tx, &agent_id);
     if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
         meta.explicit_stop = false;
@@ -1295,7 +1301,7 @@ pub(crate) fn restart_in_tx(
             label: format!("restarted:{policy_label}"),
         })),
     });
-    let rev = set_agent_state(tx, &agent_id, AgentState::Running).unwrap_or_default();
+    let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
     if !mission_id.is_empty() {
         refresh_mission(tx, &mission_id);
     }
@@ -1839,7 +1845,7 @@ fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::err
         tx.remove::<v1::QueueItem>(&qid);
     }
     if let Some((agent_id, turn_id)) = s.started_turn {
-        start_turn(tx, &agent_id, turn_id);
+        start_turn(tx, &agent_id, turn_id)?;
     }
     settle_outbox_receipt(
         tx,
@@ -2080,16 +2086,17 @@ fn close_send(
 }
 
 /// A dispatched Send's turn begins: the agent's turn advances and it is marked Running.
-fn start_turn(tx: &mut Tx, agent_id: &str, turn_id: String) {
+fn start_turn(tx: &mut Tx, agent_id: &str, turn_id: String) -> Result<(), crate::error::Rejection> {
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.turn_id = turn_id;
         meta.turn_generation += 1;
         meta.turn_settled = false;
     }
-    set_agent_state(tx, agent_id, AgentState::Running);
+    set_agent_state(tx, agent_id, AgentState::Running)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
         refresh_mission(tx, &mission_id);
     }
+    Ok(())
 }
 
 impl AkortDaemon {
@@ -2505,8 +2512,8 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
         tx.put(watcher);
         (rev, result)
     };
-    watchers::on_set_watcher(tx, &rule_id, action)?;
-    set_agent_state(tx, &agent_id, next_state);
+    watchers::on_set_watcher(tx, &watcher_id, action)?;
+    set_agent_state(tx, &agent_id, next_state)?;
     if let Some(mission_id) = mission_of_agent(tx.state(), &agent_id) {
         refresh_mission(tx, &mission_id);
     }
