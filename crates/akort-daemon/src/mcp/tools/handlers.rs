@@ -1132,7 +1132,9 @@ pub(super) async fn dispatch_lease_manage(
                     )));
                 }
             };
-            let plan_node_id = opt_str(args, "plan_node_id")?.unwrap_or_default().to_owned();
+            let plan_node_id = opt_str(args, "plan_node_id")?
+                .unwrap_or_default()
+                .to_owned();
             let target = default_target(daemon, actor, None, None, None, None, Some(&holder_id));
             let receipt = daemon
                 .submit(
