@@ -28,10 +28,10 @@ pub mod verify;
 
 use grants::unsettled_claims;
 pub(crate) use grants::{grant_files, release_files};
+use review_gates::prerequisite_blockers;
 pub use review_gates::{
     blockers_for, context_window_for, family_of, lane_blockers, lane_gate, lane_pr, untriaged,
 };
-use review_gates::{finding_state, prerequisite_blockers};
 pub(crate) use review_gates::{
     land_lane, mark_done, review_submit, triage_finding, update_finding,
 };
@@ -139,7 +139,17 @@ pub(crate) fn add_edge(
         required_output: required_output.to_owned(),
     };
     tx.put(edge.clone());
+    bump_structure(tx, prerequisite);
+    bump_structure(tx, dependent);
     Ok(edge)
+}
+
+/// Records an edge-set change on `node_id`; a milestone boundary id has no live node and is skipped.
+fn bump_structure(tx: &mut Tx, node_id: &str) {
+    if let Some(mut node) = tx.get::<v1::PlanNode>(node_id).cloned() {
+        node.structural_revision += 1;
+        put_node(tx, node);
+    }
 }
 
 pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision {
@@ -147,6 +157,14 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
     let mut node = live_node(tx, &node_id)?;
     expect_revision(&request.meta, node.revision)?;
     let patch = request.patch_ref.clone().ok_or_else(invalid)?;
+    let structure = |n: &v1::PlanNode| {
+        (
+            n.owner.clone(),
+            n.exclusive_resource.clone(),
+            n.worktree_ref.clone(),
+        )
+    };
+    let before = structure(&node);
     match patch.kind.as_str() {
         "owner" => node.owner = patch.id,
         "exclusive_resource" => {
@@ -155,6 +173,9 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
         "worktree" => node.worktree_ref = Some(patch),
         "review_round_override" => review_gates::apply_round_override(tx, &node_id, &patch)?,
         _ => return Err(unsupported()),
+    }
+    if structure(&node) != before {
+        node.structural_revision += 1;
     }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
     let rev = put_node(tx, node);
@@ -310,7 +331,7 @@ fn decode_run_selection(
     Ok(BTreeSet::from([selection_ref.id.clone()]))
 }
 
-/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, prerequisites done.
+/// Whether `run_ready` would launch `node`: in `mission_id`, idle, owner not running, prerequisites done, contract outputs published.
 pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNode) -> bool {
     let Some(node_meta) = state.internal.nodes.get(&node.id) else {
         return false;
@@ -340,6 +361,7 @@ pub fn node_launchable(state: &DaemonState, mission_id: &str, node: &v1::PlanNod
                         .is_some_and(|meta| meta.done)
                 })
         })
+        && contracts::required_outputs_met(state, &node.id)
 }
 
 pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision {
@@ -372,7 +394,6 @@ pub(crate) fn run_ready(tx: &mut Tx, request: &v1::RunReadyRequest) -> Decision 
                 .as_ref()
                 .is_none_or(|filter| filter.contains(&node.id))
                 && node_launchable(tx.state(), &mission_id, node)
-                && contracts::required_outputs_blockers(tx.state(), tx.env, &node.id).is_empty()
         })
         .cloned()
         .collect();
@@ -764,27 +785,6 @@ fn pending_lane_intents(
     Ok(count)
 }
 
-fn open_blocking_findings(state: &DaemonState, lane_id: &str) -> u64 {
-    state
-        .tables
-        .findings
-        .values()
-        .filter(|finding| {
-            let blocking = matches!(
-                finding
-                    .severity
-                    .and_then(|raw| v1::Severity::try_from(raw).ok()),
-                Some(v1::Severity::P0 | v1::Severity::P1)
-            );
-            let open = matches!(
-                finding_state(finding),
-                Some(v1::FindingState::Open | v1::FindingState::Assigned)
-            );
-            finding.lane_id == lane_id && finding.kind.is_none() && blocking && open
-        })
-        .count() as u64
-}
-
 /// Claims an effect against a live node; a claim racing after the node was folded fails.
 pub(crate) fn claim_effect(
     tx: &mut Tx,
@@ -986,12 +986,8 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
                 untriaged_count,
             ));
         }
-        let blockers = if lane_pr(tx.state(), &node.id).is_some() {
-            lane_blockers(tx.state(), tx.env, &node.id, None).len() as u64
-        } else {
-            prerequisite_blockers(tx.state(), tx.env, &node.id).len() as u64
-                + open_blocking_findings(tx.state(), &node.id)
-        };
+        let blockers = prerequisite_blockers(tx.state(), tx.env, &node.id).len() as u64
+            + review_gates::blocking_findings(tx.state(), &node.id).len() as u64;
         if blockers > 0 {
             return Err(gate_blocked(
                 tx.make_ref("lane_blockers", &node.id, node.revision),
@@ -1087,14 +1083,18 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
                 tx.remove::<v1::Edge>(&key);
             }
             (true, false) => {
+                let survivor = edge.dependent_id.clone();
                 edge.prerequisite_id = request.milestone_id.clone();
                 bump(&mut edge.r#ref);
                 tx.put(edge);
+                bump_structure(tx, &survivor);
             }
             (false, true) => {
+                let survivor = edge.prerequisite_id.clone();
                 edge.dependent_id = request.milestone_id.clone();
                 bump(&mut edge.r#ref);
                 tx.put(edge);
+                bump_structure(tx, &survivor);
                 live_blockers += 1;
             }
             (false, false) => {}

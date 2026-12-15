@@ -1831,7 +1831,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "needs Track A require_phase_lease"]
     async fn exclusive_resource_without_a_verify_lease_is_gate_blocked() {
         let root = TempDir::new("lease");
         let (repo, base, head) = rename_repo(&root.0);

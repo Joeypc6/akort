@@ -226,6 +226,9 @@ pub struct ReviewBinding {
     /// `PlanNode.review_generation` the reviewer was bound at.
     #[serde(default)]
     pub review_generation: u64,
+    /// Review admitted under this binding; a re-submit on it never consumes another round.
+    #[serde(default)]
+    pub admitted_review_id: Option<String>,
 }
 
 impl Default for AgentMeta {
@@ -317,6 +320,9 @@ pub struct NodeMeta {
     /// Review rounds submitted against this node; a fresh reviewer never resets it.
     #[serde(default)]
     pub review_rounds: u32,
+    /// False only on nodes predating `review_rounds`; the first submit seeds the count from `review_count`.
+    #[serde(default)]
+    pub review_rounds_seeded: bool,
     /// Lead/Coordinator reason allowing a review round beyond the second.
     #[serde(default)]
     pub review_round_override: Option<String>,
@@ -326,6 +332,9 @@ pub struct NodeMeta {
     /// Review generation of the latest APPROVE.
     #[serde(default)]
     pub last_approve_generation: Option<u64>,
+    /// `ownership_version` at the latest APPROVE; locks granted after it form the review delta.
+    #[serde(default)]
+    pub approved_ownership_version: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

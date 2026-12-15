@@ -154,16 +154,6 @@ pub(crate) fn lane_policy(_state: &DaemonState, _lane_id: &str) -> LanePolicy {
     LanePolicy::default()
 }
 
-// replaced by Track A at merge
-fn require_phase_lease(
-    _state: &DaemonState,
-    _env: &str,
-    _node_id: &str,
-    _phase: v1::LeasePhase,
-) -> Result<(), Rejection> {
-    Ok(())
-}
-
 /// Reason an attempt settles with when its node's `exclusive_resource` has no active VERIFY lease.
 pub const LEASE_REQUIRED: &str = "exclusive_resource_lease_required";
 
@@ -178,7 +168,7 @@ pub(crate) fn require_verify_lease(
         .as_deref()
         .is_some_and(|resource| !resource.is_empty())
     {
-        require_phase_lease(state, env, &node.id, v1::LeasePhase::Verify)?;
+        crate::process::require_phase_lease(state, env, &node.id, v1::LeasePhase::Verify)?;
     }
     Ok(())
 }

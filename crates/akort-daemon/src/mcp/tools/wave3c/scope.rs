@@ -28,21 +28,28 @@ pub(in crate::mcp::tools) async fn plan_lane_inspect(
         mission_id,
         node_id: Some(node_id.clone()),
     };
+    let state_lock = daemon.store.state.clone();
+    let gated = daemon
+        .query_ledger(move |sql| {
+            let state = &*state_lock.read();
+            let Some(gate) = plan_engine::lane_gate(state, sql, &env_id, &target)? else {
+                return Ok(None);
+            };
+            let blockers = match gate.blockers_ref.as_ref() {
+                Some(bref) => plan_engine::blockers_for(state, sql, &env_id, bref)?,
+                None => Vec::new(),
+            };
+            Ok(Some((gate, blockers)))
+        })
+        .await?;
     let payload = daemon
         .read_visible(actor, scope, move |state, viewer| {
             let node = state
                 .get::<v1::PlanNode>(&node_id)
                 .filter(|_| authz::agent_can_see_node(state, viewer, &node_id))?;
-            let gate = plan_engine::lane_gate(state, &env_id, &target)?;
+            let (gate, blockers) = gated?;
             let meta = state.internal.nodes.get(&node_id);
-            let mut reasons: Vec<String> = gate
-                .blockers_ref
-                .as_ref()
-                .map(|bref| plan_engine::blockers_for(state, &env_id, bref))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|b| b.reason_code)
-                .collect();
+            let mut reasons: Vec<String> = blockers.into_iter().map(|b| b.reason_code).collect();
             reasons.sort();
             reasons.dedup();
             let (mut open, mut resolved, mut deferred, mut p0_open) = (0u32, 0u32, 0u32, 0u32);

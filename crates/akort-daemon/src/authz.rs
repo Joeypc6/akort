@@ -655,35 +655,26 @@ fn check_review_binding(
             "review_submit from a reviewer superseded on its review slot",
         ));
     }
-    let bound_node = if binding.lane_id.is_empty() {
-        binding.plan_id.as_str()
-    } else {
-        binding.lane_id.as_str()
+    let Some(node) = state.get::<v1::PlanNode>(node_id) else {
+        return Err(Status::permission_denied(format!(
+            "review_submit target {node_id} is not a plan node"
+        )));
     };
-    if bound_node.is_empty() || bound_node != node_id {
-        return Err(Status::permission_denied(format!(
-            "review_submit target {node_id} does not match bound review node {bound_node}"
-        )));
+    let request = v1::ReviewSubmitRequest {
+        reviewed_sha: reviewed_sha.to_owned(),
+        review_slot_id: review_slot_id.to_owned(),
+        review_round,
+        ..Default::default()
+    };
+    // A stale binding passes authz so decide answers REVISION_CONFLICT with the current counter.
+    match crate::plan_engine::review_gates::binding_matches(binding, &request, node) {
+        Err(crate::plan_engine::review_gates::BindingMismatch::Subject) => {
+            Err(Status::permission_denied(format!(
+                "review_submit for {node_id} at {reviewed_sha:?}, slot {review_slot_id:?}, round {review_round} does not match the reviewer's binding"
+            )))
+        }
+        Ok(()) | Err(crate::plan_engine::review_gates::BindingMismatch::Stale(_)) => Ok(()),
     }
-    if !binding.head_sha.is_empty() && binding.head_sha != reviewed_sha {
-        return Err(Status::permission_denied(format!(
-            "review_submit reviewed_sha {reviewed_sha:?} does not match bound head_sha {:?}",
-            binding.head_sha
-        )));
-    }
-    if binding.review_slot_id != review_slot_id {
-        return Err(Status::permission_denied(format!(
-            "review_submit review_slot_id {review_slot_id:?} does not match bound slot {:?}",
-            binding.review_slot_id
-        )));
-    }
-    if binding.round != review_round {
-        return Err(Status::permission_denied(format!(
-            "review_submit review_round {review_round} is not the current round {}",
-            binding.round
-        )));
-    }
-    Ok(())
 }
 
 fn non_empty(value: Option<&String>) -> Option<&str> {
@@ -1241,6 +1232,13 @@ pub fn authorize_command_with_sql(
             ))),
             CommandAction::DeclareResource => Err(Status::permission_denied(
                 "paired device is not authorized for owner-only command DeclareResourceRequest",
+            )),
+            CommandAction::ReviewDelta => Err(Status::permission_denied(
+                "review_delta requires root or owner",
+            )),
+            // review_submit's binding and round-budget exemption is the Owner's alone; decide relies on this deny.
+            CommandAction::ReviewSubmit { .. } => Err(Status::permission_denied(
+                "review_submit requires a bound reviewer or the owner",
             )),
             _ => Ok(()),
         },

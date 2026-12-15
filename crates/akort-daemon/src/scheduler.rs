@@ -19,6 +19,7 @@ use crate::mission::{
     bump, enum_field, expect_revision, mission_of_agent, pause_phase, refresh_mission, required,
     revision, set_agent_state, target,
 };
+use crate::plan_engine::review_gates;
 use crate::staging::{STAGED_BATCH_KIND, read_sealed, target_key};
 use crate::state::{
     AccountMeta, AgentMeta, DaemonState, PendingRouteSwitch, ReviewBinding, account_health,
@@ -386,6 +387,13 @@ pub(crate) fn install_pin(
     );
     if let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() {
         agent.pin_ref = pin.r#ref.clone();
+        if agent.overlay.as_ref().is_some_and(|overlay| {
+            overlay.error.as_ref().is_some_and(|error| {
+                error.reason_code == review_gates::WAITING_ON_CROSS_FAMILY_QUOTA
+            })
+        }) {
+            agent.overlay = None;
+        }
         bump(&mut agent.r#ref);
         tx.put(agent);
     }
@@ -428,11 +436,106 @@ pub(crate) fn install_pin(
     pin
 }
 
+/// Whose route a reviewer must not share a family with: the subject's owner, or the spawning parent for an ownerless spec review.
+fn review_author(state: &DaemonState, binding: &ReviewBinding, parent_id: &str) -> Option<String> {
+    let (subject, spec) = review_gates::binding_subject(binding);
+    state
+        .get::<v1::PlanNode>(subject)
+        .map(|node| node.owner.clone())
+        .filter(|owner| !owner.is_empty())
+        .or_else(|| spec.then(|| parent_id.to_owned()))
+}
+
+/// The review author of a live bound reviewer agent; `None` for any other agent.
+fn reviewer_author(state: &DaemonState, agent_id: &str) -> Option<String> {
+    let binding = state
+        .internal
+        .agents
+        .get(agent_id)?
+        .review_binding
+        .as_ref()?;
+    let parent_id = state
+        .get::<v1::Agent>(agent_id)
+        .and_then(|agent| agent.parent_id.clone())
+        .unwrap_or_default();
+    review_author(state, binding, &parent_id)
+}
+
+/// Cross-family rule for a route a reviewer would run on; `author == None` always passes.
+fn cross_family_ok(
+    state: &DaemonState,
+    author: Option<&str>,
+    route: &v1::RouteTarget,
+) -> Result<(), crate::error::Rejection> {
+    author.map_or(Ok(()), |author| {
+        review_gates::check_cross_family(state, author, &route.harness_key, &route.model_key)
+    })
+}
+
+/// The typed wait for a reviewer that has no admitting cross-family route; `None` when its author has no pinned route to differ from.
+fn cross_family_wait(state: &DaemonState, author: Option<&str>) -> Option<crate::error::Rejection> {
+    let author = author.filter(|author| {
+        state
+            .get::<v1::Pin>(author)
+            .is_some_and(|pin| pin.route.is_some())
+    })?;
+    Some(crate::error::gate_blocked(
+        v1::Ref {
+            kind: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+            id: author.to_owned(),
+            ..Default::default()
+        },
+        1,
+    ))
+}
+
+fn waits_on_cross_family_quota(state: &DaemonState, agent_id: &str) -> bool {
+    state
+        .get::<v1::Agent>(agent_id)
+        .and_then(|agent| agent.overlay.as_ref()?.error.as_ref())
+        .is_some_and(|error| error.reason_code == review_gates::WAITING_ON_CROSS_FAMILY_QUOTA)
+}
+
+/// A route the reviewer may run on (its pin or a policy entry) that an account now admits.
+/// A green report on one account says nothing about the cross-family rule, so the wait overlay outlives it until this holds.
+fn cross_family_route_recovered(state: &DaemonState, agent_id: &str, now_ms: i64) -> bool {
+    let author = reviewer_author(state, agent_id);
+    let policy = state
+        .internal
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.policy_id.as_ref())
+        .and_then(|id| state.get::<v1::FallbackPolicy>(id));
+    let pinned = state
+        .get::<v1::Pin>(agent_id)
+        .and_then(|pin| pin.route.clone());
+    let chain = policy.map(|policy| policy_routes(state, policy));
+    pinned
+        .into_iter()
+        .chain(chain.into_iter().flatten().map(|candidate| candidate.route))
+        .any(|route| {
+            cross_family_ok(state, author.as_deref(), &route).is_ok()
+                && !ranked_accounts(state, &route.pool_key, now_ms).is_empty()
+        })
+}
+
+/// A route with no admitting account: the typed cross-family wait for a reviewer, a plain `GATE_BLOCKED` otherwise.
+fn no_account(state: &DaemonState, agent_id: &str) -> crate::error::Rejection {
+    cross_family_wait(state, reviewer_author(state, agent_id).as_deref())
+        .unwrap_or_else(|| issue(IssueCode::GateBlocked))
+}
+
 fn resolve_route_account(
     tx: &Tx,
+    agent_id: &str,
     target_route: &v1::RouteTarget,
     target_account_key: Option<&str>,
 ) -> Result<String, crate::error::Rejection> {
+    cross_family_ok(
+        tx.state(),
+        reviewer_author(tx.state(), agent_id).as_deref(),
+        target_route,
+    )?;
     if tx
         .get::<v1::Pool>(&target_route.pool_key)
         .is_some_and(|pool| pool.harness_key != target_route.harness_key)
@@ -451,7 +554,7 @@ fn resolve_route_account(
                 return Err(invalid());
             }
             if !account_admits(tx.state(), key, now_ms(tx)) {
-                return Err(issue(IssueCode::GateBlocked));
+                return Err(no_account(tx.state(), agent_id));
             }
             Ok(key.to_owned())
         }
@@ -461,7 +564,7 @@ fn resolve_route_account(
                 tx.get::<v1::Account>(key)
                     .is_some_and(|a| a.harness_key == target_route.harness_key)
             })
-            .ok_or_else(|| issue(IssueCode::GateBlocked)),
+            .ok_or_else(|| no_account(tx.state(), agent_id)),
     }
 }
 
@@ -525,6 +628,18 @@ fn settle_pending_route_rejected(
     current_revision: u64,
     winner: Option<v1::Ref>,
 ) -> Result<(), crate::error::Rejection> {
+    settle_pending_route_blocked(tx, agent_id, pending, code, current_revision, winner, None)
+}
+
+fn settle_pending_route_blocked(
+    tx: &mut Tx,
+    agent_id: &str,
+    pending: PendingRouteSwitch,
+    code: IssueCode,
+    current_revision: u64,
+    winner: Option<v1::Ref>,
+    blockers: Option<v1::Ref>,
+) -> Result<(), crate::error::Rejection> {
     let Some(device_id) = resolve_pending_route_device(tx, &pending)? else {
         return Ok(());
     };
@@ -541,6 +656,8 @@ fn settle_pending_route_rejected(
                 code: Some(code as i32),
                 current_revision: (code == IssueCode::RevisionConflict).then_some(current_revision),
                 winner,
+                blocker_count: blockers.as_ref().map(|_| 1),
+                blockers,
                 ..Default::default()
             }),
             ..Default::default()
@@ -617,7 +734,7 @@ pub(crate) fn pin_initial_route(
         return Err(invalid());
     }
     let mode = validate_route(route, &exec_env)?;
-    let account_key = resolve_route_account(tx, route, None)?;
+    let account_key = resolve_route_account(tx, agent_id, route, None)?;
     let generation = crate::mcp::auth::next_pin_generation(tx, agent_id, 1)?;
     let pin = install_pin(
         tx,
@@ -671,8 +788,12 @@ pub(crate) fn set_agent_route(tx: &mut Tx, request: &v1::SetAgentRouteRequest) -
         }
         return Err(rejection);
     }
-    let account_key =
-        resolve_route_account(tx, &target_route, request.target_account_key.as_deref())?;
+    let account_key = resolve_route_account(
+        tx,
+        &request.agent_id,
+        &target_route,
+        request.target_account_key.as_deref(),
+    )?;
     let turn_settled = tx
         .internal_ref()
         .agents
@@ -1005,10 +1126,25 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         Some((binding, _)) => task.with_review_binding(binding)?,
         None => task,
     };
+    let author = review
+        .as_ref()
+        .and_then(|(binding, _)| review_author(tx.state(), binding, &request.parent_id));
     if let Some((binding, Some(reviewer_id))) = review.clone() {
-        return reuse_reviewer(tx, &reviewer_id, binding, task);
+        let warm_cross_family = tx
+            .get::<v1::Pin>(&reviewer_id)
+            .and_then(|pin| pin.route.as_ref())
+            .is_none_or(|route| cross_family_ok(tx.state(), author.as_deref(), route).is_ok());
+        if warm_cross_family {
+            return reuse_reviewer(tx, &reviewer_id, binding, task);
+        }
     }
     let review_binding = review.map(|(binding, _)| binding);
+    let mut family_blocked: Option<crate::error::Rejection> = None;
+    let mut cross_family = |state: &DaemonState, route: &v1::RouteTarget| {
+        cross_family_ok(state, author.as_deref(), route)
+            .map_err(|rejection| family_blocked.get_or_insert(rejection).clone())
+            .is_ok()
+    };
     let pool_hint = request
         .route_ref
         .as_ref()
@@ -1034,7 +1170,7 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
                 || candidate.ordinal == active
                 || candidate.trigger.on_macro_quota
                 || candidate.trigger.on_provider_outage_after_secs.is_some();
-            if !switch_allowed {
+            if !switch_allowed || !cross_family(tx.state(), &candidate.route) {
                 continue;
             }
             if let Some(account) =
@@ -1063,7 +1199,9 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             effort_key: None,
             execution_mode: Some(RouteExecutionMode::LocalExecution as i32),
         };
-        if let Some(account) = ranked_accounts(tx.state(), &pool_hint, now).first() {
+        if cross_family(tx.state(), &route)
+            && let Some(account) = ranked_accounts(tx.state(), &pool_hint, now).first()
+        {
             chosen = Some((0, route, account.clone()));
         }
     } else if let Some(parent_route) = tx
@@ -1071,11 +1209,19 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
         .and_then(|pin| pin.route.clone())
     {
         validate_route(&parent_route, &exec_env)?;
-        if let Some(account) = ranked_accounts(tx.state(), &parent_route.pool_key, now).first() {
+        if cross_family(tx.state(), &parent_route)
+            && let Some(account) = ranked_accounts(tx.state(), &parent_route.pool_key, now).first()
+        {
             chosen = Some((0, parent_route, account.clone()));
         }
     } else {
         return Err(invalid());
+    }
+    if chosen.is_none()
+        && let Some(rejection) =
+            family_blocked.or_else(|| cross_family_wait(tx.state(), author.as_deref()))
+    {
+        return Err(rejection);
     }
 
     let agent_id = tx.next_id("agent");
@@ -1370,8 +1516,9 @@ fn resolve_review(
         round: last_round + 1,
         tail_items: request.tail_items.clone(),
         plan_id,
-        structural_revision: 0,
-        review_generation: 0,
+        structural_revision: subject.structural_revision,
+        review_generation: subject.review_generation,
+        admitted_review_id: None,
     };
     Ok(Some((binding, live_holder)))
 }
@@ -1534,9 +1681,15 @@ pub(crate) fn rollover(
     let route = pin.route.clone().unwrap_or_default();
     let current_account = pin.account_key.clone();
     let now = now_ms(tx);
-    let tier1 = ranked_accounts(tx.state(), &route.pool_key, now)
-        .into_iter()
-        .find(|account| *account != current_account);
+    let author = reviewer_author(tx.state(), agent_id);
+    let tier1 = cross_family_ok(tx.state(), author.as_deref(), &route)
+        .is_ok()
+        .then(|| {
+            ranked_accounts(tx.state(), &route.pool_key, now)
+                .into_iter()
+                .find(|account| *account != current_account)
+        })
+        .flatten();
     if let Some(account) = tier1 {
         let next = install_pin(
             tx,
@@ -1577,7 +1730,9 @@ pub(crate) fn rollover(
                 Some(_) => false,
                 None => true,
             };
-            if !triggered {
+            if !triggered
+                || cross_family_ok(tx.state(), author.as_deref(), &candidate.route).is_err()
+            {
                 continue;
             }
             let Ok(mode) = validate_route(&candidate.route, &exec_env) else {
@@ -1616,6 +1771,18 @@ pub(crate) fn rollover(
         }
     }
     set_agent_state(tx, agent_id, AgentState::Queued);
+    if cross_family_wait(tx.state(), author.as_deref()).is_some() {
+        // The queue write stays so the account cooldown commits; the overlay makes the wait readable on the agent row.
+        set_overlay(
+            tx,
+            agent_id,
+            &v1::ProviderError {
+                class: Some(ErrorClass::MacroQuotaExhausted as i32),
+                reason_code: review_gates::WAITING_ON_CROSS_FAMILY_QUOTA.to_owned(),
+                ..Default::default()
+            },
+        );
+    }
     Ok(None)
 }
 
@@ -1663,8 +1830,8 @@ pub(crate) fn report_provider_error(
                     .unwrap_or(i64::MAX)
                     .saturating_mul(1_000);
                 if now.saturating_sub(since) >= threshold_ms {
-                    next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
                     clear_overlay(tx, agent_id);
+                    next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
                 }
             }
         }
@@ -1690,8 +1857,8 @@ pub(crate) fn report_provider_error(
                 bump(&mut account.r#ref);
                 tx.put(account);
             }
-            next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
             clear_overlay(tx, agent_id);
+            next_pin = rollover(tx, agent_id, Some(class), "provider_error")?;
         }
         ErrorClass::SessionLost => {
             let turn = tx
@@ -1773,6 +1940,11 @@ pub(crate) fn report_green(
         .map(|pin| pin.agent_id.clone())
         .collect();
     for agent_id in &pinned {
+        if waits_on_cross_family_quota(tx.state(), agent_id)
+            && !cross_family_route_recovered(tx.state(), agent_id, now_ms(tx))
+        {
+            continue;
+        }
         clear_overlay(tx, agent_id);
     }
     if !active_after {
@@ -1826,28 +1998,37 @@ pub(crate) fn report_green(
     Ok(failed_back)
 }
 
+fn policy_primary(state: &DaemonState, agent_id: &str) -> Option<v1::RouteTarget> {
+    state
+        .internal
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.policy_id.as_ref())
+        .and_then(|id| state.get::<v1::FallbackPolicy>(id))
+        .and_then(|policy| policy.primary.clone())
+}
+
+/// The agent policy's primary route, provided a reviewer agent may run on it.
+fn failback_primary(
+    state: &DaemonState,
+    agent_id: &str,
+) -> Result<v1::RouteTarget, crate::error::Rejection> {
+    let primary = policy_primary(state, agent_id).ok_or_else(invalid)?;
+    cross_family_ok(state, reviewer_author(state, agent_id).as_deref(), &primary)?;
+    Ok(primary)
+}
+
 fn move_to_primary(
     tx: &mut Tx,
     agent_id: &str,
     reason: &str,
 ) -> Result<v1::Pin, crate::error::Rejection> {
     let pin = tx.get::<v1::Pin>(agent_id).cloned().ok_or_else(not_found)?;
-    let meta = tx
-        .internal_ref()
-        .agents
-        .get(agent_id)
-        .cloned()
-        .unwrap_or_default();
-    let policy = meta
-        .policy_id
-        .as_ref()
-        .and_then(|id| tx.get::<v1::FallbackPolicy>(id).cloned())
-        .ok_or_else(invalid)?;
-    let primary = policy.primary.clone().ok_or_else(invalid)?;
+    let primary = failback_primary(tx.state(), agent_id)?;
     let account = ranked_accounts(tx.state(), &primary.pool_key, now_ms(tx))
         .into_iter()
         .next()
-        .ok_or_else(|| issue(IssueCode::GateBlocked))?;
+        .ok_or_else(|| no_account(tx.state(), agent_id))?;
     if let Some(lease) = pin.inference_slot_lease_id.clone() {
         crate::remote::enqueue_slot_release(tx, agent_id, &lease);
     }
@@ -1922,14 +2103,20 @@ pub(crate) fn turn_boundary(
                 .map(|agent| agent.execution_environment_id.clone())
                 .filter(|env| !env.is_empty())
                 .unwrap_or_else(|| tx.env.to_owned());
+            let mut blocked_on = None;
             let resolved = v1::RouteTarget::decode(pending.route_bytes.as_slice())
                 .ok()
                 .filter(|route| !route.model_key.is_empty())
                 .and_then(|target_route| {
                     let mode = validate_route(&target_route, &exec_env).ok()?;
-                    let account_key =
-                        resolve_route_account(tx, &target_route, pending.account_key.as_deref())
-                            .ok()?;
+                    let account_key = resolve_route_account(
+                        tx,
+                        agent_id,
+                        &target_route,
+                        pending.account_key.as_deref(),
+                    )
+                    .map_err(|rejection| blocked_on = rejection.issue().blockers.clone())
+                    .ok()?;
                     Some((target_route, mode, account_key))
                 });
             if let Some((target_route, mode, account_key)) = resolved {
@@ -1949,17 +2136,28 @@ pub(crate) fn turn_boundary(
                 settle_pending_route_completed(tx, agent_id, pending, &next)?;
                 return Ok(Some(next));
             }
-            settle_pending_route_rejected(
+            settle_pending_route_blocked(
                 tx,
                 agent_id,
                 pending,
                 IssueCode::GateBlocked,
                 pin_generation,
                 existing_pin.as_ref().and_then(|pin| pin.r#ref.clone()),
+                blocked_on,
             )?;
         }
     }
     if !meta.failback_pending {
+        return Ok(None);
+    }
+    let primary = policy_primary(tx.state(), agent_id);
+    let author = reviewer_author(tx.state(), agent_id);
+    if primary.is_some_and(|route| cross_family_ok(tx.state(), author.as_deref(), &route).is_err())
+    {
+        // A reviewer never fails back onto its author's family; it stays on the cross-family fallback.
+        if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+            meta.failback_pending = false;
+        }
         return Ok(None);
     }
     move_to_primary(tx, agent_id, "failback_next_turn").map(Some)

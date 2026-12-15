@@ -515,6 +515,8 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "resource_key": string(),
                 "holder_id": string(),
                 "slots": integer(),
+                "phase": choice(&["build", "verify", "gate"]),
+                "plan_node_id": string(),
                 "lease_id": string(),
                 "fence": integer(),
                 "waiter_id": string()

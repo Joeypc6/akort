@@ -504,7 +504,7 @@ commands! {
     CancelWaitRequest => process::cancel_wait, auth |r, _id| CommandAction::LeaseCancelWait {
         waiter_id: r.waiter_id.clone(),
     };
-    ForceReleaseRequest => process::force_release;
+    ForceReleaseRequest => process::force_release, auth |r, _id| if r.confirm_quiesced { CommandAction::OwnerOnly("ForceReleaseRequest") } else { CommandAction::OwnerOrDeviceOnly("ForceReleaseRequest") };
     DeclareResourceRequest => process::declare_resource, auth |_r, _id| CommandAction::DeclareResource;
 }
 
@@ -1039,6 +1039,11 @@ impl AkortDaemon {
 
     pub fn now(&self) -> chrono::DateTime<chrono::Utc> {
         self.clock.now()
+    }
+
+    /// Fired after a commit that enqueues a `lease_revocation` or `kill_process` intent.
+    pub(crate) fn process_effects_notify(&self) -> &Arc<Notify> {
+        &self.store.process_effects_notify
     }
 
     pub(crate) fn cut(&self) -> ReadCut {
@@ -1861,6 +1866,13 @@ mod tests {
         );
         daemon
             .host(move |tx| {
+                let node = tx.get::<v1::PlanNode>(&lane_id).cloned().expect("lane");
+                // These tests exercise binding authz, not the round budget the fixture's review history would seed.
+                tx.internal()
+                    .nodes
+                    .entry(lane_id.clone())
+                    .or_default()
+                    .review_rounds_seeded = true;
                 let meta = tx
                     .internal()
                     .agents
@@ -1871,6 +1883,8 @@ mod tests {
                     head_sha,
                     review_slot_id,
                     round: 1,
+                    structural_revision: node.structural_revision,
+                    review_generation: node.review_generation,
                     ..Default::default()
                 });
                 Ok(())

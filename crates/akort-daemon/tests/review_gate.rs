@@ -16,9 +16,32 @@ fn land(daemon: &akort_daemon::AkortDaemon) -> v1::LandLaneRequest {
     }
 }
 
+fn ledger(daemon: &akort_daemon::AkortDaemon) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
+        daemon.database_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open ledger")
+}
+
+/// Stands in for the landing worker settling a merged lane (no consumer exists yet).
+async fn settle_landed(daemon: &akort_daemon::AkortDaemon, node_id: &str) {
+    let node_id = node_id.to_owned();
+    daemon
+        .host(move |tx| {
+            tx.internal().nodes.entry(node_id).or_default().done = true;
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("settle landed");
+}
+
 fn gate(daemon: &akort_daemon::AkortDaemon) -> v1::LaneGate {
+    let sql = ledger(daemon);
     daemon.read(|s| {
-        akort_daemon::plan_engine::lane_gate(s, ids::ENV_LOCAL, &node(ids::NODE_MAP_VIEW))
+        akort_daemon::plan_engine::lane_gate(s, &sql, ids::ENV_LOCAL, &node(ids::NODE_MAP_VIEW))
+            .expect("gate query")
             .expect("gate")
     })
 }
@@ -211,6 +234,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
             .map(|b| b.kind.as_str()),
         Some("lane_blockers")
     );
+    // Wave 3C: a HOTFIX requires a PR; with none linked yet MarkDone blocks on the missing PR. The landing settlement is simulated.
     let hotfix_done = daemon
         .submit(
             &owner(),
@@ -220,19 +244,31 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         )
         .await
         .expect("hotfix done");
-    assert_accepted(&hotfix_done);
+    assert_rejected(&hotfix_done, IssueCode::GateBlocked);
+    assert_eq!(
+        hotfix_done
+            .issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| b.kind.as_str()),
+        Some("lane_blockers")
+    );
+    settle_landed(&daemon, &hotfix_id).await;
 
     // Triage is clear; the failing check alone still prevents landing.
     let check_blocked = daemon.submit(&owner(), land(&daemon)).await.expect("land");
     assert_rejected(&check_blocked, IssueCode::GateBlocked);
     assert_eq!(blocker_count(&check_blocked), 1);
+    let sql = ledger(&daemon);
     let blockers = daemon.read(|s| {
         akort_daemon::plan_engine::lane_blockers(
             s,
+            &sql,
             ids::ENV_LOCAL,
             ids::NODE_MAP_VIEW,
             Some(ids::HEAD_248),
         )
+        .expect("blockers")
     });
     assert_eq!(
         blockers
@@ -300,7 +336,8 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
         )
         .await
         .expect("lane done");
-    assert_accepted(&lane_done);
+    assert_rejected(&lane_done, IssueCode::GateBlocked);
+    settle_landed(&daemon, ids::NODE_MAP_VIEW).await;
     let grants: std::collections::BTreeMap<String, v1::Ref> = daemon.read(|s| {
         s.tables
             .file_locks

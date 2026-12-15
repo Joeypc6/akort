@@ -9,8 +9,9 @@ use crate::clock::ts;
 use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::required;
 use crate::plan_engine::canonical_path;
-use crate::state::{ResourceMeta, ref_id};
+use crate::state::{DaemonState, ResourceMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
+use crate::telemetry::{GuardrailEvent, GuardrailKind};
 
 pub mod revocation;
 
@@ -34,12 +35,19 @@ fn resource(tx: &mut Tx, key: &str) -> Result<ResourceMeta, crate::error::Reject
     Ok(meta)
 }
 
-fn used(tx: &Tx, key: &str) -> u32 {
+fn used(tx: &Tx, key: &str) -> u64 {
     tx.rows::<v1::Lease>()
         .values()
         .filter(|lease| lease.resource_key == key && lease.environment_id == tx.env)
-        .map(|lease| lease.slots)
+        .map(|lease| u64::from(lease.slots))
         .sum()
+}
+
+/// Whether `slots` fit in what `capacity` leaves after `used`, without overflow.
+fn fits(used: u64, slots: u32, capacity: u32) -> bool {
+    u64::from(capacity)
+        .checked_sub(used)
+        .is_some_and(|remaining| u64::from(slots) <= remaining)
 }
 
 fn grant(
@@ -67,10 +75,46 @@ fn grant(
         revoking: false,
         phase,
         plan_node_id: plan_node_id.to_owned(),
-        state: None,
+        state: Some(v1::LeaseState::Active as i32),
     };
     tx.put(lease.clone());
     lease
+}
+
+pub(crate) fn is_revoking(lease: &v1::Lease) -> bool {
+    lease.revoking || lease.state == Some(v1::LeaseState::Revoking as i32)
+}
+
+/// VERIFY/GATE work on a node with an `exclusive_resource` needs an active lease held for that node and phase.
+pub fn require_phase_lease(
+    state: &DaemonState,
+    env: &str,
+    node_id: &str,
+    phase: v1::LeasePhase,
+) -> Result<(), crate::error::Rejection> {
+    let node = state.get::<v1::PlanNode>(node_id).ok_or_else(not_found)?;
+    let Some(resource) = node.exclusive_resource.as_deref().filter(|r| !r.is_empty()) else {
+        return Ok(());
+    };
+    if !matches!(phase, v1::LeasePhase::Verify | v1::LeasePhase::Gate) {
+        return Ok(());
+    }
+    let held = state.rows::<v1::Lease>().values().any(|lease| {
+        lease.resource_key == resource
+            && lease.environment_id == env
+            && lease.plan_node_id == node_id
+            && lease.phase == Some(phase as i32)
+            && !is_revoking(lease)
+    });
+    if held {
+        return Ok(());
+    }
+    Err(issue(IssueCode::GateBlocked).with_blockers(v1::Ref {
+        kind: "exclusive_resource_lease_required".to_owned(),
+        id: resource.to_owned(),
+        revision: 0,
+        environment_id: env.to_owned(),
+    }))
 }
 
 /// Wakes waiters in FIFO order while capacity allows; a waiter that does not fit blocks those behind it.
@@ -89,7 +133,7 @@ fn promote_waiters(tx: &mut Tx, key: &str) {
         .map(|meta| meta.capacity)
         .unwrap_or_default();
     for waiter in waiting {
-        if used(tx, key) + waiter.slots > capacity {
+        if !fits(used(tx, key), waiter.slots, capacity) {
             break;
         }
         tx.remove::<v1::Waiter>(&ref_id(&waiter.r#ref));
@@ -118,13 +162,22 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
     if let Some(existing) = tx.rows::<v1::Lease>().values().find(|lease| {
         lease.resource_key == request.resource_key && lease.holder_id == request.holder_id
     }) {
+        if is_revoking(existing) {
+            return Err(issue(IssueCode::GateBlocked));
+        }
         return Ok(Accepted::completed(existing.fence, existing.r#ref.clone()));
     }
     let queue_empty = !tx
         .rows::<v1::Waiter>()
         .values()
         .any(|waiter| waiter.resource_key == request.resource_key);
-    if queue_empty && used(tx, &request.resource_key) + request.slots <= meta.capacity {
+    if queue_empty
+        && fits(
+            used(tx, &request.resource_key),
+            request.slots,
+            meta.capacity,
+        )
+    {
         let lease = grant(
             tx,
             &request.resource_key,
@@ -158,11 +211,27 @@ pub(crate) fn acquire_lease(tx: &mut Tx, request: &v1::AcquireLeaseRequest) -> D
     };
     let result = waiter.r#ref.clone();
     tx.put(waiter);
+    let mission_id = tx
+        .internal_ref()
+        .nodes
+        .get(&request.plan_node_id)
+        .map(|meta| meta.mission_id.clone())
+        .unwrap_or_default();
+    crate::telemetry::record_guardrail(
+        tx,
+        &GuardrailEvent {
+            kind: GuardrailKind::ExclusiveResourceQueued,
+            mission_id,
+            plan_node_id: (!request.plan_node_id.is_empty()).then(|| request.plan_node_id.clone()),
+            detail: Some(request.resource_key.clone()),
+        },
+    )?;
     Ok(Accepted::intent(0, result))
 }
 
-fn take_lease(
-    tx: &mut Tx,
+/// The live lease at exactly `fence`; a moved fence is a `REVISION_CONFLICT` carrying the current one.
+pub(crate) fn fenced_lease(
+    tx: &Tx,
     lease_id: &str,
     fence: u64,
 ) -> Result<v1::Lease, crate::error::Rejection> {
@@ -173,13 +242,21 @@ fn take_lease(
     if lease.fence != fence {
         return Err(revision_conflict(lease.fence));
     }
-    tx.remove::<v1::Lease>(lease_id);
     Ok(lease)
 }
 
-pub(crate) fn release_lease(tx: &mut Tx, request: &v1::ReleaseLeaseRequest) -> Decision {
-    let lease = take_lease(tx, &request.lease_id, request.fence)?;
+/// Removes a lease and promotes the waiters its capacity was blocking.
+pub(crate) fn drop_lease(tx: &mut Tx, lease: &v1::Lease) {
+    tx.remove::<v1::Lease>(&ref_id(&lease.r#ref));
     promote_waiters(tx, &lease.resource_key);
+}
+
+pub(crate) fn release_lease(tx: &mut Tx, request: &v1::ReleaseLeaseRequest) -> Decision {
+    let lease = fenced_lease(tx, &request.lease_id, request.fence)?;
+    if is_revoking(&lease) {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    drop_lease(tx, &lease);
     Ok(Accepted::completed(lease.fence, lease.r#ref))
 }
 
@@ -191,21 +268,87 @@ pub(crate) fn cancel_wait(tx: &mut Tx, request: &v1::CancelWaitRequest) -> Decis
     Ok(Accepted::completed(waiter.position, waiter.r#ref))
 }
 
-/// Operator-confirmed revocation; the fence advances on regrant so the old holder's claims go stale.
+/// Two-phase revocation: REVOKING + fence bump + observation intent, never promotion; only `confirm_quiesced`
+/// (D-11) releases.
 pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> Decision {
     let confirmation = request.confirmation_ref.clone().ok_or_else(invalid)?;
     if confirmation.id.is_empty() {
         return Err(invalid());
     }
-    let lease = take_lease(tx, &request.lease_id, request.fence)?;
-    tx.enqueue(
-        format!("revoke:{}:{}", request.lease_id, request.fence),
-        "lease_revocation",
-        ("leases", &request.lease_id),
-        Vec::new(),
+    let mut lease = fenced_lease(tx, &request.lease_id, request.fence)?;
+    if request.confirm_quiesced {
+        let attested = if revocation::confirm_quiesced(tx, &lease)? {
+            // The receipt has no free-text field: the result ref names the degraded attestation.
+            Some(tx.make_ref(
+                revocation::DEGRADED_UNREADABLE_ROSTER,
+                &request.lease_id,
+                lease.fence,
+            ))
+        } else {
+            lease.r#ref
+        };
+        return Ok(Accepted::completed(lease.fence, attested));
+    }
+    if is_revoking(&lease) {
+        revocation::rearm_revocation(tx, &lease)?;
+        return Ok(Accepted::intent(lease.fence, lease.r#ref));
+    }
+    lease.fence = {
+        let meta = tx
+            .internal()
+            .resources
+            .entry(lease.resource_key.clone())
+            .or_default();
+        meta.fence = meta.fence.max(lease.fence) + 1;
+        meta.fence
+    };
+    lease.revoking = true;
+    lease.state = Some(v1::LeaseState::Revoking as i32);
+    if let Some(lease_ref) = lease.r#ref.as_mut() {
+        lease_ref.revision = lease.fence;
+    }
+    tx.put(lease.clone());
+    let fence = revocation::Fence::revocation(
+        &lease,
+        &request.lease_id,
+        &holder_processes(tx.state(), &lease.holder_id),
     );
-    promote_waiters(tx, &lease.resource_key);
-    Ok(Accepted::completed(lease.fence, lease.r#ref))
+    revocation::enqueue(tx, &fence);
+    Ok(Accepted::intent(lease.fence, lease.r#ref))
+}
+
+/// Every process bound to a lease holder: the holder agent's own, or the owner agent's of a holder lane.
+pub(crate) fn holder_processes(state: &DaemonState, holder_id: &str) -> Vec<v1::OwnedProcess> {
+    let owner = state
+        .get::<v1::PlanNode>(holder_id)
+        .map(|node| node.owner.as_str())
+        .filter(|owner| !owner.is_empty());
+    state
+        .rows::<v1::OwnedProcess>()
+        .values()
+        .filter(|process| process.agent_id == holder_id || owner == Some(process.agent_id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// A counter that moves on every reassignment of the lane `holder_id` names (an owner edit bumps the node's
+/// `structural_revision`); 0 for an agent holder, whose process set never changes hands.
+pub(crate) fn ownership_revision(state: &DaemonState, holder_id: &str) -> u64 {
+    state
+        .get::<v1::PlanNode>(holder_id)
+        .map_or(0, |node| node.structural_revision)
+}
+
+/// True while `holder_id` holds a REVOKING lease, directly or as owner of the holder lane: it may start
+/// no new process. Launch paths that write `processes` outside `register_process` must check this.
+pub fn admission_fenced(state: &DaemonState, holder_id: &str) -> bool {
+    state.rows::<v1::Lease>().values().any(|lease| {
+        is_revoking(lease)
+            && (lease.holder_id == holder_id
+                || state
+                    .get::<v1::PlanNode>(&lease.holder_id)
+                    .is_some_and(|node| node.owner == holder_id))
+    })
 }
 
 pub(crate) fn register_process(
@@ -215,17 +358,36 @@ pub(crate) fn register_process(
     if process.start_identity.is_empty() || ref_id(&process.r#ref).is_empty() {
         return Err(invalid());
     }
+    if admission_fenced(tx.state(), &process.agent_id) {
+        return Err(issue(IssueCode::GateBlocked));
+    }
     tx.put(process);
     Ok(())
 }
 
-/// Records the kill intent only for a verified handle with a matching start identity; the signal is
-/// sent by the effect worker after commit, never inferred from a process name.
-/// `DeclareResource` (OwnerOnly): upserts `ResourceMeta.capacity`.
-pub fn declare_resource(_tx: &mut Tx, _request: &v1::DeclareResourceRequest) -> Decision {
-    Err(crate::error::unsupported())
+/// `DeclareResource` (OwnerOnly): upserts `ResourceMeta.capacity`; raised capacity promotes waiters.
+pub fn declare_resource(tx: &mut Tx, request: &v1::DeclareResourceRequest) -> Decision {
+    if request.resource_key.trim().is_empty() || request.capacity == 0 {
+        return Err(invalid());
+    }
+    let revision = {
+        let meta = tx
+            .internal()
+            .resources
+            .entry(request.resource_key.clone())
+            .or_default();
+        meta.capacity = request.capacity;
+        meta.fence
+    };
+    promote_waiters(tx, &request.resource_key);
+    Ok(Accepted::completed(
+        revision,
+        Some(tx.make_ref("resources", &request.resource_key, revision)),
+    ))
 }
 
+/// Records the kill intent only for a verified handle with a matching start identity; after commit the
+/// effect worker SIGKILLs exactly that identity through its pidfd until it is proven gone.
 pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Decision {
     let process_ref = request.process_ref.clone().ok_or_else(invalid)?;
     let process = tx
@@ -238,18 +400,33 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
     if required(Some(&request.start_identity))? != process.start_identity {
         return Err(issue(IssueCode::GateBlocked));
     }
-    tx.enqueue(
-        format!("kill:{}:{}", process_ref.id, process.start_identity),
-        "kill_process",
-        ("processes", &process_ref.id),
-        process.pid.to_le_bytes().to_vec(),
-    );
+    let command = command_id(tx);
+    revocation::enqueue(tx, &revocation::Fence::kill(&process, &command));
     Ok(Accepted::intent(1, process.r#ref))
+}
+
+/// Exactly the receipt-replay scope (actor, device, environment, request id): only a replay, which receipt dedup
+/// answers before decide, can share it.
+fn command_id(tx: &Tx) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    for part in [
+        tx.actor,
+        tx.device,
+        tx.env,
+        tx.request_id.unwrap_or_default(),
+    ] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hex::encode(&hasher.finalize()[..16])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Liveness {
+    /// A task still holds the pid with the captured start identity (a zombie included).
     Alive,
+    /// No task holds the pid any more: the whole process exited and was reaped.
     Exited,
     /// The PID now names a different process than the captured start identity.
     Reused,
@@ -260,6 +437,72 @@ pub enum Liveness {
 /// Captured process identity seam; only verified handles may be quiesced or reaped.
 pub trait ProcessHost: Send + Sync {
     fn inspect(&self, pid: u32, start_identity: &str) -> Liveness;
+
+    /// What a live, identity-verified process shows of its tree; `None` when unreadable.
+    fn topology(&self, _pid: u32, _start_identity: &str) -> Option<Topology> {
+        None
+    }
+
+    /// The process-effects worker has drained and now waits only for a commit notification: no pass is queued and
+    /// no retry is armed. A synchronisation point for test hosts.
+    fn worker_idle(&self) {}
+}
+
+/// An indication only, never a proof: a fork after the read is invisible (group quiescence is hook H7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Topology {
+    pub leads_group: bool,
+    pub has_children: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalOutcome {
+    Signaled,
+    /// The pid is gone or now names a different process; nothing was signalled.
+    NotRunning,
+    /// Identity could not be proven or the signal failed; nothing is known to have been signalled.
+    Failed(String),
+}
+
+/// Signals exactly `(pid, start_identity)`: pidfd first, identity verified after, `pidfd_send_signal`; never a PGID.
+#[cfg(target_os = "linux")]
+pub fn signal_verified(
+    pid: u32,
+    start_identity: &str,
+    signal: rustix::process::Signal,
+) -> SignalOutcome {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, pidfd_open, pidfd_send_signal};
+
+    let Some(typed) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return SignalOutcome::Failed(format!("invalid pid {pid}"));
+    };
+    let pidfd = match pidfd_open(typed, PidfdFlags::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::SRCH) => return SignalOutcome::NotRunning,
+        Err(err) => return SignalOutcome::Failed(format!("pidfd_open({pid}): {err}")),
+    };
+    match ProcfsHost.inspect(pid, start_identity) {
+        Liveness::Alive => {}
+        Liveness::Exited | Liveness::Reused => return SignalOutcome::NotRunning,
+        Liveness::Unknown => {
+            return SignalOutcome::Failed(format!("identity of pid {pid} unknown"));
+        }
+    }
+    match pidfd_send_signal(&pidfd, signal) {
+        Ok(()) => SignalOutcome::Signaled,
+        Err(Errno::SRCH) => SignalOutcome::NotRunning,
+        Err(err) => SignalOutcome::Failed(format!("pidfd_send_signal({pid}): {err}")),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn signal_verified(
+    _pid: u32,
+    _start_identity: &str,
+    _signal: rustix::process::Signal,
+) -> SignalOutcome {
+    SignalOutcome::Failed("identity-bound signalling needs Linux pidfds".to_owned())
 }
 
 /// Linux `/proc` identity: the kernel start time (field 22 of `/proc/<pid>/stat`).
@@ -276,19 +519,20 @@ impl ProcfsHost {
 }
 
 impl ProcfsHost {
-    /// Only `ESRCH` from a signal-0 probe proves the PID is gone; every other answer is unproven.
-    #[cfg(unix)]
+    /// Only `ESRCH` from `pidfd_open` proves no task holds the pid; every other answer is unproven.
+    #[cfg(target_os = "linux")]
     fn pid_absent(pid: u32) -> bool {
-        let Some(pid) = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        else {
+        use rustix::process::{Pid, PidfdFlags, pidfd_open};
+        let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
             return false;
         };
-        rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+        matches!(
+            pidfd_open(pid, PidfdFlags::empty()),
+            Err(rustix::io::Errno::SRCH)
+        )
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     fn pid_absent(_pid: u32) -> bool {
         false
     }
@@ -308,6 +552,24 @@ impl ProcessHost for ProcfsHost {
         let found = Self::start_identity(pid);
         let absent = found.is_none() && Self::pid_absent(pid);
         Self::classify(found, start_identity, absent)
+    }
+
+    fn topology(&self, pid: u32, start_identity: &str) -> Option<Topology> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        if format!("procfs:{}", fields.get(19)?) != start_identity {
+            return None;
+        }
+        let leads_group = fields.get(2)?.parse::<u32>().ok()? == pid;
+        let mut has_children = false;
+        for task in std::fs::read_dir(format!("/proc/{pid}/task")).ok()? {
+            let children = std::fs::read_to_string(task.ok()?.path().join("children")).ok()?;
+            has_children |= !children.trim().is_empty();
+        }
+        Some(Topology {
+            leads_group,
+            has_children,
+        })
     }
 }
 
@@ -341,6 +603,56 @@ mod liveness_tests {
     use super::*;
 
     #[test]
+    fn admission_is_fenced_only_while_the_holder_or_its_lane_has_a_revoking_lease() {
+        let mut state = DaemonState::default();
+        state.tables.plan_nodes.insert(
+            "lane-x".into(),
+            v1::PlanNode {
+                id: "lane-x".into(),
+                owner: "agent-owner".into(),
+                ..Default::default()
+            },
+        );
+        let lease = |id: &str, holder: &str, revoking: bool| v1::Lease {
+            r#ref: Some(v1::Ref {
+                id: id.into(),
+                ..Default::default()
+            }),
+            holder_id: holder.into(),
+            revoking,
+            state: Some(if revoking {
+                v1::LeaseState::Revoking
+            } else {
+                v1::LeaseState::Active
+            } as i32),
+            ..Default::default()
+        };
+        state
+            .tables
+            .leases
+            .insert("l-agent".into(), lease("l-agent", "agent-direct", false));
+        state
+            .tables
+            .leases
+            .insert("l-lane".into(), lease("l-lane", "lane-x", false));
+        for holder in ["agent-direct", "agent-owner", "lane-x", "agent-other"] {
+            assert!(!admission_fenced(&state, holder), "{holder}: active leases");
+        }
+        state
+            .tables
+            .leases
+            .insert("l-agent".into(), lease("l-agent", "agent-direct", true));
+        state
+            .tables
+            .leases
+            .insert("l-lane".into(), lease("l-lane", "lane-x", true));
+        for holder in ["agent-direct", "agent-owner", "lane-x"] {
+            assert!(admission_fenced(&state, holder), "{holder}: revoking");
+        }
+        assert!(!admission_fenced(&state, "agent-other"));
+    }
+
+    #[test]
     fn unreadable_identity_of_a_present_pid_is_unknown_not_exited() {
         assert_eq!(
             ProcfsHost::classify(None, "procfs:1", false),
@@ -354,6 +666,56 @@ mod liveness_tests {
             ProcfsHost::classify(Some("procfs:2".into()), "procfs:1", false),
             Liveness::Reused
         );
+    }
+
+    /// The main thread exits (a `Z` leader in `/proc/<pid>/stat`) while another thread keeps the process alive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_leader_with_live_threads_is_alive_until_the_whole_process_is_reaped() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let script = "import threading, time, ctypes\n\
+                      threading.Thread(target=time.sleep, args=(30,)).start()\n\
+                      ctypes.CDLL(None).pthread_exit(None)";
+        let Ok(mut child) = std::process::Command::new("python3")
+            .args(["-c", script])
+            .spawn()
+        else {
+            eprintln!("python3 unavailable; skipped");
+            return;
+        };
+        let pid = child.id();
+        let identity = ProcfsHost::start_identity(pid).expect("identity");
+        let zombie_leader = || {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| Some(stat.rsplit_once(')')?.1.split_whitespace().next()? == "Z"))
+                .unwrap_or(false)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !zombie_leader() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "leader never became a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task"))
+            .expect("task dir")
+            .count();
+        assert!(
+            tasks >= 2,
+            "a live thread outlives the leader: {tasks} task(s)"
+        );
+        assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Alive);
+
+        assert_eq!(
+            signal_verified(pid, &identity, rustix::process::Signal::KILL),
+            SignalOutcome::Signaled
+        );
+        let status = child.wait().expect("reap");
+        assert_eq!(status.signal(), Some(9), "{status:?}");
+        assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Exited);
     }
 
     #[cfg(target_os = "linux")]

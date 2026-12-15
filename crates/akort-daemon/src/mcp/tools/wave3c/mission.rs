@@ -122,17 +122,6 @@ mod tests {
                 "akort.plan_manage/review_delta",
             ),
             (
-                McpTool::ContractManage,
-                json!({
-                    "action": "publish",
-                    "node_id": ids::NODE_MAP_VIEW,
-                    "name": "c",
-                    "expected_version": 1,
-                    "signature_ref": { "kind": "stages", "id": "s" }
-                }),
-                "akort.contract_manage/publish",
-            ),
-            (
                 McpTool::WaveManage,
                 json!({
                     "action": "open",
