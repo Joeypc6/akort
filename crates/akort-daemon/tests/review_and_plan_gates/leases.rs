@@ -2097,16 +2097,28 @@ async fn an_unreadable_row_degrades_the_fence_and_tags_the_owner_confirm() {
         )
         .expect("the current row becomes unreadable");
     confirm_blocked(&daemon, &lease_id, fence, "an unreadable row fails closed").await;
+    // The registration now names a replacement; the historical identity lives only in the readable row.
+    relaunch_under_ref(&daemon, "proc-cap", "agent-rev-a", 924_001, 5).await;
+    table.spawn(924_001, 5);
 
     let rearmed = force(&daemon, &lease_id, fence, false).await;
     assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
     assert_eq!(raw_payload(&daemon, &key), vec![0x00, 0xff], "bytes kept");
     let recovered = format!("{key}:recovered:1");
     assert_eq!(payload(&daemon, &recovered)["degraded"], true);
-    assert_eq!(roster(&daemon, &recovered), vec![(924_000, "Bound".into())]);
+    let mut bound = roster(&daemon, &recovered);
+    bound.sort();
+    assert_eq!(
+        bound,
+        vec![(924_000, "Bound".into()), (924_001, "Bound".into())],
+        "the historical identity is kept beside the replacement"
+    );
     confirm_blocked(&daemon, &lease_id, fence, "no fresh parked observation yet").await;
 
     drain(&daemon, &table, false).await;
+    assert_eq!(table.killed(), vec![924_001]);
+    confirm_blocked(&daemon, &lease_id, fence, "the replacement was seen alive").await;
+    drain(&daemon, &table, true).await;
     let confirmed = force(&daemon, &lease_id, fence, true).await;
     assert_accepted(&confirmed);
     assert_eq!(
@@ -2149,16 +2161,22 @@ async fn a_rearm_recreates_a_missing_revocation_row() {
     shutdown(daemon);
 }
 
-async fn kill_as(daemon: &AkortDaemon, id: &str, start: u64, request_id: &str) -> v1::Receipt {
+async fn kill_as(
+    daemon: &AkortDaemon,
+    actor: &akort_daemon::Actor,
+    id: &str,
+    start: u64,
+    request_id: &str,
+) -> v1::Receipt {
     daemon
         .submit(
-            &owner(),
+            actor,
             v1::KillProcessRequest {
                 meta: Some(v1::CommandMeta {
                     client_request_id: request_id.into(),
                     target: Some(local()),
                     expected_revision: 0,
-                    device_id: owner().device,
+                    device_id: actor.device.clone(),
                 }),
                 process_ref: Some(v1::Ref {
                     kind: "processes".into(),
@@ -2190,7 +2208,10 @@ async fn each_kill_command_runs_once_and_a_replay_runs_nothing() {
     table.stubborn.lock().unwrap().push(926_000);
 
     let (one, two) = (rid(), rid());
-    let first = kill_as(&daemon, "proc-k", 6, &one).await;
+    let desktop = owner();
+    // The same Owner principal on its paired phone: only the device differs.
+    let phone = akort_daemon::Actor::owner_with("owner", ids::DEVICE_PHONE);
+    let first = kill_as(&daemon, &desktop, "proc-k", 6, &one).await;
     assert_eq!(phase(&first), v1::ReceiptPhase::Accepted, "{first:?}");
     drain(&daemon, &table, false).await;
     let failed = kill_key(&daemon, "proc-k");
@@ -2199,15 +2220,27 @@ async fn each_kill_command_runs_once_and_a_replay_runs_nothing() {
         Some(("settled".into(), Some("failed".into())))
     );
 
-    let replay = kill_as(&daemon, "proc-k", 6, &one).await;
+    let replay = kill_as(&daemon, &desktop, "proc-k", 6, &one).await;
     assert_eq!(phase(&replay), v1::ReceiptPhase::Accepted, "{replay:?}");
     assert_eq!(kill_rows(&daemon), 1, "a replay creates no second effect");
     assert_eq!(drain(&daemon, &table, true).await.processed, 0);
 
     table.stubborn.lock().unwrap().clear();
-    let second = kill_as(&daemon, "proc-k", 6, &two).await;
-    assert_eq!(phase(&second), v1::ReceiptPhase::Accepted, "{second:?}");
-    assert_eq!(kill_rows(&daemon), 2);
+    // Another device reusing the same request id is another command: receipt replay is scoped per device.
+    let other = kill_as(&daemon, &phone, "proc-k", 6, &one).await;
+    assert_eq!(phase(&other), v1::ReceiptPhase::Accepted, "{other:?}");
+    assert_eq!(
+        kill_rows(&daemon),
+        2,
+        "the phone's command has its own effect"
+    );
+    let replay = kill_as(&daemon, &phone, "proc-k", 6, &one).await;
+    assert_eq!(phase(&replay), v1::ReceiptPhase::Accepted, "{replay:?}");
+    assert_eq!(
+        kill_rows(&daemon),
+        2,
+        "a same-device replay schedules nothing"
+    );
     drain(&daemon, &table, false).await;
     let signalled = kill_key(&daemon, "proc-k");
     assert_ne!(signalled, failed);
@@ -2220,6 +2253,15 @@ async fn each_kill_command_runs_once_and_a_replay_runs_nothing() {
         Some(("settled".into(), Some("failed".into())))
     );
     assert_eq!(table.killed(), vec![926_000]);
+
+    let second = kill_as(&daemon, &desktop, "proc-k", 6, &two).await;
+    assert_eq!(phase(&second), v1::ReceiptPhase::Accepted, "{second:?}");
+    drain(&daemon, &table, false).await;
+    assert_eq!(kill_rows(&daemon), 3);
+    assert_eq!(
+        ledger(&daemon, &kill_key(&daemon, "proc-k")),
+        Some(("settled".into(), Some("not_running".into())))
+    );
     shutdown(daemon);
 }
 

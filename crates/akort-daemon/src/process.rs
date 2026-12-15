@@ -400,9 +400,26 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
     if required(Some(&request.start_identity))? != process.start_identity {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let request_id = tx.request_id.unwrap_or_default().to_owned();
-    revocation::enqueue(tx, &revocation::Fence::kill(&process, &request_id));
+    let command = command_id(tx);
+    revocation::enqueue(tx, &revocation::Fence::kill(&process, &command));
     Ok(Accepted::intent(1, process.r#ref))
+}
+
+/// Exactly the receipt-replay scope (actor, device, environment, request id): only a replay, which receipt dedup
+/// answers before decide, can share it.
+fn command_id(tx: &Tx) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    for part in [
+        tx.actor,
+        tx.device,
+        tx.env,
+        tx.request_id.unwrap_or_default(),
+    ] {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hex::encode(&hasher.finalize()[..16])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -168,9 +168,10 @@ pub struct Fence {
     /// `degraded:unreadable_roster`.
     #[serde(default)]
     pub degraded: bool,
-    /// The command a direct kill came from; part of its effect key, so each accepted command runs once.
+    /// The decide a direct kill came from (see `process::command_id`); part of its effect key, so each accepted
+    /// command runs once.
     #[serde(default)]
-    pub request_id: String,
+    pub command_id: String,
     pub roster: Roster,
 }
 
@@ -192,12 +193,12 @@ impl Fence {
         }
     }
 
-    pub(crate) fn kill(process: &v1::OwnedProcess, request_id: &str) -> Self {
+    pub(crate) fn kill(process: &v1::OwnedProcess, command_id: &str) -> Self {
         let mut roster = Roster::default();
         roster.bind(Identity::registered(process));
         Self {
             kind: Kind::Kill,
-            request_id: request_id.to_owned(),
+            command_id: command_id.to_owned(),
             roster,
             ..Self::default()
         }
@@ -226,10 +227,10 @@ impl Fence {
         let requested = &self.roster.0[0].identity;
         let (process_ref, pid) = (&requested.process_ref, requested.pid);
         let key = format!("kill:{process_ref}:{pid}:{}", requested.start_identity);
-        if self.request_id.is_empty() {
+        if self.command_id.is_empty() {
             return key;
         }
-        format!("{key}#{}", self.request_id)
+        format!("{key}#{}", self.command_id)
     }
 }
 
@@ -300,7 +301,7 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
         backoff: wire.backoff,
         overflow: wire.overflow,
         degraded: wire.degraded,
-        request_id: wire.request_id,
+        command_id: wire.command_id,
         roster: wire.roster,
     };
     let mut bound = true;
@@ -364,7 +365,7 @@ struct Wire {
     backoff: bool,
     overflow: bool,
     degraded: bool,
-    request_id: String,
+    command_id: String,
     roster: Roster,
     processes: Vec<LegacyBound>,
     holder_environment_id: String,
