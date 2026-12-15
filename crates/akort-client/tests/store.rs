@@ -633,3 +633,19 @@ async fn pause_and_resume_tree_use_current_mission_revision() {
     );
     store.close();
 }
+
+#[tokio::test]
+async fn store_fetches_and_caches_the_mission_roi_summary() {
+    let (_client, _controls, store) = started().await;
+    assert!(store.snapshot().roi_summaries.is_empty());
+    let summary = store.mission_roi_summary(MISSION_LIVE).await.unwrap();
+    assert_eq!(summary.observed_cost_micros, 8_420_000);
+    let cached = store.snapshot().roi_summaries[MISSION_LIVE].clone();
+    assert_eq!(cached, summary);
+    assert!(
+        store.mission_roi_summary("").await.is_err(),
+        "an empty mission id is rejected and nothing is cached for it"
+    );
+    assert_eq!(store.snapshot().roi_summaries.len(), 1);
+    store.close();
+}

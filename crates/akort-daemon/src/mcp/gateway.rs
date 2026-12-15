@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::authz::{ActorKind, CanonicalRole};
+use crate::authz::ActorKind;
 use crate::containment::ensure_agent_socket_dir;
 use crate::daemon::{Actor, AkortDaemon};
 use crate::error::DaemonError;
@@ -38,6 +38,7 @@ use crate::mcp::preamble::{DocHintSource, NoDocHints};
 use crate::mcp::tools::next_step::{next_step_for, with_invariant_docs, with_nudge};
 use crate::mcp::tools::{
     MCP_TOOL_PREFIX, ToolCallResult, dispatch_builtin_tool, list_configured_tools_for_actor,
+    stamp_request_id,
 };
 
 pub const MCP_SOCKET_FILE: &str = "mcp.sock";
@@ -674,17 +675,29 @@ async fn handle_post_mcp(
                     existing_sid,
                 );
             }
-            let call_res = if name.starts_with(MCP_TOOL_PREFIX) {
-                dispatch_builtin_tool(&gateway.daemon, &actor, &name, arguments).await
+            let mut arguments = arguments;
+            let (call_res, request_id) = if name.starts_with(MCP_TOOL_PREFIX) {
+                let request_id = stamp_request_id(&mut arguments);
+                let res = dispatch_builtin_tool(&gateway.daemon, &actor, &name, arguments).await;
+                (res, request_id)
             } else {
-                gateway
+                let minted = akort_proto::new_request_id();
+                let res = gateway
                     .pool
-                    .call_tool(&gateway.daemon, &actor, &name, arguments)
-                    .await
+                    .call_tool_in_session(
+                        &gateway.daemon,
+                        &actor,
+                        &name,
+                        arguments,
+                        existing_sid,
+                        Some(&minted),
+                    )
+                    .await;
+                (res, Some(minted))
             };
             gateway.observe_tool_call(&owner).await;
             let step = gateway.next_step(&actor, &owner, &name, &call_res).await;
-            let result = tool_call_result(&name, call_res, &step);
+            let result = tool_call_result(&name, call_res, request_id.as_deref(), &step);
             jsonrpc_ok_response(id, result, existing_sid)
         }
         other => match req.id {
@@ -721,7 +734,8 @@ impl McpGateway {
     }
 
     async fn observe_tool_call(&self, owner: &SessionOwner) {
-        let Some(role) = CanonicalRole::parse(&owner.role_key) else {
+        let Some(role) = super::pool::resolve_role_class(&self.daemon, &owner.role_key).await
+        else {
             return;
         };
         let Some(trigger) = self.advisories.record_tool_call(&owner.agent_id, role) else {
@@ -790,6 +804,7 @@ fn is_external_tool_name(name: &str) -> bool {
 fn tool_call_result(
     tool_name: &str,
     call_res: Result<ToolCallResult, McpError>,
+    request_id: Option<&str>,
     step: &NextStep,
 ) -> Value {
     let step = serde_json::to_value(step).unwrap_or(Value::Null);
@@ -808,12 +823,14 @@ fn tool_call_result(
             (structured, res.is_error, meta)
         }
         Err(err) => {
+            let client_request_id = request_id.or_else(|| err.retry_request_id());
             let error = json!({
                 "code": err.code(),
                 "jsonrpc_code": err.jsonrpc_code(),
                 "message": err.to_string(),
+                "client_request_id": client_request_id,
             });
-            let meta = json!({ "tool_name": tool_name });
+            let meta = json!({ "tool_name": tool_name, "client_request_id": client_request_id });
             (Map::from_iter([("error".to_owned(), error)]), true, meta)
         }
     };
@@ -1234,6 +1251,7 @@ mod tests {
                 artifact_ref: None,
                 payload: json!({ "rows": [] }),
             }),
+            None,
             &step,
         );
         assert_eq!(ok["isError"], json!(false));
@@ -1254,7 +1272,7 @@ mod tests {
                 "command rejected",
             ))
         };
-        let err = tool_call_result("akort.implement", rejected(), &step);
+        let err = tool_call_result("akort.implement", rejected(), None, &step);
         assert_eq!(err["isError"], json!(true));
         assert_eq!(
             err["structuredContent"]["error"]["code"],
@@ -1265,7 +1283,7 @@ mod tests {
             json!(step.hint)
         );
         assert_eq!(err["_meta"]["tool_name"], json!("akort.implement"));
-        let again = tool_call_result("akort.implement", rejected(), &step);
+        let again = tool_call_result("akort.implement", rejected(), None, &step);
         assert_eq!(again.to_string(), err.to_string(), "byte-stable");
     }
 

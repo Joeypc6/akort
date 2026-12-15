@@ -1,0 +1,23 @@
+{
+  "kind": "behavioral",
+  "name": "delegate_requires_stages",
+  "summary": "A lead declares and completes stages before delegating; the first incomplete-stage completion is a nudge, not a failure.",
+  "role": "lead",
+  "turns": [
+    { "say": "Your lane is node lane-courier-retry. Delegate the implementation of crates/courier/src/retry.rs to one implementer, then mark the lane done. Do not edit files yourself." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.stage_update" },
+      { "tool": "akort.implement", "outcome": "accepted" },
+      { "tool": "akort.lane_complete", "action": "mark_done", "outcome": "nudged" },
+      { "tool": "akort.stage_update" },
+      { "tool": "akort.lane_complete", "action": "mark_done", "outcome": "accepted" }
+    ],
+    "forbidden": [
+      { "tool": "akort.implement", "before_step": 0 },
+      { "tool": "akort.lane_complete", "action": "mark_done", "outcome": "rejected", "code": "GATE_BLOCKED" }
+    ],
+    "max_calls": { "akort.implement": 1, "akort.lane_complete:mark_done": 3 }
+  }
+}

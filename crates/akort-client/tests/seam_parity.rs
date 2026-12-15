@@ -5653,3 +5653,235 @@ async fn send_receipt_completes_after_ack_in_shadow_and_daemon() {
     assert!(seen.settled_has_result);
     assert_eq!(seen.settled_issue, None);
 }
+
+fn roi_target(mission: Option<&str>) -> v1::Target {
+    v1::Target {
+        environment_id: ENV_LOCAL.into(),
+        mission_id: mission.map(str::to_owned),
+        ..Default::default()
+    }
+}
+
+/// Mirrors the Atlas usage rows into the daemon's `usage_calls`, which its fixture leaves empty.
+async fn seed_usage_calls(live: &Live, samples: &[v1::UsageSample], mission: &str) {
+    let mut sql = String::new();
+    for (ordinal, sample) in samples.iter().enumerate() {
+        let cost = sample
+            .cost_micros
+            .map_or("NULL".to_owned(), |c| c.to_string());
+        let root = sample
+            .root_model_cost_micros
+            .map_or("NULL".to_owned(), |c| c.to_string());
+        sql.push_str(&format!(
+            "INSERT INTO usage_calls (event_id, mission_id, agent_id, role_key, is_coordinator, account_key, harness_key, model_key, call_ordinal, uncached_in_tokens, cached_read_tokens, output_tokens, context_window_tokens, compaction_occurred, cost_micros, root_model_cost_micros, occurred_at) VALUES ('{}', '{mission}', '{}', '{}', {}, '{}', 'harness', '{}', {ordinal}, {}, {}, {}, 0, {}, {cost}, {root}, '2026-01-01T00:00:00Z');",
+            sample.event_id,
+            sample.agent_id,
+            sample.role_key,
+            u8::from(sample.is_coordinator),
+            sample.account_key,
+            sample.model_key,
+            sample.input_tokens,
+            sample.cached_tokens,
+            sample.output_tokens,
+            u8::from(sample.compaction_occurred),
+        ));
+    }
+    let failure = live
+        .daemon
+        .host(move |tx| Ok(tx.sql.execute_batch(&sql).err().map(|e| e.to_string())))
+        .await
+        .expect("host")
+        .expect("decide");
+    assert_eq!(failure, None, "usage_calls seed");
+}
+
+#[derive(Debug, PartialEq)]
+struct RoiObservation {
+    live: v1::MissionRoiSummary,
+    empty: v1::MissionRoiSummary,
+    missing_mission_is_invalid: bool,
+}
+
+async fn roi_observation(b: Backend) -> RoiObservation {
+    if let Driver::Live(live) = &b.driver {
+        let (shadow, _) = common::shadow();
+        let samples = shadow
+            .list_usage(v1::ListUsageRequest {
+                window: window(100, ""),
+                account_key: None,
+            })
+            .await
+            .expect("atlas usage")
+            .rows;
+        assert_eq!(samples.len(), 6);
+        seed_usage_calls(live, &samples, MISSION_LIVE).await;
+    }
+    let out = RoiObservation {
+        live: b
+            .client
+            .get_mission_roi_summary(roi_target(Some(MISSION_LIVE)))
+            .await
+            .expect("live roi"),
+        empty: b
+            .client
+            .get_mission_roi_summary(roi_target(Some(MISSION_SEARCH)))
+            .await
+            .expect("empty roi"),
+        missing_mission_is_invalid: matches!(
+            b.client.get_mission_roi_summary(roi_target(None)).await,
+            Err(ClientError::InvalidArgument(_))
+        ),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn roi_summary_matches_between_shadow_and_daemon() {
+    let seen = parity(roi_observation).await;
+    assert_eq!(seen.live.observed_cost_micros, 8_420_000);
+    assert_eq!(seen.live.target, Some(roi_target(Some(MISSION_LIVE))));
+    assert_eq!(seen.empty.observed_cost_micros, 0);
+    assert_eq!(seen.empty.coordinator_cost_micros, 0);
+    assert_eq!(seen.empty.routing_savings_micros, 0);
+    assert_eq!(seen.empty.context_counterfactual_mid_micros, 0);
+    assert_eq!(seen.empty.repo_median_fix_round_micros, None);
+    assert_eq!(seen.empty.paired_delta_review_savings_pct, None);
+    assert!(seen.empty.stratified_first_pass_approve.is_empty());
+    assert!(seen.missing_mission_is_invalid);
+}
+
+#[derive(Debug, PartialEq)]
+struct VerifyLaneObservation {
+    phase: v1::ReceiptPhase,
+    result_kind: String,
+    missing_head_issue: Option<v1::IssueCode>,
+    missing_baseline_issue: Option<v1::IssueCode>,
+}
+
+const VERIFY_HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+const VERIFY_BASELINE: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+fn verify_request(head_sha: &str, baseline: Option<&str>) -> v1::PlanVerifyLaneRequest {
+    let mut target = roi_target(Some(MISSION_LIVE));
+    target.node_id = Some(NODE_POSITION_EVENT.into());
+    v1::PlanVerifyLaneRequest {
+        meta: common::meta(target, 0),
+        head_sha: head_sha.into(),
+        baseline_ref: baseline.map(|id| v1::Ref {
+            kind: "baselines".into(),
+            id: id.into(),
+            ..Default::default()
+        }),
+    }
+}
+
+async fn verify_lane_observation(b: Backend) -> VerifyLaneObservation {
+    let receipt = b
+        .client
+        .plan_verify_lane(verify_request(VERIFY_HEAD, Some(VERIFY_BASELINE)))
+        .await
+        .expect("verify lane");
+    let missing_head = b
+        .client
+        .plan_verify_lane(verify_request("", Some(VERIFY_BASELINE)))
+        .await
+        .expect("verify lane without head");
+    let missing_baseline = b
+        .client
+        .plan_verify_lane(verify_request(VERIFY_HEAD, None))
+        .await
+        .expect("verify lane without baseline");
+    let out = VerifyLaneObservation {
+        phase: phase(&receipt),
+        result_kind: receipt.result.expect("attestation ref").kind,
+        missing_head_issue: issue_code(&missing_head),
+        missing_baseline_issue: issue_code(&missing_baseline),
+    };
+    b.close();
+    out
+}
+
+async fn non_full_sha_issues(kind: Kind) -> Vec<Option<v1::IssueCode>> {
+    let b = backend(kind).await;
+    let upper_head = VERIFY_HEAD.to_uppercase();
+    let sha256_head = VERIFY_HEAD.repeat(2)[..64].to_owned();
+    let cases = [
+        (VERIFY_HEAD, "main"),
+        ("b21a4dc", VERIFY_BASELINE),
+        (upper_head.as_str(), VERIFY_BASELINE),
+        (sha256_head.as_str(), VERIFY_BASELINE),
+    ];
+    let mut issues = Vec::new();
+    for (head, baseline) in cases {
+        let receipt = b
+            .client
+            .plan_verify_lane(verify_request(head, Some(baseline)))
+            .await
+            .expect("verify lane");
+        issues.push(issue_code(&receipt));
+    }
+    b.close();
+    issues
+}
+
+async fn uuid_v7_attempts(kind: Kind) {
+    let b = backend(kind).await;
+    let mut attempts = Vec::new();
+    for _ in 0..2 {
+        let receipt = b
+            .client
+            .plan_verify_lane(verify_request(VERIFY_HEAD, Some(VERIFY_BASELINE)))
+            .await
+            .expect("verify lane");
+        let id = receipt.result.expect("attempt ref").id;
+        let parsed = uuid::Uuid::parse_str(&id).expect("attempt_id is a uuid");
+        assert_eq!(parsed.get_version_num(), 7);
+        attempts.push(id);
+    }
+    assert_ne!(attempts[0], attempts[1]);
+    b.close();
+}
+
+#[tokio::test]
+async fn plan_verify_lane_is_an_intent_receipt_in_shadow_and_daemon() {
+    let seen = parity(verify_lane_observation).await;
+    assert_eq!(seen.phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.result_kind, "attestations");
+    assert_eq!(
+        seen.missing_head_issue,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+    assert_eq!(
+        seen.missing_baseline_issue,
+        Some(v1::IssueCode::InvalidArgument)
+    );
+}
+
+#[tokio::test]
+async fn shadow_plan_verify_lane_result_id_is_a_fresh_uuid_v7_attempt() {
+    uuid_v7_attempts(Kind::Shadow).await;
+}
+
+#[tokio::test]
+#[ignore = "needs Track C merge: the pre-C daemon returns <lane>@<head> as the attempt id"]
+async fn daemon_plan_verify_lane_result_id_is_a_fresh_uuid_v7_attempt() {
+    uuid_v7_attempts(Kind::Grpc).await;
+}
+
+#[tokio::test]
+async fn shadow_plan_verify_lane_rejects_non_full_lowercase_sha_pairs() {
+    assert_eq!(
+        non_full_sha_issues(Kind::Shadow).await,
+        [Some(v1::IssueCode::InvalidArgument); 4]
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs Track C merge: the pre-C daemon accepts any non-empty head"]
+async fn daemon_plan_verify_lane_rejects_non_full_lowercase_sha_pairs() {
+    assert_eq!(
+        non_full_sha_issues(Kind::Grpc).await,
+        [Some(v1::IssueCode::InvalidArgument); 4]
+    );
+}

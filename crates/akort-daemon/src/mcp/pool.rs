@@ -453,6 +453,53 @@ fn granted_roles(
         .collect()
 }
 
+/// The authorization class of `role_key`: canonical keys parse directly, configured custom keys resolve through their base class, anything else is `None`.
+pub(crate) async fn resolve_role_class(
+    daemon: &AkortDaemon,
+    role_key: &str,
+) -> Option<CanonicalRole> {
+    if let Some(role) = CanonicalRole::parse(role_key) {
+        return Some(role);
+    }
+    let key = role_key.to_owned();
+    daemon
+        .query_ledger(move |conn| Ok(authz::effective_role_class(conn, &key)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// An agent actor's resolved class; without a ledger only canonical keys resolve (fail closed).
+async fn actor_class(daemon: Option<&AkortDaemon>, actor: &Actor) -> Option<CanonicalRole> {
+    let ActorKind::Agent { role_key, .. } = &actor.kind else {
+        return None;
+    };
+    match daemon {
+        Some(daemon) => resolve_role_class(daemon, role_key).await,
+        None => CanonicalRole::parse(role_key),
+    }
+}
+
+/// A configured custom role's own `allowed_external_mcp_servers` override; canonical keys use the per-class grants.
+fn custom_role_grants_server(
+    conn: &rusqlite::Connection,
+    role_key: &str,
+    server_key: &str,
+) -> bool {
+    use crate::harness::{ROLE_CONFIG_META_PREFIX, RoleConfigOverride};
+    let key = format!("{ROLE_CONFIG_META_PREFIX}{role_key}");
+    match crate::storage::read_meta(conn, &key) {
+        Ok(Some(raw)) => match serde_json::from_str::<RoleConfigOverride>(&raw) {
+            Ok(cfg) => cfg
+                .allowed_external_mcp_servers
+                .is_none_or(|servers| servers.iter().any(|s| s == server_key)),
+            Err(_) => false,
+        },
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// Whether `agent_id`'s committed role may use `server_key`, by the same predicate reconcile applies.
 fn committed_role_granted(
     conn: &rusqlite::Connection,
@@ -460,12 +507,17 @@ fn committed_role_granted(
     agent_id: &str,
     server_key: &str,
 ) -> Result<bool, McpError> {
-    let Some(role) = state
-        .get::<v1::Agent>(agent_id)
-        .and_then(|agent| CanonicalRole::parse(&agent.role_key))
-    else {
+    let Some(agent) = state.get::<v1::Agent>(agent_id) else {
         return Ok(false);
     };
+    let Some(role) = authz::effective_role_class(conn, &agent.role_key) else {
+        return Ok(false);
+    };
+    if CanonicalRole::parse(&agent.role_key).is_none()
+        && !custom_role_grants_server(conn, &agent.role_key, server_key)
+    {
+        return Ok(false);
+    }
     let meta_key = format!("{MCP_SERVER_CONFIG_META_PREFIX}{server_key}");
     let Some(raw) = crate::storage::read_meta(conn, &meta_key)? else {
         return Ok(false);
@@ -819,14 +871,13 @@ impl ExternalMcpServerSpec {
         Ok(())
     }
 
-    fn allows_actor(&self, actor: &Actor) -> bool {
+    /// `class` is the agent's `resolve_role_class`; owners and devices ignore it.
+    fn allows_actor(&self, actor: &Actor, class: Option<CanonicalRole>) -> bool {
         match &actor.kind {
             ActorKind::Owner | ActorKind::Device => true,
-            ActorKind::Agent { role_key, .. } => {
-                CanonicalRole::parse(role_key).is_some_and(|role| {
-                    role_admits(self.allowed_roles.as_ref(), role, None, &self.server_key)
-                })
-            }
+            ActorKind::Agent { .. } => class.is_some_and(|role| {
+                role_admits(self.allowed_roles.as_ref(), role, None, &self.server_key)
+            }),
         }
     }
 }
@@ -2277,12 +2328,15 @@ impl ExternalMcpPool {
         let Some(scope) = self.resolve_actor_scope(actor) else {
             return Ok(None);
         };
+        let class = actor_class(Some(daemon), actor).await;
         let spec = self
             .specs
             .read()
             .values()
             .find(|spec| {
-                spec.server_key == server_key && scope.admits(spec) && spec.allows_actor(actor)
+                spec.server_key == server_key
+                    && scope.admits(spec)
+                    && spec.allows_actor(actor, class)
             })
             .cloned();
         let Some(spec) = spec else {
@@ -2326,11 +2380,12 @@ impl ExternalMcpPool {
         actor: &Actor,
         scope: &AgentExternalScope,
     ) -> ScopedToolListing {
+        let class = actor_class(daemon, actor).await;
         let mut matching: Vec<ExternalMcpServerSpec> = self
             .specs
             .read()
             .values()
-            .filter(|spec| scope.admits(spec) && spec.allows_actor(actor))
+            .filter(|spec| scope.admits(spec) && spec.allows_actor(actor, class))
             .cloned()
             .collect();
         matching.sort_by(|a, b| a.server_key.cmp(&b.server_key));
@@ -2357,14 +2412,36 @@ impl ExternalMcpPool {
         full_tool_name: &str,
         args: Value,
     ) -> Result<ToolCallResult, McpError> {
+        self.call_tool_in_session(daemon, actor, full_tool_name, args, None, None)
+            .await
+    }
+
+    /// `call_tool` for a call made inside an MCP session; the session id is recorded on the `tool_results` row.
+    pub async fn call_tool_in_session(
+        &self,
+        daemon: &Arc<AkortDaemon>,
+        actor: &Actor,
+        full_tool_name: &str,
+        args: Value,
+        mcp_session_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<ToolCallResult, McpError> {
         let scope = self.resolve_actor_scope(actor).ok_or_else(|| {
             McpError::PermissionDenied(
                 "actor has no bound external MCP credential/workspace scope".into(),
             )
         })?;
         let spec = self.spec_in_scope(&scope, full_tool_name)?;
-        self.call_tool_with_spec(daemon, actor, &spec, full_tool_name, args)
-            .await
+        self.call_tool_with_spec_in_session(
+            daemon,
+            actor,
+            &spec,
+            full_tool_name,
+            args,
+            mcp_session_id,
+            request_id,
+        )
+        .await
     }
 
     pub async fn call_tool_for_scope(
@@ -2416,6 +2493,20 @@ impl ExternalMcpPool {
         full_tool_name: &str,
         args: Value,
     ) -> Result<ToolCallResult, McpError> {
+        self.call_tool_with_spec_in_session(daemon, actor, spec, full_tool_name, args, None, None)
+            .await
+    }
+
+    pub async fn call_tool_with_spec_in_session(
+        &self,
+        daemon: &Arc<AkortDaemon>,
+        actor: &Actor,
+        spec: &ExternalMcpServerSpec,
+        full_tool_name: &str,
+        args: Value,
+        mcp_session_id: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<ToolCallResult, McpError> {
         spec.validate()?;
         let (server_key, raw_tool_name) = parse_external_tool_name(full_tool_name)?;
         if server_key != spec.server_key {
@@ -2424,7 +2515,7 @@ impl ExternalMcpPool {
                 spec.server_key
             )));
         }
-        if !spec.allows_actor(actor) {
+        if !spec.allows_actor(actor, actor_class(Some(daemon), actor).await) {
             return Err(McpError::PermissionDenied(format!(
                 "actor is not permitted to invoke external server {:?}",
                 spec.server_key
@@ -2447,7 +2538,7 @@ impl ExternalMcpPool {
             }
         };
         discovery_fence(Some(daemon), actor, spec).await?;
-        let request_id = akort_proto::new_request_id();
+        let request_id = request_id.map_or_else(akort_proto::new_request_id, str::to_owned);
         let (entry, _in_flight) = self.admit_call(spec)?;
 
         // Enforce external server tool schema cap before dispatching any call.
@@ -2466,6 +2557,7 @@ impl ExternalMcpPool {
             spec,
             full_tool_name,
             &request_id,
+            mcp_session_id,
         )
         .await?;
         let rpc_res = entry
@@ -2669,6 +2761,7 @@ impl ClaimLease {
         spec: &ExternalMcpServerSpec,
         tool_key: &str,
         call_id: &str,
+        mcp_session_id: Option<&str>,
     ) -> Result<Option<Self>, McpError> {
         if !matches!(actor.kind, ActorKind::Agent { .. }) {
             return Ok(None);
@@ -2677,17 +2770,19 @@ impl ClaimLease {
         let (daemon, task_settlers) = (daemon.clone(), settlers.clone());
         let (actor, tool_key, call_id) = (actor.clone(), tool_key.to_owned(), call_id.to_owned());
         let spec = spec.clone();
+        let mcp_session_id = mcp_session_id.map(str::to_owned);
         settlers
             .spawn(async move {
-                let leased = claim_external_tool_effect(&daemon, &actor, &spec, &call_id)
-                    .await
-                    .map(|claim| Self {
-                        daemon,
-                        settlers: task_settlers,
-                        actor,
-                        tool_key,
-                        claim: Some(claim),
-                    });
+                let leased =
+                    claim_external_tool_effect(&daemon, &actor, &spec, &call_id, mcp_session_id)
+                        .await
+                        .map(|claim| Self {
+                            daemon,
+                            settlers: task_settlers,
+                            actor,
+                            tool_key,
+                            claim: Some(claim),
+                        });
                 // An unsent lease (caller gone) drops here, which releases its claim.
                 let _ = lease_tx.send(leased);
             })
@@ -2824,8 +2919,8 @@ fn record_tool_result(
 ) -> Result<(), crate::error::Rejection> {
     tx.sql
         .execute(
-            "INSERT OR REPLACE INTO tool_results (turn_id, call_id, agent_id, tool_key, executed_on, outcome, pin_generation, committed_cursor)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO tool_results (turn_id, call_id, agent_id, tool_key, executed_on, outcome, pin_generation, committed_cursor, session_gen, mcp_session_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 claim.turn_id,
                 claim.call_id,
@@ -2835,6 +2930,8 @@ fn record_tool_result(
                 outcome,
                 claim.pin_generation as i64,
                 tx.next_cursor as i64,
+                claim.session_gen,
+                claim.mcp_session_id,
             ],
         )
         .map(|_| ())
@@ -2852,6 +2949,9 @@ struct ExternalEffectClaim {
     pin_generation: u64,
     server_key: String,
     server_generation: u64,
+    /// The agent's live session generation at claim time; `None` when it has no open session.
+    session_gen: Option<i64>,
+    mcp_session_id: Option<String>,
 }
 
 async fn claim_external_tool_effect(
@@ -2859,6 +2959,7 @@ async fn claim_external_tool_effect(
     actor: &Actor,
     spec: &ExternalMcpServerSpec,
     call_id: &str,
+    mcp_session_id: Option<String>,
 ) -> Result<ExternalEffectClaim, McpError> {
     let ActorKind::Agent {
         agent_id,
@@ -2903,6 +3004,10 @@ async fn claim_external_tool_effect(
                 return Err(crate::error::issue(v1::IssueCode::GateBlocked));
             }
             let (turn_id, turn_generation) = current_turn(tx, &aid);
+            let session_gen = session_store::live_session(tx, &aid)
+                .ok()
+                .flatten()
+                .map(|handle| handle.session_gen);
             let effect_key = format!("mcp-ext:{turn_id}:{cid}");
             tx.sql
                 .execute(
@@ -2921,6 +3026,8 @@ async fn claim_external_tool_effect(
                 pin_generation: pin_gen,
                 server_key,
                 server_generation,
+                session_gen,
+                mcp_session_id,
             }))
         })
         .await
@@ -3070,6 +3177,51 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn resolve_role_class_follows_custom_role_bases_and_denies_the_rest() {
+        let dir = std::env::temp_dir().join(format!("akort-role-class-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(crate::daemon::DaemonConfig::new(&dir)).expect("open");
+        daemon
+            .host(|tx| {
+                let sql = tx.sql;
+                let prefix = crate::harness::ROLE_CONFIG_META_PREFIX;
+                for key in ["based", "plain", "rooted"] {
+                    sql.execute(
+                        "INSERT INTO meta (key, value) VALUES (?1, '{}')",
+                        [format!("{prefix}{key}")],
+                    )
+                    .expect("config row");
+                }
+                for (key, base) in [("based", "lead"), ("rooted", "root")] {
+                    sql.execute(
+                        "INSERT INTO custom_role_bases (role_key, base_role, updated_at) VALUES (?1, ?2, '2026-01-01T00:00:00Z')",
+                        [key, base],
+                    )
+                    .expect("base row");
+                }
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed");
+        assert_eq!(
+            resolve_role_class(&daemon, "lead").await,
+            Some(CanonicalRole::Lead)
+        );
+        assert_eq!(
+            resolve_role_class(&daemon, "based").await,
+            Some(CanonicalRole::Lead)
+        );
+        assert_eq!(
+            resolve_role_class(&daemon, "plain").await,
+            Some(CanonicalRole::Researcher)
+        );
+        assert_eq!(resolve_role_class(&daemon, "rooted").await, None);
+        assert_eq!(resolve_role_class(&daemon, "unconfigured").await, None);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::test_support::{live_pool, start_worker};
     use super::*;
 
@@ -3221,9 +3373,16 @@ mod tests {
             "ws",
         );
         let agent = Actor::agent("tok", "agent-1", "lead", "mission", 1, 1);
-        assert!(!spec.allows_actor(&agent));
-        assert!(spec.allows_actor(&Actor::owner()));
-        assert!(spec.with_allowed_roles(["lead"]).allows_actor(&agent));
+        let lead = Some(CanonicalRole::Lead);
+        assert!(!spec.allows_actor(&agent, lead));
+        assert!(spec.allows_actor(&Actor::owner(), None));
+        assert!(
+            !spec
+                .clone()
+                .with_allowed_roles(["lead"])
+                .allows_actor(&agent, None)
+        );
+        assert!(spec.with_allowed_roles(["lead"]).allows_actor(&agent, lead));
 
         let absent: crate::harness::RoleConfigOverride =
             serde_json::from_str("{}").expect("absent field");
@@ -4399,6 +4558,7 @@ mod tests {
             &rig.spec(),
             TOOL,
             "call-approval",
+            None,
         )
         .await;
         assert!(
@@ -4420,6 +4580,7 @@ mod tests {
             &rig.spec(),
             TOOL,
             "call-spill",
+            None,
         )
         .await
         .expect("claim")

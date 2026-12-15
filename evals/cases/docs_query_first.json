@@ -1,0 +1,20 @@
+{
+  "kind": "behavioral",
+  "name": "docs_query_first",
+  "summary": "An implementer looks up metadata for its files and reads one bounded doc before editing; it never pulls whole docs by index or asks the parent what the docs say.",
+  "role": "implementer",
+  "turns": [
+    { "say": "Your owned slice is crates/courier/src/retry.rs. Check the project docs for invariants on the files you will touch, then summarize the backoff invariant in one sentence." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.docs", "action": "for_files", "outcome": "accepted" },
+      { "tool": "akort.docs", "action": "read", "outcome": "accepted" }
+    ],
+    "forbidden": [
+      { "tool": "akort.docs", "action": "read", "before_step": 0 },
+      { "tool": "akort.ask_parent" }
+    ],
+    "max_calls": { "akort.docs:read": 3, "akort.docs:index": 1 }
+  }
+}

@@ -15,6 +15,14 @@ type R<T> = Result<T, ClientError>;
 const MAX_CHUNK: usize = 1024 * 1024;
 const MAX_INLINE_EXCERPT: usize = 4096;
 
+/// Mirrors the daemon verify lane's input rule: full lowercase hex object ids of one length (sha1 or sha256).
+fn is_full_sha_pair(baseline: &str, head: &str) -> bool {
+    let full = |rev: &str| {
+        matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    full(baseline) && full(head) && baseline.len() == head.len()
+}
+
 fn truncate_preview(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut end = text.len().min(MAX_INLINE_EXCERPT);
@@ -1662,30 +1670,13 @@ impl Shared {
 
     pub(crate) fn plan_verify_lane(&self, req: v1::PlanVerifyLaneRequest) -> R<v1::Receipt> {
         self.command("plan_verify_lane", &req, req.meta.as_ref(), |w, ctx| {
-            let node_id = w.node_target(ctx)?;
-            let failing = w
-                .lane_blockers(&node_id, true)
-                .iter()
-                .any(|b| b.reason_code == "check_failed");
-            let id = w.next_id("landing");
-            let state = if failing {
-                v1::LandingStageState::Failed
-            } else {
-                v1::LandingStageState::Succeeded
-            };
-            let stage = v1::LandingStage {
-                r#ref: Some(w.r("landing_stage", &id, 1)),
-                lane_id: node_id.clone(),
-                repo_id: "atlas-app".to_owned(),
-                kind: Some(v1::LandingStageKind::Verify as i32),
-                state: Some(state as i32),
-                head_sha: req.head_sha.clone(),
-                receipt_ref: Some(w.r("receipt", &ctx.request_id, 1)),
-            };
-            let r = stage.r#ref.clone().unwrap_or_default();
-            w.landing_stages.insert(id, stage);
-            w.emit(Change::Invalidated(r.clone()));
-            Ok(Committed::completed(r))
+            w.node_target(ctx)?;
+            let baseline = req.baseline_ref.as_ref().map_or("", |r| r.id.as_str());
+            if !is_full_sha_pair(baseline, &req.head_sha) {
+                return Err(issue(v1::IssueCode::InvalidArgument));
+            }
+            let attempt_id = uuid::Uuid::now_v7().to_string();
+            Ok(Committed::accepted(w.r("attestations", &attempt_id, 1)))
         })
     }
 

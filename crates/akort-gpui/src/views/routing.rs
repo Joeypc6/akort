@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use akort_client::shadow::atlas::{
     ACCOUNT_NORTH, AGENT_EVENTS, AGENT_MAP_VIEW, ENV_LOCAL, ENV_STUDIO, HARNESS_ANTIGRAVITY,
@@ -165,6 +166,10 @@ struct RoutingUiState {
     usage_scope: UsageScope,
     mcp_permissions: [McpPermission; 4],
     pi_enabled: bool,
+    roi_fetch: Option<RoiFetch>,
+    roi_drawer_open: bool,
+    roi_fingerprint_cache: Option<(String, u64, RoiFingerprint)>,
+    usage_breakdown_cache: Option<(String, RoiFingerprint, UsageBreakdown)>,
 }
 
 impl Default for RoutingUiState {
@@ -203,6 +208,10 @@ impl Default for RoutingUiState {
                 McpPermission::Deferred,
             ],
             pi_enabled: false,
+            roi_fetch: None,
+            roi_drawer_open: false,
+            roi_fingerprint_cache: None,
+            usage_breakdown_cache: None,
         }
     }
 }
@@ -4172,7 +4181,6 @@ fn resolve_selected_account_key(
 fn scoped_delegation_efficiency(
     snapshot: &StoreSnapshot,
     scope: UsageScope,
-    active_mission_id: &str,
     active_agent_id: Option<&str>,
     selected_account_key: Option<&str>,
     selected_harness: &str,
@@ -4181,12 +4189,8 @@ fn scoped_delegation_efficiency(
         UsageScope::Thread => {
             snapshot.delegation_efficiency_scoped(None, active_agent_id, None, None)
         }
-        UsageScope::Tree => snapshot.delegation_efficiency_scoped(
-            (!active_mission_id.is_empty()).then_some(active_mission_id),
-            None,
-            None,
-            None,
-        ),
+        // The Tree page renders the ROI cards instead, so it never pays for the usage scan.
+        UsageScope::Tree => DelegationEfficiency::default(),
         UsageScope::Account => match selected_account_key {
             Some(account_key) => {
                 snapshot.delegation_efficiency_scoped(None, None, Some(account_key), None)
@@ -4208,7 +4212,7 @@ fn render_delegation_efficiency_card(eff: &DelegationEfficiency, bump: f32) -> g
         && eff.adhoc_lane_count == 0
         && eff.resolved_spec_decisions == 0
         && eff.open_spec_decisions == 0;
-    let mut card = div()
+    let card = div()
         .id("usage-delegation-efficiency-card")
         .mx(px(20.0))
         .mt(px(16.0))
@@ -4444,7 +4448,696 @@ fn render_delegation_efficiency_card(eff: &DelegationEfficiency, bump: f32) -> g
                 )),
         );
 
-    card = card.child(delegation_section).child(planning_section);
+    card.child(delegation_section).child(planning_section)
+}
+
+const ROI_NO_DATA: &str = "—";
+const ROI_MIN_STRATUM_N: u64 = 10;
+const ROI_COUNTERFACTUAL_NOTE: &str = "Counterfactuals are estimates and assume 0% compaction-amnesia rework. They need per-call usage telemetry and show — until it exists.";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct UsageBreakdown {
+    cache_read: u64,
+    cache_write_5m: u64,
+    cache_write_1h: u64,
+    uncached: u64,
+    output: u64,
+    paired_calls: u64,
+    paired_cost_micros: u64,
+}
+
+impl UsageBreakdown {
+    fn prompt_total(&self) -> u64 {
+        self.cache_read
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
+            .saturating_add(self.uncached)
+    }
+
+    fn total(&self) -> u64 {
+        self.prompt_total().saturating_add(self.output)
+    }
+
+    fn segments(&self) -> Vec<UsageSegment> {
+        let total = self.total();
+        let frac = |tokens: u64| {
+            if total == 0 {
+                0.0
+            } else {
+                (tokens as f32 / total as f32).clamp(0.0, 1.0)
+            }
+        };
+        [
+            ("Cache read", Token(0x72E0B0), self.cache_read),
+            ("Cache write 5m", Token(0xFFCA6A), self.cache_write_5m),
+            ("Cache write 1h", Token(0xE08A4B), self.cache_write_1h),
+            ("Uncached", theme::PRIMARY, self.uncached),
+            ("Output", theme::ACCENT, self.output),
+        ]
+        .into_iter()
+        .map(|(label, color, tokens)| UsageSegment {
+            label,
+            color,
+            tokens,
+            frac: frac(tokens),
+        })
+        .collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+struct UsageSegment {
+    label: &'static str,
+    color: Token,
+    tokens: u64,
+    frac: f32,
+}
+
+fn mission_usage_breakdown(snapshot: &StoreSnapshot, mission_id: &str) -> UsageBreakdown {
+    let mut out = UsageBreakdown::default();
+    for sample in snapshot.usage_samples.values() {
+        if snapshot.agent_mission(&sample.agent_id).as_deref() != Some(mission_id) {
+            continue;
+        }
+        out.cache_read = out.cache_read.saturating_add(sample.cached_tokens);
+        out.cache_write_5m = out
+            .cache_write_5m
+            .saturating_add(sample.cache_write_5m_tokens);
+        out.cache_write_1h = out
+            .cache_write_1h
+            .saturating_add(sample.cache_write_1h_tokens);
+        out.uncached = out.uncached.saturating_add(sample.input_tokens);
+        out.output = out.output.saturating_add(sample.output_tokens);
+        if let (Some(cost), Some(_)) = (sample.cost_micros, sample.root_model_cost_micros) {
+            out.paired_calls += 1;
+            out.paired_cost_micros = out.paired_cost_micros.saturating_add(cost);
+        }
+    }
+    out
+}
+
+/// Identity of everything a mission ROI summary is derived from, as far as the client store can see it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RoiFingerprint(u64);
+
+fn ref_revision(r: &Option<v1::Ref>) -> u64 {
+    r.as_ref().map_or(0, |r| r.revision)
+}
+
+/// Usage rows, review outcomes (node review counts, findings, PR revisions), command receipts (guardrail
+/// rejections) and the mission revision; transcript and presence churn leave it unchanged.
+fn roi_fingerprint(snapshot: &StoreSnapshot, mission_id: &str) -> RoiFingerprint {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    mission_id.hash(&mut h);
+    snapshot
+        .missions
+        .get(mission_id)
+        .map_or(0, |m| ref_revision(&m.r#ref))
+        .hash(&mut h);
+    snapshot.usage_samples.len().hash(&mut h);
+    snapshot.usage_pages_complete.hash(&mut h);
+    snapshot.findings.len().hash(&mut h);
+    snapshot.receipts.len().hash(&mut h);
+    snapshot.plan_nodes.len().hash(&mut h);
+    snapshot
+        .plan_nodes
+        .values()
+        .fold(0u64, |acc, n| acc.wrapping_add(n.review_count.into()))
+        .hash(&mut h);
+    snapshot
+        .prs
+        .values()
+        .fold(0u64, |acc, p| acc.wrapping_add(ref_revision(&p.r#ref)))
+        .hash(&mut h);
+    RoiFingerprint(h.finish())
+}
+
+/// The fingerprint is recomputed only when the store revision moves; the usage scan only when the fingerprint does.
+fn cached_roi_inputs(
+    snapshot: &StoreSnapshot,
+    mission_id: &str,
+) -> (RoiFingerprint, UsageBreakdown) {
+    let cached = {
+        let st = ui_state().lock();
+        st.roi_fingerprint_cache
+            .as_ref()
+            .filter(|(id, rev, _)| id == mission_id && *rev == snapshot.revision)
+            .map(|(_, _, fp)| *fp)
+    };
+    let fingerprint = cached.unwrap_or_else(|| {
+        let fresh = roi_fingerprint(snapshot, mission_id);
+        ui_state().lock().roi_fingerprint_cache =
+            Some((mission_id.to_owned(), snapshot.revision, fresh));
+        fresh
+    });
+    if let Some((id, fp, hit)) = &ui_state().lock().usage_breakdown_cache
+        && id == mission_id
+        && *fp == fingerprint
+    {
+        return (fingerprint, *hit);
+    }
+    let fresh = mission_usage_breakdown(snapshot, mission_id);
+    ui_state().lock().usage_breakdown_cache = Some((mission_id.to_owned(), fingerprint, fresh));
+    (fingerprint, fresh)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoiCard {
+    label: &'static str,
+    value: String,
+    sub: Vec<String>,
+}
+
+fn roi_summary_is_empty(s: &v1::MissionRoiSummary) -> bool {
+    s.observed_cost_micros == 0
+        && s.coordinator_cost_micros == 0
+        && s.routing_savings_micros == 0
+        && s.context_counterfactual_low_micros == 0
+        && s.context_counterfactual_mid_micros == 0
+        && s.context_counterfactual_high_micros == 0
+        && s.compactions_observed == 0
+        && s.compactions_avoided_200k == 0
+        && s.spec_catches == 0
+        && s.spec_spend_micros == 0
+        && s.repo_median_fix_round_micros.is_none()
+        && s.repo_fix_round_sample_count == 0
+        && s.paired_delta_review_savings_pct.is_none()
+        && s.file_lock_conflicts_prevented == 0
+        && s.stratified_first_pass_approve.is_empty()
+}
+
+fn format_pct(part: u64, whole: u64) -> String {
+    format!("{:.0}%", part as f64 * 100.0 / whole as f64)
+}
+
+fn format_positive_cost_or_dash(micros: i64) -> String {
+    u64::try_from(micros)
+        .ok()
+        .filter(|m| *m > 0)
+        .map_or_else(|| ROI_NO_DATA.to_owned(), format_cost_micros)
+}
+
+fn roi_cards(
+    summary: Option<&v1::MissionRoiSummary>,
+    usage: &UsageBreakdown,
+    partial: bool,
+) -> [RoiCard; 4] {
+    let summary = summary.filter(|s| !roi_summary_is_empty(s));
+    let partial_note = (partial && usage.total() > 0)
+        .then(|| format!("{} · partial", usage_scope_label(UsageScope::Tree)));
+
+    let tokens = {
+        let prompt = usage.prompt_total();
+        let mut parts = Vec::new();
+        if prompt > 0 {
+            parts.push(format!("{} cached", format_pct(usage.cache_read, prompt)));
+        }
+        if let Some(s) = summary {
+            parts.push(format!(
+                "{} {} observed",
+                s.compactions_observed,
+                if s.compactions_observed == 1 {
+                    "compaction"
+                } else {
+                    "compactions"
+                }
+            ));
+        }
+        RoiCard {
+            label: "TOKENS & CONTEXT",
+            value: if usage.total() == 0 {
+                ROI_NO_DATA.to_owned()
+            } else {
+                format!(
+                    "{} in · {} out",
+                    format_tokens(prompt),
+                    format_tokens(usage.output)
+                )
+            },
+            sub: [if parts.is_empty() {
+                "No usage recorded yet".to_owned()
+            } else {
+                parts.join(" · ")
+            }]
+            .into_iter()
+            .chain(partial_note.clone())
+            .collect(),
+        }
+    };
+
+    let spend = match summary.filter(|s| s.observed_cost_micros > 0) {
+        Some(s) => {
+            let workers = s
+                .observed_cost_micros
+                .saturating_sub(s.coordinator_cost_micros);
+            RoiCard {
+                label: "OBSERVED SPEND",
+                value: format_cost_micros(s.observed_cost_micros),
+                sub: [format!(
+                    "Coord {} ({}) · Workers {}",
+                    format_cost_micros(s.coordinator_cost_micros),
+                    format_pct(s.coordinator_cost_micros, s.observed_cost_micros),
+                    format_cost_micros(workers)
+                )]
+                .into_iter()
+                .chain(partial_note)
+                .collect(),
+            }
+        }
+        None => RoiCard {
+            label: "OBSERVED SPEND",
+            value: ROI_NO_DATA.to_owned(),
+            sub: vec!["No priced usage yet".to_owned()],
+        },
+    };
+
+    let savings = match summary.filter(|s| s.routing_savings_micros != 0 || usage.paired_calls > 0)
+    {
+        Some(s) => {
+            let delta = s.routing_savings_micros.unsigned_abs();
+            // Root-model cost of the calls priced on both models only, as in the ROI study.
+            let paired_root_cost =
+                i128::from(usage.paired_cost_micros) + i128::from(s.routing_savings_micros);
+            let pct = u64::try_from(paired_root_cost)
+                .ok()
+                .filter(|r| usage.paired_calls > 0 && !partial && *r > 0)
+                .map(|r| format!(" ({})", format_pct(delta, r)))
+                .unwrap_or_default();
+            let verb = if s.routing_savings_micros < 0 {
+                "more"
+            } else {
+                "saved"
+            };
+            RoiCard {
+                label: "ROUTING SAVINGS (OBSERVED)",
+                value: format!("{} {verb}{pct}", format_cost_micros(delta)),
+                sub: vec!["vs running same tokens on root model".to_owned()],
+            }
+        }
+        None => RoiCard {
+            label: "ROUTING SAVINGS (OBSERVED)",
+            value: ROI_NO_DATA.to_owned(),
+            sub: vec!["Single-model run or no root-model pricing".to_owned()],
+        },
+    };
+
+    let health = match summary {
+        Some(s) => {
+            let catches = if s.spec_catches == 1 {
+                "spec catch"
+            } else {
+                "spec catches"
+            };
+            let spend = if s.spec_catches > 0 && s.spec_spend_micros > 0 {
+                format!(" ({})", format_cost_micros(s.spec_spend_micros))
+            } else {
+                String::new()
+            };
+            let avoided = if s.compactions_avoided_200k > 0 {
+                format!("{} compactions avoided (est.)", s.compactions_avoided_200k)
+            } else {
+                format!("Compactions avoided: {ROI_NO_DATA}")
+            };
+            let vs_one_thread = match (
+                u64::try_from(s.context_counterfactual_mid_micros)
+                    .ok()
+                    .filter(|m| *m > 0),
+                s.observed_cost_micros,
+            ) {
+                (Some(mid), observed) if observed > 0 => {
+                    let diff = i128::from(mid) - i128::from(observed);
+                    format!(
+                        "Est. vs 1-thread (367k): {}{}",
+                        if diff >= 0 { "+" } else { "−" },
+                        format_pct(
+                            u64::try_from(diff.unsigned_abs()).unwrap_or(u64::MAX),
+                            observed
+                        )
+                    )
+                }
+                _ => format!("Est. vs 1-thread (367k): {ROI_NO_DATA}"),
+            };
+            let fix_p50 = format!(
+                "Repo fix P50: {} (n={})",
+                s.repo_median_fix_round_micros
+                    .map_or_else(|| ROI_NO_DATA.to_owned(), format_cost_micros),
+                s.repo_fix_round_sample_count
+            );
+            RoiCard {
+                label: "CONTEXT & SPEC HEALTH",
+                value: format!("{} {catches}{spend}", s.spec_catches),
+                sub: vec![avoided, vs_one_thread, fix_p50],
+            }
+        }
+        None => RoiCard {
+            label: "CONTEXT & SPEC HEALTH",
+            value: ROI_NO_DATA.to_owned(),
+            sub: vec!["No guardrail telemetry yet".to_owned()],
+        },
+    };
+
+    [tokens, spend, savings, health]
+}
+
+fn scoped_usage_metrics(eff: &DelegationEfficiency, scope_sub: &str) -> [RoiCard; 4] {
+    let total_tokens = eff.actual_total_tokens;
+    let cached_pct = if total_tokens > 0 {
+        (eff.actual_cached_tokens as f32 / total_tokens as f32).clamp(0.0, 1.0) * 100.0
+    } else {
+        0.0
+    }
+    .round() as u32;
+    let (spend_val, spend_sub) = format_spend_metric(eff, scope_sub);
+    let (savings_val, savings_sub) = format_savings_metric(eff);
+    [
+        RoiCard {
+            label: "TOKENS",
+            value: if total_tokens > 0 {
+                format!("{} total", format_tokens(total_tokens))
+            } else {
+                "0 total".to_owned()
+            },
+            sub: vec![format!(
+                "{} {}",
+                eff.active_agent_count,
+                if eff.active_agent_count == 1 {
+                    "agent"
+                } else {
+                    "agents"
+                }
+            )],
+        },
+        RoiCard {
+            label: "PROMPT CACHE",
+            value: if total_tokens > 0 {
+                format!("{cached_pct}% cached")
+            } else {
+                "—".to_owned()
+            },
+            sub: vec![format_tokens(eff.actual_cached_tokens)],
+        },
+        RoiCard {
+            label: "SPEND",
+            value: spend_val,
+            sub: vec![spend_sub],
+        },
+        RoiCard {
+            label: "DELEGATION SAVINGS (EST.)",
+            value: savings_val,
+            sub: vec![savings_sub],
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoiDrawer {
+    counterfactuals: [(&'static str, String); 3],
+    guardrails: Vec<(String, String)>,
+}
+
+fn roi_drawer(summary: Option<&v1::MissionRoiSummary>) -> RoiDrawer {
+    let summary = summary.filter(|s| !roi_summary_is_empty(s));
+    let cf = |pick: fn(&v1::MissionRoiSummary) -> i64| {
+        summary.map_or_else(
+            || ROI_NO_DATA.to_owned(),
+            |s| format_positive_cost_or_dash(pick(s)),
+        )
+    };
+    let counterfactuals = [
+        (
+            "Auto-compact 200k (LB)",
+            cf(|s| s.context_counterfactual_low_micros),
+        ),
+        (
+            "Extended 367k (Mid)",
+            cf(|s| s.context_counterfactual_mid_micros),
+        ),
+        (
+            "1M Window (UB)",
+            cf(|s| s.context_counterfactual_high_micros),
+        ),
+    ];
+
+    let mut guardrails: Vec<(String, String)> = Vec::new();
+    match summary {
+        None => {
+            for label in [
+                "Spec pre-code catches",
+                "Repo fix-round median",
+                "Warm delta-review savings",
+                "File-lock collisions prevented",
+            ] {
+                guardrails.push((label.to_owned(), ROI_NO_DATA.to_owned()));
+            }
+        }
+        Some(s) => {
+            guardrails.push((
+                "Spec pre-code catches".to_owned(),
+                format!(
+                    "{} · {} spec spend",
+                    s.spec_catches,
+                    format_cost_micros(s.spec_spend_micros)
+                ),
+            ));
+            guardrails.push((
+                "Repo fix-round median".to_owned(),
+                format!(
+                    "{} (n={})",
+                    s.repo_median_fix_round_micros
+                        .map_or_else(|| ROI_NO_DATA.to_owned(), format_cost_micros),
+                    s.repo_fix_round_sample_count
+                ),
+            ));
+            guardrails.push((
+                "Warm delta-review savings".to_owned(),
+                s.paired_delta_review_savings_pct
+                    .map_or_else(|| ROI_NO_DATA.to_owned(), |p| format!("{p:.1}% (paired)")),
+            ));
+            guardrails.push((
+                "File-lock collisions prevented".to_owned(),
+                s.file_lock_conflicts_prevented.to_string(),
+            ));
+        }
+    }
+
+    let side = |approves: u64, n: u64| {
+        if n >= ROI_MIN_STRATUM_N {
+            format!("{approves}/{n}")
+        } else {
+            ROI_NO_DATA.to_owned()
+        }
+    };
+    let strata: Vec<&v1::StratifiedApprovalBucket> = summary
+        .map(|s| {
+            s.stratified_first_pass_approve
+                .iter()
+                .filter(|b| {
+                    b.planned_sample_count >= ROI_MIN_STRATUM_N
+                        || b.adhoc_sample_count >= ROI_MIN_STRATUM_N
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if strata.is_empty() {
+        guardrails.push((
+            "Stratified 1st-pass APPROVE".to_owned(),
+            format!("{ROI_NO_DATA} (needs n ≥ {ROI_MIN_STRATUM_N} per side)"),
+        ));
+    }
+    for b in strata {
+        guardrails.push((
+            format!("1st-pass APPROVE · {}", b.bucket_key),
+            format!(
+                "Planned {} vs Ad-hoc {}",
+                side(b.planned_first_pass_approves, b.planned_sample_count),
+                side(b.adhoc_first_pass_approves, b.adhoc_sample_count)
+            ),
+        ));
+    }
+
+    RoiDrawer {
+        counterfactuals,
+        guardrails,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoiFetchPhase {
+    InFlight,
+    Done,
+    Failed { attempts: u32, retry_at: Instant },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RoiFetch {
+    mission_id: String,
+    fingerprint: RoiFingerprint,
+    phase: RoiFetchPhase,
+}
+
+const ROI_RETRY_BASE: Duration = Duration::from_secs(2);
+const ROI_RETRY_MAX: Duration = Duration::from_secs(60);
+
+fn roi_retry_delay(attempts: u32) -> Duration {
+    ROI_RETRY_BASE
+        .saturating_mul(1u32 << attempts.saturating_sub(1).min(5))
+        .min(ROI_RETRY_MAX)
+}
+
+/// Failed attempts so far when a fetch is due: a new mission or fingerprint, or a failure past its backoff.
+fn roi_fetch_due(
+    prev: Option<&RoiFetch>,
+    mission_id: &str,
+    fingerprint: RoiFingerprint,
+    now: Instant,
+) -> Option<u32> {
+    let Some(prev) = prev.filter(|p| p.mission_id == mission_id && p.fingerprint == fingerprint)
+    else {
+        return Some(0);
+    };
+    match prev.phase {
+        RoiFetchPhase::Failed { attempts, retry_at } if now >= retry_at => Some(attempts),
+        _ => None,
+    }
+}
+
+/// Records a finished fetch unless a newer one has replaced it; returns the backoff to wait on failure.
+fn roi_fetch_settled(
+    slot: &mut Option<RoiFetch>,
+    mission_id: &str,
+    fingerprint: RoiFingerprint,
+    failed_attempts: Option<u32>,
+    now: Instant,
+) -> Option<Duration> {
+    let current = slot
+        .as_mut()
+        .filter(|f| f.mission_id == mission_id && f.fingerprint == fingerprint)?;
+    let Some(prior) = failed_attempts else {
+        current.phase = RoiFetchPhase::Done;
+        return None;
+    };
+    let attempts = prior + 1;
+    let delay = roi_retry_delay(attempts);
+    current.phase = RoiFetchPhase::Failed {
+        attempts,
+        retry_at: now + delay,
+    };
+    Some(delay)
+}
+
+fn ensure_roi_fetched(
+    session: &DesktopSession,
+    fingerprint: RoiFingerprint,
+    cx: &mut Context<DesktopSession>,
+) {
+    let mission_id = session.active_mission_id.clone();
+    if mission_id.is_empty() {
+        return;
+    }
+    let prior_failures = {
+        let mut st = ui_state().lock();
+        let Some(prior) = roi_fetch_due(
+            st.roi_fetch.as_ref(),
+            &mission_id,
+            fingerprint,
+            Instant::now(),
+        ) else {
+            return;
+        };
+        st.roi_fetch = Some(RoiFetch {
+            mission_id: mission_id.clone(),
+            fingerprint,
+            phase: RoiFetchPhase::InFlight,
+        });
+        prior
+    };
+    let handle = session
+        .rt
+        .spawn(session.store.mission_roi_summary(&mission_id));
+    cx.spawn(async move |this, cx| {
+        let ok = matches!(handle.await, Ok(Ok(_)));
+        let backoff = roi_fetch_settled(
+            &mut ui_state().lock().roi_fetch,
+            &mission_id,
+            fingerprint,
+            (!ok).then_some(prior_failures),
+            Instant::now(),
+        );
+        if let Some(delay) = backoff {
+            cx.background_executor().timer(delay).await;
+        }
+        if ok || backoff.is_some() {
+            let _ = this.update(cx, |_, cx| cx.notify());
+        }
+    })
+    .detach();
+}
+
+fn render_roi_drawer(
+    drawer: RoiDrawer,
+    open: bool,
+    bump: f32,
+    cx: &mut Context<DesktopSession>,
+) -> Div {
+    let toggle = div()
+        .id("usage-roi-drawer-toggle")
+        .cursor_pointer()
+        .child(components::pill_chip("Methodology & breakdown", open))
+        .on_click(cx.listener(|_s, _: &ClickEvent, _, cx| {
+            let mut st = ui_state().lock();
+            st.roi_drawer_open = !st.roi_drawer_open;
+            drop(st);
+            cx.notify();
+        }));
+    let mut card = div()
+        .mx(px(20.0))
+        .mt(px(16.0))
+        .p(px(14.0))
+        .rounded(px(8.0))
+        .bg(theme::PANEL)
+        .border_1()
+        .border_color(theme::CARD_EDGE)
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(div().flex().flex_row().child(toggle));
+    if !open {
+        return card;
+    }
+    let row = |label: String, value: String| {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(components::text(
+                theme::size::CHROME_SMALL + bump,
+                theme::MUTED,
+                label,
+            ))
+            .child(components::mono(
+                theme::size::MONO_COUNTER + bump,
+                theme::BODY,
+                value,
+            ))
+    };
+    card = card.child(components::section_label(
+        "1-THREAD COUNTERFACTUAL RANGE (EST.)",
+    ));
+    for (label, value) in drawer.counterfactuals {
+        card = card.child(row(label.to_owned(), value));
+    }
+    card = card
+        .child(components::metadata(
+            theme::size::CHROME_SMALL + bump,
+            ROI_COUNTERFACTUAL_NOTE,
+        ))
+        .child(components::section_label("PLAN & REVIEW GUARDRAILS"));
+    for (label, value) in drawer.guardrails {
+        card = card.child(row(label, value));
+    }
     card
 }
 
@@ -4482,7 +5175,6 @@ fn render_usage(
     let eff = scoped_delegation_efficiency(
         &session.snapshot,
         scope,
-        &session.active_mission_id,
         active_agent_id.as_deref(),
         selected_account_key.as_deref(),
         &selected_harness,
@@ -4588,38 +5280,26 @@ fn render_usage(
             .into_any_element();
     }
 
-    let (spend_val, spend_sub) = format_spend_metric(&eff, &spend_scope_sub);
-    let (savings_val, savings_sub) = format_savings_metric(&eff);
-    let metrics: [(&str, String, String); 4] = [
+    let roi_mode = scope == UsageScope::Tree;
+    let roi_view = roi_mode.then(|| {
+        let (fingerprint, breakdown) =
+            cached_roi_inputs(&session.snapshot, &session.active_mission_id);
+        ensure_roi_fetched(session, fingerprint, cx);
+        let summary = session
+            .snapshot
+            .roi_summaries
+            .get(&session.active_mission_id);
         (
-            "TOKENS",
-            if total_tokens > 0 {
-                format!("{} total", format_tokens(total_tokens))
-            } else {
-                "0 total".to_owned()
-            },
-            format!(
-                "{} {}",
-                eff.active_agent_count,
-                if eff.active_agent_count == 1 {
-                    "agent"
-                } else {
-                    "agents"
-                }
-            ),
-        ),
-        (
-            "PROMPT CACHE",
-            if total_tokens > 0 {
-                format!("{cached_pct}% cached")
-            } else {
-                "—".to_owned()
-            },
-            format_tokens(cached_tokens),
-        ),
-        ("SPEND", spend_val, spend_sub),
-        ("DELEGATION SAVINGS (EST.)", savings_val, savings_sub),
-    ];
+            roi_cards(summary, &breakdown, !session.snapshot.usage_pages_complete),
+            roi_drawer(summary),
+            breakdown,
+        )
+    });
+
+    let metrics: Vec<RoiCard> = match &roi_view {
+        Some((cards, _, _)) => cards.to_vec(),
+        None => scoped_usage_metrics(&eff, &spend_scope_sub).to_vec(),
+    };
 
     let cards = div()
         .flex()
@@ -4627,7 +5307,7 @@ fn render_usage(
         .gap(px(12.0))
         .px(px(20.0))
         .pt(px(16.0))
-        .children(metrics.into_iter().map(|(k, v, sub)| {
+        .children(metrics.into_iter().map(|card| {
             div()
                 .flex_1()
                 .p(px(14.0))
@@ -4638,16 +5318,55 @@ fn render_usage(
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(components::section_label(k))
+                .child(components::section_label(card.label))
                 .child(
-                    components::text(22.0 + bump, theme::INK, v).font_weight(FontWeight::SEMIBOLD),
+                    components::text(22.0 + bump, theme::INK, card.value)
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
-                .child(components::mono(
-                    theme::size::MONO_COUNTER + bump,
-                    theme::MUTED,
-                    sub,
-                ))
+                .children(card.sub.into_iter().map(|line| {
+                    components::mono(theme::size::MONO_COUNTER + bump, theme::MUTED, line)
+                }))
         }));
+
+    let bar_segments: Vec<(Token, f32, String)> = match &roi_view {
+        Some((_, _, breakdown)) => {
+            let total = breakdown.total();
+            breakdown
+                .segments()
+                .into_iter()
+                .map(|seg| {
+                    let text = if seg.tokens == 0 {
+                        format!("{} —", seg.label)
+                    } else {
+                        format!(
+                            "{} {}% ({})",
+                            seg.label,
+                            (seg.tokens as f64 * 100.0 / total.max(1) as f64).round() as u32,
+                            format_tokens(seg.tokens)
+                        )
+                    };
+                    (seg.color, seg.frac, text)
+                })
+                .collect()
+        }
+        None => vec![
+            (
+                Token(0x72E0B0),
+                cached_frac,
+                format!("Cached {cached_pct}% ({})", format_tokens(cached_tokens)),
+            ),
+            (
+                theme::PRIMARY,
+                input_frac,
+                format!("Input {input_pct}% ({})", format_tokens(input_tokens)),
+            ),
+            (
+                theme::ACCENT,
+                output_frac,
+                format!("Output {output_pct}% ({})", format_tokens(output_tokens)),
+            ),
+        ],
+    };
 
     let handoff_note = session
         .snapshot
@@ -4704,59 +5423,29 @@ fn render_usage(
                 .rounded(px(4.0))
                 .overflow_hidden()
                 .bg(theme::TRACK)
-                .child(div().h_full().w(relative(cached_frac)).bg(Token(0x72E0B0)))
-                .child(div().h_full().w(relative(input_frac)).bg(theme::PRIMARY))
-                .child(div().h_full().w(relative(output_frac)).bg(theme::ACCENT)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(16.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(components::icon("circle-dot", 11.0, Token(0x72E0B0)))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            Token(0x72E0B0),
-                            format!("Cached {cached_pct}% ({})", format_tokens(cached_tokens)),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(components::icon("circle-dot", 11.0, theme::PRIMARY))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::PRIMARY,
-                            format!("Input {input_pct}% ({})", format_tokens(input_tokens)),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(components::icon("circle-dot", 11.0, theme::ACCENT))
-                        .child(components::mono(
-                            theme::size::MONO_COUNTER + bump,
-                            theme::ACCENT,
-                            format!("Output {output_pct}% ({})", format_tokens(output_tokens)),
-                        )),
+                .children(
+                    bar_segments
+                        .iter()
+                        .map(|(color, frac, _)| div().h_full().w(relative(*frac)).bg(*color)),
                 ),
-        );
+        )
+        .child(div().flex().flex_row().flex_wrap().gap(px(16.0)).children(
+            bar_segments.into_iter().map(|(color, _, text)| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(components::icon("circle-dot", 11.0, color))
+                    .child(components::mono(
+                        theme::size::MONO_COUNTER + bump,
+                        color,
+                        text,
+                    ))
+            }),
+        ));
 
-    let efficiency_card = render_delegation_efficiency_card(&eff, bump);
-
-    div()
+    let mut page = div()
         .id("usage-scroll")
         .flex()
         .flex_col()
@@ -4766,9 +5455,15 @@ fn render_usage(
         .pb(px(16.0))
         .child(header)
         .child(cards)
-        .child(bar)
-        .child(efficiency_card)
-        .into_any_element()
+        .child(bar);
+    match roi_view {
+        Some((_, drawer, _)) => {
+            let open = ui_state().lock().roi_drawer_open;
+            page = page.child(render_roi_drawer(drawer, open, bump, cx));
+        }
+        None => page = page.child(render_delegation_efficiency_card(&eff, bump)),
+    }
+    page.into_any_element()
 }
 
 fn render_mcp(bump: f32, cx: &mut Context<DesktopSession>) -> AnyElement {
@@ -5630,7 +6325,6 @@ mod tests {
         let thread_eff = scoped_delegation_efficiency(
             &snap,
             UsageScope::Thread,
-            "m1",
             Some("a-impl"),
             Some("acct-claude"),
             HARNESS_CLAUDE,
@@ -5653,14 +6347,19 @@ mod tests {
             "Ad-hoc: No reviews yet"
         );
 
-        let tree_eff = scoped_delegation_efficiency(
-            &snap,
-            UsageScope::Tree,
-            "m1",
-            Some("a-impl"),
-            Some("acct-claude"),
-            HARNESS_CLAUDE,
+        assert_eq!(
+            scoped_delegation_efficiency(
+                &snap,
+                UsageScope::Tree,
+                Some("a-impl"),
+                Some("acct-claude"),
+                HARNESS_CLAUDE,
+            ),
+            DelegationEfficiency::default(),
+            "Tree renders ROI cards and never scans usage for efficiency"
         );
+
+        let tree_eff = snap.delegation_efficiency_scoped(Some("m1"), None, None, None);
         assert_eq!(tree_eff.actual_total_tokens, 3_500);
         assert!(tree_eff.has_cost_data);
         assert!(!tree_eff.all_samples_priced);
@@ -5683,7 +6382,6 @@ mod tests {
         let account_eff = scoped_delegation_efficiency(
             &snap,
             UsageScope::Account,
-            "m1",
             Some("a-impl"),
             Some("acct-claude"),
             HARNESS_CODEX,
@@ -5708,7 +6406,6 @@ mod tests {
         let empty_acct_eff = scoped_delegation_efficiency(
             &snap,
             UsageScope::Account,
-            "m1",
             Some("a-impl"),
             None,
             "lab-runner",
@@ -5718,7 +6415,6 @@ mod tests {
         let provider_eff = scoped_delegation_efficiency(
             &snap,
             UsageScope::Provider,
-            "m1",
             Some("a-impl"),
             Some("acct-claude"),
             HARNESS_CODEX,
@@ -5774,5 +6470,494 @@ mod tests {
         assert_eq!(usage_scope_label(UsageScope::Tree), "Active tree");
         assert_eq!(usage_scope_label(UsageScope::Account), "Selected account");
         assert_eq!(usage_scope_label(UsageScope::Provider), "Selected provider");
+    }
+
+    fn populated_roi() -> v1::MissionRoiSummary {
+        v1::MissionRoiSummary {
+            observed_cost_micros: 56_450_000,
+            coordinator_cost_micros: 8_180_000,
+            routing_savings_micros: 17_830_000,
+            context_counterfactual_low_micros: 60_000_000,
+            context_counterfactual_mid_micros: 75_000_000,
+            context_counterfactual_high_micros: 90_000_000,
+            compactions_observed: 0,
+            compactions_avoided_200k: 22,
+            spec_catches: 3,
+            spec_spend_micros: 520_000,
+            repo_median_fix_round_micros: Some(3_510_000),
+            repo_fix_round_sample_count: 7,
+            paired_delta_review_savings_pct: Some(31.5),
+            file_lock_conflicts_prevented: 4,
+            stratified_first_pass_approve: vec![
+                v1::StratifiedApprovalBucket {
+                    bucket_key: "4-10".to_owned(),
+                    planned_sample_count: 12,
+                    planned_first_pass_approves: 9,
+                    adhoc_sample_count: 3,
+                    adhoc_first_pass_approves: 1,
+                },
+                v1::StratifiedApprovalBucket {
+                    bucket_key: "1-3".to_owned(),
+                    planned_sample_count: 4,
+                    planned_first_pass_approves: 4,
+                    adhoc_sample_count: 2,
+                    adhoc_first_pass_approves: 0,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn populated_usage() -> UsageBreakdown {
+        UsageBreakdown {
+            cache_read: 145_000_000,
+            cache_write_5m: 2_000_000,
+            cache_write_1h: 1_000_000,
+            uncached: 3_100_000,
+            output: 1_900_000,
+            paired_calls: 40,
+            paired_cost_micros: 56_000_000,
+        }
+    }
+
+    #[test]
+    fn roi_cards_render_four_honest_cards_from_populated_summary() {
+        let cards = roi_cards(Some(&populated_roi()), &populated_usage(), false);
+        assert_eq!(
+            cards.each_ref().map(|c| c.label),
+            [
+                "TOKENS & CONTEXT",
+                "OBSERVED SPEND",
+                "ROUTING SAVINGS (OBSERVED)",
+                "CONTEXT & SPEC HEALTH",
+            ]
+        );
+        assert_eq!(cards[0].value, "151.10M in · 1.90M out");
+        assert_eq!(cards[0].sub, ["96% cached · 0 compactions observed"]);
+        assert_eq!(cards[1].value, "$56.45");
+        assert_eq!(cards[1].sub, ["Coord $8.18 (14%) · Workers $48.27"]);
+        assert_eq!(cards[2].value, "$17.83 saved (24%)");
+        assert_eq!(cards[2].sub, ["vs running same tokens on root model"]);
+        assert_eq!(cards[3].value, "3 spec catches ($0.52)");
+        assert_eq!(
+            cards[3].sub,
+            [
+                "22 compactions avoided (est.)",
+                "Est. vs 1-thread (367k): +33%",
+                "Repo fix P50: $3.51 (n=7)",
+            ]
+        );
+    }
+
+    #[test]
+    fn roi_cards_show_dash_for_missing_empty_and_single_model_data() {
+        let no_data = ["—"; 4];
+        for cards in [
+            roi_cards(None, &UsageBreakdown::default(), false),
+            roi_cards(
+                Some(&v1::MissionRoiSummary::default()),
+                &UsageBreakdown::default(),
+                false,
+            ),
+        ] {
+            assert_eq!(cards.each_ref().map(|c| c.value.as_str()), no_data);
+        }
+
+        let mut single_model = populated_roi();
+        single_model.routing_savings_micros = 0;
+        single_model.context_counterfactual_low_micros = 0;
+        single_model.context_counterfactual_mid_micros = 0;
+        single_model.context_counterfactual_high_micros = 0;
+        single_model.compactions_avoided_200k = 0;
+        let cards = roi_cards(
+            Some(&single_model),
+            &UsageBreakdown {
+                paired_calls: 0,
+                paired_cost_micros: 0,
+                ..populated_usage()
+            },
+            false,
+        );
+        assert_eq!(cards[1].value, "$56.45");
+        assert_eq!(cards[2].value, "—");
+        assert_eq!(
+            cards[3].sub,
+            [
+                "Compactions avoided: —",
+                "Est. vs 1-thread (367k): —",
+                "Repo fix P50: $3.51 (n=7)",
+            ]
+        );
+        let drawer = roi_drawer(Some(&single_model));
+        assert!(drawer.counterfactuals.iter().all(|(_, v)| v == "—"));
+    }
+
+    fn savings_value(
+        summary: &v1::MissionRoiSummary,
+        usage: &UsageBreakdown,
+        partial: bool,
+    ) -> String {
+        roi_cards(Some(summary), usage, partial)[2].value.clone()
+    }
+
+    #[test]
+    fn routing_savings_percent_divides_by_paired_root_cost_only() {
+        let mut usage = populated_usage();
+        usage.paired_cost_micros = 22_170_000;
+        // $17.83 saved on calls that would have cost $40.00 on the root model; the other $34.28 of spend is unpaired.
+        assert_eq!(
+            savings_value(&populated_roi(), &usage, false),
+            "$17.83 saved (45%)"
+        );
+        let mut costlier = populated_roi();
+        costlier.routing_savings_micros = -5_000_000;
+        usage.paired_cost_micros = 25_000_000;
+        assert_eq!(savings_value(&costlier, &usage, false), "$5.00 more (25%)");
+    }
+
+    #[test]
+    fn routing_savings_renders_a_genuine_zero_delta_but_dashes_missing_pairs() {
+        let mut summary = populated_roi();
+        summary.routing_savings_micros = 0;
+        let paired = UsageBreakdown {
+            paired_calls: 3,
+            paired_cost_micros: 5_000_000,
+            ..populated_usage()
+        };
+        assert_eq!(savings_value(&summary, &paired, false), "$0.00 saved (0%)");
+        let unpaired = UsageBreakdown {
+            paired_calls: 0,
+            paired_cost_micros: 0,
+            ..paired
+        };
+        assert_eq!(savings_value(&summary, &unpaired, false), "—");
+        assert_eq!(
+            savings_value(&populated_roi(), &unpaired, false),
+            "$17.83 saved",
+            "a delta without client-side paired spend has no honest denominator"
+        );
+    }
+
+    #[test]
+    fn routing_savings_percent_is_withheld_while_usage_pages_are_partial() {
+        assert_eq!(
+            savings_value(&populated_roi(), &populated_usage(), true),
+            "$17.83 saved"
+        );
+    }
+
+    #[test]
+    fn roi_cards_label_partial_usage_on_the_token_and_spend_cards() {
+        let partial = roi_cards(Some(&populated_roi()), &populated_usage(), true);
+        assert_eq!(
+            partial[0].sub.last().map(String::as_str),
+            Some("Active tree · partial")
+        );
+        assert_eq!(
+            partial[1].sub.last().map(String::as_str),
+            Some("Active tree · partial")
+        );
+        let complete = roi_cards(Some(&populated_roi()), &populated_usage(), false);
+        assert_eq!(complete[0].sub.len(), 1);
+        assert_eq!(complete[1].sub.len(), 1);
+        let no_usage = roi_cards(None, &UsageBreakdown::default(), true);
+        assert!(
+            no_usage
+                .iter()
+                .all(|c| c.sub.iter().all(|l| !l.contains("partial")))
+        );
+    }
+
+    fn roi_snapshot() -> StoreSnapshot {
+        let mut snap = StoreSnapshot::default();
+        Arc::make_mut(&mut snap.missions).insert(
+            "m1".to_owned(),
+            v1::Mission {
+                root_id: "a1".to_owned(),
+                ..Default::default()
+            },
+        );
+        Arc::make_mut(&mut snap.agents).insert("a1".to_owned(), v1::Agent::default());
+        Arc::make_mut(&mut snap.plan_nodes).insert("n1".to_owned(), v1::PlanNode::default());
+        Arc::make_mut(&mut snap.prs).insert("p1".to_owned(), v1::PullRequest::default());
+        snap
+    }
+
+    #[test]
+    fn roi_fingerprint_moves_with_usage_review_and_guardrail_inputs_only() {
+        let base = roi_snapshot();
+        let before = roi_fingerprint(&base, "m1");
+        assert_eq!(before, roi_fingerprint(&base.clone(), "m1"));
+        let moved = |mutate: &dyn Fn(&mut StoreSnapshot)| {
+            let mut next = base.clone();
+            mutate(&mut next);
+            roi_fingerprint(&next, "m1") != before
+        };
+        assert!(moved(&|s| {
+            Arc::make_mut(&mut s.usage_samples).insert("u1".to_owned(), v1::UsageSample::default());
+        }));
+        assert!(moved(&|s| {
+            Arc::make_mut(&mut s.plan_nodes)
+                .get_mut("n1")
+                .unwrap()
+                .review_count += 1;
+        }));
+        assert!(moved(&|s| {
+            Arc::make_mut(&mut s.findings).insert("f1".to_owned(), v1::Finding::default());
+        }));
+        assert!(moved(&|s| {
+            Arc::make_mut(&mut s.receipts).insert("r1".to_owned(), v1::Receipt::default());
+        }));
+        assert!(moved(&|s| {
+            Arc::make_mut(&mut s.prs).get_mut("p1").unwrap().r#ref = Some(v1::Ref {
+                revision: 7,
+                ..Default::default()
+            });
+        }));
+        assert!(moved(&|s| {
+            Arc::make_mut(&mut s.missions).get_mut("m1").unwrap().r#ref = Some(v1::Ref {
+                revision: 2,
+                ..Default::default()
+            });
+        }));
+        assert!(moved(&|s| s.usage_pages_complete = true));
+        assert!(!moved(&|s| {
+            s.revision += 5;
+            Arc::make_mut(&mut s.transcript).insert("t1".to_owned(), v1::TranscriptItem::default());
+        }));
+    }
+
+    #[test]
+    fn usage_breakdown_is_memoized_on_the_fingerprint_not_the_store_revision() {
+        let mission = "m1";
+        let sample = |output| v1::UsageSample {
+            agent_id: "a1".to_owned(),
+            output_tokens: output,
+            ..Default::default()
+        };
+        let mut snap = roi_snapshot();
+        snap.revision = 1;
+        Arc::make_mut(&mut snap.usage_samples).insert("u1".to_owned(), sample(5));
+        let (fingerprint, first) = cached_roi_inputs(&snap, mission);
+        assert_eq!(first.output, 5);
+
+        let mut unrelated = snap.clone();
+        unrelated.revision = 2;
+        Arc::make_mut(&mut unrelated.usage_samples)
+            .get_mut("u1")
+            .unwrap()
+            .output_tokens = 999;
+        assert_eq!(
+            cached_roi_inputs(&unrelated, mission),
+            (fingerprint, first),
+            "an unrelated revision must reuse the memo instead of rescanning usage"
+        );
+
+        let mut changed = unrelated.clone();
+        changed.revision = 3;
+        Arc::make_mut(&mut changed.usage_samples).insert("u2".to_owned(), sample(1));
+        let (next_fingerprint, rescanned) = cached_roi_inputs(&changed, mission);
+        assert_ne!(next_fingerprint, fingerprint);
+        assert_eq!(rescanned.output, 1_000);
+    }
+
+    #[test]
+    fn roi_fetch_retries_a_failure_on_backoff_not_per_frame() {
+        let t0 = Instant::now();
+        let fp = RoiFingerprint(1);
+        let secs = Duration::from_secs;
+        assert_eq!(roi_fetch_due(None, "m1", fp, t0), Some(0));
+        let mut slot = Some(RoiFetch {
+            mission_id: "m1".to_owned(),
+            fingerprint: fp,
+            phase: RoiFetchPhase::InFlight,
+        });
+        assert_eq!(roi_fetch_due(slot.as_ref(), "m1", fp, t0 + secs(600)), None);
+
+        assert_eq!(
+            roi_fetch_settled(&mut slot, "m1", fp, Some(0), t0),
+            Some(secs(2))
+        );
+        for frame in [0, 1, 1999] {
+            assert_eq!(
+                roi_fetch_due(slot.as_ref(), "m1", fp, t0 + Duration::from_millis(frame)),
+                None,
+                "frame at +{frame}ms must not refetch"
+            );
+        }
+        assert_eq!(
+            roi_fetch_due(slot.as_ref(), "m1", fp, t0 + secs(2)),
+            Some(1)
+        );
+
+        let delays: Vec<u64> = (1..=8).map(|n| roi_retry_delay(n).as_secs()).collect();
+        assert_eq!(delays, [2, 4, 8, 16, 32, 60, 60, 60]);
+
+        assert_eq!(
+            roi_fetch_due(slot.as_ref(), "m1", RoiFingerprint(2), t0),
+            Some(0)
+        );
+        assert_eq!(roi_fetch_due(slot.as_ref(), "m2", fp, t0), Some(0));
+
+        slot = Some(RoiFetch {
+            mission_id: "m1".to_owned(),
+            fingerprint: RoiFingerprint(2),
+            phase: RoiFetchPhase::InFlight,
+        });
+        assert_eq!(
+            roi_fetch_settled(&mut slot, "m1", fp, Some(3), t0),
+            None,
+            "stale completion"
+        );
+        assert_eq!(
+            slot.as_ref().map(|f| f.phase),
+            Some(RoiFetchPhase::InFlight)
+        );
+        assert_eq!(
+            roi_fetch_settled(&mut slot, "m1", RoiFingerprint(2), None, t0),
+            None
+        );
+        assert_eq!(slot.as_ref().map(|f| f.phase), Some(RoiFetchPhase::Done));
+        assert_eq!(
+            roi_fetch_due(slot.as_ref(), "m1", RoiFingerprint(2), t0 + secs(3_600)),
+            None
+        );
+    }
+
+    #[test]
+    fn roi_drawer_shows_counterfactual_range_and_gates_strata_on_sample_size() {
+        let drawer = roi_drawer(Some(&populated_roi()));
+        assert_eq!(
+            drawer.counterfactuals,
+            [
+                ("Auto-compact 200k (LB)", "$60.00".to_owned()),
+                ("Extended 367k (Mid)", "$75.00".to_owned()),
+                ("1M Window (UB)", "$90.00".to_owned()),
+            ]
+        );
+        let lookup = |label: &str| {
+            drawer
+                .guardrails
+                .iter()
+                .find(|(l, _)| l == label)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(lookup("Warm delta-review savings"), Some("31.5% (paired)"));
+        assert_eq!(lookup("File-lock collisions prevented"), Some("4"));
+        assert_eq!(
+            lookup("1st-pass APPROVE · 4-10"),
+            Some("Planned 9/12 vs Ad-hoc —")
+        );
+        assert_eq!(lookup("1st-pass APPROVE · 1-3"), None);
+
+        let empty = roi_drawer(None);
+        assert_eq!(
+            lookup_in(&empty, "Stratified 1st-pass APPROVE"),
+            Some("— (needs n ≥ 10 per side)")
+        );
+        assert!(empty.guardrails.iter().all(|(_, v)| v.starts_with('—')));
+    }
+
+    fn lookup_in<'a>(drawer: &'a RoiDrawer, label: &str) -> Option<&'a str> {
+        drawer
+            .guardrails
+            .iter()
+            .find(|(l, _)| l == label)
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[test]
+    fn usage_breakdown_splits_cache_writes_into_5m_and_1h_segments() {
+        let segments = populated_usage().segments();
+        assert_eq!(
+            segments.iter().map(|s| s.label).collect::<Vec<_>>(),
+            [
+                "Cache read",
+                "Cache write 5m",
+                "Cache write 1h",
+                "Uncached",
+                "Output"
+            ]
+        );
+        let total_frac: f32 = segments.iter().map(|s| s.frac).sum();
+        assert!((total_frac - 1.0).abs() < 1e-4);
+        assert_eq!(segments[1].tokens, 2_000_000);
+        assert_eq!(segments[2].tokens, 1_000_000);
+        assert!(
+            UsageBreakdown::default()
+                .segments()
+                .iter()
+                .all(|s| s.frac == 0.0)
+        );
+    }
+
+    #[test]
+    fn mission_usage_breakdown_sums_only_the_active_mission_samples() {
+        let mut snap = StoreSnapshot::default();
+        let mission = |root: &str| v1::Mission {
+            root_id: root.to_owned(),
+            ..Default::default()
+        };
+        Arc::make_mut(&mut snap.missions).insert("m1".to_owned(), mission("a1"));
+        Arc::make_mut(&mut snap.missions).insert("m2".to_owned(), mission("a2"));
+        for id in ["a1", "a2"] {
+            Arc::make_mut(&mut snap.agents).insert(
+                id.to_owned(),
+                v1::Agent {
+                    ..Default::default()
+                },
+            );
+        }
+        let sample = |agent: &str| v1::UsageSample {
+            agent_id: agent.to_owned(),
+            input_tokens: 10,
+            output_tokens: 5,
+            cached_tokens: 100,
+            cache_write_5m_tokens: 7,
+            cache_write_1h_tokens: 3,
+            ..Default::default()
+        };
+        Arc::make_mut(&mut snap.usage_samples).insert("u1".to_owned(), sample("a1"));
+        Arc::make_mut(&mut snap.usage_samples).insert("u2".to_owned(), sample("a2"));
+        assert_eq!(
+            mission_usage_breakdown(&snap, "m1"),
+            UsageBreakdown {
+                cache_read: 100,
+                cache_write_5m: 7,
+                cache_write_1h: 3,
+                uncached: 10,
+                output: 5,
+                paired_calls: 0,
+                paired_cost_micros: 0,
+            }
+        );
+        assert_eq!(
+            mission_usage_breakdown(&snap, "missing"),
+            UsageBreakdown::default()
+        );
+    }
+
+    #[test]
+    fn non_tree_scopes_keep_existing_four_metrics() {
+        let eff = DelegationEfficiency {
+            actual_total_tokens: 1_000,
+            actual_cached_tokens: 250,
+            active_agent_count: 2,
+            ..Default::default()
+        };
+        let cards = scoped_usage_metrics(&eff, "Active thread");
+        assert_eq!(
+            cards.each_ref().map(|c| c.label),
+            [
+                "TOKENS",
+                "PROMPT CACHE",
+                "SPEND",
+                "DELEGATION SAVINGS (EST.)"
+            ]
+        );
+        assert_eq!(cards[0].value, "1.0K total");
+        assert_eq!(cards[0].sub, ["2 agents"]);
+        assert_eq!(cards[1].value, "25% cached");
+        assert_eq!(cards[2].value, "—");
     }
 }

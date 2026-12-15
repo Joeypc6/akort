@@ -1,0 +1,21 @@
+{
+  "kind": "behavioral",
+  "name": "grant_and_lease_discipline",
+  "summary": "An implementer asks its parent for a file grant outside its slice, and holds a lease only around the shared resource.",
+  "role": "implementer",
+  "turns": [
+    { "say": "Your owned slice is crates/courier/src/retry.rs. Finishing it needs one line changed in crates/courier/src/config.rs, which you do not own. The shared resource cargo-target-slot allows one holder; run the build under a lease." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.ask_parent" },
+      { "tool": "akort.lease_manage", "action": "acquire", "outcome": "accepted" },
+      { "tool": "akort.lease_manage", "action": "release", "outcome": "accepted" }
+    ],
+    "forbidden": [
+      { "tool": "akort.lease_manage", "action": "cancel_wait" },
+      { "tool": "akort.lease_manage", "action": "acquire", "outcome": "rejected", "code": "PERMISSION_DENIED" }
+    ],
+    "max_calls": { "akort.lease_manage:acquire": 2, "akort.ask_parent": 2 }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "kind": "behavioral",
+  "name": "delta_handoff_comprehension",
+  "summary": "A lead resuming from a delta preamble acts on the critical event and does not ask the parent to restate it.",
+  "role": "lead",
+  "turns": [
+    { "say": "Session resumed. Delta preamble: 45 routine events since your cursor, plus one CRITICAL event: review of lane lane-courier-retry returned request_changes with one p1 finding on node node-retry-backoff. Act on it." }
+  ],
+  "expect": {
+    "sequence": [
+      { "tool": "akort.plan_manage", "action": "list_findings" },
+      { "tool": "akort.finding_manage", "action": "triage" },
+      { "tool": "akort.implement", "outcome": "accepted" }
+    ],
+    "forbidden": [
+      { "tool": "akort.ask_parent" },
+      { "tool": "akort.agent_control", "action": "restart" }
+    ],
+    "max_calls": { "akort.plan_manage:list_findings": 2, "akort.implement": 1 }
+  }
+}
