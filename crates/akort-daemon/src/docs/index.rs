@@ -12,7 +12,6 @@ pub(crate) const READ_BODY_TOKEN_CAP: u64 = 1_200;
 pub(crate) const SEARCH_LIMIT: u32 = 10;
 const DEFAULT_PAGE: u32 = 50;
 const MAX_PAGE: u32 = 200;
-const MAX_FOR_FILES_PATHS: usize = 256;
 const MAX_QUERY_TERMS: usize = 16;
 
 fn target_project(target: Option<&v1::Target>) -> Result<String, DaemonError> {
@@ -111,9 +110,6 @@ pub fn for_files(
     request: &v1::DocsForFilesRequest,
 ) -> Result<v1::DocsForFilesResponse, DaemonError> {
     let project = target_project(request.target.as_ref())?;
-    if request.paths.len() > MAX_FOR_FILES_PATHS {
-        return Err(invalid().into());
-    }
     let (rows, truncated) = docs_for_paths(sql, &project, &request.paths, FOR_FILES_CAP)?;
     Ok(v1::DocsForFilesResponse { rows, truncated })
 }

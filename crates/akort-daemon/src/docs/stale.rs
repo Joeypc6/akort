@@ -17,8 +17,11 @@ fn sql_failed(error: rusqlite::Error) -> Rejection {
     issue(akort_proto::v1::IssueCode::Unsupported)
 }
 
-/// Sorted paths changed between `from` and `to`, or `None` when git cannot diff them.
+/// Sorted paths changed between validated hex shas `from` and `to` (`--end-of-options`), or `None` when git cannot diff.
 fn changed_files(root: &Path, from: &str, to: &str) -> Option<Vec<String>> {
+    if !valid_commit(from) || !valid_commit(to) {
+        return None;
+    }
     if from == to {
         return Some(Vec::new());
     }
@@ -31,6 +34,8 @@ fn changed_files(root: &Path, from: &str, to: &str) -> Option<Vec<String>> {
             "-z",
             "--no-ext-diff",
             "--no-textconv",
+            "--no-renames",
+            "--end-of-options",
             from,
             to,
             "--",
@@ -69,8 +74,7 @@ fn files_under<'a>(files: &'a [String], prefix: &str) -> Vec<&'a String> {
         .collect()
 }
 
-/// Recomputes `stale`/`stale_files_json` for the project's verified docs against `head`; K commits → K git runs.
-/// A commit git cannot diff marks its docs stale with no file list. Returns the number of stale docs.
+/// Recomputes staleness against `head`, one git run per distinct verified commit; an undiffable commit marks its docs stale.
 pub(crate) fn refresh_stale(
     sql: &Connection,
     project_id: &str,
@@ -133,8 +137,7 @@ pub(crate) fn refresh_stale(
     Ok(stale_count)
 }
 
-/// Called by verify settlement when `lane_id`'s verified head advances to `head_sha`.
-/// Runs inside the writer tx: one git spawn per distinct verified commit (K ≤ ~5, ~5–15 ms each).
+/// Called by verify settlement under the writer: one git spawn per distinct verified commit (K ≤ ~5, ~5–15 ms each).
 pub fn on_head_advanced(tx: &mut Tx, lane_id: &str, head_sha: &str) -> Result<(), Rejection> {
     let state = tx.state();
     let project = state

@@ -438,8 +438,7 @@ pub(crate) fn external_id(path: &DocPath) -> String {
     format!("arch.{mapped}")
 }
 
-/// Plain Markdown from a read-only external root: id from the path, title from the first H1 (else the file stem),
-/// summary from the first prose line; H2/H3 sections; no token cap.
+/// Read-only external Markdown: id from path, title from first H1 or stem, summary from first prose line, H2/H3, no token cap.
 pub(crate) fn validate_external(bytes: &[u8], path: &DocPath) -> Result<ValidDoc, DocError> {
     if bytes.len() > MAX_EXTERNAL_BYTES {
         return Err(DocError::TooLarge(format!(
@@ -542,7 +541,7 @@ pub(crate) fn parse_sections(body: &str, title: &str, min_level: u8) -> Vec<Sect
     if has_intro {
         starts.insert(0, (0, 1, title.to_owned()));
     }
-    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut emitted: HashSet<String> = HashSet::new();
     let mut sections = Vec::with_capacity(starts.len());
     for (i, (start, level, heading)) in starts.iter().enumerate() {
         let end = starts.get(i + 1).map_or(body.len(), |next| next.0);
@@ -551,13 +550,17 @@ pub(crate) fn parse_sections(body: &str, title: &str, min_level: u8) -> Vec<Sect
         } else {
             slugify(heading)
         };
-        let count = seen.entry(base.clone()).or_default();
-        *count += 1;
-        let slug = if *count == 1 {
-            base
-        } else {
-            format!("{base}-{count}")
-        };
+        let slug = (1..)
+            .map(|n| {
+                if n == 1 {
+                    base.clone()
+                } else {
+                    format!("{base}-{n}")
+                }
+            })
+            .find(|candidate| !emitted.contains(candidate))
+            .unwrap_or_default();
+        emitted.insert(slug.clone());
         sections.push(Section {
             slug,
             heading: heading.clone(),
@@ -744,6 +747,71 @@ pub(crate) fn invalid_docs(
     Ok(out)
 }
 
+const REVISION_META_PREFIX: &str = "docs_rev:";
+const ID_CLASH: &str = "id-clash: ";
+
+fn tombstone_key(project_id: &str, rel: &str) -> String {
+    format!("{REVISION_META_PREFIX}{project_id}:{rel}")
+}
+
+/// Last revision of a `rel` whose row was dropped; keeps CAS monotonic across delete → recreate.
+fn tombstone(sql: &Connection, project_id: &str, rel: &str) -> Result<u64, rusqlite::Error> {
+    let value: Option<String> = sql
+        .query_row(
+            "SELECT value FROM meta WHERE key = ?1",
+            params![tombstone_key(project_id, rel)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// The CAS revision of `rel`: its row's, else the tombstone left when the row was dropped.
+pub(crate) fn current_revision(
+    sql: &Connection,
+    project_id: &str,
+    rel: &str,
+    existing: Option<&IndexedRow>,
+) -> Result<u64, rusqlite::Error> {
+    match existing {
+        Some(row) => Ok(row.revision),
+        None => tombstone(sql, project_id, rel),
+    }
+}
+
+/// Removes the indexed doc at `rel` and records its revision as the tombstone for `rel`.
+fn drop_row(
+    sql: &Connection,
+    project_id: &str,
+    rel: &str,
+    row: &IndexedRow,
+) -> Result<(), rusqlite::Error> {
+    remove_doc(sql, &row.doc_id)?;
+    let floor = tombstone(sql, project_id, rel)?.max(row.revision);
+    sql.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![tombstone_key(project_id, rel), floor.to_string()],
+    )?;
+    Ok(())
+}
+
+/// Indexes `doc` at `rel` with `revision`; the live row now carries the lineage, so the tombstone goes.
+fn index_at(
+    sql: &Connection,
+    project_id: &str,
+    rel: &str,
+    doc: &ValidDoc,
+    revision: u64,
+) -> Result<(), rusqlite::Error> {
+    write_index(sql, project_id, rel, doc, revision)?;
+    clear_invalid(sql, project_id, rel)?;
+    sql.execute(
+        "DELETE FROM meta WHERE key = ?1",
+        params![tombstone_key(project_id, rel)],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reindexed {
     Unchanged,
@@ -752,7 +820,7 @@ pub(crate) enum Reindexed {
     Invalid(String),
 }
 
-/// Disk wins: brings the index row of `rel` in line with the file (reindex, drop + mark invalid, or remove).
+/// Disk wins: reindex, drop + mark invalid, or remove; an id held by a rel whose file is gone is a move (lineage carried).
 pub(crate) fn reindex_path(
     sql: &Connection,
     project_id: &str,
@@ -764,7 +832,7 @@ pub(crate) fn reindex_path(
         Ok(Some(bytes)) => bytes,
         Ok(None) => {
             if let Some(row) = &existing {
-                remove_doc(sql, &row.doc_id)?;
+                drop_row(sql, project_id, &rel.rel, row)?;
             }
             clear_invalid(sql, project_id, &rel.rel)?;
             return Ok(Reindexed::Removed);
@@ -772,7 +840,7 @@ pub(crate) fn reindex_path(
         Err(error) => {
             let reason = error.reason();
             if let Some(row) = &existing {
-                remove_doc(sql, &row.doc_id)?;
+                drop_row(sql, project_id, &rel.rel, row)?;
             }
             mark_invalid(sql, project_id, &rel.rel, "", &reason)?;
             return Ok(Reindexed::Invalid(reason));
@@ -786,12 +854,29 @@ pub(crate) fn reindex_path(
         DocBase::Local => validate_doc(&bytes),
         DocBase::External => validate_external(&bytes, rel),
     };
-    let checked = validated.and_then(|doc| match rel_of_doc(sql, &qualify(project_id, &doc.id)) {
-        Ok(Some(other)) if other != rel.rel => {
-            Err(bad(format!("id {:?} is already used by {other}", doc.id)))
-        }
-        _ => Ok(doc),
-    });
+    let mut revision = current_revision(sql, project_id, &rel.rel, existing.as_ref())?;
+    let checked = match validated {
+        Ok(doc) => match rel_of_doc(sql, &qualify(project_id, &doc.id))? {
+            Some(other) if other != rel.rel => {
+                let source_gone = DocPath::from_stored(&other)
+                    .is_ok_and(|path| matches!(disk::read_doc(root, &path), Ok(None)));
+                match row_by_path(sql, project_id, &other)? {
+                    Some(source) if source_gone => {
+                        revision = revision.max(source.revision);
+                        drop_row(sql, project_id, &other, &source)?;
+                        clear_invalid(sql, project_id, &other)?;
+                        Ok(doc)
+                    }
+                    _ => Err(bad(format!(
+                        "{ID_CLASH}id {:?} is already used by {other}",
+                        doc.id
+                    ))),
+                }
+            }
+            _ => Ok(doc),
+        },
+        Err(error) => Err(error),
+    };
     match checked {
         Ok(mut doc) => {
             if rel.base == DocBase::External
@@ -804,18 +889,48 @@ pub(crate) fn reindex_path(
                     |r| r.get(0),
                 )?;
             }
-            let revision = existing.map_or(0, |row| row.revision) + 1;
-            write_index(sql, project_id, &rel.rel, &doc, revision)?;
-            clear_invalid(sql, project_id, &rel.rel)?;
-            Ok(Reindexed::Indexed { revision })
+            index_at(sql, project_id, &rel.rel, &doc, revision + 1)?;
+            Ok(Reindexed::Indexed {
+                revision: revision + 1,
+            })
         }
         Err(error) => {
             if let Some(row) = &existing {
-                remove_doc(sql, &row.doc_id)?;
+                drop_row(sql, project_id, &rel.rel, row)?;
             }
             mark_invalid(sql, project_id, &rel.rel, &sha, error.reason())?;
             tracing::warn!(project_id, rel = %rel.rel, reason = error.reason(), "doc dropped from index");
             Ok(Reindexed::Invalid(error.reason().to_owned()))
+        }
+    }
+}
+
+/// `reindex_path` in a savepoint: a SQL failure rolls back only this doc, which is dropped and marked invalid for retry.
+pub(crate) fn reindex_isolated(
+    sql: &Connection,
+    project_id: &str,
+    root: &Path,
+    rel: &DocPath,
+) -> Reindexed {
+    let attempt = sql
+        .execute_batch("SAVEPOINT docs_one")
+        .and_then(|()| reindex_path(sql, project_id, root, rel));
+    match attempt {
+        Ok(outcome) => match sql.execute_batch("RELEASE docs_one") {
+            Ok(()) => outcome,
+            Err(error) => Reindexed::Invalid(format!("sql: {error}")),
+        },
+        Err(error) => {
+            let reason = format!("sql: {error}");
+            tracing::warn!(project_id, rel = %rel.rel, %reason, "doc reindex failed; marked invalid");
+            let _ = sql.execute_batch("ROLLBACK TO docs_one; RELEASE docs_one");
+            let marked = row_by_path(sql, project_id, &rel.rel)
+                .and_then(|row| row.map_or(Ok(()), |row| drop_row(sql, project_id, &rel.rel, &row)))
+                .and_then(|()| mark_invalid(sql, project_id, &rel.rel, "", &reason));
+            if let Err(error) = marked {
+                tracing::warn!(project_id, rel = %rel.rel, %error, "doc could not be marked invalid");
+            }
+            Reindexed::Invalid(reason)
         }
     }
 }
@@ -831,10 +946,11 @@ fn indexed_paths(
     rows.collect()
 }
 
-/// Both bases' doc files (stored rel paths) and the local temp files.
-pub(crate) fn walk_all(root: &Path) -> Walk {
-    let mut walk = disk::walk(root, DocBase::Local);
-    walk.docs.extend(disk::walk(root, DocBase::External).docs);
+/// Both bases' doc files (stored rel paths); local temp files older than `gc_before` are removed on the way.
+pub(crate) fn walk_all(root: &Path, gc_before: Option<i64>) -> Walk {
+    let mut walk = disk::walk(root, DocBase::Local, gc_before);
+    walk.docs
+        .extend(disk::walk(root, DocBase::External, None).docs);
     walk
 }
 
@@ -844,26 +960,23 @@ pub(crate) fn reindex_project(
     project_id: &str,
     root: &Path,
 ) -> Result<u64, rusqlite::Error> {
-    let walk = walk_all(root);
+    let walk = walk_all(root, None);
     let mut seen = HashSet::new();
     let mut indexed = 0u64;
-    for rel in &walk.docs {
+    let gone: Vec<String> = indexed_paths(sql, project_id)?
+        .into_keys()
+        .filter(|rel| walk.docs.binary_search(rel).is_err())
+        .collect();
+    for rel in walk.docs.iter().chain(&gone) {
         let Ok(path) = DocPath::from_stored(rel) else {
             continue;
         };
         seen.insert(rel.clone());
         if matches!(
-            reindex_path(sql, project_id, root, &path)?,
+            reindex_isolated(sql, project_id, root, &path),
             Reindexed::Indexed { .. } | Reindexed::Unchanged
         ) {
             indexed += 1;
-        }
-    }
-    for rel in indexed_paths(sql, project_id)?.into_keys() {
-        if !seen.contains(&rel)
-            && let Some(row) = row_by_path(sql, project_id, &rel)?
-        {
-            remove_doc(sql, &row.doc_id)?;
         }
     }
     for rel in invalid_docs(sql, project_id)?.into_keys() {
@@ -892,7 +1005,8 @@ pub fn upsert(tx: &mut Tx, request: &v1::DocsUpsertRequest) -> Decision {
     let doc = validate_doc(&request.body).map_err(|e| e.rejection())?;
     let on_disk = disk::read_doc(&root, &rel).map_err(|e| e.rejection())?;
     let existing = row_by_path(tx.sql, &project, &rel.rel).map_err(sql_failed)?;
-    let current = existing.as_ref().map_or(0, |row| row.revision);
+    let current =
+        current_revision(tx.sql, &project, &rel.rel, existing.as_ref()).map_err(sql_failed)?;
     if request.expected_revision != current {
         return Err(revision_conflict(current));
     }
@@ -920,8 +1034,7 @@ pub fn upsert(tx: &mut Tx, request: &v1::DocsUpsertRequest) -> Decision {
         ));
     }
     let revision = current + 1;
-    write_index(tx.sql, &project, &rel.rel, &doc, revision).map_err(sql_failed)?;
-    clear_invalid(tx.sql, &project, &rel.rel).map_err(sql_failed)?;
+    index_at(tx.sql, &project, &rel.rel, &doc, revision).map_err(sql_failed)?;
     disk::atomic_write(&root, &rel, &request.body).map_err(|error| error.rejection())?;
     Ok(Accepted::completed(
         revision,
@@ -982,19 +1095,9 @@ pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Dec
         return Err(not_found());
     }
     let root = Path::new(&request.repo_root);
-    let normal = root.is_absolute()
-        && root.components().all(|c| {
-            matches!(
-                c,
-                std::path::Component::RootDir | std::path::Component::Normal(_)
-            )
-        });
-    let is_real_dir =
-        |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir());
-    let has_git = std::fs::symlink_metadata(root.join(".git"))
-        .is_ok_and(|m| m.file_type().is_dir() || m.file_type().is_file());
-    if !normal || !is_real_dir(root) || !has_git {
-        return Err(invalid());
+    match disk::is_repo(root) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return Err(invalid()),
     }
     let canonical = root.to_string_lossy().trim_end_matches('/').to_owned();
     if canonical.is_empty() {
@@ -1021,7 +1124,7 @@ struct ProjectScan {
     dirty: Vec<String>,
 }
 
-/// Hashes disk against the index outside the writer; returns the rels needing a disk-wins reindex.
+/// Hashes disk against the index outside the writer (GCing old temps); id clashes always retry since the holder may move.
 fn scan_project(
     project_id: String,
     root: PathBuf,
@@ -1029,15 +1132,7 @@ fn scan_project(
     invalid: BTreeMap<String, (String, String)>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> ProjectScan {
-    let walk = walk_all(&root);
-    let cutoff = std::time::SystemTime::from(now - TMP_MAX_AGE);
-    for (path, modified) in &walk.temps {
-        if *modified < cutoff
-            && let Err(error) = std::fs::remove_file(path)
-        {
-            tracing::warn!(%error, path = %path.display(), "stale doc temp file not removed");
-        }
-    }
+    let walk = walk_all(&root, Some((now - TMP_MAX_AGE).timestamp()));
     let mut dirty = Vec::new();
     let mut seen = HashSet::new();
     for rel in walk.docs {
@@ -1050,9 +1145,9 @@ fn scan_project(
             Err(_) => String::new(),
         };
         let known = indexed.get(&rel) == Some(&sha)
-            || invalid
-                .get(&rel)
-                .is_some_and(|(recorded, _)| *recorded == sha);
+            || invalid.get(&rel).is_some_and(|(recorded, reason)| {
+                *recorded == sha && !sha.is_empty() && !reason.starts_with(ID_CLASH)
+            });
         if !known {
             dirty.push(rel.clone());
         }
@@ -1065,7 +1160,8 @@ fn scan_project(
             .filter(|rel| !seen.contains(*rel))
             .cloned(),
     );
-    dirty.sort();
+    // Present files go first so a move finds its source row and carries its revision before the source is dropped.
+    dirty.sort_by_key(|rel| (!seen.contains(rel), rel.clone()));
     dirty.dedup();
     ProjectScan {
         project_id,
@@ -1074,7 +1170,42 @@ fn scan_project(
     }
 }
 
-/// Boot/maintenance: disk is the source of truth; reindex mismatched files and drop stale temp files.
+/// Reconciles one project; every doc is isolated, so only infrastructure failures surface.
+async fn reconcile_project(
+    daemon: &AkortDaemon,
+    project_id: String,
+    root: PathBuf,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), Status> {
+    if !disk::is_repo(&root).unwrap_or(false) {
+        tracing::warn!(project_id, root = %root.display(), "docs reconcile skipped: repo root unavailable");
+        return Ok(());
+    }
+    let lookup = project_id.clone();
+    let (indexed, invalid) = daemon
+        .query_ledger(move |sql| Ok((indexed_paths(sql, &lookup)?, invalid_docs(sql, &lookup)?)))
+        .await?;
+    let scan =
+        tokio::task::spawn_blocking(move || scan_project(project_id, root, indexed, invalid, now))
+            .await
+            .map_err(|error| Status::internal(format!("docs reconcile scan failed: {error}")))?;
+    if scan.dirty.is_empty() {
+        return Ok(());
+    }
+    daemon
+        .host(move |tx| {
+            for rel in &scan.dirty {
+                if let Ok(path) = DocPath::from_stored(rel) {
+                    reindex_isolated(tx.sql, &scan.project_id, &scan.root, &path);
+                }
+            }
+            Ok(())
+        })
+        .await?
+        .map_err(crate::error::issue_status)
+}
+
+/// Boot/maintenance, disk wins: reindex mismatched files and drop old temp files; one project's failure never aborts the pass.
 pub async fn reconcile(daemon: &AkortDaemon) -> Result<(), Status> {
     let bindings: Vec<(String, String)> = daemon
         .query_ledger(|sql| {
@@ -1086,38 +1217,10 @@ pub async fn reconcile(daemon: &AkortDaemon) -> Result<(), Status> {
         .await?;
     let now = daemon.now();
     for (project_id, root) in bindings {
-        let root = PathBuf::from(root);
-        if !std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_dir()) {
-            tracing::warn!(project_id, root = %root.display(), "docs reconcile skipped: repo root unavailable");
-            continue;
+        let label = project_id.clone();
+        if let Err(status) = reconcile_project(daemon, project_id, PathBuf::from(root), now).await {
+            tracing::warn!(project_id = label, %status, "docs reconcile failed for project");
         }
-        let lookup = project_id.clone();
-        let (indexed, invalid) = daemon
-            .query_ledger(move |sql| {
-                Ok((indexed_paths(sql, &lookup)?, invalid_docs(sql, &lookup)?))
-            })
-            .await?;
-        let scan = tokio::task::spawn_blocking(move || {
-            scan_project(project_id, root, indexed, invalid, now)
-        })
-        .await
-        .map_err(|error| Status::internal(format!("docs reconcile scan failed: {error}")))?;
-        if scan.dirty.is_empty() {
-            continue;
-        }
-        daemon
-            .host(move |tx| {
-                for rel in &scan.dirty {
-                    let Ok(path) = DocPath::from_stored(rel) else {
-                        continue;
-                    };
-                    reindex_path(tx.sql, &scan.project_id, &scan.root, &path)
-                        .map_err(sql_failed)?;
-                }
-                Ok(())
-            })
-            .await?
-            .map_err(crate::error::issue_status)?;
     }
     Ok(())
 }
@@ -1159,7 +1262,24 @@ pub(crate) fn meta_from_row(
 }
 
 /// Every ancestor prefix of each repo path (the path itself included), for exact lookups on the prefix index.
-pub(crate) fn candidate_prefixes<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+pub(crate) const MAX_QUERY_PATHS: usize = 64;
+pub(crate) const MAX_QUERY_PATH_BYTES: usize = 1024;
+pub(crate) const MAX_QUERY_PATH_SEGMENTS: usize = 32;
+
+/// Every ancestor prefix of each path, for exact prefix-index lookups; input is bounded first (≤ 64 × 1 KiB × 32 segments).
+pub(crate) fn candidate_prefixes(paths: &[String]) -> Result<Vec<String>, DocError> {
+    if paths.len() > MAX_QUERY_PATHS {
+        return Err(bad(format!("at most {MAX_QUERY_PATHS} paths")));
+    }
+    if let Some(path) = paths
+        .iter()
+        .find(|p| p.len() > MAX_QUERY_PATH_BYTES || p.split('/').count() > MAX_QUERY_PATH_SEGMENTS)
+    {
+        return Err(bad(format!(
+            "path {:?}… exceeds {MAX_QUERY_PATH_BYTES} bytes or {MAX_QUERY_PATH_SEGMENTS} segments",
+            path.chars().take(64).collect::<String>()
+        )));
+    }
     let mut out = HashSet::new();
     for path in paths {
         let path = path.trim_start_matches("./").trim_end_matches('/');
@@ -1177,7 +1297,7 @@ pub(crate) fn candidate_prefixes<'a>(paths: impl IntoIterator<Item = &'a str>) -
     }
     let mut out: Vec<String> = out.into_iter().collect();
     out.sort();
-    out
+    Ok(out)
 }
 
 /// Docs whose `owns_paths` prefix-match any path (or the project's invariants when `paths` is empty), invariants first.
@@ -1186,7 +1306,7 @@ pub(crate) fn docs_for_paths(
     project_id: &str,
     paths: &[String],
     limit: usize,
-) -> Result<(Vec<v1::DocMeta>, bool), rusqlite::Error> {
+) -> Result<(Vec<v1::DocMeta>, bool), crate::error::DaemonError> {
     let fetch = (limit + 1) as i64;
     let mut rows = Vec::new();
     if paths.is_empty() {
@@ -1199,7 +1319,7 @@ pub(crate) fn docs_for_paths(
             rows.push(meta_from_row(sql, project_id, row)?);
         }
     } else {
-        let prefixes = candidate_prefixes(paths.iter().map(String::as_str));
+        let prefixes = candidate_prefixes(paths).map_err(|e| e.rejection())?;
         if prefixes.is_empty() {
             return Ok((Vec::new(), false));
         }
@@ -1241,7 +1361,11 @@ impl DocHints {
         }
     }
 
-    fn query(&self, project_id: &str, files: &[String]) -> Result<Vec<DocHint>, rusqlite::Error> {
+    fn query(
+        &self,
+        project_id: &str,
+        files: &[String],
+    ) -> Result<Vec<DocHint>, crate::error::DaemonError> {
         let mut reader = self.reader.lock();
         if reader.is_none() {
             let conn = Connection::open_with_flags(
@@ -1320,7 +1444,7 @@ impl DiskError {
 
 pub(crate) struct Walk {
     pub docs: Vec<String>,
-    pub temps: Vec<(PathBuf, std::time::SystemTime)>,
+    pub removed_temps: usize,
 }
 
 pub(crate) fn is_temp_name(name: &str) -> bool {
@@ -1330,13 +1454,13 @@ pub(crate) fn is_temp_name(name: &str) -> bool {
 #[cfg(unix)]
 mod disk {
     use std::io::{Read, Write};
-    use std::os::fd::OwnedFd;
-    use std::path::Path;
+    use std::os::fd::{AsFd, OwnedFd};
+    use std::path::{Component, Path};
 
     use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags};
     use rustix::io::Errno;
 
-    use super::{DiskError, DocBase, DocPath, Walk, is_temp_name};
+    use super::{DiskError, DocBase, DocPath, MAX_PATH_DEPTH, Walk, is_temp_name};
 
     const DIR_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -1347,17 +1471,57 @@ mod disk {
         DiskError::Io(errno.into())
     }
 
-    /// Opens `<root>/.akort/docs/<parents>` one component at a time with `O_NOFOLLOW`, so no symlink is traversed.
+    fn escape_or_io(what: &str, errno: Errno) -> DiskError {
+        match errno {
+            Errno::LOOP | Errno::NOTDIR => {
+                DiskError::Escape(format!("{what} is a symlink or not a directory"))
+            }
+            other => io(other),
+        }
+    }
+
+    /// Opens `root` from `/` one component at a time with `O_NOFOLLOW|O_DIRECTORY`: no symlinked ancestor is traversed.
+    pub(crate) fn open_root(root: &Path) -> Result<OwnedFd, DiskError> {
+        if !root.is_absolute() {
+            return Err(DiskError::Escape("repo root must be absolute".into()));
+        }
+        let mut dir = rustix::fs::openat(CWD, "/", DIR_FLAGS, Mode::empty()).map_err(io)?;
+        for component in root.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    dir = rustix::fs::openat(&dir, name, DIR_FLAGS, Mode::empty())
+                        .map_err(|errno| escape_or_io(&format!("{name:?}"), errno))?;
+                }
+                _ => return Err(DiskError::Escape("repo root must be normalized".into())),
+            }
+        }
+        Ok(dir)
+    }
+
+    fn stat_kind(dir: impl AsFd, name: &str) -> Result<Option<(FileType, i64)>, Errno> {
+        match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some((
+                FileType::from_raw_mode(stat.st_mode),
+                stat.st_mtime as i64,
+            ))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
+    /// A real directory (reached without symlinks) that holds a `.git` directory or file.
+    pub(crate) fn is_repo(root: &Path) -> Result<bool, DiskError> {
+        let dir = open_root(root)?;
+        Ok(matches!(
+            stat_kind(&dir, ".git").map_err(io)?,
+            Some((FileType::Directory | FileType::RegularFile, _))
+        ))
+    }
+
+    /// Opens `<root>/<base>/<parents>`; with `create`, missing directories are made and their parent fsynced.
     fn open_parent(root: &Path, rel: &DocPath, create: bool) -> Result<Option<OwnedFd>, DiskError> {
-        let mut dir =
-            rustix::fs::openat(CWD, root, DIR_FLAGS, Mode::empty()).map_err(
-                |errno| match errno {
-                    Errno::LOOP | Errno::NOTDIR => {
-                        DiskError::Escape("repo root is not a real directory".into())
-                    }
-                    other => io(other),
-                },
-            )?;
+        let mut dir = open_root(root)?;
         let components = rel
             .base
             .components()
@@ -1367,7 +1531,8 @@ mod disk {
             let next = match rustix::fs::openat(&dir, component, DIR_FLAGS, Mode::empty()) {
                 Err(Errno::NOENT) if create => {
                     match rustix::fs::mkdirat(&dir, component, Mode::from_raw_mode(0o755)) {
-                        Ok(()) | Err(Errno::EXIST) => {}
+                        Ok(()) => rustix::fs::fsync(&dir).map_err(io)?,
+                        Err(Errno::EXIST) => {}
                         Err(other) => return Err(io(other)),
                     }
                     rustix::fs::openat(&dir, component, DIR_FLAGS, Mode::empty())
@@ -1377,18 +1542,13 @@ mod disk {
             dir = match next {
                 Ok(fd) => fd,
                 Err(Errno::NOENT) => return Ok(None),
-                Err(Errno::LOOP | Errno::NOTDIR) => {
-                    return Err(DiskError::Escape(format!(
-                        "{component:?} is a symlink or not a directory"
-                    )));
-                }
-                Err(other) => return Err(io(other)),
+                Err(errno) => return Err(escape_or_io(&format!("{component:?}"), errno)),
             };
         }
         Ok(Some(dir))
     }
 
-    /// The doc's bytes (at most 64 KiB + 1), `None` when absent; symlinked or non-regular files are escapes.
+    /// The doc's bytes (at most the base's cap + 1), `None` when absent; symlinked or non-regular files are escapes.
     pub(crate) fn read_doc(root: &Path, rel: &DocPath) -> Result<Option<Vec<u8>>, DiskError> {
         let Some(dir) = open_parent(root, rel, false)? else {
             return Ok(None);
@@ -1416,7 +1576,7 @@ mod disk {
         Ok(Some(bytes))
     }
 
-    /// `.<name>.tmp-<uuid>` → fsync → rename over `<name>` → fsync the directory.
+    /// `.<name>.tmp-<uuid>` → fsync → `renameat` over `<name>` → fsync the directory, all on one held dir fd.
     pub(crate) fn atomic_write(root: &Path, rel: &DocPath, body: &[u8]) -> Result<(), DiskError> {
         if rel.base != DocBase::Local {
             return Err(DiskError::Escape("external docs are read-only".into()));
@@ -1444,44 +1604,60 @@ mod disk {
         rustix::fs::fsync(&dir).map_err(io)
     }
 
-    /// Stored rel paths of `base`'s docs plus temp files with their mtimes; symlinks are never followed.
-    pub(crate) fn walk(root: &Path, base_dir: DocBase) -> Walk {
+    /// Stored rel paths of `base`'s docs via held no-follow dir fds; temps older than `gc_before` are `unlinkat`-ed there.
+    pub(crate) fn walk(root: &Path, base: DocBase, gc_before: Option<i64>) -> Walk {
         let mut walk = Walk {
             docs: Vec::new(),
-            temps: Vec::new(),
+            removed_temps: 0,
         };
-        let mut base = root.to_path_buf();
-        for component in base_dir.components() {
-            base.push(component);
-            if !std::fs::symlink_metadata(&base).is_ok_and(|m| m.file_type().is_dir()) {
-                return walk;
-            }
-        }
-        let mut stack = vec![(base, String::new(), 0usize)];
-        let stored = base_dir.stored_prefix();
+        let start = DocPath {
+            rel: String::new(),
+            parents: Vec::new(),
+            name: String::new(),
+            base,
+        };
+        let Ok(Some(top)) = open_parent(root, &start, false) else {
+            return walk;
+        };
+        let stored = base.stored_prefix();
+        let mut stack = vec![(top, String::new(), 0usize)];
         while let Some((dir, prefix, depth)) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
+            let Ok(entries) = rustix::fs::Dir::read_from(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
-                let Ok(kind) = entry.file_type() else {
+                let Ok(name) = entry.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "." || name == ".." {
+                    continue;
+                }
+                let Ok(Some((kind, mtime))) = stat_kind(&dir, &name) else {
+                    continue;
+                };
                 let rel = if prefix.is_empty() {
                     name.clone()
                 } else {
                     format!("{prefix}/{name}")
                 };
-                if is_temp_name(&name) && kind.is_file() {
-                    if let Ok(modified) = entry.metadata().and_then(|m| m.modified()) {
-                        walk.temps.push((entry.path(), modified));
+                if is_temp_name(&name) && kind == FileType::RegularFile {
+                    if gc_before.is_some_and(|cutoff| mtime < cutoff) {
+                        match rustix::fs::unlinkat(&dir, name.as_str(), AtFlags::empty()) {
+                            Ok(()) => walk.removed_temps += 1,
+                            Err(error) => {
+                                tracing::warn!(%error, rel, "stale doc temp file not removed")
+                            }
+                        }
                     }
-                } else if name.starts_with('.') || kind.is_symlink() {
+                } else if name.starts_with('.') {
                     continue;
-                } else if kind.is_dir() && depth + 1 < super::MAX_PATH_DEPTH {
-                    stack.push((entry.path(), rel, depth + 1));
-                } else if kind.is_file() && name.ends_with(".md") {
+                } else if kind == FileType::Directory && depth + 1 < MAX_PATH_DEPTH {
+                    if let Ok(child) =
+                        rustix::fs::openat(&dir, name.as_str(), DIR_FLAGS, Mode::empty())
+                    {
+                        stack.push((child, rel, depth + 1));
+                    }
+                } else if kind == FileType::RegularFile && name.ends_with(".md") {
                     walk.docs.push(format!("{stored}{rel}"));
                 }
             }
@@ -1495,10 +1671,14 @@ mod disk {
 mod disk {
     use std::path::Path;
 
-    use super::{DiskError, DocPath, Walk};
+    use super::{DiskError, DocBase, DocPath, Walk};
 
     fn unsupported() -> DiskError {
         DiskError::Io(std::io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn is_repo(_root: &Path) -> Result<bool, DiskError> {
+        Err(unsupported())
     }
 
     pub(crate) fn read_doc(_root: &Path, _rel: &DocPath) -> Result<Option<Vec<u8>>, DiskError> {
@@ -1513,10 +1693,10 @@ mod disk {
         Err(unsupported())
     }
 
-    pub(crate) fn walk(_root: &Path, _base: super::DocBase) -> Walk {
+    pub(crate) fn walk(_root: &Path, _base: DocBase, _gc_before: Option<i64>) -> Walk {
         Walk {
             docs: Vec::new(),
-            temps: Vec::new(),
+            removed_temps: 0,
         }
     }
 }
@@ -2589,6 +2769,263 @@ mod tests {
         std::fs::remove_file(arch.join("a.md")).expect("rm");
         reconcile(&daemon).await.expect("reconcile removal");
         assert!(row(&daemon, PROJECT_ATLAS, &rel).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn symlinked_root_ancestor_is_rejected_and_gc_stays_inside() {
+        let dir = TempDir::new("ancestor");
+        let daemon = open(&dir);
+        let real = dir.0.join("anc-real");
+        std::fs::create_dir_all(&real).expect("anc");
+        let link = dir.0.join("anc");
+        std::os::unix::fs::symlink(&real, &link).expect("ancestor link");
+        let repo_in_real = real.join("repo");
+        std::fs::create_dir_all(repo_in_real.join(".git")).expect("repo");
+        assert_eq!(
+            code(bind(&daemon, PROJECT_ATLAS, &link.join("repo")).await),
+            Some(IssueCode::InvalidArgument),
+            "a symlinked ancestor of the root is rejected"
+        );
+
+        let anc = dir.0.join("anc2");
+        let root = anc.join("repo");
+        std::fs::create_dir_all(root.join(".git")).expect("bound repo");
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
+        let evil_docs = dir.0.join("evil/repo/.akort/docs");
+        std::fs::create_dir_all(&evil_docs).expect("evil docs");
+        std::fs::create_dir_all(dir.0.join("evil/repo/.git")).expect("evil git");
+        let victim = evil_docs.join(".victim.md.tmp-1");
+        std::fs::File::create(&victim)
+            .and_then(|f| {
+                f.set_modified(SystemTime::from(daemon.now() - chrono::Duration::hours(3)))
+            })
+            .expect("victim");
+        std::fs::rename(&anc, dir.0.join("anc2-real")).expect("move ancestor");
+        std::os::unix::fs::symlink(dir.0.join("evil"), &anc).expect("swap ancestor");
+        reconcile(&daemon).await.expect("reconcile");
+        assert!(
+            victim.exists(),
+            "GC never unlinks through a swapped ancestor"
+        );
+        let body = doc_text("a", "domain", "src", "x");
+        assert_eq!(
+            code(put(&daemon, PROJECT_ATLAS, "a.md", &body, 0).await),
+            Some(IssueCode::InvalidArgument)
+        );
+        assert!(!evil_docs.join("a.md").exists());
+    }
+
+    #[test]
+    fn colliding_slugs_allocate_against_emitted_set() {
+        let sections = parse_sections("# Foo\na\n# Foo\nb\n# Foo-2\nc\n", "Doc", 1);
+        let slugs: Vec<_> = sections.iter().map(|s| s.slug.as_str()).collect();
+        assert_eq!(slugs, ["foo", "foo-2", "foo-2-2"]);
+    }
+
+    #[tokio::test]
+    async fn reconcile_isolates_a_failing_doc_and_indexes_colliding_slugs() {
+        let dir = TempDir::new("isolate");
+        let daemon = open(&dir);
+        let root = repo(&dir, "repo");
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
+        let docs = docs_dir(&root);
+        std::fs::create_dir_all(&docs).expect("docs");
+        std::fs::write(
+            docs.join("bad.md"),
+            doc_text("bad", "domain", "a", "# B\nx\n"),
+        )
+        .expect("bad");
+        std::fs::write(
+            docs.join("slugs.md"),
+            doc_text(
+                "slugs",
+                "domain",
+                "b",
+                "# Foo\na\n# Foo\nb\n# Foo-2\nhyrax\n",
+            ),
+        )
+        .expect("slugs");
+        host(&daemon, |tx| {
+            tx.sql
+                .execute_batch(
+                    "CREATE TEMP TRIGGER docs_boom BEFORE INSERT ON project_doc_bodies
+                     WHEN NEW.doc_id = 'proj-atlas:bad' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+                )
+                .map_err(sql_failed)
+        })
+        .await
+        .expect("trigger");
+        reconcile(&daemon)
+            .await
+            .expect("reconcile never aborts on one doc");
+        assert!(row(&daemon, PROJECT_ATLAS, "bad.md").await.is_none());
+        let invalid = ledger(&daemon, |sql| Ok(invalid_docs(sql, PROJECT_ATLAS)?)).await;
+        assert!(invalid["bad.md"].1.contains("boom"), "{invalid:?}");
+        assert_eq!(
+            search_ids(&daemon, PROJECT_ATLAS, "hyrax").await,
+            ["slugs#foo-2-2"]
+        );
+
+        host(&daemon, |tx| {
+            tx.sql
+                .execute_batch("DROP TRIGGER temp.docs_boom")
+                .map_err(sql_failed)
+        })
+        .await
+        .expect("drop trigger");
+        reconcile(&daemon).await.expect("retry");
+        assert!(
+            row(&daemon, PROJECT_ATLAS, "bad.md").await.is_some(),
+            "a SQL failure is retried next pass"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_resolves_moves_with_their_revision() {
+        let dir = TempDir::new("move");
+        let daemon = open(&dir);
+        let root = repo(&dir, "repo");
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
+        let body = doc_text("moved", "domain", "src", "# M\nbeaver\n");
+        put(&daemon, PROJECT_ATLAS, "z.md", &body, 0)
+            .await
+            .expect("z");
+        put(
+            &daemon,
+            PROJECT_ATLAS,
+            "z.md",
+            &body.replace("beaver", "otter"),
+            1,
+        )
+        .await
+        .expect("z2");
+        std::fs::rename(docs_dir(&root).join("z.md"), docs_dir(&root).join("a.md")).expect("move");
+        reconcile(&daemon).await.expect("reconcile");
+        assert!(row(&daemon, PROJECT_ATLAS, "z.md").await.is_none());
+        let moved = row(&daemon, PROJECT_ATLAS, "a.md")
+            .await
+            .expect("destination indexed");
+        assert_eq!(
+            (moved.doc_id.as_str(), moved.revision),
+            ("proj-atlas:moved", 3)
+        );
+        assert!(
+            ledger(&daemon, |sql| Ok(invalid_docs(sql, PROJECT_ATLAS)?))
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            search_ids(&daemon, PROJECT_ATLAS, "otter").await,
+            ["moved#m"]
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_then_recreated_doc_keeps_revision_lineage() {
+        let dir = TempDir::new("tombstone");
+        let daemon = open(&dir);
+        let root = repo(&dir, "repo");
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
+        let body = doc_text("t", "domain", "src", "# T\none\n");
+        put(&daemon, PROJECT_ATLAS, "t.md", &body, 0)
+            .await
+            .expect("v1");
+        put(
+            &daemon,
+            PROJECT_ATLAS,
+            "t.md",
+            &body.replace("one", "two"),
+            1,
+        )
+        .await
+        .expect("v2");
+        std::fs::remove_file(docs_dir(&root).join("t.md")).expect("delete");
+        reconcile(&daemon).await.expect("reconcile");
+        assert!(row(&daemon, PROJECT_ATLAS, "t.md").await.is_none());
+        let fresh = body.replace("one", "three");
+        let stale = put(&daemon, PROJECT_ATLAS, "t.md", &fresh, 0)
+            .await
+            .expect_err("revision reset");
+        assert_eq!(
+            (stale.code(), stale.issue().current_revision),
+            (Some(IssueCode::RevisionConflict), Some(2))
+        );
+        assert_eq!(
+            put(&daemon, PROJECT_ATLAS, "t.md", &fresh, 2)
+                .await
+                .expect("recreate")
+                .revision,
+            3
+        );
+        assert_eq!(
+            code(put(&daemon, PROJECT_ATLAS, "t.md", &body, 1).await),
+            Some(IssueCode::RevisionConflict)
+        );
+    }
+
+    #[test]
+    fn for_files_input_is_bounded_before_materializing() {
+        let deep = |segments: usize, width: usize| vec!["x".repeat(width); segments].join("/");
+        assert!(candidate_prefixes(&vec![deep(32, 30); 64]).is_ok_and(|p| p.len() == 32));
+        assert!(candidate_prefixes(&vec!["a".to_owned(); 65]).is_err());
+        assert!(candidate_prefixes(&[deep(33, 1)]).is_err());
+        assert!(candidate_prefixes(&["y".repeat(1025)]).is_err());
+        let mixed: Vec<String> = (0..64).map(|i| format!("{}/{i}", deep(31, 30))).collect();
+        assert!(candidate_prefixes(&mixed).is_ok_and(|p| p.len() <= 64 * 32));
+    }
+
+    #[tokio::test]
+    async fn for_files_rejects_over_limit_input() {
+        let dir = TempDir::new("limits");
+        let daemon = open(&dir);
+        let request = v1::DocsForFilesRequest {
+            target: Some(target(PROJECT_ATLAS)),
+            paths: vec!["a/".repeat(40)],
+        };
+        let err = daemon
+            .query_ledger(move |sql| index::for_files(sql, &request))
+            .await
+            .expect_err("deep path");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(err.message().contains("INVALID_ARGUMENT"), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn staleness_counts_renamed_owned_paths() {
+        let dir = TempDir::new("rename");
+        let daemon = open(&dir);
+        let root = repo(&dir, "repo");
+        std::fs::create_dir_all(root.join("src")).expect("src");
+        std::fs::write(
+            root.join("src/a.rs"),
+            "fn main() { println!(\"long enough to be a rename\"); }\n",
+        )
+        .expect("a");
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "c1"]);
+        let c1 = git(&root, &["rev-parse", "HEAD"]);
+        std::fs::create_dir_all(root.join("moved")).expect("moved");
+        git(&root, &["mv", "src/a.rs", "moved/a.rs"]);
+        git(&root, &["commit", "-qm", "c2"]);
+        let c2 = git(&root, &["rev-parse", "HEAD"]);
+        bind(&daemon, PROJECT_ATLAS, &root).await.expect("bind");
+        let body = doc_text("src-doc", "domain", "src", "# D\nx\n").replace(
+            "last_verified_commit: ",
+            &format!("last_verified_commit: {c1}"),
+        );
+        put(&daemon, PROJECT_ATLAS, "src.md", &body, 0)
+            .await
+            .expect("doc");
+        let head = c2.clone();
+        let stale = host(&daemon, move |tx| {
+            let root = bound_root(tx.sql, PROJECT_ATLAS)
+                .map_err(sql_failed)?
+                .expect("root");
+            stale::refresh_stale(tx.sql, PROJECT_ATLAS, &root, &head).map_err(sql_failed)
+        })
+        .await
+        .expect("refresh");
+        assert_eq!(stale, 1, "a rename out of an owned path marks it stale");
     }
 
     #[tokio::test]
