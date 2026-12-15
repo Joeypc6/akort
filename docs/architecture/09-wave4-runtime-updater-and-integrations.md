@@ -1,79 +1,86 @@
-# 09 · Wave 4 runtime completions, strict model governance, unified account pools and zero-disruption updates
+# 09 · Wave 4 / Akort 1.0.0 completion plan — live execution, outage auto-resume, governance, unified accounts & zero-disruption updates
 
-**Review target.** A Lead running on `claude-opus-5-5` cannot override its role chain to spawn `gpt-6.3-astra`: every agent MCP spawn tool omits raw `model`/`provider`/`effort` arguments, scarce models require an explicit 1-click Owner `Needs you` approval card, and `akortd` verifies `executed_model` against the authorized chain entry. An owner-attached cross-mission thread is read cleanly via paginated `akort.subtree_read(action="read_transcript")` (`≤ 2,000` tok/call). Settings → Routing → Accounts unifies `Local`, `CLIProxy` (live 5h/7d quota bars and per-scope cooldowns from `GET /v0/management/auth-files`), and `Custom / Local /v1` endpoints into one priority-ordered pool with zero OAuth refresh races. Clicking **Update & Restart** installs an Ed25519-signed release while live `codex`/`opencode`/`agy` hosts stay alive, `claude` sessions cleanly hibernate, and the upgraded `akortd` reattaches and resumes every active agent right where it left off (rolling back automatically to `akortd.prev` on startup failure).
+**1.0.0 Release Bar.** Double-clicking `akort-desktop` auto-starts local `akortd`, streams real turns from `claude` (inside `bwrap` + `akort-mcp-bridge`), `codex`, `opencode`, `agy acp`, and `Local /v1` live into SQLite and GPUI, supports mid-turn `Steer`, `Stop` cancel, and lossless Context Handoff across models, and pops right back in automatically when Wi-Fi or a provider outage recovers. Agents cannot bypass role model chains or spend scarce model quota without 1-click Owner approval. Settings unifies `Local`, `CLIProxy` (live 5h/7d bars & cooldowns), and `Custom` accounts in one pool. Clicking **Update & Restart** installs an Ed25519-signed release while live hosts stay attached and agents resume right where they left off. Zero `not_served` production RPCs and zero `NotWired` core controls remain.
 
-This specifies Akort's Wave 4 features and consolidates all runtime completions handed off from Wave 3B/3C/Provider Adapters (extending [01](01-proto-contracts.md), [02](02-backend-daemon.md), [07](07-agent-tooling-and-mcp.md) and [08](08-coordination-server-and-mesh.md)).
-
----
-
-## 1. Strict daemon-enforced model & quota governance (zero bypass)
-
-Prompt rules never stop an agent from overriding models when a raw `delegate_task(model=...)` escape hatch exists. Akort enforces model policy structurally in `akortd` and the MCP schema:
-
-1. **Zero `model`, `provider`, or `effort` overrides on agent MCP spawn tools:**
-   - None of the built-in spawn tools (`spawn_coordinator`, `spawn_lead`, `implement`, `fanout`, `research`, `spec`, `request_spec_review`, `request_review`, `run_tests`, `delegate_custom`) accept a raw `model`, `provider_instance_id`, or `reasoning_effort` parameter. No raw `delegate_task` escape hatch exists anywhere in the agent MCP surface.
-   - Every spawn resolves strictly server-side through the owner's configured `RoutingService` role chain (`Primary → Fallback 1 → Fallback 2`), applying hard cross-family filtering (`reviewer.model_family != author.model_family`) for `reviewer` and `spec_reviewer`.
-2. **Owner-approval gate & quota floor for scarce / ultra-expensive models:**
-   - Any model entry or custom role in Settings → Routing may set `require_owner_approval = true` (default `true` for ultra-expensive tiers such as `gpt-6.3-astra`) and/or `min_remaining_quota_pct` (refuse auto-selection when remaining 5h/7d quota falls below threshold).
-   - Attempting to spawn a `require_owner_approval` target blocks launch in `WaitingOwnerApproval` and surfaces a 1-click **`Needs you`** confirmation card to the Owner (*"Allow `<model> (<effort>)`"* vs. *"Downgrade to standard `<role>` (`<primary_model>`)"*). Zero silent quota burn behind the owner's back.
-3. **Executed-model verification:**
-   - Every adapter records the provider-reported `executed_model` on turn receipt. `akortd` verifies `executed_model` matches the authorized chain entry (normalizing explicit aliases), logging any silent provider upgrade/downgrade into `guardrail_events` and failing closed when strict enforcement is enabled on the role.
+This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contracts.md), [02](02-backend-daemon.md), [04](04-frontend-gpui.md), [05](05-mobile-apps.md), [07](07-agent-tooling-and-mcp.md) and [08](08-coordination-server-and-mesh.md)).
 
 ---
 
-## 2. Cross-agent & cross-mission transcript reading (`akort.subtree_read`)
+## Track 4A · Daily-driver live execution & outage auto-resume (`akort-daemon`)
 
-Extend existing `akort.subtree_read` with **`action: "read_transcript"`** backed by `MissionService.ListTranscript` (`mission.proto:16`) — **zero extra built-in tools** (preserves exact 11-role counts `[19, 18, 23, 10, 10, 11, 7, 11, 9, 10, 7]`):
-
-- **Bounded request & response:** Accepts `(agent_id | thread_id, after_ordinal?, tail?, max_tokens?)` with a daemon hard ceiling of **`≤ 2,000` tokens per call** (default `tail = 20`) and a deterministic `next_after_ordinal` cursor so Leads and Coordinators never pull a 200k transcript into their own context.
-- **Service-layer authorization (`AkortDaemon::read`):**
-  - `root`, `sub_coordinator`, `lead`, `fanout`: read any descendant in their own subtree.
-  - `reviewer`, `spec_reviewer`, `researcher`: read-only within the same mission.
-  - **Cross-mission reading:** Permitted when (a) the Owner explicitly attaches/cites another mission's `thread_id` (persisted as a scoped read-only `thread_read_grants (grantee_agent_id, target_thread_id, granted_by, expires_at)`), OR (b) `root` / `sub_coordinator` holds owner-enabled workspace-wide read permission for cross-project reference threads. Cross-mission reads are strictly read-only — never allow sending/steering/mutating a foreign mission.
-
----
-
-## 3. Unified provider account pool (`Local` + `CLIProxy` + `Custom`)
-
-Model every provider's accounts (`Claude`, `Codex`, `Antigravity`, `OpenCode`, `Local /v1`) inside **one priority-ordered pool** in **Settings → Routing → Accounts**, discriminated by `AccountSource` with strictly **one refresh owner** per account (eliminating OAuth `invalid_grant` collisions):
-
-| `AccountSource` | Credentials & refresh owner | Execution & telemetry |
-| --- | --- | --- |
-| **`Local`** | Native CLI login, local API key, or OS Keychain. Local harness / Akort owns refresh. | Launches official harness directly with local session/key. |
-| **`CLIProxy` (Managed Source)** | Configured once with `base_url`, proxy `api_key`, and optional `management_key` (stored strictly in OS Keychain / encrypted vault, never SQLite). **CLIProxy remains the sole OAuth refresh owner.** | Official harnesses (`claude`, `codex`, `opencode`) receive `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` + proxy key via an explicit **single-endpoint allowlist in `egress.sock`** (never blanket `127.0.0.1/*` inside `bwrap --unshare-net`). Polls `GET /v0/management/auth-files` for live `auth_index`, Anthropic `5h`/`7d` `quota.signals` (`Utilization`, `Reset`, `Status`, `Overage-Status`), per-scope `cooldowns[]` (`scope`, `reason`, `retry_at`, `remaining_seconds`), and `PATCH /v0/management/auth-files/status` enable/disable toggles. |
-| **`Custom / Local /v1`** | Operator-configured `base_url` + optional bearer `SecretRef` + TLS verification. | In-process HTTP/2 SSE (`LocalOpenAiV1`) or official-harness proxy override (LiteLLM, vLLM, Ollama, corporate gateway). |
-
-- **Bundled priority & proactive zero-wait failover:** Operators drag-to-rank `Local`, `CLIProxy`, and `Custom` entries within the same provider pool (e.g., `CLIProxy Pool` #1 → `Local Personal` #2, or vice-versa). Because `akortd` reads CLIProxy's live `cooldowns[]` and `quota.signals`, if every CLIProxy account for a provider is cooling down, `akortd` routes directly to the next `Local` account (or Tier-2 cross-provider fallback) with **0 wasted 429 retries**, while preserving sticky cache routing (`fill-first` + `session-date-pin-days` inside CLIProxy; pack-first in Akort).
-- **Optional one-time Import:** Importing accounts out of CLIProxy into Akort's native pool is strictly a **move** (import + disable in CLIProxy), never dual-active rotating OAuth tokens.
+1. **Live transcript streaming persistence (`TranscriptBridge`):**
+   - Implement a `TranscriptBridge` `TurnObserver` persisting streamed `on_text` and `on_tool_call` deltas from all 5 adapters into canonical `TranscriptItem` rows and `SyncEvents` frames in SQLite WAL (bounded chunking/coalescing so high-token streams never saturate the writer), giving Desktop and Mobile live streaming output.
+2. **Mid-turn `Steer`, `Stop` cancel & unified atomic `RestartAgent` / rotation (`H3b`):**
+   - Wire `Steer` delivery into `RuntimeAdapter` (replacing `NotExecuted("steer delivery not wired")` in `runner.rs:310`).
+   - Wire `Stop` to invoke `RuntimeAdapter::cancel_turn` on any in-flight provider turn.
+   - Implement unified atomic rotation + restart delivery (`H3b`, per `/projects/.hz-tmp/akort-wave4-h3b-restart-handoff.md`): single state machine combining atomic in-settle over-cap arming (`TurnAttempt`-keyed `on_usage`), fenced apply, and runtime restart delivery across both per-session (`claude`) and shared-host (`codex`, `opencode`, `agy`) adapters.
+3. **Real Context Handoff packet generation on `SetAgentRoute`:**
+   - When switching models or harnesses mid-thread (`SetAgentRoute`, Tier-2 rollover, or failback), synthesize and persist the immutable `HandoffPacket` artifact (`≤ 1,500` tokens or `delta_since_target_last_seen` per [07](07-agent-tooling-and-mcp.md#mid-thread-context-handoff-protocol)), link `HandoffNotice.artifact_ref`, and inject it on the new provider's next turn so prior context carries over seamlessly with zero model lock-in.
+4. **Live outage recovery, auto-failback & auto-resume loop:**
+   - Background health/connectivity supervisor inside `akortd` watching active `ReconnectingOverlay`s, transient network errors (`ERROR_CLASS_TRANSIENT_NETWORK`), and provider/account cooldown timers (`retry_after_ms` / CLIProxy `remaining_seconds`).
+   - The instant internet or provider reachability returns (or cooldown expires): clears `ReconnectingOverlay`, transitions `AccountHealth` back to healthy, optionally triggers `HANDOFF_REASON_FAILBACK` back to the primary route if policy opts in, and **automatically resumes agents paused/held by the outage** right where they left off (zero manual babysitting).
+5. **Claude sandbox production launch & route-scoped `LocalOpenAiV1`:**
+   - Ship the `akort-mcp-bridge` binary (`stdio↔UDS` bridge inside the sandbox) and in-sandbox `HTTPS_PROXY` → `egress.sock` forwarder (with explicit single-endpoint operator allowlist for `CLIProxy` / `Local /v1` — never blanket `127.0.0.1/*`).
+   - Mint per-spawn agent bearer tokens automatically at launch and place each contained child in its own process group (`PGID`) inside `launch_contained`.
+   - Wire `LocalOpenAiV1` to read per-route endpoint URL, TLS (`https://`), and bearer `SecretRef` from the agent's active route instead of plain-HTTP daemon defaults.
+6. **Cgroup v2 automatic group lease release (`H7`):**
+   - Launch lease holders in per-lease Linux cgroup v2 scopes and implement atomic race-free `cgroup.kill` + `cgroup.events` `populated=0` automatic quiescence (lifting Wave 3C's interim Owner-confirm-only lease release) plus mid-spawn withdrawal fencing.
 
 ---
 
-## 4. Signed release CI & 1-click zero-disruption in-app updater
+## Track 4B · Strict model governance, unified account pools, cross-mission reads & zero `not_served` RPCs
 
-### Signed release pipeline (`.github/workflows/release.yml`)
-- Triggered on `v*` tags; builds and packages `akort-desktop`, `akortd`, and `coordination-server` across `linux-{x86_64,aarch64}`, `macos-{aarch64,x86_64}`, and `windows-x86_64` plus multi-arch OCI images for `coordination-server` and `coordination-portal`.
-- Emits an **Ed25519-signed `release-manifest.json`** (`version`, `min_schema_version`, per-target `url`, `sha256`, `size_bytes`, `changelog`, `ed25519_sig`) signed strictly in CI with `AKORT_RELEASE_SIGNING_KEY`.
-- Desktop and `akortd` verify SHA-256 + the embedded Akort release public key **before** staging any binary (fail-closed on mismatch or downgrade below `min_schema_version`).
-
-### Zero-disruption 1-click update protocol
-1. **Quiet background stage:** `akortd` checks the manifest on schedule (opt-out supported), downloads + verifies the staged binaries into `$STATE_DIR/updates/<version>/`, and surfaces a non-intrusive **`Update ready · vX.Y.Z`** pill in the footer/Settings.
-2. **Desktop-only updates (`0 ms` agent disruption):** Swapping `akort-desktop` (GPUI) restarts only the UI process while `akortd` and all running agents continue untouched; GPUI reconnects over `$STATE_DIR/akortd.sock` and replays its event cursor seamlessly.
-3. **Daemon updates (`DrainingForUpdate` + automatic continuity):**
-   - Clicking **Update & Restart** transitions `akortd` to `DrainingForUpdate`: holds new launches while allowing in-flight turns to settle cleanly within the configurable grace window (`60s` default; UI offers *"Wait for active turns"* or *"Hibernate & restart now"*).
-   - Multiplexed provider daemons (`codex app-server`, `opencode serve`, `agy acp`) **remain running untouched** with persisted `control_channel_uri` + `session_bind_token`.
-   - Per-session `claude` CLIs hibernate cleanly (`warm → hibernated`), preserving `external_session_id`, persistent `CLAUDE_CONFIG_DIR`, `FileLock`s, and `Wave` barriers.
-   - Persist `update_resume_list` (agents that were actively running or queued) in SQLite WAL, atomically swap `akortd` while preserving **`akortd.prev`**, and relaunch.
-   - **Post-boot continuity & automatic rollback:** New `akortd` applies append-only migrations, runs its health self-check, executes two-phase boot (Phase 1: attempt-bound `reattach(...)` to surviving multiplexed hosts; Phase 2: auto-wake every agent in `update_resume_list` via `claude --resume` / native resume / `HandoffPacket` fallback and re-arm all `Wave` barriers and `Watcher`s). If the new binary crashes or fails migration/healthcheck within the boot watchdog window, the launcher automatically restores **`akortd.prev`** and resumes the previous version cleanly.
+1. **Strict daemon-enforced model & quota governance (zero bypass):**
+   - **Zero `model`, `provider`, or `effort` override parameters on any agent MCP spawn tool** (`spawn_coordinator`, `spawn_lead`, `implement`, `fanout`, `research`, `spec`, `request_spec_review`, `request_review`, `run_tests`, `delegate_custom`) — no raw `delegate_task(model=...)` escape hatch anywhere in the agent MCP surface.
+   - Every spawn resolves strictly server-side through the owner's configured `RoutingService` role chain (`Primary → Fallback 1 → Fallback 2`) with hard cross-family enforcement on `reviewer`/`spec_reviewer`.
+   - **Owner-approval gate & quota floor for scarce / ultra-expensive models:** Models or custom roles marked `require_owner_approval = true` (default `true` for scarce tiers such as `gpt-6.3-astra`) or below `min_remaining_quota_pct` pause in `WaitingOwnerApproval` and pop a 1-click **`Needs you`** card (*"Allow `<model> (<effort>)`"* vs. *"Use standard `<role>` (`<primary_model>`)"*).
+   - **Executed-model verification:** Verify provider-reported `executed_model` against the authorized chain entry; log discrepancies in `guardrail_events` and fail closed on strict roles.
+2. **Cross-agent & cross-mission transcript reading (`akort.subtree_read`):**
+   - Extend existing `akort.subtree_read` with **`action: "read_transcript"`** backed by `MissionService.ListTranscript` (`mission.proto:16`) — **0 extra built-in tools** (preserves exact 11-role counts `[19, 18, 23, 10, 10, 11, 7, 11, 9, 10, 7]`).
+   - Bounded `(agent_id | thread_id, after_ordinal?, tail?, max_tokens <= 2_000)` with `next_after_ordinal` cursor.
+   - Authorized in `AkortDaemon::read` for descendants (`root`/`sub_coordinator`/`lead`/`fanout`), same-mission read-only (`reviewer`/`spec_reviewer`/`researcher`), and **cross-mission read-only** via `thread_read_grants` (owner-attached/cited foreign threads or owner-enabled workspace-wide read for coordinators; strictly read-only, never mutates a foreign mission).
+3. **Unified provider account pool (`Local` + `CLIProxy` + `Custom / Local /v1`):**
+   - Single priority-ordered pool per provider (`Claude`, `Codex`, `Antigravity`, `OpenCode`, `Local /v1`) discriminated by `AccountSource`, with strictly **one refresh owner** per account (eliminating OAuth `invalid_grant` races):
+     - **`Local`**: native CLI / API key / OS Keychain (local harness / Akort owns refresh).
+     - **`CLIProxy` (Managed Source)**: configured once with `base_url`, proxy `api_key`, and optional `management_key` (stored strictly in OS Keychain / encrypted vault, never SQLite). Polls `GET /v0/management/auth-files` for live `auth_index`, Anthropic `5h`/`7d` `quota.signals` (`Utilization`, `Reset`, `Status`, `Overage-Status`), per-scope `cooldowns[]` (`scope`, `reason`, `retry_at`, `remaining_seconds`), and `PATCH /v0/management/auth-files/status` enable/disable toggles. Official harnesses route via `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` + proxy key through `egress.sock`'s explicit single-endpoint allowlist. Proactive 0-ms failover skips straight to `Local` (or Tier-2 fallback) when all CLIProxy accounts for a provider are in cooldown. Optional one-time import is strictly a **move** (import + disable in CLIProxy).
+     - **`Custom / Local /v1`**: vLLM, SGLang, Ollama, LiteLLM, or corporate gateway with TLS + `SecretRef`.
+4. **Zero `not_served` RPCs left in `daemon.rs`:**
+   - Wire the **Import pipeline** (`PreviewImport`, `StageImport`, `CommitImport`, `CancelImport`, `RemoveImport` at `daemon.rs:343-347`) for importing existing local repos & sessions.
+   - Wire **`UnlinkPr`**, **`WithdrawMerge`**, **`GenerateGuide`**, and **PR Forge Sync (`H4`)** (GitHub/forge PR watcher updating `PullRequest.queue_state = MERGED` and settling `landings` intents).
+   - Wire the **live model eval driver (`H8`)** in `crates/akort-evals` alongside the existing CI structural suite.
+5. **Append-only SQLite migration (`0010_wave4_v1_completion.sql`):**
+   - Strictly after `0008` (Wave 3C) and `0009` (Wave 3D-1), verified by `clock::fnv64` checksums — adding `thread_read_grants`, `account_sources`, `model_approval_policies`, `update_resume_list`, `rotation_attempts`, and `import_sessions`.
 
 ---
 
-## 5. Consolidated Wave 4 runtime & UI completions
+## Track 4C · Signed release CI, 1-click zero-disruption updater & desktop supervision
 
-Carries forward the exact post-Wave-3 handoff items from Wave 3B, Wave 3C (`H3b`, `H4`, `H7`, `H8`), and Provider Adapters:
+1. **Desktop auto-start & local daemon supervision:**
+   - `akort-desktop` automatically spawns and supervises local `akortd` bound to `$STATE_DIR/akortd.sock` + `session.token` if no healthy local daemon is running, or attaches seamlessly to an already-running local `akortd` (keeping `akortd` alive across UI-only restarts).
+2. **Signed release pipeline (`.github/workflows/release.yml`):**
+   - Triggered on `v*` tags; builds `akort-desktop`, `akortd`, `akort-mcp-bridge`, and `coordination-server` across `linux-{x86_64,aarch64}`, `macos-{aarch64,x86_64}`, and `windows-x86_64` plus multi-arch OCI images for `coordination-server` and `coordination-portal`.
+   - Publishes an **Ed25519-signed `release-manifest.json`** (`version`, `min_schema_version`, per-target `url`, `sha256`, `size_bytes`, `changelog`, `ed25519_sig`) verified fail-closed against Akort's embedded release public key before staging.
+3. **1-click zero-disruption in-app updater:**
+   - **Background stage:** downloads & verifies into `$STATE_DIR/updates/<version>/`, surfacing a quiet **`Update ready · vX.Y.Z`** pill in footer/Settings (opt-out supported).
+   - **Desktop-only updates (`0 ms` agent disruption):** swaps `akort-desktop` and relaunches GPUI while `akortd` and all agents continue untouched.
+   - **Daemon updates (`DrainingForUpdate` + auto-resume + rollback):**
+     - Clicking **Update & Restart** holds new launches and drains active turns within a configurable grace window (`60s` default; *"Wait for active turns"* or *"Hibernate now"*).
+     - Multiplexed hosts (`codex app-server`, `opencode serve`, `agy acp`) stay alive with persisted `control_channel_uri` + `session_bind_token`; per-session `claude` CLIs cleanly hibernate (`warm → hibernated`).
+     - Persists `update_resume_list` in SQLite WAL, atomically swaps `akortd` keeping **`akortd.prev`**, and relaunches.
+     - New `akortd` runs append-only migrations + healthcheck + two-phase boot: reattaches surviving multiplexed hosts, **auto-resumes** every agent in `update_resume_list` right where it left off, and re-arms active `Wave` barriers & `Watcher`s. Any boot/migration crash automatically rolls back to **`akortd.prev`**.
 
-1. **Claude sandbox production launch:** Ship the in-sandbox `stdio↔UDS` MCP bridge (`akort-mcp-bridge`), sandbox `HTTPS_PROXY` → `egress.sock` forwarder (with explicit trusted-upstream allowlist for `CLIProxy` / `Local /v1`), per-spawn agent bearer token minting, and dedicated child PGID in `launch_contained`.
-2. **Unified atomic rotation & restart delivery (`H3b`):** Single state machine per `/projects/.hz-tmp/akort-wave4-h3b-restart-handoff.md` combining atomic in-settle over-cap arming (`TurnAttempt`-keyed `on_usage`), fenced apply, and runtime restart delivery across both per-session (`claude`) and shared-host (`codex`, `opencode`, `agy`) adapters, plus `Stop` cancelling an in-flight provider turn and route-scoped `LocalOpenAiV1` TLS/credentials.
-3. **Cgroup v2 automatic group lease release (`H7`):** Launch lease holders inside per-lease Linux cgroup v2 scopes and implement atomic race-free `cgroup.kill` + `cgroup.events` `populated=0` automatic quiescence (lifting Wave 3C's Owner-confirm-only interim restriction) + mid-spawn withdrawal fencing.
-4. **PR forge sync (`H4`) & live eval driver (`H8`):** Wire GitHub/forge PR watcher writing `PullRequest.queue_state = MERGED` and settling `landings` intents, plus live model runner for `crates/akort-evals`.
-5. **Desktop & Mobile UI polish:** Add the GPUI **Docs** view (live subsystem map, `Stale` pills, 1-click **Initialize Project Docs** via `sub_coordinator` and **Refresh Stale Docs**), Unified `Local + CLIProxy + Custom` Accounts UI with live 5h/7d bars, **`Update ready`** 1-click updater pill, and native iOS/Android ROI + Docs views.
-6. **Append-only SQLite migration (`0010_wave4_updater_accounts_and_rotation.sql`):** Strictly after `0008` (Wave 3C) and `0009` (Wave 3D-1) with FNV-64 checksums — adding `thread_read_grants`, `account_sources`, `model_approval_policies`, `update_resume_list`, and atomic `rotation_attempts`.
+---
+
+## Track 4D · 1.0.0 GPUI desktop views, native iOS/Android parity & live certification
+
+1. **GPUI Desktop 1.0.0 views (`crates/akort-gpui`):**
+   - **Docs** view (live subsystem map, `Stale` badges, 1-click **Initialize Project Docs** via `sub_coordinator`, **Refresh Stale Docs**, and **Re-audit Subsystem**).
+   - **Unified Accounts** view (`Local` + `CLIProxy` live 5h/7d bars & cooldown countdowns + `Custom / Local /v1`, drag-to-rank priority, `+ Add source`).
+   - **`Update ready`** 1-click updater pill + progress/rollback status, **`Needs you` scarce-model approval card**, and **Import** flow.
+2. **Native Mobile Apps (`apps/mobile-ios` SwiftUI & `apps/mobile-android` Jetpack Compose):**
+   - Full thin-client 1.0.0 parity wired to `akort-mobile-ffi`: 3-mode remote connect & QR pairing, live streaming Transcripts/Tree, `Needs you` & scarce-model approvals, mid-thread Context Handoff, ROI Usage cards, Docs map, and offline host-bound outbox.
+3. **1.0.0 Live Certification Gates (required before tagging `v1.0.0`):**
+   - Zero `not_served` production RPCs in `daemon.rs` and zero `NotWired` core controls (`Send`, `Steer`, `Stop`, `Restart`, `SetAgentRoute`).
+   - Live end-to-end smoke runs against real `claude` (inside `bwrap` + `akort-mcp-bridge`), `codex`, `opencode`, `agy acp`, and live `CLIProxy` / `Local /v1` endpoints.
+   - Real outage-simulation gate: drop network/proxy mid-mission → agents hold cleanly with `ReconnectingOverlay` → restore connectivity → agents automatically pop back in and complete.
+   - Real 1-click update gate: upgrade `akortd` live with active agents verifying zero lost work + automatic `akortd.prev` rollback on injected boot failure.
