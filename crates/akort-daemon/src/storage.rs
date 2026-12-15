@@ -462,7 +462,13 @@ impl Writer {
                 sql.execute_batch("ROLLBACK TO decide; RELEASE decide")?;
                 staged = Staged::default();
                 if let Some(g) = &rejection.guardrail {
-                    crate::telemetry::record_rejected_guardrail(&sql, g, &envelope.request_id)?;
+                    let key = crate::telemetry::ReceiptKey {
+                        actor: &envelope.actor,
+                        device_id: &envelope.device,
+                        environment_id: &self.env,
+                        request_id: &envelope.request_id,
+                    };
+                    crate::telemetry::record_rejected_guardrail(&sql, g, &key)?;
                 }
                 Err(rejection)
             }

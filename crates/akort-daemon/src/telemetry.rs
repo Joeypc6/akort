@@ -116,11 +116,20 @@ pub fn record_guardrail(_tx: &mut Tx, _event: &GuardrailEvent) -> Result<(), Rej
     Ok(())
 }
 
-/// Writes a rejected decision's guardrail in the outer receipt tx; idempotent on `sha256(request_id‖kind)`.
+/// The receipt identity a command is deduplicated on (`receipts` uniqueness).
+#[derive(Debug, Clone, Copy)]
+pub struct ReceiptKey<'a> {
+    pub actor: &'a str,
+    pub device_id: &'a str,
+    pub environment_id: &'a str,
+    pub request_id: &'a str,
+}
+
+/// Writes a rejected decision's guardrail in the outer receipt tx; idempotent per receipt key and kind.
 pub fn record_rejected_guardrail(
     _sql: &Connection,
     _event: &GuardrailEvent,
-    _request_id: &str,
+    _key: &ReceiptKey<'_>,
 ) -> Result<(), DaemonError> {
     Ok(())
 }
