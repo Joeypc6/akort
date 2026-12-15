@@ -8,6 +8,7 @@ use crate::state::DaemonState;
 use crate::storage::{Accepted, Decision, Tx};
 
 const CONTRACT_UNMET: &str = "contract_unmet";
+const CONTRACT_REQUIREMENT_INVALID: &str = "contract_requirement_invalid";
 const REQUIRED_PREFIX: &str = "contract:";
 const VERSION_SEPARATOR: &str = "@>=";
 
@@ -59,17 +60,22 @@ pub fn publish_contract(tx: &mut Tx, request: &v1::PublishContractRequest) -> De
     Ok(Accepted::completed(version, Some(reference)))
 }
 
-/// A `contract:<name>` or `contract:<name>@>=<v>` required output; `None` when it is not a contract output.
-fn parse_requirement(required_output: &str) -> Option<(&str, Option<u64>)> {
+/// `None`: not a contract output. `Some(None)`: a malformed contract requirement. Otherwise `(name, minimum version)`.
+fn parse_requirement(required_output: &str) -> Option<Option<(&str, u64)>> {
     let rest = required_output.strip_prefix(REQUIRED_PREFIX)?;
-    Some(match rest.split_once(VERSION_SEPARATOR) {
+    let (name, minimum) = match rest.split_once(VERSION_SEPARATOR) {
         Some((name, version)) => (name, version.parse().ok()),
         None => (rest, Some(1)),
-    })
+    };
+    Some(
+        minimum
+            .filter(|_| valid_name(name))
+            .map(|minimum| (name, minimum)),
+    )
 }
 
-/// `(contract id, published version)` for each contract required output of `node_id` that is not yet satisfied.
-fn unmet_requirements(state: &DaemonState, node_id: &str) -> Vec<(String, u64)> {
+/// `(blocking contract id, published version, reason)` for each contract required output of `node_id` that is not yet satisfied.
+fn unmet_requirements(state: &DaemonState, node_id: &str) -> Vec<(String, u64, &'static str)> {
     let mission_id = state
         .internal
         .nodes
@@ -82,10 +88,18 @@ fn unmet_requirements(state: &DaemonState, node_id: &str) -> Vec<(String, u64)> 
         .values()
         .filter(|edge| edge.dependent_id == node_id)
         .filter_map(|edge| {
-            let (name, minimum) = parse_requirement(&edge.required_output)?;
+            let Some((name, minimum)) = parse_requirement(&edge.required_output)? else {
+                return Some((
+                    contract_id(mission_id, &edge.required_output),
+                    0,
+                    CONTRACT_REQUIREMENT_INVALID,
+                ));
+            };
             let id = contract_id(mission_id, name);
-            let published = state.get::<v1::Contract>(&id).map_or(0, |c| c.version);
-            (!minimum.is_some_and(|minimum| published >= minimum)).then_some((id, published))
+            let published = state.get::<v1::Contract>(&id).map(|c| c.version);
+            published
+                .is_none_or(|published| published < minimum)
+                .then(|| (id, published.unwrap_or(0), CONTRACT_UNMET))
         })
         .collect()
 }
@@ -102,11 +116,11 @@ pub fn required_outputs_blockers(
     node_id: &str,
 ) -> Vec<v1::Blocker> {
     let mut out = Vec::new();
-    for (id, published) in unmet_requirements(state, node_id) {
+    for (id, published, reason) in unmet_requirements(state, node_id) {
         out.push(v1::Blocker {
             r#ref: Some(v1::Ref {
                 kind: "blockers".to_owned(),
-                id: format!("{node_id}:{CONTRACT_UNMET}:{id}"),
+                id: format!("{node_id}:{reason}:{id}"),
                 revision: 0,
                 environment_id: env.to_owned(),
             }),
@@ -122,7 +136,7 @@ pub fn required_outputs_blockers(
                 revision: published,
                 environment_id: env.to_owned(),
             }),
-            reason_code: CONTRACT_UNMET.to_owned(),
+            reason_code: reason.to_owned(),
         });
     }
     out

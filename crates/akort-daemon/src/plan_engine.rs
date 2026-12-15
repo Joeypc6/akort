@@ -139,7 +139,17 @@ pub(crate) fn add_edge(
         required_output: required_output.to_owned(),
     };
     tx.put(edge.clone());
+    bump_structure(tx, prerequisite);
+    bump_structure(tx, dependent);
     Ok(edge)
+}
+
+/// Records an edge-set change on `node_id`; a milestone boundary id has no live node and is skipped.
+fn bump_structure(tx: &mut Tx, node_id: &str) {
+    if let Some(mut node) = tx.get::<v1::PlanNode>(node_id).cloned() {
+        node.structural_revision += 1;
+        put_node(tx, node);
+    }
 }
 
 pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision {
@@ -147,6 +157,14 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
     let mut node = live_node(tx, &node_id)?;
     expect_revision(&request.meta, node.revision)?;
     let patch = request.patch_ref.clone().ok_or_else(invalid)?;
+    let structure = |n: &v1::PlanNode| {
+        (
+            n.owner.clone(),
+            n.exclusive_resource.clone(),
+            n.worktree_ref.clone(),
+        )
+    };
+    let before = structure(&node);
     match patch.kind.as_str() {
         "owner" => node.owner = patch.id,
         "exclusive_resource" => {
@@ -155,6 +173,9 @@ pub(crate) fn edit_node(tx: &mut Tx, request: &v1::EditNodeRequest) -> Decision 
         "worktree" => node.worktree_ref = Some(patch),
         "review_round_override" => review_gates::apply_round_override(tx, &node_id, &patch)?,
         _ => return Err(unsupported()),
+    }
+    if structure(&node) != before {
+        node.structural_revision += 1;
     }
     let result = Some(tx.make_ref("plan_nodes", &node_id, node.revision + 1));
     let rev = put_node(tx, node);
@@ -986,7 +1007,7 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
                 untriaged_count,
             ));
         }
-        let blockers = if lane_pr(tx.state(), &node.id).is_some() {
+        let blockers = if !node_meta.done && lane_pr(tx.state(), &node.id).is_some() {
             lane_blockers(tx.state(), tx.sql, tx.env, &node.id, None)
                 .map_err(review_gates::decide_error)?
                 .len() as u64
@@ -1089,14 +1110,18 @@ pub(crate) fn compact_plan(tx: &mut Tx, request: &v1::CompactPlanRequest) -> Dec
                 tx.remove::<v1::Edge>(&key);
             }
             (true, false) => {
+                let survivor = edge.dependent_id.clone();
                 edge.prerequisite_id = request.milestone_id.clone();
                 bump(&mut edge.r#ref);
                 tx.put(edge);
+                bump_structure(tx, &survivor);
             }
             (false, true) => {
+                let survivor = edge.prerequisite_id.clone();
                 edge.dependent_id = request.milestone_id.clone();
                 bump(&mut edge.r#ref);
                 tx.put(edge);
+                bump_structure(tx, &survivor);
                 live_blockers += 1;
             }
             (false, false) => {}

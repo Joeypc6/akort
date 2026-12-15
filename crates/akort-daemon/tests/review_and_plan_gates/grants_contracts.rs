@@ -492,3 +492,281 @@ async fn unmet_contract_output_hides_the_lane_from_next_step_ready_list_until_pu
     let hint = next_step_hint(&daemon).await;
     assert!(hint.contains("ready plan_node_ids: cons"), "{hint}");
 }
+
+fn structural(daemon: &AkortDaemon, lane: &str) -> u64 {
+    daemon.read(|s| {
+        s.get::<v1::PlanNode>(lane)
+            .expect("node")
+            .structural_revision
+    })
+}
+
+async fn edit(daemon: &AkortDaemon, lane: &str, kind: &str, id: &str) -> v1::Receipt {
+    daemon
+        .submit(
+            &owner(),
+            v1::EditNodeRequest {
+                meta: meta(node(lane), node_revision(daemon, lane)),
+                patch_ref: Some(v1::Ref {
+                    kind: kind.into(),
+                    id: id.into(),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("edit submit")
+}
+
+async fn stage_chunked(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    lane: &str,
+    purpose: v1::StagePurpose,
+    body: &[u8],
+) -> v1::Ref {
+    let digest = akort_daemon::staging::digest(body);
+    let batch = rid();
+    let chunks: Vec<&[u8]> = body.chunks(akort_daemon::staging::MAX_CHUNK).collect();
+    let mut sealed = None;
+    for (ordinal, chunk) in chunks.iter().enumerate() {
+        let receipt = daemon
+            .submit(
+                actor,
+                v1::StageBatchRequest {
+                    meta: meta(node(lane), 0),
+                    batch_id: batch.clone(),
+                    purpose: Some(purpose as i32),
+                    ordinal: ordinal as u64,
+                    digest: digest.clone(),
+                    chunk: chunk.to_vec(),
+                    final_chunk: ordinal + 1 == chunks.len(),
+                },
+            )
+            .await
+            .expect("stage chunk");
+        assert_accepted(&receipt);
+        sealed = receipt.result;
+    }
+    sealed.expect("sealed batch ref")
+}
+
+#[tokio::test]
+async fn stale_ownership_cas_wins_over_a_conflicting_path() {
+    let dir = TestDir::new("grant-cas-vs-conflict");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "both-a").await;
+    add_lane(&daemon, "both-b").await;
+    assert_accepted(&grant(&daemon, "both-a", REPO, 0, &["src/held.rs"], None).await);
+    let rejected = grant(&daemon, "both-b", REPO, 9, &["src/held.rs"], None).await;
+    assert_rejected(&rejected, IssueCode::RevisionConflict);
+}
+
+#[tokio::test]
+async fn grant_rejects_an_unbound_repo() {
+    let dir = TestDir::new("grant-unbound-repo");
+    let daemon = open_seeded(&dir, clock());
+    daemon
+        .plan_add_node(
+            ids::MISSION_LIVE,
+            "",
+            v1::PlanNode {
+                id: "unbound".into(),
+                kind: Some(v1::PlanNodeKind::Lane as i32),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("add unbound node");
+    assert_rejected(
+        &grant(&daemon, "unbound", REPO, 0, &["src/a.rs"], None).await,
+        IssueCode::InvalidArgument,
+    );
+    assert_rejected(
+        &grant(&daemon, "unbound", "", 0, &["src/a.rs"], None).await,
+        IssueCode::InvalidArgument,
+    );
+    assert!(daemon.read(|s| s.get::<v1::FileLock>("atlas-app:src/a.rs").is_none()));
+}
+
+#[tokio::test]
+async fn grant_batch_over_the_byte_limit_or_bound_to_another_principal_is_rejected() {
+    let dir = TestDir::new("grant-batch-binding");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "bind-a").await;
+
+    let oversize = vec![b'a'; (4 << 20) + 1];
+    let too_big = stage_chunked(
+        &daemon,
+        &owner(),
+        "bind-a",
+        v1::StagePurpose::FileGrantPaths,
+        &oversize,
+    )
+    .await;
+    assert_rejected(
+        &grant(&daemon, "bind-a", REPO, 0, &[], Some(too_big)).await,
+        IssueCode::InvalidArgument,
+    );
+
+    let principal_b = Actor::new("principal-b", owner().device);
+    let foreign = stage_chunked(
+        &daemon,
+        &principal_b,
+        "bind-a",
+        v1::StagePurpose::FileGrantPaths,
+        b"src/a.rs\n",
+    )
+    .await;
+    assert_rejected(
+        &grant(&daemon, "bind-a", REPO, 0, &[], Some(foreign)).await,
+        IssueCode::PermissionDenied,
+    );
+
+    let other_target = stage_chunked(
+        &daemon,
+        &owner(),
+        "bind-b",
+        v1::StagePurpose::FileGrantPaths,
+        b"src/a.rs\n",
+    )
+    .await;
+    assert_rejected(
+        &grant(&daemon, "bind-a", REPO, 0, &[], Some(other_target)).await,
+        IssueCode::PermissionDenied,
+    );
+    assert_eq!(ownership(&daemon, "bind-a"), (0, 0));
+}
+
+#[tokio::test]
+async fn malformed_contract_requirements_block_and_gte_zero_still_needs_a_published_row() {
+    let dir = TestDir::new("contract-malformed");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "prov").await;
+    mark_done(&daemon, "prov").await;
+    let cases = [
+        "contract:@>=0",
+        "contract:",
+        "contract:@>=1",
+        "contract:Eta@>=x",
+        "contract:bad name@>=1",
+        "contract:Eta@>=",
+    ];
+    for (index, output) in cases.iter().enumerate() {
+        let lane = format!("cons-{index}");
+        add_lane(&daemon, &lane).await;
+        require_contract(&daemon, "prov", &lane, output).await;
+        assert!(!launchable(&daemon, &lane), "{output} must block");
+        let blockers = daemon.read(|s| {
+            akort_daemon::plan_engine::contracts::required_outputs_blockers(s, "env", &lane)
+        });
+        assert_eq!(blockers.len(), 1, "{output}");
+        assert_eq!(blockers[0].reason_code, "contract_requirement_invalid");
+    }
+
+    add_lane(&daemon, "cons-zero").await;
+    require_contract(&daemon, "prov", "cons-zero", "contract:EtaApi@>=0").await;
+    assert!(!launchable(&daemon, "cons-zero"), "no published row yet");
+    assert_accepted(&publish(&daemon, "prov", "EtaApi", 0).await);
+    assert!(launchable(&daemon, "cons-zero"));
+}
+
+#[tokio::test]
+async fn structural_revision_moves_with_scope_and_structure_changes_only() {
+    let dir = TestDir::new("structural-revision");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "str-a").await;
+    assert_eq!(structural(&daemon, "str-a"), 0);
+
+    let first = grant(&daemon, "str-a", REPO, 0, &["src/a.rs"], None).await;
+    assert_accepted(&first);
+    assert_eq!(structural(&daemon, "str-a"), 1);
+
+    assert_accepted(&grant(&daemon, "str-a", REPO, 1, &["src/a.rs"], None).await);
+    assert_eq!(structural(&daemon, "str-a"), 1, "no-op re-grant");
+
+    let released = daemon
+        .submit(
+            &owner(),
+            v1::ReleaseFilesRequest {
+                meta: meta(node("str-a"), 0),
+                grant_ref: first.result.clone(),
+                repo_id: String::new(),
+                ownership_version: 0,
+            },
+        )
+        .await
+        .expect("release");
+    assert_accepted(&released);
+    assert_eq!(structural(&daemon, "str-a"), 2);
+
+    assert_accepted(&edit(&daemon, "str-a", "owner", ids::AGENT_EVENTS).await);
+    assert_eq!(structural(&daemon, "str-a"), 3);
+    assert_accepted(&edit(&daemon, "str-a", "owner", ids::AGENT_EVENTS).await);
+    assert_eq!(
+        structural(&daemon, "str-a"),
+        3,
+        "same owner changes nothing"
+    );
+    assert_accepted(&edit(&daemon, "str-a", "exclusive_resource", "ios-01").await);
+    assert_eq!(structural(&daemon, "str-a"), 4);
+    assert_accepted(&edit(&daemon, "str-a", "worktree", "wt-str-a").await);
+    assert_eq!(structural(&daemon, "str-a"), 5);
+    assert_accepted(&edit(&daemon, "str-a", "review_round_override", "extra round").await);
+    assert_eq!(
+        structural(&daemon, "str-a"),
+        5,
+        "review override is not structure"
+    );
+
+    for lane in ["edge-p", "edge-q", "edge-r"] {
+        add_lane(&daemon, lane).await;
+    }
+    daemon
+        .plan_add_edge("edge-p", "edge-q")
+        .await
+        .expect("edge p-q");
+    assert_eq!(
+        ["edge-p", "edge-q", "edge-r"].map(|lane| structural(&daemon, lane)),
+        [1, 1, 0],
+        "an added edge bumps both endpoints"
+    );
+    daemon
+        .plan_add_edge("edge-q", "edge-r")
+        .await
+        .expect("edge q-r");
+    assert_eq!(
+        ["edge-p", "edge-q", "edge-r"].map(|lane| structural(&daemon, lane)),
+        [1, 2, 1]
+    );
+    assert!(daemon.plan_add_edge("edge-r", "edge-p").await.is_err());
+    assert_eq!(
+        ["edge-p", "edge-q", "edge-r"].map(|lane| structural(&daemon, lane)),
+        [1, 2, 1],
+        "a rejected edge changes nothing"
+    );
+
+    mark_done(&daemon, "edge-p").await;
+    mark_done(&daemon, "edge-q").await;
+    let folded = daemon
+        .submit(
+            &owner(),
+            v1::CompactPlanRequest {
+                meta: meta(entity("ms-edge"), 0),
+                milestone_id: "ms-edge".into(),
+                selection: vec![v1::NodeRevisionPrecondition {
+                    node_id: "edge-q".into(),
+                    expected_revision: node_revision(&daemon, "edge-q"),
+                }],
+                selection_ref: None,
+            },
+        )
+        .await
+        .expect("compact");
+    assert_accepted(&folded);
+    assert_eq!(
+        (structural(&daemon, "edge-p"), structural(&daemon, "edge-r")),
+        (2, 2),
+        "edges rewired to the milestone bump the surviving endpoints"
+    );
+}

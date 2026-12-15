@@ -78,11 +78,13 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
     }
 
     // Per-node revisions: editing an unrelated node never moves the selected nodes' revisions.
+    let live_d_revision = node_revision(&daemon, "live-d");
+    let fold_revisions = ["fold-a", "fold-b", "fold-c"].map(|id| node_revision(&daemon, id));
     let edit = daemon
         .submit(
             &owner(),
             v1::EditNodeRequest {
-                meta: meta(node("live-d"), 1),
+                meta: meta(node("live-d"), live_d_revision),
                 patch_ref: Some(v1::Ref {
                     kind: "owner".into(),
                     id: ids::AGENT_CLIENT.into(),
@@ -97,7 +99,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .submit(
             &owner(),
             v1::EditNodeRequest {
-                meta: meta(node("live-d"), 1),
+                meta: meta(node("live-d"), live_d_revision),
                 patch_ref: Some(v1::Ref {
                     kind: "owner".into(),
                     id: "someone".into(),
@@ -108,13 +110,12 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .await
         .expect("stale edit");
     assert_rejected(&stale_edit, IssueCode::RevisionConflict);
-    assert_eq!(node_revision(&daemon, "fold-a"), 2);
+    assert_eq!(
+        ["fold-a", "fold-b", "fold-c"].map(|id| node_revision(&daemon, id)),
+        fold_revisions
+    );
     let selection = || {
-        [
-            ("fold-a", node_revision(&daemon, "fold-a")),
-            ("fold-b", 2),
-            ("fold-c", 2),
-        ]
+        ["fold-a", "fold-b", "fold-c"].map(|id| (id, node_revision(&daemon, id)))
     };
 
     // Unsettled effect claim blocks the whole fold.
@@ -268,7 +269,7 @@ async fn plan_compact_rejects_live_claims_grants_and_leases_then_folds_atomicall
         .expect("dup");
     assert_rejected(&duplicate, IssueCode::InvalidArgument);
     let unverified = daemon
-        .submit(&owner(), compact("milestone-02", &[("live-d", 2)]))
+        .submit(&owner(), compact("milestone-02", &[("live-d", node_revision(&daemon, "live-d"))]))
         .await
         .expect("unverified");
     assert_rejected(&unverified, IssueCode::GateBlocked);
@@ -814,6 +815,7 @@ async fn staged_compaction_selection_is_not_capped_like_inline_rows() {
                         review_round_override: None,
                         rereview_after_generation: None,
                         last_approve_generation: None,
+                        approved_ownership_version: None,
                     },
                 );
                 tx.put(v1::PlanNode {
@@ -1006,8 +1008,8 @@ async fn run_ready_enforces_pause_and_prerequisite_gates() {
         .expect("run ready");
     assert_eq!(phase(&launched), v1::ReceiptPhase::Accepted);
     assert_eq!(launched.revision, 1);
-    assert_eq!(node_revision(&daemon, "rr-a"), 2);
-    assert_eq!(node_revision(&daemon, "rr-b"), 1);
+    assert_eq!(node_revision(&daemon, "rr-a"), 3);
+    assert_eq!(node_revision(&daemon, "rr-b"), 2);
     assert_eq!(
         daemon.read(|s| s.get::<v1::Agent>(ids::AGENT_CLIENT).and_then(|a| a.state)),
         Some(v1::AgentState::Running as i32)
@@ -1046,7 +1048,7 @@ async fn run_ready_enforces_pause_and_prerequisite_gates() {
         .await
         .expect("run rr-b after prereq done");
     assert_eq!(launched_b.revision, 1);
-    assert_eq!(node_revision(&daemon, "rr-b"), 2);
+    assert_eq!(node_revision(&daemon, "rr-b"), 3);
     assert_eq!(
         daemon.read(|s| s
             .get::<v1::Agent>(ids::AGENT_REPLAY_TESTS)

@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use akort_proto::v1;
 use akort_proto::v1::IssueCode;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 
 use super::{MAX_GRANT_PATHS, canonical_path, live_node, lock_key, node_target, put_node, target};
 use crate::clock::ts;
@@ -15,17 +15,34 @@ use crate::storage::{Accepted, Decision, Tx};
 const MAX_BATCH_GRANT_PATHS: usize = 4096;
 const MAX_BATCH_GRANT_BYTES: usize = 4 << 20;
 
-/// Newline-separated paths from a sealed `FILE_GRANT_PATHS` batch.
+/// Newline-separated paths from a sealed `FILE_GRANT_PATHS` batch; the byte cap is checked from the recorded length before the body is read.
 fn batch_paths(
     tx: &Tx,
     request: &v1::GrantFilesRequest,
     batch_ref: &v1::Ref,
 ) -> Result<Vec<String>, crate::error::Rejection> {
     let consumer = target(&request.meta)?.clone();
-    let bytes = read_sealed(tx, batch_ref, v1::StagePurpose::FileGrantPaths, &consumer)?;
-    if bytes.len() > MAX_BATCH_GRANT_BYTES {
+    let bound = tx
+        .internal_ref()
+        .staged_bindings
+        .get(&batch_ref.id)
+        .is_some_and(|b| b.principal_id == tx.actor && b.environment_id == tx.env);
+    if !bound {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    let recorded: Option<i64> = tx
+        .sql
+        .query_row(
+            "SELECT length(body) FROM staged_batches WHERE batch_id = ?1",
+            params![batch_ref.id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if recorded.ok_or_else(not_found)? as usize > MAX_BATCH_GRANT_BYTES {
         return Err(invalid());
     }
+    let bytes = read_sealed(tx, batch_ref, v1::StagePurpose::FileGrantPaths, &consumer)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
     let paths: Vec<String> = text
         .lines()
@@ -39,10 +56,11 @@ fn batch_paths(
     Ok(paths)
 }
 
-/// Bumps the node's ownership and evidence revisions after a lock-scope change.
+/// Bumps the node's ownership, evidence and structural revisions after a lock-scope change.
 fn bump_scope(tx: &mut Tx, lane_id: &str) -> Result<u64, crate::error::Rejection> {
     let mut node = live_node(tx, lane_id)?;
     node.evidence_revision += 1;
+    node.structural_revision += 1;
     let version = {
         let meta = tx.internal().nodes.entry(lane_id.to_owned()).or_default();
         meta.ownership_version += 1;
@@ -71,7 +89,7 @@ pub(crate) fn grant_files(tx: &mut Tx, request: &v1::GrantFilesRequest) -> Decis
             .unwrap_or_default();
         (meta.mission_id, meta.repo_id, meta.ownership_version)
     };
-    if !lane_repo.is_empty() && lane_repo != request.repo_id {
+    if lane_repo != request.repo_id {
         return Err(invalid());
     }
     if request.ownership_version != current_version {
