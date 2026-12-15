@@ -9,7 +9,7 @@ This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contract
 ## Track 4A · Daily-driver live execution & outage auto-resume (`akort-daemon`)
 
 1. **Live transcript streaming persistence (`TranscriptBridge`):**
-   - Implement a `TranscriptBridge` `TurnObserver` persisting streamed `on_text` and `on_tool_call` deltas from all 5 adapters into canonical `TranscriptItem` rows and `SyncEvents` frames in SQLite WAL (bounded chunking/coalescing so high-token streams never saturate the writer), giving Desktop and Mobile live streaming output.
+   - Implement a `TranscriptBridge` `TurnObserver` persisting streamed `on_text` and `on_tool_call` deltas from all 5 adapters into canonical `TranscriptItem` rows and `SyncEvents` frames in SQLite WAL (explicit bounded write-batch coalescing — max flush interval & byte/item cap — so high-token streams never saturate the writer), giving Desktop and Mobile live streaming output.
 2. **Mid-turn `Steer`, `Stop` cancel & unified atomic `RestartAgent` / rotation (`H3b`):**
    - Wire `Steer` delivery into `RuntimeAdapter` (replacing `NotExecuted("steer delivery not wired")` in `runner.rs:310`).
    - Wire `Stop` to invoke `RuntimeAdapter::cancel_turn` on any in-flight provider turn.
@@ -37,50 +37,59 @@ This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contract
    - **Executed-model verification:** Verify provider-reported `executed_model` against the authorized chain entry; log discrepancies in `guardrail_events` and fail closed on strict roles.
 2. **Cross-agent & cross-mission transcript reading (`akort.subtree_read`):**
    - Extend existing `akort.subtree_read` with **`action: "read_transcript"`** backed by `MissionService.ListTranscript` (`mission.proto:16`) — **0 extra built-in tools** (preserves exact 11-role counts `[19, 18, 23, 10, 10, 11, 7, 11, 9, 10, 7]`).
-   - Bounded `(agent_id | thread_id, after_ordinal?, tail?, max_tokens <= 2_000)` with `next_after_ordinal` cursor.
-   - Authorized in `AkortDaemon::read` for descendants (`root`/`sub_coordinator`/`lead`/`fanout`), same-mission read-only (`reviewer`/`spec_reviewer`/`researcher`), and **cross-mission read-only** via `thread_read_grants` (owner-attached/cited foreign threads or owner-enabled workspace-wide read for coordinators; strictly read-only, never mutates a foreign mission).
+   - Bounded `(agent_id | thread_id, after_ordinal?, tail?, max_tokens <= 2_000, max_items <= 64)` with `next_after_ordinal` cursor.
+   - **Explicit authorization contract:** Cross-mission reads MUST execute through the authenticated actor-scoped read path (`authorize_cross_mission_read` / actor-bound read handler — NEVER unauthenticated host-internal `AkortDaemon::read`), verifying an active owner `thread_read_grants` row against the canonical target thread ID and caller principal. Descendants (`root`/`sub_coordinator`/`lead`/`fanout`) and same-mission read-only roles (`reviewer`/`spec_reviewer`/`researcher`) retain same-mission visibility; ordinary RPCs (`GetThread`, `WatchStream`, direct `ListTranscript`) preserve existing visibility rules unchanged. Cross-mission grants are strictly read-only and never mutate a foreign mission.
 3. **Unified provider account pool (`Local` + `CLIProxy` + `Custom / Local /v1`):**
    - Single priority-ordered pool per provider (`Claude`, `Codex`, `Antigravity`, `OpenCode`, `Local /v1`) discriminated by `AccountSource`, with strictly **one refresh owner** per account (eliminating OAuth `invalid_grant` races):
      - **`Local`**: native CLI / API key / OS Keychain (local harness / Akort owns refresh).
-     - **`CLIProxy` (Managed Source)**: configured once with `base_url`, proxy `api_key`, and optional `management_key` (stored strictly in OS Keychain / encrypted vault, never SQLite). Polls `GET /v0/management/auth-files` for live `auth_index`, Anthropic `5h`/`7d` `quota.signals` (`Utilization`, `Reset`, `Status`, `Overage-Status`), per-scope `cooldowns[]` (`scope`, `reason`, `retry_at`, `remaining_seconds`), and `PATCH /v0/management/auth-files/status` enable/disable toggles. Official harnesses route via `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` + proxy key through `egress.sock`'s explicit single-endpoint allowlist. Proactive 0-ms failover skips straight to `Local` (or Tier-2 fallback) when all CLIProxy accounts for a provider are in cooldown. Optional one-time import is strictly a **move** (import + disable in CLIProxy).
+     - **`CLIProxy` (Managed Source)**: configured once with `base_url`, proxy `api_key`, and optional `management_key` (stored strictly in OS Keychain / encrypted vault, never SQLite). Polls `GET /v0/management/auth-files` for live `auth_index`, Anthropic `5h`/`7d` `quota.signals` (`Utilization`, `Reset`, `Status`, `Overage-Status`), per-scope `cooldowns[]` (`scope`, `reason`, `retry_at`, `remaining_seconds`), and `PATCH /v0/management/auth-files/status` enable/disable toggles. Official harnesses route via `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` + proxy key through `egress.sock`'s explicit single-endpoint allowlist. Proactive 0-ms failover skips straight to `Local` (or Tier-2 fallback) when all CLIProxy accounts for a provider are in cooldown. Optional one-time import is strictly a **move** (disable remote first / fenced two-phase move so partial failure never leaves two active refresh owners).
      - **`Custom / Local /v1`**: vLLM, SGLang, Ollama, LiteLLM, or corporate gateway with TLS + `SecretRef`.
 4. **Zero `not_served` RPCs left in `daemon.rs`:**
    - Wire the **Import pipeline** (`PreviewImport`, `StageImport`, `CommitImport`, `CancelImport`, `RemoveImport` at `daemon.rs:343-347`) for importing existing local repos & sessions.
    - Wire **`UnlinkPr`**, **`WithdrawMerge`**, **`GenerateGuide`**, and **PR Forge Sync (`H4`)** (GitHub/forge PR watcher updating `PullRequest.queue_state = MERGED` and settling `landings` intents).
    - Wire the **live model eval driver (`H8`)** in `crates/akort-evals` alongside the existing CI structural suite.
-5. **Append-only SQLite migration (`0010_wave4_v1_completion.sql`):**
-   - Strictly after `0008` (Wave 3C) and `0009` (Wave 3D-1), verified by `clock::fnv64` checksums — adding `thread_read_grants`, `account_sources`, `model_approval_policies`, `update_resume_list`, `rotation_attempts`, and `import_sessions`.
+5. **Append-only SQLite migration (`0012_wave4_v1_completion.sql`):**
+   - Strictly after `0008` (Wave 3C) and `0009`–`0011` (Wave 3D-1: `0009_mesh_runtime.sql`, `0010_credential_fences.sql`, `0011_peer_lane.sql`), preserving all applied `0001..=0011` checksums untouched — adding `thread_read_grants`, `account_sources`, `model_approval_policies`, `update_resume_list`, `rotation_attempts`, and `import_sessions`.
 
 ---
 
-## Track 4C · Signed release CI, 1-click zero-disruption updater & desktop supervision
+## Track 4C · Cross-platform compatibility, signed release CI, 1-click zero-disruption updater & desktop supervision
 
 1. **Desktop auto-start & local daemon supervision:**
    - `akort-desktop` automatically spawns and supervises local `akortd` bound to `$STATE_DIR/akortd.sock` + `session.token` if no healthy local daemon is running, or attaches seamlessly to an already-running local `akortd` (keeping `akortd` alive across UI-only restarts).
-2. **Signed release pipeline (`.github/workflows/release.yml`):**
-   - Triggered on `v*` tags; builds `akort-desktop`, `akortd`, `akort-mcp-bridge`, and `coordination-server` across `linux-{x86_64,aarch64}`, `macos-{aarch64,x86_64}`, and `windows-x86_64` plus multi-arch OCI images for `coordination-server` and `coordination-portal`.
-   - Publishes an **Ed25519-signed `release-manifest.json`** (`version`, `min_schema_version`, per-target `url`, `sha256`, `size_bytes`, `changelog`, `ed25519_sig`) verified fail-closed against Akort's embedded release public key before staging.
-3. **1-click zero-disruption in-app updater:**
+2. **Per-target 1.0.0 platform compatibility & workload matrix:**
+   - **`linux-{x86_64,aarch64}`:** Full native `akortd`, `bwrap` + delegated cgroup v2 containment, `akort-mcp-bridge`, `akort-desktop`, and multi-arch OCI images for `coordination-server` and `coordination-portal`.
+   - **`macos-{aarch64,x86_64}`:** Full native `akortd`, local process/sandbox containment, `akort-mcp-bridge`, and `akort-desktop`.
+   - **`windows-x86_64`:** Native `akort-desktop` + `akortd` with explicit `cfg(windows)` loopback TCP/named-pipe control transport (replacing unconditional `tokio::net::UnixStream` imports in `harness/adapters/codex.rs` and any Unix-only adapter code) and documented non-`bwrap` local process containment scope.
+3. **Signed release candidate pipeline (`.github/workflows/release.yml`):**
+   - Builds signed candidate artifacts for every target above plus multi-arch OCI images (`coordination-server`, `coordination-portal`), and emits an **Ed25519-signed `release-manifest.json`** (`version`, `min_schema_version`, per-target `url`, `sha256`, `size_bytes`, `changelog`, `ed25519_sig`) verified fail-closed against Akort's embedded release public key before staging.
+   - Final public `v1.0.0` release publication is gated strictly on certifying those **exact candidate artifact digests** (zero uncertified rebuilds at publish time).
+4. **1-click zero-disruption in-app updater (post-migration rollback-safe):**
    - **Background stage:** downloads & verifies into `$STATE_DIR/updates/<version>/`, surfacing a quiet **`Update ready · vX.Y.Z`** pill in footer/Settings (opt-out supported).
    - **Desktop-only updates (`0 ms` agent disruption):** swaps `akort-desktop` and relaunches GPUI while `akortd` and all agents continue untouched.
-   - **Daemon updates (`DrainingForUpdate` + auto-resume + rollback):**
-     - Clicking **Update & Restart** holds new launches and drains active turns within a configurable grace window (`60s` default; *"Wait for active turns"* or *"Hibernate now"*).
+   - **Daemon updates (`DrainingForUpdate` + pre-migration snapshot + admission barrier + auto-resume + rollback):**
+     - Clicking **Update & Restart** closes external work admission, holds new launches, and drains active turns within a configurable grace window (`60s` default; *"Wait for active turns"* or *"Hibernate now"*).
      - Multiplexed hosts (`codex app-server`, `opencode serve`, `agy acp`) stay alive with persisted `control_channel_uri` + `session_bind_token`; per-session `claude` CLIs cleanly hibernate (`warm → hibernated`).
-     - Persists `update_resume_list` in SQLite WAL, atomically swaps `akortd` keeping **`akortd.prev`**, and relaunches.
-     - New `akortd` runs append-only migrations + healthcheck + two-phase boot: reattaches surviving multiplexed hosts, **auto-resumes** every agent in `update_resume_list` right where it left off, and re-arms active `Wave` barriers & `Watcher`s. Any boot/migration crash automatically rolls back to **`akortd.prev`**.
+     - Persists `update_resume_list` in SQLite WAL, takes an atomic online SQLite snapshot (`VACUUM INTO` / backup API → `$STATE_DIR/state.sqlite.pre-update` + SHA-256 digest) **before** launching the candidate, atomically swaps `akortd` keeping **`akortd.prev`**, and launches the candidate.
+     - **Admission barrier:** Candidate `akortd` runs append-only migrations + full state load + self-health check **before** binding external sockets or admitting any external work (`Ready` gate).
+     - **Rollback contract:** If candidate boot, migration, state load, or health check fails (even after schema migrations committed), the supervisor terminates the candidate, discards candidate WAL/SHM sidecars, atomically restores `state.sqlite.pre-update` → `state.sqlite` (preserving exact `schema_migrations` checksums for `akortd.prev`), swaps back `akortd.prev`, and boots `akortd.prev`. Zero post-migration work was ever admitted, and live multiplexed hosts, receipts, and `update_resume_list` survive intact with idempotent resumption (no duplicate turn execution).
+     - On healthy `Ready`, the new `akortd` deletes `state.sqlite.pre-update`, reattaches surviving multiplexed hosts, **auto-resumes** every agent in `update_resume_list` right where it left off, and re-arms active `Wave` barriers & `Watcher`s.
 
 ---
 
-## Track 4D · 1.0.0 GPUI desktop views, native iOS/Android parity & live certification
+## Track 4D · 1.0.0 GPUI desktop views, SDK/FFI parity, native iOS/Android & live certification
 
 1. **GPUI Desktop 1.0.0 views (`crates/akort-gpui`):**
    - **Docs** view (live subsystem map, `Stale` badges, 1-click **Initialize Project Docs** via `sub_coordinator`, **Refresh Stale Docs**, and **Re-audit Subsystem**).
+   - **Plan DAG** Wave 3C/4 badges (`review_rounds`, `code_kind`, `LeadScope`, `Stale` docs).
    - **Unified Accounts** view (`Local` + `CLIProxy` live 5h/7d bars & cooldown countdowns + `Custom / Local /v1`, drag-to-rank priority, `+ Add source`).
    - **`Update ready`** 1-click updater pill + progress/rollback status, **`Needs you` scarce-model approval card**, and **Import** flow.
-2. **Native Mobile Apps (`apps/mobile-ios` SwiftUI & `apps/mobile-android` Jetpack Compose):**
-   - Full thin-client 1.0.0 parity wired to `akort-mobile-ffi`: 3-mode remote connect & QR pairing, live streaming Transcripts/Tree, `Needs you` & scarce-model approvals, mid-thread Context Handoff, ROI Usage cards, Docs map, and offline host-bound outbox.
-3. **1.0.0 Live Certification Gates (required before tagging `v1.0.0`):**
+2. **Client SDK, Mobile FFI & Native Mobile Apps (`crates/akort-client`, `crates/akort-mobile-ffi`, `apps/mobile-ios`, `apps/mobile-android`):**
+   - Extend `akort-client` and `akort-mobile-ffi` with the 1.0.0 views/actions needed for mobile parity, and deliver thin-client SwiftUI (`apps/mobile-ios`) & Jetpack Compose (`apps/mobile-android`) 1.0.0 parity: 3-mode remote connect & QR pairing, live streaming Transcripts/Tree, `Needs you` & scarce-model approvals, mid-thread Context Handoff, ROI Usage cards, Docs map, and offline host-bound outbox.
+3. **1.0.0 Live Certification & Pre-Publish Gates (required before publishing `v1.0.0`):**
    - Zero `not_served` production RPCs in `daemon.rs` and zero `NotWired` core controls (`Send`, `Steer`, `Stop`, `Restart`, `SetAgentRoute`).
+   - Signed candidate native + OCI artifacts built and certified by exact SHA-256 digest + Ed25519 manifest signature prior to publication.
+   - Native mobile parity build/test evidence for `apps/mobile-ios` and `apps/mobile-android`.
    - Live end-to-end smoke runs against real `claude` (inside `bwrap` + `akort-mcp-bridge`), `codex`, `opencode`, `agy acp`, and live `CLIProxy` / `Local /v1` endpoints.
    - Real outage-simulation gate: drop network/proxy mid-mission → agents hold cleanly with `ReconnectingOverlay` → restore connectivity → agents automatically pop back in and complete.
-   - Real 1-click update gate: upgrade `akortd` live with active agents verifying zero lost work + automatic `akortd.prev` rollback on injected boot failure.
+   - Real 1-click update + post-migration rollback gate: upgrade `akortd` live with active agents verifying zero lost work, idempotent resume (no duplicate execution), and automatic `state.sqlite.pre-update` + `akortd.prev` rollback on injected post-migration boot failure.
