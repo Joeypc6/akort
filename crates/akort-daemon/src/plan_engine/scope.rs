@@ -122,7 +122,7 @@ enum Standing {
 }
 
 /// Server authz has already scoped the command; this re-derives the writer from daemon state so the decide holds on its own.
-/// Decide sees only the principal: owner-principal devices and host calls are the owner; other paired devices may edit but never waive.
+/// Decide sees only the principal, so authz (`deny_waiver`) keeps owner-principal paired devices from waiving.
 fn standing(state: &DaemonState, actor: &str, lead: &str) -> Result<Standing, Rejection> {
     let Some(agent) = state.tables.agents.get(actor) else {
         return match actor {
@@ -164,9 +164,59 @@ fn check_binding(
     Ok(())
 }
 
+/// Whether `criteria` waive a criterion or change one `existing` already waived (an identical echo is neither).
+fn touches_waiver_in(existing: Option<&v1::LeadScope>, criteria: &[v1::ScopeCriterion]) -> bool {
+    criteria.iter().any(|incoming| {
+        let current =
+            existing.and_then(|scope| scope.criteria.iter().find(|c| c.id == incoming.id));
+        current != Some(incoming)
+            && (criterion_state(incoming) == ScopeCriterionState::Waived
+                || current.is_some_and(|c| criterion_state(c) == ScopeCriterionState::Waived))
+    })
+}
+
+/// `touches_waiver_in` against the stored ledger addressed by `target`; authz calls this where `ActorKind` is known.
+pub fn touches_waiver(
+    sql: &Connection,
+    env: &str,
+    target: &v1::Target,
+    criteria: &[v1::ScopeCriterion],
+) -> Result<bool, DaemonError> {
+    if criteria.is_empty() {
+        return Ok(false);
+    }
+    let existing = match ledger_key(target) {
+        Ok((mission_id, agent_id)) => read_ledger(sql, env, &mission_id, &agent_id)?,
+        Err(_) => None,
+    };
+    Ok(touches_waiver_in(
+        existing.as_ref().map(|ledger| &ledger.scope),
+        criteria,
+    ))
+}
+
+/// Authz gate for actors without waiver standing; fails closed without a ledger connection.
+pub fn deny_waiver(
+    sql: Option<&Connection>,
+    target: &v1::Target,
+    criteria: &[v1::ScopeCriterion],
+    message: &'static str,
+) -> Result<(), tonic::Status> {
+    if criteria.is_empty() {
+        return Ok(());
+    }
+    let touches = sql.map_or(Ok(true), |sql| {
+        touches_waiver(sql, &target.environment_id, target, criteria)
+    });
+    match touches {
+        Ok(false) => Ok(()),
+        Ok(true) | Err(_) => Err(tonic::Status::permission_denied(message)),
+    }
+}
+
 fn normalized_criterion(
     mut criterion: v1::ScopeCriterion,
-    standing: Standing,
+    actor: &str,
 ) -> Result<v1::ScopeCriterion, Rejection> {
     if criterion.id.is_empty() {
         return Err(invalid());
@@ -177,11 +227,18 @@ fn normalized_criterion(
         return Err(invalid());
     }
     if state == ScopeCriterionState::Waived {
-        if standing != Standing::Root {
-            return Err(issue(IssueCode::PermissionDenied));
+        if required(criterion.waived_by.as_ref())? != actor {
+            return Err(invalid());
         }
-        required(criterion.waived_by.as_ref())?;
-        required(criterion.reason.as_ref())?;
+        let reason = criterion
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        if reason.is_empty() {
+            return Err(invalid());
+        }
+        criterion.reason = Some(reason.to_owned());
     } else {
         criterion.waived_by = None;
         criterion.reason = None;
@@ -224,19 +281,16 @@ fn apply_patch(
     if let Some(list) = &patch.invariants {
         scope.invariants = list.values.clone();
     }
+    if standing != Standing::Root && touches_waiver_in(Some(scope), &patch.criteria) {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
     for incoming in &patch.criteria {
-        let incoming = normalized_criterion(incoming.clone(), standing)?;
         match scope.criteria.iter_mut().find(|c| c.id == incoming.id) {
-            Some(existing) if *existing == incoming => {}
-            Some(existing) => {
-                if criterion_state(existing) == ScopeCriterionState::Waived
-                    && standing != Standing::Root
-                {
-                    return Err(issue(IssueCode::PermissionDenied));
-                }
-                *existing = incoming;
-            }
-            None => scope.criteria.push(incoming),
+            Some(existing) if existing == incoming => {}
+            Some(existing) => *existing = normalized_criterion(incoming.clone(), tx.actor)?,
+            None => scope
+                .criteria
+                .push(normalized_criterion(incoming.clone(), tx.actor)?),
         }
     }
     scope
@@ -872,6 +926,20 @@ mod tests {
             )
             .expect_err("waiver needs waived_by and reason");
             assert_eq!(code(bare), Some(IssueCode::InvalidArgument));
+            for bad in [
+                v1::ScopeCriterion {
+                    waived_by: Some("lead-1".into()),
+                    ..waive.clone()
+                },
+                v1::ScopeCriterion {
+                    reason: Some(" \t ".into()),
+                    ..waive.clone()
+                },
+            ] {
+                let err = update_scope(tx, &request("lead-1", 1, criteria_patch(vec![bad])))
+                    .expect_err("spoofed waived_by or blank reason");
+                assert_eq!(code(err), Some(IssueCode::InvalidArgument));
+            }
             update_scope(tx, &request("lead-1", 1, criteria_patch(vec![waive])))?;
             tx.actor = "lead-1";
             let flip = update_scope(

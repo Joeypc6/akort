@@ -326,7 +326,9 @@ pub enum CommandAction {
     StageBatch,
     SetPermissions,
     DeclareResource,
-    UpdateScope,
+    UpdateScope {
+        criteria: Vec<v1::ScopeCriterion>,
+    },
     DocsWrite,
     UpdateStage {
         check_id: String,
@@ -1277,6 +1279,12 @@ pub fn authorize_command_with_sql(
             CommandAction::DeclareResource => Err(Status::permission_denied(
                 "paired device is not authorized for owner-only command DeclareResourceRequest",
             )),
+            CommandAction::UpdateScope { criteria } => crate::plan_engine::scope::deny_waiver(
+                sql,
+                target,
+                criteria,
+                "paired device may not waive scope criteria",
+            ),
             _ => Ok(()),
         },
         ActorKind::Agent {
@@ -2991,12 +2999,18 @@ fn authorize_agent_command(
             }
             Ok(())
         }
-        CommandAction::UpdateScope if !has(BuiltInTool::PlanEdit) => {
+        CommandAction::UpdateScope { .. } if !has(BuiltInTool::PlanEdit) => {
             Err(Status::permission_denied("plan_edit capability required"))
         }
-        CommandAction::UpdateScope => match role {
+        CommandAction::UpdateScope { criteria } => match role {
             CanonicalRole::Root => Ok(()),
             CanonicalRole::SubCoordinator | CanonicalRole::Lead => {
+                crate::plan_engine::scope::deny_waiver(
+                    sql,
+                    target,
+                    criteria,
+                    "only owner or root may waive scope criteria",
+                )?;
                 let Some(lead) = non_empty(target.entity_id.as_ref()) else {
                     return Err(Status::permission_denied(
                         "update_scope requires target agent",
@@ -4421,7 +4435,7 @@ mod tests {
                 &state,
                 Some(sql),
                 lead,
-                &CommandAction::UpdateScope,
+                &CommandAction::UpdateScope { criteria: vec![] },
                 &own_ledger,
             )
         };

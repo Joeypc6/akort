@@ -1086,7 +1086,7 @@ pub fn rebuild_index(tx: &mut Tx, request: &v1::DocsRebuildIndexRequest) -> Deci
     ))
 }
 
-/// `DocsService.SetProjectRepo` (OwnerOnly): binds a project to an absolute, non-symlinked git root.
+/// `DocsService.SetProjectRepo` (OwnerOnly): resolves the Owner's absolute root once and stores that canonical git root; walks below it never follow symlinks.
 pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Decision {
     if request.project_id.is_empty() {
         return Err(invalid());
@@ -1094,15 +1094,16 @@ pub fn set_project_repo(tx: &mut Tx, request: &v1::SetProjectRepoRequest) -> Dec
     if tx.get::<v1::Project>(&request.project_id).is_none() {
         return Err(not_found());
     }
-    let root = Path::new(&request.repo_root);
-    match disk::is_repo(root) {
+    let requested = Path::new(&request.repo_root);
+    if !requested.is_absolute() {
+        return Err(invalid());
+    }
+    let root = std::fs::canonicalize(requested).map_err(|_| invalid())?;
+    match disk::is_repo(&root) {
         Ok(true) => {}
         Ok(false) | Err(_) => return Err(invalid()),
     }
-    let canonical = root.to_string_lossy().trim_end_matches('/').to_owned();
-    if canonical.is_empty() {
-        return Err(invalid());
-    }
+    let canonical = root.to_str().ok_or_else(invalid)?.to_owned();
     tx.sql
         .execute(
             "INSERT INTO project_repo_bindings (project_id, repo_root, updated_at) VALUES (?1, ?2, ?3)
@@ -1501,10 +1502,7 @@ mod disk {
 
     fn stat_kind(dir: impl AsFd, name: &str) -> Result<Option<(FileType, i64)>, Errno> {
         match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => Ok(Some((
-                FileType::from_raw_mode(stat.st_mode),
-                stat.st_mtime as i64,
-            ))),
+            Ok(stat) => Ok(Some((FileType::from_raw_mode(stat.st_mode), stat.st_mtime))),
             Err(Errno::NOENT) => Ok(None),
             Err(other) => Err(other),
         }
@@ -1970,12 +1968,6 @@ mod tests {
             Some(IssueCode::InvalidArgument)
         );
         let root = repo(&dir, "repo");
-        let link = dir.0.join("link");
-        std::os::unix::fs::symlink(&root, &link).expect("symlink");
-        assert_eq!(
-            code(bind(&daemon, PROJECT_ATLAS, &link).await),
-            Some(IssueCode::InvalidArgument)
-        );
         assert_eq!(
             code(bind(&daemon, PROJECT_ATLAS, Path::new("relative/repo")).await),
             Some(IssueCode::InvalidArgument)
@@ -2772,7 +2764,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn symlinked_root_ancestor_is_rejected_and_gc_stays_inside() {
+    async fn symlinked_parent_binds_canonical_root_and_later_ancestor_swap_is_refused() {
         let dir = TempDir::new("ancestor");
         let daemon = open(&dir);
         let real = dir.0.join("anc-real");
@@ -2781,10 +2773,23 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).expect("ancestor link");
         let repo_in_real = real.join("repo");
         std::fs::create_dir_all(repo_in_real.join(".git")).expect("repo");
+        let canonical = std::fs::canonicalize(&repo_in_real).expect("canonical");
+        for requested in [link.join("repo"), link.join("repo/../repo/")] {
+            bind(&daemon, PROJECT_ATLAS, &requested)
+                .await
+                .expect("a root under a symlinked parent binds");
+            let stored = daemon
+                .query_ledger(|sql| Ok(bound_root(sql, PROJECT_ATLAS)?))
+                .await
+                .expect("binding");
+            assert_eq!(stored.as_deref(), Some(canonical.as_path()));
+        }
+        let plain = real.join("plain");
+        std::fs::create_dir_all(&plain).expect("plain");
         assert_eq!(
-            code(bind(&daemon, PROJECT_ATLAS, &link.join("repo")).await),
+            code(bind(&daemon, PROJECT_ATLAS, &link.join("plain")).await),
             Some(IssueCode::InvalidArgument),
-            "a symlinked ancestor of the root is rejected"
+            "the canonical target still needs .git"
         );
 
         let anc = dir.0.join("anc2");

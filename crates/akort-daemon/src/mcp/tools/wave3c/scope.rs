@@ -71,30 +71,15 @@ fn parse_criteria(
                 .map(parse_criterion_state)
                 .transpose()?
                 .unwrap_or(v1::ScopeCriterionState::Open);
-            let reason = opt_str(item, "reason")?.map(str::trim);
-            if reason.is_some_and(str::is_empty) {
-                return Err(McpError::InvalidArgument(
-                    "criterion reason must be non-empty".into(),
-                ));
-            }
-            let waiving = state == v1::ScopeCriterionState::Waived;
-            if waiving && reason.is_none() {
-                return Err(McpError::InvalidArgument(
-                    "a waived criterion requires a reason".into(),
-                ));
-            }
-            if opt_str(item, "waived_by")?.is_some_and(|by| by != actor.principal) {
-                return Err(McpError::InvalidArgument(
-                    "waived_by must be the calling principal".into(),
-                ));
-            }
+            let waived_by = opt_str(item, "waived_by")?
+                .or((state == v1::ScopeCriterionState::Waived).then_some(actor.principal.as_str()));
             Ok(v1::ScopeCriterion {
                 id: req_str(item, "id")?.to_owned(),
                 description: opt_str(item, "description")?.unwrap_or_default().to_owned(),
                 state: Some(state as i32),
                 evidence_ref: opt_ref(item, "evidence_ref")?,
-                waived_by: waiving.then(|| actor.principal.clone()),
-                reason: reason.map(str::to_owned),
+                waived_by: waived_by.map(str::to_owned),
+                reason: opt_str(item, "reason")?.map(str::to_owned),
             })
         })
         .collect()
@@ -242,6 +227,98 @@ pub(in crate::mcp::tools) async fn dispatch_scope_manage(
     }
 }
 
+fn verification_entry_json(entry: &v1::VerificationEntry) -> Value {
+    json!({
+        "path": entry.path,
+        "change_kind": entry.change_kind,
+        "status": entry
+            .status
+            .and_then(|s| v1::VerificationEntryStatus::try_from(s).ok())
+            .map(|s| s.as_str_name()),
+        "reason": entry.reason,
+    })
+}
+
+/// MCP view of the typed `plan_engine::scope::lane_inspect`, plus lane title, findings and PR.
+fn lane_inspection_json(
+    state: &DaemonState,
+    env_id: &str,
+    node: &v1::PlanNode,
+    inspection: &v1::LaneInspection,
+) -> Value {
+    let node_id = node.id.as_str();
+    let meta = state.internal.nodes.get(node_id);
+    let gate = inspection.gate.as_ref();
+    let mut reasons: Vec<String> = gate
+        .and_then(|g| g.blockers_ref.as_ref())
+        .map(|bref| plan_engine::blockers_for(state, env_id, bref))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| b.reason_code)
+        .collect();
+    reasons.sort();
+    reasons.dedup();
+    let (mut open, mut resolved, mut deferred, mut p0_open) = (0u32, 0u32, 0u32, 0u32);
+    for finding in state
+        .tables
+        .findings
+        .values()
+        .filter(|f| f.lane_id == node_id)
+    {
+        match finding_state_label(finding.state) {
+            Some("resolved") => resolved += 1,
+            Some("deferred") => deferred += 1,
+            _ => {
+                open += 1;
+                p0_open += u32::from(severity_label(finding.severity) == Some("p0"));
+            }
+        }
+    }
+    json!({
+        "node_id": node_id,
+        "revision": node.revision,
+        "title": node.title,
+        "done": meta.is_some_and(|m| m.done),
+        "running": meta.is_some_and(|m| m.running),
+        "diffstat": inspection
+            .diffstat
+            .map(|d| json!({ "files": d.files, "added": d.added, "removed": d.removed })),
+        "verification": inspection.verification.as_ref().map(|v| json!({
+            "attempt_id": v.attempt_id,
+            "passed": v.passed,
+            "evidence_revision": v.evidence_revision,
+            "failed_entries": v.failed_entries.iter().map(verification_entry_json).collect::<Vec<_>>(),
+            "failed_entries_total": v.failed_entries_total,
+        })),
+        "review": {
+            "verdict": verdict_label(inspection.verdict),
+            "reviewed_sha": inspection.reviewed_sha,
+            "review_rounds": inspection.review_rounds,
+            "review_count": node.review_count,
+            "review_slot_id": node.review_slot_id,
+        },
+        "gate": {
+            "eligible": gate.is_some_and(|g| g.eligible),
+            "head_sha": gate.map(|g| g.head_sha.as_str()),
+            "blocker_count": gate.map_or(0, |g| g.blocker_count),
+            "blocker_reasons": reasons,
+        },
+        "findings": {
+            "open": open,
+            "p0_open": p0_open,
+            "blocking_open": inspection.blocking_open_count,
+            "untriaged": inspection.untriaged_count,
+            "deferred": deferred,
+            "resolved": resolved,
+        },
+        "pr": plan_engine::lane_pr(state, node_id).map(|pr| json!({
+            "pr_id": ref_id(&pr.r#ref),
+            "head_sha": pr.head_sha,
+            "unresolved_count": pr.unresolved_count,
+        })),
+    })
+}
+
 /// Compact lane state for leads: gate, review, verification, diffstat and finding counts.
 pub(in crate::mcp::tools) async fn plan_lane_inspect(
     daemon: &AkortDaemon,
@@ -268,79 +345,26 @@ pub(in crate::mcp::tools) async fn plan_lane_inspect(
         mission_id,
         node_id: Some(node_id.clone()),
     };
-    let payload = daemon
+    let visible_id = node_id.clone();
+    let visible = daemon
         .read_visible(actor, scope, move |state, viewer| {
-            let node = state
+            authz::agent_can_see_node(state, viewer, &visible_id)
+        })
+        .await?;
+    if !visible {
+        return Err(McpError::NotFound("lane not found".into()));
+    }
+    let state = daemon.store.state.clone();
+    let payload = daemon
+        .query_ledger(move |sql| {
+            let state = state.read();
+            let Some(inspection) = plan_engine::scope::lane_inspect(&state, sql, &env_id, &target)?
+            else {
+                return Ok(None);
+            };
+            Ok(state
                 .get::<v1::PlanNode>(&node_id)
-                .filter(|_| authz::agent_can_see_node(state, viewer, &node_id))?;
-            let gate = plan_engine::lane_gate(state, &env_id, &target)?;
-            let meta = state.internal.nodes.get(&node_id);
-            let mut reasons: Vec<String> = gate
-                .blockers_ref
-                .as_ref()
-                .map(|bref| plan_engine::blockers_for(state, &env_id, bref))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|b| b.reason_code)
-                .collect();
-            reasons.sort();
-            reasons.dedup();
-            let (mut open, mut resolved, mut deferred, mut p0_open) = (0u32, 0u32, 0u32, 0u32);
-            for finding in state
-                .tables
-                .findings
-                .values()
-                .filter(|f| f.lane_id == node_id)
-            {
-                match finding_state_label(finding.state) {
-                    Some("resolved") => resolved += 1,
-                    Some("deferred") => deferred += 1,
-                    _ => {
-                        open += 1;
-                        p0_open += u32::from(severity_label(finding.severity) == Some("p0"));
-                    }
-                }
-            }
-            Some(json!({
-                "node_id": node_id,
-                "revision": node.revision,
-                "title": node.title,
-                "done": meta.is_some_and(|m| m.done),
-                "running": meta.is_some_and(|m| m.running),
-                "diffstat": meta
-                    .and_then(|m| m.attestation.as_ref())
-                    .and_then(|a| a.diffstat)
-                    .map(|d| json!({ "files": d.files, "added": d.added, "removed": d.removed })),
-                "verification": meta.and_then(|m| m.attestation.as_ref()).map(|a| json!({
-                    "head_sha": a.head_sha,
-                    "passed": a.passed,
-                    "evidence_revision": a.evidence_revision,
-                })),
-                "review": {
-                    "verdict": verdict_label(node.verdict),
-                    "reviewed_sha": node.reviewed_sha,
-                    "review_count": node.review_count,
-                    "review_slot_id": node.review_slot_id,
-                },
-                "gate": {
-                    "eligible": gate.eligible,
-                    "head_sha": gate.head_sha,
-                    "blocker_count": gate.blocker_count,
-                    "blocker_reasons": reasons,
-                },
-                "findings": {
-                    "open": open,
-                    "p0_open": p0_open,
-                    "untriaged": plan_engine::untriaged(state, &node_id).len(),
-                    "deferred": deferred,
-                    "resolved": resolved,
-                },
-                "pr": plan_engine::lane_pr(state, &node_id).map(|pr| json!({
-                    "pr_id": ref_id(&pr.r#ref),
-                    "head_sha": pr.head_sha,
-                    "unresolved_count": pr.unresolved_count,
-                })),
-            }))
+                .map(|node| lane_inspection_json(&state, &env_id, node, &inspection)))
         })
         .await?
         .ok_or_else(|| McpError::NotFound("lane not found".into()))?;
@@ -529,66 +553,192 @@ pub(in crate::mcp::tools) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    enum Outcome {
+        Completed,
+        Denied,
+        Invalid,
+    }
+
+    fn issue_outcome(code: &str) -> Outcome {
+        match code {
+            c if c.contains("PERMISSION_DENIED") || c == "PermissionDenied" => Outcome::Denied,
+            c if c.contains("INVALID_ARGUMENT") || c == "InvalidArgument" => Outcome::Invalid,
+            other => panic!("unexpected code {other}"),
+        }
+    }
+
+    /// One criterion write over the gRPC `submit` path or the MCP tool, normalized to its outcome.
+    async fn write_criterion(
+        daemon: &AkortDaemon,
+        actor: &Actor,
+        over_mcp: bool,
+        criterion: Value,
+    ) -> Outcome {
+        let lead = ids::AGENT_LOCATION_STREAM;
+        let target = default_target(
+            daemon,
+            actor,
+            Some(ids::MISSION_LIVE),
+            None,
+            None,
+            None,
+            Some(lead),
+        );
+        let read_target = target.clone();
+        let revision = daemon
+            .query_ledger(move |sql| {
+                Ok(plan_engine::scope::get_scope(sql, &read_target)
+                    .ok()
+                    .and_then(|scope| scope.r#ref)
+                    .map_or(0, |r| r.revision))
+            })
+            .await
+            .expect("revision");
+        if over_mcp {
+            let access = match actor.kind {
+                ActorKind::Agent { .. } => Access::Subtree,
+                ActorKind::Owner | ActorKind::Device => Access::Full,
+            };
+            let args = json!({
+                "action": "update",
+                "mission_id": ids::MISSION_LIVE,
+                "agent_id": lead,
+                "expected_revision": revision,
+                "acceptance_criteria": [criterion],
+            });
+            return match scope_call(daemon, actor, access, args).await {
+                Ok(receipt) if receipt["phase"] == "completed" => Outcome::Completed,
+                Ok(receipt) => issue_outcome(receipt["issue"]["code"].as_str().unwrap_or_default()),
+                Err(err) => issue_outcome(err.code()),
+            };
+        }
+        let str_field = |key: &str| criterion[key].as_str().map(str::to_owned);
+        let state = match criterion["status"].as_str() {
+            Some("waived") => v1::ScopeCriterionState::Waived,
+            _ => v1::ScopeCriterionState::Open,
+        };
+        let request = v1::UpdateScopeRequest {
+            meta: build_meta(&akort_proto::new_request_id(), actor, target, revision),
+            expected_revision: revision,
+            patch: Some(v1::LeadScopePatch {
+                criteria: vec![v1::ScopeCriterion {
+                    id: str_field("id").expect("id"),
+                    state: Some(state as i32),
+                    waived_by: str_field("waived_by"),
+                    reason: str_field("reason"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        };
+        match daemon.submit(actor, request).await {
+            Ok(receipt) if receipt.phase == Some(v1::ReceiptPhase::Completed as i32) => {
+                Outcome::Completed
+            }
+            Ok(receipt) => issue_outcome(
+                receipt
+                    .issue
+                    .and_then(|issue| issue.code)
+                    .and_then(|raw| v1::IssueCode::try_from(raw).ok())
+                    .map_or("", |code| code.as_str_name()),
+            ),
+            Err(status) => issue_outcome(&format!("{:?}", status.code())),
+        }
+    }
+
     #[tokio::test]
-    async fn criterion_waive_over_mcp_is_root_only_and_needs_a_reason() {
+    async fn waiver_authz_and_validation_match_over_submit_and_mcp() {
         let (daemon, dir) = open_daemon("scope-waive");
         let root = live_agent(&daemon, ids::AGENT_COORDINATOR, "coordinator").await;
         let lead = live_agent(&daemon, ids::AGENT_LOCATION_STREAM, "lead").await;
-        let waive = |reason: Value| {
-            json!({
-                "action": "update",
-                "expected_revision": 0,
-                "acceptance_criteria": [{ "id": "c1", "status": "waived", "waived_by": null, "reason": reason }],
-            })
-        };
-
-        let denied = scope_call(&daemon, &lead, Access::Subtree, waive(json!("not needed")))
-            .await
-            .expect("typed rejection");
-        assert_eq!(denied["phase"], "rejected", "{denied}");
-        assert!(
-            denied["issue"]["code"]
-                .as_str()
-                .is_some_and(|c| c.contains("PERMISSION_DENIED")),
-            "{denied}"
-        );
-
-        for bad in [json!(""), json!("   "), Value::Null] {
-            let err = scope_call(&daemon, &root, Access::Full, {
-                let mut args = waive(bad);
-                args["agent_id"] = json!(ids::AGENT_LOCATION_STREAM);
-                args
-            })
-            .await
-            .expect_err("reason required");
-            assert_eq!(err.code(), "INVALID_ARGUMENT");
+        let owner = Actor::owner();
+        let device = Actor::device("owner", ids::DEVICE_PHONE);
+        let waive = |id: &str, by: &str, reason: &str| json!({ "id": id, "status": "waived", "waived_by": by, "reason": reason });
+        for over_mcp in [false, true] {
+            let id = |case: &str| format!("{case}-{}", if over_mcp { "mcp" } else { "grpc" });
+            let root_id = root.principal.as_str();
+            let cases = [
+                (
+                    "spoofed waived_by",
+                    &root,
+                    waive(&id("spoof"), "someone-else", "r"),
+                    Outcome::Invalid,
+                ),
+                (
+                    "blank reason",
+                    &root,
+                    waive(&id("blank"), root_id, "   "),
+                    Outcome::Invalid,
+                ),
+                (
+                    "lead",
+                    &lead,
+                    waive(&id("lead"), lead.principal.as_str(), "r"),
+                    Outcome::Denied,
+                ),
+                (
+                    "owner-principal device",
+                    &device,
+                    waive(&id("device"), "owner", "r"),
+                    Outcome::Denied,
+                ),
+                (
+                    "owner",
+                    &owner,
+                    waive(&id("owner"), "owner", "superseded"),
+                    Outcome::Completed,
+                ),
+                (
+                    "root agent",
+                    &root,
+                    waive(&id("root"), root_id, "superseded"),
+                    Outcome::Completed,
+                ),
+                (
+                    "device edits",
+                    &device,
+                    json!({ "id": id("edit"), "status": "open" }),
+                    Outcome::Completed,
+                ),
+                (
+                    "device unwaives",
+                    &device,
+                    json!({ "id": id("root"), "status": "open" }),
+                    Outcome::Denied,
+                ),
+                (
+                    "lead unwaives",
+                    &lead,
+                    json!({ "id": id("owner"), "status": "open" }),
+                    Outcome::Denied,
+                ),
+            ];
+            for (name, actor, criterion, expected) in cases {
+                let outcome = write_criterion(&daemon, actor, over_mcp, criterion).await;
+                assert_eq!(outcome, expected, "{name} over_mcp={over_mcp}");
+            }
         }
-        let spoof = scope_call(&daemon, &root, Access::Full, json!({
-            "action": "update", "agent_id": ids::AGENT_LOCATION_STREAM, "expected_revision": 0,
-            "acceptance_criteria": [{ "id": "c1", "status": "waived", "waived_by": "someone-else", "reason": "r" }],
-        }))
-        .await
-        .expect_err("waived_by must be the caller");
-        assert_eq!(spoof.code(), "INVALID_ARGUMENT");
-
-        let mut ok = waive(json!("superseded by c2"));
-        ok["agent_id"] = json!(ids::AGENT_LOCATION_STREAM);
-        ok["acceptance_criteria"][0]["waived_by"] = json!(root.principal);
-        let waived = scope_call(&daemon, &root, Access::Full, ok)
-            .await
-            .expect("root waives");
-        assert_eq!(waived["phase"], "completed", "{waived}");
         let report = scope_call(
             &daemon,
-            &root,
+            &owner,
             Access::Full,
-            json!({ "action": "check_criteria", "agent_id": ids::AGENT_LOCATION_STREAM }),
+            json!({ "action": "check_criteria", "mission_id": ids::MISSION_LIVE, "agent_id": ids::AGENT_LOCATION_STREAM }),
         )
         .await
         .expect("check");
-        assert_eq!(report["waived"][0]["reason"], "superseded by c2");
-        assert_eq!(report["waived"][0]["waived_by"], json!(root.principal));
-        assert_eq!(report["complete"], true);
+        let waived = report["waived"].as_array().expect("waived");
+        assert_eq!(waived.len(), 4, "{report}");
+        assert!(
+            waived
+                .iter()
+                .any(|c| c["waived_by"] == json!(root.principal))
+        );
+        assert!(
+            waived
+                .iter()
+                .any(|c| c["waived_by"] == "owner" && c["reason"] == "superseded")
+        );
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -719,6 +869,73 @@ pub(in crate::mcp::tools) mod tests {
         assert_eq!(payload["node_id"], ids::NODE_LOCATION_STREAM);
         assert!(payload.get("diffstat").is_some(), "{payload}");
         assert!(payload["gate"].get("eligible").is_some());
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plan_lane_inspect_over_mcp_caps_failed_entries_like_grpc() {
+        let (daemon, dir) = open_daemon("lane-inspect-cap");
+        let node = ids::NODE_LOCATION_STREAM;
+        daemon
+            .host(move |tx| {
+                let meta = tx.internal().nodes.entry(node.to_owned()).or_default();
+                meta.attestation = Some(crate::state::Attestation {
+                    head_sha: "abc".into(),
+                    attempt_id: format!("{node}@abc"),
+                    passed: Some(false),
+                    failed_entries: (0..25)
+                        .map(|i| crate::state::FailedEntry {
+                            path: format!("f{i}.rs"),
+                            status: v1::VerificationEntryStatus::Failed as i32,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    failed_entries_total: 31,
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed attestation");
+        let payload = dispatch_mcp_tool(
+            &daemon,
+            &Actor::owner(),
+            McpTool::PlanManage,
+            Access::Full,
+            &json!({ "action": "lane_inspect", "node_id": node }),
+        )
+        .await
+        .expect("inspect");
+        let verification = &payload["verification"];
+        let entries = verification["failed_entries"].as_array().expect("entries");
+        assert_eq!(
+            entries.len(),
+            plan_engine::scope::MAX_INSPECT_FAILED_ENTRIES
+        );
+        assert_eq!(entries.len(), 20);
+        assert_eq!(entries[0]["path"], "f0.rs");
+        assert_eq!(entries[0]["status"], "VERIFICATION_ENTRY_STATUS_FAILED");
+        assert_eq!(verification["failed_entries_total"], 31);
+
+        let target = default_target(&daemon, &Actor::owner(), None, Some(node), None, None, None);
+        let state = daemon.store.state.clone();
+        let env = daemon.environment_id().to_owned();
+        let typed = daemon
+            .query_ledger(move |sql| {
+                plan_engine::scope::lane_inspect(&state.read(), sql, &env, &target)
+            })
+            .await
+            .expect("typed")
+            .expect("lane")
+            .verification
+            .expect("verification");
+        assert_eq!(entries.len(), typed.failed_entries.len());
+        assert_eq!(
+            verification["failed_entries_total"],
+            typed.failed_entries_total
+        );
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
