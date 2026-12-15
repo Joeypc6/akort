@@ -84,6 +84,9 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
+        return akort_daemon::mesh::lane_process::shim_main(std::env::args().skip(2));
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

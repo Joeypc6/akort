@@ -4,6 +4,7 @@ pub mod atlas;
 mod commands;
 mod faults;
 mod lists;
+mod mesh;
 mod recovery;
 mod routing;
 mod search;

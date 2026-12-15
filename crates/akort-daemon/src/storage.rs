@@ -49,6 +49,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
         7,
         include_str!("../migrations/0007_usage_and_roi_telemetry.sql"),
     ),
+    (9, include_str!("../migrations/0009_mesh_runtime.sql")),
 ];
 
 #[derive(Debug, Clone)]
@@ -131,6 +132,9 @@ pub struct Tx<'a> {
     settled_receipts: Vec<(String, String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
     internal_backup: Option<InternalState>,
+    /// First-touch encoded value of every `file_locks` key this transaction wrote (S8 before-image).
+    file_lock_before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    mesh_effects: Vec<crate::mesh::MeshEffect>,
 }
 
 impl<'a> Tx<'a> {
@@ -158,6 +162,11 @@ impl<'a> Tx<'a> {
         });
         let body = value.encode_to_vec();
         let previous = T::table_mut(&mut self.state.tables).insert(key.clone(), value);
+        if T::KIND == v1::FileLock::KIND {
+            self.file_lock_before
+                .entry(key.clone())
+                .or_insert_with(|| previous.as_ref().map(Message::encode_to_vec));
+        }
         let scope = event_scope(self.state, &event);
         let undo_key = key.clone();
         self.undo.push(Box::new(move |tables| {
@@ -190,6 +199,11 @@ impl<'a> Tx<'a> {
         let last = T::table(&self.state.tables).get(key)?.change();
         let scope = event_scope(self.state, last.as_ref().unwrap_or(&deleted));
         let previous = T::table_mut(&mut self.state.tables).remove(key)?;
+        if T::KIND == v1::FileLock::KIND {
+            self.file_lock_before
+                .entry(key.to_owned())
+                .or_insert_with(|| Some(previous.encode_to_vec()));
+        }
         let restore = previous.clone();
         let undo_key = key.to_owned();
         self.undo.push(Box::new(move |tables| {
@@ -213,6 +227,33 @@ impl<'a> Tx<'a> {
 
     pub fn internal_ref(&self) -> &InternalState {
         &self.state.internal
+    }
+
+    pub fn sql(&self) -> &Connection {
+        self.sql
+    }
+
+    /// Every staged `FileLock` put, in order, paired with its key's first-touch before-image.
+    pub(crate) fn file_lock_puts(
+        &self,
+    ) -> impl Iterator<Item = (v1::FileLock, Option<v1::FileLock>)> + '_ {
+        self.writes
+            .iter()
+            .filter(|write| write.kind == v1::FileLock::KIND)
+            .filter_map(|write| {
+                let put = v1::FileLock::decode(write.body.as_deref()?).ok()?;
+                let before = self
+                    .file_lock_before
+                    .get(&write.key)
+                    .and_then(|before| before.as_deref())
+                    .and_then(|bytes| v1::FileLock::decode(bytes).ok());
+                Some((put, before))
+            })
+    }
+
+    /// Applied to the mesh runtime only after this transaction commits, before the projection unlocks.
+    pub(crate) fn after_commit(&mut self, effect: crate::mesh::MeshEffect) {
+        self.mesh_effects.push(effect);
     }
 
     pub fn emit(&mut self, change: Change) {
@@ -299,6 +340,7 @@ impl<'a> Tx<'a> {
             settled_receipts: self.settled_receipts,
             outbox: self.outbox,
             internal_backup: self.internal_backup,
+            mesh_effects: self.mesh_effects,
         }
     }
 }
@@ -311,6 +353,7 @@ struct Staged {
     settled_receipts: Vec<(String, String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
     internal_backup: Option<InternalState>,
+    mesh_effects: Vec<crate::mesh::MeshEffect>,
 }
 
 impl Staged {
@@ -361,6 +404,7 @@ pub(crate) struct Writer {
     events: broadcast::Sender<Arc<CommitBatch>>,
     outbox_notify: Arc<Notify>,
     clock: Arc<dyn crate::clock::Clock>,
+    mesh: crate::mesh::MeshRuntime,
 }
 
 type Job = Box<dyn FnOnce(&mut Writer) + Send>;
@@ -390,7 +434,7 @@ impl Writer {
         guard: Option<PreReplayGuard>,
         decide: impl FnOnce(&mut Tx) -> Decision,
     ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
-        self.command_checked(envelope, guard, || Ok(()), decide)
+        self.command_checked(envelope, guard, |_, _| Ok(()), decide)
     }
 
     /// `fresh` vets only a request that did not replay; its refusal is returned unrecorded.
@@ -398,7 +442,7 @@ impl Writer {
         &mut self,
         envelope: &CommandEnvelope,
         guard: Option<PreReplayGuard>,
-        fresh: impl FnOnce() -> Result<(), tonic::Status>,
+        fresh: impl FnOnce(&Connection, &DaemonState) -> Result<(), tonic::Status>,
         decide: impl FnOnce(&mut Tx) -> Decision,
     ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
         if envelope.device.is_empty() {
@@ -420,7 +464,8 @@ impl Writer {
             drop(sql);
             return Ok(Ok(receipt));
         }
-        if let Err(status) = fresh() {
+        let fresh_result = fresh(&sql, &self.state.read());
+        if let Err(status) = fresh_result {
             drop(sql);
             return Ok(Err(status));
         }
@@ -445,8 +490,12 @@ impl Writer {
             settled_receipts: Vec::new(),
             outbox: Vec::new(),
             internal_backup: None,
+            file_lock_before: Default::default(),
+            mesh_effects: Vec::new(),
         };
         let decision = decide(&mut tx);
+        let decision = decision
+            .and_then(|accepted| crate::mesh::interlock::check_writes(&tx).map(|()| accepted));
         let mut staged = tx.into_staged();
         let decision = match decision {
             Ok(accepted) => {
@@ -523,6 +572,7 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
+                self.mesh.apply_all(staged.mesh_effects.drain(..));
                 drop(state_guard);
                 self.publish(batch);
                 if notify_agent_outbox {
@@ -562,8 +612,12 @@ impl Writer {
             settled_receipts: Vec::new(),
             outbox: Vec::new(),
             internal_backup: None,
+            file_lock_before: Default::default(),
+            mesh_effects: Vec::new(),
         };
         let decision = decide(&mut tx);
+        let decision =
+            decision.and_then(|value| crate::mesh::interlock::check_writes(&tx).map(|()| value));
         let mut staged = tx.into_staged();
         let value = match decision {
             Ok(value) => value,
@@ -593,6 +647,7 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
+                self.mesh.apply_all(staged.mesh_effects.drain(..));
                 drop(guard);
                 self.publish(batch);
                 if notify_agent_outbox {
@@ -1515,6 +1570,7 @@ pub(crate) struct OpenOptions<'a> {
     pub environment_id: Option<&'a str>,
     pub clock: Arc<dyn crate::clock::Clock>,
     pub outbox_notify: Arc<Notify>,
+    pub mesh: crate::mesh::MeshRuntime,
 }
 
 impl Store {
@@ -1580,6 +1636,7 @@ impl Store {
             events: events.clone(),
             outbox_notify: options.outbox_notify,
             clock: options.clock,
+            mesh: options.mesh,
         };
         prepare(&mut writer)?;
 
@@ -1729,6 +1786,8 @@ pub(crate) fn run_detached<R>(
         settled_receipts: Vec::new(),
         outbox: Vec::new(),
         internal_backup: None,
+        file_lock_before: Default::default(),
+        mesh_effects: Vec::new(),
     };
     let result = decide(&mut tx);
     let mut staged = tx.into_staged();
@@ -1850,6 +1909,7 @@ mod tests {
                     environment_id: Some("env-test"),
                     clock: Arc::new(crate::clock::SystemClock),
                     outbox_notify: Arc::new(Notify::new()),
+                    mesh: Default::default(),
                 },
                 |_| Ok(()),
             )
@@ -2095,6 +2155,7 @@ mod tests {
                 environment_id: Some("env-epoch"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2293,6 +2354,7 @@ mod tests {
                 environment_id: Some("env-settle"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2400,6 +2462,7 @@ mod tests {
                 environment_id: Some("env-legacy"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2499,6 +2562,7 @@ mod tests {
                 environment_id: Some("env-guard"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )

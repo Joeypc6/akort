@@ -303,6 +303,7 @@ impl InterestTable {
                 after_cursor: after,
                 stream_epoch: after.and(self.epoch.clone()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         }
     }

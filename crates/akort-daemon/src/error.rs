@@ -27,14 +27,34 @@ pub enum DaemonError {
     InsecureListener(std::net::SocketAddr),
     #[error("writer thread stopped")]
     WriterStopped,
+    #[error("mesh handshake failed: {0}")]
+    MeshHandshake(String),
+    #[error("presented TLS SPKI is not covered by a pinned rotation record; re-pair required")]
+    SpkiPinMismatch,
+    #[error("bundle quarantine rejected: {0}")]
+    QuarantineRejected(String),
+    #[error("containment unavailable: {0}")]
+    Containment(String),
+    #[error("secret vault unavailable: {0}")]
+    VaultUnavailable(String),
     #[error("{0}")]
     Invalid(String),
+    #[error("not implemented yet: {0}")]
+    Unsupported(String),
 }
 
 impl From<DaemonError> for tonic::Status {
     fn from(error: DaemonError) -> Self {
         match error {
             DaemonError::Invalid(message) => tonic::Status::invalid_argument(message),
+            DaemonError::Unsupported(message) => tonic::Status::unimplemented(message),
+            DaemonError::MeshHandshake(_) | DaemonError::SpkiPinMismatch => {
+                tonic::Status::unauthenticated(error.to_string())
+            }
+            DaemonError::QuarantineRejected(_) | DaemonError::Containment(_) => {
+                tonic::Status::failed_precondition(error.to_string())
+            }
+            DaemonError::VaultUnavailable(_) => tonic::Status::unavailable(error.to_string()),
             other => tonic::Status::internal(other.to_string()),
         }
     }

@@ -14,6 +14,45 @@ pub type Inbound = Pin<
     Box<dyn tokio_stream::Stream<Item = Result<v1::ServerFrame, ClientError>> + Send + 'static>,
 >;
 
+/// What a joiner holds when it starts pairing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PairingInput {
+    Qr(v1::PairingQr),
+    /// `LLLLLLLL-SSSSSSSSSS`: a public locator and a secret.
+    TypedCode {
+        address: String,
+        code: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteKind {
+    DirectTls,
+    MeshNoise,
+    Coord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteHop {
+    pub kind: RouteKind,
+    pub endpoint: String,
+}
+
+/// An environment's routes in the operator's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRoute {
+    pub env_id: String,
+    pub hops: Vec<RouteHop>,
+}
+
+fn unsupported<T: Send + 'static>(method: &'static str) -> Rpc<T> {
+    Box::pin(async move {
+        Err(ClientError::IncompatibleProtocol(format!(
+            "{method} unsupported by this backend"
+        )))
+    })
+}
+
 /// Calls `$callback!` with every unary RPC of the eight `akort.v1` services, grouped by generated client.
 macro_rules! for_each_unary_rpc {
     ($callback:ident) => {
@@ -185,6 +224,40 @@ macro_rules! define_client_trait {
 
             /// Bidirectional SyncEvents; dropping the outbound sender closes only this stream, never an agent.
             fn sync_events(&self, outbound: ReceiverStream<v1::ClientFrame>) -> Rpc<Inbound>;
+
+            /// Owner-side offer creation (`CreatePairingOffer`).
+            fn create_pairing_offer(
+                &self,
+                _request: v1::CreatePairingOfferRequest,
+            ) -> Rpc<v1::CreatePairingOfferResponse> {
+                unsupported("create_pairing_offer")
+            }
+
+            /// Joiner-side SPAKE2 pairing (`PairStart` then `PairFinish`) from a QR payload or typed code.
+            fn pair_with_offer(&self, _offer: PairingInput) -> Rpc<v1::PairingResult> {
+                unsupported("pair_with_offer")
+            }
+
+            fn get_host_pins(&self, _request: v1::GetHostPinsRequest) -> Rpc<v1::GetHostPinsResponse> {
+                unsupported("get_host_pins")
+            }
+
+            /// Relays a device-signed command through a gateway (`ForwardSignedCommand`).
+            fn forward_signed_command(&self, _envelope: v1::ForwardedCommandEnvelope) -> Rpc<v1::Receipt> {
+                unsupported("forward_signed_command")
+            }
+
+            fn issue_read_challenge(
+                &self,
+                _request: v1::IssueReadChallengeRequest,
+            ) -> Rpc<v1::IssueReadChallengeResponse> {
+                unsupported("issue_read_challenge")
+            }
+
+            /// Sets the operator's ordered route list for a remote environment; the dialer never reorders it.
+            fn set_remote_route(&self, _route: RemoteRoute) -> Rpc<()> {
+                unsupported("set_remote_route")
+            }
         }
     };
 }

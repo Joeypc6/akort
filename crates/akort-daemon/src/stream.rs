@@ -277,7 +277,12 @@ struct Interest {
     task: JoinHandle<()>,
 }
 
-pub fn sync_events<S>(daemon: Arc<AkortDaemon>, actor: Actor, inbound: S) -> Outbound
+pub fn sync_events<S>(
+    daemon: Arc<AkortDaemon>,
+    actor: Actor,
+    _ctx: crate::mesh::ConnCtx,
+    inbound: S,
+) -> Outbound
 where
     S: Stream<Item = Result<v1::ClientFrame, Status>> + Send + Unpin + 'static,
 {

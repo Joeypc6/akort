@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use crate::authz::{self, ActorKind, CommandAction, ReadScope};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{DaemonError, unsupported};
+use crate::mesh;
 use crate::paging::ReadCut;
 use crate::state::DaemonState;
 use crate::storage::{self, CommandEnvelope, Decision, OpenOptions, Store, Tx};
@@ -38,6 +39,7 @@ pub struct DaemonConfig {
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     pub allow_insecure_plaintext_remote: bool,
     pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
+    pub mesh_clock: Arc<dyn mesh::BootClock>,
 }
 
 impl DaemonConfig {
@@ -57,6 +59,7 @@ impl DaemonConfig {
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: false,
             agent_runner: None,
+            mesh_clock: Arc::new(mesh::clock::SystemBootClock),
         }
     }
 
@@ -105,6 +108,11 @@ impl DaemonConfig {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_mesh_clock(mut self, clock: Arc<dyn mesh::BootClock>) -> Self {
+        self.mesh_clock = clock;
         self
     }
 
@@ -410,7 +418,7 @@ commands! {
         selection_ref: r.selection_ref.clone(),
     };
     GrantFilesRequest => plan_engine::grant_files, auth |_r, _id| CommandAction::GrantFiles;
-    ReleaseFilesRequest => plan_engine::release_files, auth |r, _id| CommandAction::ReleaseFiles {
+    ReleaseFilesRequest => mesh::interlock::guarded_release_files, auth |r, _id| CommandAction::ReleaseFiles {
         grant_id: r.grant_ref.as_ref().map(|g| g.id.clone()),
     };
     PublishContractRequest => not_served, auth |r, _id| CommandAction::PublishContract {
@@ -470,7 +478,7 @@ commands! {
     RevokeDeviceRequest => remote::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
-    DispatchBranchRequest => not_served;
+    DispatchBranchRequest => mesh::service::dispatch_branch;
     HandoffMissionRequest => remote::handoff_mission;
     PrepareTransferRequest => remote::prepare_transfer;
     DeliverPeerMessageRequest => remote::deliver_peer_message;
@@ -525,6 +533,7 @@ pub struct AkortDaemon {
     idle_hibernate_secs: u64,
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
+    mesh: mesh::MeshRuntime,
 }
 
 pub fn credential_digest(device_id: &str, credential: &str) -> String {
@@ -626,6 +635,8 @@ impl AkortDaemon {
         let allow_uncontained = config.allow_uncontained_local_workers;
         let outbox_notify = Arc::new(Notify::new());
         let (shutdown_tx, _) = watch::channel(false);
+        let mesh = mesh::MeshRuntime::new(config.mesh_clock.clone());
+        let mesh_boot = mesh.clone();
         let state_lock = if !state_dir.as_os_str().is_empty() {
             std::fs::create_dir_all(&state_dir)?;
             #[cfg(unix)]
@@ -643,6 +654,7 @@ impl AkortDaemon {
                 environment_id: config.environment_id.as_deref(),
                 clock: config.clock.clone(),
                 outbox_notify: outbox_notify.clone(),
+                mesh: mesh.clone(),
             },
             move |writer| {
                 writer
@@ -651,6 +663,8 @@ impl AkortDaemon {
                         storage::scrub_legacy_pairing_credentials(tx)?;
                         plan_engine::backfill_outbox_targets(tx)?;
                         remote::backfill_reservations(tx)?;
+                        let report = mesh::boot_reconcile(tx, &mesh_boot)?;
+                        tracing::info!(device_grants = report.device_grants, reserved_promotions = ?report.reserved_promotions, "mesh boot reconcile");
                         if allow_uncontained {
                             storage::set_meta(
                                 tx.sql,
@@ -701,7 +715,12 @@ impl AkortDaemon {
             idle_hibernate_secs: config.idle_hibernate_secs,
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
+            mesh,
         }))
+    }
+
+    pub fn mesh(&self) -> &mesh::MeshRuntime {
+        &self.mesh
     }
 
     pub fn owner_session_token(&self) -> &str {
@@ -1075,6 +1094,17 @@ impl AkortDaemon {
         actor: &Actor,
         request: C,
     ) -> Result<v1::Receipt, Status> {
+        let local = mesh::ConnCtx::from_peer_transport(PeerTransport::InProcess);
+        self.submit_from(actor, &local, request).await
+    }
+
+    /// `ctx` carries the verified connection identity (S1) that peer admission re-checks in the writer.
+    pub async fn submit_from<C: Command>(
+        &self,
+        actor: &Actor,
+        ctx: &mesh::ConnCtx,
+        request: C,
+    ) -> Result<v1::Receipt, Status> {
         if actor.device.is_empty() {
             return Err(Status::unauthenticated(
                 "authenticated device_id is required",
@@ -1092,6 +1122,8 @@ impl AkortDaemon {
             ));
         }
         let action = request.auth_action(&identity);
+        let peer_command = mesh::policy::PeerCommand::extract(actor, ctx, &request);
+        let fresh_peer_command = peer_command.clone();
         let actor_for_guard = actor.clone();
         let target_for_guard = identity.target.clone();
         let envelope = CommandEnvelope {
@@ -1104,6 +1136,11 @@ impl AkortDaemon {
             redacted_request: request.ledger_bytes(),
         };
         let guard: storage::PreReplayGuard = Box::new(move |sql, state| {
+            if mesh::policy::pre_replay(sql, &actor_for_guard, peer_command.as_ref())?
+                == mesh::policy::PreReplay::Settled
+            {
+                return Ok(());
+            }
             authz::verify_actor_active_in_tx(sql, state, &actor_for_guard)?;
             authz::authorize_command_with_sql(
                 Some(sql),
@@ -1127,7 +1164,10 @@ impl AkortDaemon {
                 writer.command_checked(
                     &envelope,
                     Some(guard),
-                    || request.validate(),
+                    |sql, state| {
+                        request.validate()?;
+                        mesh::policy::fresh_peer(sql, state, fresh_peer_command.as_ref())
+                    },
                     |tx| C::decide(tx, &request),
                 )
             })

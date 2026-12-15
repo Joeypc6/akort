@@ -7,6 +7,7 @@ pub mod fixture;
 pub mod harness;
 mod host;
 pub mod mcp;
+pub mod mesh;
 pub mod mission;
 pub mod paging;
 pub mod plan_engine;
@@ -46,6 +47,7 @@ pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
     use v1::tree_service_server::TreeServiceServer;
 
     let service = Arc::new(server::AkortService::new(daemon));
+    let mesh = mesh_router(service.clone());
     tonic::transport::Server::builder()
         .add_service(MissionServiceServer::from_arc(service.clone()))
         .add_service(TreeServiceServer::from_arc(service.clone()))
@@ -54,5 +56,13 @@ pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
         .add_service(RoutingServiceServer::from_arc(service.clone()))
         .add_service(EnvironmentServiceServer::from_arc(service.clone()))
         .add_service(SearchServiceServer::from_arc(service.clone()))
+        .add_service(mesh)
         .add_service(EventStreamServiceServer::from_arc(service))
+}
+
+/// `PeerMeshService` over the shared handler; served on every listener, gated per call by S3 policy.
+pub fn mesh_router(
+    service: Arc<server::AkortService>,
+) -> v1::peer_mesh_service_server::PeerMeshServiceServer<server::AkortService> {
+    v1::peer_mesh_service_server::PeerMeshServiceServer::from_arc(service)
 }

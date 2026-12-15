@@ -13,6 +13,8 @@ use tonic::{Request, Response, Status};
 
 use crate::authz::{self, ActorKind, ReadScope};
 use crate::daemon::{Actor, AkortDaemon, Command, PeerTransport};
+use crate::mesh::policy::{self, Rpc, Verdict};
+use crate::mesh::{self, ConnCtx};
 use crate::state::{DaemonState, Entity, ref_id};
 use crate::{mission, paging, plan_engine, scheduler, stream};
 
@@ -41,12 +43,24 @@ fn peer_transport<T>(request: &Request<T>) -> PeerTransport {
     }
 }
 
+/// The transport-inserted `ConnCtx` extension, else one derived from the accepted socket (S1).
+pub(crate) fn conn_ctx<T>(request: &Request<T>) -> ConnCtx {
+    request
+        .extensions()
+        .get::<ConnCtx>()
+        .cloned()
+        .unwrap_or_else(|| ConnCtx::from_peer_transport(peer_transport(request)))
+}
+
 impl AkortService {
     pub fn new(daemon: Arc<AkortDaemon>) -> Self {
         Self { daemon }
     }
 
     async fn authenticate<T>(&self, request: &Request<T>) -> Result<Actor, Status> {
+        if let Some(actor) = mesh::connection_actor(self.daemon.mesh(), &conn_ctx(request)) {
+            return actor;
+        }
         let header = |name: &str| {
             request
                 .metadata()
@@ -64,13 +78,34 @@ impl AkortService {
             .await
     }
 
+    /// S3 policy for an authenticated caller; runs before every handler.
+    fn gate<T>(&self, request: &Request<T>, actor: &Actor, rpc: Rpc) -> Result<Verdict, Status> {
+        let ctx = conn_ctx(request);
+        let grant = self.daemon.mesh().device_grant(&actor.device);
+        policy::check(rpc, actor, &ctx, grant.as_deref()).into_result()
+    }
+
+    pub(crate) async fn authorize<T>(
+        &self,
+        request: &Request<T>,
+        rpc: Rpc,
+    ) -> Result<(Actor, Verdict), Status> {
+        let actor = self.authenticate(request).await?;
+        let verdict = self.gate(request, &actor, rpc)?;
+        Ok((actor, verdict))
+    }
+
     async fn submit<C: Command>(
         &self,
         request: Request<C>,
     ) -> Result<Response<v1::Receipt>, Status> {
         let actor = self.authenticate(&request).await?;
+        self.gate(&request, &actor, Rpc::command(C::METHOD))?;
+        let ctx = conn_ctx(&request);
         Ok(Response::new(
-            self.daemon.submit(&actor, request.into_inner()).await?,
+            self.daemon
+                .submit_from(&actor, &ctx, request.into_inner())
+                .await?,
         ))
     }
 }
@@ -130,6 +165,7 @@ macro_rules! service {
             $(
                 async fn $list(&self, request: Request<v1::$lreq>) -> Result<Response<v1::$lresp>, Status> {
                     let actor = self.authenticate(&request).await?;
+                    self.gate(&request, &actor, Rpc::ExistingRead)?;
                     let $lr = request.into_inner();
                     let cut = self.daemon.cut();
                     let auth_scope: ReadScope = $lauth;
@@ -145,6 +181,7 @@ macro_rules! service {
             $(
                 async fn $olist(&self, request: Request<v1::$oreq>) -> Result<Response<v1::$oresp>, Status> {
                     let actor = self.authenticate(&request).await?;
+                    self.gate(&request, &actor, Rpc::ExistingRead)?;
                     let $or = request.into_inner();
                     let cut = self.daemon.cut();
                     let $oenv = cut.env.clone();
@@ -290,6 +327,7 @@ service! {
     custom {
         async fn get_receipt(&self, request: Request<v1::ReceiptQuery>) -> Result<Response<v1::ReceiptLookup>, Status> {
             let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
             Ok(Response::new(self.daemon.get_receipt(&actor, request.into_inner()).await?))
         }
     }
@@ -396,6 +434,7 @@ service! {
 
         async fn list_recovery_leads(&self, request: Request<v1::ListRecoveryLeadsRequest>) -> Result<Response<v1::ListRecoveryLeadsResponse>, Status> {
             let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
             let request = request.into_inner();
             let cut = self.daemon.cut();
             let prefix = format!("{}/", request.recovery_id);
@@ -414,11 +453,13 @@ service! {
 
         async fn resume_all(&self, request: Request<v1::ResumeAllRequest>) -> Result<Response<v1::ResumeAllResponse>, Status> {
             let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingCommand)?;
             Ok(Response::new(self.daemon.resume_all(&actor, request.into_inner()).await?))
         }
 
         async fn list_recovery_outcomes(&self, request: Request<v1::ListRecoveryOutcomesRequest>) -> Result<Response<v1::ResumeAllResponse>, Status> {
             let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
             Ok(Response::new(self.daemon.list_recovery_outcomes(&actor, request.into_inner()).await?))
         }
     }
@@ -490,6 +531,7 @@ service! {
     custom {
         async fn list_milestone_range(&self, request: Request<v1::ListMilestoneRangeRequest>) -> Result<Response<v1::ListMilestoneRangeResponse>, Status> {
             let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
             let request = request.into_inner();
             let scope = ReadScope::Plan {
                 mission_id: window_target(&request.window).mission_id,
@@ -527,6 +569,7 @@ service! {
 
         async fn get_lane_gate(&self, request: Request<v1::Target>) -> Result<Response<v1::LaneGate>, Status> {
             let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
             let target = request.into_inner();
             if target.environment_id != self.daemon.environment_id() {
                 return Err(Status::not_found("environment is not served by this host"));
@@ -655,6 +698,7 @@ service! {
     custom {
         async fn get_mission_roi_summary(&self, request: Request<v1::Target>) -> Result<Response<v1::MissionRoiSummary>, Status> {
             let actor = self.authenticate(&request).await?;
+            self.gate(&request, &actor, Rpc::ExistingRead)?;
             self.daemon.read_authorized(&actor, ReadScope::HostAdmin, |_| ()).await?;
             Err(Status::unimplemented("GetMissionRoiSummary not yet implemented"))
         }
@@ -708,6 +752,31 @@ service! {
             let _ = self.authenticate(&request).await?;
             Err(Status::unimplemented("DeclareResource not yet implemented"))
         }
+        async fn create_pairing_offer(&self, request: Request<v1::CreatePairingOfferRequest>) -> Result<Response<v1::CreatePairingOfferResponse>, Status> {
+            let (actor, _) = self.authorize(&request, Rpc::CreatePairingOffer).await?;
+            let ctx = conn_ctx(&request);
+            mesh::service::create_pairing_offer(&self.daemon, &actor, &ctx, request.into_inner()).await.map(Response::new)
+        }
+        async fn pair_start(&self, request: Request<v1::PairStartRequest>) -> Result<Response<v1::PairStartResponse>, Status> {
+            let ctx = conn_ctx(&request);
+            policy::pre_auth(Rpc::PairStart, &ctx).into_result()?;
+            mesh::service::pair_start(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
+        }
+        async fn pair_finish(&self, request: Request<v1::PairFinishRequest>) -> Result<Response<v1::PairFinishResponse>, Status> {
+            let ctx = conn_ctx(&request);
+            policy::pre_auth(Rpc::PairFinish, &ctx).into_result()?;
+            mesh::service::pair_finish(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
+        }
+        async fn get_host_pins(&self, request: Request<v1::GetHostPinsRequest>) -> Result<Response<v1::GetHostPinsResponse>, Status> {
+            let ctx = conn_ctx(&request);
+            policy::pre_auth(Rpc::GetHostPins, &ctx).into_result()?;
+            mesh::service::get_host_pins(&self.daemon, &ctx, request.into_inner()).await.map(Response::new)
+        }
+        async fn issue_read_challenge(&self, request: Request<v1::IssueReadChallengeRequest>) -> Result<Response<v1::IssueReadChallengeResponse>, Status> {
+            let (actor, verdict) = self.authorize(&request, Rpc::IssueReadChallenge).await?;
+            let ctx = conn_ctx(&request);
+            mesh::service::issue_read_challenge(&self.daemon, &actor, &ctx, verdict, request.into_inner()).await.map(Response::new)
+        }
     }
 }
 
@@ -718,6 +787,7 @@ impl SearchService for AkortService {
         request: Request<v1::SearchRequest>,
     ) -> Result<Response<v1::SearchResponse>, Status> {
         let actor = self.authenticate(&request).await?;
+        self.gate(&request, &actor, Rpc::ExistingRead)?;
         let request = request.into_inner();
         let kinds = request
             .kinds
@@ -760,7 +830,7 @@ impl SearchService for AkortService {
 
 #[tonic::async_trait]
 impl EventStreamService for AkortService {
-    type SyncEventsStream = stream::Outbound;
+    type SyncEventsStream = mesh::Revocable<stream::Outbound>;
 
     async fn sync_events(
         &self,
@@ -772,10 +842,15 @@ impl EventStreamService for AkortService {
                 "agents may not subscribe to raw SyncEvents",
             ));
         }
-        let mut response = Response::new(stream::sync_events(
-            self.daemon.clone(),
-            actor,
-            request.into_inner(),
+        let authz = self.daemon.mesh().subscribe_authz(&actor.device);
+        self.gate(&request, &actor, Rpc::SyncEvents)?;
+        if self.daemon.is_device_revoked(&actor.device) {
+            return Err(Status::permission_denied("device revoked"));
+        }
+        let ctx = conn_ctx(&request);
+        let mut response = Response::new(mesh::revocable(
+            authz,
+            stream::sync_events(self.daemon.clone(), actor, ctx, request.into_inner()),
         ));
         let metadata = response.metadata_mut();
         if let Ok(value) = self.daemon.environment_id().parse() {
@@ -1114,6 +1189,298 @@ mod tests {
             .expect("join server")
             .expect("server exit ok");
         let _ = std::fs::remove_file(&socket_path);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn device_request(ctx: ConnCtx, credential: Option<&str>) -> Request<v1::ListMissionsRequest> {
+        let mut request = Request::new(v1::ListMissionsRequest::default());
+        request.extensions_mut().insert(ctx);
+        if let Some(credential) = credential {
+            request
+                .metadata_mut()
+                .insert(DEVICE_HEADER, MetadataValue::from_static("phone"));
+            request.metadata_mut().insert(
+                CREDENTIAL_HEADER,
+                MetadataValue::try_from(credential).expect("metadata"),
+            );
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn revoked_grant_is_denied_on_the_next_call_and_after_restart() {
+        use crate::mesh::{ChannelBinding, DeviceGrant, Locality, Scope, ScopeSet, Transport};
+        let dir = std::env::temp_dir().join(format!("akort-revoke-{}", uuid::Uuid::now_v7()));
+        let open = || {
+            AkortDaemon::open(
+                DaemonConfig::new(&dir)
+                    .with_clock(Arc::new(ManualClock::new(at(10, 50))))
+                    .with_atlas_seed(),
+            )
+            .expect("open daemon")
+        };
+        let daemon = open();
+        let grant = DeviceGrant {
+            device_id: "phone".into(),
+            principal_id: "owner".into(),
+            ed25519_pub: [1; 32],
+            x25519_pub: [2; 32],
+            scopes: ScopeSet::of(&[Scope::Read, Scope::Write]),
+            revoked: false,
+        };
+        let digest = crate::daemon::credential_digest("phone", "phone-secret");
+        daemon
+            .host(move |tx| {
+                let device_ref = tx.make_ref("devices", "phone", 1);
+                tx.put(v1::Device {
+                    r#ref: Some(device_ref),
+                    principal_id: "owner".into(),
+                    ..Default::default()
+                });
+                tx.internal()
+                    .device_credentials
+                    .insert("phone".into(), digest);
+                assert!(mesh::insert_device_key(tx, &grant, b"cert", 1)?);
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed");
+        let tls = ConnCtx {
+            locality: Locality::Remote,
+            transport: Transport::Tls,
+            binding: ChannelBinding::TlsExporter([5; 32]),
+            mesh_peer: None,
+            device_static: None,
+        };
+        let coord = ConnCtx {
+            transport: Transport::CoordNoise,
+            binding: ChannelBinding::Noise([6; 32]),
+            device_static: Some([2; 32]),
+            ..tls.clone()
+        };
+        let calls = |daemon: Arc<AkortDaemon>| {
+            let tls = tls.clone();
+            let coord = coord.clone();
+            async move {
+                let service = AkortService::new(daemon);
+                let bearer = service
+                    .list_missions(device_request(tls.clone(), Some("phone-secret")))
+                    .await
+                    .map(|_| ())
+                    .map_err(|status| status.code());
+                let noise = service
+                    .list_missions(device_request(coord, None))
+                    .await
+                    .map(|_| ())
+                    .map_err(|status| status.code());
+                let loopback = service
+                    .list_missions(device_request(
+                        ConnCtx::from_peer_transport(PeerTransport::LoopbackTcp),
+                        Some("phone-secret"),
+                    ))
+                    .await
+                    .map(|_| ())
+                    .map_err(|status| status.code());
+                (bearer, noise, loopback)
+            }
+        };
+        let (bearer, noise, loopback) = calls(daemon.clone()).await;
+        assert_eq!(bearer, Ok(()), "TLS bearer with a read grant");
+        assert_eq!(noise, Ok(()), "CoordNoise static resolves the device");
+        assert_eq!(
+            loopback,
+            Err(tonic::Code::PermissionDenied),
+            "grants are not usable outside S3's D transports"
+        );
+
+        let mut authz = daemon.mesh().subscribe_authz("phone");
+        let revoke = v1::RevokeDeviceRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: akort_proto::new_request_id(),
+                device_id: "desktop-local".into(),
+                target: Some(v1::Target {
+                    environment_id: daemon.environment_id().to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            device_id: "phone".into(),
+        };
+        let receipt = daemon
+            .submit(&Actor::owner(), revoke)
+            .await
+            .expect("revoke");
+        assert_eq!(receipt.phase, Some(v1::ReceiptPhase::Completed as i32));
+        assert!(
+            authz.has_changed().expect("epoch open"),
+            "open streams are told before the receipt returns"
+        );
+        authz.mark_unchanged();
+        let (bearer, noise, _) = calls(daemon.clone()).await;
+        assert!(
+            bearer.is_err() && noise.is_err(),
+            "next call is denied: {bearer:?} {noise:?}"
+        );
+        let revoked_in_sql: bool = daemon
+            .query_ledger(|conn| {
+                Ok(conn.query_row(
+                    "SELECT revoked FROM device_keys WHERE device_id = 'phone'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .expect("query");
+        assert!(
+            revoked_in_sql,
+            "legacy revoke marks device_keys in the same writer tx"
+        );
+        daemon.shutdown();
+        drop(daemon);
+
+        let reopened = open();
+        assert!(
+            reopened
+                .mesh()
+                .device_grant("phone")
+                .expect("grant")
+                .revoked
+        );
+        let (bearer, noise, _) = calls(reopened.clone()).await;
+        assert!(
+            bearer.is_err() && noise.is_err(),
+            "still denied after restart"
+        );
+        reopened.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn peer_lease_release_retry_replays_and_a_rotated_pin_is_rejected_in_the_writer() {
+        use crate::mesh::{ChannelBinding, Locality, MeshPeer, PeerPin, Transport};
+        let dir = std::env::temp_dir().join(format!("akort-peer-lease-{}", uuid::Uuid::now_v7()));
+        let daemon = AkortDaemon::open(
+            DaemonConfig::new(&dir).with_clock(Arc::new(ManualClock::new(at(10, 50)))),
+        )
+        .expect("open daemon");
+        let env = daemon.environment_id().to_owned();
+        let pin = |key: u8| PeerPin {
+            env_id: "env-b".into(),
+            ed25519_pub: [1; 32],
+            noise_x25519_pub: [key; 32],
+            sealing_x25519_pub: [3; 32],
+            revoked: false,
+        };
+        let first_pin = pin(0xA);
+        daemon
+            .host(move |tx| {
+                mesh::pin_peer(tx, &first_pin, 1)?;
+                tx.internal().resources.insert(
+                    "gpu".into(),
+                    crate::state::ResourceMeta {
+                        capacity: 1,
+                        ..Default::default()
+                    },
+                );
+                tx.sql()
+                    .execute(
+                        "INSERT INTO dispatch_worktrees (dispatch_id, repo_id, trust_profile, slot_id, origin_env_id, lease_expires_at, state, last_contact_ms)
+                         VALUES ('d1', 'r', 't', 's', 'env-b', 0, 'running', 0)",
+                        [],
+                    )
+                    .map_err(|_| crate::error::unsupported())?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed");
+        let ctx = |key: u8| ConnCtx {
+            locality: Locality::Remote,
+            transport: Transport::MeshNoise,
+            binding: ChannelBinding::Noise([4; 32]),
+            mesh_peer: Some(MeshPeer {
+                env_id: "env-b".into(),
+                noise_static: [key; 32],
+            }),
+            device_static: None,
+        };
+        let peer = Actor::device("peer:env-b", "peer:env-b");
+        let meta = || {
+            Some(v1::CommandMeta {
+                client_request_id: akort_proto::new_request_id(),
+                device_id: "peer:env-b".into(),
+                target: Some(v1::Target {
+                    environment_id: env.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let acquired = daemon
+            .submit_from(
+                &peer,
+                &ctx(0xA),
+                v1::AcquireLeaseRequest {
+                    meta: meta(),
+                    resource_key: "gpu".into(),
+                    holder_id: "d1".into(),
+                    slots: 1,
+                },
+            )
+            .await
+            .expect("acquire");
+        assert_eq!(acquired.phase, Some(v1::ReceiptPhase::Completed as i32));
+        let lease = acquired.result.expect("lease ref");
+        let release = v1::ReleaseLeaseRequest {
+            meta: meta(),
+            lease_id: lease.id.clone(),
+            fence: acquired.revision,
+        };
+        let released = daemon
+            .submit_from(&peer, &ctx(0xA), release.clone())
+            .await
+            .expect("release");
+        assert_eq!(released.phase, Some(v1::ReceiptPhase::Completed as i32));
+        let retried = daemon
+            .submit_from(&peer, &ctx(0xA), release)
+            .await
+            .expect("an identical retry replays although the lease row is gone");
+        assert_eq!(retried, released);
+
+        let foreign = daemon
+            .submit_from(
+                &peer,
+                &ctx(0xA),
+                v1::AcquireLeaseRequest {
+                    meta: meta(),
+                    resource_key: "gpu".into(),
+                    holder_id: "someone-else".into(),
+                    slots: 1,
+                },
+            )
+            .await
+            .expect_err("holder must be this peer's dispatch");
+        assert_eq!(foreign.code(), tonic::Code::PermissionDenied);
+
+        let queued_under_a = v1::AcquireLeaseRequest {
+            meta: meta(),
+            resource_key: "gpu".into(),
+            holder_id: "d1".into(),
+            slots: 1,
+        };
+        let rotated = pin(0xB);
+        daemon
+            .host(move |tx| mesh::pin_peer(tx, &rotated, 2))
+            .await
+            .expect("host")
+            .expect("rotate");
+        let stale = daemon
+            .submit_from(&peer, &ctx(0xA), queued_under_a)
+            .await
+            .expect_err("authenticated under the replaced key");
+        assert_eq!(stale.code(), tonic::Code::PermissionDenied);
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

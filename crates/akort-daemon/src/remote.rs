@@ -283,6 +283,7 @@ pub(crate) fn revoke_device(tx: &mut Tx, request: &v1::RevokeDeviceRequest) -> D
         .cloned()
         .ok_or_else(not_found)?;
     device.revoked = true;
+    crate::mesh::revoke_device_key(tx, &request.device_id)?;
     let rev = bump(&mut device.r#ref);
     let result = device.r#ref.clone();
     tx.put(device);

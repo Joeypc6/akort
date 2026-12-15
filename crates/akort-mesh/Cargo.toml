@@ -1,0 +1,33 @@
+[package]
+name = "akort-mesh"
+description = "Akort sovereign mesh crypto: canonical signing encodings, Noise IK, pinned TLS, SPAKE2 pairing, coordination tunnel and sealed credentials."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+prost-types.workspace = true
+tokio = { workspace = true }
+zeroize.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hkdf.workspace = true
+hex.workspace = true
+base64.workspace = true
+subtle.workspace = true
+snow.workspace = true
+p256.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+rustls-webpki.workspace = true
+tokio-tungstenite.workspace = true

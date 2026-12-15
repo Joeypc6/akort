@@ -306,6 +306,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
                 after_cursor: after,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         };
     outbound
@@ -635,6 +636,7 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -733,6 +735,7 @@ async fn sync_events_filters_deltas_by_interest_target() {
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -754,6 +757,7 @@ async fn sync_events_filters_deltas_by_interest_target() {
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -938,6 +942,7 @@ fn open_interest(
     let frames = akort_daemon::stream::sync_events(
         daemon.clone(),
         owner(),
+        akort_daemon::mesh::ConnCtx::from_peer_transport(akort_daemon::PeerTransport::InProcess),
         tokio_stream::wrappers::ReceiverStream::new(rx),
     );
     tx.try_send(Ok(v1::ClientFrame {
@@ -953,6 +958,7 @@ fn open_interest(
             after_cursor,
             stream_epoch: Some(daemon.stream_epoch().into()),
             read_proof: None,
+            gateway_read_proof: None,
         })),
     }))
     .expect("subscribe");
@@ -1740,6 +1746,7 @@ fn open_mission_interest(
     let frames = akort_daemon::stream::sync_events(
         daemon.clone(),
         owner(),
+        akort_daemon::mesh::ConnCtx::from_peer_transport(akort_daemon::PeerTransport::InProcess),
         tokio_stream::wrappers::ReceiverStream::new(rx),
     );
     tx.try_send(Ok(v1::ClientFrame {
@@ -1752,6 +1759,7 @@ fn open_mission_interest(
             after_cursor,
             stream_epoch: Some(daemon.stream_epoch().into()),
             read_proof: None,
+            gateway_read_proof: None,
         })),
     }))
     .expect("subscribe");
@@ -2599,6 +2607,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
                     after_cursor: None,
                     stream_epoch: Some(daemon.stream_epoch().into()),
                     read_proof: None,
+                    gateway_read_proof: None,
                 })),
             })
             .await
@@ -3522,6 +3531,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -3845,6 +3855,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
                 after_cursor: Some(0),
                 stream_epoch: Some(reopened.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await

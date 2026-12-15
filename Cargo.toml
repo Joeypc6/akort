@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/akort-proto",
+    "crates/akort-mesh",
     "crates/akort-client",
     "crates/akort-daemon",
     "crates/akort-mobile-ffi",
@@ -18,6 +19,7 @@ publish = false
 
 [workspace.dependencies]
 akort-proto = { path = "crates/akort-proto" }
+akort-mesh = { path = "crates/akort-mesh" }
 akort-client = { path = "crates/akort-client" }
 akort-daemon = { path = "crates/akort-daemon" }
 akort-gpui = { path = "crates/akort-gpui" }
@@ -45,6 +47,7 @@ smallvec = "1.16"
 sha2 = "0.11"
 subtle = "2.6"
 hmac = "0.13"
+hkdf = "0.13"
 rand = "0.9"
 hex = "0.4"
 base64 = "0.22"
@@ -56,6 +59,17 @@ http-body-util = "0.1"
 tower = "0.5"
 bytes = "1"
 zeroize = { version = "1.9", features = ["derive"] }
+snow = { version = "0.10.3", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-blake2", "use-curve25519", "use-getrandom", "std"] }
+p256 = { version = "0.14.0", default-features = false, features = ["arithmetic", "std"] }
+ed25519-dalek = { version = "2", features = ["zeroize"] }
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
+chacha20poly1305 = "0.11.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+keyring = { version = "3.6.3", default-features = false, features = ["async-secret-service", "tokio", "crypto-rust"] }
 rustix = { version = "1.1", features = ["fs", "process", "time", "net", "param"] }
 
 uniffi = "0.33.0"

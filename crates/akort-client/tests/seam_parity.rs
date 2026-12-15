@@ -877,6 +877,7 @@ async fn queue_and_replay(b: Backend) -> QueueReplay {
                 after_cursor: None,
                 stream_epoch: None,
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await

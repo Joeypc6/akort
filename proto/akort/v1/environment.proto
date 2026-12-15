@@ -29,6 +29,12 @@ service EnvironmentService {
   rpc CancelWait(CancelWaitRequest) returns (Receipt);
   rpc ForceRelease(ForceReleaseRequest) returns (Receipt);
   rpc DeclareResource(DeclareResourceRequest) returns (Receipt);
+
+  rpc CreatePairingOffer(CreatePairingOfferRequest) returns (CreatePairingOfferResponse);
+  rpc PairStart(PairStartRequest) returns (PairStartResponse);
+  rpc PairFinish(PairFinishRequest) returns (PairFinishResponse);
+  rpc GetHostPins(GetHostPinsRequest) returns (GetHostPinsResponse);
+  rpc IssueReadChallenge(IssueReadChallengeRequest) returns (IssueReadChallengeResponse);
 }
 
 enum ConnectionRouteKind {
@@ -38,6 +44,11 @@ enum ConnectionRouteKind {
   CONNECTION_ROUTE_KIND_SSH = 3;
   CONNECTION_ROUTE_KIND_SELF_HOSTED_RELAY = 4;
   CONNECTION_ROUTE_KIND_DIRECT_PUBLIC = 5;
+}
+
+enum PairingJoinerKind {
+  PAIRING_JOINER_KIND_DEVICE = 0;
+  PAIRING_JOINER_KIND_DAEMON = 1;
 }
 
 enum HandoffState {
@@ -246,6 +257,7 @@ message DeliverPeerMessageRequest {
   string origin_id = 2;
   string message_id = 3;
   Ref payload_ref = 4;
+  PeerEnvelope envelope = 5;
 }
 
 message AcquireLeaseRequest {
@@ -277,4 +289,177 @@ message DeclareResourceRequest {
   CommandMeta meta = 1;
   string resource_key = 2;
   uint32 capacity = 3;
+}
+
+message PairingOffer {
+  string offer_id = 1;
+  string origin_env_id = 2;
+  bytes origin_ed25519_pub = 3;
+  bytes origin_x25519_pub = 4;
+  string tls_spki_sha256 = 5;
+  string audience = 6;
+  repeated string allowed_scopes = 7;
+  google.protobuf.Timestamp expires_at = 8;
+  bytes spake2_salt = 9;
+  bytes origin_sealing_x25519_pub = 10;
+  string locator = 11;
+}
+
+message CreatePairingOfferRequest {
+  CommandMeta meta = 1;
+  string audience = 2;
+  repeated string requested_scopes = 3;
+  optional PairingJoinerKind joiner_kind = 4;
+  optional uint32 ttl_secs = 5;
+}
+
+// secret, typed_code and qr_payload are shown once to the owner and never persisted.
+message CreatePairingOfferResponse {
+  PairingOffer offer = 1;
+  bytes secret = 2;
+  string typed_code = 3;
+  PairingQr qr = 4;
+  optional string rendezvous_handle = 5;
+}
+
+message PairingQr {
+  string offer_id = 1;
+  string origin_env_id = 2;
+  bytes origin_ed25519_pub = 3;
+  bytes origin_noise_x25519_pub = 4;
+  bytes origin_sealing_x25519_pub = 5;
+  bytes tls_spki_sha256 = 6;
+  optional string coordination_url = 7;
+  optional bytes origin_node_pub = 8;
+  bytes secret = 9;
+}
+
+message RendezvousOffer {
+  uint32 version = 1;
+  bytes origin_node_pub = 2;
+  string origin_env_id = 3;
+  string offer_id = 4;
+  uint64 expires_at_ms = 5;
+}
+
+message PairingContext {
+  string offer_id = 1;
+  string origin_env_id = 2;
+  bytes origin_ed25519_pub = 3;
+  bytes origin_noise_x25519_pub = 4;
+  bytes origin_sealing_x25519_pub = 5;
+  bytes origin_direct_spki = 6;
+  string audience = 7;
+  repeated string scopes = 8;
+  uint64 expires_at_ms = 9;
+  optional PairingJoinerKind joiner_kind = 10;
+}
+
+message PairStartRequest {
+  oneof offer {
+    string offer_id = 1;
+    string locator = 2;
+  }
+  bytes p_a = 3;
+}
+
+message PairStartResponse {
+  string attempt_id = 1;
+  bytes p_b = 2;
+  bytes c_b = 3;
+  PairingContext context = 4;
+}
+
+message PairFinishRequest {
+  string offer_id = 1;
+  string attempt_id = 2;
+  bytes c_a = 3;
+  bytes join_ciphertext = 4;
+}
+
+message PairFinishResponse {
+  bytes result_ciphertext = 1;
+}
+
+// AEAD plaintext of PairFinishRequest.join_ciphertext.
+message PairingJoin {
+  optional PairingJoinerKind joiner_kind = 1;
+  DeviceIdentity device = 2;
+  optional string daemon_env_id = 3;
+  bytes ed25519_pub = 4;
+  bytes noise_x25519_pub = 5;
+  bytes sealing_x25519_pub = 6;
+  string principal_id = 7;
+}
+
+// AEAD plaintext of PairFinishResponse.result_ciphertext.
+message PairingResult {
+  DeviceCert cert = 1;
+  optional string bearer = 2;
+  HostPins host_pins = 3;
+}
+
+message DeviceCert {
+  string device_id = 1;
+  string principal_id = 2;
+  string issuer_env_id = 3;
+  bytes ed25519_pub = 4;
+  bytes x25519_pub = 5;
+  repeated string scopes = 6;
+  uint64 issued_at_ms = 7;
+  bytes issuer_ed25519_sig = 8;
+}
+
+message SpkiRotationRecord {
+  string env_id = 1;
+  uint64 rotation_seq = 2;
+  bytes current_spki = 3;
+  uint64 current_not_after_ms = 4;
+  optional bytes next_spki = 5;
+  uint64 next_not_before_ms = 6;
+  uint64 issued_at_ms = 7;
+  bytes origin_ed25519_sig = 8;
+}
+
+message HostPins {
+  string env_id = 1;
+  bytes ed25519_pub = 2;
+  bytes noise_x25519_pub = 3;
+  bytes sealing_x25519_pub = 4;
+  bytes origin_direct_spki = 5;
+  SpkiRotationRecord spki_rotation = 6;
+  uint64 issued_at_ms = 7;
+  bytes origin_ed25519_sig = 8;
+}
+
+message GetHostPinsRequest {}
+
+message GetHostPinsResponse {
+  HostPins pins = 1;
+}
+
+message ReadChallenge {
+  bytes nonce = 1;
+  string device_id = 2;
+  string destination_env_id = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+message IssueReadChallengeRequest {
+  string device_id = 1;
+  string destination_env_id = 2;
+}
+
+message IssueReadChallengeResponse {
+  ReadChallenge challenge = 1;
+}
+
+// payload is the encoded PeerPayload and is the exact byte string the signature covers.
+message PeerEnvelope {
+  string origin_env_id = 1;
+  string destination_env_id = 2;
+  string message_id = 3;
+  google.protobuf.Timestamp sent_at = 4;
+  bytes payload = 5;
+  bytes origin_ed25519_sig = 6;
 }
