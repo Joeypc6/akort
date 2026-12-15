@@ -1146,3 +1146,165 @@ async fn mission_fenced_blockers_deny_a_caller_from_another_mission() {
         .expect_err("another mission's caller");
     assert_eq!(denied.code(), tonic::Code::PermissionDenied);
 }
+
+async fn bind_resource(daemon: &AkortDaemon, id: &str, resource: &str) {
+    let (id, resource) = (id.to_owned(), resource.to_owned());
+    host(daemon, move |tx| {
+        let mut node = tx.get::<v1::PlanNode>(&id).cloned().expect("node");
+        node.exclusive_resource = Some(resource);
+        tx.put(node);
+    })
+    .await;
+}
+
+async fn declare_rig(daemon: &AkortDaemon, key: &str) {
+    let declared = daemon
+        .submit(
+            &owner(),
+            v1::DeclareResourceRequest {
+                meta: meta(local(), 0),
+                resource_key: key.into(),
+                capacity: 1,
+            },
+        )
+        .await
+        .expect("declare resource");
+    assert_accepted(&declared);
+}
+
+async fn hold_lease(daemon: &AkortDaemon, key: &str, lease_phase: v1::LeasePhase, node_id: &str) {
+    let leased = daemon
+        .submit(
+            &owner(),
+            v1::AcquireLeaseRequest {
+                meta: meta(local(), 0),
+                resource_key: key.into(),
+                holder_id: "agent-gate".into(),
+                slots: 1,
+                phase: Some(lease_phase as i32),
+                plan_node_id: node_id.into(),
+            },
+        )
+        .await
+        .expect("acquire lease");
+    assert_eq!(phase(&leased), v1::ReceiptPhase::Completed, "{leased:?}");
+}
+
+fn assert_lease_required(receipt: &v1::Receipt, resource: &str) {
+    assert_rejected(receipt, IssueCode::GateBlocked);
+    assert_eq!(
+        blocker_kind(receipt).as_deref(),
+        Some("exclusive_resource_lease_required")
+    );
+    assert_eq!(
+        receipt
+            .issue
+            .as_ref()
+            .and_then(|i| i.blockers.as_ref())
+            .map(|b| b.id.as_str()),
+        Some(resource)
+    );
+}
+
+#[tokio::test]
+async fn mark_done_needs_a_gate_lease_on_an_exclusive_resource_node() {
+    let dir = TestDir::new("gates-lease-mark-done");
+    let daemon = open_seeded(&dir, clock());
+    declare_rig(&daemon, "rig-md").await;
+    add(&daemon, "bound", v1::PlanNodeKind::Build, None).await;
+    bind_resource(&daemon, "bound", "rig-md").await;
+
+    assert_lease_required(&mark_done(&daemon, "bound").await, "rig-md");
+    assert!(!daemon.read(|s| s.internal.nodes.get("bound").is_some_and(|n| n.done)));
+
+    hold_lease(&daemon, "rig-md", v1::LeasePhase::Build, "bound").await;
+    assert_lease_required(&mark_done(&daemon, "bound").await, "rig-md");
+
+    host(&daemon, |tx| {
+        let id = tx
+            .rows::<v1::Lease>()
+            .values()
+            .find(|l| l.plan_node_id == "bound")
+            .and_then(|l| l.r#ref.as_ref().map(|r| r.id.clone()))
+            .expect("build lease");
+        tx.remove::<v1::Lease>(&id).expect("drop build lease");
+    })
+    .await;
+    hold_lease(&daemon, "rig-md", v1::LeasePhase::Gate, "bound").await;
+    assert_accepted(&mark_done(&daemon, "bound").await);
+    assert!(daemon.read(|s| s.internal.nodes["bound"].done));
+}
+
+#[tokio::test]
+async fn a_gate_lease_leaves_the_normal_gate_in_force() {
+    let dir = TestDir::new("gates-lease-normal-gate");
+    let daemon = open_seeded(&dir, clock());
+    declare_rig(&daemon, "rig-ng").await;
+    add(&daemon, "leased", v1::PlanNodeKind::Build, None).await;
+    bind_resource(&daemon, "leased", "rig-ng").await;
+    hold_lease(&daemon, "rig-ng", v1::LeasePhase::Gate, "leased").await;
+    put_finding(
+        &daemon,
+        "f-leased",
+        "leased",
+        "leased",
+        v1::Finding {
+            severity: Some(v1::Severity::P1 as i32),
+            state: Some(v1::FindingState::Open as i32),
+            disposition: Some(v1::TriageDisposition::BoundLane as i32),
+            ..Default::default()
+        },
+    )
+    .await;
+    let done = mark_done(&daemon, "leased").await;
+    assert_rejected(&done, IssueCode::GateBlocked);
+    assert_eq!(blocker_kind(&done).as_deref(), Some("lane_blockers"));
+}
+
+#[tokio::test]
+async fn land_lane_needs_a_gate_lease_on_an_exclusive_resource_node() {
+    let dir = TestDir::new("gates-lease-land");
+    let daemon = open_seeded(&dir, clock());
+    declare_rig(&daemon, "rig-ll").await;
+    landable_pr_node(&daemon, "pr-bound", v1::MergeQueueState::Queued).await;
+    bind_resource(&daemon, "pr-bound", "rig-ll").await;
+
+    assert_lease_required(&land(&daemon, "pr-bound").await, "rig-ll");
+    hold_lease(&daemon, "rig-ll", v1::LeasePhase::Verify, "pr-bound").await;
+    assert_lease_required(&land(&daemon, "pr-bound").await, "rig-ll");
+}
+
+#[tokio::test]
+async fn land_lane_proceeds_with_a_gate_lease() {
+    let dir = TestDir::new("gates-lease-land-ok");
+    let daemon = open_seeded(&dir, clock());
+    declare_rig(&daemon, "rig-ok").await;
+    landable_pr_node(&daemon, "pr-ok", v1::MergeQueueState::Queued).await;
+    bind_resource(&daemon, "pr-ok", "rig-ok").await;
+    hold_lease(&daemon, "rig-ok", v1::LeasePhase::Gate, "pr-ok").await;
+    assert_accepted(&land(&daemon, "pr-ok").await);
+}
+
+#[tokio::test]
+async fn mark_done_on_a_merged_pr_node_needs_a_gate_lease() {
+    let dir = TestDir::new("gates-lease-pr-mark-done");
+    let daemon = open_seeded(&dir, clock());
+    declare_rig(&daemon, "rig-pm").await;
+    landable_pr_node(&daemon, "pr-merged", v1::MergeQueueState::Merged).await;
+    bind_resource(&daemon, "pr-merged", "rig-pm").await;
+    assert!(mark_done_reasons(&daemon, "pr-merged").is_empty());
+    assert_lease_required(&mark_done(&daemon, "pr-merged").await, "rig-pm");
+    hold_lease(&daemon, "rig-pm", v1::LeasePhase::Gate, "pr-merged").await;
+    assert_accepted(&mark_done(&daemon, "pr-merged").await);
+}
+
+#[tokio::test]
+async fn a_node_without_an_exclusive_resource_completes_without_a_lease() {
+    let dir = TestDir::new("gates-lease-unbound");
+    let daemon = open_seeded(&dir, clock());
+    declare_rig(&daemon, "rig-un").await;
+    add(&daemon, "unbound", v1::PlanNodeKind::Build, None).await;
+    assert_accepted(&mark_done(&daemon, "unbound").await);
+    landable_pr_node(&daemon, "pr-unbound", v1::MergeQueueState::Queued).await;
+    assert_accepted(&land(&daemon, "pr-unbound").await);
+}

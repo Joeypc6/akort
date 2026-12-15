@@ -911,7 +911,7 @@ pub fn lane_gate(
     }))
 }
 
-/// Shared MarkDone/LandLane rejection: untriaged first (an Err, so its guardrail is the only record), then Track B's stage nudge (an Ok receipt commits it whatever else blocks), then the full blocker set.
+/// Shared MarkDone/LandLane rejection: untriaged first (an Err, so its guardrail is the only record), then Track B's stage nudge (an Ok receipt commits it whatever else blocks), then the GATE lease, then the full blocker set.
 fn completion_rejection(
     tx: &mut Tx,
     node: &v1::PlanNode,
@@ -937,6 +937,8 @@ fn completion_rejection(
             Some(tx.make_ref(STAGE_CHECK_UNMET, &node.id, node.revision)),
         )));
     }
+    // After the untriaged guardrail and the nudge (which must still commit), before the blocker set: a node holding an exclusive resource cannot complete without its GATE lease, whatever else blocks or passes.
+    crate::process::require_phase_lease(tx.state(), tx.env, &node.id, v1::LeasePhase::Gate)?;
     if blockers.is_empty() {
         return Ok(None);
     }
