@@ -1,0 +1,249 @@
+/* Install: bold closing statement, one build-from-source block, honest status */
+
+.install {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding: var(--space-20) var(--space-5);
+  border-top: 1px solid var(--border-hairline);
+  background-color: var(--surface-page);
+}
+
+.install-glow {
+  position: absolute;
+  z-index: -1;
+  inset: 0 0 auto;
+  height: 640px;
+  background: radial-gradient(
+    ellipse 560px 320px at 50% 160px,
+    color-mix(in srgb, var(--amber) 16%, transparent),
+    transparent 70%
+  );
+  pointer-events: none;
+}
+
+.install-inner {
+  width: 100%;
+  max-width: 760px;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+
+.install-title {
+  font-size: clamp(3.5rem, 2rem + 6.4vw, 6rem);
+  line-height: 1;
+  font-weight: 600;
+  letter-spacing: var(--tracking-display);
+  color: var(--text-primary);
+  text-wrap: wrap;
+  max-width: calc(100vw - 2 * var(--space-5));
+}
+
+.pin-square {
+  display: inline-block;
+  width: 0.18em;
+  height: 0.18em;
+  margin-left: 0.06em;
+  border-radius: 0.03em;
+  background: var(--amber);
+}
+
+.install-block {
+  width: 100%;
+  margin-top: var(--space-12);
+  text-align: left;
+  overflow: hidden;
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow:
+    inset 0 1px 0 var(--highlight-lip),
+    var(--shadow-raised);
+}
+
+.install-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  min-height: 52px;
+  padding: var(--space-1) var(--space-3) var(--space-1) var(--space-5);
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.install-block-label {
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: var(--hit-target);
+  min-height: var(--hit-target);
+  padding: 0 var(--space-3);
+  background: var(--surface-overlay);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--dur-base) var(--ease-out),
+    border-color var(--dur-base) var(--ease-out),
+    color var(--dur-base) var(--ease-out);
+}
+
+.copy-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.copy-btn[data-state="copied"] {
+  border-color: transparent;
+  background: var(--status-success-soft);
+  color: var(--status-success);
+}
+
+.copy-btn[data-state="failed"] {
+  border-color: transparent;
+  background: var(--status-warn-soft);
+  color: var(--status-warn);
+}
+
+.copy-btn-label {
+  display: none;
+}
+
+.copy-btn[data-state="copied"] .copy-btn-label,
+.copy-btn[data-state="failed"] .copy-btn-label {
+  display: inline;
+}
+
+.install-commands {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.install-command {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5);
+  font-size: var(--text-caption);
+  line-height: 1.6;
+  color: var(--text-primary);
+}
+
+.install-command + .install-command,
+.install-command + .install-comment {
+  border-top: 1px solid var(--border-hairline);
+}
+
+.install-comment {
+  padding: var(--space-3) var(--space-5) 0;
+  font-size: var(--text-caption);
+  line-height: 1.6;
+  color: var(--text-faint);
+}
+
+.install-comment code {
+  font-family: inherit;
+}
+
+.install-comment + .install-command {
+  padding-top: var(--space-1);
+}
+
+.install-command code {
+  min-width: 0;
+  font-family: inherit;
+  overflow-wrap: anywhere;
+}
+
+.install-prompt {
+  flex: none;
+  color: var(--text-faint);
+  user-select: none;
+}
+
+.install-note {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-8);
+  font-size: var(--text-body);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.install-note-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--amber);
+}
+
+.install-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: var(--hit-target);
+  margin-top: var(--space-2);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-control);
+  font-size: var(--text-small);
+  font-weight: 600;
+  color: var(--text-primary);
+  transition: color var(--dur-base) var(--ease-out);
+}
+
+.install-link svg:last-child {
+  color: var(--text-faint);
+}
+
+.install-link:hover {
+  color: var(--amber-text);
+}
+
+@media (min-width: 640px) {
+  .install {
+    padding-block: var(--space-24) 140px;
+    padding-inline: var(--gutter);
+  }
+
+  .install-title {
+    max-width: none;
+    white-space: nowrap;
+  }
+
+  .install-command,
+  .install-comment {
+    font-size: var(--text-small);
+    line-height: 1.5;
+  }
+
+  .copy-btn-label {
+    display: inline;
+  }
+
+  .copy-btn {
+    padding: 0 var(--space-4);
+  }
+}

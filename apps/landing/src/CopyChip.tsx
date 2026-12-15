@@ -1,36 +1,52 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState, type RefObject } from "react";
 import { CheckIcon, CopyIcon } from "./components/Icons";
-import { COPY } from "./content/en";
-import { stripShellPrompt } from "./releases";
+
+const RESET_MS = 2000;
+
+export interface CopyChipLabels {
+  idle: string;
+  copied: string;
+  failed: string;
+  idleAriaLabel: string;
+  copiedAnnounce: string;
+  failedAnnounce: string;
+}
 
 export function CopyChip({
-  command,
-  label,
-  buttonLabel = COPY.hero.copy,
-  variant = "chip",
+  text,
+  labels,
+  selectRef,
+  className = "",
 }: {
-  command: string;
-  label: string;
-  buttonLabel?: string;
-  variant?: "chip" | "line";
+  text: string;
+  labels: CopyChipLabels;
+  selectRef?: RefObject<HTMLElement | null>;
+  className?: string;
 }) {
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
-  const codeRef = useRef<HTMLElement | null>(null);
-  const clean = stripShellPrompt(command);
+  const resetTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(resetTimer.current), []);
+
+  function settle(next: "copied" | "failed") {
+    setState(next);
+    window.clearTimeout(resetTimer.current);
+    resetTimer.current = window.setTimeout(() => setState("idle"), RESET_MS);
+  }
 
   async function handleCopy() {
     try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        await navigator.clipboard.writeText(clean);
-        setState("copied");
-        return;
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
+        throw new Error("Clipboard unavailable");
       }
-      throw new Error("Clipboard unavailable");
+      await navigator.clipboard.writeText(text);
+      settle("copied");
     } catch {
-      setState("failed");
-      if (codeRef.current) {
+      settle("failed");
+      const target = selectRef?.current;
+      if (target) {
         const range = document.createRange();
-        range.selectNodeContents(codeRef.current);
+        range.selectNodeContents(target);
         const selection = window.getSelection();
         selection?.removeAllRanges();
         selection?.addRange(range);
@@ -38,25 +54,23 @@ export function CopyChip({
     }
   }
 
+  const visible = state === "copied" ? labels.copied : state === "failed" ? labels.failed : labels.idle;
+
   return (
-    <div className={`cli-chip cli-chip-${variant} mono`} role="group" aria-label={label}>
-      <span className="cli-prompt" aria-hidden="true">
-        $
-      </span>
-      <code ref={codeRef}>{clean}</code>
-      <button type="button" className="cli-copy-btn mono" onClick={() => void handleCopy()}>
-        {state === "copied" ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-        <span>
-          {state === "copied"
-            ? COPY.hero.copied
-            : state === "failed"
-              ? COPY.hero.copyFailed
-              : buttonLabel}
-        </span>
+    <>
+      <button
+        type="button"
+        className={`copy-btn ${className}`.trim()}
+        data-state={state}
+        aria-label={state === "idle" ? labels.idleAriaLabel : undefined}
+        onClick={() => void handleCopy()}
+      >
+        {state === "copied" ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
+        <span className="copy-btn-label">{visible}</span>
       </button>
-      <span className="sr-only" role="status" aria-live="polite">
-        {state === "copied" ? "Command copied to clipboard." : ""}
+      <span className="sr-only" role="status" aria-live="polite" aria-atomic="true">
+        {state === "copied" ? labels.copiedAnnounce : state === "failed" ? labels.failedAnnounce : ""}
       </span>
-    </div>
+    </>
   );
 }

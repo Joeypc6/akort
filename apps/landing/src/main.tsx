@@ -1,7 +1,12 @@
 import { StrictMode } from "react";
 import { createRoot, hydrateRoot } from "react-dom/client";
 import "./tokens.css";
-import "./layout.css";
+import "./styles/primitives.css";
+import "./styles/shell.css";
+import "./styles/hero.css";
+import "./styles/economics.css";
+import "./styles/bento.css";
+import "./styles/install.css";
 import { App } from "./App";
 
 const rootElement = document.getElementById("root");

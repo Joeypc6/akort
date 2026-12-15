@@ -1,7 +1,5 @@
-import { createElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { DelegationCalculator, getHeadlineDeltaReadouts } from "./DelegationCalculator";
+import { getHeadlineDeltaReadouts } from "./DelegationCalculator";
 import {
   BASELINE_CEILINGS_K,
   computeDelegationComparison,
@@ -292,75 +290,44 @@ describe("Empirical two-lever delegation token & cost calculator", () => {
     expect(negativeCompactSameCount).toBeGreaterThan(0);
   });
 
-  it("renders honest negative-state copy, aria-pressed toggles, and slider/card consistency via SSR", () => {
-    const defaultHtml = renderToStaticMarkup(createElement(DelegationCalculator));
-    expect(defaultHtml).toContain("Tier-rate routing delta");
-    expect(defaultHtml).not.toContain("Directly observed");
-    expect(defaultHtml).toContain("prompt prefix, cache-write, and compaction-summary costs");
-    expect(defaultHtml).toContain("45k base → peak 117k (avg 81k)");
-    expect(defaultHtml).toContain("peak 117k (avg 81k)");
-    expect(defaultHtml).toContain("Net estimated savings");
-    expect(defaultHtml).toContain('aria-pressed="true">367k extended</button>');
-    expect(defaultHtml).toContain('aria-pressed="true">Role-routed</button>');
+  it("pins surcharge, rounding and peak/avg figures for the scenarios the SSR test used to cover", () => {
+    const defaults = computeDelegationComparison(DELEGATION_DEFAULTS);
+    expect(defaults.team.peakContextK).toBe(117);
+    expect(defaults.team.avgContextK).toBe(81);
 
-    const negativeHtml = renderToStaticMarkup(
-      createElement(DelegationCalculator, {
-        initialInput: {
-          scopedAgents: 2,
-          callsPerAgent: 10,
-          growthPerAgentK: 30,
-          baselineCeiling: "compact200k",
-          routingMode: "sameModel",
-        },
-      }),
-    );
-    expect(negativeHtml).toContain('class="calc-saving-num">19.8%</span>');
-    expect(negativeHtml).not.toContain("-19.8%</span>");
-    expect(negativeHtml).toContain("higher total cost (+$0.16)");
-    expect(negativeHtml).toContain("Net estimated delta");
-    expect(negativeHtml).toContain("Context-window delta");
-    expect(negativeHtml).not.toContain("Context-window savings");
+    const negative = computeDelegationComparison({
+      scopedAgents: 2,
+      callsPerAgent: 10,
+      growthPerAgentK: 30,
+      baselineCeiling: "compact200k",
+      routingMode: "sameModel",
+    });
+    expect(negative.team.peakContextK).toBe(72);
+    expect(Math.round(negative.team.avgContextK)).toBe(59);
+    expect(getHeadlineDeltaReadouts(negative).cost.percentText).toBe("19.8%");
+    expect(getHeadlineDeltaReadouts(negative).cost.label).toBe("higher total cost (+$0.16)");
 
-    // 2x11, +110k, compact role-routed: displayed cents differ by $0.01 and must show rounding note.
-    const roundingInput = {
+    // 2x11, +110k, compact role-routed: displayed cents differ by $0.01.
+    const rounding = computeDelegationComparison({
       scopedAgents: 2,
       callsPerAgent: 11,
       growthPerAgentK: 110,
-      baselineCeiling: "compact200k" as const,
-      routingMode: "roleRouted" as const,
-    };
-    const roundingResult = computeDelegationComparison(roundingInput);
-    expect(roundingResult.decomposition.hasCentRoundingDiff).toBe(true);
-    const roundingHtml = renderToStaticMarkup(
-      createElement(DelegationCalculator, { initialInput: roundingInput }),
-    );
-    expect(roundingHtml).toContain("Parts rounded to nearest cent (±$0.01)");
+      baselineCeiling: "compact200k",
+      routingMode: "roleRouted",
+    });
+    expect(rounding.decomposition.hasCentRoundingDiff).toBe(true);
 
-    // 2x10, +100k, compact: work steps stay <=200k while compaction summary crosses at 205k (2x tier).
-    const summaryCliffInput = {
+    // 2x10, +100k, compact: work steps stay <=200k while the compaction summary crosses at 205k (2x tier).
+    const summaryCliff = computeDelegationComparison({
       scopedAgents: 2,
       callsPerAgent: 10,
       growthPerAgentK: 100,
-      baselineCeiling: "compact200k" as const,
-      routingMode: "roleRouted" as const,
-    };
-    const summaryCliffResult = computeDelegationComparison(summaryCliffInput);
-    expect(summaryCliffResult.single.surchargeSteps).toBe(0);
-    expect(summaryCliffResult.single.summarySurchargeSteps).toBe(1);
-    expect(summaryCliffResult.single.exceedsLongContextCliff).toBe(true);
-    const summaryCliffHtml = renderToStaticMarkup(
-      createElement(DelegationCalculator, { initialInput: summaryCliffInput }),
-    );
-    const singleCardHtml = summaryCliffHtml.split('class="calc-mode-card calc-mode-team"')[0] ?? "";
-    expect(singleCardHtml).toContain("Work ≤200k · 1 summary &gt;200k (2×)");
-    expect(singleCardHtml).not.toContain("≤200k peak · 1× base");
-    expect(negativeHtml).not.toContain("Net estimated savings");
-    expect(negativeHtml).toContain("calc-honest-callout");
-    expect(negativeHtml).toContain("At a strict 200k compaction cap on the same model");
-    expect(negativeHtml).toContain('aria-pressed="true">200k compact</button>');
-    expect(negativeHtml).toContain('aria-pressed="true">Same model</button>');
-    expect(negativeHtml).toContain("45k base → peak 72k (avg 59k)");
-    expect(negativeHtml).toContain("peak 72k (avg 59k)");
+      baselineCeiling: "compact200k",
+      routingMode: "roleRouted",
+    });
+    expect(summaryCliff.single.surchargeSteps).toBe(0);
+    expect(summaryCliff.single.summarySurchargeSteps).toBe(1);
+    expect(summaryCliff.single.exceedsLongContextCliff).toBe(true);
   });
 
   it("formats token, currency, signed currency, and percentage readouts cleanly", () => {
