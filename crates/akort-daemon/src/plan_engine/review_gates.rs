@@ -628,7 +628,7 @@ pub fn compute_review_and_finding_blockers(
     }
     out.extend(stage_check_blockers(state, env, node));
     out.extend(contracts::required_outputs_blockers(state, env, node_id));
-    out.extend(scope::completion_gate(sql, env, node_id)?);
+    out.extend(scope::completion_gate(state, sql, env, node_id)?);
     Ok(out)
 }
 

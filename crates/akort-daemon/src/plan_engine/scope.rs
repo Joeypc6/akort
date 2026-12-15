@@ -27,6 +27,7 @@ pub fn check_scope_criteria(
 
 /// Gate-core input: `scope_criteria_open` blockers for a node bound to a ledger with OPEN criteria.
 pub fn completion_gate(
+    _state: &crate::state::DaemonState,
     _sql: &Connection,
     _env: &str,
     _node_id: &str,
