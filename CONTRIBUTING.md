@@ -1,0 +1,41 @@
+# Contributing to Akort
+
+Thank you for your interest in contributing to Akort!
+
+## Development Principles
+
+- **Fix root causes, not symptoms:** When a bug points to a broken invariant or duplicated boundary, fix the underlying model instead of bolting on point patches.
+- **Contracts first:** Wire changes belong in `proto/akort/v1/` so `akort-daemon`, `akort-client`, `akort-gpui`, and `akort-mobile-ffi` stay in lockstep.
+- **Append-only migrations:** Never edit or rewrite shipped SQLite migrations (`crates/akort-daemon/migrations/0001`–`0008`). Always append a new migration version with a verified FNV-64 checksum.
+- **Zero `unsafe` in workspace Rust:** `#![forbid(unsafe_code)]` is enforced at the workspace level.
+- **Keep PRs focused:** One problem or feature per pull request with regression tests that fail before the fix and pass after.
+
+## Required Checks Before Opening a PR
+
+### Core Rust workspace
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+### Standalone Coordination Server (`apps/coordination-server`)
+```bash
+cd apps/coordination-server
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+```
+
+### TypeScript apps (`apps/coordination-portal`, `apps/landing`)
+```bash
+npm run typecheck && npm test && npm run build
+```
+
+## Architecture & Design Docs
+
+Please read the relevant specification under `docs/architecture/` before changing daemon state machines, MCP tooling, containment, or E2EE mesh protocols.
+
+## License
+
+By contributing to Akort, you agree that your contributions will be licensed under the **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** (see [LICENSE](LICENSE)).

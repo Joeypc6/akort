@@ -2,6 +2,9 @@
 name = "coordination-server"
 version = "0.1.0"
 edition = "2024"
+license = "AGPL-3.0-only"
+repository = "https://github.com/akort-org/akort"
+homepage = "https://akort.dev"
 publish = false
 description = "Akort zero-knowledge coordination server: rendezvous, tunnel relay, push wakeups, revocation relay"
 
