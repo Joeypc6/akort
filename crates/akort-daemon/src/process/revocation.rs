@@ -1,9 +1,9 @@
-//! Process-effects worker: sole consumer of `lease_revocation` and `kill_process`, woken by `process_effects_notify`.
-//! It only observes rosters and best-effort SIGKILLs live identities through pidfds, written ahead; it never releases a
-//! lease or promotes waiters. A fence whose local identities are all proven gone parks in REVOKING, and the only release
-//! is the Owner's `ForceRelease{confirm_quiesced}` at the current fence over the parked observation of its latest attempt.
-//! Automatic release, group quiescence and same-tick/cross-boot PID-alias SIGKILL safety are deferred to cgroup v2 /
-//! launch-handle hook H7: without them no `/proc` observation rules out a fork race.
+//! Process-effects worker: sole consumer of `lease_revocation`, `kill_process` and `lease_scope`, woken by
+//! `process_effects_notify`. It makes lease scopes, removes a revoked lease's scope (`cgroup.kill` → unpopulated →
+//! `rmdir`), observes rosters and best-effort SIGKILLs live identities through pidfds, written ahead. A fence auto-releases
+//! only when its covered scope is proven removed (hook H7); any other fence whose local identities are all proven gone
+//! parks in REVOKING for the Owner's `ForceRelease{confirm_quiesced}` at the current fence: without a covering scope no
+//! `/proc` observation rules out a fork race.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,13 +15,14 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tonic::Status;
 
+use super::cgroup::{self, KIND_LEASE_SCOPE, Removal, ScopeFence, ScopeFs, Undelegated};
 use super::{
     Liveness, ProcessHost, ProcfsHost, SignalOutcome, drop_lease, fenced_lease, holder_processes,
     is_revoking, ownership_revision,
 };
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue};
-use crate::state::ref_id;
+use crate::state::{DaemonState, LeaseScopeState, ref_id};
 use crate::storage::Tx;
 
 pub const KIND_LEASE_REVOCATION: &str = "lease_revocation";
@@ -35,7 +36,10 @@ const RETRY_CAP: Duration = Duration::from_secs(30);
 pub const MAX_ROSTER: usize = 1024;
 
 pub fn is_process_effect_kind(kind: &str) -> bool {
-    matches!(kind, KIND_LEASE_REVOCATION | KIND_KILL_PROCESS)
+    matches!(
+        kind,
+        KIND_LEASE_REVOCATION | KIND_KILL_PROCESS | KIND_LEASE_SCOPE
+    )
 }
 
 /// One process a roster must prove gone; every field is part of its proof key.
@@ -172,6 +176,9 @@ pub struct Fence {
     /// command runs once.
     #[serde(default)]
     pub command_id: String,
+    /// The lease's scope as the bump tx withdrew it; `None` (legacy or unscoped) never auto-releases.
+    #[serde(default)]
+    pub scope: Option<ScopeFence>,
     pub roster: Roster,
 }
 
@@ -180,6 +187,7 @@ impl Fence {
         lease: &v1::Lease,
         lease_id: &str,
         processes: &[v1::OwnedProcess],
+        scope: Option<ScopeFence>,
     ) -> Self {
         let mut roster = Roster::default();
         let overflow = !roster.bind_registered(processes);
@@ -188,6 +196,7 @@ impl Fence {
             fence: lease.fence,
             holder_id: lease.holder_id.clone(),
             overflow,
+            scope,
             roster,
             ..Self::default()
         }
@@ -302,6 +311,7 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
         overflow: wire.overflow,
         degraded: wire.degraded,
         command_id: wire.command_id,
+        scope: wire.scope,
         roster: wire.roster,
     };
     let mut bound = true;
@@ -366,6 +376,7 @@ struct Wire {
     overflow: bool,
     degraded: bool,
     command_id: String,
+    scope: Option<ScopeFence>,
     roster: Roster,
     processes: Vec<LegacyBound>,
     holder_environment_id: String,
@@ -418,11 +429,21 @@ pub fn spawn_revocation_worker(daemon: Arc<AkortDaemon>) -> tokio::task::JoinHan
     spawn_process_effects_worker(daemon, Arc::new(ProcfsHost), Arc::new(PidfdKill))
 }
 
-/// `spawn_revocation_worker` over an injected process host and signaler.
+/// `spawn_revocation_worker` over an injected process host and signaler, without a delegated cgroup subtree.
 pub fn spawn_process_effects_worker(
     daemon: Arc<AkortDaemon>,
     host: Arc<dyn ProcessHost>,
     signaler: Arc<dyn ProcessSignaler>,
+) -> tokio::task::JoinHandle<()> {
+    spawn_scoped_effects_worker(daemon, host, signaler, Arc::new(Undelegated))
+}
+
+/// The process-effects worker over an injected host, signaler and delegated scope subtree.
+pub fn spawn_scoped_effects_worker(
+    daemon: Arc<AkortDaemon>,
+    host: Arc<dyn ProcessHost>,
+    signaler: Arc<dyn ProcessSignaler>,
+    scopes: Arc<dyn ScopeFs>,
 ) -> tokio::task::JoinHandle<()> {
     let mut shutdown = daemon.shutdown_tx.subscribe();
     tokio::spawn(async move {
@@ -438,9 +459,12 @@ pub fn spawn_process_effects_worker(
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let drained =
-                drain_process_effects(&daemon, host.as_ref(), signaler.as_ref(), include_retries)
-                    .await;
+            let effects = Effects {
+                host: host.as_ref(),
+                signaler: signaler.as_ref(),
+                scopes: &scopes,
+            };
+            let drained = drain_effects(&daemon, effects, include_retries).await;
             let retry = match drained {
                 Ok(report) => report.retries_pending > 0,
                 Err(status) => {
@@ -487,29 +511,54 @@ struct PendingEffect {
     payload: Vec<u8>,
 }
 
-/// One pass over pending process effects; `include_retries` also runs retry attempts.
+/// The host seams one drain pass acts through.
+#[derive(Clone, Copy)]
+pub struct Effects<'a> {
+    pub host: &'a dyn ProcessHost,
+    pub signaler: &'a dyn ProcessSignaler,
+    pub scopes: &'a Arc<dyn ScopeFs>,
+}
+
+/// One pass over pending process effects without a delegated subtree; `include_retries` also runs retry attempts.
 pub async fn drain_process_effects(
     daemon: &AkortDaemon,
     host: &dyn ProcessHost,
     signaler: &dyn ProcessSignaler,
     include_retries: bool,
 ) -> Result<DrainReport, Status> {
+    let effects = Effects {
+        host,
+        signaler,
+        scopes: &(Arc::new(Undelegated) as Arc<dyn ScopeFs>),
+    };
+    drain_effects(daemon, effects, include_retries).await
+}
+
+/// One pass over pending process effects; `include_retries` also runs retry attempts.
+pub async fn drain_effects(
+    daemon: &AkortDaemon,
+    effects: Effects<'_>,
+    include_retries: bool,
+) -> Result<DrainReport, Status> {
     let pending = daemon
         .query_ledger(|sql| {
             let mut stmt = sql.prepare(
                 "SELECT intent_key, kind, target_id, payload FROM outbox
-                 WHERE kind IN (?1, ?2) AND state IN ('pending', 'claimed')
+                 WHERE kind IN (?1, ?2, ?3) AND state IN ('pending', 'claimed')
                  ORDER BY created_cursor, intent_key",
             )?;
             let rows = stmt
-                .query_map(params![KIND_LEASE_REVOCATION, KIND_KILL_PROCESS], |row| {
-                    Ok(PendingEffect {
-                        key: row.get(0)?,
-                        kind: row.get(1)?,
-                        target_id: row.get(2)?,
-                        payload: row.get(3)?,
-                    })
-                })?
+                .query_map(
+                    params![KIND_LEASE_REVOCATION, KIND_KILL_PROCESS, KIND_LEASE_SCOPE],
+                    |row| {
+                        Ok(PendingEffect {
+                            key: row.get(0)?,
+                            kind: row.get(1)?,
+                            target_id: row.get(2)?,
+                            payload: row.get(3)?,
+                        })
+                    },
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -517,6 +566,11 @@ pub async fn drain_process_effects(
     let env = daemon.environment_id().to_owned();
     let mut report = DrainReport::default();
     for effect in pending {
+        if effect.kind == KIND_LEASE_SCOPE {
+            make_scope(daemon, effects.scopes, &effect.key, &effect.target_id).await?;
+            report.processed += 1;
+            continue;
+        }
         let target_kind = if effect.kind == KIND_KILL_PROCESS {
             "processes"
         } else {
@@ -540,13 +594,32 @@ pub async fn drain_process_effects(
             .await?;
             continue;
         };
-        let retry = run(daemon, host, signaler, effect.key, fence, &env).await?;
+        let retry = run(daemon, effects, effect.key, fence, &env).await?;
         report.processed += 1;
         if retry {
             report.retries_pending += 1;
         }
     }
     Ok(report)
+}
+
+/// The post-commit `mkdir` of a granted scope, made inside its settling tx (see `cgroup::make_in_tx`).
+async fn make_scope(
+    daemon: &AkortDaemon,
+    scopes: &Arc<dyn ScopeFs>,
+    key: &str,
+    lease_id: &str,
+) -> Result<(), Status> {
+    let Some(payload) = claim_effect(daemon, key, "leases", lease_id).await? else {
+        return Ok(());
+    };
+    let scope_id = String::from_utf8(payload).unwrap_or_default();
+    let (fs, key, lease) = (scopes.clone(), key.to_owned(), lease_id.to_owned());
+    host_tx(daemon, move |tx| {
+        let outcome = cgroup::make_in_tx(tx, fs.as_ref(), &lease, &scope_id);
+        settle_effect(tx, &key, "leases", &lease, outcome)
+    })
+    .await
 }
 
 /// Claims the intent and its `effect_ledger` row and returns its current payload; `None` if it was settled
@@ -670,8 +743,23 @@ async fn claim_effect(
 }
 
 fn still_revoking(tx: &Tx, fence: &Fence) -> bool {
-    tx.get::<v1::Lease>(&fence.lease_id)
+    revoking_at(tx.state(), fence)
+}
+
+fn revoking_at(state: &DaemonState, fence: &Fence) -> bool {
+    state
+        .get::<v1::Lease>(&fence.lease_id)
         .is_some_and(|lease| lease.fence == fence.fence && is_revoking(lease))
+}
+
+/// The recorded parent of the fence's still-present scope, while the lease is REVOKING at this fence.
+fn removable_scope(state: &DaemonState, fence: &Fence) -> Option<crate::state::ScopeParent> {
+    let pin = fence.scope.as_ref()?;
+    let scope = state.internal.lease_scopes.get(&fence.lease_id)?;
+    let live = scope.scope_id == pin.scope_id && scope.state == LeaseScopeState::Withdrawn;
+    (live && revoking_at(state, fence))
+        .then(|| scope.parent.clone())
+        .flatten()
 }
 
 /// Settles `key` as superseded when its lease fence moved on; `true` if it did.
@@ -688,12 +776,21 @@ fn superseded(tx: &mut Tx, key: &str, fence: &Fence) -> Result<bool, Rejection> 
 /// `true` when the intent is pending again for a retry.
 async fn run(
     daemon: &AkortDaemon,
-    host: &dyn ProcessHost,
-    signaler: &dyn ProcessSignaler,
+    effects: Effects<'_>,
     key: String,
     mut fence: Fence,
     env: &str,
 ) -> Result<bool, Status> {
+    let (host, signaler) = (effects.host, effects.signaler);
+    let mut removal = None;
+    if let Some(parent) = daemon.read(|state| removable_scope(state, &fence)) {
+        let scope_id = fence
+            .scope
+            .as_ref()
+            .map(|pin| pin.scope_id.clone())
+            .unwrap_or_default();
+        removal = Some(effects.scopes.remove(&parent, &scope_id).await);
+    }
     let mut revision = 0;
     if fence.is_lease() {
         let holder = fence.holder_id.clone();
@@ -756,13 +853,14 @@ async fn run(
     }
     let (env, outcome) = (env.to_owned(), outcomes.join(","));
     host_tx(daemon, move |tx| {
-        conclude(tx, &key, fence, revision, &env, &outcome)
+        conclude(tx, &key, fence, revision, &env, &outcome, removal)
     })
     .await
 }
 
-/// Records the attempt. A direct kill retires after this one attempt with `kill_outcome`; a lease fence retries
-/// while unproven and otherwise parks for the Owner, releasing nothing.
+/// Records the attempt. A direct kill retires after this one attempt with `kill_outcome`; a lease fence records a
+/// proven scope removal, retries while unproven, auto-releases when [`auto_releasable`], and otherwise parks for the
+/// Owner.
 fn conclude(
     tx: &mut Tx,
     key: &str,
@@ -770,6 +868,7 @@ fn conclude(
     observed_revision: u64,
     env: &str,
     kill_outcome: &str,
+    removal: Option<Removal>,
 ) -> Result<bool, Rejection> {
     if superseded(tx, key, &fence)? {
         return Ok(false);
@@ -779,6 +878,13 @@ fn conclude(
         let (target_kind, target_id) = fence.target();
         settle_effect(tx, key, target_kind, &target_id, kill_outcome)?;
         return Ok(false);
+    }
+    if removal == Some(Removal::Gone)
+        && let Some(pin) = &fence.scope
+        && let Some(scope) = tx.internal().lease_scopes.get_mut(&fence.lease_id)
+        && scope.scope_id == pin.scope_id
+    {
+        scope.state = LeaseScopeState::Removed;
     }
     // Registrations committed since this attempt's read join as Bound, so they force another attempt.
     fence.overflow |= !fence
@@ -792,8 +898,15 @@ fn conclude(
         }
         return requeue(tx, key, fence, false);
     }
-    if unproven(&fence, env) {
+    if unproven(&fence, env) || matches!(removal, Some(Removal::Failed(_))) {
         return requeue(tx, key, fence, true);
+    }
+    if auto_releasable(tx, &fence, observed_revision, env)? {
+        persist(tx, key, &fence)?;
+        settle_revocation(tx, &fence.lease_id, fence.fence)?;
+        retire_rows(tx, &fence.lease_id)?;
+        settle_effect(tx, key, "leases", &fence.lease_id, "auto_released")?;
+        return Ok(false);
     }
     fence.parked = Some(Observed {
         ownership_revision: observed_revision,
@@ -806,14 +919,68 @@ fn conclude(
     Ok(false)
 }
 
-/// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node; reached only from the
-/// Owner's confirm.
+/// Auto-release (H7): the scope was Delegated (made under a recorded parent), covered, and is proven Removed; the
+/// grant's coverage proof still holds (`cgroup::coverage_holds`); the payload pins it at the lease's current fence and
+/// ownership revision; every roster identity, current registrations included, is local, proven gone by this attempt
+/// and was admitted into the scope as that exact identity; and no row of the lease is unreadable.
+fn auto_releasable(
+    tx: &Tx,
+    fence: &Fence,
+    observed_revision: u64,
+    env: &str,
+) -> Result<bool, Rejection> {
+    let Some(pin) = &fence.scope else {
+        return Ok(false);
+    };
+    let Some(scope) = tx.internal_ref().lease_scopes.get(&fence.lease_id) else {
+        return Ok(false);
+    };
+    let scoped = scope.scope_id == pin.scope_id
+        && scope.parent.is_some()
+        && cgroup::coverage_holds(tx.state(), &fence.lease_id)
+        && scope.state == LeaseScopeState::Removed
+        && pin.ownership_revision == observed_revision
+        && still_revoking(tx, fence);
+    let proven = !fence.overflow
+        && !fence.degraded
+        && fence.roster.0.iter().all(|member| {
+            let id = &member.identity;
+            id.environment_id == env
+                && scope
+                    .members
+                    .contains(&cgroup::member_key(id.pid, &id.start_identity))
+                && member.phase == Phase::Exited(fence.attempt)
+                && member.observed.as_ref().is_some_and(|seen| {
+                    seen.fence == fence.fence && seen.ownership_revision == observed_revision
+                })
+        });
+    if !(scoped && proven) {
+        return Ok(false);
+    }
+    let (_, unreadable) = revocation_attempts(tx, &fence.lease_id, fence.fence)?;
+    Ok(!unreadable)
+}
+
+/// Retires every open revocation row of the lease once it is released.
+fn retire_rows(tx: &mut Tx, lease_id: &str) -> Result<(), Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done' WHERE kind = ?1 AND target_id = ?2 AND state != 'done'",
+            params![KIND_LEASE_REVOCATION, lease_id],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(())
+}
+
+/// Removes a REVOKING lease at `fence` and promotes waiters with their phase and plan node; reached from the Owner's
+/// confirm or a proven scope removal.
 pub fn settle_revocation(tx: &mut Tx, lease_id: &str, fence: u64) -> Result<(), Rejection> {
     let lease = fenced_lease(tx, lease_id, fence)?;
     if !is_revoking(&lease) {
         return Err(issue(IssueCode::GateBlocked));
     }
     drop_lease(tx, &lease);
+    cgroup::settle(tx, lease_id);
     Ok(())
 }
 
@@ -913,12 +1080,7 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, R
         return Err(issue(IssueCode::GateBlocked));
     }
     settle_revocation(tx, &lease_id, lease.fence)?;
-    tx.sql
-        .execute(
-            "UPDATE outbox SET state = 'done' WHERE kind = ?1 AND target_id = ?2 AND state != 'done'",
-            params![KIND_LEASE_REVOCATION, lease_id],
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
+    retire_rows(tx, &lease_id)?;
     let ledger_state = |key: &str| -> Result<Option<String>, Rejection> {
         tx.sql
             .query_row(
@@ -980,6 +1142,7 @@ pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, R
         lease,
         &lease_id,
         &holder_processes(tx.state(), &lease.holder_id),
+        latest(&readable).and_then(|latest| latest.fence.scope.clone()),
     );
     fence.attempt = latest(&readable).map_or(0, |latest| latest.fence.attempt);
     for attempt in &readable {

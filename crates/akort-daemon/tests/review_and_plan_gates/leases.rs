@@ -2314,3 +2314,703 @@ async fn a_claim_decodes_the_payload_it_claims_not_the_listed_copy() {
     assert_eq!(table.killed(), vec![927_000, 927_100]);
     shutdown(daemon);
 }
+
+mod scopes {
+    use std::collections::BTreeSet;
+    use std::os::fd::OwnedFd;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use akort_daemon::harness::pool::SessionKey;
+    use akort_daemon::harness::session_store::{self, HandleState, LaunchMarker, SessionHandle};
+    use akort_daemon::process::cgroup::{
+        self, Created, Removal, RemovalFuture, ScopeFs, Undelegated, member_key,
+    };
+    use akort_daemon::process::revocation::{Effects, drain_effects};
+    use akort_daemon::state::{LeaseScope, LeaseScopeState, ScopeParent};
+
+    use super::*;
+
+    /// An in-memory delegated subtree: `dirs` are the scopes present under the `leases` pinned as `parent`.
+    struct FakeCgroups {
+        parent: Mutex<ScopeParent>,
+        dirs: Mutex<BTreeSet<String>>,
+        made: Mutex<Vec<String>>,
+        killed: Mutex<Vec<String>>,
+        crash_after_rmdir: AtomicBool,
+        failing_removals: AtomicUsize,
+    }
+
+    impl FakeCgroups {
+        fn made(&self) -> Vec<String> {
+            self.made.lock().unwrap().clone()
+        }
+
+        fn killed(&self) -> Vec<String> {
+            self.killed.lock().unwrap().clone()
+        }
+
+        fn present(&self, scope_id: &str) -> bool {
+            self.dirs.lock().unwrap().contains(scope_id)
+        }
+    }
+
+    /// The fake, and the same fake as the worker's authority.
+    fn fake() -> (Arc<FakeCgroups>, Arc<dyn ScopeFs>) {
+        let fs = Arc::new(FakeCgroups {
+            parent: Mutex::new(ScopeParent { dev: 7, ino: 42 }),
+            dirs: Mutex::default(),
+            made: Mutex::default(),
+            killed: Mutex::default(),
+            crash_after_rmdir: AtomicBool::new(false),
+            failing_removals: AtomicUsize::new(0),
+        });
+        let authority: Arc<dyn ScopeFs> = fs.clone();
+        (fs, authority)
+    }
+
+    fn undelegated() -> Arc<dyn ScopeFs> {
+        Arc::new(Undelegated)
+    }
+
+    impl ScopeFs for FakeCgroups {
+        fn create(&self, scope_id: &str) -> Result<Created, String> {
+            self.made.lock().unwrap().push(scope_id.to_owned());
+            let preexisting = !self.dirs.lock().unwrap().insert(scope_id.to_owned());
+            Ok(Created {
+                parent: self.parent.lock().unwrap().clone(),
+                preexisting,
+            })
+        }
+
+        fn remove<'a>(&'a self, parent: &'a ScopeParent, scope_id: &'a str) -> RemovalFuture<'a> {
+            Box::pin(async move {
+                if *parent != *self.parent.lock().unwrap() {
+                    return Removal::ForeignParent;
+                }
+                if self.failing_removals.load(Ordering::SeqCst) > 0 {
+                    self.failing_removals.fetch_sub(1, Ordering::SeqCst);
+                    return Removal::Failed("EBUSY past the deadline".into());
+                }
+                if self.dirs.lock().unwrap().remove(scope_id) {
+                    self.killed.lock().unwrap().push(scope_id.to_owned());
+                }
+                assert!(
+                    !self.crash_after_rmdir.swap(false, Ordering::SeqCst),
+                    "akortd crashed after rmdir, before the commit"
+                );
+                Removal::Gone
+            })
+        }
+
+        fn open_procs(&self, _parent: &ScopeParent, _scope_id: &str) -> std::io::Result<OwnedFd> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    async fn drain_scoped(
+        daemon: &AkortDaemon,
+        fs: &Arc<dyn ScopeFs>,
+        table: &Table,
+    ) -> DrainReport {
+        let effects = Effects {
+            host: table,
+            signaler: table,
+            scopes: fs,
+        };
+        drain_effects(daemon, effects, true)
+            .await
+            .expect("drain process effects")
+    }
+
+    fn scope(daemon: &AkortDaemon, lease_id: &str) -> LeaseScope {
+        daemon
+            .read(|s| s.internal.lease_scopes.get(lease_id).cloned())
+            .expect("lease scope")
+    }
+
+    fn effect_outcome(daemon: &AkortDaemon, key: &str) -> Option<String> {
+        ledger(daemon, key).and_then(|row| row.1)
+    }
+
+    async fn queue_next(daemon: &AkortDaemon) {
+        let queued = acquire(
+            daemon,
+            RIG,
+            "agent-rev-next",
+            Some(v1::LeasePhase::Verify),
+            ids::NODE_MOBILE_BUNDLE,
+        )
+        .await;
+        assert_eq!(phase(&queued), v1::ReceiptPhase::Accepted, "{queued:?}");
+    }
+
+    async fn forced(daemon: &AkortDaemon, lease_id: &str, fence: u64) -> u64 {
+        let forced = force(daemon, lease_id, fence, false).await;
+        assert_eq!(phase(&forced), v1::ReceiptPhase::Accepted, "{forced:?}");
+        assert_eq!(scope(daemon, lease_id).state, LeaseScopeState::Withdrawn);
+        forced.revision
+    }
+
+    /// `holder` holds `rig`, its scope is made by `fs`, a VERIFY waiter queues, then the lease is forced REVOKING.
+    async fn scoped_rig(
+        daemon: &AkortDaemon,
+        holder: &str,
+        fs: &Arc<dyn ScopeFs>,
+    ) -> (String, u64) {
+        assert_accepted(&declare(daemon, RIG, 1).await);
+        let (lease_id, fence) = lease_ref(&acquire(daemon, RIG, holder, None, "").await);
+        drain_scoped(daemon, fs, &Table::default()).await;
+        queue_next(daemon).await;
+        let fence = forced(daemon, &lease_id, fence).await;
+        (lease_id, fence)
+    }
+
+    /// The revocation parked for the Owner: lease REVOKING, intent done, ledger row still claimed; the Owner's
+    /// confirm then releases it as before.
+    async fn assert_owner_confirm(daemon: &AkortDaemon, lease_id: &str, fence: u64, why: &str) {
+        let key = format!("lease_revocation:{lease_id}:{fence}");
+        assert!(revoking(&lease(daemon, lease_id).expect(why)), "{why}");
+        assert_eq!(outbox_state(daemon, &key).as_deref(), Some("done"), "{why}");
+        assert_eq!(
+            ledger(daemon, &key),
+            Some(("claimed".into(), None)),
+            "{why}"
+        );
+        assert_accepted(&force(daemon, lease_id, fence, true).await);
+        assert!(lease(daemon, lease_id).is_none(), "{why}");
+    }
+
+    fn assert_auto_released(daemon: &AkortDaemon, lease_id: &str, fence: u64) {
+        let key = format!("lease_revocation:{lease_id}:{fence}");
+        assert!(
+            lease(daemon, lease_id).is_none(),
+            "released without the Owner"
+        );
+        assert_promoted(daemon);
+        assert_eq!(
+            ledger(daemon, &key),
+            Some(("settled".into(), Some("auto_released".into())))
+        );
+        let scope = scope(daemon, lease_id);
+        assert_eq!(scope.state, LeaseScopeState::Removed);
+        assert!(scope.reservations.is_empty() && scope.members.is_empty());
+    }
+
+    async fn put_session(
+        daemon: &AkortDaemon,
+        agent: &str,
+        state: HandleState,
+        marker: LaunchMarker,
+    ) {
+        let handle = SessionHandle {
+            key: SessionKey {
+                agent_id: agent.into(),
+                harness_key: "codex".into(),
+                provider_key: "openai".into(),
+                account_key: "acct".into(),
+            },
+            external_session_id: Some("ext".into()),
+            state,
+            process_gen: 1,
+            session_gen: 1,
+            resume_attempt_id: None,
+            launch_marker: marker,
+            control_channel_uri: None,
+            process_group_token: None,
+            session_bind_token: None,
+            last_delivered_ordinal: 0,
+            last_activity_ms: 0,
+            checkpoint_ref: None,
+        };
+        daemon
+            .host(move |tx| {
+                session_store::put_handle(tx, &handle).map_err(|_| akort_daemon::error::invalid())
+            })
+            .await
+            .expect("host tx")
+            .expect("put session");
+    }
+
+    async fn reserve(daemon: &AkortDaemon, agent: &str, attempt: &str, joinable: bool) -> bool {
+        let (agent, attempt) = (agent.to_owned(), attempt.to_owned());
+        daemon
+            .host(move |tx| Ok(cgroup::reserve(tx, &agent, &attempt, joinable)))
+            .await
+            .expect("host tx")
+            .expect("reserve")
+            .is_some()
+    }
+
+    /// Registers `process` and moves `attempt`'s reservation to its exact identity in one tx, as a launch commit does.
+    async fn admit(daemon: &AkortDaemon, attempt: &str, process: v1::OwnedProcess) {
+        let attempt = attempt.to_owned();
+        daemon
+            .host(move |tx| {
+                cgroup::admit(tx, &attempt, &process);
+                tx.put(process);
+                Ok(())
+            })
+            .await
+            .expect("host tx")
+            .expect("admit");
+    }
+
+    #[tokio::test]
+    async fn revoke_real_holder_at_original_fence_auto_releases() {
+        use akort_daemon::process::ProcfsHost;
+        use akort_daemon::process::revocation::PidfdKill;
+        use std::io::BufRead;
+
+        let Some(root) = cgroup::self_delegated_root() else {
+            eprintln!("no writable delegated cgroup v2 subtree; skipped");
+            return;
+        };
+        let scratch = root.join(format!("akort-lg-{}", std::process::id()));
+        std::fs::create_dir(&scratch).expect("delegated scratch root");
+        let fs: Arc<dyn ScopeFs> = Arc::new(cgroup::CgroupFs::new(&scratch));
+        let dir = TestDir::new("lease-scope-real");
+        let daemon = open_seeded(&dir, clock());
+        let holder = "agent-real";
+
+        assert_accepted(&declare(&daemon, RIG, 1).await);
+        let (lease_id, fence) = lease_ref(&acquire(&daemon, RIG, holder, None, "").await);
+        assert!(
+            scope(&daemon, &lease_id).covered,
+            "zero live processes at grant"
+        );
+        drain_scoped(&daemon, &fs, &Table::default()).await;
+        let made = scope(&daemon, &lease_id);
+        let parent = made.parent.clone().expect("mkdir recorded");
+        let scope_dir = scratch.join("leases").join(&made.scope_id);
+        assert!(scope_dir.is_dir());
+        assert!(
+            fs.open_procs(&parent, &made.scope_id).is_ok(),
+            "the authority opens it"
+        );
+
+        assert!(reserve(&daemon, holder, "attempt-1", true).await);
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "echo 0 > \"$1/cgroup.procs\" || exit 1; sleep 300 & echo joined; exec sleep 300",
+                "sh",
+            ])
+            .arg(&scope_dir)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn holder");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("joined");
+        assert_eq!(line.trim(), "joined");
+        let pid = child.id();
+        let reaper = std::thread::spawn(move || child.wait());
+        let mut process = owned("proc-real", holder, pid, 0, ids::ENV_LOCAL);
+        process.start_identity = ProcfsHost::start_identity(pid).expect("identity");
+        let key = member_key(pid, &process.start_identity);
+        admit(&daemon, "attempt-1", process).await;
+        let admitted = scope(&daemon, &lease_id);
+        assert!(admitted.members.contains(&key) && admitted.reservations.is_empty());
+
+        queue_next(&daemon).await;
+        let fence = forced(&daemon, &lease_id, fence).await;
+        let effects = Effects {
+            host: &ProcfsHost,
+            signaler: &PidfdKill,
+            scopes: &fs,
+        };
+        drain_effects(&daemon, effects, true).await.expect("drain");
+        assert!(
+            reaper.join().expect("reaper").is_ok(),
+            "cgroup.kill ended the tree"
+        );
+        assert!(!scope_dir.exists(), "rmdir after populated 0");
+        if lease(&daemon, &lease_id).is_some() {
+            // The attempt raced the reap (a zombie is still the identity); the next one proves it gone.
+            drain_effects(&daemon, effects, true).await.expect("drain");
+        }
+        assert_auto_released(&daemon, &lease_id, fence);
+        shutdown(daemon);
+        let _ = std::fs::remove_dir(scratch.join("leases"));
+        let _ = std::fs::remove_dir(&scratch);
+    }
+
+    #[tokio::test]
+    async fn crash_after_rmdir_before_commit_boot_releases() {
+        let dir = TestDir::new("lease-scope-crash");
+        let (fs, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-crash", &authority).await;
+        let scope_id = scope(&daemon, &lease_id).scope_id;
+        assert!(fs.present(&scope_id));
+
+        fs.crash_after_rmdir.store(true, Ordering::SeqCst);
+        let crashed = {
+            let (daemon, authority) = (daemon.clone(), authority.clone());
+            tokio::spawn(async move { drain_scoped(&daemon, &authority, &Table::default()).await })
+                .await
+        };
+        assert!(crashed.expect_err("crashed").is_panic());
+        assert!(!fs.present(&scope_id), "rmdir happened");
+        assert_eq!(
+            scope(&daemon, &lease_id).state,
+            LeaseScopeState::Withdrawn,
+            "never committed"
+        );
+        shutdown(daemon);
+
+        let daemon = open_seeded(&dir, clock());
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_eq!(
+            fs.killed().len(),
+            1,
+            "ENOENT proved it; nothing to kill again"
+        );
+        assert_auto_released(&daemon, &lease_id, fence);
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn a_failed_removal_retries_until_gone() {
+        let dir = TestDir::new("lease-scope-retry");
+        let (fs, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-retry", &authority).await;
+        let scope_id = scope(&daemon, &lease_id).scope_id;
+        fs.failing_removals.store(1, Ordering::SeqCst);
+
+        let report = drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_eq!(
+            report.retries_pending, 1,
+            "a failed removal is requeued, not parked"
+        );
+        assert!(revoking(&lease(&daemon, &lease_id).expect("still fenced")));
+        assert_eq!(scope(&daemon, &lease_id).state, LeaseScopeState::Withdrawn);
+        assert!(fs.present(&scope_id));
+
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert!(!fs.present(&scope_id));
+        assert_auto_released(&daemon, &lease_id, fence);
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn reopen_after_scope_removed_never_recreates() {
+        let dir = TestDir::new("lease-scope-reopen");
+        let (fs, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-reopen", &authority).await;
+        let scope_id = scope(&daemon, &lease_id).scope_id;
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_auto_released(&daemon, &lease_id, fence);
+        shutdown(daemon);
+
+        let daemon = open_seeded(&dir, clock());
+        let create_key = format!("lease_scope:{scope_id}");
+        rusqlite::Connection::open(daemon.database_path())
+            .expect("ledger")
+            .execute(
+                "UPDATE outbox SET state = 'pending' WHERE intent_key = ?1",
+                [&create_key],
+            )
+            .expect("replay the mkdir intent");
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        let made_again = fs.made().iter().filter(|id| **id == scope_id).count();
+        assert_eq!(made_again, 1, "a removed scope is never made again");
+        assert!(!fs.present(&scope_id));
+        assert_eq!(scope(&daemon, &lease_id).state, LeaseScopeState::Removed);
+
+        assert_accepted(&declare(&daemon, "other", 1).await);
+        let (next, _) = lease_ref(&acquire(&daemon, "other", "agent-reopen", None, "").await);
+        let fresh = scope(&daemon, &next).scope_id;
+        assert_ne!(fresh, scope_id);
+        assert!(
+            !fresh.ends_with(scope_id.rsplit_once('-').unwrap().1),
+            "seq is never reused"
+        );
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn no_mkdir_after_withdrawal() {
+        let dir = TestDir::new("lease-scope-withdrawn-first");
+        let (fs, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        assert_accepted(&declare(&daemon, RIG, 1).await);
+        let (lease_id, fence) = lease_ref(&acquire(&daemon, RIG, "agent-early", None, "").await);
+        let scope_id = scope(&daemon, &lease_id).scope_id;
+        queue_next(&daemon).await;
+        let fence = forced(&daemon, &lease_id, fence).await;
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert!(fs.made().is_empty(), "withdrawn before the mkdir ran");
+        assert_eq!(
+            effect_outcome(&daemon, &format!("lease_scope:{scope_id}")).as_deref(),
+            Some("skipped")
+        );
+        assert_owner_confirm(&daemon, &lease_id, fence, "never made").await;
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn preexisting_warm_tree_owner_confirm() {
+        let dir = TestDir::new("lease-scope-warm");
+        let (_, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        put_session(
+            &daemon,
+            "agent-warm",
+            HandleState::Warm,
+            LaunchMarker::Running,
+        )
+        .await;
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-warm", &authority).await;
+        assert!(
+            !scope(&daemon, &lease_id).covered,
+            "a warm tree predates the scope"
+        );
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_eq!(scope(&daemon, &lease_id).state, LeaseScopeState::Removed);
+        assert_owner_confirm(&daemon, &lease_id, fence, "warm tree").await;
+        shutdown(daemon);
+
+        let dir = TestDir::new("lease-scope-preexisting-dir");
+        let (fs, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        // The directory the next grant names already exists: an unowned tree.
+        let seq = daemon.read(|s| s.internal.sequence);
+        let taken = format!("lease-{:06}-{:06}", seq + 1, seq + 2);
+        fs.dirs.lock().unwrap().insert(taken.clone());
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-dir", &authority).await;
+        let collided = scope(&daemon, &lease_id);
+        assert_eq!(collided.scope_id, taken);
+        assert!(
+            !collided.covered && collided.parent.is_none(),
+            "never parented"
+        );
+        assert_eq!(
+            effect_outcome(&daemon, &format!("lease_scope:{taken}")).as_deref(),
+            Some("collided")
+        );
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert!(
+            fs.killed().is_empty() && fs.present(&taken),
+            "never cgroup.kill an unowned tree"
+        );
+        assert_owner_confirm(&daemon, &lease_id, fence, "pre-existing directory").await;
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn multi_lease_owner_confirm() {
+        let dir = TestDir::new("lease-scope-multi");
+        let (_, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        assert_accepted(&declare(&daemon, "other", 1).await);
+        let (first, _) = lease_ref(&acquire(&daemon, "other", "agent-multi", None, "").await);
+        assert!(scope(&daemon, &first).covered);
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-multi", &authority).await;
+        assert!(
+            !scope(&daemon, &first).covered,
+            "a second scoped lease uncovers both"
+        );
+        assert!(!scope(&daemon, &lease_id).covered);
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_owner_confirm(&daemon, &lease_id, fence, "second scoped lease").await;
+        shutdown(daemon);
+    }
+
+    /// The grant proved the old owner cold; the new owner's warm session never was inside the scope.
+    #[tokio::test]
+    async fn coverage_is_void_after_lane_reassignment() {
+        let dir = TestDir::new("lease-scope-reassigned");
+        let (_, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        add_lane(&daemon, "lane-cov", "agent-cov-old").await;
+        put_session(
+            &daemon,
+            "agent-cov-new",
+            HandleState::Warm,
+            LaunchMarker::Running,
+        )
+        .await;
+        assert_accepted(&declare(&daemon, RIG, 1).await);
+        let (lease_id, fence) = lease_ref(&acquire(&daemon, RIG, "lane-cov", None, "").await);
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert!(scope(&daemon, &lease_id).covered);
+
+        set_owner(&daemon, "lane-cov", "agent-cov-new").await;
+        assert!(
+            !reserve(&daemon, "agent-cov-new", "attempt-new", true).await,
+            "no join on a void proof"
+        );
+        queue_next(&daemon).await;
+        let fence = forced(&daemon, &lease_id, fence).await;
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_eq!(scope(&daemon, &lease_id).state, LeaseScopeState::Removed);
+        assert_owner_confirm(&daemon, &lease_id, fence, "reassigned lane").await;
+        shutdown(daemon);
+    }
+
+    /// A reassignment makes an agent's covered scope overlap a lane scope the grant never saw.
+    #[tokio::test]
+    async fn a_reassignment_that_overlaps_scopes_voids_coverage() {
+        let dir = TestDir::new("lease-scope-overlap");
+        let (_, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        add_lane(&daemon, "lane-ov", "agent-ov-y").await;
+        assert_accepted(&declare(&daemon, "other", 1).await);
+        let (lane_lease, _) = lease_ref(&acquire(&daemon, "other", "lane-ov", None, "").await);
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-ov-x", &authority).await;
+        assert!(scope(&daemon, &lane_lease).covered && scope(&daemon, &lease_id).covered);
+
+        set_owner(&daemon, "lane-ov", "agent-ov-x").await;
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_eq!(scope(&daemon, &lease_id).state, LeaseScopeState::Removed);
+        assert_owner_confirm(&daemon, &lease_id, fence, "overlapping scopes").await;
+        shutdown(daemon);
+    }
+
+    /// A ref reused by a relaunch is not the identity that joined; its tree may live outside the scope.
+    #[tokio::test]
+    async fn membership_binds_the_exact_identity_not_the_ref() {
+        let dir = TestDir::new("lease-scope-identity");
+        let (_, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        let holder = "agent-ident";
+        assert_accepted(&declare(&daemon, RIG, 1).await);
+        let (lease_id, fence) = lease_ref(&acquire(&daemon, RIG, holder, None, "").await);
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert!(reserve(&daemon, holder, "attempt-1", true).await);
+        let table = Table::default();
+        table.spawn(900_801, 81);
+        admit(
+            &daemon,
+            "attempt-1",
+            owned("proc-ident", holder, 900_801, 81, ids::ENV_LOCAL),
+        )
+        .await;
+        table.procs.lock().unwrap().remove(&900_801);
+        table.spawn(900_802, 82);
+        relaunch_under_ref(&daemon, "proc-ident", holder, 900_802, 82).await;
+
+        queue_next(&daemon).await;
+        let fence = forced(&daemon, &lease_id, fence).await;
+        drain_scoped(&daemon, &authority, &table).await;
+        assert_eq!(table.killed(), vec![900_802]);
+        drain_scoped(&daemon, &authority, &table).await;
+        assert_eq!(scope(&daemon, &lease_id).state, LeaseScopeState::Removed);
+        assert_owner_confirm(&daemon, &lease_id, fence, "relaunched identity").await;
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn shared_host_owner_confirm() {
+        let dir = TestDir::new("lease-scope-shared");
+        let (_, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        assert_accepted(&declare(&daemon, RIG, 1).await);
+        let (lease_id, fence) = lease_ref(&acquire(&daemon, RIG, "agent-shared", None, "").await);
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert!(scope(&daemon, &lease_id).covered);
+        assert!(
+            !reserve(&daemon, "agent-shared", "attempt-shared", false).await,
+            "a shared host cannot join"
+        );
+        let shared = scope(&daemon, &lease_id);
+        assert!(!shared.covered && shared.reservations.is_empty());
+        queue_next(&daemon).await;
+        let fence = forced(&daemon, &lease_id, fence).await;
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_owner_confirm(&daemon, &lease_id, fence, "shared host").await;
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn undelegated_owner_confirm() {
+        let dir = TestDir::new("lease-scope-undelegated");
+        let daemon = open_seeded(&dir, clock());
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-undelegated", &undelegated()).await;
+        let unmade = scope(&daemon, &lease_id);
+        assert!(unmade.covered && unmade.parent.is_none());
+        assert_eq!(
+            effect_outcome(&daemon, &format!("lease_scope:{}", unmade.scope_id)).as_deref(),
+            Some("unmade")
+        );
+        drain_scoped(&daemon, &undelegated(), &Table::default()).await;
+        assert_eq!(scope(&daemon, &lease_id).state, LeaseScopeState::Withdrawn);
+        assert_owner_confirm(&daemon, &lease_id, fence, "undelegated").await;
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn authorized_unspawned_launch_blocks_coverage() {
+        let dir = TestDir::new("lease-scope-unspawned");
+        let daemon = open_seeded(&dir, clock());
+        assert_accepted(&declare(&daemon, "pool", 8).await);
+        let cases = [
+            (
+                "agent-cold",
+                HandleState::Hibernated,
+                LaunchMarker::Idle,
+                true,
+            ),
+            (
+                "agent-pre-spawn",
+                HandleState::Resuming,
+                LaunchMarker::PreSpawn,
+                false,
+            ),
+            (
+                "agent-spawning",
+                HandleState::Resuming,
+                LaunchMarker::Spawning,
+                false,
+            ),
+            (
+                "agent-resuming",
+                HandleState::Resuming,
+                LaunchMarker::Idle,
+                false,
+            ),
+            (
+                "agent-recovery",
+                HandleState::RecoveryHold,
+                LaunchMarker::Idle,
+                false,
+            ),
+            (
+                "agent-pre-closed",
+                HandleState::Closed,
+                LaunchMarker::PreSpawn,
+                false,
+            ),
+        ];
+        for (agent, state, marker, covered) in cases {
+            put_session(&daemon, agent, state, marker).await;
+            let (lease_id, _) = lease_ref(&acquire(&daemon, "pool", agent, None, "").await);
+            assert_eq!(scope(&daemon, &lease_id).covered, covered, "{agent}");
+        }
+        shutdown(daemon);
+    }
+
+    #[tokio::test]
+    async fn enoent_under_foreign_parent_owner_confirm() {
+        let dir = TestDir::new("lease-scope-foreign");
+        let (fs, authority) = fake();
+        let daemon = open_seeded(&dir, clock());
+        let (lease_id, fence) = scoped_rig(&daemon, "agent-foreign", &authority).await;
+        let scope_id = scope(&daemon, &lease_id).scope_id;
+        // `leases` under the current root is another directory, with no such scope.
+        fs.dirs.lock().unwrap().remove(&scope_id);
+        fs.parent.lock().unwrap().ino = 43;
+        drain_scoped(&daemon, &authority, &Table::default()).await;
+        assert_eq!(
+            scope(&daemon, &lease_id).state,
+            LeaseScopeState::Withdrawn,
+            "ENOENT under a foreign parent proves nothing"
+        );
+        assert_owner_confirm(&daemon, &lease_id, fence, "foreign parent").await;
+        shutdown(daemon);
+    }
+}

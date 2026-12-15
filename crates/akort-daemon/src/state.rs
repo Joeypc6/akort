@@ -503,6 +503,14 @@ pub enum LeaseScopeState {
     Removed,
 }
 
+/// The `leases` directory under the delegated root, pinned by its `(st_dev, st_ino)` at `mkdir`; always reopened
+/// beneath the current root, never by a stored path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeParent {
+    pub dev: u64,
+    pub ino: u64,
+}
+
 /// One lease's cgroup scope `<delegated>/leases/<lease_id>-<seq>`; `seq` is never reused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseScope {
@@ -512,10 +520,17 @@ pub struct LeaseScope {
     pub created: bool,
     /// Every process of the holder and its lanes was inside the scope from the grant on.
     pub covered: bool,
+    /// The holder's ownership revision the grant's coverage proof was taken at; any other revision voids it.
+    #[serde(default)]
+    pub granted_revision: u64,
+    /// The `leases` directory the scope was made in; `None` (never made, or a name collision) is never joined,
+    /// killed or ENOENT proof.
+    #[serde(default)]
+    pub parent: Option<ScopeParent>,
     /// `resume_attempt_id`s authorized to join, not yet recorded as processes.
     #[serde(default)]
     pub reservations: BTreeSet<String>,
-    /// Recorded process identities that joined the scope.
+    /// Exact admitted identities `<pid>:<start_identity>` (see `cgroup::member_key`); a ref alone is reusable.
     #[serde(default)]
     pub members: BTreeSet<String>,
 }
