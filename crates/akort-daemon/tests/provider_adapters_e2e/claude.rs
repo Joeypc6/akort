@@ -375,6 +375,7 @@ impl Rig {
                 (ENV_AGENT_TOKEN.to_owned(), "agent-token-secret".to_owned()),
             ]
             .into(),
+            scope_join: None,
         };
         Self {
             _root: root,

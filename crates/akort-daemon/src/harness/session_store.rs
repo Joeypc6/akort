@@ -1555,11 +1555,22 @@ pub fn abandon_retire(
     Ok(kept)
 }
 
-/// `hibernating`/`resuming`/`warm → recovery_hold`; the process identity is kept until exit is proven.
+/// `hibernating`/`resuming`/`warm → recovery_hold`; the process identity is kept until exit is proven, and a
+/// `spawning` marker whose identity is still unknown stays (that launch may be running).
 pub fn hold_for_recovery(
     tx: &mut Tx,
     key: &SessionKey,
     expected: Fence,
+) -> Result<SessionHandle, StoreError> {
+    hold(tx, key, expected, true)
+}
+
+/// The hold; `launch_may_run` false when the caller proved the provider never ran, so the marker always resets.
+fn hold(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    launch_may_run: bool,
 ) -> Result<SessionHandle, StoreError> {
     if !matches!(
         expected.state,
@@ -1570,16 +1581,14 @@ pub fn hold_for_recovery(
             expected,
         });
     }
-    cas(
-        tx,
-        key,
-        expected,
-        None,
-        &[
-            ("state", state(HandleState::RecoveryHold)),
-            ("launch_marker_state", marker(LaunchMarker::Idle)),
-        ],
-    )
+    let current = require_fence(tx, key, expected)?;
+    let mut set = vec![("state", state(HandleState::RecoveryHold))];
+    let unknown_launch =
+        current.launch_marker == LaunchMarker::Spawning && session_process(tx, key).is_none();
+    if !(launch_may_run && unknown_launch) {
+        set.push(("launch_marker_state", marker(LaunchMarker::Idle)));
+    }
+    cas(tx, key, expected, None, &set)
 }
 
 /// `recovery_hold → hibernated` once the caller proved exit, settled claims and verified `checkpoint_ref`.
@@ -2428,7 +2437,7 @@ fn launch_columns(launch: &SessionLaunch) -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// `resuming → warm` (`running`) with the confirmed launch.
+/// `resuming → warm` (`running`) with the confirmed launch; refused while the agent is admission-fenced (H6).
 pub fn commit_resumed(
     tx: &mut Tx,
     key: &SessionKey,
@@ -2437,6 +2446,9 @@ pub fn commit_resumed(
     now_ms: i64,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Resuming)?;
+    if crate::process::admission_fenced(tx.state(), &key.agent_id) {
+        return Err(StoreError::Blocked(ResumeFence::Revoking.into()));
+    }
     let mut set = launch_columns_for(&require(tx.sql, key)?, launch);
     set.extend([
         ("state", state(HandleState::Warm)),
@@ -2458,7 +2470,7 @@ pub fn revert_unstarted(
     check_state(key, expected, HandleState::Resuming)?;
     let current = require_fence(tx, key, expected)?;
     if current.is_retry_attempt() {
-        return hold_for_recovery(tx, key, expected);
+        return hold(tx, key, expected, false);
     }
     if let Some(source) = reserved_retired_source(tx, &current)? {
         return unreserve_relaunch(tx, &current, &source);
@@ -2853,6 +2865,41 @@ mod tests {
         let wins = [&first, &second].iter().filter(|r| r.is_ok()).count();
         assert_eq!(wins, 1, "{first:?} {second:?}");
         assert_eq!(get(&daemon, &k).await.session_gen, 2);
+    }
+
+    /// A hold keeps `spawning` only while that launch may run: a retry proven unstarted resets it.
+    #[tokio::test]
+    async fn a_hold_keeps_spawning_only_for_a_launch_that_may_run() {
+        let dir = TempDir::new("store-hold-marker");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "claude", "acct");
+        for (proven_unstarted, marker) in
+            [(true, LaunchMarker::Idle), (false, LaunchMarker::Spawning)]
+        {
+            seed(&daemon, handle(&k, HandleState::Hibernated)).await;
+            pin(&daemon, &k).await;
+            let kk = k.clone();
+            let held = apply(&daemon, move |tx| {
+                let h = load(tx.sql, &kk)?.unwrap();
+                let reserved = reserve_resume(tx, &kk, h.fence(), true)?;
+                let turn = turn_fence(tx, &kk.agent_id);
+                let Spawn::Authorized(spawning) =
+                    mark_spawning(tx, &kk, reserved.fence(), turn, None)?
+                else {
+                    panic!("authorized");
+                };
+                match proven_unstarted {
+                    true => revert_unstarted(tx, &kk, spawning.fence()),
+                    false => hold_for_recovery(tx, &kk, spawning.fence()),
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                (held.state, held.launch_marker),
+                (HandleState::RecoveryHold, marker)
+            );
+        }
     }
 
     #[tokio::test]

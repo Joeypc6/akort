@@ -922,7 +922,8 @@ fn conclude(
 /// Auto-release (H7): the scope was Delegated (made under a recorded parent), covered, and is proven Removed; the
 /// grant's coverage proof still holds (`cgroup::coverage_holds`); the payload pins it at the lease's current fence and
 /// ownership revision; every roster identity, current registrations included, is local, proven gone by this attempt
-/// and was admitted into the scope as that exact identity; and no row of the lease is unreadable.
+/// and was admitted into the scope as that exact identity; no launch authorization is unresolved (each reservation
+/// was admitted or proven reverted); and no row of the lease is unreadable.
 fn auto_releasable(
     tx: &Tx,
     fence: &Fence,
@@ -939,6 +940,7 @@ fn auto_releasable(
         && scope.parent.is_some()
         && cgroup::coverage_holds(tx.state(), &fence.lease_id)
         && scope.state == LeaseScopeState::Removed
+        && scope.reservations.is_empty()
         && pin.ownership_revision == observed_revision
         && still_revoking(tx, fence);
     let proven = !fence.overflow

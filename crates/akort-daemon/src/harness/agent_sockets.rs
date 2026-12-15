@@ -142,6 +142,10 @@ impl RuntimeAdapter for WithAgentSockets {
         self.inner.seals_agent_bearer()
     }
 
+    fn launch_contract(&self) -> super::pool::LaunchContract {
+        self.inner.launch_contract()
+    }
+
     fn low_memory(&self) -> CapabilitySupport {
         self.inner.low_memory()
     }
@@ -332,6 +336,7 @@ mod tests {
                 (ENV_AGENT_TOKEN.to_owned(), "agent-token".to_owned()),
             ]
             .into(),
+            scope_join: None,
         };
 
         let prepared = adapter.prepare(&key, &spec).await.expect("prepare");

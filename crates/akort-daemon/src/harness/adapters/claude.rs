@@ -217,6 +217,7 @@ impl ClaudeCli {
             };
         }
         sandbox = sandbox
+            .with_scope_join(spec.scope_join.clone())
             .with_rw_path(&home)
             .with_extra_env(ENV_CLAUDE_CONFIG_DIR, home.to_string_lossy());
         let io = SpawnIo {
@@ -332,6 +333,14 @@ impl RuntimeAdapter for ClaudeCli {
 
     fn runtime_class(&self) -> RuntimeClass {
         RuntimeClass::PerSessionSubprocess
+    }
+
+    /// Contained only while bubblewrap works now; `launch_contained` refuses a scope join it cannot honour.
+    fn launch_contract(&self) -> crate::harness::pool::LaunchContract {
+        match crate::containment::probe_containment_available(&self.config.containment) {
+            Ok(_) => crate::harness::pool::LaunchContract::Contained,
+            Err(_) => crate::harness::pool::LaunchContract::Uncovered,
+        }
     }
 
     fn spawn<'a>(

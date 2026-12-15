@@ -523,12 +523,45 @@ pub fn reserve(
     None
 }
 
-/// The tx that records the joined process moves its reservation to the exact identity it launched as.
-pub fn admit(tx: &mut Tx, attempt_id: &str, process: &v1::OwnedProcess) {
+/// The tx that records the joined process moves its reservation to the exact identity it launched as; `false` (and no
+/// write) when no Active scope still holds the reservation: a withdrawal or revocation voided the authorization.
+pub fn admit(tx: &mut Tx, attempt_id: &str, process: &v1::OwnedProcess) -> bool {
     let key = member_key(process.pid, &process.start_identity);
+    let Some(scope) = tx.internal().lease_scopes.values_mut().find(|scope| {
+        scope.state == LeaseScopeState::Active && scope.reservations.contains(attempt_id)
+    }) else {
+        return false;
+    };
+    scope.reservations.remove(attempt_id);
+    scope.members.insert(key);
+    true
+}
+
+/// A launch's durable scope authorization: its reservation (`attempt_id`) or admitted identity ([`member_key`]) is
+/// held by an Active scope. Withdrawal, removal or settlement by a revocation voids it, even after the lease is gone.
+pub fn authorized(state: &DaemonState, id: &str) -> bool {
+    state.internal.lease_scopes.values().any(|scope| {
+        scope.state == LeaseScopeState::Active
+            && (scope.reservations.contains(id) || scope.members.contains(id))
+    })
+}
+
+/// An unresolved launch (no acknowledgement, an error, a rejected binding) may run outside its pinned scope: uncover
+/// that exact scope in any state and keep the reservation, so its revocation needs the Owner.
+pub fn invalidate(tx: &mut Tx, attempt_id: &str) {
     for scope in tx.internal().lease_scopes.values_mut() {
-        if scope.state != LeaseScopeState::Removed && scope.reservations.remove(attempt_id) {
-            scope.members.insert(key.clone());
+        if scope.reservations.contains(attempt_id) {
+            scope.covered = false;
+        }
+    }
+}
+
+/// A launch that cannot keep its tree in a scope (shared host, uncontained) uncovers every live scope of the agent,
+/// Withdrawn ones included, in a tx before it may start anything.
+pub fn uncover_agent(tx: &mut Tx, agent_id: &str) {
+    for lease_id in agent_scopes(tx.state(), agent_id) {
+        if let Some(scope) = tx.internal().lease_scopes.get_mut(&lease_id) {
+            scope.covered = false;
         }
     }
 }

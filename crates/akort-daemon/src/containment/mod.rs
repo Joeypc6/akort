@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use command_fds::{CommandFdExt, FdMapping};
 use tokio::process::{Child, Command};
@@ -28,7 +28,8 @@ const STATUS_CHILD_FD: i32 = 4;
 const FORWARDER_READY_READ_CHILD_FD: i32 = 5;
 const FORWARDER_READY_WRITE_CHILD_FD: i32 = 6;
 const SECCOMP_CHILD_FD: i32 = 7;
-const RESERVED_CHILD_FDS: [u32; 5] = [3, 4, 5, 6, 7];
+const SCOPE_JOIN_CHILD_FD: i32 = 8;
+const RESERVED_CHILD_FDS: [u32; 6] = [3, 4, 5, 6, 7, 8];
 const LAUNCH_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const DEFAULT_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM", "TZ"];
@@ -43,6 +44,9 @@ pub enum ContainmentError {
     InvalidSpec(String),
     #[error("worker launch refused: {reason}")]
     LaunchRefused { reason: String },
+    /// The launcher exited before acknowledging its cgroup join: nothing past it ever ran.
+    #[error("lease scope join refused: {reason}")]
+    JoinRefused { reason: String },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("daemon: {0}")]
@@ -146,6 +150,59 @@ pub struct WorkerSandboxSpec {
     pub env_allowlist: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
     pub allow_inherited_fds: Vec<u32>,
+    pub scope_join: Option<ScopeJoin>,
+}
+
+/// What became of a launch's lease scope join; unset means the launch never attempted it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinOutcome {
+    /// The launcher acknowledged its `cgroup.procs` write before exec: the whole tree is inside the scope.
+    Joined,
+    /// The launcher provably exited before acknowledging; nothing past it ran.
+    Refused,
+    /// No acknowledgement within the deadline; the launcher may have joined.
+    Unconfirmed,
+}
+
+/// A scope's open `cgroup.procs` handed to a trusted launcher that joins before bubblewrap forks, and the outcome
+/// the launch records for its caller. One per launch attempt.
+#[derive(Clone)]
+pub struct ScopeJoin {
+    procs: Arc<OwnedFd>,
+    outcome: Arc<OnceLock<JoinOutcome>>,
+}
+
+impl ScopeJoin {
+    pub fn new(procs: OwnedFd) -> Self {
+        Self {
+            procs: Arc::new(procs),
+            outcome: Arc::default(),
+        }
+    }
+
+    pub fn outcome(&self) -> Option<JoinOutcome> {
+        self.outcome.get().copied()
+    }
+
+    fn settle(&self, outcome: JoinOutcome) {
+        let _ = self.outcome.set(outcome);
+    }
+}
+
+impl PartialEq for ScopeJoin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.outcome, &other.outcome)
+    }
+}
+
+impl Eq for ScopeJoin {}
+
+impl std::fmt::Debug for ScopeJoin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopeJoin")
+            .field("outcome", &self.outcome())
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorkerSandboxSpec {
@@ -173,6 +230,7 @@ impl WorkerSandboxSpec {
                 .collect(),
             extra_env: BTreeMap::new(),
             allow_inherited_fds: Vec::new(),
+            scope_join: None,
         }
     }
 
@@ -235,6 +293,11 @@ impl WorkerSandboxSpec {
 
     pub fn with_allow_inherited_fd(mut self, fd: u32) -> Self {
         self.allow_inherited_fds.push(fd);
+        self
+    }
+
+    pub fn with_scope_join(mut self, join: Option<ScopeJoin>) -> Self {
+        self.scope_join = join;
         self
     }
 }
@@ -1254,25 +1317,95 @@ pub fn probe_containment_available(
     })
 }
 
+/// Runs with a cleared environment before bubblewrap forks anything: joins the scope through the inherited
+/// `cgroup.procs` fd, acknowledges with `J` on the status pipe, then execs bubblewrap; no `J`, no credited join.
+#[cfg(target_os = "linux")]
+fn scope_join_launcher() -> String {
+    format!(
+        "printf 0 >&{SCOPE_JOIN_CHILD_FD} || exit 96; exec {SCOPE_JOIN_CHILD_FD}>&-; printf J >&{STATUS_CHILD_FD} || exit 96; exec \"$@\""
+    )
+}
+
+/// The launcher's `cgroup.procs` copy, refusing a [`ScopeJoin`] an earlier launch already used.
+#[cfg(target_os = "linux")]
+fn scope_join_fd(join: &ScopeJoin) -> Result<OwnedFd, ContainmentError> {
+    if join.outcome().is_some() {
+        return Err(ContainmentError::InvalidSpec(
+            "a scope join is single-use".into(),
+        ));
+    }
+    Ok(join.procs.try_clone()?)
+}
+
+/// Reads the status pipe: `J` first when `join` is set (EOF before it proves a refusal, silence is ambiguous),
+/// then `R`.
 #[cfg(target_os = "linux")]
 fn await_launch_ready(
     status: std::io::PipeReader,
     timeout: std::time::Duration,
-) -> Result<(), String> {
+    join: Option<&ScopeJoin>,
+) -> Result<(), ContainmentError> {
     use std::io::Read;
+    let refused = |reason: String| ContainmentError::LaunchRefused { reason };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut status = status;
-        let mut byte = [0u8; 1];
-        let _ = tx.send(status.read(&mut byte).map(|n| (n, byte[0])));
+        loop {
+            let mut byte = [0u8; 1];
+            let read = status.read(&mut byte).map(|n| (n == 1).then_some(byte[0]));
+            let done = !matches!(read, Ok(Some(_)));
+            if tx.send(read).is_err() || done {
+                break;
+            }
+        }
     });
-    match rx.recv_timeout(timeout) {
-        Ok(Ok((1, b'R'))) => Ok(()),
-        Ok(Ok((0, _))) => Err("worker exited before signalling readiness".into()),
-        Ok(Ok((_, byte))) => Err(format!("unexpected readiness byte {byte:#04x}")),
-        Ok(Err(error)) => Err(format!("readiness pipe failed: {error}")),
-        Err(_) => Err(format!("worker not ready within {}ms", timeout.as_millis())),
+    let deadline = std::time::Instant::now() + timeout;
+    let next = || rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+    if let Some(join) = join {
+        let unconfirmed = |reason: String| {
+            join.settle(JoinOutcome::Unconfirmed);
+            refused(reason)
+        };
+        match next() {
+            Ok(Ok(Some(b'J'))) => join.settle(JoinOutcome::Joined),
+            Ok(Ok(None)) => {
+                join.settle(JoinOutcome::Refused);
+                return Err(ContainmentError::JoinRefused {
+                    reason: "launcher exited before joining the lease scope".into(),
+                });
+            }
+            Ok(Ok(Some(byte))) => {
+                return Err(unconfirmed(format!("unexpected join byte {byte:#04x}")));
+            }
+            Ok(Err(error)) => return Err(unconfirmed(format!("join pipe failed: {error}"))),
+            Err(_) => {
+                return Err(unconfirmed(format!(
+                    "scope join unacknowledged within {}ms",
+                    timeout.as_millis()
+                )));
+            }
+        }
     }
+    match next() {
+        Ok(Ok(Some(b'R'))) => Ok(()),
+        Ok(Ok(None)) => Err(refused("worker exited before signalling readiness".into())),
+        Ok(Ok(Some(byte))) => Err(refused(format!("unexpected readiness byte {byte:#04x}"))),
+        Ok(Err(error)) => Err(refused(format!("readiness pipe failed: {error}"))),
+        Err(_) => Err(refused(format!(
+            "worker not ready within {}ms",
+            timeout.as_millis()
+        ))),
+    }
+}
+
+/// Kills a launch that failed its handshake; the child leads its process group.
+#[cfg(target_os = "linux")]
+fn kill_failed_launch(child: Child) {
+    if let Some(pid) = child.id() {
+        kill_process_group(pid);
+    }
+    let mut child = child;
+    let _ = child.start_kill();
 }
 
 #[cfg(target_os = "linux")]
@@ -1358,7 +1491,19 @@ fn spawn_bwrap_contained(
     args.push(program.to_owned());
     args.extend(program_args.iter().cloned());
 
-    let mut cmd = Command::new(&policy.bwrap_binary);
+    let mut cmd = match &spec.scope_join {
+        Some(join) => {
+            mappings.push(map(scope_join_fd(join)?, SCOPE_JOIN_CHILD_FD));
+            let mut launcher = Command::new("/bin/sh");
+            launcher
+                .arg("-c")
+                .arg(scope_join_launcher())
+                .arg("--")
+                .arg(&policy.bwrap_binary);
+            launcher
+        }
+        None => Command::new(&policy.bwrap_binary),
+    };
     cmd.env_clear()
         .args(&args)
         .process_group(0)
@@ -1372,13 +1517,10 @@ fn spawn_bwrap_contained(
     drop(cmd);
     let child = child?;
 
-    if let Err(reason) = await_launch_ready(status_read, LAUNCH_READY_TIMEOUT) {
-        if let Some(pid) = child.id() {
-            kill_process_group(pid);
-        }
-        let mut child = child;
-        let _ = child.start_kill();
-        return Err(ContainmentError::LaunchRefused { reason });
+    let ready = await_launch_ready(status_read, LAUNCH_READY_TIMEOUT, spec.scope_join.as_ref());
+    if let Err(error) = ready {
+        kill_failed_launch(child);
+        return Err(error);
     }
     Ok(child)
 }
@@ -1406,10 +1548,27 @@ fn spawn_uncontained(
     Ok(cmd.spawn()?)
 }
 
+/// Launches `program` contained; with [`WorkerSandboxSpec::scope_join`] the launcher joins the lease scope before
+/// bubblewrap forks and the join records its [`JoinOutcome`] (any failure before the launcher could join is
+/// `Refused`). A scope join is only ever honoured contained: it refuses the uncontained fallback before any exec.
 pub fn launch_contained(
     policy: &ContainmentPolicy,
     spec: &WorkerSandboxSpec,
     program: impl AsRef<OsStr>,
+    args: &[impl AsRef<OsStr>],
+    io: SpawnIo,
+) -> Result<ContainedChild, ContainmentError> {
+    let launched = launch_contained_inner(policy, spec, program.as_ref(), args, io);
+    if let (Err(_), Some(join)) = (&launched, &spec.scope_join) {
+        join.settle(JoinOutcome::Refused);
+    }
+    launched
+}
+
+fn launch_contained_inner(
+    policy: &ContainmentPolicy,
+    spec: &WorkerSandboxSpec,
+    program: &OsStr,
     args: &[impl AsRef<OsStr>],
     io: SpawnIo,
 ) -> Result<ContainedChild, ContainmentError> {
@@ -1421,15 +1580,8 @@ pub fn launch_contained(
         Ok(_probe) => {
             #[cfg(target_os = "linux")]
             {
-                let child = spawn_bwrap_contained(
-                    policy,
-                    spec,
-                    &paths,
-                    &env,
-                    program.as_ref(),
-                    &program_args,
-                    io,
-                )?;
+                let child =
+                    spawn_bwrap_contained(policy, spec, &paths, &env, program, &program_args, io)?;
                 Ok(ContainedChild {
                     child,
                     mode: ContainmentMode::Contained,
@@ -1446,13 +1598,18 @@ pub fn launch_contained(
             if !allow_uncontained {
                 return Err(unavailable);
             }
+            if spec.scope_join.is_some() {
+                return Err(ContainmentError::JoinRefused {
+                    reason: format!("a lease scope join needs bubblewrap: {unavailable}"),
+                });
+            }
             tracing::warn!(
                 audit = true,
                 agent_id = %spec.agent_id,
                 reason = %unavailable,
                 "launching uncontained local worker because allow_uncontained_local_workers is explicitly enabled"
             );
-            let child = spawn_uncontained(spec, &paths, &env, program.as_ref(), &program_args, io)?;
+            let child = spawn_uncontained(spec, &paths, &env, program, &program_args, io)?;
             Ok(ContainedChild {
                 child,
                 mode: ContainmentMode::UncontainedOverride,
@@ -1898,7 +2055,7 @@ mod tests {
         assert!(
             plan(
                 &ContainmentPolicy::new(),
-                &fx.spec(&fx.worktree).with_allow_inherited_fd(8)
+                &fx.spec(&fx.worktree).with_allow_inherited_fd(9)
             )
             .is_ok()
         );
@@ -1917,28 +2074,73 @@ mod tests {
         assert_invalid(&spec.with_egress_forwarder("/nonexistent/bridge"));
     }
 
+    /// The status bytes a launch wrote (writer held open unless `eof`), read with or without a scope join.
+    fn status_outcome(
+        bytes: &[u8],
+        timeout: std::time::Duration,
+        join: Option<&ScopeJoin>,
+        eof: bool,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        writer.write_all(bytes).expect("write");
+        if eof {
+            drop(writer);
+            return await_launch_ready(reader, timeout, join).map_err(|e| e.to_string());
+        }
+        let result = await_launch_ready(reader, timeout, join);
+        drop(writer);
+        result.map_err(|e| e.to_string())
+    }
+
+    fn unused_join() -> ScopeJoin {
+        let (reader, _) = std::io::pipe().expect("pipe");
+        ScopeJoin::new(reader.into())
+    }
+
     #[test]
     fn launch_ready_accepts_only_the_ready_byte() {
-        use std::io::Write;
         let short = std::time::Duration::from_millis(100);
         let long = std::time::Duration::from_secs(10);
-        let outcome = |bytes: &[u8], timeout| {
-            let (reader, mut writer) = std::io::pipe().expect("pipe");
-            writer.write_all(bytes).expect("write");
-            // Hold the writer open so only the written bytes decide the outcome.
-            let result = await_launch_ready(reader, timeout);
-            drop(writer);
-            result
-        };
-        assert_eq!(outcome(b"R", long), Ok(()));
-        let wrong = outcome(b"X", long).expect_err("wrong byte");
+        assert_eq!(status_outcome(b"R", long, None, false), Ok(()));
+        let wrong = status_outcome(b"X", long, None, false).expect_err("wrong byte");
         assert!(wrong.contains("unexpected readiness byte"), "{wrong}");
-        let timed_out = outcome(b"", short).expect_err("timeout");
+        let timed_out = status_outcome(b"", short, None, false).expect_err("timeout");
         assert!(timed_out.contains("not ready within 100ms"), "{timed_out}");
-        let (reader, writer) = std::io::pipe().expect("pipe");
-        drop(writer);
-        let eof = await_launch_ready(reader, long).expect_err("eof");
+        let eof = status_outcome(b"", long, None, true).expect_err("eof");
         assert!(eof.contains("exited before signalling readiness"), "{eof}");
+    }
+
+    #[test]
+    fn scope_join_needs_its_acknowledgement_before_ready() {
+        let short = std::time::Duration::from_millis(100);
+        let long = std::time::Duration::from_secs(10);
+        let joined = unused_join();
+        assert_eq!(status_outcome(b"JR", long, Some(&joined), false), Ok(()));
+        assert_eq!(joined.outcome(), Some(JoinOutcome::Joined));
+
+        let refused = unused_join();
+        let error = status_outcome(b"", long, Some(&refused), true).expect_err("eof before J");
+        assert!(error.contains("lease scope join refused"), "{error}");
+        assert_eq!(refused.outcome(), Some(JoinOutcome::Refused));
+
+        let silent = unused_join();
+        let error = status_outcome(b"", short, Some(&silent), false).expect_err("no J");
+        assert!(error.contains("unacknowledged"), "{error}");
+        assert_eq!(silent.outcome(), Some(JoinOutcome::Unconfirmed));
+
+        // A bare ready byte is not a join: the launcher never ran.
+        let skipped = unused_join();
+        assert!(status_outcome(b"R", long, Some(&skipped), false).is_err());
+        assert_eq!(skipped.outcome(), Some(JoinOutcome::Unconfirmed));
+
+        let late = unused_join();
+        let error = status_outcome(b"J", long, Some(&late), true).expect_err("joined, never ready");
+        assert!(
+            error.contains("exited before signalling readiness"),
+            "{error}"
+        );
+        assert_eq!(late.outcome(), Some(JoinOutcome::Joined));
     }
 
     #[test]

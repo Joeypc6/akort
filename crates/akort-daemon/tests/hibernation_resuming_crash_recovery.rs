@@ -2383,3 +2383,120 @@ mod retire {
         assert_eq!(rig.phase().await, RestartPhase::Retiring);
     }
 }
+
+/// H6: a launch that outran a ForceRelease must not publish warm (or register its process) while the agent is fenced.
+#[tokio::test]
+async fn commit_resumed_respects_admission_fence() {
+    let env = Env::new("resume-admission-fence");
+    let daemon = env.open();
+    let session = key("a1", "claude");
+    let binding = SessionBinding {
+        session_gen: 2,
+        resume_attempt_id: "attempt-fenced".into(),
+        control_channel_uri: None,
+        session_bind_token: "bind-fenced".into(),
+    };
+    let row = resuming_row(&session, LaunchMarker::Spawning, &binding, "ext-fenced");
+    let fence = row.fence();
+    store::write(&daemon, move |tx| {
+        store::put_handle(tx, &row)?;
+        let lease = v1::Lease {
+            r#ref: Some(tx.make_ref("leases", "lease-fenced", 1)),
+            holder_id: "a1".into(),
+            revoking: true,
+            ..Default::default()
+        };
+        tx.put(lease);
+        Ok(())
+    })
+    .await
+    .expect("seed a revoking lease over a spawning launch");
+    let launch = SessionLaunch {
+        pid: Some(std::process::id()),
+        start_identity: ProcfsHost::start_identity(std::process::id()),
+        external_session_id: "ext-fenced".into(),
+        control_channel_uri: None,
+        session_bind_token: "bind-fenced".into(),
+        process_group_token: None,
+    };
+    let commit = |launch: SessionLaunch| {
+        let target = session.clone();
+        store::write(&daemon, move |tx| {
+            store::commit_resumed(tx, &target, fence, &launch, 0)
+        })
+    };
+
+    let refused = commit(launch.clone()).await;
+    assert!(
+        matches!(
+            refused,
+            Err(store::StoreError::Blocked(
+                store::DispatchBlock::AdmissionFenced
+            ))
+        ),
+        "{refused:?}"
+    );
+    let held = get(&daemon, &session).await;
+    assert_eq!((held.state, held.fence()), (HandleState::Resuming, fence));
+    let target = session.clone();
+    let process = store::write(&daemon, move |tx| Ok(store::session_process(tx, &target)))
+        .await
+        .expect("read");
+    assert!(process.is_none(), "no process registered past the fence");
+
+    store::write(&daemon, |tx| {
+        tx.remove::<v1::Lease>("lease-fenced");
+        Ok(())
+    })
+    .await
+    .expect("release");
+    let warm = commit(launch).await.expect("unfenced commit");
+    assert_eq!(warm.state, HandleState::Warm);
+    common::shutdown(daemon);
+}
+
+/// W7a #5: a verified shared-host reattach under a REVOKING lease holds that one session (binding kept); boot goes on.
+#[tokio::test]
+async fn a_fenced_reattach_at_boot_holds_the_session_and_boot_continues() {
+    let env = Env::new("resume-reattach-fenced");
+    let session = key("a1", "codex");
+    let daemon = env
+        .crash_at(&session, codex(), Boundary::Launched, None)
+        .await;
+    let persisted = get(&daemon, &session).await;
+    let binding = persisted.binding().expect("binding persisted");
+    store::write(&daemon, |tx| {
+        let lease = v1::Lease {
+            r#ref: Some(tx.make_ref("leases", "lease-boot-fenced", 1)),
+            holder_id: "a1".into(),
+            revoking: true,
+            ..Default::default()
+        };
+        tx.put(lease);
+        Ok(())
+    })
+    .await
+    .expect("revoking lease");
+    let launch = store::launch_of(&persisted, None);
+    let adapter = codex();
+    adapter.script_reattach(Ok(Reattached {
+        launch: launch.clone(),
+        session_gen: persisted.session_gen,
+    }));
+
+    let outcomes = env
+        .hibernator(&daemon, adapter)
+        .reconcile_on_boot()
+        .await
+        .expect("boot never aborts on a fenced session");
+    assert_eq!(outcomes, vec![(session.clone(), Reconciled::RecoveryHold)]);
+    let held = get(&daemon, &session).await;
+    assert_eq!(held.state, HandleState::RecoveryHold);
+    assert_eq!(
+        held.binding(),
+        Some(binding),
+        "the verified binding is kept"
+    );
+    assert_eq!(held.external_session_id, Some(launch.external_session_id));
+    common::shutdown(daemon);
+}

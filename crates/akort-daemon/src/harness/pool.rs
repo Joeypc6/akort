@@ -365,11 +365,22 @@ pub enum RuntimeClass {
     InProcess,
 }
 
+/// What a launch can promise about its process tree and the lease scope it was authorized against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchContract {
+    /// Each spawn is a bubblewrap-contained tree started by the join launcher: the whole tree stays in the scope.
+    Contained,
+    /// Shared, in-process, remote or uncontained: the tree may live or move outside any scope.
+    Uncovered,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// The lease scope a contained launch joins before bubblewrap forks; its outcome is the join acknowledgement.
+    pub scope_join: Option<crate::containment::ScopeJoin>,
 }
 
 impl std::fmt::Debug for LaunchSpec {
@@ -378,6 +389,7 @@ impl std::fmt::Debug for LaunchSpec {
             .field("cwd", &self.cwd)
             .field("model", &self.model)
             .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("scope_join", &self.scope_join)
             .finish()
     }
 }
@@ -536,6 +548,12 @@ pub trait RuntimeAdapter: Send + Sync {
     /// True when a launch seals `AKORT_AGENT_TOKEN` from `LaunchSpec::env` into containment; only then does the daemon mint and inject a bearer.
     fn seals_agent_bearer(&self) -> bool {
         harness_seals_agent_bearer(self.adapter_key())
+    }
+
+    /// Whether the launch path the next spawn would take enforces a lease scope; decided before the launch is
+    /// authorized. Only [`LaunchContract::Contained`] launches join a scope.
+    fn launch_contract(&self) -> LaunchContract {
+        LaunchContract::Uncovered
     }
 
     fn low_memory(&self) -> CapabilitySupport {

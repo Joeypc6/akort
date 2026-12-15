@@ -12,9 +12,9 @@ use tokio::sync::{Notify, watch};
 
 use super::memory::{MemoryError, MemorySampler};
 use super::pool::{
-    AdapterRegistry, CancelOutcome, LaunchSpec, PoolError, Prepared, ReattachRefused, Reattached,
-    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
-    TurnAttempt, terminate_verified,
+    AdapterRegistry, CancelOutcome, LaunchContract, LaunchSpec, PoolError, Prepared,
+    ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
+    SessionLaunch, TerminateOutcome, TurnAttempt, terminate_verified,
 };
 use super::session_store::{
     self as store, Busy, DispatchCheck, HandleState, LaunchMarker, ResumeFence, SessionHandle,
@@ -23,10 +23,11 @@ use super::session_store::{
 use super::settle::TurnLedger;
 use super::workspace::LaunchSpecSource;
 use crate::clock::Clock;
-use crate::containment::ENV_AGENT_TOKEN;
+use crate::containment::{ENV_AGENT_TOKEN, JoinOutcome, ScopeJoin};
 use crate::daemon::AkortDaemon;
 use crate::mcp::auth::{McpTokenAuthority, MintTokenSpec, MintedAgentToken};
 use crate::mission::RestartProgress;
+use crate::process::cgroup::{self, ScopeFs, Undelegated};
 use crate::process::{Liveness, ProcessHost};
 use crate::state::{ActiveAttempt, AttemptKind, AttemptPhase};
 
@@ -451,6 +452,8 @@ pub struct Hibernator {
     ledger: Option<Arc<TurnLedger>>,
     /// Mints each launch's agent bearer in its authorization tx; `None` launches without one.
     token_authority: Option<Arc<McpTokenAuthority>>,
+    /// The delegated cgroup v2 subtree contained launches join their lease scope in; `Undelegated` joins none.
+    scopes: Arc<dyn ScopeFs>,
 }
 
 pub use super::session_store::DispatchBlock;
@@ -493,6 +496,82 @@ fn mint_launch_bearer(
             },
         )
         .map_err(|error| refused(error.to_string()))
+}
+
+/// In the `spawning` tx: only a [`LaunchContract::Contained`] launch reserves a join into the agent's one covered
+/// scope and opens its `cgroup.procs`; any other launch, or a scope that will not open, uncovers the agent's scopes.
+fn authorize_scope(
+    tx: &mut crate::storage::Tx,
+    scopes: &dyn ScopeFs,
+    agent_id: &str,
+    attempt: &str,
+    contract: LaunchContract,
+) -> Option<ScopeJoin> {
+    if contract != LaunchContract::Contained {
+        cgroup::uncover_agent(tx, agent_id);
+        return None;
+    }
+    let target = cgroup::reserve(tx, agent_id, attempt, true)?;
+    match scopes.open_procs(&target.parent, &target.scope_id) {
+        Ok(procs) => Some(ScopeJoin::new(procs)),
+        Err(error) => {
+            tracing::warn!(agent_id, scope = %target.scope_id, %error, "lease scope will not open; uncovering it");
+            cgroup::revert(tx, attempt);
+            cgroup::uncover_agent(tx, agent_id);
+            None
+        }
+    }
+}
+
+/// A scope authorization the revocation voided (withdrawn, removed or settled): the launch may not register or publish.
+fn authorization_voided() -> StoreError {
+    StoreError::Blocked(DispatchBlock::AdmissionFenced)
+}
+
+/// Registers a launch. One issued a reservation (`join`) registers only while that reservation is still durably
+/// authorized, whatever its join did; a vanished reservation reads as voided, never as unscoped. Returns the id warm
+/// publication rechecks: the exact admitted identity, or the reservation of a launch that never acknowledged its
+/// join (which may be outside the scope, so it is invalidated).
+fn register_launch(
+    tx: &mut crate::storage::Tx,
+    key: &SessionKey,
+    fence: store::Fence,
+    launch: &SessionLaunch,
+    attempt: &str,
+    join: Option<&ScopeJoin>,
+) -> Result<Option<String>, StoreError> {
+    let Some(join) = join else {
+        store::record_launch(tx, key, fence, launch)?;
+        return Ok(None);
+    };
+    if !cgroup::authorized(tx.state(), attempt) {
+        return Err(authorization_voided());
+    }
+    if join.outcome() != Some(JoinOutcome::Joined) {
+        cgroup::invalidate(tx, attempt);
+        store::record_launch(tx, key, fence, launch)?;
+        return Ok(Some(attempt.to_owned()));
+    }
+    store::record_launch(tx, key, fence, launch)?;
+    let process = store::session_process(tx, key).ok_or_else(|| {
+        StoreError::Corrupt(format!("{key:?}: joined launch without an identity"))
+    })?;
+    if !cgroup::admit(tx, attempt, &process) {
+        return Err(authorization_voided());
+    }
+    Ok(Some(cgroup::member_key(
+        process.pid,
+        &process.start_identity,
+    )))
+}
+
+/// Whether a failed launch provably ran nothing: the launcher's join evidence outranks the adapter's error mapping.
+fn failed_unstarted(join: Option<&ScopeJoin>, error: &PoolError) -> bool {
+    match join.and_then(ScopeJoin::outcome) {
+        Some(JoinOutcome::Refused) => true,
+        Some(JoinOutcome::Joined | JoinOutcome::Unconfirmed) => false,
+        None => proves_not_started(error),
+    }
 }
 
 /// Revokes a launch's bearer in the tx that proves the launch never ran.
@@ -610,7 +689,14 @@ impl Hibernator {
             closed: Arc::new(AtomicBool::new(false)),
             ledger: None,
             token_authority: None,
+            scopes: Arc::new(Undelegated),
         }
+    }
+
+    /// Joins every contained launch into its agent's covered lease scope under this delegated subtree.
+    pub fn with_scope_fs(mut self, scopes: Arc<dyn ScopeFs>) -> Self {
+        self.scopes = scopes;
+        self
     }
 
     /// Mints each launch's agent bearer in its authorization tx and hands it to the adapter as `AKORT_AGENT_TOKEN`.
@@ -1175,8 +1261,7 @@ impl Hibernator {
                 match committed {
                     Committed::Hibernated(handle) => Ok(handle),
                     Committed::TurnWon(reserved, moved, turn) => {
-                        self.launch_reserved(&adapter, key, reserved, turn, None)
-                            .await?;
+                        self.launch_reserved(&adapter, key, reserved, turn).await?;
                         Err(moved.into())
                     }
                 }
@@ -1462,9 +1547,7 @@ impl Hibernator {
             Err(outcome) => return Ok(outcome),
         };
         let session_gen = handle.session_gen;
-        let outcome = self
-            .launch_reserved(&adapter, key, handle, turn, None)
-            .await;
+        let outcome = self.launch_reserved(&adapter, key, handle, turn).await;
         match &outcome {
             Ok(WakeOutcome::Resumed { .. }) => {
                 self.refusals.lock().remove(key);
@@ -1594,12 +1677,10 @@ impl Hibernator {
         if self.closed.load(Ordering::SeqCst) {
             return Err(HibernationError::ShuttingDown);
         }
-        let (spec, prepared) = match self.ready_launch(&adapter, key).await {
-            Ok(readied) => readied,
-            Err(Unready::Fenced(fence)) => return Ok(WakeOutcome::Fenced(fence)),
-            Err(Unready::Failed(error)) => return Err(error),
-        };
-        let binding = SessionBinding::fresh(prepared.clone());
+        // Reserved before `prepare` may start a shared host, so a concurrent grant already sees a launch in flight.
+        let binding = SessionBinding::fresh(Prepared {
+            control_channel_uri: None,
+        });
         let target = key.clone();
         let reserved = match store::write(&self.daemon, move |tx| {
             store::reserve_fresh(tx, &target, &binding, turn)
@@ -1610,8 +1691,7 @@ impl Hibernator {
             Err(StoreError::Blocked(block)) => return Ok(WakeOutcome::blocked(block)),
             Err(error) => return Err(error.into()),
         };
-        self.launch_reserved(&adapter, key, reserved, turn, Some((spec, prepared)))
-            .await
+        self.launch_reserved(&adapter, key, reserved, turn).await
     }
 
     /// Drives a `pre_spawn` reservation through `spawning`, the recorded launch and `warm`, one commit each.
@@ -1621,25 +1701,29 @@ impl Hibernator {
         key: &SessionKey,
         reserved: SessionHandle,
         turn: TurnFence,
-        readied: Option<(LaunchSpec, Prepared)>,
     ) -> Result<WakeOutcome, HibernationError> {
-        let outcome = self
-            .launch_once(adapter, key, reserved, turn, readied)
-            .await;
+        let outcome = self.launch_once(adapter, key, reserved, turn).await;
         self.transitioned(key);
         outcome
     }
 
-    /// The spec and prepared runtime for a launch of `key`; `prepare` may start a shared host, so it runs only past `resume_fence`.
+    /// The spec, prepared runtime and launch contract for a launch of `key`. `prepare` may start a shared host, so it
+    /// runs only past `resume_fence` and after a launch that cannot keep its tree in a scope durably uncovered it.
     async fn ready_launch(
         &self,
         adapter: &Arc<dyn RuntimeAdapter>,
         key: &SessionKey,
-    ) -> Result<(LaunchSpec, Prepared), Unready> {
-        let agent = key.agent_id.clone();
-        let fenced = store::write(&self.daemon, move |tx| Ok(store::resume_fence(tx, &agent)))
-            .await
-            .map_err(|error| Unready::Failed(error.into()))?;
+    ) -> Result<(LaunchSpec, Prepared, LaunchContract), Unready> {
+        let (agent, contract) = (key.agent_id.clone(), adapter.launch_contract());
+        let fenced = store::write(&self.daemon, move |tx| {
+            let fence = store::resume_fence(tx, &agent);
+            if fence.is_none() && contract != LaunchContract::Contained {
+                cgroup::uncover_agent(tx, &agent);
+            }
+            Ok(fence)
+        })
+        .await
+        .map_err(|error| Unready::Failed(error.into()))?;
         if let Some(fence) = fenced {
             return Err(Unready::Fenced(fence));
         }
@@ -1662,7 +1746,7 @@ impl Hibernator {
             .prepare(key, &spec)
             .await
             .map_err(|error| Unready::Failed(error.into()))?;
-        Ok((spec, prepared))
+        Ok((spec, prepared, contract))
     }
 
     async fn launch_once(
@@ -1671,15 +1755,10 @@ impl Hibernator {
         key: &SessionKey,
         reserved: SessionHandle,
         turn: TurnFence,
-        readied: Option<(LaunchSpec, Prepared)>,
     ) -> Result<WakeOutcome, HibernationError> {
         self.resume_step(ResumeStep::Reserved);
         let reserved_fence = reserved.fence();
-        let readied = match readied {
-            Some(readied) => Ok(readied),
-            None => self.ready_launch(adapter, key).await,
-        };
-        let (spec, prepared) = match readied {
+        let (spec, prepared, contract) = match self.ready_launch(adapter, key).await {
             Ok(readied) => readied,
             Err(Unready::Fenced(fence)) => {
                 let target = key.clone();
@@ -1704,11 +1783,13 @@ impl Hibernator {
             .clone()
             .filter(|_| adapter.seals_agent_bearer());
         let uri = prepared.control_channel_uri;
+        let scopes = Arc::clone(&self.scopes);
         let decided = store::write(&self.daemon, move |tx| {
             if closed.load(Ordering::SeqCst) {
                 let reverted = store::cancel_reservation(tx, &target, reserved_fence)?;
                 return Ok((
                     store::Spawn::Cancelled(reverted, DispatchBlock::ShuttingDown),
+                    None,
                     None,
                 ));
             }
@@ -1719,10 +1800,18 @@ impl Hibernator {
                 }
                 _ => None,
             };
-            Ok((decided, bearer))
+            let join = match &decided {
+                store::Spawn::Authorized(spawning) => {
+                    spawning.resume_attempt_id.as_deref().and_then(|attempt| {
+                        authorize_scope(tx, scopes.as_ref(), &target.agent_id, attempt, contract)
+                    })
+                }
+                store::Spawn::Cancelled(..) => None,
+            };
+            Ok((decided, bearer, join))
         })
         .await;
-        let (decided, bearer) = match decided {
+        let (decided, bearer, join) = match decided {
             Ok(decided) => decided,
             Err(StoreError::Effect(reason)) if reason.starts_with(BEARER_MINT_FAILED) => {
                 let target = key.clone();
@@ -1745,11 +1834,15 @@ impl Hibernator {
                 .insert(ENV_AGENT_TOKEN.to_owned(), minted.bearer().to_owned());
         }
         drop(bearer);
+        spec.scope_join = join.clone();
         self.resume_step(ResumeStep::Spawning);
         let fence = spawning.fence();
         let Some(binding) = spawning.binding() else {
-            let target = key.clone();
+            let (target, attempt) = (key.clone(), spawning.resume_attempt_id.clone());
             let held = store::write(&self.daemon, move |tx| {
+                if let Some(attempt) = &attempt {
+                    cgroup::invalidate(tx, attempt);
+                }
                 store::hold_for_recovery(tx, &target, fence)
             })
             .await;
@@ -1763,12 +1856,13 @@ impl Hibernator {
                 Err(PoolError::ResumeUnsupported(reason)) => {
                     tracing::info!(?key, %reason, "native resume unsupported; continuing via handoff");
                     let (target, closed) = (key.clone(), Arc::clone(&self.closed));
-                    let in_tx_token = token_id.clone();
+                    let (in_tx_token, in_tx_attempt) = (token_id.clone(), attempt.clone());
                     let fallback = store::write(&self.daemon, move |tx| {
                         let open = !closed.load(Ordering::SeqCst);
                         let fallback = store::resume_via_handoff(tx, &target, fence, turn, open)?;
                         if matches!(fallback, store::Spawn::Cancelled(..)) {
                             revoke_launch_bearer(tx, in_tx_token.as_deref())?;
+                            cgroup::revert(tx, &in_tx_attempt);
                         }
                         Ok(fallback)
                     })
@@ -1792,15 +1886,24 @@ impl Hibernator {
         let launch = match launched {
             Ok(launch) => launch,
             Err(error) => {
-                let (target, unstarted) = (key.clone(), proves_not_started(&error));
-                let in_tx_token = token_id.clone();
+                let unstarted = failed_unstarted(join.as_ref(), &error);
+                let error = match unstarted && !proves_not_started(&error) {
+                    true => PoolError::LaunchRefused(error.to_string()),
+                    false => error,
+                };
+                let target = key.clone();
+                let (in_tx_token, in_tx_attempt) = (token_id.clone(), attempt.clone());
                 let settled = store::write(&self.daemon, move |tx| match unstarted {
                     true => {
                         let reverted = store::revert_unstarted(tx, &target, fence)?;
                         revoke_launch_bearer(tx, in_tx_token.as_deref())?;
+                        cgroup::revert(tx, &in_tx_attempt);
                         Ok(reverted)
                     }
-                    false => store::hold_for_recovery(tx, &target, fence),
+                    false => {
+                        cgroup::invalidate(tx, &in_tx_attempt);
+                        store::hold_for_recovery(tx, &target, fence)
+                    }
                 })
                 .await;
                 if unstarted && settled.is_err() {
@@ -1811,18 +1914,21 @@ impl Hibernator {
             }
         };
         if let Err(error) = binding.check(adapter.runtime_class(), &launch) {
-            return Err(self.hold_rejected_launch(key, fence, error).await);
+            return Err(self.hold_rejected_launch(key, fence, &attempt, error).await);
         }
-        let (target, recorded) = (key.clone(), launch.clone());
-        if let Err(error) = store::write(&self.daemon, move |tx| {
-            store::record_launch(tx, &target, fence, &recorded)
+        let (target, recorded, in_tx_attempt) = (key.clone(), launch.clone(), attempt.clone());
+        let issued = match store::write(&self.daemon, move |tx| {
+            register_launch(tx, &target, fence, &recorded, &in_tx_attempt, join.as_ref())
         })
         .await
         {
-            return Err(self
-                .abandon_launch(adapter, key, fence, &attempt, &launch, error.into())
-                .await);
-        }
+            Ok(issued) => issued,
+            Err(error) => {
+                return Err(self
+                    .abandon_launch(adapter, key, fence, &attempt, &launch, error.into())
+                    .await);
+            }
+        };
         self.resume_step(ResumeStep::LaunchRecorded);
         let (target, committed, now_ms) = (key.clone(), launch.clone(), self.now_ms());
         let minted_pin = token_id.as_ref().map(|_| turn.pin_gen);
@@ -1831,6 +1937,9 @@ impl Hibernator {
                 .is_some_and(|minted| store::turn_fence(tx, &target.agent_id).pin_gen != minted)
             {
                 return Ok(None);
+            }
+            if issued.is_some_and(|id| !cgroup::authorized(tx.state(), &id)) {
+                return Err(authorization_voided());
             }
             store::commit_resumed(tx, &target, fence, &committed, now_ms).map(Some)
         })
@@ -1880,9 +1989,11 @@ impl Hibernator {
                 .await);
         }
         let (target, token) = (key.clone(), token_id.map(str::to_owned));
+        let attempt = attempt.to_owned();
         let reverted = store::write(&self.daemon, move |tx| {
             let reverted = store::revert_unstarted(tx, &target, fence)?;
             revoke_launch_bearer(tx, token.as_deref())?;
+            cgroup::revert(tx, &attempt);
             Ok(reverted)
         })
         .await;
@@ -1914,11 +2025,13 @@ impl Hibernator {
         &self,
         key: &SessionKey,
         fence: store::Fence,
+        attempt: &str,
         error: PoolError,
     ) -> HibernationError {
         tracing::warn!(?key, %error, "launch rejected by its binding; held for reconciliation");
-        let target = key.clone();
+        let (target, attempt) = (key.clone(), attempt.to_owned());
         if let Err(hold) = store::write(&self.daemon, move |tx| {
+            cgroup::invalidate(tx, &attempt);
             store::hold_for_recovery(tx, &target, fence)
         })
         .await
@@ -1941,6 +2054,7 @@ impl Hibernator {
     ) -> HibernationError {
         let (target, attempt, recorded) = (key.clone(), attempt.to_owned(), launch.clone());
         let held = store::write(&self.daemon, move |tx| {
+            cgroup::invalidate(tx, &attempt);
             if store::load(tx.sql, &target)?.is_some_and(|row| row.fence() == fence) {
                 store::hold_for_recovery(tx, &target, fence)?;
             }
@@ -2303,10 +2417,7 @@ impl Hibernator {
             Some(Committed::Hibernated(_)) => Ok(Reconciled::Hibernated),
             Some(Committed::TurnWon(reserved, _, turn)) => {
                 let key = reserved.key.clone();
-                match self
-                    .launch_reserved(&adapter, &key, reserved, turn, None)
-                    .await
-                {
+                match self.launch_reserved(&adapter, &key, reserved, turn).await {
                     Ok(outcome) => Ok(Reconciled::TurnResumed(outcome)),
                     Err(HibernationError::Pool(_)) => self.settled_outcome(&key).await,
                     Err(error) => Err(error),
@@ -2332,11 +2443,24 @@ impl Hibernator {
                 .check(adapter.runtime_class(), &reattached.launch)
                 .is_ok()
         {
-            let now_ms = self.now_ms();
-            store::write(&self.daemon, move |tx| {
-                store::commit_resumed(tx, &key, fence, &reattached.launch, now_ms)
+            let (now_ms, attempt) = (self.now_ms(), binding.resume_attempt_id.clone());
+            let committed = store::write(&self.daemon, move |tx| {
+                match store::commit_resumed(tx, &key, fence, &reattached.launch, now_ms) {
+                    Ok(_) => Ok(true),
+                    // A REVOKING lease holds this one session with its verified binding and identity; boot goes on.
+                    Err(StoreError::Blocked(DispatchBlock::AdmissionFenced)) => {
+                        store::hold_for_recovery(tx, &key, fence)?;
+                        let launch = &reattached.launch;
+                        store::record_held_launch(tx, &key, fence.session_gen, &attempt, launch)?;
+                        Ok(false)
+                    }
+                    Err(error) => Err(error),
+                }
             })
             .await?;
+            if !committed {
+                return Ok(Reconciled::RecoveryHold);
+            }
             self.committed_warm();
             return Ok(Reconciled::Reattached);
         }

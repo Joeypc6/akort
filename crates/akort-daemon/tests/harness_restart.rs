@@ -976,10 +976,11 @@ async fn lease_revoked_between_plan_and_seed_stamp() {
         "no seed reached the provider"
     );
     let session = rig.session().await;
+    // D6/H6: commit_resumed refuses warm once the lease is REVOKING, so the launch is abandoned into a hold.
     assert_eq!(
         (session.state, session.session_gen),
-        (HandleState::Warm, 2),
-        "the relaunch itself ran before the fence"
+        (HandleState::RecoveryHold, 2),
+        "the relaunch reached the fence before warm"
     );
     let rows = rig.restarts().await;
     assert_eq!(rows.len(), 1);
