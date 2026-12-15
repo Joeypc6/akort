@@ -291,8 +291,9 @@ fn rss_probe_child() {
     }
     let before = vm_hwm_kib();
     let outcome = attempt(&repo, base, head, &config);
+    let after = vm_hwm_kib();
     assert_big_outcome(&config, &outcome);
-    println!("RSS_PROBE before_kib={before} after_kib={}", vm_hwm_kib());
+    println!("RSS_PROBE before_kib={before} after_kib={after}");
 }
 
 #[test]
@@ -318,22 +319,24 @@ fn sixteen_mib_over_a_thousand_paths_streams_within_budget() {
         snapshot_only = snapshot_only.min(elapsed);
     }
 
-    akort_test_alloc::reset_peak();
-    let heap_before = akort_test_alloc::current();
     let mut walls = Vec::new();
+    let mut heap_peak = 0;
     let mut last = None;
     for _ in 0..TIMED_RUNS {
+        let heap_before = akort_test_alloc::current();
+        akort_test_alloc::reset_peak();
         let started = Instant::now();
         let outcome = attempt(&repo, &base, &head, &config);
         let elapsed = started.elapsed();
+        let peak = akort_test_alloc::peak().saturating_sub(heap_before);
         assert_big_outcome(&config, &outcome);
+        heap_peak = heap_peak.max(peak);
         walls.push(elapsed);
         last = Some(outcome);
     }
     let outcome = last.expect("at least one timed run");
     let wall = *walls.iter().min().expect("walls");
     let net = wall.saturating_sub(snapshot_only);
-    let heap_peak = akort_test_alloc::peak().saturating_sub(heap_before);
     let (hwm_before, hwm_after) = fresh_process_vm_hwm(dir.path(), &repo, &base, &head);
     let hwm_delta = hwm_after.saturating_sub(hwm_before);
 
