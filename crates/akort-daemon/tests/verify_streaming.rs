@@ -1523,3 +1523,122 @@ async fn out_of_scope_rename_path_settles_failed_through_the_daemon() {
     assert_eq!(f.attestation().passed, Some(false));
     assert_eq!(f.attestation().diffstat, Some(DiffCounts::default()));
 }
+
+#[test]
+fn every_directory_a_first_attempt_creates_is_fsynced_with_its_parent() {
+    let _serial = serial();
+    let dir = TestDir::new("fsync-chain");
+    let repo = init_repo(dir.path());
+    put(&repo, "a.txt", "one\n");
+    let base = commit_all(&repo, "base");
+    put(&repo, "a.txt", "one\ntwo\n");
+    let head = commit_all(&repo, "head");
+    let nested = dir.path().join("deep/er/manifests");
+    let config = VerifyConfig {
+        snapshot_root: Some(dir.path().join("wt")),
+        manifest_root: Some(nested.clone()),
+        ..VerifyConfig::default()
+    };
+    let (outcome, synced) = VerifyConfig::dir_syncs_of(|| attempt(&repo, &base, &head, &config));
+    assert!(outcome.passed, "{outcome:?}");
+    for created in [
+        dir.path().join("deep"),
+        dir.path().join("deep/er"),
+        nested.clone(),
+        nested.join("spool"),
+        nested.join("attempts"),
+        nested.join("sha256"),
+    ] {
+        let parent = created.parent().expect("parent").to_owned();
+        assert!(
+            synced.contains(&created) && synced.contains(&parent),
+            "{created:?} and its parent must be fsynced: {synced:?}"
+        );
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+fn journal_file(f: &Fixture, attempt_id: &str) -> PathBuf {
+    f.config
+        .manifest_root
+        .as_ref()
+        .expect("root")
+        .join("attempts")
+        .join(format!("{attempt_id}.json"))
+}
+
+#[tokio::test]
+async fn a_manifest_metadata_error_keeps_the_claim_and_never_reruns() {
+    let _serial = serial();
+    let f = fixture("stat-error").await;
+    let attempt_id = f.attempt().await;
+    let outcome = run_one(&f.daemon, &f.config, StopAt::ManifestDurable)
+        .await
+        .expect("run")
+        .expect("claimed");
+    let manifest = manifest_path(&f.config, &outcome.manifest.digest).expect("path");
+    let shards = manifest.parent().expect("sha256 dir").to_owned();
+    set_mode(&shards, 0o000);
+    let swept = sweep_orphans(&f.daemon, &f.config, f.daemon.now()).await;
+    let (state, journaled) = (
+        f.outbox(&attempt_id),
+        journal_file(&f, &attempt_id).exists(),
+    );
+    set_mode(&shards, 0o755);
+    swept.expect("sweep");
+    assert_eq!(state, "claimed", "an EACCES stat is not absence");
+    assert!(journaled, "the recovery journal is kept for the next pass");
+    assert_eq!(f.attestation().passed, None);
+
+    sweep_orphans(&f.daemon, &f.config, f.daemon.now())
+        .await
+        .expect("retry sweep");
+    let settled = f.attestation();
+    assert_eq!(settled.passed, Some(true));
+    assert_eq!(
+        settled.claim_generation, 1,
+        "settled from the journal, never re-run"
+    );
+    assert_eq!(f.outbox(&attempt_id), "done");
+    assert_eq!(
+        read_manifest_counts(&f.config, &outcome.manifest.digest).ok(),
+        settled.diffstat
+    );
+}
+
+#[tokio::test]
+async fn the_orphan_gc_keeps_a_manifest_a_claimed_journal_references() {
+    let _serial = serial();
+    let f = fixture("gc-claimed").await;
+    let attempt_id = f.attempt().await;
+    let outcome = run_one(&f.daemon, &f.config, StopAt::ManifestDurable)
+        .await
+        .expect("run")
+        .expect("claimed");
+    let manifest = manifest_path(&f.config, &outcome.manifest.digest).expect("path");
+    set_mode(&manifest, 0o000);
+    let swept = sweep_orphans(
+        &f.daemon,
+        &f.config,
+        chrono::Utc::now() + chrono::TimeDelta::hours(48),
+    )
+    .await;
+    let (state, kept) = (f.outbox(&attempt_id), manifest.exists());
+    if kept {
+        set_mode(&manifest, 0o644);
+    }
+    swept.expect("sweep");
+    assert_eq!(state, "claimed", "an unreadable manifest keeps the claim");
+    assert!(kept, "the GC skips a digest a claimed journal still names");
+
+    sweep_orphans(&f.daemon, &f.config, f.daemon.now())
+        .await
+        .expect("retry sweep");
+    assert_eq!(f.attestation().passed, Some(true));
+    assert_eq!(f.attestation().claim_generation, 1, "no re-run");
+    assert_eq!(f.outbox(&attempt_id), "done");
+}

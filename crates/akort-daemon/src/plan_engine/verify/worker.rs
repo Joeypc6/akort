@@ -643,7 +643,7 @@ fn publish_manifest(config: &VerifyConfig, attempt_id: &str, digest: &str) -> io
     let spool = spool_path(manifest_root, attempt_id);
     let dir = target.parent().unwrap_or(manifest_root);
     durable_dir(dir)?;
-    if !(target.exists() && !spool.exists()) {
+    if !(present(&target)? && !present(&spool)?) {
         if injected_publish_fault(attempt_id) {
             return Err(io::Error::other("injected publish fault"));
         }
@@ -653,15 +653,68 @@ fn publish_manifest(config: &VerifyConfig, attempt_id: &str, digest: &str) -> io
     sync_dir(spool.parent().unwrap_or(manifest_root))
 }
 
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+thread_local! {
+    static DIR_SYNCS: std::cell::RefCell<Option<Vec<PathBuf>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Creates `dir` and fsyncs it and its parent, so a new directory entry survives a crash.
+impl VerifyConfig {
+    /// Test seam: runs `work` on this thread and returns every directory it fsynced, in order.
+    #[doc(hidden)]
+    pub fn dir_syncs_of<T>(work: impl FnOnce() -> T) -> (T, Vec<PathBuf>) {
+        let previous = DIR_SYNCS.replace(Some(Vec::new()));
+        let value = work();
+        (value, DIR_SYNCS.replace(previous).unwrap_or_default())
+    }
+}
+
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()?;
+    DIR_SYNCS.with_borrow_mut(|log| {
+        if let Some(log) = log {
+            log.push(dir.to_owned());
+        }
+    });
+    Ok(())
+}
+
+/// Existence that fails closed: only `NotFound` means absent, any other metadata error propagates.
+fn present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Creates `dir` and each missing ancestor below the first existing one, fsyncing every new directory and its parent.
 fn durable_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    sync_dir(dir)?;
-    dir.parent().map_or(Ok(()), sync_dir)
+    let mut missing = Vec::new();
+    let mut cursor = dir;
+    while !present(cursor)? {
+        missing.push(cursor);
+        cursor = parent_dir(cursor);
+    }
+    if missing.is_empty() {
+        sync_dir(dir)?;
+        return sync_dir(parent_dir(dir));
+    }
+    for new in missing.into_iter().rev() {
+        match fs::create_dir(new) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        sync_dir(new)?;
+        sync_dir(parent_dir(new))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -755,7 +808,7 @@ fn read_journal(config: &VerifyConfig, attempt_id: &str) -> io::Result<Option<At
     };
     let sealed = (outcome.manifest.digest.clone(), outcome.manifest.size_bytes);
     let path = manifest_path(config, &outcome.manifest.digest)?;
-    if !path.exists() {
+    if !present(&path)? {
         let spool = spool_path(roots(config)?.1, attempt_id);
         match digest_file(&spool) {
             Ok(found) if found == sealed => {}
@@ -845,9 +898,7 @@ fn remove_worktree(repo: &Path, home: &Path, dir: &Path) {
         ],
     );
     let _ = git_ok(repo, home, &["worktree".as_ref(), "prune".as_ref()]);
-    if dir.exists() {
-        let _ = fs::remove_dir_all(dir);
-    }
+    let _ = fs::remove_dir_all(dir);
 }
 
 /// Reads at most one byte of status output, so a heavily mutated tree costs nothing to reject.
@@ -1031,7 +1082,36 @@ fn clean_attempt(config: &VerifyConfig, attempt_id: &str, repo_root: Option<Stri
     }
 }
 
-/// Removes files of attempts not in flight, deciding each under the `IN_FLIGHT` lock claims take; snapshots move to `.trash` under it and are deleted after.
+/// The sweep's referenced set, held under the `IN_FLIGHT` lock every claim registers under, so nothing live is declared orphaned.
+struct Live<'a> {
+    flying: std::sync::MutexGuard<'static, BTreeSet<String>>,
+    claimed: &'a BTreeSet<String>,
+}
+
+impl Live<'_> {
+    /// Executing here or claimed in the ledger: its spool, snapshot and journal stay.
+    fn holds(&self, attempt_id: &str) -> bool {
+        self.flying.contains(attempt_id) || self.claimed.contains(attempt_id)
+    }
+
+    /// Settled manifests plus every digest a surviving (unsettled) journal names; `None` skips GC when a journal is unreadable.
+    fn digests(&self, journals: &Path, settled: &BTreeSet<String>) -> Option<BTreeSet<String>> {
+        let mut kept = settled.clone();
+        for path in dir_entries(journals) {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            if let Ok(outcome) = serde_json::from_slice::<AttemptOutcome>(&bytes) {
+                kept.insert(outcome.manifest.digest);
+            }
+        }
+        Some(kept)
+    }
+}
+
+/// Removes files of attempts no `Live` set holds, deciding everything under the claim lock; snapshots move to `.trash` under it and are deleted after.
 fn sweep_files(
     config: &VerifyConfig,
     referenced: &BTreeSet<String>,
@@ -1059,41 +1139,45 @@ fn sweep_files(
     let spools = dir_entries(&manifest_root.join("spool"));
     let snapshots = dir_entries(snapshot_root);
     after_listing();
-    for path in spools {
-        let attempt_id = stem(&path);
-        let journaled = journal_path(config, &attempt_id).is_ok_and(|journal| journal.exists());
-        let flying = in_flight();
-        if !flying.contains(&attempt_id) && !journaled {
-            let _ = fs::remove_file(&path);
+    {
+        let live = Live {
+            flying: in_flight(),
+            claimed,
+        };
+        for path in spools {
+            let attempt_id = stem(&path);
+            let journaled = journal_path(config, &attempt_id)
+                .and_then(|journal| present(&journal))
+                .unwrap_or(true);
+            if !live.holds(&attempt_id) && !journaled {
+                let _ = fs::remove_file(&path);
+            }
         }
-    }
-    for path in snapshots {
-        if path == trash {
-            continue;
+        for path in snapshots {
+            if path != trash && !live.holds(&stem(&path)) {
+                let _ = fs::create_dir_all(&trash);
+                let _ = fs::rename(&path, trash.join(uuid::Uuid::now_v7().to_string()));
+            }
         }
-        let flying = in_flight();
-        if !flying.contains(&stem(&path)) {
-            let _ = fs::create_dir_all(&trash);
-            let _ = fs::rename(&path, trash.join(uuid::Uuid::now_v7().to_string()));
+        let journals = manifest_root.join("attempts");
+        for path in dir_entries(&journals) {
+            if !live.holds(&stem(&path)) && older(&path) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        if let Some(kept) = live.digests(&journals, referenced) {
+            for path in dir_entries(&manifest_root.join("sha256")) {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                if !kept.contains(&format!("sha256:{name}")) && older(&path) {
+                    let _ = fs::remove_file(&path);
+                }
+            }
         }
     }
     let _ = fs::remove_dir_all(&trash);
-    for path in dir_entries(&manifest_root.join("attempts")) {
-        let attempt_id = stem(&path);
-        let flying = in_flight();
-        if !flying.contains(&attempt_id) && !claimed.contains(&attempt_id) && older(&path) {
-            let _ = fs::remove_file(&path);
-        }
-    }
-    for path in dir_entries(&manifest_root.join("sha256")) {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        if !referenced.contains(&format!("sha256:{name}")) && older(&path) {
-            let _ = fs::remove_file(&path);
-        }
-    }
     if let Ok(home) = TempHome::new() {
         for repo in repos {
             let _ = git_ok(
