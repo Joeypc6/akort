@@ -2346,14 +2346,34 @@ impl ExternalMcpPool {
         full_tool_name: &str,
         args: Value,
     ) -> Result<ToolCallResult, McpError> {
+        self.call_tool_in_session(daemon, actor, full_tool_name, args, None)
+            .await
+    }
+
+    /// `call_tool` for a call made inside an MCP session; the session id is recorded on the `tool_results` row.
+    pub async fn call_tool_in_session(
+        &self,
+        daemon: &Arc<AkortDaemon>,
+        actor: &Actor,
+        full_tool_name: &str,
+        args: Value,
+        mcp_session_id: Option<&str>,
+    ) -> Result<ToolCallResult, McpError> {
         let scope = self.resolve_actor_scope(actor).ok_or_else(|| {
             McpError::PermissionDenied(
                 "actor has no bound external MCP credential/workspace scope".into(),
             )
         })?;
         let spec = self.spec_in_scope(&scope, full_tool_name)?;
-        self.call_tool_with_spec(daemon, actor, &spec, full_tool_name, args)
-            .await
+        self.call_tool_with_spec_in_session(
+            daemon,
+            actor,
+            &spec,
+            full_tool_name,
+            args,
+            mcp_session_id,
+        )
+        .await
     }
 
     pub async fn call_tool_for_scope(
@@ -2405,6 +2425,19 @@ impl ExternalMcpPool {
         full_tool_name: &str,
         args: Value,
     ) -> Result<ToolCallResult, McpError> {
+        self.call_tool_with_spec_in_session(daemon, actor, spec, full_tool_name, args, None)
+            .await
+    }
+
+    pub async fn call_tool_with_spec_in_session(
+        &self,
+        daemon: &Arc<AkortDaemon>,
+        actor: &Actor,
+        spec: &ExternalMcpServerSpec,
+        full_tool_name: &str,
+        args: Value,
+        mcp_session_id: Option<&str>,
+    ) -> Result<ToolCallResult, McpError> {
         spec.validate()?;
         let (server_key, raw_tool_name) = parse_external_tool_name(full_tool_name)?;
         if server_key != spec.server_key {
@@ -2453,6 +2486,7 @@ impl ExternalMcpPool {
             spec,
             full_tool_name,
             &request_id,
+            mcp_session_id,
         )
         .await?;
         let rpc_res = entry
@@ -2656,6 +2690,7 @@ impl ClaimLease {
         spec: &ExternalMcpServerSpec,
         tool_key: &str,
         call_id: &str,
+        mcp_session_id: Option<&str>,
     ) -> Result<Option<Self>, McpError> {
         if !matches!(actor.kind, ActorKind::Agent { .. }) {
             return Ok(None);
@@ -2664,17 +2699,19 @@ impl ClaimLease {
         let (daemon, task_settlers) = (daemon.clone(), settlers.clone());
         let (actor, tool_key, call_id) = (actor.clone(), tool_key.to_owned(), call_id.to_owned());
         let spec = spec.clone();
+        let mcp_session_id = mcp_session_id.map(str::to_owned);
         settlers
             .spawn(async move {
-                let leased = claim_external_tool_effect(&daemon, &actor, &spec, &call_id)
-                    .await
-                    .map(|claim| Self {
-                        daemon,
-                        settlers: task_settlers,
-                        actor,
-                        tool_key,
-                        claim: Some(claim),
-                    });
+                let leased =
+                    claim_external_tool_effect(&daemon, &actor, &spec, &call_id, mcp_session_id)
+                        .await
+                        .map(|claim| Self {
+                            daemon,
+                            settlers: task_settlers,
+                            actor,
+                            tool_key,
+                            claim: Some(claim),
+                        });
                 // An unsent lease (caller gone) drops here, which releases its claim.
                 let _ = lease_tx.send(leased);
             })
@@ -2811,8 +2848,8 @@ fn record_tool_result(
 ) -> Result<(), crate::error::Rejection> {
     tx.sql
         .execute(
-            "INSERT OR REPLACE INTO tool_results (turn_id, call_id, agent_id, tool_key, executed_on, outcome, pin_generation, committed_cursor)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT OR REPLACE INTO tool_results (turn_id, call_id, agent_id, tool_key, executed_on, outcome, pin_generation, committed_cursor, session_gen, mcp_session_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 claim.turn_id,
                 claim.call_id,
@@ -2822,6 +2859,8 @@ fn record_tool_result(
                 outcome,
                 claim.pin_generation as i64,
                 tx.next_cursor as i64,
+                claim.session_gen,
+                claim.mcp_session_id,
             ],
         )
         .map(|_| ())
@@ -2839,6 +2878,9 @@ struct ExternalEffectClaim {
     pin_generation: u64,
     server_key: String,
     server_generation: u64,
+    /// The agent's live session generation at claim time; `None` when it has no open session.
+    session_gen: Option<i64>,
+    mcp_session_id: Option<String>,
 }
 
 async fn claim_external_tool_effect(
@@ -2846,6 +2888,7 @@ async fn claim_external_tool_effect(
     actor: &Actor,
     spec: &ExternalMcpServerSpec,
     call_id: &str,
+    mcp_session_id: Option<String>,
 ) -> Result<ExternalEffectClaim, McpError> {
     let ActorKind::Agent {
         agent_id,
@@ -2886,6 +2929,10 @@ async fn claim_external_tool_effect(
                 return Err(crate::error::issue(code));
             }
             let (turn_id, turn_generation) = current_turn(tx, &aid);
+            let session_gen = session_store::live_session(tx, &aid)
+                .ok()
+                .flatten()
+                .map(|handle| handle.session_gen);
             let effect_key = format!("mcp-ext:{turn_id}:{cid}");
             tx.sql
                 .execute(
@@ -2904,6 +2951,8 @@ async fn claim_external_tool_effect(
                 pin_generation: pin_gen,
                 server_key,
                 server_generation,
+                session_gen,
+                mcp_session_id,
             }))
         })
         .await
@@ -4367,6 +4416,7 @@ mod tests {
             &rig.spec(),
             TOOL,
             "call-spill",
+            None,
         )
         .await
         .expect("claim")

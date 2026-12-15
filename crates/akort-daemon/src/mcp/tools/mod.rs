@@ -531,6 +531,25 @@ fn resolve_request_id(args: &Map<String, Value>) -> Result<String, McpError> {
     }
 }
 
+/// Resolves the call's `client_request_id` once and writes it into `args`, so dispatch and any error JSON share one id.
+/// `None` when `args` is not an object or names an invalid id; dispatch then reports that error itself.
+pub fn stamp_request_id(args: &mut Value) -> Option<String> {
+    let map = match args {
+        Value::Object(map) => map,
+        Value::Null => {
+            *args = Value::Object(Map::new());
+            args.as_object_mut()?
+        }
+        _ => return None,
+    };
+    let request_id = resolve_request_id(map).ok()?;
+    map.insert(
+        "client_request_id".into(),
+        Value::String(request_id.clone()),
+    );
+    Some(request_id)
+}
+
 fn default_target(
     daemon: &AkortDaemon,
     actor: &Actor,

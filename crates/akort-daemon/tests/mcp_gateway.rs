@@ -1382,3 +1382,253 @@ async fn an_unrelated_servers_listing_failure_does_not_change_unknown_tool_resol
     );
     rig.stop().await;
 }
+
+mod wave3c_e {
+    use super::*;
+    use akort_daemon::authz::effective_role_class;
+    use akort_daemon::harness::ROLE_CONFIG_META_PREFIX;
+
+    async fn sql(daemon: &AkortDaemon, statement: &'static str, args: Vec<String>) {
+        daemon
+            .host(move |tx| {
+                tx.sql
+                    .execute(statement, rusqlite::params_from_iter(args))
+                    .map_err(|_| akort_daemon::error::issue(v1::IssueCode::Unsupported))?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("sql");
+    }
+
+    async fn configure_role(daemon: &AkortDaemon, role: &str) {
+        sql(
+            daemon,
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '{}')",
+            vec![format!("{ROLE_CONFIG_META_PREFIX}{role}")],
+        )
+        .await;
+    }
+
+    async fn set_base(daemon: &AkortDaemon, role: &str, base: &str) {
+        sql(
+            daemon,
+            "INSERT OR REPLACE INTO custom_role_bases (role_key, base_role, updated_at) VALUES (?1, ?2, 'now')",
+            vec![role.to_owned(), base.to_owned()],
+        )
+        .await;
+    }
+
+    async fn class_of(daemon: &AkortDaemon, role: &str) -> Option<CanonicalRole> {
+        let role = role.to_owned();
+        daemon
+            .query_ledger(move |conn| Ok(effective_role_class(conn, &role)))
+            .await
+            .expect("query")
+    }
+
+    fn error_of(result: &Value) -> &Value {
+        &result["structuredContent"]["error"]
+    }
+
+    #[tokio::test]
+    async fn e_error_json_carries_the_callers_client_request_id() {
+        let rig = Rig::start("mcp-gw-e-error-id").await;
+        let worker = rig
+            .mint("agent-mcp-worker", "implementer", ids::MISSION_LIVE)
+            .await;
+        let supplied = akort_proto::new_request_id();
+        let denied = rig
+            .call(
+                &worker,
+                "akort.spawn_lead",
+                json!({ "task": "x", "client_request_id": supplied }),
+            )
+            .await;
+        assert_eq!(denied["isError"], json!(true), "{denied}");
+        assert_eq!(error_of(&denied)["client_request_id"], json!(supplied));
+        assert_eq!(denied["_meta"]["client_request_id"], json!(supplied));
+
+        let minted = rig
+            .call(&worker, "akort.spawn_lead", json!({ "task": "x" }))
+            .await;
+        let id = error_of(&minted)["client_request_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a minted id is reported: {minted}"));
+        akort_proto::parse_request_id("client_request_id", id).expect("minted id is a v7 uuid");
+        assert_ne!(id, supplied);
+
+        let lead = rig.mint("agent-mcp-lead", "lead", ids::MISSION_LIVE).await;
+        let malformed = rig
+            .call(
+                &lead,
+                "akort.plan_manage",
+                json!({ "action": "list_nodes", "client_request_id": "not-a-uuid" }),
+            )
+            .await;
+        assert_eq!(malformed["isError"], json!(true), "{malformed}");
+        assert_eq!(error_of(&malformed)["code"], json!("INVALID_ARGUMENT"));
+        assert!(error_of(&malformed)["client_request_id"].is_null());
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn e_tool_results_rows_carry_session_gen_and_mcp_session_id() {
+        let fake = Arc::new(FakeExternal::default());
+        let pool =
+            ExternalMcpPool::with_config(ExternalPoolConfig::new().with_http_client(fake.clone()));
+        pool.register_server(
+            ExternalMcpServerSpec::new(
+                "docs",
+                ExternalMcpTransport::StreamableHttp {
+                    url: "http://127.0.0.1:1/cred/ws".into(),
+                    headers: BTreeMap::new(),
+                },
+                "cred",
+                "ws",
+            )
+            .with_allowed_roles(["lead"])
+            .with_generation(1),
+        )
+        .expect("register");
+        pool.bind_agent_scope("agent-mcp-lead", "cred", "ws")
+            .expect("bind");
+        let dir = ShortDir::new();
+        let daemon = open_in(&dir);
+        commit_external_server(&daemon, "docs", 1).await;
+        let rig = Rig::serve(dir, daemon, pool).await;
+        let lead = rig.mint("agent-mcp-lead", "lead", ids::MISSION_LIVE).await;
+        sql(
+            &rig.daemon,
+            "INSERT INTO session_handles (agent_id, harness_key, provider_key, account_key, state, session_gen)
+             VALUES (?1, '', 'provider', '', 'warm', 7)",
+            vec!["agent-mcp-lead".to_owned()],
+        )
+        .await;
+
+        let init = rig
+            .post(
+                Some(&lead),
+                &[],
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            )
+            .await;
+        assert_eq!(init.status, 200, "{}", init.text());
+        let sid = init.session_id();
+        let call = rig
+            .post(
+                Some(&lead),
+                &[("mcp-session-id", &sid)],
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                         "params": { "name": "ext__docs__lookup", "arguments": {} } }),
+            )
+            .await;
+        assert_eq!(call.status, 200, "{}", call.text());
+        assert_eq!(call.json()["result"]["isError"], json!(false));
+
+        let rows = rig
+            .daemon
+            .query_ledger(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT agent_id, session_gen, mcp_session_id FROM tool_results")
+                    .expect("prepare");
+                Ok(stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })
+                    .expect("query")
+                    .collect::<Result<Vec<_>, _>>()
+                    .expect("rows"))
+            })
+            .await
+            .expect("ledger");
+        assert_eq!(
+            rows,
+            vec![("agent-mcp-lead".to_owned(), Some(7), Some(sid))]
+        );
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn e_custom_role_base_resolution_follows_d10() {
+        let rig = Rig::start("mcp-gw-e-roles").await;
+        let daemon = &rig.daemon;
+        for role in ["with-base", "no-base", "bad-base", "root-base", "sub-base"] {
+            configure_role(daemon, role).await;
+        }
+        set_base(daemon, "with-base", "implementer").await;
+        set_base(daemon, "bad-base", "not-a-role").await;
+        set_base(daemon, "root-base", "root").await;
+        set_base(daemon, "sub-base", "sub_coordinator").await;
+        set_base(daemon, "unconfigured", "implementer").await;
+
+        assert_eq!(
+            class_of(daemon, "with-base").await,
+            Some(CanonicalRole::Implementer)
+        );
+        assert_eq!(
+            class_of(daemon, "no-base").await,
+            Some(CanonicalRole::Researcher)
+        );
+        for denied in [
+            "bad-base",
+            "root-base",
+            "sub-base",
+            "unknown",
+            "unconfigured",
+        ] {
+            assert_eq!(class_of(daemon, denied).await, None, "{denied}");
+        }
+        assert_eq!(class_of(daemon, "lead").await, Some(CanonicalRole::Lead));
+        rig.stop().await;
+    }
+
+    #[tokio::test]
+    async fn e_tool_catalog_follows_the_custom_role_base_and_denies_an_invalid_one() {
+        let rig = Rig::start("mcp-gw-e-catalog").await;
+        let daemon = &rig.daemon;
+        configure_role(daemon, "auditor").await;
+        configure_role(daemon, "scribe").await;
+        set_base(daemon, "auditor", "implementer").await;
+        let auditor = rig
+            .mint("agent-mcp-auditor", "auditor", ids::MISSION_LIVE)
+            .await;
+        let scribe = rig
+            .mint("agent-mcp-scribe", "scribe", ids::MISSION_LIVE)
+            .await;
+        let implementer = rig
+            .mint("agent-mcp-impl", "implementer", ids::MISSION_LIVE)
+            .await;
+        let researcher = rig
+            .mint("agent-mcp-research", "researcher", ids::MISSION_LIVE)
+            .await;
+
+        assert_eq!(
+            rig.tool_names(&auditor).await,
+            rig.tool_names(&implementer).await
+        );
+        assert_eq!(
+            rig.tool_names(&scribe).await,
+            rig.tool_names(&researcher).await
+        );
+
+        set_base(daemon, "auditor", "root").await;
+        let denied = rig
+            .post(
+                Some(&auditor),
+                &[],
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            )
+            .await;
+        assert_eq!(denied.status, 403, "{}", denied.text());
+        assert_eq!(
+            denied.json()["error"]["data"]["akort_code"],
+            json!("PERMISSION_DENIED")
+        );
+        rig.stop().await;
+    }
+}
