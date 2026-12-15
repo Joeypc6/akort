@@ -1452,9 +1452,27 @@ fn wave3c_contract_extensions() {
     let hit = message("DocSectionHit");
     assert_field(&hit, "section_slug", 6, Type::String, None);
     assert_field(&hit, "token_estimate", 7, Type::Uint64, None);
-    assert_field(&message("DocsForFilesResponse"), "truncated", 2, Type::Bool, None);
-    assert_field(&message("LaneVerificationSummary"), "failed_entries_total", 5, Type::Uint64, None);
-    assert_field(&message("LeadScopePatch"), "clear_plan_node_id", 9, Type::Bool, None);
+    assert_field(
+        &message("DocsForFilesResponse"),
+        "truncated",
+        2,
+        Type::Bool,
+        None,
+    );
+    assert_field(
+        &message("LaneVerificationSummary"),
+        "failed_entries_total",
+        5,
+        Type::Uint64,
+        None,
+    );
+    assert_field(
+        &message("LeadScopePatch"),
+        "clear_plan_node_id",
+        9,
+        Type::Bool,
+        None,
+    );
     let upsert = message("DocsUpsertRequest");
     assert_field(&upsert, "body", 3, Type::Bytes, None);
     assert_field(&upsert, "expected_revision", 4, Type::Uint64, None);
