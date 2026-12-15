@@ -658,7 +658,14 @@ async fn non_200_maps_to_classified_errors_without_touching_the_transcript() {
         .await
         .unwrap_err();
     for (err, status) in [(&unavailable, "503"), (&limited, "429")] {
-        let PoolError::Launch(message) = err else {
+        let PoolError::Refused { signal, .. } = err else {
+            panic!("a pre-stream {status} is a typed refusal: {err:?}");
+        };
+        assert_eq!(
+            signal.http_status.map(|code| code.to_string()).as_deref(),
+            Some(status)
+        );
+        let PoolError::Launch(message) = err.unrefused() else {
             panic!("unexpected error {err:?}");
         };
         assert_eq!(message.split_whitespace().nth(1), Some(status), "{message}");
@@ -1315,7 +1322,10 @@ async fn untrusted_tls_certificate_is_refused_before_any_request() {
         adapter.reconcile_turn(&launch, "intent-1").await,
         TurnReconcile::NotExecuted
     );
-    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Unreachable);
+    assert_eq!(
+        adapter.probe(&probe_target("acct")).await,
+        ProbeOutcome::Unreachable
+    );
 }
 
 #[tokio::test]
@@ -1436,7 +1446,10 @@ async fn route_without_endpoint_or_with_unsafe_url_is_refused() {
             matches!(open(&adapter).await, Err(PoolError::LaunchRefused(_))),
             "{url}"
         );
-        assert_eq!(adapter.probe("acct").await, ProbeOutcome::Unsupported);
+        assert_eq!(
+            adapter.probe(&probe_target("acct")).await,
+            ProbeOutcome::Unsupported
+        );
     }
     for url in [
         "http://127.0.0.1:8000",
@@ -1668,7 +1681,11 @@ async fn probe_counts_any_http_answer_below_500_as_reachable_and_sends_no_bearer
             ..LocalV1Config::default()
         })
         .with_endpoints(routes(&[("acct", &base, secret.clone())]));
-        assert_eq!(adapter.probe("acct").await, expected, "{status}");
+        assert_eq!(
+            adapter.probe(&probe_target("acct")).await,
+            expected,
+            "{status}"
+        );
         let hits = state.hits.lock();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].get("authorization").is_none());
@@ -1689,10 +1706,22 @@ async fn probe_is_account_specific_and_bounded() {
         ("dead", &dead, None),
         ("stalled", &stalled, None),
     ]));
-    assert_eq!(adapter.probe("alive").await, ProbeOutcome::Reachable);
-    assert_eq!(adapter.probe("dead").await, ProbeOutcome::Unreachable);
-    assert_eq!(adapter.probe("stalled").await, ProbeOutcome::Unreachable);
-    assert_eq!(adapter.probe("unrouted").await, ProbeOutcome::Unsupported);
+    assert_eq!(
+        adapter.probe(&probe_target("alive")).await,
+        ProbeOutcome::Reachable
+    );
+    assert_eq!(
+        adapter.probe(&probe_target("dead")).await,
+        ProbeOutcome::Unreachable
+    );
+    assert_eq!(
+        adapter.probe(&probe_target("stalled")).await,
+        ProbeOutcome::Unreachable
+    );
+    assert_eq!(
+        adapter.probe(&probe_target("unrouted")).await,
+        ProbeOutcome::Unsupported
+    );
     assert_eq!(alive_server.hits.lock().len(), 1);
     assert_eq!(stalled_server.hits.lock().len(), 1);
 }
@@ -1709,7 +1738,10 @@ async fn probe_result_is_stale_when_the_route_moves_underneath_it() {
     endpoints.set("acct", &live);
     let adapter = LocalOpenAiV1::new(config(&live)).with_endpoints(endpoints.clone());
     // The old route answered 200, but the account now routes to a dead endpoint: not recovery.
-    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Unreachable);
+    assert_eq!(
+        adapter.probe(&probe_target("acct")).await,
+        ProbeOutcome::Unreachable
+    );
     assert_eq!(live_server.hits.lock().len(), 1);
 
     let (next, next_server) = serve_models(Some(StatusCode::OK), || {}).await;
@@ -1720,7 +1752,10 @@ async fn probe_result_is_stale_when_the_route_moves_underneath_it() {
     .await;
     endpoints.set("acct", &first);
     // A moved route is re-probed once against its new endpoint.
-    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Reachable);
+    assert_eq!(
+        adapter.probe(&probe_target("acct")).await,
+        ProbeOutcome::Reachable
+    );
     assert_eq!(
         (
             first_server.hits.lock().len(),
@@ -1750,7 +1785,10 @@ async fn probe_detects_a_route_that_moved_away_and_back() {
     *url.lock() = live.clone();
     endpoints.set("acct", &live);
     let adapter = LocalOpenAiV1::new(config(&live)).with_endpoints(endpoints);
-    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Reachable);
+    assert_eq!(
+        adapter.probe(&probe_target("acct")).await,
+        ProbeOutcome::Reachable
+    );
     assert_eq!(live_server.hits.lock().len(), 2, "A→B→A forces a re-probe");
 }
 
@@ -1771,7 +1809,10 @@ async fn probe_of_a_route_that_keeps_moving_fails_closed() {
     *b.lock() = url_b.clone();
     endpoints.set("acct", &url_a);
     let adapter = LocalOpenAiV1::new(config(&url_a)).with_endpoints(endpoints);
-    assert_eq!(adapter.probe("acct").await, ProbeOutcome::Unreachable);
+    assert_eq!(
+        adapter.probe(&probe_target("acct")).await,
+        ProbeOutcome::Unreachable
+    );
 }
 
 #[tokio::test]
@@ -1782,4 +1823,13 @@ async fn steer_is_unsupported() {
         h.adapter.steer_turn(&h.launch, &attempt(1), "more").await,
         Err(PoolError::Unsupported(_))
     ));
+}
+
+/// A probe of `account`'s own route, with no configured endpoint from a due snapshot.
+fn probe_target(account: &str) -> akort_daemon::harness::pool::ProbeTarget {
+    akort_daemon::harness::pool::ProbeTarget {
+        account_key: account.into(),
+        endpoint: None,
+        epoch: 0,
+    }
 }

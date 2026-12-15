@@ -232,8 +232,8 @@ impl RuntimeAdapter for WithAgentSockets {
         self.inner.steer_turn(launch, attempt, text)
     }
 
-    fn probe<'a>(&'a self, account_key: &'a str) -> Io<'a, ProbeOutcome> {
-        self.inner.probe(account_key)
+    fn probe<'a>(&'a self, target: &'a super::pool::ProbeTarget) -> Io<'a, ProbeOutcome> {
+        self.inner.probe(target)
     }
 
     fn turn_identity<'a>(

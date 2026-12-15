@@ -589,8 +589,10 @@ impl Restarter<'_> {
             attempt: reserved,
             delivered_through: input.delivered_through,
         };
-        let outcome = match adapter.deliver_turn(&input.launch, &turn).await {
-            Ok(accepted) => TurnReconcile::Accepted(accepted),
+        let delivered = adapter.deliver_turn(&input.launch, &turn).await;
+        // A typed refusal keeps the disposition of the error it wraps: permanent here, retryable through reconcile.
+        let outcome = match delivered.as_ref().map_err(PoolError::unrefused) {
+            Ok(accepted) => TurnReconcile::Accepted(accepted.clone()),
             Err(PoolError::TurnRejected(reason)) => {
                 self.ledger.forget(&attempt.intent_key);
                 let rejected = format!("restart seed rejected: {reason}");

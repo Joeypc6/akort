@@ -2,6 +2,7 @@ pub mod adapters;
 pub mod agent_sockets;
 pub mod hibernation;
 pub mod memory;
+pub mod outage;
 pub mod pool;
 pub mod restart;
 pub mod runner;
@@ -1006,6 +1007,7 @@ pub struct ProviderSignal {
     pub http_status: Option<u16>,
     pub network_failure: bool,
     pub quota_window: Option<QuotaWindowKind>,
+    /// `None` only when the provider gave no wait; [`UNUSABLE_RETRY_AFTER_MS`] when it gave one that cannot be used.
     pub retry_after_ms: Option<u64>,
     pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
     pub session_missing: bool,
@@ -1014,6 +1016,9 @@ pub struct ProviderSignal {
     pub invalid_route: bool,
     pub reason_code: String,
 }
+
+/// A supplied but malformed or oversized wait: no deadline can be derived, so a timer hold on it is Owner-only.
+pub const UNUSABLE_RETRY_AFTER_MS: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaWindowKind {
@@ -1030,8 +1035,9 @@ pub fn classify(signal: &ProviderSignal) -> ErrorClass {
         return ErrorClass::SessionLost;
     }
     match signal.http_status {
-        Some(429) => match (signal.quota_window, signal.resets_at) {
-            (Some(QuotaWindowKind::FiveHour | QuotaWindowKind::Weekly), Some(_)) => {
+        // An explicit long window is quota exhaustion even without a reset; cooling still requires `resets_at`.
+        Some(429) => match signal.quota_window {
+            Some(QuotaWindowKind::FiveHour | QuotaWindowKind::Weekly) => {
                 ErrorClass::MacroQuotaExhausted
             }
             _ => ErrorClass::MicroRateLimit,

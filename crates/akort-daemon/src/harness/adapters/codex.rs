@@ -1441,9 +1441,22 @@ impl Observed for CodexAppServer {
     }
 }
 
+/// The provider path an account without its own route endpoint is probed on.
+pub const CODEX_API_BASE: &str = "https://api.openai.com";
+
 impl RuntimeAdapter for CodexAppServer {
     fn adapter_key(&self) -> &'static str {
         "codex"
+    }
+
+    fn probe<'a>(
+        &'a self,
+        target: &'a crate::harness::pool::ProbeTarget,
+    ) -> Io<'a, crate::harness::pool::ProbeOutcome> {
+        Box::pin(crate::harness::outage::probe_fixed_base(
+            target,
+            CODEX_API_BASE,
+        ))
     }
 
     fn runtime_class(&self) -> RuntimeClass {
@@ -1889,15 +1902,24 @@ async fn deliver(session: Arc<Session>, turn: TurnRequest) -> Result<TurnAccepte
             return Err(RpcError::Lost(detail).into_pool("turn/start"));
         }
         Err(error) => {
-            if let (RpcError::Rejected(_, message, data), Some(observer)) =
-                (&error, &session.observer)
-                && let Some(signal) = rejection_signal(message, data.as_ref())
-            {
+            let signal = match &error {
+                RpcError::Rejected(_, message, data) => rejection_signal(message, data.as_ref()),
+                _ => None,
+            };
+            if let (Some(signal), Some(observer)) = (&signal, &session.observer) {
                 observer
-                    .on_provider_error(&session.core.agent_id, &turn.attempt, signal)
+                    .on_provider_error(&session.core.agent_id, &turn.attempt, signal.clone())
                     .await;
             }
-            return Err(error.into_pool("turn/start"));
+            // An error response to turn/start is the host refusing it: the turn never started.
+            let error = error.into_pool("turn/start");
+            return Err(match signal {
+                Some(signal) => PoolError::Refused {
+                    error: Box::new(error),
+                    signal: Box::new(signal),
+                },
+                None => error,
+            });
         }
     };
     let Some(turn_id) = turn_id else {
@@ -2202,9 +2224,13 @@ fn retry_hint(message: &str) -> Option<u64> {
         let digits = word
             .find(|c: char| !c.is_ascii_digit())
             .unwrap_or(word.len());
-        let Ok(count) = word[..digits].parse::<u64>() else {
+        if digits == 0 {
             continue;
-        };
+        }
+        // An oversized count saturates, so the wait reads as unusable rather than absent.
+        let count = word[..digits]
+            .parse::<u64>()
+            .unwrap_or(crate::harness::UNUSABLE_RETRY_AFTER_MS);
         let attached = digits < word.len();
         let unit = match attached {
             true => &word[digits..],
@@ -2762,6 +2788,11 @@ mod tests {
         assert_eq!(retry_hint("Please try again in 20s."), Some(20_000));
         assert_eq!(retry_hint("try again in 1h 5m"), Some(hour + 300_000));
         assert_eq!(retry_hint("Try again at 5:00 PM."), None);
+        assert_eq!(
+            retry_hint("Try again in 99999999999999999999 days."),
+            Some(crate::harness::UNUSABLE_RETRY_AFTER_MS),
+            "an oversized wait is unusable, never absent"
+        );
         assert_eq!(retry_hint("You've hit your usage limit."), None);
     }
 

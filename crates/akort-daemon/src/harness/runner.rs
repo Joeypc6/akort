@@ -130,6 +130,7 @@ fn dispatch_error(error: PoolError) -> DispatchError {
         | PoolError::Unsupported(_)
         | PoolError::BindingMismatch(_)
         | PoolError::TurnRejected(_) => DispatchError::Permanent(error.to_string()),
+        PoolError::Refused { error, .. } => dispatch_error(*error),
     }
 }
 
@@ -528,10 +529,52 @@ impl PoolRunner {
                     delivered: Some(Box::new(delivery)),
                 }),
             },
-            Err(error) => Err(Failed {
+            Err(error) => Err(self
+                .rejected(&intent.agent_id, claim, auth.pin_gen, error, delivery)
+                .await),
+        }
+    }
+
+    /// A delivery the adapter proved refused before acceptance, with outage-class evidence, holds the agent and requeues its input.
+    async fn rejected(
+        &self,
+        agent_id: &str,
+        claim: OutboxClaim,
+        pin_gen: u64,
+        error: PoolError,
+        delivery: Delivery,
+    ) -> Failed {
+        let PoolError::Refused { signal, .. } = &error else {
+            return Failed {
                 error: dispatch_error(error),
                 delivered: Some(Box::new(delivery)),
-            }),
+            };
+        };
+        let signal = (**signal).clone();
+        let error = dispatch_error(error);
+        let attempt = delivery.attempt.clone();
+        let agent = agent_id.to_owned();
+        let held = store::write(&self.daemon, move |tx| {
+            crate::scheduler::outage_rejected_in_tx(tx, &agent, &claim, &attempt, pin_gen, &signal)
+                .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))
+        })
+        .await;
+        match held {
+            Ok(true) => Failed {
+                error: DispatchError::Transient(format!("held after provider rejection: {error}")),
+                delivered: None,
+            },
+            Ok(false) => Failed {
+                error,
+                delivered: Some(Box::new(delivery)),
+            },
+            Err(store_error) => {
+                tracing::warn!(%store_error, "outage hold for a rejected delivery not written");
+                Failed {
+                    error,
+                    delivered: Some(Box::new(delivery)),
+                }
+            }
         }
     }
 
@@ -1274,6 +1317,8 @@ mod tests {
         hold_spawn: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
         /// When set, the runtime reports the turn completed before `deliver_turn` returns.
         settle_on_accept: Mutex<Option<Arc<dyn TurnObserver>>>,
+        /// When set, a failing delivery first reports this provider signal, as a rejected request does.
+        reject_with: Mutex<Option<(Arc<dyn TurnObserver>, crate::harness::ProviderSignal)>>,
     }
 
     impl TurnAdapter {
@@ -1289,6 +1334,7 @@ mod tests {
                 unwarm_on_accept: Mutex::new(None),
                 hold_spawn: Mutex::new(None),
                 settle_on_accept: Mutex::new(None),
+                reject_with: Mutex::new(None),
             })
         }
 
@@ -1369,6 +1415,13 @@ mod tests {
                     return Ok(ack.clone());
                 }
                 self.turns.lock().push((launch.clone(), turn.clone()));
+                let rejected = self.deliver.lock().is_err();
+                let reject_with = self.reject_with.lock().clone().filter(|_| rejected);
+                if let Some((observer, signal)) = reject_with {
+                    observer
+                        .on_provider_error("a1", &turn.attempt, signal)
+                        .await;
+                }
                 let accepted = self.deliver.lock().clone()?;
                 self.accepted
                     .lock()
@@ -1869,6 +1922,98 @@ mod tests {
             rig.runner.reconcile("intent-1").await,
             Ok(ReconcileOutcome::Uncertain(_))
         ));
+    }
+
+    async fn outbox_row(daemon: &AkortDaemon, intent_key: &str) -> (String, i64) {
+        let intent_key = intent_key.to_owned();
+        store::write(daemon, move |tx| {
+            Ok(tx.sql.query_row(
+                "SELECT state, claim_generation FROM outbox WHERE intent_key = ?1",
+                [intent_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn refused_429() -> PoolError {
+        PoolError::Refused {
+            error: Box::new(PoolError::TurnRejected("HTTP 429".into())),
+            signal: Box::new(crate::harness::ProviderSignal {
+                http_status: Some(429),
+                retry_after_ms: Some(30_000),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_429_holds_and_requeues_the_exact_claim_in_one_tx() {
+        let rig = rig("runner-refused-429", no_spec()).await;
+        rig.warm().await;
+        rig.adapter.deliver_fails(refused_429());
+        let intent_key = rig.enqueue_send("hi").await;
+        let claimed = rig.drain().await;
+        assert_eq!(claimed.retryable, 1, "{claimed:?}");
+        let (state, generation) = outbox_row(&rig.daemon, &intent_key).await;
+        assert_eq!(
+            state, "pending",
+            "durably requeued, so a restart never closes it as unknown"
+        );
+        let meta = rig
+            .daemon
+            .read(|s| s.internal.agents.get("a1").cloned().unwrap());
+        assert!(
+            matches!(
+                meta.hold.as_ref().map(|hold| &hold.reason),
+                Some(crate::state::HoldReason::Outage { class, retry_after_until_ms: Some(_), .. })
+                    if *class == v1::ErrorClass::MicroRateLimit as i32
+            ),
+            "{:?}",
+            meta.hold
+        );
+        assert_eq!(meta.active_attempt, None, "the reservation is released");
+        assert!(
+            rig.ledger.ticket(&intent_key).is_none(),
+            "the ledger entry is forgotten"
+        );
+        let requeued_again = rig
+            .daemon
+            .host(move |tx| crate::mission::requeue_claim(tx, &intent_key, generation as u64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!requeued_again, "the worker's later requeue is a CAS miss");
+        assert_eq!(rig.adapter.turns().len(), 1, "delivered once");
+    }
+
+    #[tokio::test]
+    async fn an_outage_signal_without_a_typed_refusal_never_holds() {
+        let rig = rig("runner-ambiguous-signal", no_spec()).await;
+        rig.warm().await;
+        let bridge: Arc<dyn TurnObserver> = Arc::new(crate::harness::outage::HealthBridge::new(
+            rig.ledger.clone(),
+        ));
+        let signal = crate::harness::ProviderSignal {
+            http_status: Some(503),
+            ..Default::default()
+        };
+        *rig.adapter.reject_with.lock() = Some((bridge, signal));
+        rig.adapter
+            .deliver_fails(PoolError::Launch("response lost".into()));
+
+        let failed = rig.runner.dispatch(rig.dispatch(send("hi")).await).await;
+
+        assert!(
+            matches!(&failed, Err(DispatchError::Transient(reason)) if !reason.contains("held")),
+            "{failed:?}"
+        );
+        let meta = rig
+            .daemon
+            .read(|s| s.internal.agents.get("a1").cloned().unwrap());
+        assert_eq!(meta.hold, None, "an observer signal is no proof of refusal");
+        assert_eq!(outbox_row(&rig.daemon, "intent-1").await.0, "claimed");
     }
 
     #[tokio::test]

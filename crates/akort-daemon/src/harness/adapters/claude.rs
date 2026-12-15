@@ -326,9 +326,22 @@ impl Observed for ClaudeCli {
     }
 }
 
+/// The provider path an account without its own route endpoint is probed on.
+pub const CLAUDE_API_BASE: &str = "https://api.anthropic.com";
+
 impl RuntimeAdapter for ClaudeCli {
     fn adapter_key(&self) -> &'static str {
         "claude"
+    }
+
+    fn probe<'a>(
+        &'a self,
+        target: &'a crate::harness::pool::ProbeTarget,
+    ) -> Io<'a, crate::harness::pool::ProbeOutcome> {
+        Box::pin(crate::harness::outage::probe_fixed_base(
+            target,
+            CLAUDE_API_BASE,
+        ))
     }
 
     fn runtime_class(&self) -> RuntimeClass {

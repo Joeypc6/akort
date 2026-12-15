@@ -520,6 +520,32 @@ pub enum PoolError {
     /// The runtime permanently refused a delivered turn; retrying the same input cannot succeed.
     #[error("turn rejected: {0}")]
     TurnRejected(String),
+    /// The provider answered the turn request with a refusal before accepting it, so it never ran; set only by an
+    /// adapter that knows that, with the refusal's evidence. `error` is how the refusal maps otherwise.
+    #[error("{error}")]
+    Refused {
+        error: Box<PoolError>,
+        signal: Box<ProviderSignal>,
+    },
+}
+
+impl PoolError {
+    /// The error a refusal wraps, or this error itself.
+    pub fn unrefused(&self) -> &PoolError {
+        match self {
+            Self::Refused { error, .. } => error.unrefused(),
+            other => other,
+        }
+    }
+}
+
+/// What one reachability probe must prove: the account's configured route endpoint when it has one, else the
+/// adapter's own base; `epoch` is the account's probe epoch read with the endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub account_key: String,
+    pub endpoint: Option<crate::state::AccountEndpoint>,
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -645,8 +671,8 @@ pub trait RuntimeAdapter: Send + Sync {
         Box::pin(async { Err(PoolError::Unsupported("steer_turn")) })
     }
 
-    /// Reachability of `account_key`'s provider path.
-    fn probe<'a>(&'a self, _account_key: &'a str) -> Io<'a, ProbeOutcome> {
+    /// Reachability of `target`; an adapter that cannot reach a configured endpoint answers `Unsupported`.
+    fn probe<'a>(&'a self, _target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
         Box::pin(async { ProbeOutcome::Unsupported })
     }
 
@@ -928,7 +954,7 @@ pub enum FakeCall {
         attempt: TurnAttempt,
         text: String,
     },
-    Probe(String),
+    Probe(ProbeTarget),
     ResumeTracking {
         attempt: TurnAttempt,
         provider_turn_id: Option<String>,
@@ -1359,10 +1385,10 @@ impl RuntimeAdapter for FakeAdapter {
         })
     }
 
-    fn probe<'a>(&'a self, account_key: &'a str) -> Io<'a, ProbeOutcome> {
+    fn probe<'a>(&'a self, target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
         Box::pin(async move {
             let mut state = self.state.lock();
-            state.calls.push(FakeCall::Probe(account_key.to_owned()));
+            state.calls.push(FakeCall::Probe(target.clone()));
             state.probe.unwrap_or(ProbeOutcome::Unsupported)
         })
     }
@@ -1611,7 +1637,15 @@ mod tests {
             Bare.steer_turn(&launch, &at, "x").await,
             Err(PoolError::Unsupported("steer_turn"))
         );
-        assert_eq!(Bare.probe("a").await, ProbeOutcome::Unsupported);
+        assert_eq!(
+            Bare.probe(&ProbeTarget {
+                account_key: "a".into(),
+                endpoint: None,
+                epoch: 0
+            })
+            .await,
+            ProbeOutcome::Unsupported
+        );
         assert_eq!(Bare.turn_identity(&launch, &at).await, None);
         assert_eq!(
             Bare.resume_tracking(&launch, &at, Some("p")).await,
@@ -1628,14 +1662,30 @@ mod tests {
         let fake = FakeAdapter::new("codex", RuntimeClass::Multiplexed);
         let launch = in_process_launch("s".into(), &bare_binding());
         let at = attempt("i", 1);
-        assert_eq!(fake.probe("a").await, ProbeOutcome::Unsupported);
+        assert_eq!(
+            fake.probe(&ProbeTarget {
+                account_key: "a".into(),
+                endpoint: None,
+                epoch: 0
+            })
+            .await,
+            ProbeOutcome::Unsupported
+        );
         assert_eq!(fake.turn_identity(&launch, &at).await, None);
         fake.script_probe(ProbeOutcome::Reachable);
         fake.script_steer(Ok(()));
         fake.script_turn_identity(Some("provider-turn".into()));
         fake.script_resume_tracking(Ok(()));
         fake.script_cancel_provider_turn(CancelOutcome::AlreadyTerminal);
-        assert_eq!(fake.probe("a").await, ProbeOutcome::Reachable);
+        assert_eq!(
+            fake.probe(&ProbeTarget {
+                account_key: "a".into(),
+                endpoint: None,
+                epoch: 0
+            })
+            .await,
+            ProbeOutcome::Reachable
+        );
         assert_eq!(fake.steer_turn(&launch, &at, "x").await, Ok(()));
         assert_eq!(
             fake.turn_identity(&launch, &at).await.as_deref(),

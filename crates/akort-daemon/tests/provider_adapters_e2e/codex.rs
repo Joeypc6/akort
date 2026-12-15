@@ -1682,8 +1682,8 @@ async fn a_rejected_turn_start_is_classified_before_acceptance() {
         .deliver_turn(&launch, &turn(&limited, "go reject:usage"))
         .await;
     assert!(
-        matches!(refused, Err(PoolError::TurnRejected(_))),
-        "{refused:?}"
+        matches!(&refused, Err(PoolError::Refused { error, .. }) if matches!(**error, PoolError::TurnRejected(_))),
+        "a turn/start error response is a typed refusal: {refused:?}"
     );
     let signal = recorder
         .seen()

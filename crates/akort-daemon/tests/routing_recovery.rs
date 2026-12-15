@@ -119,10 +119,10 @@ fn classifier_maps_signals_to_exactly_one_class() {
         quota_window: Some(QuotaWindowKind::FiveHour),
         ..Default::default()
     };
+    // Explicit quota stays quota without a reset; cooling (report_provider_error, outage close) still needs `resets_at`.
     assert_eq!(
         classify(&five_hour_without_reset),
-        ErrorClass::MicroRateLimit,
-        "missing telemetry never cools"
+        ErrorClass::MacroQuotaExhausted,
     );
     let weekly = ProviderSignal {
         resets_at: Some(chrono::Utc::now()),
@@ -146,6 +146,29 @@ fn classifier_maps_signals_to_exactly_one_class() {
         ErrorClass::FatalConfig
     );
     assert_eq!(classify(&at(401)), ErrorClass::FatalConfig);
+}
+
+#[tokio::test]
+async fn quota_without_reset_never_cools_or_rolls_over() {
+    let dir = TestDir::new("quota-no-reset");
+    let daemon = open_seeded(&dir, clock());
+    let before = pin(&daemon, PINNED_NORTH);
+    let outcome = report(
+        &daemon,
+        PINNED_NORTH,
+        error(ErrorClass::MacroQuotaExhausted, None, None),
+    )
+    .await;
+    assert_eq!(reaction(&outcome), Reaction::Reconnecting);
+    assert_eq!(pin(&daemon, PINNED_NORTH).generation, before.generation);
+    let status = daemon.read(|s| {
+        s.get::<v1::Account>(&before.account_key)
+            .and_then(|account| account.status)
+    });
+    assert_eq!(
+        status,
+        Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+    );
 }
 
 #[tokio::test]

@@ -37,13 +37,13 @@ use zeroize::Zeroizing;
 
 use super::Observed;
 use crate::Io;
-use crate::harness::ProviderSignal;
 use crate::harness::pool::{
-    HandoffReplay, LaunchSpec, PoolError, ProbeOutcome, ReattachRefused, Reattached, ReplayRole,
-    RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch, TerminateOutcome,
-    ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile,
-    TurnRequest, in_process_launch,
+    HandoffReplay, LaunchSpec, PoolError, ProbeOutcome, ProbeTarget, ReattachRefused, Reattached,
+    ReplayRole, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
+    TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
+    TurnReconcile, TurnRequest, in_process_launch,
 };
+use crate::harness::{ProviderSignal, UNUSABLE_RETRY_AFTER_MS};
 use crate::mcp::advisories::{CallUsage, SampleSession, UsageSample};
 use crate::state::{AccountEndpoint, SecretRef};
 
@@ -286,7 +286,7 @@ type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 /// A rustls client config over the webpki roots plus `extra_der`; the error names the first unusable extra root.
 // rustls deprecates the ring provider constructor only for lacking post-quantum groups, which ring cannot offer.
 #[allow(deprecated)]
-fn tls_client_config(extra_der: &[Vec<u8>]) -> (rustls::ClientConfig, Option<String>) {
+pub(crate) fn tls_client_config(extra_der: &[Vec<u8>]) -> (rustls::ClientConfig, Option<String>) {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut error = None;
@@ -339,7 +339,7 @@ impl RouteAuth {
 }
 
 /// `base` with `/v1/{leaf}` appended; only `https`, or `http` to a loopback IP literal, with a well-formed port and no userinfo, query or fragment.
-fn route_uri(base: &str, leaf: &str) -> Result<Uri, String> {
+pub(crate) fn route_uri(base: &str, leaf: &str) -> Result<Uri, String> {
     if base.contains(['#', '?']) {
         return Err("endpoint url must not carry a fragment or query".into());
     }
@@ -666,10 +666,7 @@ impl LocalOpenAiV1 {
             return ProbeOutcome::Unsupported;
         };
         match tokio::time::timeout_at(deadline, self.client.request(request)).await {
-            Ok(Ok(response))
-                if response.status().as_u16() < 500
-                    && response.status() != StatusCode::TOO_MANY_REQUESTS =>
-            {
+            Ok(Ok(response)) if crate::harness::outage::proves_path(response.status().as_u16()) => {
                 ProbeOutcome::Reachable
             }
             _ => ProbeOutcome::Unreachable,
@@ -859,6 +856,40 @@ fn stream_error_signal(reason: ErrorReason, status: u16) -> ProviderSignal {
         unknown_model: matches!(reason, ErrorReason::UnknownModel),
         reason_code: reason.code().to_owned(),
         ..ProviderSignal::default()
+    }
+}
+
+/// Evidence of a rejected request, from its status and `Retry-After` (delta seconds) only: the body may reflect the bearer.
+fn rejection_signal(response: &http::Response<Incoming>) -> Option<ProviderSignal> {
+    let status = response.status().as_u16();
+    if status != 429 && !(500..600).contains(&status) {
+        return None;
+    }
+    Some(ProviderSignal {
+        http_status: Some(status),
+        retry_after_ms: retry_after_ms(response.headers(), chrono::Utc::now()),
+        reason_code: format!("local-v1:http_{status}"),
+        ..ProviderSignal::default()
+    })
+}
+
+/// `Retry-After` as delta-seconds or an HTTP-date; a header that is present but unusable is never read as absent.
+fn retry_after_ms(headers: &http::HeaderMap, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    let value = headers.get(http::header::RETRY_AFTER)?;
+    let Some(text) = value.to_str().ok().map(str::trim) else {
+        return Some(UNUSABLE_RETRY_AFTER_MS);
+    };
+    if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(
+            text.parse::<u64>()
+                .map_or(UNUSABLE_RETRY_AFTER_MS, |seconds| {
+                    seconds.saturating_mul(1_000)
+                }),
+        );
+    }
+    match chrono::DateTime::parse_from_rfc2822(text) {
+        Ok(at) => Some(u64::try_from((at.to_utc() - now).num_milliseconds()).unwrap_or(0)),
+        Err(_) => Some(UNUSABLE_RETRY_AFTER_MS),
     }
 }
 
@@ -1251,7 +1282,15 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             in_flight.disarm();
             drop(in_flight);
             if response.status() != StatusCode::OK {
-                return Err(classify_status(response.status()));
+                // A non-200 answer to the POST is the server refusing it before any stream: proven never run.
+                let error = classify_status(response.status());
+                return Err(match rejection_signal(&response) {
+                    Some(signal) => PoolError::Refused {
+                        error: Box::new(error),
+                        signal: Box::new(signal),
+                    },
+                    None => error,
+                });
             }
 
             let accepted = TurnAccepted {
@@ -1333,10 +1372,21 @@ impl RuntimeAdapter for LocalOpenAiV1 {
         })
     }
 
-    fn probe<'a>(&'a self, account_key: &'a str) -> Io<'a, ProbeOutcome> {
+    fn probe<'a>(&'a self, target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
+        let account_key = target.account_key.as_str();
         Box::pin(async move {
             let deadline =
                 tokio::time::Instant::now() + self.config.request_timeout.min(PROBE_TIMEOUT);
+            if let Some(endpoint) = &target.endpoint {
+                // The snapshot's endpoint is the one proven, through this adapter's TLS roots and URL policy.
+                if self.tls_error.is_some() {
+                    return ProbeOutcome::Unsupported;
+                }
+                return match route_uri(&endpoint.url, "models") {
+                    Ok(models) => self.probe_once(&models, deadline).await,
+                    Err(_) => ProbeOutcome::Unsupported,
+                };
+            }
             let target = || {
                 self.route(account_key)
                     .ok()
@@ -1429,6 +1479,33 @@ mod tests {
             class(StatusCode::NOT_FOUND),
             PoolError::TurnRejected(_)
         ));
+    }
+
+    #[test]
+    fn retry_after_keeps_absent_apart_from_unusable() {
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let header = |value: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::RETRY_AFTER,
+                http::HeaderValue::from_str(value).unwrap(),
+            );
+            retry_after_ms(&headers, now)
+        };
+        assert_eq!(retry_after_ms(&http::HeaderMap::new(), now), None);
+        assert_eq!(header("30"), Some(30_000));
+        assert_eq!(
+            header("Fri, 15 Jan 2027 08:00:20 GMT"),
+            Some(20_000),
+            "an HTTP-date is a wait too"
+        );
+        for unusable in ["18446744073709551616", "soon", "-5", ""] {
+            assert_eq!(
+                header(unusable),
+                Some(UNUSABLE_RETRY_AFTER_MS),
+                "{unusable:?}"
+            );
+        }
     }
 
     #[test]

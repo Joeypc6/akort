@@ -1036,6 +1036,52 @@ async fn permanent_400_failed_settled_waiting() {
     assert_eq!(active, None, "the rejected seed's reservation is released");
 }
 
+fn refused(error: PoolError, status: u16) -> PoolError {
+    PoolError::Refused {
+        error: Box::new(error),
+        signal: Box::new(akort_daemon::harness::ProviderSignal {
+            http_status: Some(status),
+            ..Default::default()
+        }),
+    }
+}
+
+#[tokio::test]
+async fn typed_permanent_seed_refusal_fails_once_and_waits() {
+    let rig = rig("restart-refused-400").await;
+    rig.adapter.fail_next([refused(
+        PoolError::TurnRejected("HTTP 400 Bad Request".into()),
+        400,
+    )]);
+    rig.owner_restart(v1::ContextPolicy::Compact).await;
+
+    assert_eq!(rig.drain().await.failed, 1);
+    rig.drain().await;
+
+    assert_eq!(rig.adapter.attempts().len(), 1, "never retried");
+    assert_eq!(rig.restarts().await[0].1, "done");
+    assert_eq!(rig.agent(), (Some(v1::AgentState::Waiting), true));
+}
+
+#[tokio::test]
+async fn typed_transient_seed_refusal_retries_once() {
+    let rig = rig("restart-refused-503").await;
+    rig.adapter.fail_next([refused(
+        PoolError::Launch("HTTP 503 Service Unavailable".into()),
+        503,
+    )]);
+    rig.owner_restart(v1::ContextPolicy::Compact).await;
+
+    for _ in 0..MAX_SEED_ATTEMPTS + 2 {
+        rig.drain().await;
+    }
+
+    assert_eq!(rig.adapter.attempts().len(), 2, "one retry, then accepted");
+    let rows = rig.restarts().await;
+    assert_eq!(rows.len(), 1, "the retry is counted, not re-enqueued");
+    assert_eq!(rows[0].1, "done");
+}
+
 /// Takes the real claim, then never returns, as a daemon that crashes mid-dispatch.
 struct Hang(Arc<tokio::sync::Notify>);
 

@@ -2657,7 +2657,7 @@ fn retry_restart(
 }
 
 /// Returns an undispatched claim to `pending` so a later drain retries it.
-fn requeue_claim(
+pub(crate) fn requeue_claim(
     tx: &mut Tx,
     intent_key: &str,
     claim_generation: u64,
