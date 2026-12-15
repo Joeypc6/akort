@@ -504,7 +504,7 @@ commands! {
     CancelWaitRequest => process::cancel_wait, auth |r, _id| CommandAction::LeaseCancelWait {
         waiter_id: r.waiter_id.clone(),
     };
-    ForceReleaseRequest => process::force_release;
+    ForceReleaseRequest => process::force_release, auth |r, _id| if r.confirm_quiesced { CommandAction::OwnerOnly("ForceReleaseRequest") } else { CommandAction::OwnerOrDeviceOnly("ForceReleaseRequest") };
     DeclareResourceRequest => process::declare_resource, auth |_r, _id| CommandAction::DeclareResource;
 }
 
