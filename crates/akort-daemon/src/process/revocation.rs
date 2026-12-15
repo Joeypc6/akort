@@ -26,6 +26,8 @@ use crate::storage::Tx;
 
 pub const KIND_LEASE_REVOCATION: &str = "lease_revocation";
 pub const KIND_KILL_PROCESS: &str = "kill_process";
+/// Tags an Owner confirm of a fence rearmed beside unreadable rows, on its receipt and its ledger outcome.
+pub const DEGRADED_UNREADABLE_ROSTER: &str = "degraded:unreadable_roster";
 
 const RETRY_BASE: Duration = Duration::from_millis(250);
 const RETRY_CAP: Duration = Duration::from_secs(30);
@@ -162,6 +164,13 @@ pub struct Fence {
     pub backoff: bool,
     #[serde(default)]
     pub overflow: bool,
+    /// Rearmed beside rows it could not read (their bytes are kept): the Owner's confirm is tagged
+    /// `degraded:unreadable_roster`.
+    #[serde(default)]
+    pub degraded: bool,
+    /// The command a direct kill came from; part of its effect key, so each accepted command runs once.
+    #[serde(default)]
+    pub request_id: String,
     pub roster: Roster,
 }
 
@@ -183,11 +192,12 @@ impl Fence {
         }
     }
 
-    pub(crate) fn kill(process: &v1::OwnedProcess) -> Self {
+    pub(crate) fn kill(process: &v1::OwnedProcess, request_id: &str) -> Self {
         let mut roster = Roster::default();
         roster.bind(Identity::registered(process));
         Self {
             kind: Kind::Kill,
+            request_id: request_id.to_owned(),
             roster,
             ..Self::default()
         }
@@ -215,7 +225,11 @@ impl Fence {
         }
         let requested = &self.roster.0[0].identity;
         let (process_ref, pid) = (&requested.process_ref, requested.pid);
-        format!("kill:{process_ref}:{pid}:{}", requested.start_identity)
+        let key = format!("kill:{process_ref}:{pid}:{}", requested.start_identity);
+        if self.request_id.is_empty() {
+            return key;
+        }
+        format!("{key}#{}", self.request_id)
     }
 }
 
@@ -285,6 +299,8 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
         attempt: wire.attempt,
         backoff: wire.backoff,
         overflow: wire.overflow,
+        degraded: wire.degraded,
+        request_id: wire.request_id,
         roster: wire.roster,
     };
     let mut bound = true;
@@ -335,7 +351,8 @@ pub fn decode(kind: &str, key: &str, target_id: &str, env: &str, body: &[u8]) ->
     valid.then_some(fence)
 }
 
-/// Every field any payload shape ever carried; serde defaults fill what a shape lacks.
+/// Every field any shipped payload shape carried; serde defaults fill what a shape lacks. Shapes from intermediate,
+/// never-shipped commits of the 3C branch are not decoded: they fail closed as unreadable (see `rearm_revocation`).
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct Wire {
@@ -346,6 +363,8 @@ struct Wire {
     attempt: u64,
     backoff: bool,
     overflow: bool,
+    degraded: bool,
+    request_id: String,
     roster: Roster,
     processes: Vec<LegacyBound>,
     holder_environment_id: String,
@@ -502,30 +521,24 @@ pub async fn drain_process_effects(
         } else {
             "leases"
         };
-        let decoded = decode(
-            &effect.kind,
-            &effect.key,
-            &effect.target_id,
-            &env,
-            &effect.payload,
-        );
-        let Some(fence) = decoded else {
-            let (key, target) = (effect.key.clone(), effect.target_id.clone());
-            if claim_effect(daemon, &key, target_kind, &target).await? {
-                host_tx(daemon, move |tx| {
-                    settle_effect(tx, &key, target_kind, &target, "undecodable")
-                })
-                .await?;
-            }
-            continue;
-        };
-        if fence.backoff && !include_retries {
+        let (kind, key, target) = (&effect.kind, &effect.key, &effect.target_id);
+        let listed = decode(kind, key, target, &env, &effect.payload);
+        if listed.is_some_and(|fence| fence.backoff) && !include_retries {
             report.retries_pending += 1;
             continue;
         }
-        if !claim_effect(daemon, &effect.key, target_kind, &effect.target_id).await? {
+        // Decoded from the payload read under the claim: the listing's copy may predate a rewrite.
+        let Some(payload) = claim_effect(daemon, key, target_kind, target).await? else {
             continue;
-        }
+        };
+        let Some(fence) = decode(kind, key, target, &env, &payload) else {
+            let (key, target) = (key.clone(), target.clone());
+            host_tx(daemon, move |tx| {
+                settle_effect(tx, &key, target_kind, &target, "undecodable")
+            })
+            .await?;
+            continue;
+        };
         let retry = run(daemon, host, signaler, effect.key, fence, &env).await?;
         report.processed += 1;
         if retry {
@@ -535,23 +548,24 @@ pub async fn drain_process_effects(
     Ok(report)
 }
 
-/// Claims the intent and its `effect_ledger` row; `None` if it was settled meanwhile. A crashed claim is reclaimed.
+/// Claims the intent and its `effect_ledger` row and returns its current payload; `None` if it was settled
+/// meanwhile. A crashed claim is reclaimed.
 fn claim(
     tx: &mut Tx,
     key: &str,
     target_kind: &str,
     target_id: &str,
-) -> Result<Option<u64>, Rejection> {
-    let generation: Option<i64> = tx
+) -> Result<Option<Vec<u8>>, Rejection> {
+    let row: Option<(i64, Vec<u8>)> = tx
         .sql
         .query_row(
-            "SELECT claim_generation FROM outbox WHERE intent_key = ?1 AND state IN ('pending', 'claimed')",
+            "SELECT claim_generation, payload FROM outbox WHERE intent_key = ?1 AND state IN ('pending', 'claimed')",
             params![key],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|_| issue(IssueCode::Unsupported))?;
-    let Some(generation) = generation else {
+    let Some((generation, payload)) = row else {
         return Ok(None);
     };
     let next = generation.max(0) + 1;
@@ -569,7 +583,7 @@ fn claim(
             params![key, target_kind, target_id, next, tx.next_cursor as i64],
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
-    Ok(Some(next as u64))
+    Ok(Some(payload))
 }
 
 /// Settles the ledger row with its observation (the durable ack) and retires the outbox intent.
@@ -649,13 +663,9 @@ async fn claim_effect(
     key: &str,
     target_kind: &'static str,
     target_id: &str,
-) -> Result<bool, Status> {
+) -> Result<Option<Vec<u8>>, Status> {
     let (key, target) = (key.to_owned(), target_id.to_owned());
-    Ok(
-        host_tx(daemon, move |tx| claim(tx, &key, target_kind, &target))
-            .await?
-            .is_some(),
-    )
+    host_tx(daemon, move |tx| claim(tx, &key, target_kind, &target)).await
 }
 
 fn still_revoking(tx: &Tx, fence: &Fence) -> bool {
@@ -839,11 +849,19 @@ fn revocation_rows(
         .collect())
 }
 
-/// Every revocation row of `lease_id` at `fence`; an unreadable row blocks until a rearm recovers it.
-fn revocation_attempts(tx: &Tx, lease_id: &str, fence: u64) -> Result<Vec<Attempt>, Rejection> {
+/// Every readable revocation row of `lease_id` at `fence`, and whether any row of the lease is unreadable.
+fn revocation_attempts(
+    tx: &Tx,
+    lease_id: &str,
+    fence: u64,
+) -> Result<(Vec<Attempt>, bool), Rejection> {
     let mut attempts = Vec::new();
+    let mut unreadable = false;
     for (key, live, decoded) in revocation_rows(tx, lease_id)? {
-        let decoded = decoded.ok_or_else(|| issue(IssueCode::GateBlocked))?;
+        let Some(decoded) = decoded else {
+            unreadable = true;
+            continue;
+        };
         if decoded.lease_id == lease_id && decoded.fence == fence {
             attempts.push(Attempt {
                 key,
@@ -852,7 +870,7 @@ fn revocation_attempts(tx: &Tx, lease_id: &str, fence: u64) -> Result<Vec<Attemp
             });
         }
     }
-    Ok(attempts)
+    Ok((attempts, unreadable))
 }
 
 /// The highest attempt by its numeric field, never by key text or cursor (legacy fences kept one row per attempt).
@@ -862,15 +880,19 @@ fn latest(attempts: &[Attempt]) -> Option<&Attempt> {
 
 /// Owner attestation (D-11): the latest attempt must have parked under the current ownership revision and fence, and
 /// every local identity in it, current registrations included, must be proven gone by that very observation. Remote
-/// and unbound identities are what the Owner attests.
-pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rejection> {
+/// and unbound identities are what the Owner attests. An unreadable row blocks until a rearm acknowledges it by
+/// marking the fence degraded; `true` when the confirm attests such a degraded fence.
+pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, Rejection> {
     if !is_revoking(lease) {
         return Err(issue(IssueCode::GateBlocked));
     }
     let lease_id = ref_id(&lease.r#ref);
-    let attempts = revocation_attempts(tx, &lease_id, lease.fence)?;
+    let (attempts, unreadable) = revocation_attempts(tx, &lease_id, lease.fence)?;
     let latest = latest(&attempts).ok_or_else(|| issue(IssueCode::GateBlocked))?;
     let mut fence = latest.fence.clone();
+    if unreadable && !fence.degraded {
+        return Err(issue(IssueCode::GateBlocked));
+    }
     let current = Observed {
         ownership_revision: ownership_revision(tx.state(), &lease.holder_id),
         fence: lease.fence,
@@ -921,16 +943,21 @@ pub(crate) fn confirm_quiesced(tx: &mut Tx, lease: &v1::Lease) -> Result<(), Rej
         };
         open.push(ack);
     }
+    let outcome = if fence.degraded {
+        format!("operator_quiesced:{DEGRADED_UNREADABLE_ROSTER}")
+    } else {
+        "operator_quiesced".to_owned()
+    };
     for key in open {
-        settle_effect(tx, &key, "leases", &lease_id, "operator_quiesced")?;
+        settle_effect(tx, &key, "leases", &lease_id, &outcome)?;
     }
-    Ok(())
+    Ok(fence.degraded)
 }
 
 /// Re-arms a parked revocation (no attempt pending or claimed) so it re-observes under the current owner: the Owner's
 /// way out after a rejected confirm. It also recovers a fence whose rows are missing or unreadable: every identity a
-/// readable row at this fence captured carries over with the current registrations, and an unreadable row is
-/// overwritten as a retired copy so it can no longer block a confirm.
+/// readable row at this fence captured carries over with the current registrations. Unreadable bytes are kept, never
+/// overwritten, and mark the fence degraded: whatever they captured is unknown, so the Owner's confirm says so.
 pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, Rejection> {
     let lease_id = ref_id(&lease.r#ref);
     let mut readable = Vec::new();
@@ -960,18 +987,21 @@ pub(crate) fn rearm_revocation(tx: &mut Tx, lease: &v1::Lease) -> Result<bool, R
             fence.overflow |= !fence.roster.bind(member.identity.clone());
         }
     }
-    let mut retired = fence.clone();
-    retired.attempt = 0;
-    retired.parked = None;
-    for key in unreadable {
-        persist(tx, &key, &retired)?;
-        set_state(tx, &key, "done")?;
-    }
-    let key = revocation_key(&lease_id, lease.fence);
+    fence.degraded =
+        !unreadable.is_empty() || readable.iter().any(|attempt| attempt.fence.degraded);
+    let base = revocation_key(&lease_id, lease.fence);
+    let key = (0..)
+        .map(|n| match n {
+            0 => base.clone(),
+            n => format!("{base}:recovered:{n}"),
+        })
+        .find(|key| !unreadable.contains(key))
+        .unwrap_or(base);
     requeue(tx, &key, fence.clone(), false)?;
     fence.attempt += 1;
     // Inserts the row when it is missing; for an existing one it only makes this commit wake the worker.
-    enqueue(tx, &fence);
+    let body = serde_json::to_vec(&fence).map_err(|_| issue(IssueCode::Unsupported))?;
+    tx.enqueue(key, KIND_LEASE_REVOCATION, ("leases", &lease_id), body);
     Ok(true)
 }
 

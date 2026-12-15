@@ -447,6 +447,28 @@ async fn set_owner(daemon: &AkortDaemon, lane: &str, owner_id: &str) {
     assert_accepted(&edit);
 }
 
+/// The effect key of the latest kill accepted for `process_ref`.
+fn kill_key(daemon: &AkortDaemon, process_ref: &str) -> String {
+    ledger_conn(daemon)
+        .query_row(
+            "SELECT intent_key FROM outbox WHERE kind = 'kill_process' AND target_id = ?1
+             ORDER BY created_cursor DESC LIMIT 1",
+            [process_ref],
+            |row| row.get(0),
+        )
+        .expect("kill intent")
+}
+
+fn raw_payload(daemon: &AkortDaemon, key: &str) -> Vec<u8> {
+    ledger_conn(daemon)
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .expect("intent")
+}
+
 fn insert_intent(daemon: &AkortDaemon, key: &str, kind: &str, target: (&str, &str), body: &[u8]) {
     rusqlite::Connection::open(daemon.database_path())
         .expect("ledger")
@@ -854,7 +876,7 @@ async fn a_reused_pid_is_never_signalled() {
         "both pids now name different processes"
     );
     assert_eq!(
-        ledger(&daemon, "kill:proc-kill:900201:procfs:10"),
+        ledger(&daemon, &kill_key(&daemon, "proc-kill")),
         Some(("settled".into(), Some("not_running".into())))
     );
     // Proven gone, yet the worker never releases: the Owner confirms.
@@ -891,7 +913,11 @@ async fn a_direct_kill_retires_after_one_attempt_with_its_real_outcome() {
     let report = drain(&daemon, &table, false).await;
     assert_eq!((report.processed, report.retries_pending), (4, 0));
     for (id, pid, outcome) in cases {
-        let key = format!("kill:{id}:{pid}:procfs:30");
+        let key = kill_key(&daemon, id);
+        assert!(
+            key.starts_with(&format!("kill:{id}:{pid}:procfs:30#")),
+            "{key}"
+        );
         assert_eq!(
             ledger(&daemon, &key),
             Some(("settled".into(), Some(outcome.into()))),
@@ -1984,7 +2010,7 @@ async fn a_rearm_wakes_the_worker_without_a_timer() {
         .await
         .expect("the worker went idle after the pass");
     assert_eq!(
-        outbox_state(&daemon, "kill:proc-idle:918100:procfs:9").as_deref(),
+        outbox_state(&daemon, &kill_key(&daemon, "proc-idle")).as_deref(),
         Some("done")
     );
     let rearmed = force(&daemon, &lease_id, fence, false).await;
@@ -2035,8 +2061,8 @@ async fn a_single_live_non_leader_proven_gone_still_parks() {
 }
 
 #[tokio::test]
-async fn a_rearm_recovers_an_unreadable_fence_keeping_every_captured_identity() {
-    let dir = TestDir::new("lease-recover-unreadable");
+async fn an_unreadable_row_degrades_the_fence_and_tags_the_owner_confirm() {
+    let dir = TestDir::new("lease-degraded");
     let daemon = open_seeded(&dir, clock());
     register(
         &daemon,
@@ -2049,62 +2075,53 @@ async fn a_rearm_recovers_an_unreadable_fence_keeping_every_captured_identity() 
     .await;
     let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
     let key = format!("lease_revocation:{lease_id}:{fence}");
-    // The captured pid survives only in an older readable row (the registration now names its replacement); the
-    // current row and another one are unreadable.
-    relaunch_under_ref(&daemon, "proc-cap", "agent-rev-a", 924_001, 5).await;
-    let captured = payload(&daemon, &key);
+    let table = Table::default();
+    drain(&daemon, &table, true).await;
+    // A parked, otherwise confirmable attempt sits beside a row whose bytes no longer decode.
+    let parked = payload(&daemon, &key);
+    assert_ne!(parked["parked"], serde_json::Value::Null);
     insert_intent(
         &daemon,
         &format!("{key}:1"),
         "lease_revocation",
         ("leases", &lease_id),
-        &serde_json::to_vec(&captured).expect("encode"),
-    );
-    insert_intent(
-        &daemon,
-        &format!("{key}:2"),
-        "lease_revocation",
-        ("leases", &lease_id),
-        b"\x00\xff",
+        &serde_json::to_vec(&parked).expect("encode"),
     );
     rusqlite::Connection::open(daemon.database_path())
         .expect("ledger")
         .execute(
             "UPDATE outbox SET state = 'done',
                payload = CASE WHEN intent_key = ?1 THEN x'00ff' ELSE payload END
-             WHERE intent_key IN (?1, ?2, ?3)",
-            rusqlite::params![key, format!("{key}:1"), format!("{key}:2")],
+             WHERE intent_key IN (?1, ?2)",
+            rusqlite::params![key, format!("{key}:1")],
         )
         .expect("the current row becomes unreadable");
-    confirm_blocked(
-        &daemon,
-        &lease_id,
-        fence,
-        "an unreadable row blocks confirm",
-    )
-    .await;
+    confirm_blocked(&daemon, &lease_id, fence, "an unreadable row fails closed").await;
 
     let rearmed = force(&daemon, &lease_id, fence, false).await;
     assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
-    let mut pids: Vec<u32> = roster(&daemon, &key)
-        .into_iter()
-        .map(|(pid, _)| pid)
-        .collect();
-    pids.sort_unstable();
-    assert_eq!(
-        pids,
-        vec![924_000, 924_001],
-        "the captured identity is never dropped"
-    );
-    let table = Table::default();
-    table.spawn(924_000, 4);
-    table.spawn(924_001, 5);
+    assert_eq!(raw_payload(&daemon, &key), vec![0x00, 0xff], "bytes kept");
+    let recovered = format!("{key}:recovered:1");
+    assert_eq!(payload(&daemon, &recovered)["degraded"], true);
+    assert_eq!(roster(&daemon, &recovered), vec![(924_000, "Bound".into())]);
+    confirm_blocked(&daemon, &lease_id, fence, "no fresh parked observation yet").await;
+
     drain(&daemon, &table, false).await;
-    let mut killed = table.killed();
-    killed.sort_unstable();
-    assert_eq!(killed, vec![924_000, 924_001]);
-    drain(&daemon, &table, true).await;
-    assert_accepted(&force(&daemon, &lease_id, fence, true).await);
+    let confirmed = force(&daemon, &lease_id, fence, true).await;
+    assert_accepted(&confirmed);
+    assert_eq!(
+        confirmed.result.as_ref().map(|r| r.kind.as_str()),
+        Some("degraded:unreadable_roster"),
+        "the Owner's attestation is explicit"
+    );
+    assert_eq!(
+        ledger(&daemon, &recovered),
+        Some((
+            "settled".into(),
+            Some("operator_quiesced:degraded:unreadable_roster".into())
+        ))
+    );
+    assert_eq!(raw_payload(&daemon, &key), vec![0x00, 0xff]);
     assert_promoted(&daemon);
     shutdown(daemon);
 }
@@ -2129,5 +2146,129 @@ async fn a_rearm_recreates_a_missing_revocation_row() {
     drain(&daemon, &Table::default(), true).await;
     assert_accepted(&force(&daemon, &lease_id, fence, true).await);
     assert_promoted(&daemon);
+    shutdown(daemon);
+}
+
+async fn kill_as(daemon: &AkortDaemon, id: &str, start: u64, request_id: &str) -> v1::Receipt {
+    daemon
+        .submit(
+            &owner(),
+            v1::KillProcessRequest {
+                meta: Some(v1::CommandMeta {
+                    client_request_id: request_id.into(),
+                    target: Some(local()),
+                    expected_revision: 0,
+                    device_id: owner().device,
+                }),
+                process_ref: Some(v1::Ref {
+                    kind: "processes".into(),
+                    id: id.into(),
+                    revision: 1,
+                    environment_id: ids::ENV_LOCAL.into(),
+                }),
+                start_identity: format!("procfs:{start}"),
+            },
+        )
+        .await
+        .expect("kill process")
+}
+
+fn kill_rows(daemon: &AkortDaemon) -> i64 {
+    count(
+        daemon,
+        "SELECT COUNT(*) FROM outbox WHERE kind = 'kill_process'",
+    )
+}
+
+#[tokio::test]
+async fn each_kill_command_runs_once_and_a_replay_runs_nothing() {
+    let dir = TestDir::new("kill-per-command");
+    let daemon = open_seeded(&dir, clock());
+    register(&daemon, "proc-k", "agent-rev-z", 926_000, 6, ids::ENV_LOCAL).await;
+    let table = Table::default();
+    table.spawn(926_000, 6);
+    table.stubborn.lock().unwrap().push(926_000);
+
+    let (one, two) = (rid(), rid());
+    let first = kill_as(&daemon, "proc-k", 6, &one).await;
+    assert_eq!(phase(&first), v1::ReceiptPhase::Accepted, "{first:?}");
+    drain(&daemon, &table, false).await;
+    let failed = kill_key(&daemon, "proc-k");
+    assert_eq!(
+        ledger(&daemon, &failed),
+        Some(("settled".into(), Some("failed".into())))
+    );
+
+    let replay = kill_as(&daemon, "proc-k", 6, &one).await;
+    assert_eq!(phase(&replay), v1::ReceiptPhase::Accepted, "{replay:?}");
+    assert_eq!(kill_rows(&daemon), 1, "a replay creates no second effect");
+    assert_eq!(drain(&daemon, &table, true).await.processed, 0);
+
+    table.stubborn.lock().unwrap().clear();
+    let second = kill_as(&daemon, "proc-k", 6, &two).await;
+    assert_eq!(phase(&second), v1::ReceiptPhase::Accepted, "{second:?}");
+    assert_eq!(kill_rows(&daemon), 2);
+    drain(&daemon, &table, false).await;
+    let signalled = kill_key(&daemon, "proc-k");
+    assert_ne!(signalled, failed);
+    assert_eq!(
+        ledger(&daemon, &signalled),
+        Some(("settled".into(), Some("signalled".into())))
+    );
+    assert_eq!(
+        ledger(&daemon, &failed),
+        Some(("settled".into(), Some("failed".into())))
+    );
+    assert_eq!(table.killed(), vec![926_000]);
+    shutdown(daemon);
+}
+
+#[tokio::test]
+async fn a_claim_decodes_the_payload_it_claims_not_the_listed_copy() {
+    let dir = TestDir::new("kill-claim-reread");
+    let daemon = open_seeded(&dir, clock());
+    let table = Arc::new(Table::default());
+    table.spawn(927_000, 7);
+    table.spawn(927_100, 8);
+    let kill = |pid: u32, start: u64| {
+        serde_json::to_vec(
+            &serde_json::json!({ "pid": pid, "start_identity": format!("procfs:{start}") }),
+        )
+        .expect("encode")
+    };
+    insert_intent(
+        &daemon,
+        "kill:a",
+        "kill_process",
+        ("processes", "proc-a"),
+        &kill(927_000, 7),
+    );
+    insert_intent(
+        &daemon,
+        "kill:b",
+        "kill_process",
+        ("processes", "proc-b"),
+        b"\x00\xff",
+    );
+    // While the pass works on `kill:a`, the already-listed `kill:b` is rewritten readable.
+    let path = daemon.database_path().to_owned();
+    let repaired = kill(927_100, 8);
+    table.script(move |event, _| {
+        if event == Event::Inspect(927_000) {
+            rusqlite::Connection::open(&path)
+                .expect("ledger")
+                .execute(
+                    "UPDATE outbox SET payload = ?1 WHERE intent_key = 'kill:b'",
+                    [&repaired],
+                )
+                .expect("repair");
+        }
+    });
+    drain(&daemon, table.as_ref(), false).await;
+    assert_eq!(
+        ledger(&daemon, "kill:b"),
+        Some(("settled".into(), Some("signalled".into())))
+    );
+    assert_eq!(table.killed(), vec![927_000, 927_100]);
     shutdown(daemon);
 }

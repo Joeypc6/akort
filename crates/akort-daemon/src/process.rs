@@ -277,8 +277,17 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
     }
     let mut lease = fenced_lease(tx, &request.lease_id, request.fence)?;
     if request.confirm_quiesced {
-        revocation::confirm_quiesced(tx, &lease)?;
-        return Ok(Accepted::completed(lease.fence, lease.r#ref));
+        let attested = if revocation::confirm_quiesced(tx, &lease)? {
+            // The receipt has no free-text field: the result ref names the degraded attestation.
+            Some(tx.make_ref(
+                revocation::DEGRADED_UNREADABLE_ROSTER,
+                &request.lease_id,
+                lease.fence,
+            ))
+        } else {
+            lease.r#ref
+        };
+        return Ok(Accepted::completed(lease.fence, attested));
     }
     if is_revoking(&lease) {
         revocation::rearm_revocation(tx, &lease)?;
@@ -391,7 +400,8 @@ pub(crate) fn kill_process(tx: &mut Tx, request: &v1::KillProcessRequest) -> Dec
     if required(Some(&request.start_identity))? != process.start_identity {
         return Err(issue(IssueCode::GateBlocked));
     }
-    revocation::enqueue(tx, &revocation::Fence::kill(&process));
+    let request_id = tx.request_id.unwrap_or_default().to_owned();
+    revocation::enqueue(tx, &revocation::Fence::kill(&process, &request_id));
     Ok(Accepted::intent(1, process.r#ref))
 }
 
