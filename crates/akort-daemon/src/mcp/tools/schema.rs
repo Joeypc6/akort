@@ -88,6 +88,7 @@ const DOCS_FULL: &[&str] = &[
     "upsert",
     "mark_verified",
     "list_stale",
+    "rebuild_index",
 ];
 const WAVE: &[&str] = &["open", "seal", "list_members", "list"];
 const AGENT_DESCENDANTS: &[&str] = &[
@@ -229,7 +230,7 @@ fn plan_manage(access: Access) -> Value {
 }
 
 fn scope_manage(access: Access) -> Value {
-    let mut properties = json!({ "mission_id": string() });
+    let mut properties = json!({ "mission_id": string(), "agent_id": string() });
     if writes(access) {
         properties = merge(
             properties,
@@ -249,7 +250,9 @@ fn scope_manage(access: Access) -> Value {
                             "id": string(),
                             "description": string(),
                             "status": choice(&["open", "verified", "waived"]),
-                            "evidence_ref": ref_schema()
+                            "evidence_ref": ref_schema(),
+                            "waived_by": string(),
+                            "reason": string()
                         })
                     )
                 }
@@ -262,8 +265,6 @@ fn scope_manage(access: Access) -> Value {
 fn docs(access: Access) -> Value {
     let mut properties = json!({
         "kind": string(),
-        "domain": string(),
-        "stale_only": { "type": "boolean" },
         "paths": strings(),
         "query": string(),
         "limit": integer(),
@@ -274,6 +275,8 @@ fn docs(access: Access) -> Value {
         properties = merge(
             properties,
             json!({
+                "rel_path": string(),
+                "expected_revision": integer(),
                 "title": string(),
                 "summary": string(),
                 "body": string(),
@@ -576,7 +579,7 @@ const fn description(tool: McpTool) -> &'static str {
         M::WatcherNotify => "Notify watcher parent on trigger.",
         M::PlanManage => "Read or edit the plan; inspect lanes.",
         M::ScopeManage => "Read or update the lead scope ledger.",
-        M::Docs => "Query or maintain project docs.",
+        M::Docs => "Query or maintain project docs; mark_verified updates the index only.",
         M::FileGrant => "Grant or release exclusive file locks.",
         M::ContractManage => "List or publish seam contracts.",
         M::LeaseManage => "Acquire, release, cancel wait, or list leases.",

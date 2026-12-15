@@ -105,6 +105,37 @@ fn window_target(window: &Option<v1::Window>) -> v1::Target {
         .unwrap_or_default()
 }
 
+/// Docs reads for gRPC and MCP: resolve the project (target, its mission, else the agent's own mission), authorize it, then read bound to it.
+pub(crate) async fn read_docs_scoped<R: Send + 'static>(
+    daemon: &AkortDaemon,
+    actor: &Actor,
+    mut target: v1::Target,
+    read: impl FnOnce(&rusqlite::Connection, v1::Target) -> Result<R, crate::DaemonError>
+    + Send
+    + 'static,
+) -> Result<R, Status> {
+    let project = daemon.read(|state| {
+        crate::docs::project_for_target(state, Some(&target)).or_else(|| match &actor.kind {
+            ActorKind::Agent { agent_id, .. } => crate::docs::project_for_agent(state, agent_id),
+            ActorKind::Owner | ActorKind::Device => None,
+        })
+    });
+    target.project_id.clone_from(&project);
+    let scope = ReadScope::Docs {
+        mission_id: target.mission_id.clone(),
+        project_id: project,
+    };
+    daemon
+        .read_sql_authorized(actor, scope, move |sql| read(sql, target))
+        .await
+}
+
+fn with_window_target(window: Option<v1::Window>, target: v1::Target) -> Option<v1::Window> {
+    let mut window = window.unwrap_or_default();
+    window.target = Some(target);
+    Some(window)
+}
+
 fn opt(value: &Option<String>) -> &str {
     value.as_deref().unwrap_or_default()
 }
@@ -553,9 +584,19 @@ service! {
         async fn lane_inspect(&self, request: Request<v1::Target>) -> Result<Response<v1::LaneInspection>, Status> {
             let actor = self.authenticate(&request).await?;
             let target = request.into_inner();
+            if target.environment_id != self.daemon.environment_id() {
+                return Err(Status::not_found("environment is not served by this host"));
+            }
             let scope = ReadScope::Plan { mission_id: target.mission_id.clone(), node_id: target.node_id.clone() };
-            self.daemon.read_authorized(&actor, scope, |_| ()).await?;
-            Err(crate::error::DaemonError::from(crate::error::unsupported()).into())
+            let env = self.daemon.environment_id().to_owned();
+            let state = self.daemon.store.state.clone();
+            self.daemon
+                .read_sql_authorized(&actor, scope, move |sql| {
+                    plan_engine::scope::lane_inspect(&state.read(), sql, &env, &target)
+                })
+                .await?
+                .map(Response::new)
+                .ok_or_else(|| Status::not_found("lane"))
         }
 
         async fn get_scope(&self, request: Request<v1::Target>) -> Result<Response<v1::LeadScope>, Status> {
@@ -752,16 +793,14 @@ impl DocsService for AkortService {
         request: Request<v1::DocsIndexRequest>,
     ) -> Result<Response<v1::DocsIndexResponse>, Status> {
         let actor = self.authenticate(&request).await?;
-        let request = request.into_inner();
-        let scope = ReadScope::Docs {
-            mission_id: window_target(&request.window).mission_id,
-        };
-        self.daemon
-            .read_sql_authorized(&actor, scope, move |sql| {
-                crate::docs::index::index(sql, &request)
-            })
-            .await
-            .map(Response::new)
+        let mut request = request.into_inner();
+        let target = window_target(&request.window);
+        read_docs_scoped(&self.daemon, &actor, target, move |sql, target| {
+            request.window = with_window_target(request.window.take(), target);
+            crate::docs::index::index(sql, &request)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn for_files(
@@ -769,16 +808,14 @@ impl DocsService for AkortService {
         request: Request<v1::DocsForFilesRequest>,
     ) -> Result<Response<v1::DocsForFilesResponse>, Status> {
         let actor = self.authenticate(&request).await?;
-        let request = request.into_inner();
-        let scope = ReadScope::Docs {
-            mission_id: request.target.as_ref().and_then(|t| t.mission_id.clone()),
-        };
-        self.daemon
-            .read_sql_authorized(&actor, scope, move |sql| {
-                crate::docs::index::for_files(sql, &request)
-            })
-            .await
-            .map(Response::new)
+        let mut request = request.into_inner();
+        let target = request.target.take().unwrap_or_default();
+        read_docs_scoped(&self.daemon, &actor, target, move |sql, target| {
+            request.target = Some(target);
+            crate::docs::index::for_files(sql, &request)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn search(
@@ -786,16 +823,14 @@ impl DocsService for AkortService {
         request: Request<v1::DocsSearchRequest>,
     ) -> Result<Response<v1::DocsSearchResponse>, Status> {
         let actor = self.authenticate(&request).await?;
-        let request = request.into_inner();
-        let scope = ReadScope::Docs {
-            mission_id: window_target(&request.window).mission_id,
-        };
-        self.daemon
-            .read_sql_authorized(&actor, scope, move |sql| {
-                crate::docs::index::search(sql, &request)
-            })
-            .await
-            .map(Response::new)
+        let mut request = request.into_inner();
+        let target = window_target(&request.window);
+        read_docs_scoped(&self.daemon, &actor, target, move |sql, target| {
+            request.window = with_window_target(request.window.take(), target);
+            crate::docs::index::search(sql, &request)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn read(
@@ -803,16 +838,14 @@ impl DocsService for AkortService {
         request: Request<v1::DocsReadRequest>,
     ) -> Result<Response<v1::DocsReadResponse>, Status> {
         let actor = self.authenticate(&request).await?;
-        let request = request.into_inner();
-        let scope = ReadScope::Docs {
-            mission_id: request.target.as_ref().and_then(|t| t.mission_id.clone()),
-        };
-        self.daemon
-            .read_sql_authorized(&actor, scope, move |sql| {
-                crate::docs::index::read(sql, &request)
-            })
-            .await
-            .map(Response::new)
+        let mut request = request.into_inner();
+        let target = request.target.take().unwrap_or_default();
+        read_docs_scoped(&self.daemon, &actor, target, move |sql, target| {
+            request.target = Some(target);
+            crate::docs::index::read(sql, &request)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn list_stale(
@@ -820,16 +853,14 @@ impl DocsService for AkortService {
         request: Request<v1::DocsListStaleRequest>,
     ) -> Result<Response<v1::DocsListStaleResponse>, Status> {
         let actor = self.authenticate(&request).await?;
-        let request = request.into_inner();
-        let scope = ReadScope::Docs {
-            mission_id: window_target(&request.window).mission_id,
-        };
-        self.daemon
-            .read_sql_authorized(&actor, scope, move |sql| {
-                crate::docs::index::list_stale(sql, &request)
-            })
-            .await
-            .map(Response::new)
+        let mut request = request.into_inner();
+        let target = window_target(&request.window);
+        read_docs_scoped(&self.daemon, &actor, target, move |sql, target| {
+            request.window = with_window_target(request.window.take(), target);
+            crate::docs::index::list_stale(sql, &request)
+        })
+        .await
+        .map(Response::new)
     }
 
     async fn upsert(

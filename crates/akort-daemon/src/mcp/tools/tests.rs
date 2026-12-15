@@ -255,7 +255,8 @@ fn merged_tool_action_enums_narrow_by_access() {
             "read",
             "upsert",
             "mark_verified",
-            "list_stale"
+            "list_stale",
+            "rebuild_index"
         ]
     );
     assert_eq!(

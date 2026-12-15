@@ -455,7 +455,9 @@ commands! {
         selection: r.selection.clone(),
         selection_ref: r.selection_ref.clone(),
     };
-    UpdateScopeRequest => plan_engine::scope::update_scope, auth |_r, _id| CommandAction::UpdateScope;
+    UpdateScopeRequest => plan_engine::scope::update_scope, auth |r, _id| CommandAction::UpdateScope {
+        criteria: r.patch.as_ref().map(|p| p.criteria.clone()).unwrap_or_default(),
+    };
 
     DocsUpsertRequest => docs::upsert, auth |_r, _id| CommandAction::DocsWrite;
     DocsMarkVerifiedRequest => docs::mark_verified, auth |_r, _id| CommandAction::DocsWrite;

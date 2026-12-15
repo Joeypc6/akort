@@ -317,6 +317,7 @@ pub enum ReadScope {
     },
     Docs {
         mission_id: Option<String>,
+        project_id: Option<String>,
     },
 }
 
@@ -325,7 +326,9 @@ pub enum CommandAction {
     StageBatch,
     SetPermissions,
     DeclareResource,
-    UpdateScope,
+    UpdateScope {
+        criteria: Vec<v1::ScopeCriterion>,
+    },
     DocsWrite,
     UpdateStage {
         check_id: String,
@@ -1195,16 +1198,31 @@ fn authorize_agent_read(
                     "scope_manage denied for agent role",
                 ));
             }
+            if !has(BuiltInTool::PlanRead) {
+                return Err(Status::permission_denied("plan_read capability required"));
+            }
             if non_empty(req_mission.as_ref()).is_some_and(|m| m != mission_id)
                 || non_empty(lead.as_ref())
                     .is_some_and(|lead| canonical_agent_mission(state, lead) != Some(mission_id))
             {
                 return Err(Status::permission_denied("cross-mission scope read denied"));
             }
+            let own_line = |lead: &str| {
+                is_same_or_descendant(state, agent_id, lead)
+                    || is_same_or_descendant(state, lead, agent_id)
+            };
+            if role != CanonicalRole::Root
+                && non_empty(lead.as_ref()).is_some_and(|lead| !own_line(lead))
+            {
+                return Err(Status::permission_denied(
+                    "scope read restricted to own ancestry line",
+                ));
+            }
             Ok(())
         }
         ReadScope::Docs {
             mission_id: req_mission,
+            project_id,
         } => {
             if role == CanonicalRole::Watcher {
                 return Err(Status::permission_denied("docs denied for agent role"));
@@ -1212,8 +1230,27 @@ fn authorize_agent_read(
             if non_empty(req_mission.as_ref()).is_some_and(|m| m != mission_id) {
                 return Err(Status::permission_denied("cross-mission docs read denied"));
             }
-            Ok(())
+            require_own_docs_project(state, mission_id, non_empty(project_id.as_ref()))
         }
+    }
+}
+
+/// Agents read and write only the docs of their own mission's project; a missing project fails closed.
+fn require_own_docs_project(
+    state: &DaemonState,
+    mission_id: &str,
+    requested: Option<&str>,
+) -> Result<(), Status> {
+    let own = state
+        .get::<v1::Mission>(mission_id)
+        .map(|mission| mission.project_id.as_str())
+        .filter(|project| !project.is_empty());
+    match (requested, own) {
+        (Some(requested), Some(own)) if requested == own => Ok(()),
+        (None, _) => Err(Status::permission_denied("docs project is required")),
+        _ => Err(Status::permission_denied(
+            "cross-project docs access denied",
+        )),
     }
 }
 
@@ -1240,6 +1277,12 @@ pub fn authorize_command_with_sql(
             CommandAction::ReviewSubmit { .. } => Err(Status::permission_denied(
                 "review_submit requires a bound reviewer or the owner",
             )),
+            CommandAction::UpdateScope { criteria } => crate::plan_engine::scope::deny_waiver(
+                sql,
+                target,
+                criteria,
+                "paired device may not waive scope criteria",
+            ),
             _ => Ok(()),
         },
         ActorKind::Agent {
@@ -2954,9 +2997,18 @@ fn authorize_agent_command(
             }
             Ok(())
         }
-        CommandAction::UpdateScope => match role {
+        CommandAction::UpdateScope { .. } if !has(BuiltInTool::PlanEdit) => {
+            Err(Status::permission_denied("plan_edit capability required"))
+        }
+        CommandAction::UpdateScope { criteria } => match role {
             CanonicalRole::Root => Ok(()),
             CanonicalRole::SubCoordinator | CanonicalRole::Lead => {
+                crate::plan_engine::scope::deny_waiver(
+                    sql,
+                    target,
+                    criteria,
+                    "only owner or root may waive scope criteria",
+                )?;
                 let Some(lead) = non_empty(target.entity_id.as_ref()) else {
                     return Err(Status::permission_denied(
                         "update_scope requires target agent",
@@ -2979,11 +3031,11 @@ fn authorize_agent_command(
             let speccer = state
                 .get::<v1::Agent>(agent_id)
                 .is_some_and(|agent| agent.role_key == "speccer");
-            if speccer || matches!(role, CanonicalRole::Root) || role.is_subtree_coordinator() {
-                Ok(())
-            } else {
-                Err(Status::permission_denied("docs is read-only for this role"))
+            if !(speccer || matches!(role, CanonicalRole::Root) || role.is_subtree_coordinator()) {
+                return Err(Status::permission_denied("docs is read-only for this role"));
             }
+            let requested = crate::docs::project_for_target(state, Some(target));
+            require_own_docs_project(state, mission_id, requested.as_deref())
         }
         CommandAction::SetPermissions | CommandAction::DeclareResource => {
             Err(Status::permission_denied(format!(
@@ -4354,5 +4406,101 @@ mod tests {
         assert_eq!(parse_agent_bearer("akort-agent:tok-1:not-hex!"), None);
         assert_eq!(parse_agent_bearer("akort-agent:tok-1:aa:bb"), None);
         assert_eq!(parse_agent_bearer("other:tok-1:deadbeef"), None);
+    }
+
+    #[test]
+    fn scope_capabilities_and_docs_project_binding_hold_for_agents() {
+        let mut state = spawn_tree(&[]);
+        for (mission, project) in [("m1", "p1"), ("m2", "p2")] {
+            state.tables.missions.insert(
+                mission.to_owned(),
+                v1::Mission {
+                    project_id: project.to_owned(),
+                    ..Default::default()
+                },
+            );
+        }
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        let lead = ("lead", CanonicalRole::Lead);
+        let own_ledger = v1::Target {
+            entity_id: Some("lead".to_owned()),
+            ..Default::default()
+        };
+        let update = |sql| {
+            agent_command(
+                &state,
+                Some(sql),
+                lead,
+                &CommandAction::UpdateScope { criteria: vec![] },
+                &own_ledger,
+            )
+        };
+        assert!(update(&conn).is_ok());
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('role.config.lead', ?1)",
+            [r#"{"allowed_builtin_tools":["docs"]}"#],
+        )
+        .unwrap();
+        assert_eq!(
+            update(&conn).unwrap_err().code(),
+            tonic::Code::PermissionDenied
+        );
+        let allow = agent_allowlist(Some(&conn), &state, "lead");
+        let read = |role, allow: Option<&[String]>, scope: &ReadScope| {
+            authorize_agent_read(&state, role, allow, "lead", "m1", scope)
+        };
+        let scope_read = ReadScope::Scope {
+            mission_id: None,
+            agent_id: Some("lead".to_owned()),
+        };
+        assert!(read(CanonicalRole::Lead, None, &scope_read).is_ok());
+        assert_eq!(
+            read(CanonicalRole::Lead, allow.as_deref(), &scope_read)
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let docs = |project: Option<&str>| ReadScope::Docs {
+            mission_id: None,
+            project_id: project.map(str::to_owned),
+        };
+        assert!(read(CanonicalRole::Implementer, None, &docs(Some("p1"))).is_ok());
+        for denied in [docs(Some("p2")), docs(None)] {
+            assert_eq!(
+                read(CanonicalRole::Implementer, None, &denied)
+                    .unwrap_err()
+                    .code(),
+                tonic::Code::PermissionDenied
+            );
+        }
+        let write = |target: v1::Target| {
+            agent_command(&state, None, lead, &CommandAction::DocsWrite, &target)
+        };
+        assert!(
+            write(v1::Target {
+                mission_id: Some("m1".to_owned()),
+                ..Default::default()
+            })
+            .is_ok()
+        );
+        for denied in [
+            v1::Target {
+                project_id: Some("p2".to_owned()),
+                ..Default::default()
+            },
+            v1::Target {
+                mission_id: Some("m2".to_owned()),
+                ..Default::default()
+            },
+            v1::Target::default(),
+        ] {
+            assert_eq!(
+                write(denied).unwrap_err().code(),
+                tonic::Code::PermissionDenied
+            );
+        }
     }
 }
