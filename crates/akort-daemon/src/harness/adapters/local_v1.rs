@@ -111,6 +111,13 @@ impl Default for LocalV1Config {
     }
 }
 
+pub(crate) fn configured_key_endpoint_is_approved(endpoint: &str) -> bool {
+    std::env::var("AKORT_LOCAL_V1_API_KEY_ENDPOINT")
+        .ok()
+        .as_deref()
+        == Some(endpoint)
+}
+
 type HttpClient = Client<HttpConnector, Full<Bytes>>;
 
 struct SessionState {
@@ -138,6 +145,8 @@ struct Session {
     /// The binding the session was last opened under; a turn keeps the one it was delivered under.
     identity: Mutex<SampleSession>,
     model: Option<String>,
+    config: LocalV1Config,
+    configured: bool,
     started: Instant,
     state: tokio::sync::Mutex<SessionState>,
     uncertain: Mutex<UncertainIntents>,
@@ -189,11 +198,19 @@ enum PostFailure {
 }
 
 impl Session {
-    fn new(agent_id: &str, identity: SampleSession, model: Option<String>) -> Arc<Self> {
+    fn new(
+        agent_id: &str,
+        identity: SampleSession,
+        model: Option<String>,
+        config: LocalV1Config,
+        configured: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             agent_id: agent_id.to_owned(),
             identity: Mutex::new(identity),
             model,
+            config,
+            configured,
             started: Instant::now(),
             state: tokio::sync::Mutex::new(SessionState {
                 transcript: Vec::new(),
@@ -254,8 +271,8 @@ impl LocalOpenAiV1 {
         self.observer.as_ref()
     }
 
-    fn completions_uri(&self) -> Result<Uri, PoolError> {
-        let base = self.config.base_url.trim_end_matches('/');
+    fn completions_uri(config: &LocalV1Config) -> Result<Uri, PoolError> {
+        let base = config.base_url.trim_end_matches('/');
         let uri: Uri = format!("{base}/v1/chat/completions")
             .parse()
             .map_err(|err| PoolError::LaunchRefused(format!("invalid base_url: {err}")))?;
@@ -286,8 +303,51 @@ impl LocalOpenAiV1 {
         binding: &SessionBinding,
         keep_existing: bool,
     ) -> Result<SessionLaunch, PoolError> {
-        self.completions_uri()?;
-        if let Some(source) = &self.config.api_key {
+        let configured = spec.env.contains_key("AKORT_INTERNAL_LOCAL_V1_ENDPOINT");
+        let mut config = self.config.clone();
+        if configured {
+            let provider = akort_proto::v1::LocalV1ProviderConfig {
+                endpoint: spec
+                    .env
+                    .get("AKORT_INTERNAL_LOCAL_V1_ENDPOINT")
+                    .cloned()
+                    .unwrap_or_default(),
+                model: spec
+                    .env
+                    .get("AKORT_INTERNAL_LOCAL_V1_MODEL")
+                    .cloned()
+                    .unwrap_or_default(),
+                use_daemon_api_key: spec
+                    .env
+                    .get("AKORT_INTERNAL_LOCAL_V1_USE_KEY")
+                    .is_some_and(|v| v == "true"),
+            };
+            akort_proto::validate_local_v1_config(&provider)
+                .map_err(|e| PoolError::LaunchRefused(e.into()))?;
+            if spec
+                .model
+                .as_deref()
+                .is_some_and(|model| model != provider.model)
+            {
+                return Err(PoolError::LaunchRefused(
+                    "local-v1 route model differs from configured model".into(),
+                ));
+            }
+            if provider.use_daemon_api_key
+                && !configured_key_endpoint_is_approved(&provider.endpoint)
+            {
+                return Err(PoolError::LaunchRefused(
+                    "local-v1 endpoint is not approved for the daemon API key".into(),
+                ));
+            }
+            config.base_url = provider.endpoint;
+            config.model = provider.model;
+            config.api_key = provider
+                .use_daemon_api_key
+                .then(|| ApiKeySource::Env("AKORT_LOCAL_V1_API_KEY".into()));
+        }
+        Self::completions_uri(&config)?;
+        if let Some(source) = &config.api_key {
             source.resolve().map_err(PoolError::LaunchRefused)?;
         }
         let launch = in_process_launch(external_session_id, binding);
@@ -295,11 +355,29 @@ impl LocalOpenAiV1 {
         let identity = key.sample_session(binding.session_gen);
         let mut sessions = self.sessions.lock();
         match sessions.get(&launch.external_session_id) {
-            Some(kept) if keep_existing => *kept.identity.lock() = identity,
+            Some(kept) if keep_existing => {
+                if kept.config != config || kept.model != spec.model {
+                    return Err(PoolError::LaunchRefused(
+                        "local-v1 session configuration changed".into(),
+                    ));
+                }
+                *kept.identity.lock() = identity;
+            }
+            None if keep_existing && configured => {
+                return Err(PoolError::LaunchRefused(
+                    "local-v1 session endpoint identity cannot be verified after restart".into(),
+                ));
+            }
             _ => {
                 sessions.insert(
                     launch.external_session_id.clone(),
-                    Session::new(&key.agent_id, identity, spec.model.clone()),
+                    Session::new(
+                        &key.agent_id,
+                        identity,
+                        spec.model.clone(),
+                        config,
+                        configured,
+                    ),
                 );
             }
         }
@@ -308,10 +386,18 @@ impl LocalOpenAiV1 {
 
     async fn post(
         &self,
+        config: &LocalV1Config,
         uri: &Uri,
         body: Vec<u8>,
     ) -> Result<http::Response<Incoming>, PostFailure> {
         let not_sent = PostFailure::NotSent;
+        if matches!(&config.api_key, Some(ApiKeySource::Env(name)) if name == "AKORT_LOCAL_V1_API_KEY")
+            && !configured_key_endpoint_is_approved(&config.base_url)
+        {
+            return Err(not_sent(PoolError::TurnRejected(
+                "local-v1 endpoint is not approved for the daemon API key".into(),
+            )));
+        }
         let mut request = Request::builder()
             .method(Method::POST)
             .uri(uri)
@@ -319,7 +405,7 @@ impl LocalOpenAiV1 {
             .header(ACCEPT, "text/event-stream")
             .body(Full::new(Bytes::from(body)))
             .map_err(|err| not_sent(PoolError::Launch(format!("building request: {err}"))))?;
-        if let Some(source) = &self.config.api_key
+        if let Some(source) = &config.api_key
             && let Some(secret) = source
                 .resolve()
                 .map_err(|err| not_sent(PoolError::TurnRejected(err)))?
@@ -333,7 +419,7 @@ impl LocalOpenAiV1 {
             value.set_sensitive(true);
             request.headers_mut().insert(AUTHORIZATION, value);
         }
-        let timeout = self.config.request_timeout;
+        let timeout = config.request_timeout;
         match tokio::time::timeout(timeout, self.client.request(request)).await {
             Err(_) => Err(PostFailure::MaybeSent(PoolError::Launch(format!(
                 "no response headers within {timeout:?}; the request may have been executed"
@@ -788,8 +874,8 @@ impl RuntimeAdapter for LocalOpenAiV1 {
     ) -> Io<'a, Result<TurnAccepted, PoolError>> {
         Box::pin(async move {
             let attempt = &turn.attempt;
-            let uri = self.completions_uri()?;
             let session = self.session(&launch.external_session_id)?;
+            let uri = Self::completions_uri(&session.config)?;
             let mut state = session.state.lock().await;
             if let Some((_, accepted)) = state
                 .accepted
@@ -811,6 +897,11 @@ impl RuntimeAdapter for LocalOpenAiV1 {
                 )));
             }
             let mut pending = state.transcript.clone();
+            if session.configured && pending.is_empty() && turn.replay.is_some() {
+                return Err(PoolError::TurnRejected(
+                    "local-v1 replay endpoint identity cannot be verified".into(),
+                ));
+            }
             answer_dangling_tool_calls(&mut pending);
             if let Some(replay) = &turn.replay {
                 pending.extend(replay_messages(replay));
@@ -819,7 +910,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             let model = session
                 .model
                 .clone()
-                .unwrap_or_else(|| self.config.model.clone());
+                .unwrap_or_else(|| session.config.model.clone());
             let body = serde_json::to_vec(&json!({
                 "model": &model,
                 "messages": pending,
@@ -829,7 +920,7 @@ impl RuntimeAdapter for LocalOpenAiV1 {
             .map_err(|err| PoolError::Launch(format!("encoding request: {err}")))?;
 
             let mut in_flight = InFlightPost::new(&session, &attempt.intent_key);
-            let mut response = match self.post(&uri, body).await {
+            let mut response = match self.post(&session.config, &uri, body).await {
                 Ok(response) => response,
                 Err(PostFailure::NotSent(err)) => {
                     in_flight.disarm();

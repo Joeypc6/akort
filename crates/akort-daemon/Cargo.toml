@@ -57,4 +57,5 @@ zeroize.workspace = true
 rustix.workspace = true
 
 [dev-dependencies]
+akort-client.workspace = true
 akort-test-alloc = { path = "../akort-test-alloc" }

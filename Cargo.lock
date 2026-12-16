@@ -157,6 +157,7 @@ dependencies = [
 name = "akort-daemon"
 version = "0.1.0"
 dependencies = [
+ "akort-client",
  "akort-proto",
  "akort-test-alloc",
  "axum",

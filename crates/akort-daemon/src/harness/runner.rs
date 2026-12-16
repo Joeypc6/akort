@@ -126,6 +126,13 @@ pub struct PoolRunner {
 
 /// The agent's turn-1 instruction inputs; `None` when its role class cannot be resolved.
 fn first_turn_context(tx: &Tx, key: &SessionKey) -> Option<FirstTurn> {
+    if key.harness_key == "local-v1"
+        && tx
+            .get::<v1::Harness>(&key.harness_key)
+            .is_some_and(|harness| harness.local_v1_config.is_some())
+    {
+        return None;
+    }
     let agent = tx.get::<v1::Agent>(&key.agent_id)?;
     let role = effective_role_class(tx.sql, &agent.role_key)?;
     let mut depth = 0;
@@ -378,8 +385,12 @@ impl PoolRunner {
             text,
             replay: prepared.replay,
         };
-        self.ledger
-            .expect(&intent.agent_id, &turn.attempt, auth.pin_gen);
+        self.ledger.expect_response(
+            &intent.agent_id,
+            &turn.attempt,
+            auth.pin_gen,
+            delivery.key.harness_key == "local-v1",
+        );
         match adapter.deliver_turn(&warm.launch, &turn).await {
             Ok(accepted) => match self.commit_accepted(&delivery).await {
                 Ok(()) => Ok(DispatchAck::new(accepted.runtime_ack_id)),

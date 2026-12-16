@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use akort_proto::v1;
 use parking_lot::Mutex;
 
 use super::ProviderSignal;
@@ -20,6 +21,8 @@ struct Expected {
     started: bool,
     /// A terminal event that arrived before the turn started; applied once it does.
     held: Option<TurnOutcome>,
+    reply: Option<String>,
+    reply_truncated: bool,
 }
 
 /// Attempts the runner delivered, keyed by `intent_key`; in memory, so turns in flight across a restart are not settled here.
@@ -38,6 +41,16 @@ impl TurnLedger {
 
     /// Recorded before `deliver_turn`, with the pin generation the claim was authorized at.
     pub fn expect(&self, agent_id: &str, attempt: &TurnAttempt, pin_generation: u64) {
+        self.expect_response(agent_id, attempt, pin_generation, false);
+    }
+
+    pub(crate) fn expect_response(
+        &self,
+        agent_id: &str,
+        attempt: &TurnAttempt,
+        pin_generation: u64,
+        capture_reply: bool,
+    ) {
         self.expected.lock().insert(
             attempt.intent_key.clone(),
             Expected {
@@ -46,6 +59,8 @@ impl TurnLedger {
                 pin_generation,
                 started: false,
                 held: None,
+                reply: capture_reply.then(String::new),
+                reply_truncated: false,
             },
         );
     }
@@ -70,6 +85,24 @@ impl TurnLedger {
         };
         if let Some((entry, outcome)) = held {
             self.apply(entry, outcome).await;
+        }
+    }
+
+    fn text(&self, agent_id: &str, attempt: &TurnAttempt, delta: &str) {
+        const MAX_REPLY_BYTES: usize = 256 * 1024;
+        let mut expected = self.expected.lock();
+        let Some(entry) = expected.get_mut(&attempt.intent_key).filter(|entry| {
+            entry.agent_id == agent_id && entry.attempt == *attempt && entry.held.is_none()
+        }) else {
+            return;
+        };
+        if let Some(reply) = entry.reply.as_mut()
+            && !entry.reply_truncated
+        {
+            let end = delta
+                .floor_char_boundary(MAX_REPLY_BYTES.saturating_sub(reply.len()).min(delta.len()));
+            reply.push_str(&delta[..end]);
+            entry.reply_truncated = end < delta.len();
         }
     }
 
@@ -105,17 +138,62 @@ impl TurnLedger {
         if let TurnOutcome::Failed(reason) = &outcome {
             tracing::warn!(agent_id = %entry.agent_id, attempt = ?entry.attempt, %reason, "turn failed in the runtime");
         }
-        if let Err(status) = self
+        let agent_id = entry.agent_id.clone();
+        let attempt = entry.attempt.clone();
+        let result = self
             .daemon
-            .settle_turn(
-                &entry.agent_id,
-                &entry.attempt.turn_id,
-                entry.attempt.turn_generation,
-                entry.pin_generation,
-            )
+            .host(move |tx| {
+                let write_reply = tx
+                    .internal_ref()
+                    .agents
+                    .get(&entry.agent_id)
+                    .is_some_and(|meta| !meta.turn_settled);
+                if write_reply
+                    && let Some(mut reply) = entry.reply.filter(|reply| !reply.is_empty())
+                    && let Some(agent) = tx.get::<v1::Agent>(&entry.agent_id).cloned()
+                {
+                    if entry.reply_truncated {
+                        reply.push_str("\n\n[Reply truncated]");
+                    }
+                    let ordinal = 1 + tx
+                        .rows::<v1::TranscriptItem>()
+                        .values()
+                        .filter(|item| item.thread_id == agent.thread_id)
+                        .map(|item| item.ordinal)
+                        .max()
+                        .unwrap_or_default();
+                    let id = tx.next_id("transcript");
+                    tx.put(v1::TranscriptItem {
+                        r#ref: Some(tx.make_ref("transcript", &id, 1)),
+                        thread_id: agent.thread_id,
+                        turn_id: entry.attempt.turn_id.clone(),
+                        ordinal,
+                        occurred_at: Some(crate::clock::ts(tx.now)),
+                        body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                            author_id: entry.agent_id.clone(),
+                            author_label: Some(agent.title),
+                            author_role: Some(
+                                v1::TranscriptSpeakerRole::TranscriptSpeakerAgent as i32,
+                            ),
+                            text: reply,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    });
+                }
+                crate::mission::settle_turn(
+                    tx,
+                    &entry.agent_id,
+                    &entry.attempt.turn_id,
+                    entry.attempt.turn_generation,
+                    entry.pin_generation,
+                )?;
+                Ok(())
+            })
             .await
-        {
-            tracing::warn!(agent_id = %entry.agent_id, attempt = ?entry.attempt, %status, "turn settle rejected");
+            .and_then(|result| result.map_err(crate::error::issue_status));
+        if let Err(status) = result {
+            tracing::warn!(%agent_id, ?attempt, %status, "turn settle rejected");
         }
     }
 }
@@ -132,6 +210,14 @@ impl SettlementBridge {
 }
 
 impl TurnObserver for SettlementBridge {
+    fn on_text<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        delta: &'a str,
+    ) -> Io<'a, ()> {
+        Box::pin(async move { self.ledger.text(agent_id, attempt, delta) })
+    }
     fn on_usage<'a>(&'a self, _agent_id: &'a str, _sample: UsageSample) -> Io<'a, ()> {
         Box::pin(async {})
     }

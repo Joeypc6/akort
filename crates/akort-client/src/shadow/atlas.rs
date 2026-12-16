@@ -1945,6 +1945,7 @@ fn seed_routing(world: &mut World) {
                 permission_reviewed: verified,
                 model_count: 0,
                 account_count: 0,
+                local_v1_config: None,
             },
         );
         world.labels.insert(format!("harness:{key}"), label);
