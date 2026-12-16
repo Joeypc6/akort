@@ -197,7 +197,7 @@ fn validate_secret_ref(secret_ref: &str) -> Result<(), ConversionError> {
     let named = SECRET_REF_SCHEMES.iter().any(|scheme| {
         secret_ref
             .strip_prefix(scheme)
-            .is_some_and(|name| !name.is_empty())
+            .is_some_and(|name| !name.is_empty() && !name.chars().any(char::is_control))
     });
     if named {
         Ok(())
@@ -216,6 +216,12 @@ fn validate_base_url(url: &str) -> Result<(), ConversionError> {
         .or_else(|| url.strip_prefix("http://"))
         .filter(|rest| !rest.is_empty())
         .ok_or(invalid("base_url", "must be an http:// or https:// URL"))?;
+    if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid(
+            "base_url",
+            "must not contain whitespace or control characters",
+        ));
+    }
     if host.contains(['@', '?', '#']) {
         return Err(invalid(
             "base_url",
@@ -228,9 +234,17 @@ fn validate_base_url(url: &str) -> Result<(), ConversionError> {
     Ok(())
 }
 
-fn validate_home_path(home: &str) -> Result<(), ConversionError> {
-    if home.is_empty() || home.len() > MAX_ACCOUNT_HOME_PATH_BYTES || home.contains('\0') {
-        return Err(invalid("home_path", "must be 1..=4096 bytes with no NUL"));
+/// The one account-home rule: an absolute path on the serving host, 1..=4096 bytes with no NUL.
+pub fn validate_account_home_path(home: &str) -> Result<(), ConversionError> {
+    if home.is_empty()
+        || home.len() > MAX_ACCOUNT_HOME_PATH_BYTES
+        || home.contains('\0')
+        || !std::path::Path::new(home).is_absolute()
+    {
+        return Err(invalid(
+            "home_path",
+            "must be an absolute path of 1..=4096 bytes with no NUL",
+        ));
     }
     Ok(())
 }
@@ -249,6 +263,7 @@ pub fn validate_account_source(source: &v1::AccountSource) -> Result<(), Convers
         &source.upstream_identity,
         MAX_PROVIDER_ACCOUNT_ID_BYTES,
     )?;
+    at_least_one("generation", source.generation)?;
     let expected_owner = match kind {
         Kind::Local => Owner::LocalHarness,
         Kind::Cliproxy => Owner::Cliproxy,
@@ -270,7 +285,7 @@ pub fn validate_account_source(source: &v1::AccountSource) -> Result<(), Convers
         ));
     }
     if let Some(home) = source.home_path.as_deref() {
-        validate_home_path(home)?;
+        validate_account_home_path(home)?;
     }
     match source.base_url.as_deref() {
         Some(_) if local => {
@@ -297,6 +312,7 @@ pub fn validate_model_approval_policy(
 ) -> Result<(), ConversionError> {
     required("role_key", &policy.role_key)?;
     required("model_key", &policy.model_key)?;
+    at_least_one("policy_revision", policy.policy_revision)?;
     if let Some(pct) = policy.min_remaining_quota_pct {
         above(
             "min_remaining_quota_pct",
@@ -367,4 +383,35 @@ fn validate_design_path(path: &str) -> Result<(), ConversionError> {
         return Err(invalid("path", "must be a normalized repo-relative path"));
     }
     Ok(())
+}
+
+pub fn validate_create_thread_read_grant(
+    request: &v1::CreateThreadReadGrantRequest,
+) -> Result<(), ConversionError> {
+    required("thread_id", &request.thread_id)?;
+    required("grantee_id", &request.grantee_id)?;
+    require_enum::<v1::ThreadReadGranteeKind>("grantee_kind", request.grantee_kind).map(|_| ())
+}
+
+/// Mirrors `browser_tab_policies`: both closed states are required and known.
+pub fn validate_bind_tab(request: &v1::BindTabRequest) -> Result<(), ConversionError> {
+    let binding = request
+        .binding
+        .as_ref()
+        .ok_or(ConversionError::Missing { field: "binding" })?;
+    require_enum::<v1::BrowserTabAttachment>("binding.attachment", binding.attachment)?;
+    require_enum::<v1::ExternalOriginApproval>(
+        "binding.external_origin_approval",
+        binding.external_origin_approval,
+    )
+    .map(|_| ())
+}
+
+pub fn validate_approve_design(request: &v1::ApproveDesignRequest) -> Result<(), ConversionError> {
+    at_least_one("artifact_revision", request.artifact_revision)?;
+    validate_sha256("content_digest", &request.content_digest)
+}
+
+pub fn validate_revise_design(request: &v1::ReviseDesignRequest) -> Result<(), ConversionError> {
+    at_least_one("artifact_revision", request.artifact_revision)
 }

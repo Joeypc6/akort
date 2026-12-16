@@ -5591,6 +5591,10 @@ async fn pasted_account_credentials_never_reach_sqlite() {
     const PASTED_KEY: &str = "sk-ant-api03-PASTEDKEYCANARY";
     const URL_KEY: &str = "sk-ant-api03-URLKEYCANARY";
     const REF_NAME: &str = "REFNAMECANARY";
+    const PATH_KEY: &str = "sk-ant-api03-PATHKEYCANARY";
+    const SIGNED_QUERY: &str = "SIGNEDQUERYCANARY";
+    const SIGNED_PATH: &str = "SIGNEDPATHCANARY";
+    const OPAQUE_TOKEN: &str = "OPAQUETOKENCANARY";
     let dir = TestDir::new("wave4-pasted-key");
     let daemon = open_seeded(&dir, clock());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -5661,6 +5665,50 @@ async fn pasted_account_credentials_never_reach_sqlite() {
         .into_inner();
     assert_eq!(issue(&recorded), Some(v1::IssueCode::Unsupported));
 
+    let path_key = custom_source(
+        &format!("https://llm.example.test/{PATH_KEY}/v1"),
+        "vault:llm",
+    );
+    let add_meta = meta(local(), 0);
+    for _attempt in 0..2 {
+        let replayed = routing
+            .add_account_source(v1::AddAccountSourceRequest {
+                meta: add_meta.clone(),
+                source: Some(path_key.clone()),
+            })
+            .await
+            .expect("a key in a valid URL path still reaches the decision")
+            .into_inner();
+        assert_eq!(issue(&replayed), Some(v1::IssueCode::Unsupported));
+    }
+    let updated = routing
+        .update_account_source(v1::UpdateAccountSourceRequest {
+            meta: meta(local(), 0),
+            source: Some(path_key),
+        })
+        .await
+        .expect("update reaches the decision")
+        .into_inner();
+    assert_eq!(issue(&updated), Some(v1::IssueCode::Unsupported));
+
+    let mut plan = PlanServiceClient::with_interceptor(channel.clone(), owner_auth(&daemon));
+    for external in [
+        format!("https://figma.example.test/file/abc.fig?token={SIGNED_QUERY}"),
+        format!("https://bucket.example.test/{SIGNED_PATH}/home.fig"),
+        format!("figma:{OPAQUE_TOKEN}"),
+    ] {
+        let attached = plan
+            .attach_design(v1::AttachDesignRequest {
+                meta: meta(local(), 0),
+                source: Some(v1::attach_design_request::Source::ExternalRef(external)),
+                content_digest: "0".repeat(64),
+            })
+            .await
+            .expect("a signed external ref reaches the decision")
+            .into_inner();
+        assert_eq!(issue(&attached), Some(v1::IssueCode::Unsupported));
+    }
+
     let approve = routing
         .approve_model(v1::ApproveModelRequest {
             meta: meta(local(), 0),
@@ -5696,11 +5744,130 @@ async fn pasted_account_credentials_never_reach_sqlite() {
     let _ = stop.send(());
     server.await.expect("join").expect("serve");
     shutdown(daemon);
-    for needle in [PASTED_KEY, URL_KEY, REF_NAME] {
+    for needle in [
+        PASTED_KEY,
+        URL_KEY,
+        REF_NAME,
+        PATH_KEY,
+        SIGNED_QUERY,
+        SIGNED_PATH,
+        OPAQUE_TOKEN,
+    ] {
         assert_eq!(
             files_containing(dir.path(), needle.as_bytes()),
             Vec::<std::path::PathBuf>::new(),
             "{needle} persisted"
         );
     }
+}
+
+#[tokio::test]
+async fn wave4_commands_mirror_0012_before_any_receipt() {
+    let dir = TestDir::new("wave4-0012-mirror");
+    let daemon = open_seeded(&dir, clock());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let auth = owner_auth(&daemon);
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut missions = MissionServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut browser = BrowserServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut plan = PlanServiceClient::with_interceptor(channel.clone(), auth);
+    let receipts_before = count(&daemon, "SELECT COUNT(*) FROM receipts");
+    let refused = |result: Result<tonic::Response<v1::Receipt>, tonic::Status>, what: &str| {
+        let status = result.expect_err(what);
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{what}: {status:?}"
+        );
+    };
+
+    let mut fresh = custom_source("https://llm.example.test/v1", "vault:llm");
+    fresh.generation = 0;
+    refused(
+        routing
+            .add_account_source(v1::AddAccountSourceRequest {
+                meta: meta(local(), 0),
+                source: Some(fresh),
+            })
+            .await,
+        "generation 0",
+    );
+    refused(
+        routing
+            .set_model_approval_policy(v1::SetModelApprovalPolicyRequest {
+                meta: meta(local(), 0),
+                policy: Some(v1::ModelApprovalPolicy {
+                    role_key: "implementer".into(),
+                    model_key: "m".into(),
+                    require_owner_approval: true,
+                    min_remaining_quota_pct: None,
+                    policy_revision: 0,
+                }),
+            })
+            .await,
+        "policy revision 0",
+    );
+    refused(
+        missions
+            .create_thread_read_grant(v1::CreateThreadReadGrantRequest {
+                meta: meta(local(), 0),
+                thread_id: "thread-1".into(),
+                grantee_id: "agent-1".into(),
+                grantee_kind: None,
+            })
+            .await,
+        "grant without a grantee kind",
+    );
+    refused(
+        browser
+            .bind_tab(v1::BindTabRequest {
+                meta: meta(local(), 0),
+                binding: Some(v1::BrowserTabBinding::default()),
+            })
+            .await,
+        "binding without attachment state",
+    );
+    refused(
+        plan.approve_design(v1::ApproveDesignRequest {
+            meta: meta(local(), 0),
+            artifact_revision: 0,
+            content_digest: "0".repeat(64),
+        })
+        .await,
+        "design revision 0",
+    );
+    refused(
+        plan.revise_design(v1::ReviseDesignRequest {
+            meta: meta(local(), 0),
+            artifact_revision: 0,
+            feedback: "x".into(),
+        })
+        .await,
+        "revise revision 0",
+    );
+    assert_eq!(
+        count(&daemon, "SELECT COUNT(*) FROM receipts"),
+        receipts_before,
+        "refusals record no receipt"
+    );
+
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
+    shutdown(daemon);
 }

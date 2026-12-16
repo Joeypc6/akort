@@ -2102,12 +2102,8 @@ pub fn consume_model_approval(
 
 /// SQL bounds `home_path` portably; absoluteness is platform-specific (drive letters, UNC), so it is checked here.
 pub fn validate_account_home(home_path: &str) -> Result<(), DaemonError> {
-    if home_path.is_empty() || home_path.contains('\0') || !Path::new(home_path).is_absolute() {
-        return Err(DaemonError::Invalid(format!(
-            "account home {home_path:?} must be an absolute path"
-        )));
-    }
-    Ok(())
+    akort_proto::validate_account_home_path(home_path)
+        .map_err(|error| DaemonError::Invalid(format!("account home {home_path:?}: {error}")))
 }
 
 /// Returns true only for the first resume after a committed activation, so a resume never runs twice.

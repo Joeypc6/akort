@@ -1866,6 +1866,9 @@ impl Shared {
 
     pub(crate) fn mark_done(&self, req: v1::MarkDoneRequest) -> R<v1::Receipt> {
         self.command("mark_done", &req, req.meta.as_ref(), |w, ctx| {
+            if req.attestation.is_some() {
+                return Err(issue(v1::IssueCode::Unsupported));
+            }
             let node_id = w.node_target(ctx)?;
             check_revision(ctx.expected_revision, w.nodes[&node_id].node.revision)?;
             let blockers = w.lane_blockers(&node_id, false);

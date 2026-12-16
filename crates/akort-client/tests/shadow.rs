@@ -3322,3 +3322,31 @@ async fn bounded_transcript_reads_are_refused_until_served() {
         other => panic!("bounded ListTranscript must be refused, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn mark_done_refuses_any_attestation_it_cannot_persist() {
+    let (c, _controls) = shadow();
+    for attestation in [
+        v1::LaneAttestation {
+            head_sha: "a".repeat(40),
+            diffstat: " 1 file changed".into(),
+            ..Default::default()
+        },
+        v1::LaneAttestation::default(),
+    ] {
+        let receipt = c
+            .mark_done(v1::MarkDoneRequest {
+                meta: meta(
+                    v1::Target {
+                        node_id: Some(NODE_MAP_VIEW.into()),
+                        ..target()
+                    },
+                    0,
+                ),
+                attestation: Some(attestation),
+            })
+            .await
+            .unwrap();
+        assert_eq!(issue_code(&receipt), Some(v1::IssueCode::Unsupported));
+    }
+}

@@ -982,11 +982,8 @@ fn completion_rejection(
 }
 
 pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision {
-    if request
-        .attestation
-        .as_ref()
-        .is_some_and(|attestation| attestation.red_before_green.is_some())
-    {
+    // No attestation field is persisted yet, so any supplied evidence is refused, never dropped.
+    if request.attestation.is_some() {
         return Err(crate::error::unsupported());
     }
     let node_id = node_target(&request.meta)?;

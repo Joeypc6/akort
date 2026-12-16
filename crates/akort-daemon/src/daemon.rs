@@ -335,10 +335,62 @@ impl LedgerRedact for v1::ConfigValue {
     }
 }
 
+/// The one scrubber for secret-bearing wire strings; every `redact` impl for them routes here.
+pub(crate) mod ledger_scrub {
+    pub const REDACTED: &str = "<redacted>";
+
+    /// Keeps `scheme://host[:port]` for audit and replaces userinfo, path, query and fragment.
+    pub fn url(value: &mut String) {
+        let scrubbed = match value.split_once("://") {
+            Some((scheme, rest)) if is_scheme(scheme) => {
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                let host = authority.rsplit('@').next().unwrap_or_default();
+                if host.len() == rest.len() {
+                    return;
+                }
+                format!("{scheme}://{host}/{REDACTED}")
+            }
+            _ => opaque_ref(value),
+        };
+        *value = scrubbed;
+    }
+
+    /// A non-URL reference keeps only its `scheme:` label.
+    fn opaque_ref(value: &str) -> String {
+        match value.split_once(':') {
+            Some((scheme, _)) if is_scheme(scheme) => format!("{scheme}:{REDACTED}"),
+            _ => REDACTED.to_owned(),
+        }
+    }
+
+    pub fn secret_ref(value: &mut String) {
+        *value = opaque_ref(value);
+    }
+
+    fn is_scheme(scheme: &str) -> bool {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    }
+}
+
 impl LedgerRedact for Option<v1::AccountSource> {
     fn redact(&mut self) {
-        if let Some(secret_ref) = self.as_mut().and_then(|source| source.secret_ref.as_mut()) {
-            *secret_ref = staging::digest(secret_ref.as_bytes());
+        if let Some(source) = self.as_mut() {
+            source
+                .secret_ref
+                .iter_mut()
+                .for_each(ledger_scrub::secret_ref);
+            source.base_url.iter_mut().for_each(ledger_scrub::url);
+        }
+    }
+}
+
+impl LedgerRedact for Option<v1::attach_design_request::Source> {
+    fn redact(&mut self) {
+        if let Some(v1::attach_design_request::Source::ExternalRef(external)) = self {
+            ledger_scrub::url(external);
         }
     }
 }
@@ -428,6 +480,24 @@ mod admit {
     pub fn waive_design_gate(request: &v1::WaiveDesignGateRequest) -> Result<(), Status> {
         admitted(akort_proto::validate_waive_design_gate(request))
     }
+
+    pub fn approve_design(request: &v1::ApproveDesignRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_approve_design(request))
+    }
+
+    pub fn revise_design(request: &v1::ReviseDesignRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_revise_design(request))
+    }
+
+    pub fn create_thread_read_grant(
+        request: &v1::CreateThreadReadGrantRequest,
+    ) -> Result<(), Status> {
+        admitted(akort_proto::validate_create_thread_read_grant(request))
+    }
+
+    pub fn bind_tab(request: &v1::BindTabRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_bind_tab(request))
+    }
 }
 
 fn not_served<R>(_tx: &mut Tx, _request: &R) -> Decision {
@@ -507,7 +577,7 @@ commands! {
     };
     EscalateRequest => mission::control::escalate, auth |_r, _id| CommandAction::Escalate;
     SetPermissionsRequest => mission::control::set_permissions, auth |_r, _id| CommandAction::SetPermissions;
-    CreateThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("CreateThreadReadGrantRequest");
+    CreateThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("CreateThreadReadGrantRequest"), validate admit::create_thread_read_grant;
     RevokeThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RevokeThreadReadGrantRequest");
 
     SpawnRequest => scheduler::spawn, auth |r, _id| CommandAction::Spawn {
@@ -591,9 +661,9 @@ commands! {
         selection_ref: r.selection_ref.clone(),
     };
     AdoptAgentRequest => not_served;
-    AttachDesignRequest => not_served, validate admit::attach_design;
-    ApproveDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest");
-    ReviseDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest");
+    AttachDesignRequest => not_served, redact source, validate admit::attach_design;
+    ApproveDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest"), validate admit::approve_design;
+    ReviseDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), validate admit::revise_design;
     WaiveDesignGateRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), validate admit::waive_design_gate;
     UpdateScopeRequest => plan_engine::scope::update_scope, auth |r, _id| CommandAction::UpdateScope {
         criteria: r.patch.as_ref().map(|p| p.criteria.clone()).unwrap_or_default(),
@@ -634,7 +704,7 @@ commands! {
     UpdateAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("UpdateAccountSourceRequest"), redact source, validate admit::update_account_source;
     RemoveAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RemoveAccountSourceRequest");
     ReorderAccountSourcesRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
-    BindTabRequest => not_served;
+    BindTabRequest => not_served, validate admit::bind_tab;
     UnbindTabRequest => not_served;
 
     BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
@@ -1591,6 +1661,42 @@ impl AkortDaemon {
 mod tests {
     use super::*;
     use crate::clock::ManualClock;
+
+    #[test]
+    fn ledger_scrub_keeps_only_the_auditable_origin() {
+        let scrubbed = |input: &str, scrub: fn(&mut String)| {
+            let mut value = input.to_owned();
+            scrub(&mut value);
+            value
+        };
+        for (input, expected) in [
+            (
+                "https://llm.example.test:8443",
+                "https://llm.example.test:8443",
+            ),
+            (
+                "https://llm.example.test/sk-key/v1",
+                "https://llm.example.test/<redacted>",
+            ),
+            (
+                "https://u:sk-key@llm.example.test",
+                "https://llm.example.test/<redacted>",
+            ),
+            ("http://h/v1?key=sk#frag", "http://h/<redacted>"),
+            ("figma:file-token", "figma:<redacted>"),
+            ("sk-ant-raw-key", "<redacted>"),
+        ] {
+            assert_eq!(scrubbed(input, ledger_scrub::url), expected, "{input}");
+        }
+        assert_eq!(
+            scrubbed("vault:llm/key", ledger_scrub::secret_ref),
+            "vault:<redacted>"
+        );
+        assert_eq!(
+            scrubbed("pasted-key", ledger_scrub::secret_ref),
+            "<redacted>"
+        );
+    }
     use crate::fixture::{at, ids};
 
     struct TempDir(PathBuf);

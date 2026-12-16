@@ -13,6 +13,10 @@ use akort_proto::{
     MAX_ACCOUNT_BASE_URL_BYTES, MAX_ACCOUNT_HOME_PATH_BYTES, MAX_PROVIDER_ACCOUNT_ID_BYTES,
     MAX_WITNESS_DIGEST_BYTES, validate_approve_model, validate_model_approval_binding,
 };
+use akort_proto::{
+    validate_approve_design, validate_bind_tab, validate_create_thread_read_grant,
+    validate_revise_design,
+};
 use prost::Message;
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -737,13 +741,14 @@ fn account_sources_mirror_the_0012_url_home_and_provider_checks() {
     let mut local = source(Kind::Local, Owner::LocalHarness);
     for bad in [
         "/a\0b".to_owned(),
-        "h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES + 1),
+        format!("/{}", "h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES)),
+        "relative/home".to_owned(),
     ] {
         let mut home = local.clone();
         home.home_path = Some(bad);
         assert_eq!(account_field_error(&home), Some("home_path"));
     }
-    local.home_path = Some("h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES));
+    local.home_path = Some(format!("/{}", "h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES - 1)));
     assert_eq!(account_field_error(&local), None);
 
     let mut long_identity = custom.clone();
@@ -855,4 +860,167 @@ fn approval_bindings_validate_the_full_tuple() {
     let mut stale = binding();
     stale.account_generation = 0;
     assert!(validate_approve_model(&approve("req-1", Some(stale))).is_err());
+}
+
+#[test]
+fn account_epochs_and_refs_mirror_0012_exactly() {
+    use v1::{AccountRefreshOwner as Owner, AccountSourceKind as Kind};
+    let mut custom = source(Kind::Custom, Owner::None);
+    custom.base_url = Some("https://llm.example.test/v1".into());
+    custom.secret_ref = Some("vault:llm".into());
+    assert_eq!(account_field_error(&custom), None);
+    let mut fresh = custom.clone();
+    fresh.generation = 0;
+    assert_eq!(
+        validate_account_source(&fresh),
+        Err(ConversionError::BelowMinimum {
+            field: "generation",
+            value: 0,
+            min: 1
+        })
+    );
+    for bad in [
+        "keychain:a\0b",
+        "vault:\0",
+        "keychain:a\nb",
+        "vault:\u{1b}[31m",
+        "keychain:\u{7f}",
+    ] {
+        let mut leaked = custom.clone();
+        leaked.secret_ref = Some(bad.into());
+        assert_eq!(account_field_error(&leaked), Some("secret_ref"), "{bad:?}");
+    }
+    for bad in [
+        "https://llm.example.test/v1\n",
+        "https://llm\0.example.test",
+        "https://llm.example.test/a b",
+    ] {
+        let mut url = custom.clone();
+        url.base_url = Some(bad.into());
+        assert_eq!(account_field_error(&url), Some("base_url"), "{bad:?}");
+    }
+
+    let policy = v1::ModelApprovalPolicy {
+        role_key: "implementer".into(),
+        model_key: "m".into(),
+        require_owner_approval: true,
+        min_remaining_quota_pct: None,
+        policy_revision: 0,
+    };
+    assert_eq!(
+        validate_model_approval_policy(&policy),
+        Err(ConversionError::BelowMinimum {
+            field: "policy_revision",
+            value: 0,
+            min: 1
+        })
+    );
+}
+
+#[test]
+fn grants_tab_bindings_and_design_decisions_mirror_0012() {
+    let grant = |kind: Option<i32>| v1::CreateThreadReadGrantRequest {
+        meta: None,
+        thread_id: "thread-1".into(),
+        grantee_id: "agent-1".into(),
+        grantee_kind: kind,
+    };
+    assert_eq!(
+        validate_create_thread_read_grant(&grant(Some(v1::ThreadReadGranteeKind::Agent as i32))),
+        Ok(())
+    );
+    assert_eq!(
+        validate_create_thread_read_grant(&grant(None)),
+        Err(ConversionError::Missing {
+            field: "grantee_kind"
+        })
+    );
+    assert_eq!(
+        validate_create_thread_read_grant(&grant(Some(7))),
+        Err(ConversionError::UnknownEnum {
+            field: "grantee_kind",
+            value: 7
+        })
+    );
+    let mut threadless = grant(Some(0));
+    threadless.thread_id.clear();
+    assert_eq!(
+        validate_create_thread_read_grant(&threadless),
+        Err(ConversionError::Missing { field: "thread_id" })
+    );
+
+    let binding = v1::BrowserTabBinding {
+        actor_id: "agent-1".into(),
+        mission_id: "m-1".into(),
+        profile_id: "default".into(),
+        tab_id: "7".into(),
+        frame_id: "0".into(),
+        document_id: "doc".into(),
+        origin: "https://example.test".into(),
+        attachment: Some(v1::BrowserTabAttachment::AkortTabGroup as i32),
+        external_origin_approval: Some(v1::ExternalOriginApproval::NotRequired as i32),
+        ..Default::default()
+    };
+    let bind = |binding: Option<v1::BrowserTabBinding>| v1::BindTabRequest {
+        meta: None,
+        binding,
+    };
+    assert_eq!(validate_bind_tab(&bind(Some(binding.clone()))), Ok(()));
+    assert_eq!(
+        validate_bind_tab(&bind(None)),
+        Err(ConversionError::Missing { field: "binding" })
+    );
+    let mut unattached = binding.clone();
+    unattached.attachment = None;
+    assert_eq!(
+        validate_bind_tab(&bind(Some(unattached))),
+        Err(ConversionError::Missing {
+            field: "binding.attachment"
+        })
+    );
+    let mut unknown = binding;
+    unknown.external_origin_approval = Some(9);
+    assert_eq!(
+        validate_bind_tab(&bind(Some(unknown))),
+        Err(ConversionError::UnknownEnum {
+            field: "binding.external_origin_approval",
+            value: 9
+        })
+    );
+
+    let approve = |revision: u64, digest: &str| v1::ApproveDesignRequest {
+        meta: None,
+        artifact_revision: revision,
+        content_digest: digest.into(),
+    };
+    assert_eq!(validate_approve_design(&approve(1, DIGEST)), Ok(()));
+    assert_eq!(
+        validate_approve_design(&approve(0, DIGEST)),
+        Err(ConversionError::BelowMinimum {
+            field: "artifact_revision",
+            value: 0,
+            min: 1
+        })
+    );
+    assert!(matches!(
+        validate_approve_design(&approve(1, "nope")),
+        Err(ConversionError::Invalid {
+            field: "content_digest",
+            ..
+        })
+    ));
+    let revise = |revision: u64| v1::ReviseDesignRequest {
+        meta: None,
+        artifact_revision: revision,
+        feedback: "tighten spacing".into(),
+    };
+    assert_eq!(validate_revise_design(&revise(2)), Ok(()));
+    assert_eq!(
+        validate_revise_design(&revise(0)),
+        Err(ConversionError::BelowMinimum {
+            field: "artifact_revision",
+            value: 0,
+            min: 1
+        })
+    );
 }
