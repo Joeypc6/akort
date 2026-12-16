@@ -557,6 +557,7 @@ message ModelApprovalBinding {
   string account_id = 4;
   uint64 account_generation = 5;
   uint64 policy_revision = 6;
+  string role_key = 7;
 }
 
 // NeedsYou payload: allow binding.selected_model at binding.reasoning_effort, or use role_key's primary_model.

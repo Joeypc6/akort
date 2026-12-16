@@ -13,12 +13,20 @@ pub const MAX_ATTACHMENT_METADATA_BYTES: usize = 1_024;
 pub const MAX_ARTIFACT_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_TRANSCRIPT_READ_TOKENS: u32 = 2_000;
 pub const MAX_TRANSCRIPT_READ_ITEMS: u32 = 64;
+/// Refusal for a direct `ListTranscript` that sets `bounds`, shared by the daemon and its shadow.
+pub const LIST_TRANSCRIPT_BOUNDS_NOT_SERVED: &str = "ListTranscript bounds are not served yet";
 pub const MAX_TEST_EXCERPT_BYTES: usize = 4_096;
 pub const MAX_TEST_COMMAND_BYTES: usize = 4_096;
 /// Cap on `test_ids` as the compact JSON array the witness row stores.
 pub const MAX_TEST_IDS_JSON_BYTES: usize = 65_536;
 pub const MAX_DIFFSTAT_BYTES: usize = 16_384;
+pub const MAX_WITNESS_DIGEST_BYTES: usize = 128;
 pub const MAX_SECRET_REF_BYTES: usize = 512;
+pub const MAX_ACCOUNT_BASE_URL_BYTES: usize = 2_048;
+pub const MAX_ACCOUNT_HOME_PATH_BYTES: usize = 4_096;
+pub const MAX_PROVIDER_ACCOUNT_ID_BYTES: usize = 256;
+/// The `account_sources.provider` values; `AccountSource.harness_key` names one of them.
+pub const ACCOUNT_PROVIDERS: [&str; 5] = ["claude", "codex", "antigravity", "opencode", "local_v1"];
 pub const SECRET_REF_SCHEMES: [&str; 2] = ["keychain:", "vault:"];
 pub const MAX_QUOTA_PCT: u32 = 100;
 pub const MAX_DESIGN_WAIVER_REASON_BYTES: usize = 1_024;
@@ -145,8 +153,16 @@ pub fn validate_red_before_green(record: &v1::RedBeforeGreen) -> Result<(), Conv
     )?;
     validate_git_sha("red_at_sha", &record.red_at_sha)?;
     validate_git_sha("green_at_sha", &record.green_at_sha)?;
-    required("red_output_digest", &record.red_output_digest)?;
-    required("green_output_digest", &record.green_output_digest)?;
+    bounded_text(
+        "red_output_digest",
+        &record.red_output_digest,
+        MAX_WITNESS_DIGEST_BYTES,
+    )?;
+    bounded_text(
+        "green_output_digest",
+        &record.green_output_digest,
+        MAX_WITNESS_DIGEST_BYTES,
+    )?;
     above(
         "red_excerpt",
         record.red_excerpt.len(),
@@ -193,13 +209,46 @@ fn validate_secret_ref(secret_ref: &str) -> Result<(), ConversionError> {
     }
 }
 
-/// Mirrors the `account_sources` CHECKs: kind fixes the refresh owner, and only Local sources have a home.
+/// An http(s) endpoint with no userinfo, query or fragment, so a pasted credential cannot ride along.
+fn validate_base_url(url: &str) -> Result<(), ConversionError> {
+    let host = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .filter(|rest| !rest.is_empty())
+        .ok_or(invalid("base_url", "must be an http:// or https:// URL"))?;
+    if host.contains(['@', '?', '#']) {
+        return Err(invalid(
+            "base_url",
+            "must not carry userinfo, a query or a fragment",
+        ));
+    }
+    if url.len() > MAX_ACCOUNT_BASE_URL_BYTES {
+        return Err(invalid("base_url", "longer than 2048 bytes"));
+    }
+    Ok(())
+}
+
+fn validate_home_path(home: &str) -> Result<(), ConversionError> {
+    if home.is_empty() || home.len() > MAX_ACCOUNT_HOME_PATH_BYTES || home.contains('\0') {
+        return Err(invalid("home_path", "must be 1..=4096 bytes with no NUL"));
+    }
+    Ok(())
+}
+
+/// Mirrors the `account_sources` CHECKs: kind fixes the refresh owner, only Local sources have a home, and every other kind has a URL.
 pub fn validate_account_source(source: &v1::AccountSource) -> Result<(), ConversionError> {
     use v1::{AccountRefreshOwner as Owner, AccountSourceKind as Kind};
     let kind: Kind = require_enum("kind", source.kind)?;
     let owner: Owner = require_enum("refresh_owner", source.refresh_owner)?;
     required("harness_key", &source.harness_key)?;
-    required("upstream_identity", &source.upstream_identity)?;
+    if !ACCOUNT_PROVIDERS.contains(&source.harness_key.as_str()) {
+        return Err(invalid("harness_key", "not a supported account provider"));
+    }
+    bounded_text(
+        "upstream_identity",
+        &source.upstream_identity,
+        MAX_PROVIDER_ACCOUNT_ID_BYTES,
+    )?;
     let expected_owner = match kind {
         Kind::Local => Owner::LocalHarness,
         Kind::Cliproxy => Owner::Cliproxy,
@@ -220,11 +269,19 @@ pub fn validate_account_source(source: &v1::AccountSource) -> Result<(), Convers
             "required for Local sources and only for them",
         ));
     }
-    if local && source.base_url.is_some() {
-        return Err(invalid(
-            "base_url",
-            "Local sources talk to the provider directly",
-        ));
+    if let Some(home) = source.home_path.as_deref() {
+        validate_home_path(home)?;
+    }
+    match source.base_url.as_deref() {
+        Some(_) if local => {
+            return Err(invalid(
+                "base_url",
+                "Local sources talk to the provider directly",
+            ));
+        }
+        Some(url) => validate_base_url(url)?,
+        None if !local => return Err(ConversionError::Missing { field: "base_url" }),
+        None => {}
     }
     match source.secret_ref.as_deref() {
         Some(secret_ref) => validate_secret_ref(secret_ref),
@@ -248,6 +305,39 @@ pub fn validate_model_approval_policy(
         )?;
     }
     Ok(())
+}
+
+fn at_least_one(field: &'static str, value: u64) -> Result<(), ConversionError> {
+    if value == 0 {
+        return Err(ConversionError::BelowMinimum {
+            field,
+            value: 0,
+            min: 1,
+        });
+    }
+    Ok(())
+}
+
+/// Mirrors `model_approval_bindings`: every tuple column is set and both epochs start at 1.
+pub fn validate_model_approval_binding(
+    binding: &v1::ModelApprovalBinding,
+) -> Result<(), ConversionError> {
+    required("binding.role_key", &binding.role_key)?;
+    required("binding.route_spec", &binding.route_spec)?;
+    required("binding.selected_model", &binding.selected_model)?;
+    required("binding.reasoning_effort", &binding.reasoning_effort)?;
+    required("binding.account_id", &binding.account_id)?;
+    at_least_one("binding.account_generation", binding.account_generation)?;
+    at_least_one("binding.policy_revision", binding.policy_revision)
+}
+
+pub fn validate_approve_model(request: &v1::ApproveModelRequest) -> Result<(), ConversionError> {
+    required("request_id", &request.request_id)?;
+    request
+        .binding
+        .as_ref()
+        .ok_or(ConversionError::Missing { field: "binding" })
+        .and_then(validate_model_approval_binding)
 }
 
 pub fn validate_attach_design(request: &v1::AttachDesignRequest) -> Result<(), ConversionError> {

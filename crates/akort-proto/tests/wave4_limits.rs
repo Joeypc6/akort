@@ -9,6 +9,10 @@ use akort_proto::{
     validate_model_approval_policy, validate_red_before_green, validate_transcript_read,
     validate_waive_design_gate,
 };
+use akort_proto::{
+    MAX_ACCOUNT_BASE_URL_BYTES, MAX_ACCOUNT_HOME_PATH_BYTES, MAX_PROVIDER_ACCOUNT_ID_BYTES,
+    MAX_WITNESS_DIGEST_BYTES, validate_approve_model, validate_model_approval_binding,
+};
 use prost::Message;
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -641,4 +645,214 @@ fn attach_design_accepts_a_relative_design_file_or_an_external_ref() {
             ..
         })
     ));
+}
+
+#[test]
+fn witness_digests_share_the_128_byte_column_bound() {
+    assert_eq!(MAX_WITNESS_DIGEST_BYTES, 128);
+    let mut fits = red_before_green();
+    fits.red_output_digest = "r".repeat(MAX_WITNESS_DIGEST_BYTES);
+    fits.green_output_digest = "g".repeat(MAX_WITNESS_DIGEST_BYTES);
+    assert_eq!(validate_red_before_green(&fits), Ok(()));
+    let mut red = red_before_green();
+    red.red_output_digest = "r".repeat(MAX_WITNESS_DIGEST_BYTES + 1);
+    assert_eq!(
+        validate_red_before_green(&red),
+        Err(ConversionError::AboveMaximum {
+            field: "red_output_digest",
+            value: 129,
+            max: 128
+        })
+    );
+    let mut green = red_before_green();
+    green.green_output_digest = "é".repeat(65);
+    assert_eq!(
+        validate_red_before_green(&green),
+        Err(ConversionError::AboveMaximum {
+            field: "green_output_digest",
+            value: 130,
+            max: 128
+        })
+    );
+}
+
+fn account_field_error(source: &v1::AccountSource) -> Option<&'static str> {
+    match validate_account_source(source) {
+        Ok(()) => None,
+        Err(
+            ConversionError::Invalid { field, .. }
+            | ConversionError::Missing { field }
+            | ConversionError::AboveMaximum { field, .. },
+        ) => Some(field),
+        Err(other) => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn account_sources_mirror_the_0012_url_home_and_provider_checks() {
+    use v1::{AccountRefreshOwner as Owner, AccountSourceKind as Kind};
+    assert_eq!(MAX_ACCOUNT_BASE_URL_BYTES, 2_048);
+    assert_eq!(MAX_ACCOUNT_HOME_PATH_BYTES, 4_096);
+    assert_eq!(MAX_PROVIDER_ACCOUNT_ID_BYTES, 256);
+    let mut custom = source(Kind::Custom, Owner::None);
+    custom.base_url = Some("http://127.0.0.1:8000/v1".into());
+    assert_eq!(account_field_error(&custom), None);
+    let mut cliproxy = source(Kind::Cliproxy, Owner::Cliproxy);
+    cliproxy.secret_ref = Some("vault:proxy".into());
+    cliproxy.base_url = None;
+    assert_eq!(
+        account_field_error(&cliproxy),
+        Some("base_url"),
+        "cliproxy needs a base_url"
+    );
+    let mut urlless = custom.clone();
+    urlless.base_url = None;
+    assert_eq!(
+        account_field_error(&urlless),
+        Some("base_url"),
+        "custom needs a base_url"
+    );
+    let long_url = format!("https://h/{}", "p".repeat(MAX_ACCOUNT_BASE_URL_BYTES));
+    for bad in [
+        "ftp://host/v1",
+        "https://",
+        "http://",
+        "HTTPS://host",
+        "https://user:sk-ant-pasted@proxy.example.test",
+        "https://proxy.example.test/v1?key=sk-ant-pasted",
+        "https://proxy.example.test/v1#sk-ant-pasted",
+        long_url.as_str(),
+    ] {
+        let mut url = custom.clone();
+        url.base_url = Some(bad.into());
+        assert_eq!(account_field_error(&url), Some("base_url"), "{bad:?}");
+    }
+    let mut max_url = custom.clone();
+    max_url.base_url = Some(format!(
+        "https://h/{}",
+        "p".repeat(MAX_ACCOUNT_BASE_URL_BYTES - 10)
+    ));
+    assert_eq!(account_field_error(&max_url), None);
+
+    let mut local = source(Kind::Local, Owner::LocalHarness);
+    for bad in [
+        "/a\0b".to_owned(),
+        "h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES + 1),
+    ] {
+        let mut home = local.clone();
+        home.home_path = Some(bad);
+        assert_eq!(account_field_error(&home), Some("home_path"));
+    }
+    local.home_path = Some("h".repeat(MAX_ACCOUNT_HOME_PATH_BYTES));
+    assert_eq!(account_field_error(&local), None);
+
+    let mut long_identity = custom.clone();
+    long_identity.upstream_identity = "i".repeat(MAX_PROVIDER_ACCOUNT_ID_BYTES + 1);
+    assert_eq!(
+        account_field_error(&long_identity),
+        Some("upstream_identity")
+    );
+    for provider in ["claude", "codex", "antigravity", "opencode", "local_v1"] {
+        let mut known = custom.clone();
+        known.harness_key = provider.into();
+        assert_eq!(account_field_error(&known), None, "{provider}");
+    }
+    let mut unknown_provider = custom.clone();
+    unknown_provider.harness_key = "gemini".into();
+    assert_eq!(account_field_error(&unknown_provider), Some("harness_key"));
+}
+
+fn binding() -> v1::ModelApprovalBinding {
+    v1::ModelApprovalBinding {
+        route_spec: "implementer/primary".into(),
+        selected_model: "gpt-6.3-astra".into(),
+        reasoning_effort: "high".into(),
+        account_id: "acct-1".into(),
+        account_generation: 1,
+        policy_revision: 1,
+        role_key: "implementer".into(),
+    }
+}
+
+#[test]
+fn approval_bindings_validate_the_full_tuple() {
+    assert_eq!(validate_model_approval_binding(&binding()), Ok(()));
+    type Mutation = fn(&mut v1::ModelApprovalBinding);
+    let cases: [(Mutation, ConversionError); 7] = [
+        (
+            |b| b.role_key.clear(),
+            ConversionError::Missing {
+                field: "binding.role_key",
+            },
+        ),
+        (
+            |b| b.route_spec.clear(),
+            ConversionError::Missing {
+                field: "binding.route_spec",
+            },
+        ),
+        (
+            |b| b.selected_model.clear(),
+            ConversionError::Missing {
+                field: "binding.selected_model",
+            },
+        ),
+        (
+            |b| b.reasoning_effort.clear(),
+            ConversionError::Missing {
+                field: "binding.reasoning_effort",
+            },
+        ),
+        (
+            |b| b.account_id.clear(),
+            ConversionError::Missing {
+                field: "binding.account_id",
+            },
+        ),
+        (
+            |b| b.account_generation = 0,
+            ConversionError::BelowMinimum {
+                field: "binding.account_generation",
+                value: 0,
+                min: 1,
+            },
+        ),
+        (
+            |b| b.policy_revision = 0,
+            ConversionError::BelowMinimum {
+                field: "binding.policy_revision",
+                value: 0,
+                min: 1,
+            },
+        ),
+    ];
+    for (mutate, expected) in cases {
+        let mut broken = binding();
+        mutate(&mut broken);
+        assert_eq!(validate_model_approval_binding(&broken), Err(expected));
+    }
+
+    let approve =
+        |request_id: &str, binding: Option<v1::ModelApprovalBinding>| v1::ApproveModelRequest {
+            meta: None,
+            request_id: request_id.into(),
+            binding,
+        };
+    assert_eq!(
+        validate_approve_model(&approve("req-1", Some(binding()))),
+        Ok(())
+    );
+    assert_eq!(
+        validate_approve_model(&approve("", Some(binding()))),
+        Err(ConversionError::Missing {
+            field: "request_id"
+        })
+    );
+    assert_eq!(
+        validate_approve_model(&approve("req-1", None)),
+        Err(ConversionError::Missing { field: "binding" })
+    );
+    let mut stale = binding();
+    stale.account_generation = 0;
+    assert!(validate_approve_model(&approve("req-1", Some(stale))).is_err());
 }

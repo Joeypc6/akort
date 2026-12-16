@@ -5511,6 +5511,22 @@ async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
         "ListAccountSources",
     );
 
+    let bounded = MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
+        .list_transcript(v1::ListTranscriptRequest {
+            window: window(10, ""),
+            bounds: Some(v1::TranscriptReadBounds {
+                max_items: Some(2),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect_err("bounded ListTranscript is refused, not silently unbounded");
+    assert_eq!(bounded.code(), tonic::Code::Unimplemented);
+    assert_eq!(
+        bounded.message(),
+        akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED
+    );
+
     let adopt = plan
         .adopt_agent(v1::AdoptAgentRequest {
             meta: meta(node(ids::NODE_MAP_VIEW), 0),
@@ -5529,4 +5545,162 @@ async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
 
     let _ = stop.send(());
     server.await.expect("join").expect("serve");
+}
+
+fn files_containing(root: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+    let mut hits = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+            {
+                hits.push(path);
+            }
+        }
+    }
+    hits
+}
+
+fn custom_source(base_url: &str, secret_ref: &str) -> v1::AccountSource {
+    v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account".into(),
+            id: "acct-paste".into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Custom as i32),
+        harness_key: "local_v1".into(),
+        label: "Gateway".into(),
+        priority: 0,
+        enabled: true,
+        base_url: Some(base_url.into()),
+        secret_ref: Some(secret_ref.into()),
+        upstream_identity: "gateway-user".into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+        home_path: None,
+        generation: 1,
+    }
+}
+
+#[tokio::test]
+async fn pasted_account_credentials_never_reach_sqlite() {
+    const PASTED_KEY: &str = "sk-ant-api03-PASTEDKEYCANARY";
+    const URL_KEY: &str = "sk-ant-api03-URLKEYCANARY";
+    const REF_NAME: &str = "REFNAMECANARY";
+    let dir = TestDir::new("wave4-pasted-key");
+    let daemon = open_seeded(&dir, clock());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), owner_auth(&daemon));
+    let receipts_before = count(&daemon, "SELECT COUNT(*) FROM receipts");
+
+    let invalid = [
+        custom_source("https://llm.example.test/v1", PASTED_KEY),
+        custom_source(
+            &format!("https://user:{URL_KEY}@llm.example.test/v1"),
+            "vault:llm",
+        ),
+        custom_source(
+            &format!("https://llm.example.test/v1?key={URL_KEY}"),
+            "vault:llm",
+        ),
+    ];
+    for source in invalid {
+        let add = routing
+            .add_account_source(v1::AddAccountSourceRequest {
+                meta: meta(local(), 0),
+                source: Some(source.clone()),
+            })
+            .await
+            .expect_err("add refuses a pasted credential");
+        assert_eq!(add.code(), tonic::Code::InvalidArgument, "{add:?}");
+        let update = routing
+            .update_account_source(v1::UpdateAccountSourceRequest {
+                meta: meta(local(), 0),
+                source: Some(source),
+            })
+            .await
+            .expect_err("update refuses a pasted credential");
+        assert_eq!(update.code(), tonic::Code::InvalidArgument, "{update:?}");
+    }
+    assert_eq!(
+        count(&daemon, "SELECT COUNT(*) FROM receipts"),
+        receipts_before,
+        "a refused credential records no receipt"
+    );
+
+    let recorded = routing
+        .add_account_source(v1::AddAccountSourceRequest {
+            meta: meta(local(), 0),
+            source: Some(custom_source(
+                "https://llm.example.test/v1",
+                &format!("vault:{REF_NAME}"),
+            )),
+        })
+        .await
+        .expect("a valid source reaches the not-served decision")
+        .into_inner();
+    assert_eq!(issue(&recorded), Some(v1::IssueCode::Unsupported));
+
+    let approve = routing
+        .approve_model(v1::ApproveModelRequest {
+            meta: meta(local(), 0),
+            request_id: "req-1".into(),
+            binding: Some(v1::ModelApprovalBinding {
+                role_key: "implementer".into(),
+                route_spec: "implementer/primary".into(),
+                selected_model: "m".into(),
+                reasoning_effort: "high".into(),
+                account_id: "acct".into(),
+                account_generation: 0,
+                policy_revision: 1,
+            }),
+        })
+        .await
+        .expect_err("generation 0 is refused");
+    assert_eq!(approve.code(), tonic::Code::InvalidArgument);
+    let policy = routing
+        .set_model_approval_policy(v1::SetModelApprovalPolicyRequest {
+            meta: meta(local(), 0),
+            policy: Some(v1::ModelApprovalPolicy {
+                role_key: "implementer".into(),
+                model_key: "m".into(),
+                require_owner_approval: true,
+                min_remaining_quota_pct: Some(101),
+                policy_revision: 1,
+            }),
+        })
+        .await
+        .expect_err("a 101% floor is refused");
+    assert_eq!(policy.code(), tonic::Code::InvalidArgument);
+
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
+    shutdown(daemon);
+    for needle in [PASTED_KEY, URL_KEY, REF_NAME] {
+        assert_eq!(
+            files_containing(dir.path(), needle.as_bytes()),
+            Vec::<std::path::PathBuf>::new(),
+            "{needle} persisted"
+        );
+    }
 }

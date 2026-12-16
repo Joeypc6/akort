@@ -319,6 +319,9 @@ service! {
             })
         };
         list_transcript(ListTranscriptRequest) -> ListTranscriptResponse |s, r, actor| (ReadScope::Thread { thread_id: window_target(&r.window).thread_id }) [format!("transcript:{}", opt(&window_target(&r.window).thread_id))] {
+            if r.bounds.is_some() {
+                return Err(Status::unimplemented(akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED));
+            }
             let thread = window_target(&r.window).thread_id.unwrap_or_default();
             sorted(s.rows::<v1::TranscriptItem>().values()
                 .filter(|item| (thread.is_empty() || item.thread_id == thread) && authz::agent_can_see_thread(s, actor, &item.thread_id))

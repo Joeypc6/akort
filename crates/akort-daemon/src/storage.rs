@@ -176,6 +176,11 @@ impl<'a> Tx<'a> {
             return;
         }
         let key = value.key();
+        if let Err(reason) = value.admit() {
+            tracing::warn!(kind = T::KIND, %key, %reason, "refusing an inadmissible row; the tx aborts");
+            self.fatal = Some(format!("{} {key}: {reason}", T::KIND));
+            return;
+        }
         let event = value.change().unwrap_or_else(|| {
             Change::Invalidated(v1::Ref {
                 kind: T::KIND.to_owned(),
@@ -3688,6 +3693,86 @@ mod tests {
         assert_eq!(ids, ["parent"]);
         assert_eq!(events - events_before, 1);
         assert_eq!(sequence, sequence_before + 1);
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn transcript_with_attachments(id: &str, count: usize) -> v1::TranscriptItem {
+        let attachments = (0..count)
+            .map(|i| v1::Attachment {
+                id: format!("{id}-a{i}"),
+                media_type: "image/png".into(),
+                byte_size: 1,
+                sha256: "0".repeat(64),
+                name: "shot.png".into(),
+                artifact: Some(v1::Ref {
+                    kind: "artifact".into(),
+                    id: format!("art-{i}"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        v1::TranscriptItem {
+            r#ref: Some(v1::Ref {
+                kind: "transcript".into(),
+                id: id.into(),
+                revision: 1,
+                environment_id: "env-savepoint".into(),
+            }),
+            thread_id: "thread".into(),
+            ordinal: 1,
+            attachments,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_items_over_the_attachment_caps_never_commit_or_stream() {
+        let (dir, store) = savepoint_store("attachment-caps");
+        let mut live = store.events.subscribe();
+        let head_before = store.head();
+        let within = store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.put(transcript_with_attachments(
+                        "ok",
+                        akort_proto::MAX_ATTACHMENTS_PER_ITEM,
+                    ));
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run");
+        assert!(within.is_ok(), "{within:?}");
+        assert!(live.try_recv().is_ok(), "an admitted item streams");
+        let head_after_ok = store.head();
+        assert!(head_after_ok > head_before);
+
+        let mut oversized = transcript_with_attachments("big", 1);
+        oversized.attachments[0].name = "n".repeat(akort_proto::MAX_ATTACHMENT_METADATA_BYTES);
+        for item in [
+            transcript_with_attachments("many", akort_proto::MAX_ATTACHMENTS_PER_ITEM + 1),
+            oversized,
+        ] {
+            let id = crate::state::ref_id(&item.r#ref);
+            let refused = store
+                .run(move |w| {
+                    w.internal(move |tx| {
+                        tx.put(agent("alongside"));
+                        tx.put(item);
+                        Ok(())
+                    })
+                })
+                .await
+                .expect("run");
+            assert!(refused.is_err(), "{id} must abort the tx");
+            assert_eq!(store.head(), head_after_ok, "{id} commits nothing");
+            assert!(live.try_recv().is_err(), "{id} never reaches SyncEvents");
+            let state = store.state.read();
+            assert!(!state.tables.transcript.contains_key(&id));
+            assert!(!state.tables.agents.contains_key("alongside"));
+        }
         store.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1869,6 +1869,7 @@ fn wave4_model_governance_and_account_sources() {
         ("account_id", 4, Type::String),
         ("account_generation", 5, Type::Uint64),
         ("policy_revision", 6, Type::Uint64),
+        ("role_key", 7, Type::String),
     ] {
         assert_field(&binding, name, number, kind, None);
     }

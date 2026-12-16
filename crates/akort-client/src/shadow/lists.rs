@@ -191,6 +191,11 @@ impl Shared {
         &self,
         req: v1::ListTranscriptRequest,
     ) -> R<v1::ListTranscriptResponse> {
+        if req.bounds.is_some() {
+            return Err(ClientError::IncompatibleProtocol(
+                akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED.to_owned(),
+            ));
+        }
         let w = self.world.lock();
         let t = target(&req.window);
         let rows = w

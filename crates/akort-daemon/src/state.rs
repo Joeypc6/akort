@@ -30,6 +30,10 @@ pub trait Entity: prost::Message + Default + Clone + Send + Sync + 'static {
     fn change(&self) -> Option<Change> {
         None
     }
+    /// Wire limits a row must meet before any write, so neither the ledger nor SyncEvents ever carries it.
+    fn admit(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub fn ref_id(value: &Option<v1::Ref>) -> String {
@@ -37,7 +41,7 @@ pub fn ref_id(value: &Option<v1::Ref>) -> String {
 }
 
 macro_rules! tables {
-    ($($field:ident : $ty:ty => $kind:literal, |$v:ident| $key:expr $(, change $variant:ident)? ;)*) => {
+    ($($field:ident : $ty:ty => $kind:literal, |$v:ident| $key:expr $(, change $variant:ident)? $(, admit $admit:path)? ;)*) => {
         #[derive(Debug, Default, Clone)]
         pub struct Tables {
             $(pub $field: BTreeMap<String, $ty>,)*
@@ -58,6 +62,9 @@ macro_rules! tables {
                 }
                 $(fn change(&self) -> Option<Change> {
                     Some(Change::$variant(self.clone()))
+                })?
+                $(fn admit(&self) -> Result<(), String> {
+                    $admit(self)
                 })?
             }
         )*
@@ -84,7 +91,7 @@ tables! {
     missions: v1::Mission => "missions", |v| ref_id(&v.r#ref), change Mission;
     waves: v1::Wave => "waves", |v| ref_id(&v.r#ref), change Wave;
     queue_items: v1::QueueItem => "queue", |v| ref_id(&v.r#ref), change QueueItem;
-    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem;
+    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem, admit admit_transcript_item;
     requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest;
     todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
     projects: v1::Project => "projects", |v| ref_id(&v.r#ref);
@@ -130,6 +137,10 @@ tables! {
     watcher_runs: v1::WatcherRun => "watcher_runs", |v| ref_id(&v.r#ref);
     contracts: v1::Contract => "contracts", |v| ref_id(&v.r#ref);
     log_chunks: v1::LogChunk => "log_chunks", |v| ref_id(&v.r#ref);
+}
+
+fn admit_transcript_item(item: &v1::TranscriptItem) -> Result<(), String> {
+    akort_proto::validate_attachments(&item.attachments).map_err(|error| error.to_string())
 }
 
 fn default_turn_generation() -> u64 {

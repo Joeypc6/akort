@@ -3300,3 +3300,25 @@ async fn live_ui_commands_execute_without_stubs() {
     assert_eq!(east.health, Some(v1::AccountHealth::Unknown as i32));
     assert!(east.measured_at.is_none());
 }
+
+#[tokio::test]
+async fn bounded_transcript_reads_are_refused_until_served() {
+    let (c, _controls) = shadow();
+    let mut w = window(10, "").unwrap();
+    w.target.as_mut().unwrap().thread_id = Some(THREAD_COORDINATOR.into());
+    let refused = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(w),
+            bounds: Some(v1::TranscriptReadBounds {
+                max_items: Some(2),
+                ..Default::default()
+            }),
+        })
+        .await;
+    match refused {
+        Err(ClientError::IncompatibleProtocol(message)) => {
+            assert_eq!(message, akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED);
+        }
+        other => panic!("bounded ListTranscript must be refused, got {other:?}"),
+    }
+}

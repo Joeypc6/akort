@@ -335,6 +335,14 @@ impl LedgerRedact for v1::ConfigValue {
     }
 }
 
+impl LedgerRedact for Option<v1::AccountSource> {
+    fn redact(&mut self) {
+        if let Some(secret_ref) = self.as_mut().and_then(|source| source.secret_ref.as_mut()) {
+            *secret_ref = staging::digest(secret_ref.as_bytes());
+        }
+    }
+}
+
 impl LedgerRedact for Option<v1::McpServerConfig> {
     fn redact(&mut self) {
         use v1::mcp_server_config::Transport;
@@ -376,6 +384,51 @@ fn meta_identity(meta: Option<&v1::CommandMeta>, env: &str) -> Result<CommandIde
 
 /// Retryable refusal for any agent work, built-in or external, while its session is not admitting.
 pub(crate) const AGENT_NOT_ADMITTING: &str = "agent session is not admitting work; retry";
+
+/// Wire validators run in `Command::validate`, which refuses before any receipt row is written.
+mod admit {
+    use akort_proto::ConversionError;
+    use tonic::Status;
+
+    use crate::v1;
+
+    fn admitted(result: Result<(), ConversionError>) -> Result<(), Status> {
+        result.map_err(|error| Status::invalid_argument(error.to_string()))
+    }
+
+    fn present<'a, T>(value: &'a Option<T>, field: &'static str) -> Result<&'a T, ConversionError> {
+        value.as_ref().ok_or(ConversionError::Missing { field })
+    }
+
+    pub fn add_account_source(request: &v1::AddAccountSourceRequest) -> Result<(), Status> {
+        admitted(present(&request.source, "source").and_then(akort_proto::validate_account_source))
+    }
+
+    pub fn update_account_source(request: &v1::UpdateAccountSourceRequest) -> Result<(), Status> {
+        admitted(present(&request.source, "source").and_then(akort_proto::validate_account_source))
+    }
+
+    pub fn set_model_approval_policy(
+        request: &v1::SetModelApprovalPolicyRequest,
+    ) -> Result<(), Status> {
+        admitted(
+            present(&request.policy, "policy")
+                .and_then(akort_proto::validate_model_approval_policy),
+        )
+    }
+
+    pub fn approve_model(request: &v1::ApproveModelRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_approve_model(request))
+    }
+
+    pub fn attach_design(request: &v1::AttachDesignRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_attach_design(request))
+    }
+
+    pub fn waive_design_gate(request: &v1::WaiveDesignGateRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_waive_design_gate(request))
+    }
+}
 
 fn not_served<R>(_tx: &mut Tx, _request: &R) -> Decision {
     Err(unsupported())
@@ -538,10 +591,10 @@ commands! {
         selection_ref: r.selection_ref.clone(),
     };
     AdoptAgentRequest => not_served;
-    AttachDesignRequest => not_served;
+    AttachDesignRequest => not_served, validate admit::attach_design;
     ApproveDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest");
     ReviseDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest");
-    WaiveDesignGateRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest");
+    WaiveDesignGateRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), validate admit::waive_design_gate;
     UpdateScopeRequest => plan_engine::scope::update_scope, auth |r, _id| CommandAction::UpdateScope {
         criteria: r.patch.as_ref().map(|p| p.criteria.clone()).unwrap_or_default(),
     };
@@ -574,11 +627,11 @@ commands! {
     UpdateRoleRequest => harness::update_role, auth |_r, _id| CommandAction::OwnerOnly("UpdateRoleRequest");
     SetMcpServerRequest => harness::set_mcp_server, redact config, validate harness::admit_set_mcp_server;
     SetAgentRouteRequest => scheduler::set_agent_route;
-    SetModelApprovalPolicyRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("SetModelApprovalPolicyRequest");
-    ApproveModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveModelRequest");
+    SetModelApprovalPolicyRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("SetModelApprovalPolicyRequest"), validate admit::set_model_approval_policy;
+    ApproveModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveModelRequest"), validate admit::approve_model;
     DenyModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("DenyModelRequest");
-    AddAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("AddAccountSourceRequest");
-    UpdateAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("UpdateAccountSourceRequest");
+    AddAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("AddAccountSourceRequest"), redact source, validate admit::add_account_source;
+    UpdateAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("UpdateAccountSourceRequest"), redact source, validate admit::update_account_source;
     RemoveAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RemoveAccountSourceRequest");
     ReorderAccountSourcesRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
     BindTabRequest => not_served;
