@@ -342,22 +342,44 @@ impl Backend {
         }
     }
 
-    async fn recover_studio_quota(&self) {
+    async fn recover_quota(&self, account_key: &str) {
         match &self.driver {
             Driver::Shadow(controls) => controls
                 .inject(ScenarioInput::QuotaReset {
-                    account_key: ACCOUNT_CODEX_STUDIO.into(),
+                    account_key: account_key.into(),
                 })
                 .await
-                .expect("reset studio quota"),
+                .expect("reset quota"),
             Driver::Live(live) => {
                 live.clock.advance(chrono::Duration::hours(4));
                 live.daemon
-                    .report_green(ACCOUNT_CODEX_STUDIO)
+                    .report_green(account_key)
                     .await
-                    .expect("studio green");
+                    .expect("account green");
             }
         }
+    }
+
+    async fn heal_account(&self, account_key: &str) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::ProviderRecovered {
+                    account_key: account_key.into(),
+                })
+                .await
+                .expect("recover provider"),
+            Driver::Live(live) => {
+                live.clock.advance(chrono::Duration::hours(1));
+                live.daemon
+                    .report_green(account_key)
+                    .await
+                    .expect("account green");
+            }
+        }
+    }
+
+    async fn recover_studio_quota(&self) {
+        self.recover_quota(ACCOUNT_CODEX_STUDIO).await;
     }
 
     async fn macro_quota_exhausted(&self, agent_id: &str, account_key: &str) {
@@ -2353,7 +2375,8 @@ struct SetAgentRouteObs {
     immediate_event: (Option<i32>, u64, String),
     immediate_handoff: (Option<i32>, Option<i32>, Option<i32>, String, String, u64),
     warm_phase: v1::ReceiptPhase,
-    warm_cache_impact: Option<i32>,
+    warm_revision: u64,
+    warm_pin_gen: u64,
     deferred_phase: v1::ReceiptPhase,
     deferred_pin_gen_before: u64,
     after_boundary_gen: u64,
@@ -2453,15 +2476,8 @@ async fn set_agent_route_scenario(b: Backend) -> SetAgentRouteObs {
         )
         .await
         .expect("warm immediate switch");
-    let s_warm = until(&b.store, |s| {
-        s.latest_handoff(THREAD_MAP_VIEW)
-            .is_some_and(|h| h.pin_generation == 4)
-    })
-    .await;
-    let warm_cache_impact = s_warm
-        .latest_handoff(THREAD_MAP_VIEW)
-        .expect("warm handoff")
-        .cache_impact;
+    // A same-route switch is a no-op at the current generation (daemon `keeps_pin`); the receipt revision is the synchronous proof.
+    let warm_revision = warm.revision;
 
     // NextTurn on running unsettled AGENT_EVENTS defers until turn boundary.
     let deferred = b
@@ -2487,6 +2503,8 @@ async fn set_agent_route_scenario(b: Backend) -> SetAgentRouteObs {
                 .is_some_and(|e| e.pin_generation == 2)
     })
     .await;
+    // The events pin lands after the warm switch on the same pin stream, so a stray gen-4 pin would already be applied here.
+    let warm_pin_gen = s_ev.pins[AGENT_MAP_VIEW].generation;
     let rs_ev = s_ev.agent_route_state(AGENT_EVENTS);
     let ev_pin = rs_ev.pin.expect("events pin");
     let ev_evt = rs_ev.latest_event.expect("events route event");
@@ -2507,7 +2525,8 @@ async fn set_agent_route_scenario(b: Backend) -> SetAgentRouteObs {
         immediate_event,
         immediate_handoff,
         warm_phase: phase(&warm),
-        warm_cache_impact,
+        warm_revision,
+        warm_pin_gen,
         deferred_phase: phase(&deferred),
         deferred_pin_gen_before,
         after_boundary_gen: ev_pin.generation,
@@ -2564,7 +2583,8 @@ async fn set_agent_route_immediate_and_next_turn_parity() {
         )
     );
     assert_eq!(seen.warm_phase, v1::ReceiptPhase::Completed);
-    assert_eq!(seen.warm_cache_impact, Some(v1::CacheImpact::Warm as i32));
+    assert_eq!(seen.warm_revision, 3);
+    assert_eq!(seen.warm_pin_gen, 3);
     assert_eq!(seen.deferred_phase, v1::ReceiptPhase::Accepted);
     assert_eq!(seen.deferred_pin_gen_before, 1);
     assert_eq!(seen.after_boundary_gen, 2);
@@ -2585,6 +2605,190 @@ async fn set_agent_route_immediate_and_next_turn_parity() {
             2,
         )
     );
+}
+
+#[derive(Debug, PartialEq)]
+struct TiedAccountObs {
+    first: (v1::ReceiptPhase, u64),
+    retarget: (v1::ReceiptPhase, u64),
+    pin: (String, u64),
+}
+
+async fn tied_account_pin_count_scenario(b: Backend) -> TiedAccountObs {
+    let pool = "pool-tied-claude";
+    for account in ["acct-tie-a", "acct-tie-b"] {
+        let connected = b
+            .store
+            .connect_account(HARNESS_CLAUDE, account, Some(pool))
+            .await
+            .expect("connect tied account");
+        assert_eq!(phase(&connected), v1::ReceiptPhase::Completed);
+    }
+    until(&b.store, |s| {
+        ["acct-tie-a", "acct-tie-b"].iter().all(|key| {
+            s.accounts.get(*key).is_some_and(|a| {
+                a.status == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+            })
+        })
+    })
+    .await;
+    let route = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, pool);
+    let first = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            route.clone(),
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+            Some("acct-tie-a".into()),
+        )
+        .await
+        .expect("pin the first tied account");
+    until(&b.store, |s| {
+        s.pins
+            .get(AGENT_MAP_VIEW)
+            .is_some_and(|p| p.generation == 3 && p.account_key == "acct-tie-a")
+    })
+    .await;
+    // Both accounts tie on health and quota, so only the daemon's fewest-pins rule can rank acct-tie-b first.
+    let retarget = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            route,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+            None,
+        )
+        .await
+        .expect("retarget through the ranked account");
+    let s = until(&b.store, |s| {
+        s.pins
+            .get(AGENT_MAP_VIEW)
+            .is_some_and(|p| p.generation == 4)
+    })
+    .await;
+    let pin = &s.pins[AGENT_MAP_VIEW];
+    let out = TiedAccountObs {
+        first: (phase(&first), first.revision),
+        retarget: (phase(&retarget), retarget.revision),
+        pin: (pin.account_key.clone(), pin.generation),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn tied_accounts_rank_by_fewest_pins_before_key_parity() {
+    let seen = each_backend!(tied_account_pin_count_scenario);
+    assert_eq!(seen.first, (v1::ReceiptPhase::Completed, 3));
+    assert_eq!(seen.retarget, (v1::ReceiptPhase::Completed, 4));
+    assert_eq!(seen.pin, ("acct-tie-b".into(), 4));
+}
+
+#[derive(Debug, PartialEq)]
+struct PendingKeepsPinObs {
+    rollover_pin: (String, u64),
+    deferred_phase: v1::ReceiptPhase,
+    settled_phase: v1::ReceiptPhase,
+    settled_revision: u64,
+    pin_after_boundary: (String, u64),
+}
+
+async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPinObs {
+    let claude = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE);
+    let mut policy = b.store.snapshot().policies[POLICY_CODEX_POOL].clone();
+    policy.failback = Some(v1::FailbackPolicy::FailbackNextTurn as i32);
+    let entry = v1::FallbackEntry {
+        r#ref: None,
+        ordinal: 1,
+        route: Some(claude.clone()),
+        trigger_override: None,
+    };
+    let set = b
+        .store
+        .set_fallback_policy(policy, vec![entry])
+        .await
+        .expect("failback next turn policy");
+    assert_eq!(phase(&set), v1::ReceiptPhase::Completed);
+
+    // The pool's other account absorbs the first rollover; the chain entry takes the second.
+    b.macro_quota_exhausted(AGENT_EVENTS, ACCOUNT_NORTH).await;
+    until(&b.store, |s| {
+        s.pins
+            .get(AGENT_EVENTS)
+            .is_some_and(|p| p.generation == 2 && p.account_key == ACCOUNT_CODEX_TEAM)
+    })
+    .await;
+    b.macro_quota_exhausted(AGENT_EVENTS, ACCOUNT_CODEX_TEAM)
+        .await;
+    let s_roll = until(&b.store, |s| {
+        s.pins.get(AGENT_EVENTS).is_some_and(|p| p.generation == 3)
+    })
+    .await;
+    let rolled = &s_roll.pins[AGENT_EVENTS];
+    let rollover_pin = (rolled.account_key.clone(), rolled.generation);
+    b.recover_quota(ACCOUNT_NORTH).await;
+
+    let on = rolled.account_key.clone();
+    // A throttled fallback account ranks below its pool-mate, so the ranked switch defers instead of keeping the pin.
+    b.micro_rate_limit(AGENT_EVENTS, &on, 30_000).await;
+    let deferred = b
+        .store
+        .set_agent_route(
+            AGENT_EVENTS,
+            claude,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+            None,
+        )
+        .await
+        .expect("defer a ranked switch");
+    let cid = deferred.client_request_id.clone();
+    b.heal_account(&on).await;
+    b.turn_boundary(AGENT_EVENTS).await;
+    let wait = cid.clone();
+    let s_done = until(&b.store, move |s| {
+        s.receipts
+            .get(&wait)
+            .is_some_and(|r| phase(r) != v1::ReceiptPhase::Accepted)
+    })
+    .await;
+    let settled = s_done.receipts[&cid].clone();
+    // A later account row on the same stream orders any stray failback pin before the read below.
+    let barrier = b
+        .store
+        .connect_account(HARNESS_CLAUDE, "acct-boundary-barrier", Some(POOL_CLAUDE))
+        .await
+        .expect("barrier account");
+    assert_eq!(phase(&barrier), v1::ReceiptPhase::Completed);
+    let s_end = until(&b.store, |s| {
+        s.accounts.contains_key("acct-boundary-barrier")
+    })
+    .await;
+    // A pending switch that resolves to the current pin still consumes the boundary, so failback waits for the next one.
+    let pin_after_boundary = {
+        let pin = &s_end.pins[AGENT_EVENTS];
+        (pin.account_key.clone(), pin.generation)
+    };
+    let out = PendingKeepsPinObs {
+        rollover_pin,
+        deferred_phase: phase(&deferred),
+        settled_phase: phase(&settled),
+        settled_revision: settled.revision,
+        pin_after_boundary,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn pending_switch_resolving_to_the_current_pin_skips_failback_parity() {
+    let seen = each_backend!(pending_keeps_pin_skips_failback_scenario);
+    assert_eq!(seen.deferred_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.settled_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.settled_revision, seen.rollover_pin.1);
+    assert_eq!(seen.pin_after_boundary, seen.rollover_pin);
 }
 
 #[derive(Debug, PartialEq)]

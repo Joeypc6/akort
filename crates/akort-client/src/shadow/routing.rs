@@ -19,6 +19,11 @@ fn mode_of(route: &v1::RouteTarget) -> Option<v1::RouteExecutionMode> {
         .and_then(|m| v1::RouteExecutionMode::try_from(m).ok())
 }
 
+/// Mirrors the daemon's `handoff::keeps_pin`: the installed pin already is this full target, so no new generation starts.
+fn keeps_pin(pin: &v1::Pin, route: &v1::RouteTarget, account_key: &str) -> bool {
+    pin.account_key == account_key && pin.route.as_ref() == Some(route)
+}
+
 /// Why a pin moves; drives Tier 1 versus Tier 2 eligibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoveCause {
@@ -137,7 +142,7 @@ impl World {
             .fold(0.0, f64::max)
     }
 
-    /// The healthiest ACTIVE account in a pool, by lowest quota use then key.
+    /// The healthiest ACTIVE account in a pool, by lowest quota use, then fewest pins, then key (the daemon's `ranked_accounts` order).
     pub(crate) fn best_account(&self, pool: &str, exclude: &[&str]) -> Option<String> {
         let mut candidates: Vec<&String> = self
             .accounts
@@ -155,6 +160,7 @@ impl World {
             rank(a)
                 .cmp(&rank(b))
                 .then_with(|| self.quota_used(a).total_cmp(&self.quota_used(b)))
+                .then_with(|| self.pin_count(a).cmp(&self.pin_count(b)))
                 .then_with(|| a.cmp(b))
         });
         candidates.first().map(|k| (*k).clone())
@@ -543,6 +549,20 @@ impl World {
         Some(pin)
     }
 
+    fn supersede_pending_route(&mut self, agent_id: &str, pin: &v1::Pin) {
+        if let Some(s) = self.fallback.get_mut(agent_id) {
+            s.failback_pending = false;
+        }
+        if let Some(pending) = self.pending_routes.remove(agent_id) {
+            self.settle_pending_route_rejected(
+                pending,
+                v1::IssueCode::RevisionConflict,
+                pin.generation,
+                pin.r#ref.clone(),
+            );
+        }
+    }
+
     fn settle_pending_route_completed(&mut self, pending: PendingRouteSwitch, pin: &v1::Pin) {
         if pending.command_id.is_empty() {
             return;
@@ -589,6 +609,7 @@ impl World {
         );
     }
 
+    /// Whether the boundary was consumed by the pending switch; like the daemon, a switch that resolves to the current pin still skips failback.
     pub(crate) fn apply_pending_route(&mut self, agent_id: &str) -> bool {
         let Some(pending) = self.pending_routes.remove(agent_id) else {
             return false;
@@ -640,6 +661,15 @@ impl World {
             );
             return false;
         };
+        if let Some(pin) = self
+            .pins
+            .get(agent_id)
+            .filter(|pin| keeps_pin(pin, &pending.route, &account))
+            .cloned()
+        {
+            self.settle_pending_route_completed(pending, &pin);
+            return true;
+        }
         let context_policy =
             v1::ContextPolicy::try_from(pending.context_policy).unwrap_or(v1::ContextPolicy::Keep);
         let Some(pin) = self.repin_with_handoff(
@@ -1240,6 +1270,15 @@ impl Shared {
             }
             let account_key =
                 w.resolve_route_account(&target_route, req.target_account_key.as_deref())?;
+            if let Some(pin) = w
+                .pins
+                .get(&req.agent_id)
+                .filter(|pin| keeps_pin(pin, &target_route, &account_key))
+                .cloned()
+            {
+                w.supersede_pending_route(&req.agent_id, &pin);
+                return Ok(Committed::completed(pin.r#ref.unwrap_or_default()));
+            }
             let mid_turn = rec.agent.state == Some(v1::AgentState::Running as i32);
             if apply_timing == v1::RouteApplyTiming::NextTurn && mid_turn {
                 let pin_ref = w
