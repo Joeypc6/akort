@@ -374,6 +374,16 @@ pub(crate) fn install_pin(
         inference_slot_lease_id: None,
     };
     tx.put(pin.clone());
+    if previous.is_none() {
+        crate::mission::continue_pending_sends(
+            tx,
+            agent_id,
+            crate::harness::session_store::TurnFence {
+                pin_gen: 0,
+                ..crate::harness::session_store::turn_fence(tx, agent_id)
+            },
+        )?;
+    }
     if let Some(meta) = tx.internal().accounts.get_mut(account_key) {
         meta.launches_in_window += 1;
     }
@@ -1681,7 +1691,7 @@ fn set_overlay(tx: &mut Tx, agent_id: &str, error: &v1::ProviderError) {
     }
 }
 
-fn clear_overlay(tx: &mut Tx, agent_id: &str) {
+pub(crate) fn clear_overlay(tx: &mut Tx, agent_id: &str) {
     let Some(mut agent) = tx.get::<v1::Agent>(agent_id).cloned() else {
         return;
     };
@@ -2329,6 +2339,7 @@ fn hold_for_outage_in_tx(
             Some(crate::state::HoldReason::SettleFailed { .. })
         )
     {
+        meta.agent_hold_id = crate::harness::session_store::mint_hold_id(meta);
         meta.hold = Some(crate::state::AgentHold {
             reason: crate::state::HoldReason::Outage {
                 account: account.clone(),

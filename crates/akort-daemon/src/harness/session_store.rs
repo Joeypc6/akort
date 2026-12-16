@@ -987,6 +987,7 @@ fn advance_phase(
 }
 
 /// The final gate before `deliver_turn`, in one tx: `revalidate_delivery`, the claim still held, `attempt` recorded `Reserved`, and an optional restart progress stamp.
+/// A non-restart claim refused by a fence or hold is requeued in this tx (`Ok(Err)`): nothing was delivered, and that proof must survive a restart.
 #[allow(clippy::too_many_arguments)]
 pub fn reserve_delivery(
     tx: &mut Tx,
@@ -997,10 +998,14 @@ pub fn reserve_delivery(
     claim: &OutboxClaim,
     attempt: ActiveAttempt,
     progress: Option<&RestartProgress>,
-) -> Result<(), StoreError> {
-    revalidate_delivery(tx, auth, key, session_gen, launch).map_err(StoreError::Blocked)?;
-    if agent_has_recovery_hold(tx, &key.agent_id)? {
-        return Err(StoreError::Blocked(DispatchBlock::RecoveryHold));
+) -> Result<Result<(), DispatchBlock>, StoreError> {
+    let refused = match revalidate_delivery(tx, auth, key, session_gen, launch) {
+        Err(block) => Some(block),
+        Ok(()) if agent_has_recovery_hold(tx, &key.agent_id)? => Some(DispatchBlock::RecoveryHold),
+        Ok(()) => None,
+    };
+    if let Some(block) = refused {
+        return refuse_reservation(tx, claim, progress, block);
     }
     let names_this_session = attempt.intent_key == claim.intent_key
         && attempt.phase == AttemptPhase::Reserved
@@ -1026,22 +1031,178 @@ pub fn reserve_delivery(
         .get(&key.agent_id)
         .and_then(|meta| meta.active_attempt.as_ref())
         .is_some_and(|open| open.intent_key != attempt.intent_key);
-    if !claimed || other_open {
+    if !claimed {
         return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
+    }
+    if other_open {
+        return refuse_reservation(tx, claim, progress, DispatchBlock::FenceMoved);
     }
     if let Some(progress) = progress {
         stamp_progress(tx, claim, progress)?;
     }
+    crate::mission::stamp_delivery_reserved(tx, &claim.intent_key, claim.claim_generation)
+        .map_err(|rejection| StoreError::Corrupt(format!("reservation stamp: {rejection:?}")))?;
     let meta = tx
         .internal()
         .agents
         .get_mut(&key.agent_id)
         .ok_or_else(|| StoreError::Corrupt(format!("agent {} has no meta", key.agent_id)))?;
     meta.active_attempt = Some(attempt);
-    Ok(())
+    Ok(Ok(()))
+}
+
+/// A refused reservation: a restart rolls back to its durable progress; any other claim goes back to `pending` in this tx.
+fn refuse_reservation(
+    tx: &mut Tx,
+    claim: &OutboxClaim,
+    progress: Option<&RestartProgress>,
+    block: DispatchBlock,
+) -> Result<Result<(), DispatchBlock>, StoreError> {
+    if progress.is_some() {
+        return Err(StoreError::Blocked(block));
+    }
+    crate::mission::requeue_claim(tx, &claim.intent_key, claim.claim_generation)
+        .map_err(|rejection| StoreError::Corrupt(format!("requeue refused: {rejection:?}")))?;
+    Ok(Err(block))
 }
 
 /// The agent's open attempt if it was delivered to `handle`'s session at its current `session_gen`.
+/// Whether a turn may still be open on `key`'s session: the agent's open attempt names it at any generation, or a
+/// Stop's cancel row is unresolved. Its binding is the only route to that turn's terminal, so no teardown may run.
+pub fn turn_open_on(tx: &Tx, key: &SessionKey) -> Result<bool, StoreError> {
+    Ok(attempt_on(tx, key).is_some() || cancelling(tx, &key.agent_id)?)
+}
+
+fn attempt_on<'t>(tx: &'t Tx, key: &SessionKey) -> Option<&'t ActiveAttempt> {
+    tx.internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .and_then(|meta| meta.active_attempt.as_ref())
+        .filter(|attempt| {
+            attempt.key.harness_key == key.harness_key
+                && attempt.key.provider_key == key.provider_key
+                && attempt.key.account_key == key.account_key
+        })
+}
+
+fn cancelling(tx: &Tx, agent_id: &str) -> Result<bool, StoreError> {
+    Ok(tx.sql.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done')",
+        params![crate::mission::OUTBOX_KIND_CANCEL_TURN, agent_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// `agent_id`'s open attempt when boot proved its in-process runtime died with the earlier daemon that reserved it.
+pub fn boot_absent_attempt(tx: &Tx, agent_id: &str, instance: &str) -> Option<ActiveAttempt> {
+    let meta = tx.internal_ref().agents.get(agent_id)?;
+    let open = meta.active_attempt.as_ref()?;
+    (meta.boot_absence.as_ref() == Some(open)
+        && runtime_died_with_earlier_daemon(open, meta.attempt_daemon.as_ref(), instance, true))
+    .then(|| open.clone())
+}
+
+/// The one absence rule: a stamp naming `open`, reserved on an in-process runtime by another daemon instance; an
+/// unstamped (pre-upgrade) attempt counts only when `unstamped_in_process`, since any boot that sees one is a later process.
+fn runtime_died_with_earlier_daemon(
+    open: &ActiveAttempt,
+    stamp: Option<&crate::state::AttemptDaemon>,
+    instance: &str,
+    unstamped_in_process: bool,
+) -> bool {
+    match stamp {
+        Some(stamp) => stamp.names(open) && stamp.instance != instance && stamp.in_process,
+        None => unstamped_in_process,
+    }
+}
+
+/// The boot-absent attempt when it is the only turn that may be open on `key`'s session (no Stop cancel unresolved).
+pub fn boot_absent_turn_on(
+    tx: &Tx,
+    key: &SessionKey,
+    instance: &str,
+) -> Result<Option<ActiveAttempt>, StoreError> {
+    if attempt_on(tx, key).is_none() || cancelling(tx, &key.agent_id)? {
+        return Ok(None);
+    }
+    Ok(boot_absent_attempt(tx, &key.agent_id, instance))
+}
+
+/// Consumes the boot absence proof of exactly `attempt`; `false` when it no longer holds.
+pub fn take_boot_absence(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &ActiveAttempt,
+    instance: &str,
+) -> bool {
+    if boot_absent_attempt(tx, agent_id, instance).as_ref() != Some(attempt) {
+        return false;
+    }
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.boot_absence = None;
+    }
+    true
+}
+
+/// Records the daemon `instance` reserving `attempt`, in its reservation tx.
+pub fn record_attempt_daemon(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &ActiveAttempt,
+    instance: &str,
+    in_process: bool,
+) {
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.attempt_daemon = Some(crate::state::AttemptDaemon {
+            intent_key: attempt.intent_key.clone(),
+            turn_id: attempt.turn_id.clone(),
+            turn_generation: attempt.turn_generation,
+            instance: instance.to_owned(),
+            in_process,
+        });
+    }
+}
+
+/// Boot: every open attempt an earlier daemon instance reserved on an in-process runtime is proven gone; the registry's
+/// in-process harnesses (`harness_keys`) classify only unstamped pre-upgrade attempts.
+pub fn record_boot_absence(
+    tx: &mut Tx,
+    harness_keys: &std::collections::BTreeSet<String>,
+    instance: &str,
+) {
+    for meta in tx.internal().agents.values_mut() {
+        let proven = meta
+            .active_attempt
+            .as_ref()
+            .filter(|open| {
+                runtime_died_with_earlier_daemon(
+                    open,
+                    meta.attempt_daemon.as_ref(),
+                    instance,
+                    harness_keys.contains(&open.key.harness_key),
+                )
+            })
+            .cloned();
+        if meta.boot_absence != proven {
+            meta.boot_absence = proven;
+        }
+    }
+}
+
+/// Whether the Owner asked to recover `key`'s current hold instance; only that request's cold commit may release it.
+pub fn owner_request_pending(tx: &Tx, key: &SessionKey) -> bool {
+    session_hold_id(tx, key).is_some_and(|hold_id| {
+        tx.internal_ref()
+            .agents
+            .get(&key.agent_id)
+            .is_some_and(|meta| {
+                meta.owner_recovery
+                    .iter()
+                    .any(|request| request.hold_id == hold_id)
+            })
+    })
+}
+
 pub fn open_attempt_on(tx: &Tx, handle: &SessionHandle) -> Option<ActiveAttempt> {
     tx.internal_ref()
         .agents
@@ -1149,6 +1310,16 @@ pub fn launch_fence(tx: &Tx, key: &SessionKey, turn: TurnFence) -> Result<(), Di
 /// True while any session of `agent_id`, on any route or account, is in `recovery_hold`: its turn may still run, so
 /// no other runtime for the agent may reserve, spawn or take a turn until the Owner resumes it.
 pub fn agent_has_recovery_hold(tx: &Tx, agent_id: &str) -> Result<bool, StoreError> {
+    let durable = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.hold.is_some());
+    Ok(durable || agent_has_session_recovery_hold(tx, agent_id)?)
+}
+
+/// True while a session of `agent_id` is in `recovery_hold`, ignoring the agent's durable `AgentMeta.hold`.
+pub fn agent_has_session_recovery_hold(tx: &Tx, agent_id: &str) -> Result<bool, StoreError> {
     let held: bool = tx.sql.query_row(
         "SELECT EXISTS(SELECT 1 FROM session_handles WHERE agent_id = ?1 AND state = ?2)",
         params![agent_id, HandleState::RecoveryHold.as_str()],
@@ -1517,6 +1688,7 @@ fn commit_retired_in(
         states,
     )?;
     forget_process(tx, key);
+    leave_hold(tx, key);
     Ok(retired)
 }
 
@@ -1552,6 +1724,7 @@ pub fn abandon_retire(
         ],
     )?;
     forget_process(tx, key);
+    leave_hold(tx, key);
     Ok(kept)
 }
 
@@ -1588,7 +1761,57 @@ fn hold(
     if !(launch_may_run && unknown_launch) {
         set.push(("launch_marker_state", marker(LaunchMarker::Idle)));
     }
-    cas(tx, key, expected, None, &set)
+    enter_hold(tx, key, expected, None, &set)
+}
+
+/// The `AgentMeta.session_holds` slot of `key`'s session.
+pub fn hold_slot(key: &SessionKey) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        key.harness_key, key.provider_key, key.account_key
+    )
+}
+
+/// The agent's next hold id; every write that starts a hold instance, agent or session, takes one.
+pub fn mint_hold_id(meta: &mut crate::state::AgentMeta) -> u64 {
+    meta.hold_seq += 1;
+    meta.hold_seq
+}
+
+/// The only way a row enters `recovery_hold`: the CAS plus a new hold id, so no earlier Owner request covers it.
+fn enter_hold(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    marker: Option<LaunchMarker>,
+    set: &[(&str, Value)],
+) -> Result<SessionHandle, StoreError> {
+    let held = cas(tx, key, expected, marker, set)?;
+    if let Some(meta) = tx.internal().agents.get_mut(&key.agent_id) {
+        let hold_id = mint_hold_id(meta);
+        meta.session_holds.insert(hold_slot(key), hold_id);
+    }
+    Ok(held)
+}
+
+/// The hold id of `key`'s current `recovery_hold` instance, if one was minted.
+pub fn session_hold_id(tx: &Tx, key: &SessionKey) -> Option<u64> {
+    tx.internal_ref()
+        .agents
+        .get(&key.agent_id)?
+        .session_holds
+        .get(&hold_slot(key))
+        .copied()
+}
+
+/// `key` left `recovery_hold`: its hold id and every Owner request naming it are consumed in this tx.
+fn leave_hold(tx: &mut Tx, key: &SessionKey) {
+    if let Some(meta) = tx.internal().agents.get_mut(&key.agent_id)
+        && let Some(hold_id) = meta.session_holds.remove(&hold_slot(key))
+    {
+        meta.owner_recovery
+            .retain(|request| request.hold_id != hold_id);
+    }
 }
 
 /// `recovery_hold → hibernated` once the caller proved exit, settled claims and verified `checkpoint_ref`.
@@ -1618,6 +1841,7 @@ pub fn release_recovery(
         ],
     )?;
     forget_process(tx, key);
+    leave_hold(tx, key);
     Ok(handle)
 }
 
@@ -1651,6 +1875,7 @@ pub fn release_with_handoff(
         ],
     )?;
     forget_process(tx, key);
+    leave_hold(tx, key);
     Ok(released)
 }
 
@@ -2169,7 +2394,7 @@ pub fn reserve_resume(
 /// `reserve_resume` for a restart's relaunch of its retired source: fenced on the restart's `origin` turn and pin, and on `claim` still `claimed` at its generation with `Retired` stamped.
 /// Only the exact row `commit_retired` recorded relaunches (an unstarted cancel restores it); any other (e.g. a target a crash left behind and boot hibernated natively) is durably moved to `recovery_hold` in this tx.
 pub fn reserve_relaunch(
-    tx: &Tx,
+    tx: &mut Tx,
     key: &SessionKey,
     expected: Fence,
     origin: TurnFence,
@@ -2190,7 +2415,7 @@ pub fn reserve_relaunch(
     };
     let current = require_fence(tx, key, expected)?;
     if !row.retired_source.is_some_and(|source| source.is(&current)) {
-        cas(
+        enter_hold(
             tx,
             key,
             expected,
@@ -2339,12 +2564,12 @@ fn unreserve_relaunch(
 
 /// `resuming`/`spawning → recovery_hold`, keeping `spawning` and the attempt id: a launch whose identity is still unknown.
 pub fn hold_unconfirmed_launch(
-    tx: &Tx,
+    tx: &mut Tx,
     key: &SessionKey,
     expected: Fence,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Resuming)?;
-    cas(
+    enter_hold(
         tx,
         key,
         expected,
@@ -3443,7 +3668,8 @@ mod tests {
                 &claim,
                 seed_attempt(&k),
                 stamp.then_some(&progress),
-            )
+            )?
+            .map_err(StoreError::Blocked)
         })
         .await
     }

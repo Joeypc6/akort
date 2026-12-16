@@ -310,6 +310,21 @@ pub trait AgentRunner: Send + Sync {
             ))
         })
     }
+
+    /// An attempt of `agent_id` could not durably settle or hold; its claims must stay pending.
+    fn quarantined(&self, _agent_id: &str) -> bool {
+        false
+    }
+
+    /// Runs the hibernator's recovery transition for the agent's sessions in `recovery_hold`; it releases only what
+    /// it proves, so the agent stays held when exit, effects or a retire marker cannot be proven.
+    fn recover_held<'a>(&'a self, _agent_id: &'a str) -> Io<'a, HeldRecovery> {
+        Box::pin(async {
+            HeldRecovery::StillHeld {
+                reason: "recovery unsupported".into(),
+            }
+        })
+    }
 }
 
 /// Outbox worker retry backoff: doubles from `initial` up to `max` while intents stay retryable.
@@ -1234,6 +1249,7 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
         return Ok(false);
     };
     crate::mcp::auth::revoke_agent_tokens_in_tx(tx, agent_id)?;
+    drop_owner_recovery(tx, agent_id);
     let live = !matches!(
         agent_state(&agent),
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
@@ -1371,8 +1387,22 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
         .get::<v1::Agent>(&agent_id)
         .cloned()
         .ok_or_else(not_found)?;
-    if agent_state(&agent) != Some(AgentState::Stopped) {
+    let state = agent_state(&agent);
+    let stopped = state == Some(AgentState::Stopped);
+    let owner = !caller_is_agent(tx);
+    let hold = tx
+        .internal_ref()
+        .agents
+        .get(&agent_id)
+        .and_then(|meta| meta.hold.clone());
+    let live = matches!(state, Some(AgentState::Running | AgentState::Waiting));
+    let held = hold.is_some() || agent_session_held(tx, &agent_id)?;
+    if !stopped && !(live && held) && !has_held_sends(tx, &agent_id)? {
         return Err(issue(IssueCode::GateBlocked));
+    }
+    // Releasing a hold and asking for a session's recovery are the Owner's alone; a delegated agent may only resume.
+    if !stopped && !owner {
+        return Err(issue(IssueCode::PermissionDenied));
     }
     let mission_id = mission_of_agent(tx.state(), &agent_id).unwrap_or_default();
     if tx
@@ -1381,15 +1411,257 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
     {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
-    scheduler::continue_turn(tx, &agent_id);
-    if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
-        meta.explicit_stop = false;
-        meta.recovery_paused = false;
+    let mut rev = revision(&agent.r#ref);
+    if stopped {
+        let before = turn_fence(tx, &agent_id);
+        rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
+        scheduler::continue_turn(tx, &agent_id);
+        // The Owner's escape never hangs on route capacity: an unadmitted re-pin leaves the agent unpinned, and dispatch waits.
+        let refused = repin_after_stop(tx, &agent_id).err();
+        if let Some(rejection) = &refused {
+            tracing::warn!(%agent_id, ?rejection, "resumed without a route pin; dispatch waits for one");
+        }
+        if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
+            meta.awaiting_repin = refused.is_some();
+            meta.explicit_stop = false;
+            meta.recovery_paused = false;
+            // Stop ended the old turn; nothing runs in the continued one until a Send or wake starts the next.
+            meta.turn_settled = true;
+        }
+        continue_pending_sends(tx, &agent_id, before)?;
+        waves::on_parent_resumed(tx, &agent_id)?;
+        waves::on_turn_settled(tx, &agent_id)?;
     }
-    waves::on_parent_resumed(tx, &agent_id)?;
+    if owner {
+        close_held_sends(tx, &agent_id)?;
+        if let Some(hold) = hold {
+            release_hold(tx, &agent_id, hold)?;
+        }
+        request_session_recovery(tx, &agent_id)?;
+    }
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(rev, agent.r#ref))
+}
+
+/// True when the command comes from a delegated agent; the Owner and paired devices are never agents.
+fn caller_is_agent(tx: &Tx) -> bool {
+    tx.get::<v1::Agent>(tx.actor).is_some()
+}
+
+/// The one continuation of queued work across a fence change (Owner resume, its re-pin, a first pin install), in that
+/// change's tx: every pending Send minted at `from` moves to the live fence, its origin and the turn it will start together.
+pub(crate) fn continue_pending_sends(
+    tx: &mut Tx,
+    agent_id: &str,
+    from: TurnFence,
+) -> Result<(), crate::error::Rejection> {
+    let to = turn_fence(tx, agent_id);
+    if from == to {
+        return Ok(());
+    }
+    let rows: Vec<(String, Vec<u8>)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key, payload FROM outbox
+                 WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state = 'pending'",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map(params![OUTBOX_KIND_SEND, agent_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    // The Send starts the turn after the live one; a stale generation would have its terminal discarded as superseded.
+    let starts = to.turn_gen + 1;
+    for (intent_key, payload) in rows {
+        if envelope::<TurnFence>(&payload, ENVELOPE_ORIGIN) != Some(from) {
+            continue;
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("turn_generation".into(), starts.into());
+        }
+        let payload = serde_json::to_vec(&value).map_err(|_| issue(IssueCode::Unsupported))?;
+        let restamped = with_envelope(&payload, ENVELOPE_ORIGIN, &to)?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1 AND state = 'pending'",
+                params![intent_key, restamped],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+    }
+    Ok(())
+}
+
+/// Records one Owner request per held session instance of the agent, on `AgentMeta` by hold id, and wakes the worker.
+fn request_session_recovery(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    use crate::harness::session_store::{HandleState, hold_slot, list_for_agent, mint_hold_id};
+    let held = list_for_agent(tx.sql, agent_id).map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return Ok(());
+    };
+    let mut requested = false;
+    for handle in held
+        .iter()
+        .filter(|handle| handle.state == HandleState::RecoveryHold)
+    {
+        let slot = hold_slot(&handle.key);
+        // A hold recorded before hold ids existed takes its id now, without a migration.
+        let hold_id = match meta.session_holds.get(&slot) {
+            Some(hold_id) => *hold_id,
+            None => {
+                let hold_id = mint_hold_id(meta);
+                meta.session_holds.insert(slot, hold_id);
+                hold_id
+            }
+        };
+        if !meta
+            .owner_recovery
+            .iter()
+            .any(|request| request.hold_id == hold_id)
+        {
+            meta.owner_recovery
+                .push(crate::state::OwnerRecovery { hold_id, claim: 0 });
+        }
+        requested = true;
+    }
+    if requested {
+        tx.wake_outbox();
+    }
+    Ok(())
+}
+
+/// The Owner-facing account of a cold recovery, recorded in the tx that released `key`'s hold.
+pub(crate) fn report_cold_recovery(
+    tx: &mut Tx,
+    key: &SessionKey,
+) -> Result<(), crate::error::Rejection> {
+    let account = key.account_key.chars().take(128).collect::<String>();
+    let text = format!(
+        "[system] The Owner resumed you after your session on account `{account}` was held for recovery. \
+         Its runtime was proven stopped and its native context was discarded; this turn continues in a fresh \
+         session from the transcript. Continue from the last step the transcript shows as completed."
+    );
+    let hold_key = format!("owner-recovered:{}", key.account_key);
+    waves::enqueue_system_wake(tx, &key.agent_id, &hold_key, text, None)?;
+    if let Some(agent) = tx.get::<v1::Agent>(&key.agent_id).cloned() {
+        let ordinal = tx
+            .rows::<v1::TranscriptItem>()
+            .values()
+            .filter(|item| item.thread_id == agent.thread_id)
+            .map(|item| item.ordinal)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let turn_id = tx
+            .internal_ref()
+            .agents
+            .get(&key.agent_id)
+            .map(|meta| meta.turn_id.clone())
+            .unwrap_or_default();
+        let (item_id, marker_id) = (tx.next_id("transcript"), tx.next_id("marker"));
+        tx.put(v1::TranscriptItem {
+            r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
+            thread_id: agent.thread_id,
+            turn_id,
+            wave_id: agent.wave_id.unwrap_or_default(),
+            ordinal,
+            occurred_at: Some(ts(tx.now)),
+            body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                marker_id,
+                label: format!("{OWNER_RECOVERED_COLD}:{account}"),
+            })),
+        });
+    }
+    Ok(())
+}
+
+/// Transcript marker of an Owner recovery that discarded a held session's native context.
+pub const OWNER_RECOVERED_COLD: &str = "owner_recovered:native_context_discarded";
+
+/// The Owner's release of `hold`, each reason with its own attestation; the hold is gone when this returns.
+fn release_hold(
+    tx: &mut Tx,
+    agent_id: &str,
+    hold: crate::state::AgentHold,
+) -> Result<(), crate::error::Rejection> {
+    use crate::state::HoldReason;
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.hold = None;
+    }
+    match hold.reason {
+        HoldReason::Outage { class, .. } => {
+            scheduler::clear_overlay(tx, agent_id);
+            let class = v1::ErrorClass::try_from(class)
+                .map(|class| class.as_str_name())
+                .unwrap_or("UNKNOWN");
+            let text = format!(
+                "[system] Your previous turn was interrupted by {class} at {since}. \
+                 The Owner resumed you. The interrupted turn's output may be incomplete. \
+                 Continue the task from the last step the transcript shows as completed; do not repeat actions that already succeeded.",
+                since = chrono::DateTime::from_timestamp_millis(hold.since_ms)
+                    .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                    .unwrap_or_default(),
+            );
+            let key = format!("outage-resumed:{}", hold.since_ms);
+            waves::enqueue_system_wake(tx, agent_id, &key, text, None)
+        }
+        HoldReason::SettleFailed {
+            attempt,
+            usage,
+            truncated_bytes,
+            truncated_rows,
+        } => {
+            crate::harness::settle::record_usage_in_tx(tx, agent_id, &usage)?;
+            if let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() {
+                let ordinal = tx
+                    .rows::<v1::TranscriptItem>()
+                    .values()
+                    .filter(|item| item.thread_id == agent.thread_id)
+                    .map(|item| item.ordinal)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let (item_id, marker_id) = (tx.next_id("transcript"), tx.next_id("marker"));
+                tx.put(v1::TranscriptItem {
+                    r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
+                    thread_id: agent.thread_id,
+                    turn_id: attempt.turn_id.clone(),
+                    wave_id: agent.wave_id.unwrap_or_default(),
+                    ordinal,
+                    occurred_at: Some(ts(tx.now)),
+                    body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                        marker_id,
+                        label: format!(
+                            "settle_failed:truncated {truncated_bytes} bytes, {truncated_rows} rows"
+                        ),
+                    })),
+                });
+            }
+            crate::harness::settle::clear_attempt_in_tx(tx, agent_id, |active| {
+                active.intent_key == attempt.intent_key
+            });
+            if let Some(meta) = tx.internal().agents.get_mut(agent_id)
+                && meta.turn_id == attempt.turn_id
+                && meta.turn_generation == attempt.turn_generation
+            {
+                meta.turn_settled = true;
+            }
+            if tx
+                .get::<v1::Agent>(agent_id)
+                .is_some_and(|agent| agent_state(agent) == Some(AgentState::Running))
+            {
+                set_agent_state(tx, agent_id, AgentState::Waiting)?;
+            }
+            waves::on_turn_settled(tx, agent_id)
+        }
+    }
 }
 
 pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> Decision {
@@ -1551,11 +1823,180 @@ fn repin_after_stop(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rej
     scheduler::pin_initial_route(tx, agent_id, &route).map(drop)
 }
 
+/// Whether `agent_id` is an Owner-resumed agent still without its re-pin; the first installed pin retires the marker.
+fn awaiting_repin(tx: &mut Tx, agent_id: &str) -> bool {
+    let pinned = tx.get::<v1::Pin>(agent_id).is_some();
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return false;
+    };
+    if pinned {
+        meta.awaiting_repin = false;
+    }
+    meta.awaiting_repin
+}
+
 /// True while any session of `agent_id`, on any route or account, is in `recovery_hold`: its turn may still run,
 /// so only the Owner's ResumeAgent may let new work start.
 pub(crate) fn agent_session_held(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    crate::harness::session_store::agent_has_session_recovery_hold(tx, agent_id)
+        .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+/// True while `agent_id`'s claims must stay pending: a durable `AgentMeta.hold` of any reason, or a session `recovery_hold`.
+pub(crate) fn agent_dispatch_held(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<bool, crate::error::Rejection> {
     crate::harness::session_store::agent_has_recovery_hold(tx, agent_id)
         .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+/// What the runner's recovery transition did for an agent's held sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldRecovery {
+    /// No session of the agent is held any more.
+    Released,
+    /// Exit, effects or a retire marker could not be proven; the agent stays held.
+    StillHeld { reason: String },
+}
+
+/// Whether the Owner's request for `hold_id` still authorizes acting on `key`: the request is recorded, `key` is in
+/// `recovery_hold` as exactly that instance, and no Stop or Pause came since. Read in the tx that acts on it.
+pub fn owner_recovery_authorized(
+    tx: &Tx,
+    key: &SessionKey,
+    hold_id: u64,
+) -> Result<bool, crate::error::Rejection> {
+    use crate::harness::session_store::{HandleState, load, session_hold_id};
+    let requested = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .is_some_and(|meta| {
+            meta.owner_recovery
+                .iter()
+                .any(|request| request.hold_id == hold_id)
+        });
+    if !requested
+        || session_hold_id(tx, key) != Some(hold_id)
+        || !waves::wake_deliverable(tx, &key.agent_id)
+    {
+        return Ok(false);
+    }
+    let held = load(tx.sql, key).map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(held.is_some_and(|handle| handle.state == HandleState::RecoveryHold))
+}
+
+/// Claims the still-authorized request for `hold_id` for one recovery pass at a fresh epoch, superseding any earlier
+/// pass's claim; `None` when nothing authorizes acting on `key`.
+pub(crate) fn claim_owner_recovery(
+    tx: &mut Tx,
+    key: &SessionKey,
+    hold_id: u64,
+) -> Result<Option<u64>, crate::error::Rejection> {
+    if !owner_recovery_authorized(tx, key, hold_id)? {
+        return Ok(None);
+    }
+    let Some(meta) = tx.internal().agents.get_mut(&key.agent_id) else {
+        return Ok(None);
+    };
+    let epoch = crate::harness::session_store::mint_hold_id(meta);
+    let request = meta
+        .owner_recovery
+        .iter_mut()
+        .find(|request| request.hold_id == hold_id);
+    Ok(request.map(|request| {
+        request.claim = epoch;
+        epoch
+    }))
+}
+
+/// Whether the pass that claimed `hold_id`'s request at `epoch` may still act; a Stop or Pause dropped the request,
+/// and a later pass re-claimed it at another epoch.
+pub(crate) fn owner_recovery_claimed(
+    tx: &Tx,
+    key: &SessionKey,
+    hold_id: u64,
+    epoch: u64,
+) -> Result<bool, crate::error::Rejection> {
+    let claimed = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .is_some_and(|meta| {
+            meta.owner_recovery
+                .iter()
+                .any(|request| request.hold_id == hold_id && request.claim == epoch)
+        });
+    Ok(claimed && owner_recovery_authorized(tx, key, hold_id)?)
+}
+
+/// Stop and Pause supersede every Owner recovery request of `agent_id`: a later recovery needs a fresh Owner decision.
+fn drop_owner_recovery(tx: &mut Tx, agent_id: &str) {
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.owner_recovery.clear();
+    }
+}
+
+/// The held session instances of `agent_id` the Owner asked to recover, each with its hold id; none for a Stopped,
+/// stopping or paused agent. A sample only: the releasing tx re-reads it through [`owner_recovery_authorized`].
+pub fn owner_recovery_sessions(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<Vec<(SessionKey, u64)>, crate::error::Rejection> {
+    let held = crate::harness::session_store::list_for_agent(tx.sql, agent_id)
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let mut sessions = Vec::new();
+    for handle in held {
+        let Some(hold_id) = crate::harness::session_store::session_hold_id(tx, &handle.key) else {
+            continue;
+        };
+        if owner_recovery_authorized(tx, &handle.key, hold_id)? {
+            sessions.push((handle.key, hold_id));
+        }
+    }
+    Ok(sessions)
+}
+
+/// Agents with at least one Owner-requested held session right now; requests whose hold instance is gone are dropped.
+fn owner_recovery_targets(tx: &mut Tx) -> Result<Vec<String>, crate::error::Rejection> {
+    let orphaned = |meta: &crate::state::AgentMeta| {
+        meta.owner_recovery.iter().any(|request| {
+            !meta
+                .session_holds
+                .values()
+                .any(|hold_id| *hold_id == request.hold_id)
+        })
+    };
+    let (targets, stale): (Vec<String>, Vec<String>) = {
+        let agents = &tx.internal_ref().agents;
+        (
+            agents
+                .iter()
+                .filter(|(_, meta)| !meta.owner_recovery.is_empty())
+                .map(|(id, _)| id.clone())
+                .collect(),
+            agents
+                .iter()
+                .filter(|(_, meta)| orphaned(meta))
+                .map(|(id, _)| id.clone())
+                .collect(),
+        )
+    };
+    for agent_id in stale {
+        if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
+            let holds: Vec<u64> = meta.session_holds.values().copied().collect();
+            meta.owner_recovery
+                .retain(|request| holds.contains(&request.hold_id));
+        }
+    }
+    let mut live = Vec::new();
+    for agent_id in targets {
+        if !owner_recovery_sessions(tx, &agent_id)?.is_empty() {
+            live.push(agent_id);
+        }
+    }
+    Ok(live)
 }
 
 /// Why a claimed Steer may not act on the agent now; `None` while its claim, Stop/Pause/lease fence, pin and turn
@@ -1581,10 +2022,8 @@ pub(crate) fn steer_fence_in_tx(
     if tx.get::<v1::Pin>(agent_id).map(|pin| pin.generation) != Some(pin_generation) {
         return Ok(Some(SteerFence::Moved("pin moved".into())));
     }
-    if agent_session_held(tx, agent_id)? {
-        return Ok(Some(SteerFence::Wait(
-            "a session is held for recovery".into(),
-        )));
+    if agent_dispatch_held(tx, agent_id)? {
+        return Ok(Some(SteerFence::Wait("the agent is held".into())));
     }
     let live = tx
         .internal_ref()
@@ -1675,6 +2114,64 @@ pub(crate) fn begin_safe_restart_in_tx(
 }
 
 /// The generation a SafeRestart Steer started, from its own outbox row.
+/// Stamps the claim whose delivery `reserve_delivery` just reserved, in that tx.
+pub(crate) fn stamp_delivery_reserved(
+    tx: &mut Tx,
+    intent_key: &str,
+    claim_generation: u64,
+) -> Result<(), crate::error::Rejection> {
+    let payload: Vec<u8> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            params![intent_key],
+            |row| row.get(0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let stamped = with_envelope(&payload, ENVELOPE_RESERVED, &claim_generation)?;
+    tx.sql
+        .execute(
+            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
+            params![intent_key, stamped],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(())
+}
+
+/// A claimed Send provably never reached a runtime only when its current claim was minted with pre-reservation
+/// evidence, never had its delivery reserved, and no durable attempt names it; legacy or undecodable claims stay uncertain.
+pub(crate) fn send_never_reserved(
+    tx: &Tx,
+    intent_key: &str,
+) -> Result<bool, crate::error::Rejection> {
+    let row: Option<(Vec<u8>, i64, String)> = tx
+        .sql
+        .query_row(
+            "SELECT payload, claim_generation, target_id FROM outbox
+             WHERE intent_key = ?1 AND kind = ?2 AND state = 'claimed' AND target_kind = 'agents'",
+            params![intent_key, OUTBOX_KIND_SEND],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some((payload, generation, agent_id)) = row else {
+        return Ok(false);
+    };
+    let generation = generation.max(0) as u64;
+    if envelope::<u64>(&payload, ENVELOPE_PRE_RESERVATION) != Some(generation)
+        || envelope::<u64>(&payload, ENVELOPE_RESERVED) == Some(generation)
+    {
+        return Ok(false);
+    }
+    let attempt_open = tx
+        .internal_ref()
+        .agents
+        .get(&agent_id)
+        .and_then(|meta| meta.active_attempt.as_ref())
+        .is_some_and(|attempt| attempt.intent_key == intent_key);
+    Ok(!attempt_open)
+}
+
 fn safe_restart_owner(tx: &Tx, intent_key: &str) -> Result<Option<u64>, crate::error::Rejection> {
     let payload: Option<Vec<u8>> = tx
         .sql
@@ -1741,17 +2238,38 @@ fn load_claimed_agent_outbox(
             .collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    rows.into_iter()
-        .filter(|(intent_key, _, _)| {
-            !tx.internal_ref()
-                .uncertain_outbox_intents
-                .contains_key(intent_key)
-        })
-        .map(|(intent_key, payload_bytes, current_gen)| {
-            decode_claimed_intent(intent_key, current_gen.max(0) as u64, &payload_bytes)
-        })
-        .collect()
+    let mut claimed = Vec::new();
+    for (intent_key, payload_bytes, current_gen) in rows {
+        if held_for_owner(tx, &intent_key) {
+            continue;
+        }
+        match decode_claimed_intent(
+            intent_key.clone(),
+            current_gen.max(0) as u64,
+            &payload_bytes,
+        ) {
+            Ok(intent) => claimed.push(intent),
+            Err(_) => hold_undecodable(tx, intent_key),
+        }
+    }
+    Ok(claimed)
 }
+
+fn held_for_owner(tx: &Tx, intent_key: &str) -> bool {
+    tx.internal_ref()
+        .uncertain_outbox_intents
+        .contains_key(intent_key)
+}
+
+/// Holds one row whose payload no longer decodes for the Owner, so it never blocks any other row.
+fn hold_undecodable(tx: &mut Tx, intent_key: String) {
+    tracing::warn!(%intent_key, "outbox payload does not decode; held for the Owner");
+    tx.internal()
+        .uncertain_outbox_intents
+        .insert(intent_key, UNDECODABLE_PAYLOAD.to_owned());
+}
+
+const UNDECODABLE_PAYLOAD: &str = "undecodable outbox payload";
 
 fn decode_claimed_intent(
     intent_key: String,
@@ -1773,6 +2291,10 @@ const ENVELOPE_RETRY: &str = "retry";
 const ENVELOPE_DRAFT: &str = "draft";
 /// The turn generation a SafeRestart Steer began; it owns that generation from then on.
 const ENVELOPE_SAFE_RESTART: &str = "safe_restart_gen";
+/// The claim generation whose delivery was reserved; nothing reaches a runtime before it is stamped.
+const ENVELOPE_RESERVED: &str = "reserved_claim";
+/// The claim generation minted with explicit pre-reservation evidence; claims without it (legacy) are never replayed.
+const ENVELOPE_PRE_RESERVATION: &str = "pre_reservation_claim";
 /// A Stop cancel's resolution phase, on its own `cancel:` row.
 const ENVELOPE_CANCEL: &str = "cancel_progress";
 
@@ -2122,15 +2644,21 @@ fn pending_agent_outbox(
             .collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    rows.into_iter()
-        .map(|(intent_key, payload, generation)| {
-            let dispatch =
-                decode_claimed_intent(intent_key.clone(), generation.max(0) as u64, &payload)?
-                    .dispatch;
-            let cancel = matches!(dispatch.action, AgentDispatchAction::CancelTurn { .. });
-            Ok((intent_key, dispatch.agent_id, cancel))
-        })
-        .collect()
+    let mut pending = Vec::new();
+    for (intent_key, payload, generation) in rows {
+        if held_for_owner(tx, &intent_key) {
+            continue;
+        }
+        match decode_claimed_intent(intent_key.clone(), generation.max(0) as u64, &payload) {
+            Ok(intent) => {
+                let dispatch = intent.dispatch;
+                let cancel = matches!(dispatch.action, AgentDispatchAction::CancelTurn { .. });
+                pending.push((intent_key, dispatch.agent_id, cancel));
+            }
+            Err(_) => hold_undecodable(tx, intent_key),
+        }
+    }
+    Ok(pending)
 }
 
 enum IntentClaim {
@@ -2194,13 +2722,19 @@ fn claim_intent(
         return Ok(IntentClaim::Claimed(Box::new(intent), auth));
     }
     // Never two runtimes for one agent: nothing new starts on any route while any of its sessions is held.
-    if agent_session_held(tx, &intent.dispatch.agent_id)? {
+    if agent_dispatch_held(tx, &intent.dispatch.agent_id)? {
         return Ok(IntentClaim::Blocked(DispatchBlock::RecoveryHold));
     }
     let restart = matches!(
         intent.dispatch.action,
         AgentDispatchAction::RestartAgent { .. }
     );
+    // A resumed agent whose route could not be admitted has no pin yet: its Send waits for one instead of failing.
+    if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. })
+        && awaiting_repin(tx, &intent.dispatch.agent_id)
+    {
+        return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
+    }
     let auth = match check_dispatch(tx, &intent.dispatch.agent_id) {
         DispatchCheck::Authorized(auth) => auth,
         // W0-F1: waking a cold source would resume its old context natively; the restart plan retires it instead.
@@ -2233,6 +2767,7 @@ fn claim_intent(
         session_gen: auth.session_gen,
     };
     let stamped = with_envelope(&payload, ENVELOPE_CLAIM, &record)?;
+    let stamped = with_envelope(&stamped, ENVELOPE_PRE_RESERVATION, &next_gen)?;
     tx.sql
         .execute(
             "UPDATE outbox SET state = 'claimed', claim_generation = ?2, payload = ?3
@@ -2270,7 +2805,7 @@ fn revalidate_for_dispatch(
         item.dispatch.claim_generation,
     );
     if !matches!(item.dispatch.action, AgentDispatchAction::CancelTurn { .. })
-        && agent_session_held(tx, &item.dispatch.agent_id)?
+        && agent_dispatch_held(tx, &item.dispatch.agent_id)?
     {
         requeue_claim(tx, &intent_key, claim_generation)?;
         return Ok(Err(DispatchBlock::RecoveryHold));
@@ -2805,7 +3340,7 @@ fn restore_draft(tx: &mut Tx, thread_id: String, message: v1::Ref, text_preview:
     });
 }
 
-/// Fences a still-claimed intent whose runtime outcome is unknowable; never blindly retried.
+/// Holds a still-claimed intent whose runtime outcome is unknowable for the Owner; never retried or closed unasked.
 fn fence_uncertain(
     tx: &mut Tx,
     intent_key: String,
@@ -2821,48 +3356,40 @@ fn fence_uncertain(
     Ok(still_claimed)
 }
 
-/// An unknowable runtime outcome: a Send closes as `unknown` (never re-dispatched), other intents stay fenced.
-fn unknown_outcome(
-    tx: &mut Tx,
-    s: ClaimSettlement,
-    reason: String,
-) -> Result<bool, crate::error::Rejection> {
-    match s.started_turn {
-        Some(_) => close_send(tx, &s.intent_key, true, "reconcile"),
-        None => fence_uncertain(tx, s.intent_key, s.claim_generation, reason),
-    }
-}
-
-/// Closes Sends fenced as uncertain by earlier reconciliation, so none blocks the agent's next Send.
-fn close_fenced_sends(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    let fenced: Vec<String> = tx
-        .internal_ref()
-        .uncertain_outbox_intents
-        .keys()
-        .cloned()
-        .collect();
-    for intent_key in fenced {
-        let is_claimed_send: bool = tx
-            .sql
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND kind = ?2 AND state = 'claimed')",
-                params![intent_key, OUTBOX_KIND_SEND],
-                |row| row.get::<_, i64>(0).map(|v| v != 0),
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        if is_claimed_send {
-            close_send(tx, &intent_key, true, "reconcile")?;
-        }
-    }
-    Ok(())
-}
-
 /// Closes every unsettled Send of `agent_id` in the caller's tx: unclaimed ones are voided, claimed ones end `unknown`.
 fn close_unsettled_sends(
     tx: &mut Tx,
     agent_id: &str,
     cause: &str,
 ) -> Result<(), crate::error::Rejection> {
+    for (intent_key, state) in unsettled_sends(tx, agent_id)? {
+        close_send(tx, &intent_key, state == "claimed", cause)?;
+    }
+    Ok(())
+}
+
+/// The Owner's explicit close of `agent_id`'s Sends held for an unknowable outcome or an undecodable payload.
+fn close_held_sends(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    let held: Vec<(String, String)> = unsettled_sends(tx, agent_id)?
+        .into_iter()
+        .filter(|(intent_key, _)| held_for_owner(tx, intent_key))
+        .collect();
+    for (intent_key, state) in held {
+        close_send(tx, &intent_key, state == "claimed", "owner")?;
+    }
+    Ok(())
+}
+
+fn has_held_sends(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    Ok(unsettled_sends(tx, agent_id)?
+        .iter()
+        .any(|(intent_key, _)| held_for_owner(tx, intent_key)))
+}
+
+fn unsettled_sends(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<Vec<(String, String)>, crate::error::Rejection> {
     let rows: Vec<(String, String)> = {
         let mut stmt = tx
             .sql
@@ -2881,10 +3408,7 @@ fn close_unsettled_sends(
             .collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    for (intent_key, state) in rows {
-        close_send(tx, &intent_key, state == "claimed", cause)?;
-    }
-    Ok(())
+    Ok(rows)
 }
 
 /// Marks one Send done without starting its turn, fails its receipt and leaves a transcript notice.
@@ -2913,7 +3437,11 @@ fn close_send(
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
     tx.internal().uncertain_outbox_intents.remove(intent_key);
-    let s = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?.settlement();
+    let Ok(intent) = decode_claimed_intent(intent_key.to_owned(), 0, &payload) else {
+        tracing::warn!(%intent_key, cause, "closed an undecodable Send; its receipt cannot be settled");
+        return Ok(true);
+    };
+    let s = intent.settlement();
     let (code, label) = match claimed {
         true => (
             IssueCode::OwnershipUncertain,
@@ -3052,7 +3580,6 @@ impl AkortDaemon {
         let mut report = AgentOutboxReport::default();
 
         // Step 1: reconcile any previously claimed intents by stable intent_key before re-dispatching.
-        self.settle(close_fenced_sends).await?;
         let existing_claimed = self
             .host(load_claimed_agent_outbox)
             .await?
@@ -3096,7 +3623,7 @@ impl AkortDaemon {
                 Ok(ReconcileOutcome::Confirmed(_)) => {
                     let reason = "reconciliation returned empty runtime acknowledgment".to_owned();
                     if self
-                        .settle(move |tx| unknown_outcome(tx, settlement, reason))
+                        .settle(move |tx| fence_uncertain(tx, intent_key, claim_generation, reason))
                         .await?
                     {
                         report.uncertain += 1;
@@ -3104,7 +3631,7 @@ impl AkortDaemon {
                 }
                 Ok(ReconcileOutcome::Uncertain(reason)) | Err(DispatchError::Permanent(reason)) => {
                     if self
-                        .settle(move |tx| unknown_outcome(tx, settlement, reason))
+                        .settle(move |tx| fence_uncertain(tx, intent_key, claim_generation, reason))
                         .await?
                     {
                         report.uncertain += 1;
@@ -3120,11 +3647,19 @@ impl AkortDaemon {
             }
         }
 
+        // Step 1b: an Owner's resume of a held session runs the recovery transition once, ahead of the claims it unblocks.
+        for agent_id in self.settle(owner_recovery_targets).await? {
+            if let HeldRecovery::StillHeld { reason } = runner.recover_held(&agent_id).await {
+                tracing::warn!(%agent_id, %reason, "owner resume left the session held; the request stays queued");
+                report.retryable += 1;
+            }
+        }
+
         // Step 2: claim each intent in its own check_dispatch transaction; cold agents resume off this path.
         let mut claimed = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         for (intent_key, agent_id, cancel) in self.settle(pending_agent_outbox).await? {
-            if !cancel && skipped.contains(&agent_id) {
+            if !cancel && (skipped.contains(&agent_id) || runner.quarantined(&agent_id)) {
                 report.retryable += 1;
                 continue;
             }
@@ -3613,16 +4148,17 @@ fn set_pause(tx: &mut Tx, meta_field: &Option<v1::CommandMeta>, pause: bool) -> 
                 owner_epoch,
             });
     }
-    if !pause {
-        let members: Vec<String> = tx
-            .internal_ref()
-            .agents
-            .iter()
-            .filter(|(_, meta)| meta.mission_id == mission_id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for agent_id in members {
-            waves::on_parent_resumed(tx, &agent_id)?;
+    let members: Vec<String> = tx
+        .internal_ref()
+        .agents
+        .iter()
+        .filter(|(_, meta)| meta.mission_id == mission_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for agent_id in members {
+        match pause {
+            true => drop_owner_recovery(tx, &agent_id),
+            false => waves::on_parent_resumed(tx, &agent_id)?,
         }
     }
     if next == v1::PausePhase::PausePending {

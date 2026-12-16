@@ -844,7 +844,11 @@ fn account_in_tx(tx: &mut Tx, agent_id: &str, terminal: &Terminal) -> Result<(),
 }
 
 /// Writes attempt-keyed usage rows, deduped by `event_id`; never touches the watermark.
-fn record_usage_in_tx(tx: &mut Tx, agent_id: &str, usage: &[UsageSample]) -> Result<(), Rejection> {
+pub(crate) fn record_usage_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    usage: &[UsageSample],
+) -> Result<(), Rejection> {
     for sample in usage {
         match crate::telemetry::usage_call_for(tx.state(), agent_id, sample, tx.now) {
             Some(call) => crate::telemetry::record_usage_call(tx, &call)?,
@@ -1065,6 +1069,7 @@ fn hold_in_tx(
         truncated_rows,
         "settle refused; holding the agent with its unwritten usage and tail"
     );
+    meta.agent_hold_id = super::session_store::mint_hold_id(meta);
     meta.hold = Some(AgentHold {
         reason: HoldReason::SettleFailed {
             attempt,

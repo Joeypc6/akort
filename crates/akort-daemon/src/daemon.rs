@@ -554,6 +554,8 @@ pub struct AkortDaemon {
     idle_hibernate_secs: u64,
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
+    /// Minted once per opened daemon; every attempt it reserves is stamped with it.
+    instance_id: String,
 }
 
 pub fn credential_digest(device_id: &str, credential: &str) -> String {
@@ -740,7 +742,12 @@ impl AkortDaemon {
             idle_hibernate_secs: config.idle_hibernate_secs,
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
+            instance_id: uuid::Uuid::now_v7().to_string(),
         }))
+    }
+
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     pub fn owner_session_token(&self) -> &str {

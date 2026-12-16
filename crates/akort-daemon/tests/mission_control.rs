@@ -1509,6 +1509,14 @@ mod stop_and_steer {
             self.fake
                 .cancel_provider_turn(launch, attempt, provider_turn_id)
         }
+        fn resume_tracking<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+            attempt: &'a TurnAttempt,
+            provider_turn_id: Option<&'a str>,
+        ) -> Io<'a, Result<(), PoolError>> {
+            self.fake.resume_tracking(launch, attempt, provider_turn_id)
+        }
     }
 
     struct Specs;
@@ -2417,6 +2425,448 @@ mod stop_and_steer {
         assert_eq!(rig.provider_cancels(), ["codex-turn-boot"]);
         assert_eq!(rig.session_state().await, HandleState::RecoveryHold);
         assert_eq!(rig.active(), Some(attempt));
+    }
+
+    /// Round-1 P1-3: the reattach a rebooted daemon's Stop cancel relies on restores the attempt's terminal tracking,
+    /// so an unproven cancel still leaves a turn that settles through its own terminal.
+    #[tokio::test]
+    async fn a_reattach_after_reboot_restores_terminal_tracking_for_the_open_attempt() {
+        let rig = rig("mc-boot-track", "codex", RuntimeClass::Multiplexed).await;
+        let attempt = rig
+            .open_attempt(
+                "send-boot",
+                AttemptPhase::Accepted {
+                    provider_turn_id: Some("codex-turn-boot".into()),
+                },
+            )
+            .await;
+        stop_agent(&rig.daemon).await;
+
+        let rig = rig.reopen();
+        rig.adapter.fake.script_resume_tracking(Ok(()));
+        rig.hibernator.reconcile_on_boot().await.expect("boot");
+        rig.drain().await;
+
+        assert_eq!(rig.provider_cancels(), ["codex-turn-boot"]);
+        assert_eq!(
+            rig.active(),
+            Some(attempt.clone()),
+            "the cancel is unproven"
+        );
+        assert!(rig.calls().iter().any(|call| matches!(
+            call,
+            FakeCall::ResumeTracking { attempt: tracked, .. } if tracked.intent_key == attempt.intent_key
+        )));
+        rig.settle(&attempt).await;
+        assert_eq!(rig.active(), None, "its terminal settled it");
+    }
+
+    /// Round-1 P1-3: a Stop that finds its held binding exactly `Absent` resolves the open attempt as a proven exit.
+    #[tokio::test]
+    async fn a_stop_that_finds_its_binding_exactly_absent_resolves_the_open_attempt() {
+        let rig = rig("mc-absent-stop", "codex", RuntimeClass::Multiplexed).await;
+        rig.open_attempt(
+            "send-absent",
+            AttemptPhase::Accepted {
+                provider_turn_id: Some("codex-turn-absent".into()),
+            },
+        )
+        .await;
+        stop_agent(&rig.daemon).await;
+
+        let rig = rig.reopen();
+        rig.adapter
+            .fake
+            .script_reattach(Err(ReattachRefused::Absent));
+        rig.hibernator.reconcile_on_boot().await.expect("boot");
+        rig.drain().await;
+
+        assert_eq!(rig.active(), None, "resolved, never left open");
+        let open_cancels = store::write(&rig.daemon, |tx| {
+            Ok(tx
+                .sql
+                .query_row(
+                    "SELECT COUNT(*) FROM outbox WHERE kind = ?1 AND state != 'done'",
+                    [OUTBOX_KIND_CANCEL_TURN],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(open_cancels, 0, "the cancel row closed on the proven exit");
+        assert!(rig.provider_cancels().is_empty());
+    }
+
+    /// Reboots onto an empty replacement adapter of `class`, then boots, Stops and Owner-resumes the agent.
+    async fn reboot_stop_and_owner_resume(rig: Rig, class: RuntimeClass, stop: bool) -> Rig {
+        let harness = rig.harness;
+        let mut rig = rig.reopen();
+        let adapter = Arc::new(Hooked {
+            fake: Arc::new(FakeAdapter::new(harness, class)),
+            stop_on_deliver: Mutex::new(None),
+            reconcile_unknown: AtomicBool::new(false),
+            lose_delivery_ack: AtomicBool::new(false),
+        });
+        (rig.ledger, rig.hibernator, rig.runner) =
+            runtime(&rig.daemon, adapter.clone(), rig.host.clone());
+        rig.adapter = adapter;
+        assert_eq!(rig.adapter.fake.live_sessions(&key(harness)), 0);
+        rig.hibernator.reconcile_on_boot().await.expect("boot");
+        if stop {
+            stop_agent(&rig.daemon).await;
+            rig.drain().await;
+        }
+        let resumed = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::ResumeAgentRequest {
+                    meta: meta(entity(AGENT), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("resume");
+        assert_accepted(&resumed);
+        rig.drain().await;
+        rig
+    }
+
+    /// Round-2 P1-1: an in-process runtime cannot outlive its daemon, so boot's absence proof lets Stop and the
+    /// Owner's resume end the old turn, recover the session cold, and launch the next turn fresh.
+    #[tokio::test]
+    async fn a_stopped_in_process_turn_across_a_reboot_recovers_cold_then_launches_fresh() {
+        let rig = rig("mc-local-reboot", "local-v1", RuntimeClass::InProcess).await;
+        let sent = rig
+            .send("in-process-at-crash", "continue across the restart")
+            .await;
+        rig.drain().await;
+        assert_eq!(rig.active().expect("accepted turn").intent_key, sent);
+
+        let rig = reboot_stop_and_owner_resume(rig, RuntimeClass::InProcess, true).await;
+        assert_eq!(rig.active(), None, "the proven-absent turn ended");
+        assert_ne!(rig.session_state().await, HandleState::RecoveryHold);
+        assert!(
+            rig.daemon
+                .read(|state| state.internal.agents[AGENT].boot_absence.is_none()),
+            "the proof was consumed"
+        );
+        let cold_reports = rig.daemon.read(|state| {
+            state
+                .rows::<v1::TranscriptItem>()
+                .values()
+                .filter(|item| {
+                    matches!(
+                        &item.body,
+                        Some(v1::transcript_item::Body::Marker(marker))
+                            if marker.label.starts_with(akort_daemon::mission::OWNER_RECOVERED_COLD)
+                    )
+                })
+                .count()
+        });
+        assert_eq!(
+            cold_reports, 1,
+            "the Owner's resume recovered the session cold"
+        );
+
+        let next = rig.send("after-recovery", "carry on").await;
+        rig.drain().await;
+        rig.hibernator.join_resumes().await;
+        rig.drain().await;
+        assert_eq!(
+            rig.delivered()
+                .iter()
+                .map(|turn| turn.attempt.intent_key.clone())
+                .collect::<Vec<_>>(),
+            [next],
+            "the next turn runs on a freshly launched runtime"
+        );
+        assert_eq!(rig.adapter.fake.live_sessions(&key("local-v1")), 1);
+    }
+
+    /// Round-2 P1-1: without a Stop, the Owner's cold recovery itself consumes the proof and ends the turn.
+    #[tokio::test]
+    async fn an_owner_resume_alone_recovers_an_in_process_turn_across_a_reboot() {
+        let rig = rig("mc-local-reboot-owner", "local-v1", RuntimeClass::InProcess).await;
+        rig.send("in-process-owner", "continue across the restart")
+            .await;
+        rig.drain().await;
+        assert!(rig.active().is_some());
+
+        let rig = reboot_stop_and_owner_resume(rig, RuntimeClass::InProcess, false).await;
+        assert_eq!(rig.active(), None);
+        assert_ne!(rig.session_state().await, HandleState::RecoveryHold);
+        assert!(
+            rig.daemon
+                .read(|state| state.internal.agents[AGENT].boot_absence.is_none())
+        );
+    }
+
+    /// Round-2 P1-1: a subprocess runtime may outlive its daemon, so no boot proof exists and the open turn stays held.
+    #[tokio::test]
+    async fn a_stopped_subprocess_turn_across_a_reboot_stays_held() {
+        let rig = rig_on(
+            "mc-subprocess-reboot",
+            "claude",
+            RuntimeClass::PerSessionSubprocess,
+            Arc::new(AliveHost),
+        )
+        .await;
+        let sent = rig
+            .send("subprocess-at-crash", "continue across the restart")
+            .await;
+        rig.drain().await;
+        assert_eq!(rig.active().expect("accepted turn").intent_key, sent);
+
+        let rig = reboot_stop_and_owner_resume(rig, RuntimeClass::PerSessionSubprocess, true).await;
+        assert_eq!(rig.active().map(|open| open.intent_key), Some(sent));
+        assert_eq!(rig.session_state().await, HandleState::RecoveryHold);
+        assert!(
+            rig.daemon
+                .read(|state| state.internal.agents[AGENT].boot_absence.is_none())
+        );
+    }
+
+    /// Round-3 P1-1: the instance id is the daemon's, so a hibernator rebuilt around the live adapter proves nothing.
+    #[tokio::test]
+    async fn a_hibernator_rebuilt_in_the_same_daemon_gives_no_absence_proof() {
+        let mut rig = rig("mc-r3-rebuild", "local-v1", RuntimeClass::InProcess).await;
+        rig.send("live", "keep the live attempt").await;
+        rig.drain().await;
+        let active = rig.active().expect("live accepted attempt");
+
+        (rig.ledger, rig.hibernator, rig.runner) =
+            runtime(&rig.daemon, rig.adapter.clone(), rig.host.clone());
+        rig.hibernator.reconcile_on_boot().await.expect("reconcile");
+        assert!(
+            rig.daemon
+                .read(|s| s.internal.agents[AGENT].boot_absence.is_none())
+        );
+        stop_agent(&rig.daemon).await;
+        rig.drain().await;
+
+        assert_eq!(rig.active(), Some(active), "Stop kept the live attempt");
+        assert_eq!(rig.adapter.fake.live_sessions(&key(rig.harness)), 1);
+    }
+
+    async fn clear_attempt_stamp(rig: &Rig) {
+        store::write(&rig.daemon, |tx| {
+            tx.internal().agents.get_mut(AGENT).unwrap().attempt_daemon = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Round-3 P1-2: an unstamped (pre-upgrade) in-process attempt cannot outlive any daemon restart.
+    #[tokio::test]
+    async fn a_pre_upgrade_unstamped_in_process_attempt_recovers_cold_then_launches_fresh() {
+        let rig = rig("mc-r3-legacy-attempt", "local-v1", RuntimeClass::InProcess).await;
+        rig.send("old", "open turn at upgrade").await;
+        rig.drain().await;
+        assert!(rig.active().is_some());
+        clear_attempt_stamp(&rig).await;
+
+        let rig = reboot_stop_and_owner_resume(rig, RuntimeClass::InProcess, true).await;
+        assert_eq!(rig.active(), None, "Stop and the Owner's resume ended it");
+        assert_ne!(rig.session_state().await, HandleState::RecoveryHold);
+
+        let next = rig.send("after-upgrade", "carry on").await;
+        rig.drain().await;
+        rig.hibernator.join_resumes().await;
+        rig.drain().await;
+        assert_eq!(
+            rig.delivered()
+                .iter()
+                .map(|turn| turn.attempt.intent_key.clone())
+                .collect::<Vec<_>>(),
+            [next],
+            "the next turn runs on a freshly launched runtime"
+        );
+    }
+
+    /// Round-3 P1-2: the unstamped rule never applies to a runtime that can outlive its daemon.
+    #[tokio::test]
+    async fn a_pre_upgrade_unstamped_subprocess_attempt_stays_held() {
+        let rig = rig_on(
+            "mc-r3-legacy-subprocess",
+            "claude",
+            RuntimeClass::PerSessionSubprocess,
+            Arc::new(AliveHost),
+        )
+        .await;
+        let sent = rig.send("old", "open turn at upgrade").await;
+        rig.drain().await;
+        clear_attempt_stamp(&rig).await;
+
+        let rig = reboot_stop_and_owner_resume(rig, RuntimeClass::PerSessionSubprocess, true).await;
+        assert_eq!(rig.active().map(|open| open.intent_key), Some(sent));
+        assert_eq!(rig.session_state().await, HandleState::RecoveryHold);
+    }
+
+    /// Round-3 P2: the reservation's runtime class, not boot's registry, decides absence.
+    #[tokio::test]
+    async fn a_replacement_in_process_adapter_does_not_reclassify_a_stamped_attempt() {
+        for class in [
+            RuntimeClass::PerSessionSubprocess,
+            RuntimeClass::Multiplexed,
+        ] {
+            let harness = "mc-r3-driver";
+            let mut rig = rig_on("mc-r3-class", harness, class, Arc::new(AliveHost)).await;
+            rig.send("live", "open turn on a runtime that can survive")
+                .await;
+            rig.drain().await;
+            let active = rig.active().expect("accepted turn");
+            let replacement = Arc::new(Hooked {
+                fake: Arc::new(FakeAdapter::new(harness, RuntimeClass::InProcess)),
+                stop_on_deliver: Mutex::new(None),
+                reconcile_unknown: AtomicBool::new(false),
+                lose_delivery_ack: AtomicBool::new(false),
+            });
+            rig = rig.reopen();
+            (rig.ledger, rig.hibernator, rig.runner) =
+                runtime(&rig.daemon, replacement.clone(), rig.host.clone());
+            rig.adapter = replacement;
+            rig.hibernator.reconcile_on_boot().await.expect("boot");
+            assert_eq!(rig.active(), Some(active));
+            assert!(
+                rig.daemon
+                    .read(|s| s.internal.agents[AGENT].boot_absence.is_none()),
+                "{class:?} was reclassified by the replacement adapter"
+            );
+        }
+    }
+
+    async fn corrupt(rig: &Rig, intent_key: String, agent_id: &'static str, state: &'static str) {
+        store::write(&rig.daemon, move |tx| {
+            tx.sql
+                .execute(
+                    "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+                     VALUES (?1, ?2, 'agents', ?3, X'FF', ?4, 1, 0)
+                     ON CONFLICT(intent_key) DO UPDATE SET payload = X'FF', state = ?4, claim_generation = 1",
+                    rusqlite::params![intent_key, OUTBOX_KIND_SEND, agent_id, state],
+                )
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Round-3 P1-3: an uncertain claim is held for the Owner across drains, then the Owner's resume closes it.
+    #[tokio::test]
+    async fn an_uncertain_claim_stays_held_across_drains_until_the_owner_closes_it() {
+        let rig = rig("mc-r3-legacy-claim", "local-v1", RuntimeClass::InProcess).await;
+        let intent = rig.send("legacy", "keep for Owner review").await;
+        let target = intent.clone();
+        store::write(&rig.daemon, move |tx| {
+            tx.sql.execute(
+                "UPDATE outbox SET state = 'claimed', claim_generation = 1 WHERE intent_key = ?1",
+                [target],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let rig = rig.reopen();
+        rig.hibernator.reconcile_on_boot().await.expect("boot");
+        assert_eq!(rig.drain().await.uncertain, 1);
+        rig.drain().await;
+        assert!(rig.delivered().is_empty());
+        assert_eq!(rig.row_state(&intent).await.as_deref(), Some("claimed"));
+        assert!(rig.daemon.uncertain_outbox_intents().contains_key(&intent));
+
+        let resumed = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::ResumeAgentRequest {
+                    meta: meta(entity(AGENT), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("owner close");
+        assert_accepted(&resumed);
+        assert_eq!(rig.row_state(&intent).await.as_deref(), Some("done"));
+        assert!(rig.daemon.uncertain_outbox_intents().is_empty());
+        assert!(rig.delivered().is_empty(), "closed, never delivered");
+    }
+
+    /// Round-3 P1-3: corrupt rows, claimed or pending, are held on their own and another agent's Send still runs.
+    #[tokio::test]
+    async fn a_corrupt_row_is_held_alone_and_never_blocks_another_agents_send() {
+        let rig = rig("mc-r3-corrupt-other", "local-v1", RuntimeClass::InProcess).await;
+        corrupt(&rig, "corrupt-claimed".into(), "agent-other", "claimed").await;
+        corrupt(&rig, "corrupt-pending".into(), "agent-other", "pending").await;
+        let rig = rig.reopen();
+        rig.hibernator.reconcile_on_boot().await.expect("boot");
+        let sent = rig.send("healthy", "runs regardless").await;
+        let report = rig
+            .daemon
+            .drain_agent_outbox_gated(&rig.runner, rig.hibernator.clone())
+            .await;
+        assert!(report.is_ok(), "{report:?}");
+        rig.hibernator.join_resumes().await;
+        rig.drain().await;
+        assert_eq!(rig.active().map(|open| open.intent_key), Some(sent));
+        let held = rig.daemon.uncertain_outbox_intents();
+        for row in ["corrupt-claimed", "corrupt-pending"] {
+            assert!(held.contains_key(row), "{row} is held: {held:?}");
+        }
+        assert_eq!(
+            rig.row_state("corrupt-claimed").await.as_deref(),
+            Some("claimed")
+        );
+    }
+
+    /// Round-3 P1-3: Stop closes the agent's own corrupt claim through its usual close path.
+    #[tokio::test]
+    async fn stop_closes_a_corrupt_claim() {
+        let rig = rig("mc-r3-corrupt-stop", "local-v1", RuntimeClass::InProcess).await;
+        let intent = rig.send("unreadable", "retain this claim").await;
+        corrupt(&rig, intent.clone(), AGENT, "claimed").await;
+        let rig = rig.reopen();
+        rig.hibernator.reconcile_on_boot().await.expect("boot");
+        rig.drain().await;
+        assert_eq!(rig.row_state(&intent).await.as_deref(), Some("claimed"));
+
+        stop_agent(&rig.daemon).await;
+        assert_eq!(rig.row_state(&intent).await.as_deref(), Some("done"));
+        assert!(rig.daemon.uncertain_outbox_intents().is_empty());
+        assert!(rig.delivered().is_empty());
+    }
+
+    /// Round-3 P1-3: the Owner's resume closes the agent's own corrupt claim by its row identity.
+    #[tokio::test]
+    async fn an_owner_resume_closes_a_corrupt_claim() {
+        let rig = rig("mc-r3-corrupt-owner", "local-v1", RuntimeClass::InProcess).await;
+        let intent = rig.send("unreadable", "retain this claim").await;
+        corrupt(&rig, intent.clone(), AGENT, "claimed").await;
+        let rig = rig.reopen();
+        rig.hibernator.reconcile_on_boot().await.expect("boot");
+        rig.drain().await;
+
+        let resumed = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::ResumeAgentRequest {
+                    meta: meta(entity(AGENT), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("owner close");
+        assert_accepted(&resumed);
+        assert_eq!(rig.row_state(&intent).await.as_deref(), Some("done"));
+        assert!(rig.daemon.uncertain_outbox_intents().is_empty());
+        let next = rig.send("after-close", "carry on").await;
+        rig.drain().await;
+        rig.hibernator.join_resumes().await;
+        rig.drain().await;
+        assert_eq!(rig.active().map(|open| open.intent_key), Some(next));
     }
 
     #[tokio::test]

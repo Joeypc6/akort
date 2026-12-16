@@ -328,20 +328,31 @@ impl Rig {
     ) -> Result<(), DispatchError> {
         self.transcript(turn).await;
         let intent_key = format!("intent-{turn}");
-        // LD2: delivery reserves against a claimed row, and the earlier turn counts as settled by now.
-        self.daemon
+        // LD2: delivery reserves against a claimed row (a refused, requeued one is re-claimed at the next generation, as the worker does).
+        let claim_generation = self
+            .daemon
             .host(move |tx| {
                 tx.sql
                     .execute(
-                        "INSERT OR IGNORE INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                         VALUES (?1, 'send_agent', x'7B7D', 'claimed', 1, 0, 'agents', 'a1')",
+                        "INSERT INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
+                         VALUES (?1, 'send_agent', x'7B7D', 'claimed', 1, 0, 'agents', 'a1')
+                         ON CONFLICT(intent_key) DO UPDATE SET state = 'claimed', claim_generation = claim_generation + 1
+                         WHERE state = 'pending'",
                         [&intent_key],
+                    )
+                    .unwrap();
+                let generation: i64 = tx
+                    .sql
+                    .query_row(
+                        "SELECT claim_generation FROM outbox WHERE intent_key = ?1",
+                        [&intent_key],
+                        |row| row.get(0),
                     )
                     .unwrap();
                 if let Some(meta) = tx.internal().agents.get_mut("a1") {
                     meta.active_attempt = None;
                 }
-                Ok(())
+                Ok(generation as u64)
             })
             .await
             .unwrap()
@@ -349,7 +360,7 @@ impl Rig {
         self.runner
             .dispatch(AgentDispatch {
                 intent_key: format!("intent-{turn}"),
-                claim_generation: 1,
+                claim_generation,
                 agent_id: "a1".into(),
                 thread_id: "thread-a1".into(),
                 turn_id: format!("turn-a1-{turn}"),

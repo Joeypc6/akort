@@ -134,6 +134,8 @@ pub struct Tx<'a> {
     events: Vec<(Change, EventScope)>,
     settled_receipts: Vec<(String, String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
+    /// Wake the agent outbox worker once this tx commits, for a durable request that enqueues no intent.
+    wake_outbox: bool,
     internal_backup: Option<InternalState>,
     epoch: &'a str,
     flushed: Flushed,
@@ -284,6 +286,11 @@ impl<'a> Tx<'a> {
         });
     }
 
+    /// Wakes the agent outbox worker after this tx commits; a rolled-back tx or savepoint drops it.
+    pub fn wake_outbox(&mut self) {
+        self.wake_outbox = true;
+    }
+
     /// True when an intent of one of `kinds` for `target` is staged in this tx and not yet written to `outbox`.
     pub fn has_staged_outbox_for(&self, target: (&str, &str), kinds: &[&str]) -> bool {
         self.outbox.iter().any(|intent| {
@@ -358,6 +365,7 @@ impl<'a> Tx<'a> {
                 self.events.clear();
                 self.settled_receipts.clear();
                 self.outbox.clear();
+                self.wake_outbox = false;
                 self.writes.clear();
                 self.internal_backup = outer_backup;
                 self.flushed.rewind(flushed);
@@ -403,6 +411,9 @@ impl<'a> Tx<'a> {
             self.request_id,
         )?;
         self.flushed.outbox_kinds.extend(kinds);
+        if std::mem::take(&mut self.wake_outbox) {
+            self.flushed.wakes += 1;
+        }
         match &mut self.flushed.batch {
             Some(flushed) => {
                 flushed.events.extend(batch.events);
@@ -420,6 +431,7 @@ impl<'a> Tx<'a> {
             events: self.events,
             settled_receipts: self.settled_receipts,
             outbox: self.outbox,
+            wake_outbox: self.wake_outbox,
             internal_backup: self.internal_backup,
             flushed: self.flushed,
         }
@@ -431,10 +443,11 @@ impl<'a> Tx<'a> {
 struct Flushed {
     batch: Option<CommitBatch>,
     outbox_kinds: Vec<String>,
+    wakes: usize,
 }
 
 /// How much of [`Flushed`] existed when a savepoint opened.
-type FlushedMark = (Option<u64>, usize, usize);
+type FlushedMark = (Option<u64>, usize, usize, usize);
 
 impl Flushed {
     fn mark(&self) -> FlushedMark {
@@ -442,11 +455,12 @@ impl Flushed {
             self.batch.as_ref().map(|batch| batch.head),
             self.batch.as_ref().map_or(0, |batch| batch.events.len()),
             self.outbox_kinds.len(),
+            self.wakes,
         )
     }
 
     /// Forgets what a rolled-back savepoint and its released children wrote, so none of it publishes.
-    fn rewind(&mut self, (head, events, kinds): FlushedMark) {
+    fn rewind(&mut self, (head, events, kinds, wakes): FlushedMark) {
         match head {
             Some(head) => {
                 if let Some(batch) = self.batch.as_mut() {
@@ -457,6 +471,7 @@ impl Flushed {
             None => self.batch = None,
         }
         self.outbox_kinds.truncate(kinds);
+        self.wakes = wakes;
     }
 }
 
@@ -467,6 +482,7 @@ struct Staged {
     events: Vec<(Change, EventScope)>,
     settled_receipts: Vec<(String, String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
+    wake_outbox: bool,
     internal_backup: Option<InternalState>,
     flushed: Flushed,
 }
@@ -481,7 +497,9 @@ impl Staged {
                 .chain(self.flushed.outbox_kinds.iter().map(String::as_str))
         };
         (
-            kinds().any(crate::mission::is_agent_outbox_kind),
+            kinds().any(crate::mission::is_agent_outbox_kind)
+                || self.wake_outbox
+                || self.flushed.wakes > 0,
             kinds().any(crate::process::revocation::is_process_effect_kind),
         )
     }
@@ -617,6 +635,7 @@ impl Writer {
             events: Vec::new(),
             settled_receipts: Vec::new(),
             outbox: Vec::new(),
+            wake_outbox: false,
             internal_backup: None,
             epoch: &self.epoch,
             flushed: Flushed::default(),
@@ -749,6 +768,7 @@ impl Writer {
             events: Vec::new(),
             settled_receipts: Vec::new(),
             outbox: Vec::new(),
+            wake_outbox: false,
             internal_backup: None,
             epoch: &self.epoch,
             flushed: Flushed::default(),
@@ -1926,6 +1946,7 @@ pub(crate) fn run_detached<R>(
         events: Vec::new(),
         settled_receipts: Vec::new(),
         outbox: Vec::new(),
+        wake_outbox: false,
         internal_backup: None,
         epoch: "",
         flushed: Flushed::default(),
@@ -2891,6 +2912,109 @@ mod tests {
             })
             .await
             .expect("receipt row")
+    }
+
+    async fn woke(notify: &Notify) -> bool {
+        tokio::time::timeout(std::time::Duration::ZERO, notify.notified())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn wake_outbox_notifies_only_after_a_commit() {
+        let notify = Arc::new(Notify::new());
+        let dir = std::env::temp_dir().join(format!("akort-wake-outbox-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir,
+                environment_id: Some("env-wake"),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: notify.clone(),
+            },
+            |_| Ok(()),
+        )
+        .expect("open store");
+        let envelope = |label: &str| CommandEnvelope {
+            method: "QueueRequest",
+            actor: "owner".into(),
+            device: "desktop-local".into(),
+            request_id: akort_proto::new_request_id(),
+            target: None,
+            request: label.as_bytes().to_vec(),
+            redacted_request: None,
+        };
+        let rejected = envelope("rejected");
+        store
+            .run(move |w| {
+                w.command(&rejected, |tx| {
+                    tx.wake_outbox();
+                    Err(crate::error::invalid())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("receipt");
+        assert!(!woke(&notify).await, "a rejected decision wakes nothing");
+
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    let refused = tx
+                        .savepoint(|tx| {
+                            tx.wake_outbox();
+                            Err::<(), _>(DaemonError::Invalid("refused".into()))
+                        })
+                        .expect("savepoint usable");
+                    assert!(refused.is_err());
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert!(
+            !woke(&notify).await,
+            "a rolled-back savepoint wakes nothing"
+        );
+
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.savepoint(|tx| {
+                        tx.wake_outbox();
+                        Ok::<_, DaemonError>(())
+                    })
+                    .expect("savepoint usable")
+                    .expect("kept");
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert!(
+            woke(&notify).await,
+            "a committed savepoint wakes the worker"
+        );
+
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.wake_outbox();
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert!(woke(&notify).await, "a committed tx wakes the worker");
+
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

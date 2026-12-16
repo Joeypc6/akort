@@ -304,17 +304,15 @@ async fn reboot_with_control_channel(
         .unwrap();
     assert_eq!(
         adapter.calls(),
-        vec![FakeCall::Reattach {
-            key: session.clone(),
-            binding: persisted.binding().expect("binding persisted"),
-        }]
+        Vec::new(),
+        "boot is read-only for a non-warm row: no reattach (a reconnect may resume the provider thread), no launch"
     );
-    assert_eq!(launches(&adapter), 0, "reattach never spawns");
     (outcomes, get(&daemon, &session).await, launch)
 }
 
+/// Boot read-only rule: even a reattach the host would verify is never attempted; the Owner's cold pass owns it.
 #[tokio::test]
-async fn resuming_with_control_channel_adopts_into_warm_only_after_attempt_bound_reattach() {
+async fn resuming_with_control_channel_is_held_for_the_owner_never_adopted_at_boot() {
     let (outcomes, handle, launch) =
         reboot_with_control_channel("resume-reattach", |launch, session_gen| {
             Ok(Reattached {
@@ -323,12 +321,16 @@ async fn resuming_with_control_channel_adopts_into_warm_only_after_attempt_bound
             })
         })
         .await;
-    assert_eq!(outcomes, vec![(key("a1", "codex"), Reconciled::Reattached)]);
     assert_eq!(
-        (handle.state, handle.launch_marker, handle.session_gen),
-        (HandleState::Warm, LaunchMarker::Running, 2)
+        outcomes,
+        vec![(key("a1", "codex"), Reconciled::RecoveryHold)]
     );
-    assert_eq!(handle.external_session_id, Some(launch.external_session_id));
+    assert_eq!(handle.state, HandleState::RecoveryHold);
+    assert_eq!(
+        store::launch_of(&handle, None).session_bind_token,
+        launch.session_bind_token,
+        "the hold keeps the recorded binding for the Owner's proof"
+    );
 }
 
 #[tokio::test]
@@ -356,8 +358,9 @@ async fn resuming_reattach_refused_or_for_another_generation_is_never_adopted() 
     assert_eq!(handle.state, HandleState::RecoveryHold);
 }
 
+/// Boot read-only rule: boot only reverts the unstarted reservation; the launch happens on the post-boot dispatch wake.
 #[tokio::test]
-async fn resuming_pre_spawn_with_no_live_process_reverts_to_hibernated_and_retries_once() {
+async fn resuming_pre_spawn_with_no_live_process_reverts_at_boot_and_relaunches_after_it() {
     let env = Env::new("resume-prespawn");
     let session = key("a1", "claude");
     let daemon = env
@@ -375,22 +378,23 @@ async fn resuming_pre_spawn_with_no_live_process_reverts_to_hibernated_and_retri
     let adapter = claude();
     let hibernator = env.hibernator(&daemon, adapter.clone());
     let outcomes = hibernator.reconcile_on_boot().await.unwrap();
+    assert_eq!(
+        outcomes,
+        vec![(session.clone(), Reconciled::LaunchReverted)]
+    );
+    assert_eq!(get(&daemon, &session).await.state, HandleState::Hibernated);
+    assert_eq!(launches(&adapter), 0, "boot launches nothing");
     assert!(
         matches!(
-            &outcomes[..],
-            [(k, Reconciled::Retried(WakeOutcome::Resumed { session_gen, .. }))]
-                if *k == session && *session_gen == crashed.session_gen + 1
+            hibernator.wake(&session).await,
+            Ok(WakeOutcome::Resumed { session_gen, .. }) if session_gen == crashed.session_gen + 1
         ),
-        "{outcomes:?}"
+        "the post-boot dispatch wake relaunches it"
     );
     let handle = get(&daemon, &session).await;
     assert_eq!(
         (handle.state, handle.launch_marker),
         (HandleState::Warm, LaunchMarker::Running)
-    );
-    assert!(
-        handle.is_retry_attempt(),
-        "second attempt is the single retry"
     );
     assert_eq!(
         launches(&adapter),
@@ -420,13 +424,25 @@ async fn resuming_pre_spawn_retry_that_fails_holds_instead_of_looping() {
     let hibernator = env.hibernator(&daemon, adapter.clone());
 
     let outcomes = hibernator.reconcile_on_boot().await.unwrap();
-    assert_eq!(outcomes, vec![(session.clone(), Reconciled::RecoveryHold)]);
+    assert_eq!(
+        outcomes,
+        vec![(session.clone(), Reconciled::LaunchReverted)]
+    );
+    assert_eq!(
+        launches(&adapter),
+        0,
+        "boot read-only: the relaunch waits for dispatch"
+    );
+    assert!(
+        hibernator.wake(&session).await.is_err(),
+        "the ambiguous launch fails"
+    );
     assert_eq!(
         get(&daemon, &session).await.state,
         HandleState::RecoveryHold
     );
     assert_eq!(adapter.live_sessions(&session), 0);
-    assert_eq!(launches(&adapter), 1, "one retry, no more");
+    assert_eq!(launches(&adapter), 1, "one relaunch, no more");
     assert_eq!(
         hibernator.reconcile_on_boot().await.unwrap(),
         vec![(session.clone(), Reconciled::RecoveryHold)],
@@ -472,7 +488,7 @@ async fn resuming_spawning_is_ambiguous_and_enters_recovery_hold_without_spawnin
 
 #[cfg(target_os = "linux")]
 mod orphan {
-    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, Command};
 
     use akort_daemon::harness::pool::process_group_token;
@@ -489,7 +505,7 @@ mod orphan {
         }
     }
 
-    /// Crashes a wake after it persisted a real live process, reboots, and checks the fence-then-hold.
+    /// Crashes a wake after it persisted a real live process, reboots, and checks the read-only hold.
     async fn reboot_with_live_orphan(
         label: &str,
         harness: &str,
@@ -528,12 +544,12 @@ mod orphan {
         let hibernator = env.hibernator(&daemon, adapter.clone());
         let outcomes = hibernator.reconcile_on_boot().await.unwrap();
         assert_eq!(outcomes, vec![(session.clone(), Reconciled::RecoveryHold)]);
-        assert_eq!(
-            orphan.0.wait().unwrap().signal(),
-            Some(15),
-            "SIGTERM via start_identity"
+        // Boot is read-only (owner decision): the live orphan is held, never signalled.
+        assert!(
+            orphan.0.try_wait().unwrap().is_none(),
+            "boot signalled the orphan"
         );
-        assert_eq!(ProcfsHost.inspect(pid, &start_identity), Liveness::Exited);
+        assert_eq!(ProcfsHost.inspect(pid, &start_identity), Liveness::Alive);
         assert_eq!(
             get(&daemon, &session).await.state,
             HandleState::RecoveryHold
@@ -552,7 +568,8 @@ mod orphan {
     }
 
     #[tokio::test]
-    async fn alive_orphan_without_control_channel_is_terminated_and_held_never_warm() {
+    async fn alive_orphan_without_control_channel_is_held_never_signalled_never_warm() {
+        // The orphan exits on its own (dropped by the helper) before the next boot reads its exit.
         let (env, daemon, session) =
             reboot_with_live_orphan("resume-orphan", "claude", claude(), claude(), None).await;
         common::shutdown(daemon);
@@ -588,8 +605,9 @@ async fn crash_after_acceptance(
     (env, daemon, session, host)
 }
 
+/// Boot read-only rule: the accepted but unrecorded session is held with its binding for the Owner, not adopted.
 #[tokio::test]
-async fn fresh_daemon_reattaches_a_session_accepted_before_its_launch_was_recorded() {
+async fn fresh_daemon_holds_a_session_accepted_before_its_launch_was_recorded() {
     let (env, daemon, session, host) = crash_after_acceptance("resume-accepted").await;
     let persisted = get(&daemon, &session).await;
     assert_eq!(
@@ -607,15 +625,11 @@ async fn fresh_daemon_reattaches_a_session_accepted_before_its_launch_was_record
         .reconcile_on_boot()
         .await
         .unwrap();
-    assert_eq!(outcomes, vec![(session.clone(), Reconciled::Reattached)]);
+    assert_eq!(outcomes, vec![(session.clone(), Reconciled::RecoveryHold)]);
     let handle = get(&daemon, &session).await;
     assert_eq!(
-        (handle.state, handle.launch_marker, handle.session_gen),
-        (
-            HandleState::Warm,
-            LaunchMarker::Running,
-            binding.session_gen
-        )
+        (handle.state, handle.session_gen),
+        (HandleState::RecoveryHold, binding.session_gen)
     );
     assert_eq!(handle.session_bind_token, Some(binding.session_bind_token));
     assert_eq!(
@@ -623,7 +637,14 @@ async fn fresh_daemon_reattaches_a_session_accepted_before_its_launch_was_record
         2,
         "first launch and the accepted resume only"
     );
-    assert_eq!(host.live_sessions(&session), 1);
+    assert!(
+        !host
+            .calls()
+            .iter()
+            .any(|call| matches!(call, FakeCall::Reattach { .. })),
+        "boot never reconnects a non-warm row"
+    );
+    assert_eq!(host.live_sessions(&session), 1, "boot touched nothing");
 }
 
 #[tokio::test]
@@ -1112,8 +1133,9 @@ fn resuming_row(
     }
 }
 
+/// Boot read-only rule (replaces the reconnect-before-retry ordering): neither row reaches the host at boot.
 #[tokio::test]
-async fn boot_reconnects_every_surviving_session_before_a_pre_spawn_retry_can_start_a_host() {
+async fn boot_never_reconnects_or_relaunches_a_resuming_row() {
     let env = Env::new("boot-two-phase");
     let (retry, surviving) = (key("a1", "codex"), key("a2", "codex"));
     let daemon = env.open();
@@ -1165,19 +1187,18 @@ async fn boot_reconnects_every_surviving_session_before_a_pre_spawn_retry_can_st
         .await
         .unwrap();
     let events = ordered.events.lock().unwrap().clone();
-    let reattached = events
-        .iter()
-        .position(|event| *event == HostEvent::Reattach(surviving.clone()))
-        .expect("the surviving session reattached");
-    let prepared = events
-        .iter()
-        .position(|event| *event == HostEvent::Prepare(retry.clone()))
-        .expect("the pre_spawn row retried");
-    assert!(reattached < prepared, "{events:?}");
-    assert_eq!(outcomes[0], (surviving.clone(), Reconciled::Reattached));
-    assert!(
-        matches!(&outcomes[1], (k, Reconciled::Retried(WakeOutcome::Resumed { .. })) if *k == retry),
-        "{outcomes:?}"
+    assert_eq!(events, Vec::new(), "boot made a provider call");
+    assert_eq!(
+        outcomes,
+        vec![
+            (surviving.clone(), Reconciled::RecoveryHold),
+            (retry.clone(), Reconciled::LaunchReverted),
+        ]
+    );
+    assert_eq!(
+        host.live_sessions(&surviving),
+        1,
+        "the live session is untouched"
     );
 }
 
@@ -1244,18 +1265,19 @@ mod live_warm {
     }
 
     #[tokio::test]
-    async fn boot_terminates_a_still_alive_warm_subprocess_then_releases_it() {
+    async fn boot_holds_a_still_alive_warm_subprocess_without_signalling_it() {
         let (_guard, pid, identity) = detached_sleep();
         assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Alive);
         let (outcomes, handle) = reconcile_warm_claude("warm-alive", pid, &identity).await;
+        // Boot is read-only (owner decision): a live process is held for the Owner, never signalled.
         assert_eq!(
             outcomes,
-            vec![(key("a1", "claude"), Reconciled::WarmReleased)]
+            vec![(key("a1", "claude"), Reconciled::RecoveryHold)]
         );
-        assert_ne!(ProcfsHost.inspect(pid, &identity), Liveness::Alive);
+        assert_eq!(ProcfsHost.inspect(pid, &identity), Liveness::Alive);
         assert_eq!(
             (handle.state, handle.external_session_id.as_deref()),
-            (HandleState::Hibernated, Some("ext-alive"))
+            (HandleState::RecoveryHold, Some("ext-alive"))
         );
     }
 
@@ -1552,6 +1574,38 @@ mod retire {
                     state.get::<v1::Agent>("a1").and_then(|agent| agent.state),
                 )
             })
+        }
+
+        /// The Owner's ResumeAgent, then the cold recovery pass the outbox worker runs for it.
+        async fn owner_recover(&self) -> akort_daemon::mission::HeldRecovery {
+            use akort_daemon::mission::AgentRunner;
+            let resumed = self
+                .daemon
+                .submit(
+                    &common::owner(),
+                    v1::ResumeAgentRequest {
+                        meta: common::meta(
+                            v1::Target {
+                                environment_id: self.daemon.environment_id().to_owned(),
+                                ..common::entity(&self.session.agent_id)
+                            },
+                            0,
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("resume");
+            common::assert_accepted(&resumed);
+            let registry = akort_daemon::harness::pool::AdapterRegistry::empty()
+                .with(self.adapter.clone() as Arc<dyn RuntimeAdapter>);
+            let runner = akort_daemon::harness::runner::PoolRunner::new(
+                self.daemon.clone(),
+                &registry,
+                Arc::new(self.hibernator()),
+                self.ledger.clone(),
+            );
+            runner.recover_held(&self.session.agent_id).await
         }
 
         /// Crashes right after `begin_retire` committed: the row is `hibernating` with its `retire:` marker.
@@ -1940,13 +1994,35 @@ mod retire {
         (rig, adapter, outcomes)
     }
 
+    fn reattaches(adapter: &FakeAdapter) -> usize {
+        adapter
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, FakeCall::Reattach { .. }))
+            .count()
+    }
+
     #[tokio::test]
     async fn shared_host_crash_mid_retire_unbind_codex() {
-        let (rig, _, outcomes) = shared_host_mid_retire("retire-sh-codex", "codex", |_, host| {
-            host.script_reattach(Err(ReattachRefused::Absent));
-        })
-        .await;
-        assert_eq!(outcomes, vec![(rig.session.clone(), Reconciled::Retired)]);
+        let (rig, host, outcomes) =
+            shared_host_mid_retire("retire-sh-codex", "codex", |_, host| {
+                host.script_reattach(Err(ReattachRefused::Absent));
+            })
+            .await;
+        // Boot is read-only (owner decision): no provider call for a non-Warm shared-host row, so it is held.
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        assert_eq!(
+            reattaches(&host),
+            0,
+            "codex reattach may send thread/resume"
+        );
+        assert_eq!(
+            rig.owner_recover().await,
+            akort_daemon::mission::HeldRecovery::Released
+        );
         assert_eq!(rig.phase().await, RestartPhase::Retired);
     }
 
@@ -1960,7 +2036,16 @@ mod retire {
                 }));
             })
             .await;
-        assert_eq!(outcomes, vec![(rig.session.clone(), Reconciled::Retired)]);
+        // Boot is read-only (owner decision): it never reattaches or terminates; the Owner's pass does.
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        assert!(!calls_terminate(&host), "boot never unbinds");
+        assert_eq!(
+            rig.owner_recover().await,
+            akort_daemon::mission::HeldRecovery::Released
+        );
         assert!(
             calls_terminate(&host),
             "reattach then unbind proves NotRunning"
@@ -1985,7 +2070,16 @@ mod retire {
         let recovered = Arc::new(FakeAdapter::new("codex", RuntimeClass::Multiplexed));
         recovered.script_reattach(Err(ReattachRefused::Absent));
         let outcomes = rig.reboot(recovered).await;
-        assert_eq!(outcomes, vec![(rig.session.clone(), Reconciled::Retired)]);
+        // Boot is read-only (owner decision): the row stays held across reboots until the Owner's pass.
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        assert_eq!(
+            rig.owner_recover().await,
+            akort_daemon::mission::HeldRecovery::Released
+        );
+        assert_eq!(rig.phase().await, RestartPhase::Retired);
     }
 
     #[tokio::test]

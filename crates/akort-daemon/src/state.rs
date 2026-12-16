@@ -207,6 +207,56 @@ pub struct AgentMeta {
     /// Highest pin generation ever issued to the agent; a re-pin after a released pin never reuses one.
     #[serde(default)]
     pub pin_high_water: u64,
+    /// Last hold id minted for the agent; every new hold instance, agent or session, takes the next one.
+    #[serde(default)]
+    pub hold_seq: u64,
+    /// Hold id minted with the latest `hold`; meaningful only while `hold` is set.
+    #[serde(default)]
+    pub agent_hold_id: u64,
+    /// Hold id of each of the agent's sessions in `recovery_hold`, keyed by `session_store::hold_slot`.
+    #[serde(default)]
+    pub session_holds: BTreeMap<String, u64>,
+    /// The Owner's requests to recover exactly these session hold instances.
+    #[serde(default)]
+    pub owner_recovery: Vec<OwnerRecovery>,
+    /// The daemon instance that reserved the open attempt.
+    #[serde(default)]
+    pub attempt_daemon: Option<AttemptDaemon>,
+    /// Boot's proof that this exact open in-process attempt's runtime died with an earlier daemon instance.
+    #[serde(default)]
+    pub boot_absence: Option<ActiveAttempt>,
+    /// The Owner resumed this agent after Stop, and its re-pin was not admitted; its Sends wait for a pin.
+    #[serde(default)]
+    pub awaiting_repin: bool,
+}
+
+/// The daemon instance that reserved one attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptDaemon {
+    pub intent_key: String,
+    pub turn_id: String,
+    pub turn_generation: u64,
+    pub instance: String,
+    /// The delivering adapter's runtime class was InProcess at reservation.
+    #[serde(default)]
+    pub in_process: bool,
+}
+
+impl AttemptDaemon {
+    pub fn names(&self, attempt: &ActiveAttempt) -> bool {
+        self.intent_key == attempt.intent_key
+            && self.turn_id == attempt.turn_id
+            && self.turn_generation == attempt.turn_generation
+    }
+}
+
+/// The Owner's request to recover one held session instance; it never authorizes another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerRecovery {
+    pub hold_id: u64,
+    /// Epoch of the recovery pass that claimed this request (0: unclaimed); only that pass may tear down the runtime.
+    #[serde(default)]
+    pub claim: u64,
 }
 
 /// Session identity an attempt was delivered to.
@@ -378,6 +428,13 @@ impl Default for AgentMeta {
             active_attempt: None,
             hold: None,
             pin_high_water: 0,
+            hold_seq: 0,
+            agent_hold_id: 0,
+            session_holds: BTreeMap::new(),
+            owner_recovery: Vec::new(),
+            attempt_daemon: None,
+            boot_absence: None,
+            awaiting_repin: false,
         }
     }
 }

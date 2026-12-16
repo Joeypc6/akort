@@ -6,10 +6,10 @@ use std::sync::Arc;
 use akort_proto::v1;
 use parking_lot::Mutex;
 
-use super::hibernation::{Exit, HibernationError, Hibernator, WakeOutcome};
+use super::hibernation::{Exit, HeldPass, HibernationError, Hibernator, WakeOutcome};
 use super::pool::{
-    AdapterRegistry, CancelOutcome, PoolError, RuntimeAdapter, RuntimeClass, SessionKey,
-    SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
+    AdapterRegistry, CancelOutcome, PoolError, ReattachRefused, RuntimeAdapter, RuntimeClass,
+    SessionKey, SessionLaunch, TurnAttempt, TurnReconcile, TurnRequest,
 };
 use super::restart::{Restarter, release_attempt_in_tx};
 use super::session_store::OutboxClaim;
@@ -25,7 +25,7 @@ use crate::mcp::preamble::{
 };
 use crate::mission::{
     AgentDispatch, AgentDispatchAction, AgentRunner, CancelPhase, CancelResolution, DispatchAck,
-    DispatchError, OutboxRetry, ReconcileOutcome, SafeRestartBegin, SteerFence,
+    DispatchError, HeldRecovery, OutboxRetry, ReconcileOutcome, SafeRestartBegin, SteerFence,
     begin_safe_restart_in_tx, cancel_phase, resolve_cancel_in_tx, stamp_cancel_in_tx,
     steer_fence_in_tx,
 };
@@ -64,12 +64,19 @@ enum ProviderCancel {
     /// A per-session interrupt was written; only its terminal or a proven exit ends the turn.
     Sent,
     Unproven(String),
+    /// Boot proved this exact in-process attempt's runtime died with its daemon; the cancel commit consumes that proof.
+    BootAbsent(ActiveAttempt),
 }
 
 /// What the durable session row proves about the runtime an attempt was delivered to.
 enum Binding {
+    /// Boot's affirmative absence proof for this exact in-process attempt.
+    BootAbsent,
     /// The exact session (generation and bind token) is live: warm, or a held row reattached and verified.
     Live(SessionLaunch),
+    /// A held row reattached and verified whose terminal tracking could not resume: it reaches the provider for an
+    /// affirmative cancel answer, never for a wait on the terminal or a steer.
+    Untracked(SessionLaunch),
     /// Superseded by a newer generation, hibernated or closed, or its exact process (pid and start identity) exited.
     Exited,
     Unknown,
@@ -77,6 +84,7 @@ enum Binding {
 
 /// What a session row alone says about the exact session an attempt was delivered to.
 enum Recorded {
+    BootAbsent,
     Warm(SessionLaunch),
     Unsettled(Box<SessionHandle>, Option<v1::OwnedProcess>),
     Exited,
@@ -326,6 +334,28 @@ impl PoolRunner {
         .await;
         if let Err(error) = released {
             tracing::warn!(%error, "reserved attempt not released; the next settle or boot clears it");
+        }
+    }
+
+    /// A dispatch proven undelivered: its reservation released and its exact claim back to `pending` in one tx, so the
+    /// proof never lives only in this runner's memory; only a failed write leaves it to `reconcile`.
+    async fn requeue_undelivered(&self, intent: &AgentDispatch) {
+        let (agent_id, intent_key, generation) = (
+            intent.agent_id.clone(),
+            intent.intent_key.clone(),
+            intent.claim_generation,
+        );
+        let requeued = store::write(&self.daemon, move |tx| {
+            release_attempt_in_tx(tx, &agent_id, &intent_key);
+            crate::mission::requeue_claim(tx, &intent_key, generation)
+                .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))
+        })
+        .await;
+        if let Err(error) = requeued {
+            tracing::warn!(%error, "undelivered claim not requeued; reconcile proves it");
+            self.attempts
+                .lock()
+                .insert(intent.intent_key.clone(), Attempted::Undelivered);
         }
     }
 
@@ -641,7 +671,11 @@ impl PoolRunner {
             attempt.session_gen,
             attempt.session_bind_token.clone(),
         );
+        let (open, instance) = (attempt.clone(), self.launcher.instance().to_owned());
         let recorded = store::write(&self.daemon, move |tx| {
+            if store::boot_absent_attempt(tx, &target.agent_id, &instance).as_ref() == Some(&open) {
+                return Ok(Recorded::BootAbsent);
+            }
             let Some(handle) = store::load(tx.sql, &target)? else {
                 return Ok(Recorded::Unknown);
             };
@@ -665,19 +699,31 @@ impl PoolRunner {
         .await
         .map_err(|error| DispatchError::Transient(format!("session lookup failed: {error}")))?;
         Ok(match recorded {
+            Recorded::BootAbsent => Binding::BootAbsent,
             Recorded::Warm(launch) => Binding::Live(launch),
             Recorded::Exited => Binding::Exited,
             Recorded::Unknown => Binding::Unknown,
             Recorded::Unsettled(handle, process) => {
-                if handle.state == HandleState::RecoveryHold
-                    && let Ok(reattached) = self.launcher.reattach_verified(&handle, adapter).await
-                {
-                    return Ok(Binding::Live(reattached.launch));
+                if handle.state == HandleState::RecoveryHold {
+                    match self.launcher.reattach_verified(&handle, adapter).await {
+                        Ok(reattached) => {
+                            return Ok(self
+                                .tracked_binding(key, attempt, adapter, reattached.launch)
+                                .await);
+                        }
+                        // The host durably recorded this exact binding's unbind: the attempt's runtime is gone.
+                        Err(ReattachRefused::Absent)
+                            if adapter.runtime_class() == RuntimeClass::Multiplexed =>
+                        {
+                            return Ok(Binding::Exited);
+                        }
+                        Err(_) => {}
+                    }
                 }
                 // Exact pid and start identity only; a runtime without a recorded process proves nothing here.
                 match process
                     .as_ref()
-                    .map(|process| self.launcher.exit_now(adapter, Some(process)))
+                    .map(|process| self.launcher.exit_now(Some(process)))
                 {
                     Some(Exit::Confirmed)
                         if adapter.runtime_class() != RuntimeClass::Multiplexed =>
@@ -688,6 +734,38 @@ impl PoolRunner {
                 }
             }
         })
+    }
+
+    /// A reattached held session is live for `attempt` only once its terminal can settle: a ledger that lost the
+    /// attempt (a restarted daemon) resumes tracking on the reattached launch first, else the binding is untracked.
+    async fn tracked_binding(
+        &self,
+        key: &SessionKey,
+        attempt: &ActiveAttempt,
+        adapter: &dyn RuntimeAdapter,
+        launch: SessionLaunch,
+    ) -> Binding {
+        if self.ledger.ticket(&attempt.intent_key).is_some() {
+            return Binding::Live(launch);
+        }
+        let turn = turn_of(attempt);
+        self.ledger
+            .expect(&key.agent_id, &turn, attempt.pin_generation);
+        self.ledger.started(&turn.intent_key).await;
+        let provider_turn_id = match &attempt.phase {
+            AttemptPhase::Accepted { provider_turn_id } => provider_turn_id.as_deref(),
+            AttemptPhase::Reserved => None,
+        };
+        match adapter
+            .resume_tracking(&launch, &turn, provider_turn_id)
+            .await
+        {
+            Ok(()) => Binding::Live(launch),
+            Err(_) => {
+                self.ledger.forget(&turn.intent_key);
+                Binding::Untracked(launch)
+            }
+        }
     }
 
     /// Ends `attempt`'s turn on the provider, resolved from the record and never the pin (D2a Stop table). An
@@ -702,9 +780,11 @@ impl PoolRunner {
         let Some(adapter) = self.adapter(&key) else {
             return Ok(ProviderCancel::Unproven("no runtime adapter".into()));
         };
-        let launch = match self.binding_of(&key, &attempt, adapter.as_ref()).await? {
-            Binding::Live(launch) => launch,
+        let (launch, tracked) = match self.binding_of(&key, &attempt, adapter.as_ref()).await? {
+            Binding::Live(launch) => (launch, true),
+            Binding::Untracked(launch) => (launch, false),
             Binding::Exited => return Ok(ProviderCancel::Ended(CancelResolution::ProvenExit)),
+            Binding::BootAbsent => return Ok(ProviderCancel::BootAbsent(attempt)),
             Binding::Unknown => {
                 return Ok(ProviderCancel::Unproven(
                     "session binding unverified".into(),
@@ -712,7 +792,12 @@ impl PoolRunner {
             }
         };
         if sent {
-            return Ok(ProviderCancel::Sent);
+            return Ok(match tracked {
+                true => ProviderCancel::Sent,
+                false => {
+                    ProviderCancel::Unproven("terminal tracking lost with the reattach".into())
+                }
+            });
         }
         let turn = turn_of(&attempt);
         if attempt.phase == AttemptPhase::Reserved {
@@ -743,7 +828,7 @@ impl PoolRunner {
                 }
             },
             // A legacy cancel proves nothing on a shared host, which acks attempts it never had.
-            None if adapter.runtime_class() == RuntimeClass::PerSessionSubprocess => {
+            None if tracked && adapter.runtime_class() == RuntimeClass::PerSessionSubprocess => {
                 match adapter.cancel_turn(&launch, &turn).await {
                     Ok(()) => ProviderCancel::Sent,
                     Err(error) => ProviderCancel::Unproven(error.to_string()),
@@ -816,9 +901,35 @@ impl PoolRunner {
                     .commit_cancel(agent_id, attempt_intent_key, resolution)
                     .await?;
                 if resolution == CancelResolution::ProvenExit {
-                    self.recover_exited(&session).await;
+                    self.recover_exited(&session, HeldPass::ExitProven).await;
                 }
                 Ok(resolved)
+            }
+            ProviderCancel::BootAbsent(attempt) => {
+                let (agent, key, instance) = (
+                    agent_id.to_owned(),
+                    attempt_intent_key.to_owned(),
+                    self.launcher.instance().to_owned(),
+                );
+                let consumed = store::write(&self.daemon, move |tx| {
+                    if !store::take_boot_absence(tx, &agent, &attempt, &instance) {
+                        return Ok(false);
+                    }
+                    resolve_cancel_in_tx(tx, &agent, &key, CancelResolution::ProvenExit)
+                        .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))?;
+                    Ok(true)
+                })
+                .await
+                .map_err(|error| {
+                    DispatchError::Transient(format!("cancel not resolved: {error}"))
+                })?;
+                if !consumed {
+                    return Err(DispatchError::Transient(
+                        "boot absence proof moved before the cancel committed".into(),
+                    ));
+                }
+                self.recover_exited(&session, HeldPass::ExitProven).await;
+                Ok(CancelPhase::Resolved(CancelResolution::ProvenExit))
             }
             ProviderCancel::Sent => {
                 let next = match phase {
@@ -875,7 +986,7 @@ impl PoolRunner {
 
     /// After a proven exit the held session goes through the hibernator's own recovery transition, which checks
     /// any `retire:` marker, effects and the fence itself; the cancel never releases a hold.
-    async fn recover_exited(&self, key: &SessionKey) {
+    async fn recover_exited(&self, key: &SessionKey, pass: HeldPass) {
         let target = key.clone();
         let held = store::write(&self.daemon, move |tx| {
             Ok(store::load(tx.sql, &target)?
@@ -888,7 +999,7 @@ impl PoolRunner {
         .await;
         match held {
             Ok(Some((handle, process))) => {
-                if let Err(error) = self.launcher.reconcile_held(handle, process).await {
+                if let Err(error) = self.launcher.reconcile_held(handle, process, pass).await {
                     tracing::warn!(?key, %error, "exited session left held for recovery");
                 }
             }
@@ -1113,11 +1224,7 @@ impl PoolRunner {
             }
             (DispatchError::Transient(_), None) => {
                 self.ledger.forget(&intent.intent_key);
-                self.release_reserved(&intent.agent_id, &intent.intent_key)
-                    .await;
-                self.attempts
-                    .lock()
-                    .insert(intent.intent_key.clone(), Attempted::Undelivered);
+                self.requeue_undelivered(intent).await;
             }
             _ => {
                 self.ledger.forget(&intent.intent_key);
@@ -1233,9 +1340,7 @@ impl AgentRunner for PoolRunner {
             let outcome = match attempted {
                 Some(Attempted::Undelivered) => Ok(ReconcileOutcome::NotExecuted),
                 Some(Attempted::Delivered(delivery)) => self.reconcile_delivered(*delivery).await,
-                None => Ok(ReconcileOutcome::Uncertain(
-                    "no runtime record of this intent".into(),
-                )),
+                None => self.unrecorded(&intent_key).await,
             };
             if matches!(
                 outcome,
@@ -1249,6 +1354,66 @@ impl AgentRunner for PoolRunner {
 
     fn dispatched<'a>(&'a self, intent_key: &'a str) -> Io<'a, ()> {
         Box::pin(self.ledger.started(intent_key))
+    }
+
+    fn quarantined(&self, agent_id: &str) -> bool {
+        self.ledger.quarantined(agent_id)
+    }
+
+    fn recover_held<'a>(&'a self, agent_id: &'a str) -> Io<'a, HeldRecovery> {
+        Box::pin(async move {
+            let requested = match self.owner_requested(agent_id).await {
+                Ok(requested) => requested,
+                Err(reason) => return HeldRecovery::StillHeld { reason },
+            };
+            let remaining = requested.len();
+            // Each hold instance's request, its row, Stop and Pause are re-read in the tx that releases it.
+            for (key, hold_id) in &requested {
+                let pass = HeldPass::OwnerRequested { hold_id: *hold_id };
+                self.recover_exited(key, pass).await;
+            }
+            let agent = agent_id.to_owned();
+            match store::write(&self.daemon, move |tx| {
+                store::agent_has_session_recovery_hold(tx, &agent)
+            })
+            .await
+            {
+                Ok(false) => HeldRecovery::Released,
+                _ => HeldRecovery::StillHeld {
+                    reason: format!(
+                        "runtime or effects unproven: {remaining} requested session(s), some still held"
+                    ),
+                },
+            }
+        })
+    }
+}
+
+impl PoolRunner {
+    /// An intent this runner holds no record of: a Send whose claim never reserved a delivery provably never ran.
+    async fn unrecorded(&self, intent_key: &str) -> Result<ReconcileOutcome, DispatchError> {
+        let key = intent_key.to_owned();
+        let never_reserved = store::write(&self.daemon, move |tx| {
+            crate::mission::send_never_reserved(tx, &key)
+                .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))
+        })
+        .await
+        .map_err(|error| DispatchError::Transient(format!("claim lookup failed: {error}")))?;
+        Ok(match never_reserved {
+            true => ReconcileOutcome::NotExecuted,
+            false => ReconcileOutcome::Uncertain("no runtime record of this intent".into()),
+        })
+    }
+
+    /// The agent's held session instances the Owner asked to recover, sampled in one tx with the Stop and Pause fences.
+    async fn owner_requested(&self, agent_id: &str) -> Result<Vec<(SessionKey, u64)>, String> {
+        let agent = agent_id.to_owned();
+        store::write(&self.daemon, move |tx| {
+            crate::mission::owner_recovery_sessions(tx, &agent)
+                .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))
+        })
+        .await
+        .map_err(|error| format!("owner request not readable: {error}"))
     }
 }
 
@@ -1653,7 +1818,7 @@ mod tests {
                     tx.sql
                         .execute(
                             "INSERT OR IGNORE INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor, target_kind, target_id)
-                             VALUES ('intent-1', ?1, x'7B7D', 'claimed', 1, 0, 'agents', 'a1')",
+                             VALUES ('intent-1', ?1, CAST('{\"pre_reservation_claim\":1}' AS BLOB), 'claimed', 1, 0, 'agents', 'a1')",
                             [crate::mission::OUTBOX_KIND_SEND],
                         )
                         .unwrap();
@@ -1818,7 +1983,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_proves_non_execution_after_a_failed_launch() {
+    async fn a_failed_launch_requeues_the_claim_durably() {
         let dir = TempDir::new("runner-reconcile-cwd");
         let rig = rig("runner-reconcile", FixedSpec(Ok(dir.0.clone()))).await;
         rig.adapter
@@ -1831,15 +1996,16 @@ mod tests {
             "{failed:?}"
         );
         assert_eq!(
-            rig.runner.reconcile("intent-1").await,
-            Ok(ReconcileOutcome::NotExecuted)
+            outbox_row(&rig.daemon, "intent-1").await.0,
+            "pending",
+            "proven undelivered, so requeued durably rather than remembered in memory"
         );
         assert!(
             matches!(
                 rig.runner.reconcile("intent-1").await,
                 Ok(ReconcileOutcome::Uncertain(_))
             ),
-            "an answer is given once"
+            "no in-memory record is left to answer from"
         );
     }
 
@@ -2049,9 +2215,9 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(
-            rig.runner.reconcile("intent-1").await,
-            Ok(ReconcileOutcome::NotExecuted),
-            "the gate gets the claim back"
+            outbox_row(&rig.daemon, "intent-1").await.0,
+            "pending",
+            "the refusing reservation tx gives the gate the claim back"
         );
         assert!(rig.adapter.turns().is_empty());
     }
@@ -2283,9 +2449,9 @@ mod tests {
         assert!(
             matches!(
                 rig.runner.reconcile("intent-1").await,
-                Ok(ReconcileOutcome::Uncertain(_))
+                Ok(ReconcileOutcome::NotExecuted)
             ),
-            "only Transient outcomes are remembered for reconcile"
+            "the claim never reserved a delivery, so it provably never ran"
         );
         assert!(rig.adapter.turns().is_empty());
     }
