@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
-use akort_client::{BackendMode, ClientError, ConnectionState, StoreSnapshot, v1};
+use akort_client::{BackendMode, ClientError, ConnectionState, PairingFailure, StoreSnapshot, v1};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_ROWS: usize = 200;
 
+/// Unpaired backends only: paired hosts connect through `MobileHosts::connect_host`, which keeps their
+/// keys, pins and bearer on the Rust side of the FFI.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum MobileBackendMode {
     Shadow,
@@ -16,6 +18,28 @@ impl From<MobileBackendMode> for BackendMode {
         match mode {
             MobileBackendMode::Shadow => Self::Shadow,
             MobileBackendMode::Grpc { endpoint } => Self::Grpc { endpoint },
+        }
+    }
+}
+
+/// Why pairing failed; the host answers uniformly, so a burned and an unknown offer are both `NotFound`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum MobilePairingFailure {
+    WrongCode,
+    Expired,
+    LockedOut,
+    NotFound,
+    Invalid,
+}
+
+impl From<PairingFailure> for MobilePairingFailure {
+    fn from(failure: PairingFailure) -> Self {
+        match failure {
+            PairingFailure::WrongCode => Self::WrongCode,
+            PairingFailure::Expired => Self::Expired,
+            PairingFailure::LockedOut => Self::LockedOut,
+            PairingFailure::NotFound => Self::NotFound,
+            PairingFailure::Invalid => Self::Invalid,
         }
     }
 }
@@ -42,6 +66,11 @@ pub enum MobileError {
     Rejected { code: String, message: String },
     #[error("internal error: {message}")]
     Internal { message: String },
+    /// The host presented a TLS key no signed rotation covers; the host needs re-confirming.
+    #[error("pin mismatch: {message}")]
+    PinMismatch { message: String },
+    #[error("pairing failed: {failure:?}")]
+    Pairing { failure: MobilePairingFailure },
 }
 
 impl From<ClientError> for MobileError {
@@ -57,6 +86,12 @@ impl From<ClientError> for MobileError {
             ClientError::Conflict(message) => Self::Conflict { message },
             ClientError::DeviceStorage(message) => Self::Storage { message },
             ClientError::Closed => Self::Closed,
+            ClientError::SpkiPinMismatch => Self::PinMismatch {
+                message: ClientError::SpkiPinMismatch.to_string(),
+            },
+            ClientError::Pairing(failure) => Self::Pairing {
+                failure: failure.into(),
+            },
         }
     }
 }

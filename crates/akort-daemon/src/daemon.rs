@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use crate::authz::{self, ActorKind, CommandAction, ReadScope};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{DaemonError, unsupported};
+use crate::mesh;
 use crate::paging::ReadCut;
 use crate::state::DaemonState;
 use crate::storage::{self, CommandEnvelope, Decision, OpenOptions, Store, Tx};
@@ -45,6 +46,10 @@ pub struct DaemonConfig {
     pub maintenance_interval: std::time::Duration,
     /// The OS process this daemon runs in; tests name another to model a daemon in a separate process.
     pub process: Option<DaemonInstance>,
+    pub mesh_clock: Arc<dyn mesh::BootClock>,
+    pub credentials: mesh::credentials::CredentialConfig,
+    /// Pattern A work dirs (quarantine, WIP, mirrors); must sit outside `state_dir`.
+    pub mesh_work_root: Option<PathBuf>,
 }
 
 /// One daemon process, verifiable later: its pid and procfs start identity (boot id + start ticks).
@@ -113,6 +118,9 @@ impl DaemonConfig {
             verify: plan_engine::verify::VerifyConfig::default(),
             maintenance_interval: maintenance::DEFAULT_MAINTENANCE_INTERVAL,
             process: None,
+            mesh_clock: Arc::new(mesh::clock::SystemBootClock),
+            credentials: Default::default(),
+            mesh_work_root: None,
         }
     }
 
@@ -166,6 +174,21 @@ impl DaemonConfig {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_mesh_clock(mut self, clock: Arc<dyn mesh::BootClock>) -> Self {
+        self.mesh_clock = clock;
+        self
+    }
+
+    pub fn with_credentials(mut self, credentials: mesh::credentials::CredentialConfig) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    pub fn with_mesh_work_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.mesh_work_root = Some(root.into());
         self
     }
 
@@ -482,7 +505,7 @@ commands! {
         selection_ref: r.selection_ref.clone(),
     };
     GrantFilesRequest => plan_engine::grant_files, auth |_r, _id| CommandAction::GrantFiles;
-    ReleaseFilesRequest => plan_engine::release_files, auth |r, _id| CommandAction::ReleaseFiles {
+    ReleaseFilesRequest => mesh::interlock::guarded_release_files, auth |r, _id| CommandAction::ReleaseFiles {
         grant_id: r.grant_ref.as_ref().map(|g| g.id.clone()),
     };
     PublishContractRequest => plan_engine::contracts::publish_contract, auth |r, _id| CommandAction::PublishContract {
@@ -550,7 +573,8 @@ commands! {
     RevokeDeviceRequest => remote::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
-    DispatchBranchRequest => not_served;
+    DispatchBranchRequest => mesh::service::dispatch_branch;
+    RunRemoteCommandRequest => mesh::remote_command::reserve_exec;
     HandoffMissionRequest => remote::handoff_mission;
     PrepareTransferRequest => remote::prepare_transfer;
     DeliverPeerMessageRequest => remote::deliver_peer_message;
@@ -612,6 +636,23 @@ pub struct AkortDaemon {
     idle_hibernate_secs: u64,
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
+    mesh: mesh::MeshRuntime,
+    mesh_work_root: Option<PathBuf>,
+}
+
+/// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
+fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
+    std::fs::create_dir_all(root)?;
+    let root = std::fs::canonicalize(root)?;
+    let state = std::fs::canonicalize(state_dir)?;
+    if root.starts_with(&state) || state.starts_with(&root) {
+        return Err(DaemonError::Containment(format!(
+            "mesh work root {} overlaps the state dir {}",
+            root.display(),
+            state.display()
+        )));
+    }
+    Ok(root)
 }
 
 pub fn credential_digest(device_id: &str, credential: &str) -> String {
@@ -754,6 +795,8 @@ impl AkortDaemon {
         let allow_uncontained = config.allow_uncontained_local_workers;
         let outbox_notify = Arc::new(Notify::new());
         let (shutdown_tx, _) = watch::channel(false);
+        let mesh = mesh::MeshRuntime::new(config.mesh_clock.clone());
+        let mesh_boot = mesh.clone();
         let state_lock = if !state_dir.as_os_str().is_empty() {
             std::fs::create_dir_all(&state_dir)?;
             #[cfg(unix)]
@@ -773,12 +816,21 @@ impl AkortDaemon {
         let instance = process
             .as_ref()
             .map_or_else(|| uuid::Uuid::now_v7().to_string(), DaemonInstance::encode);
+        let mesh_work_root = config
+            .mesh_work_root
+            .as_deref()
+            .map(|root| check_mesh_work_root(&state_dir, root))
+            .transpose()?;
+        let (boot_state_dir, boot_work_root) = (state_dir.clone(), mesh_work_root.clone());
+        mesh::host_keys::load_or_create_and_install(&state_dir, &mesh)?;
+        mesh::credentials::install_at_boot(&state_dir, &mesh, &config.credentials)?;
         let store = Store::open(
             OpenOptions {
                 state_dir: &state_dir,
                 environment_id: config.environment_id.as_deref(),
                 clock: config.clock.clone(),
                 outbox_notify: outbox_notify.clone(),
+                mesh: mesh.clone(),
             },
             move |writer| {
                 writer
@@ -787,6 +839,11 @@ impl AkortDaemon {
                         storage::scrub_legacy_pairing_credentials(tx)?;
                         plan_engine::backfill_outbox_targets(tx)?;
                         remote::backfill_reservations(tx)?;
+                        let report = mesh::boot_reconcile(tx, &mesh_boot)?;
+                        mesh::host_keys::converge_rotation(tx, &mesh_boot)?;
+                        mesh::credentials::settle_interrupted_refreshes(tx)?;
+                        mesh::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())?;
+                        tracing::info!(device_grants = report.device_grants, reserved_promotions = ?report.reserved_promotions, "mesh boot reconcile");
                         if allow_uncontained {
                             storage::set_meta(
                                 tx.sql,
@@ -840,6 +897,8 @@ impl AkortDaemon {
             idle_hibernate_secs: config.idle_hibernate_secs,
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
+            mesh,
+            mesh_work_root,
         }))
     }
 
@@ -853,12 +912,25 @@ impl AkortDaemon {
         &self.predecessors
     }
 
+    pub fn mesh(&self) -> &mesh::MeshRuntime {
+        &self.mesh
+    }
+
     pub fn owner_session_token(&self) -> &str {
         self.owner_session_token.as_str()
     }
 
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// Pattern A work dirs; dispatch refuses with `Containment` when akortd has no `--mesh-work-root`.
+    pub fn mesh_work_root(&self) -> Result<&Path, DaemonError> {
+        self.mesh_work_root.as_deref().ok_or_else(|| {
+            DaemonError::Containment(
+                "mesh lanes need a work root: start akortd with --mesh-work-root".into(),
+            )
+        })
     }
 
     pub fn trusted_local_device(&self) -> Option<&str> {
@@ -1240,6 +1312,17 @@ impl AkortDaemon {
         actor: &Actor,
         request: C,
     ) -> Result<v1::Receipt, Status> {
+        let local = mesh::ConnCtx::from_peer_transport(PeerTransport::InProcess);
+        self.submit_from(actor, &local, request).await
+    }
+
+    /// `ctx` carries the verified connection identity (S1) that peer admission re-checks in the writer.
+    pub async fn submit_from<C: Command>(
+        &self,
+        actor: &Actor,
+        ctx: &mesh::ConnCtx,
+        request: C,
+    ) -> Result<v1::Receipt, Status> {
         if actor.device.is_empty() {
             return Err(Status::unauthenticated(
                 "authenticated device_id is required",
@@ -1257,6 +1340,8 @@ impl AkortDaemon {
             ));
         }
         let action = request.auth_action(&identity);
+        let peer_command = mesh::policy::PeerCommand::extract(actor, ctx, &request);
+        let fresh_peer_command = peer_command.clone();
         let actor_for_guard = actor.clone();
         let target_for_guard = identity.target.clone();
         let envelope = CommandEnvelope {
@@ -1269,6 +1354,11 @@ impl AkortDaemon {
             redacted_request: request.ledger_bytes(),
         };
         let guard: storage::PreReplayGuard = Box::new(move |sql, state| {
+            if mesh::policy::pre_replay(sql, &actor_for_guard, peer_command.as_ref())?
+                == mesh::policy::PreReplay::Settled
+            {
+                return Ok(());
+            }
             authz::verify_actor_active_in_tx(sql, state, &actor_for_guard)?;
             authz::authorize_command_with_sql(
                 Some(sql),
@@ -1292,7 +1382,10 @@ impl AkortDaemon {
                 writer.command_checked(
                     &envelope,
                     Some(guard),
-                    || request.validate(),
+                    |sql, state| {
+                        request.validate()?;
+                        mesh::policy::fresh_peer(sql, state, fresh_peer_command.as_ref())
+                    },
                     |tx| C::decide(tx, &request),
                 )
             })
@@ -1417,6 +1510,9 @@ impl AkortDaemon {
     pub fn shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         self.outbox_notify.notify_waiters();
+        if let Some(credentials) = self.mesh.credentials() {
+            credentials.drain();
+        }
         self.store.shutdown();
         self.state_lock.lock().take();
     }

@@ -16,6 +16,7 @@ service PeerMeshService {
   rpc RevokeTokenLease(RevokeTokenLeaseRequest) returns (Receipt);
   rpc SetCredentialShare(SetCredentialShareRequest) returns (Receipt);
   rpc TransferCredentialOwner(TransferCredentialOwnerRequest) returns (Receipt);
+  rpc ActivateCredentialOwner(ActivateCredentialOwnerRequest) returns (Receipt);
   rpc ListCredentialGrants(ListCredentialGrantsRequest) returns (ListCredentialGrantsResponse);
   rpc ForwardSignedCommand(ForwardedCommandEnvelope) returns (Receipt);
   rpc ForwardSignedRead(ForwardSignedReadRequest) returns (ForwardSignedReadResponse);
@@ -23,6 +24,9 @@ service PeerMeshService {
   rpc StreamGitBundle(stream BundleChunk) returns (BundleReceipt);
   rpc ReturnLaneBundle(stream BundleChunk) returns (BundleReceipt);
   rpc StreamRemoteCommandLogs(RemoteCommandLogRequest) returns (stream LogChunk);
+
+  rpc StartRemoteLane(StartRemoteLaneRequest) returns (Receipt);
+  rpc RenewDispatchLease(RenewDispatchLeaseRequest) returns (Receipt);
 }
 
 enum CredentialGrantKind {
@@ -47,6 +51,8 @@ message DeviceReadProof {
   google.protobuf.Timestamp issued_at = 8;
   google.protobuf.Timestamp expires_at = 9;
   bytes device_ed25519_sig = 10;
+  string method = 11;
+  bytes request_sha256 = 12;
 }
 
 message CacheReadGrant {
@@ -57,18 +63,6 @@ message CacheReadGrant {
   uint64 owner_epoch = 5;
   bytes grant_envelope_blob = 6;
   bytes grant_signature = 7;
-}
-
-message PairingOffer {
-  string offer_id = 1;
-  string origin_env_id = 2;
-  bytes origin_ed25519_pub = 3;
-  bytes origin_x25519_pub = 4;
-  string tls_spki_sha256 = 5;
-  string audience = 6;
-  repeated string allowed_scopes = 7;
-  google.protobuf.Timestamp expires_at = 8;
-  bytes spake2_salt = 9;
 }
 
 message ForwardedCommandEnvelope {
@@ -82,12 +76,16 @@ message ForwardedCommandEnvelope {
   bytes canonical_command_sha256 = 8;
   bytes device_ed25519_sig = 9;
   bytes command_payload = 10;
+  string method = 11;
+  uint64 dispatch_fence = 12;
+  google.protobuf.Timestamp expires_at = 13;
 }
 
 message ForwardSignedReadRequest {
   DeviceReadProof read_proof = 1;
   string service_method = 2;
   bytes request_payload = 3;
+  DeviceReadProof gateway_read_proof = 4;
 }
 
 message ForwardSignedReadResponse {
@@ -293,6 +291,7 @@ message TransferCredentialOwnerRequest {
   string account_key = 2;
   string new_owner_env_id = 3;
   uint64 expected_owner_epoch = 4;
+  // Encoded PurgeProof; signature-covered bytes, so kept opaque.
   bytes old_owner_purge_proof = 5;
 }
 
@@ -306,4 +305,77 @@ message ListCredentialGrantsResponse {
   repeated CredentialGrant rows = 1;
   PageInfo page = 2;
   Cursor at = 3;
+}
+
+message StartRemoteLaneRequest {
+  CommandMeta meta = 1;
+  string dispatch_id = 2;
+  string lane_id = 3;
+  string repo_id = 4;
+  string attempt_id = 5;
+  string staging_ref = 6;
+  string tip_sha = 7;
+  uint64 owner_epoch = 8;
+  uint64 dispatch_fence = 9;
+  string trust_profile = 10;
+  google.protobuf.Timestamp lease_expires_at = 11;
+}
+
+message RenewDispatchLeaseRequest {
+  CommandMeta meta = 1;
+  string dispatch_id = 2;
+  uint64 dispatch_fence = 3;
+  google.protobuf.Timestamp lease_expires_at = 4;
+}
+
+// Carried as the signed bytes of PeerEnvelope.payload.
+message PeerPayload {
+  oneof kind {
+    CancelAck cancel_ack = 1;
+    DispatchHeartbeat dispatch_heartbeat = 2;
+    CredentialOwnerChanged owner_changed = 3;
+  }
+}
+
+message CancelAck {
+  string dispatch_id = 1;
+  uint64 dispatch_fence = 2;
+  bool exit_proven = 3;
+  optional int32 exit_code = 4;
+  google.protobuf.Timestamp acked_at = 5;
+  uint64 owner_epoch = 6;
+}
+
+message DispatchHeartbeat {
+  string dispatch_id = 1;
+  uint64 dispatch_fence = 2;
+  string state = 3;
+  google.protobuf.Timestamp lease_expires_at = 4;
+  google.protobuf.Timestamp sent_at = 5;
+  uint64 owner_epoch = 6;
+}
+
+message PurgeProof {
+  uint32 version = 1;
+  string transfer_id = 2;
+  string account = 3;
+  string old_owner_env = 4;
+  string successor_env = 5;
+  uint64 old_epoch = 6;
+  uint64 new_epoch = 7;
+  uint64 purged_at_ms = 8;
+  bytes tombstone_digest = 9;
+  bytes signature = 10;
+}
+
+message ActivateCredentialOwnerRequest {
+  CommandMeta meta = 1;
+  PurgeProof proof = 2;
+}
+
+message CredentialOwnerChanged {
+  string account = 1;
+  uint64 new_epoch = 2;
+  string new_owner_env = 3;
+  PurgeProof proof = 4;
 }

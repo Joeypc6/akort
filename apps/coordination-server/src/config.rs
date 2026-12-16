@@ -3,7 +3,7 @@ use std::fmt;
 use crate::wire::PrivacyMode;
 
 pub const DEFAULT_BIND: &str = "0.0.0.0:8080";
-pub const DEFAULT_RENDEZVOUS_MAX: usize = 10_000;
+pub const DEFAULT_RENDEZVOUS_MAX: usize = 4_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushSinkKind {
@@ -127,6 +127,13 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         Config::from_lookup(|k| map.get(k).cloned())
+    }
+
+    /// The README's worst-case memory budget fits the 512Mi limit only at this default.
+    #[test]
+    fn default_rendezvous_max_fits_the_memory_budget() {
+        assert_eq!(DEFAULT_RENDEZVOUS_MAX, 4_000);
+        assert_eq!(parse(&[]).expect("defaults").rendezvous_max, 4_000);
     }
 
     #[test]

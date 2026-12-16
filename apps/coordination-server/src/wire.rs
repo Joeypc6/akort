@@ -1,5 +1,7 @@
 //! Wire types for the frozen coordination contract. Requests deny unknown fields.
 
+use actix_web::error::QueryPayloadError;
+use actix_web::web;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::crypto;
@@ -120,6 +122,9 @@ pub enum SignalKind {
     IceCandidate,
     DirectUpgraded,
     DirectLost,
+    /// The sender ended this session; the 1-byte ciphertext is its reason code. Forwarded like
+    /// any signal; a relay without this kind rejects the frame as `invalid_body` (one strike).
+    SessionClose,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -441,6 +446,55 @@ pub struct RevocationListResponse {
     pub revocations: Vec<RevocationEnvelope>,
 }
 
+/// v2 namespace: `hex(SHA-256(env_pub))`, the same shape as a `node_id`.
+pub fn is_valid_namespace(value: &str) -> bool {
+    is_valid_node_id(value)
+}
+
+/// `POST /v2/ns/{ns}/signers`, signed by `env_pub` over the enroll-v2 string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignerEnrollment {
+    pub env_pub_b64: String,
+    pub operator_pub_b64: String,
+    pub issued_at_ms: u64,
+    pub nonce_b64: String,
+    pub sig_b64: String,
+}
+
+impl SignerEnrollment {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        decode_bounded(&self.nonce_b64, MAX_REVOCATION_NONCE_BYTES, "invalid_nonce").map(drop)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignerEnrolled {
+    pub enrolled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NsRevocationListQuery {
+    #[serde(default)]
+    pub since_ms: Option<u64>,
+}
+
+impl NsRevocationListQuery {
+    /// Parses a raw query string with the same errors as the `Query` extractor. Handlers call this
+    /// themselves, after the per-IP bucket, because an extractor failure would skip the bucket.
+    pub fn parse(query: &str) -> Result<Self, ApiError> {
+        web::Query::<Self>::from_query(query)
+            .map(web::Query::into_inner)
+            .map_err(|err| match err {
+                QueryPayloadError::Deserialize(e) => {
+                    ApiError::from_deserialize(&e, "invalid_query")
+                }
+                _ => ApiError::Validation("invalid_query"),
+            })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminCounters {
     pub rendezvous_created: u64,
@@ -511,6 +565,31 @@ mod tests {
     const NODE_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     #[test]
+    fn ns_list_query_parses_like_the_extractor() {
+        assert_eq!(
+            NsRevocationListQuery::parse("").unwrap(),
+            NsRevocationListQuery { since_ms: None }
+        );
+        assert_eq!(
+            NsRevocationListQuery::parse("since_ms=7").unwrap().since_ms,
+            Some(7)
+        );
+        for bad in ["since_ms=abc", "since_ms=-1", "since_ms=1&since_ms=2"] {
+            assert_eq!(
+                NsRevocationListQuery::parse(bad).unwrap_err().code(),
+                "invalid_query",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            NsRevocationListQuery::parse("operator_pub_b64=x")
+                .unwrap_err()
+                .code(),
+            "unknown_field"
+        );
+    }
+
+    #[test]
     fn validators_enforce_charset_and_length() {
         assert!(is_valid_id("env_1-A"));
         assert!(!is_valid_id(""));
@@ -564,6 +643,28 @@ mod tests {
         back.as_object_mut().unwrap().remove("seq");
         let orig: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(back, orig);
+    }
+
+    #[test]
+    fn session_close_signal_parses_and_an_unknown_kind_is_a_clean_validation_error() {
+        let frame = |kind: &str| {
+            format!(
+                r#"{{"type":"signal","source_id":"a","dest_id":"b","session_id":"s","timestamp_ms":1,"kind":"{kind}","ciphertext_b64":"AQ"}}"#
+            )
+        };
+        let ClientFrame::Signal(signal) =
+            parse_json::<ClientFrame>(frame("session_close").as_bytes()).unwrap()
+        else {
+            panic!("expected a signal");
+        };
+        assert_eq!(signal.kind, SignalKind::SessionClose);
+        // What a relay predating `session_close` does with it: a validation error, not a panic.
+        assert_eq!(
+            parse_json::<ClientFrame>(frame("not_a_kind").as_bytes())
+                .unwrap_err()
+                .code(),
+            "invalid_body"
+        );
     }
 
     #[test]

@@ -238,6 +238,23 @@ impl MobileDeviceStorage {
         })
     }
 
+    /// Forgets one request everywhere this scope kept it, in a single write: its queued message and its
+    /// persisted intent share a `client_request_id`, and half a discard would resurrect it.
+    pub fn discard_request(
+        &self,
+        scope: &DeviceScope,
+        client_request_id: &str,
+    ) -> Result<bool, MobileError> {
+        self.update_blob(scope, |blob| {
+            let queued = blob.offline_queue.len();
+            blob.offline_queue
+                .retain(|entry| entry.client_request_id != client_request_id);
+            let intent = blob.intents.remove(client_request_id).is_some();
+            let found = blob.offline_queue.len() != queued || intent;
+            (found, found)
+        })
+    }
+
     pub fn offline_pending_count(&self, scope: &DeviceScope) -> usize {
         self.read_blob(scope, |blob| blob.offline_queue.len())
             .unwrap_or(0)

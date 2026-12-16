@@ -53,6 +53,9 @@ const MIGRATIONS: &[(i64, &str)] = &[
         8,
         include_str!("../migrations/0008_lead_scope_and_project_docs.sql"),
     ),
+    (9, include_str!("../migrations/0009_mesh_runtime.sql")),
+    (10, include_str!("../migrations/0010_credential_fences.sql")),
+    (11, include_str!("../migrations/0011_peer_lane.sql")),
 ];
 
 #[derive(Debug, Clone)]
@@ -105,6 +108,7 @@ pub struct CommandEnvelope {
 
 type Undo = Box<dyn FnOnce(&mut Tables) + Send>;
 
+#[derive(Clone)]
 struct RowWrite {
     kind: &'static str,
     key: String,
@@ -141,6 +145,9 @@ pub struct Tx<'a> {
     flushed: Flushed,
     /// A savepoint left the SQL tx unusable; the writer aborts instead of committing.
     fatal: Option<String>,
+    /// First-touch encoded value of every `file_locks` key this transaction wrote (S8 before-image).
+    file_lock_before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    mesh_effects: Vec<crate::mesh::MeshEffect>,
 }
 
 impl<'a> Tx<'a> {
@@ -168,6 +175,11 @@ impl<'a> Tx<'a> {
         });
         let body = value.encode_to_vec();
         let previous = T::table_mut(&mut self.state.tables).insert(key.clone(), value);
+        if T::KIND == v1::FileLock::KIND {
+            self.file_lock_before
+                .entry(key.clone())
+                .or_insert_with(|| previous.as_ref().map(Message::encode_to_vec));
+        }
         let scope = event_scope(self.state, &event);
         let undo_key = key.clone();
         self.undo.push(Box::new(move |tables| {
@@ -200,6 +212,11 @@ impl<'a> Tx<'a> {
         let last = T::table(&self.state.tables).get(key)?.change();
         let scope = event_scope(self.state, last.as_ref().unwrap_or(&deleted));
         let previous = T::table_mut(&mut self.state.tables).remove(key)?;
+        if T::KIND == v1::FileLock::KIND {
+            self.file_lock_before
+                .entry(key.to_owned())
+                .or_insert_with(|| Some(previous.encode_to_vec()));
+        }
         let restore = previous.clone();
         let undo_key = key.to_owned();
         self.undo.push(Box::new(move |tables| {
@@ -223,6 +240,35 @@ impl<'a> Tx<'a> {
 
     pub fn internal_ref(&self) -> &InternalState {
         &self.state.internal
+    }
+
+    pub fn sql(&self) -> &Connection {
+        self.sql
+    }
+
+    /// Every `FileLock` put this tx made (savepoint-flushed first), in order, paired with its key's first-touch before-image.
+    pub(crate) fn file_lock_puts(
+        &self,
+    ) -> impl Iterator<Item = (v1::FileLock, Option<v1::FileLock>)> + '_ {
+        self.flushed
+            .file_lock_writes
+            .iter()
+            .chain(&self.writes)
+            .filter(|write| write.kind == v1::FileLock::KIND)
+            .filter_map(|write| {
+                let put = v1::FileLock::decode(write.body.as_deref()?).ok()?;
+                let before = self
+                    .file_lock_before
+                    .get(&write.key)
+                    .and_then(|before| before.as_deref())
+                    .and_then(|bytes| v1::FileLock::decode(bytes).ok());
+                Some((put, before))
+            })
+    }
+
+    /// Applied to the mesh runtime only after this transaction commits, before the projection unlocks.
+    pub(crate) fn after_commit(&mut self, effect: crate::mesh::MeshEffect) {
+        self.mesh_effects.push(effect);
     }
 
     pub fn emit(&mut self, change: Change) {
@@ -340,6 +386,7 @@ impl<'a> Tx<'a> {
         self.sql.execute_batch("SAVEPOINT tx_segment")?;
         let flushed = self.flushed.mark();
         let undo = self.undo.len();
+        let mesh_effects = self.mesh_effects.len();
         let outer_backup = self.internal_backup.take();
         let result = body(self).and_then(|value| {
             self.flush_staged()?;
@@ -367,6 +414,7 @@ impl<'a> Tx<'a> {
                 self.outbox.clear();
                 self.wake_outbox = false;
                 self.writes.clear();
+                self.mesh_effects.truncate(mesh_effects);
                 self.internal_backup = outer_backup;
                 self.flushed.rewind(flushed);
                 self.sql
@@ -400,6 +448,12 @@ impl<'a> Tx<'a> {
             ..Staged::default()
         };
         let kinds: Vec<String> = segment.outbox.iter().map(|i| i.kind.clone()).collect();
+        let file_locks: Vec<RowWrite> = segment
+            .writes
+            .iter()
+            .filter(|write| write.kind == v1::FileLock::KIND)
+            .cloned()
+            .collect();
         let batch = flush(
             self.sql,
             self.env,
@@ -411,6 +465,7 @@ impl<'a> Tx<'a> {
             self.request_id,
         )?;
         self.flushed.outbox_kinds.extend(kinds);
+        self.flushed.file_lock_writes.extend(file_locks);
         if std::mem::take(&mut self.wake_outbox) {
             self.flushed.wakes += 1;
         }
@@ -434,6 +489,7 @@ impl<'a> Tx<'a> {
             wake_outbox: self.wake_outbox,
             internal_backup: self.internal_backup,
             flushed: self.flushed,
+            mesh_effects: self.mesh_effects,
         }
     }
 }
@@ -444,10 +500,11 @@ struct Flushed {
     batch: Option<CommitBatch>,
     outbox_kinds: Vec<String>,
     wakes: usize,
+    file_lock_writes: Vec<RowWrite>,
 }
 
 /// How much of [`Flushed`] existed when a savepoint opened.
-type FlushedMark = (Option<u64>, usize, usize, usize);
+type FlushedMark = (Option<u64>, usize, usize, usize, usize);
 
 impl Flushed {
     fn mark(&self) -> FlushedMark {
@@ -456,11 +513,12 @@ impl Flushed {
             self.batch.as_ref().map_or(0, |batch| batch.events.len()),
             self.outbox_kinds.len(),
             self.wakes,
+            self.file_lock_writes.len(),
         )
     }
 
     /// Forgets what a rolled-back savepoint and its released children wrote, so none of it publishes.
-    fn rewind(&mut self, (head, events, kinds, wakes): FlushedMark) {
+    fn rewind(&mut self, (head, events, kinds, wakes, file_locks): FlushedMark) {
         match head {
             Some(head) => {
                 if let Some(batch) = self.batch.as_mut() {
@@ -472,6 +530,7 @@ impl Flushed {
         }
         self.outbox_kinds.truncate(kinds);
         self.wakes = wakes;
+        self.file_lock_writes.truncate(file_locks);
     }
 }
 
@@ -485,6 +544,7 @@ struct Staged {
     wake_outbox: bool,
     internal_backup: Option<InternalState>,
     flushed: Flushed,
+    mesh_effects: Vec<crate::mesh::MeshEffect>,
 }
 
 impl Staged {
@@ -552,6 +612,7 @@ pub(crate) struct Writer {
     outbox_notify: Arc<Notify>,
     process_effects_notify: Arc<Notify>,
     clock: Arc<dyn crate::clock::Clock>,
+    mesh: crate::mesh::MeshRuntime,
 }
 
 type Job = Box<dyn FnOnce(&mut Writer) + Send>;
@@ -581,7 +642,7 @@ impl Writer {
         guard: Option<PreReplayGuard>,
         decide: impl FnOnce(&mut Tx) -> Decision,
     ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
-        self.command_checked(envelope, guard, || Ok(()), decide)
+        self.command_checked(envelope, guard, |_, _| Ok(()), decide)
     }
 
     /// `fresh` vets only a request that did not replay; its refusal is returned unrecorded.
@@ -589,7 +650,7 @@ impl Writer {
         &mut self,
         envelope: &CommandEnvelope,
         guard: Option<PreReplayGuard>,
-        fresh: impl FnOnce() -> Result<(), tonic::Status>,
+        fresh: impl FnOnce(&Connection, &DaemonState) -> Result<(), tonic::Status>,
         decide: impl FnOnce(&mut Tx) -> Decision,
     ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
         if envelope.device.is_empty() {
@@ -611,7 +672,8 @@ impl Writer {
             drop(sql);
             return Ok(Ok(receipt));
         }
-        if let Err(status) = fresh() {
+        let fresh_result = fresh(&sql, &self.state.read());
+        if let Err(status) = fresh_result {
             drop(sql);
             return Ok(Err(status));
         }
@@ -640,9 +702,13 @@ impl Writer {
             epoch: &self.epoch,
             flushed: Flushed::default(),
             fatal: None,
+            file_lock_before: Default::default(),
+            mesh_effects: Vec::new(),
         };
         let decision = decide(&mut tx);
         let fatal = tx.fatal.take();
+        let decision = decision
+            .and_then(|accepted| crate::mesh::interlock::check_writes(&tx).map(|()| accepted));
         let mut staged = tx.into_staged();
         if let Some(reason) = fatal {
             staged.rollback(&mut state_guard);
@@ -727,6 +793,7 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
+                self.mesh.apply_all(staged.mesh_effects.drain(..));
                 drop(state_guard);
                 self.publish(batch);
                 if notify_agent_outbox {
@@ -773,9 +840,13 @@ impl Writer {
             epoch: &self.epoch,
             flushed: Flushed::default(),
             fatal: None,
+            file_lock_before: Default::default(),
+            mesh_effects: Vec::new(),
         };
         let decision = decide(&mut tx);
         let fatal = tx.fatal.take();
+        let decision =
+            decision.and_then(|value| crate::mesh::interlock::check_writes(&tx).map(|()| value));
         let mut staged = tx.into_staged();
         if let Some(reason) = fatal {
             staged.rollback(&mut guard);
@@ -806,6 +877,7 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
+                self.mesh.apply_all(staged.mesh_effects.drain(..));
                 drop(guard);
                 self.publish(batch);
                 if notify_agent_outbox {
@@ -1741,6 +1813,7 @@ pub(crate) struct OpenOptions<'a> {
     pub environment_id: Option<&'a str>,
     pub clock: Arc<dyn crate::clock::Clock>,
     pub outbox_notify: Arc<Notify>,
+    pub mesh: crate::mesh::MeshRuntime,
 }
 
 impl Store {
@@ -1808,6 +1881,7 @@ impl Store {
             outbox_notify: options.outbox_notify,
             process_effects_notify: process_effects_notify.clone(),
             clock: options.clock,
+            mesh: options.mesh,
         };
         prepare(&mut writer)?;
 
@@ -1962,6 +2036,8 @@ pub(crate) fn run_detached<R>(
         epoch: "",
         flushed: Flushed::default(),
         fatal: None,
+        file_lock_before: Default::default(),
+        mesh_effects: Vec::new(),
     };
     let result = decide(&mut tx);
     let fatal = tx.fatal.take();
@@ -2088,6 +2164,7 @@ mod tests {
                     environment_id: Some("env-test"),
                     clock: Arc::new(crate::clock::SystemClock),
                     outbox_notify: Arc::new(Notify::new()),
+                    mesh: Default::default(),
                 },
                 |_| Ok(()),
             )
@@ -2333,6 +2410,7 @@ mod tests {
                 environment_id: Some("env-epoch"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2531,6 +2609,7 @@ mod tests {
                 environment_id: Some("env-settle"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2638,6 +2717,7 @@ mod tests {
                 environment_id: Some("env-legacy"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2737,6 +2817,7 @@ mod tests {
                 environment_id: Some("env-guard"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2864,6 +2945,7 @@ mod tests {
                 environment_id: Some("env-savepoint"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |writer| {
                 writer.conn.execute_batch(
@@ -2942,6 +3024,7 @@ mod tests {
                 environment_id: Some("env-wake"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: notify.clone(),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )

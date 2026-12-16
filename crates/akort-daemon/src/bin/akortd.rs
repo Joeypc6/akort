@@ -13,37 +13,46 @@ use akort_daemon::harness::adapters::claude::McpBridge;
 use akort_daemon::harness::adapters::local_v1::EndpointSource;
 use akort_daemon::harness::outage::models_uri;
 use akort_daemon::harness::pool::{AdapterConfigs, RuntimeAdapter};
+use akort_daemon::mesh::coord_tunnel::{CoordConfig, WakePrivacy};
 use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
 use akort_daemon::state::{AccountEndpoint, SecretRef};
 use akort_daemon::{AkortDaemon, DaemonConfig};
+use base64::Engine;
 
 const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
 const SERVER_DRAIN: Duration = Duration::from_secs(5);
 const BRIDGE_BINARY: &str = "akort-mcp-bridge";
 
 #[cfg(feature = "dev-insecure-plaintext")]
-const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
+const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
 [--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
 [--adapter-bin <adapter>=<path>]... \
 [--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
-[--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... [--allow-insecure-plaintext-remote]";
+[--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
+[--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
+[--mesh-lanes [--mesh-work-root <dir>]] [--allow-insecure-plaintext-remote]";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
-const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
+const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
 [--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
 [--adapter-bin <adapter>=<path>]... \
 [--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
-[--cgroup-delegated <dir>] [--egress-trusted <ip:port>]...";
+[--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
+[--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
+[--mesh-lanes [--mesh-work-root <dir>]]";
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
 const WORKSPACES_ENV: &str = "AKORT_WORKSPACES";
 /// Command Claude sessions run as their stdio MCP server; overridden by `--mcp-bridge`.
 const MCP_BRIDGE_ENV: &str = "AKORT_MCP_BRIDGE";
+/// Mode 2 relay URL; `--coord-url` overrides it.
+const COORD_URL_ENV: &str = "AKORT_COORD_URL";
 
 struct Args {
     listen: Option<SocketAddr>,
+    listen_tls: Option<SocketAddr>,
     state_dir: PathBuf,
     seed_atlas: bool,
     environment_id: Option<String>,
@@ -55,6 +64,10 @@ struct Args {
     route_endpoints: BTreeMap<String, AccountEndpoint>,
     cgroup_delegated: Option<PathBuf>,
     egress_trusted: Vec<SocketAddr>,
+    /// Contained git and lanes (origin dispatch and peer); needs exclusive cgroup v2 delegation.
+    mesh_lanes: bool,
+    mesh_work_root: Option<PathBuf>,
+    coord: Coord,
     #[cfg(feature = "dev-insecure-plaintext")]
     allow_insecure_plaintext_remote: bool,
 }
@@ -269,11 +282,69 @@ fn workspace_entry(raw: &str, source: &str) -> Result<(String, PathBuf), String>
     }
 }
 
+/// Mode 2 settings; without `url` Mode 2 is off and nothing leaves the host.
+#[derive(Debug, Default)]
+struct Coord {
+    url: Option<String>,
+    operator_pub: Option<[u8; 32]>,
+    generic_wake: bool,
+    ca: Option<PathBuf>,
+}
+
+impl Coord {
+    fn config(self) -> Result<CoordConfig, String> {
+        let tls = match &self.url {
+            Some(_) => Some(coord_tls(self.ca.as_deref())?),
+            None => None,
+        };
+        Ok(CoordConfig {
+            enabled: self.url.is_some(),
+            coordination_url: self.url.unwrap_or_default(),
+            operator_pub: self.operator_pub,
+            wake_privacy: match self.generic_wake {
+                true => WakePrivacy::Generic,
+                false => WakePrivacy::Typed,
+            },
+            tls,
+        })
+    }
+}
+
+/// Web PKI roots by default; `--coord-ca` replaces them for a relay behind a private CA.
+fn coord_tls(ca: Option<&std::path::Path>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    match ca {
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        Some(path) => {
+            for cert in CertificateDer::pem_file_iter(path)
+                .map_err(|e| format!("--coord-ca {}: {e}", path.display()))?
+            {
+                let cert = cert.map_err(|e| format!("--coord-ca {}: {e}", path.display()))?;
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("--coord-ca {}: {e}", path.display()))?;
+            }
+            if roots.is_empty() {
+                return Err(format!("--coord-ca {}: no certificates", path.display()));
+            }
+        }
+    }
+    let config = rustls::ClientConfig::builder_with_provider(akort_mesh::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("coordination TLS: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(std::sync::Arc::new(config))
+}
+
 fn parse(
     mut argv: impl Iterator<Item = String>,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Args, String> {
     let mut listen: Option<SocketAddr> = None;
+    let mut listen_tls: Option<SocketAddr> = None;
     let mut state_dir = None;
     let mut seed_atlas = false;
     let mut environment_id = None;
@@ -300,6 +371,18 @@ fn parse(
             workspaces.push(workspace_entry(raw, WORKSPACES_ENV)?);
         }
     }
+    let mut mesh_lanes = false;
+    let mut mesh_work_root = None;
+    let mut coord = Coord {
+        url: env(COORD_URL_ENV)
+            .map(|raw| {
+                raw.into_string()
+                    .map_err(|raw| format!("{COORD_URL_ENV}: {raw:?} is not UTF-8"))
+            })
+            .transpose()?
+            .filter(|url| !url.trim().is_empty()),
+        ..Coord::default()
+    };
     #[cfg(feature = "dev-insecure-plaintext")]
     let mut allow_insecure_plaintext_remote = false;
     while let Some(arg) = argv.next() {
@@ -312,8 +395,17 @@ fn parse(
                         .map_err(|e| format!("--listen: {e}"))?,
                 );
             }
+            "--listen-tls" => {
+                listen_tls = Some(
+                    value("--listen-tls")?
+                        .parse()
+                        .map_err(|e| format!("--listen-tls: {e}"))?,
+                );
+            }
             "--state-dir" => state_dir = Some(PathBuf::from(value("--state-dir")?)),
             "--seed-atlas" => seed_atlas = true,
+            "--mesh-lanes" => mesh_lanes = true,
+            "--mesh-work-root" => mesh_work_root = Some(PathBuf::from(value("--mesh-work-root")?)),
             "--allow-uncontained-local-workers" => allow_uncontained_local_workers = true,
             #[cfg(feature = "dev-insecure-plaintext")]
             "--allow-insecure-plaintext-remote" => allow_insecure_plaintext_remote = true,
@@ -357,9 +449,29 @@ fn parse(
                     .ok_or("--egress-trusted needs a specific ip:port")?;
                 egress_trusted.push(addr);
             }
+            "--coord-url" => coord.url = Some(value("--coord-url")?),
+            "--coord-operator-pub" => {
+                let raw = value("--coord-operator-pub")?;
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(raw.trim_end_matches('='))
+                    .map_err(|e| format!("--coord-operator-pub: {e}"))?;
+                coord.operator_pub = Some(bytes.try_into().map_err(|_| {
+                    "--coord-operator-pub: expected a 32-byte Ed25519 key".to_owned()
+                })?);
+            }
+            "--coord-generic-wake" => coord.generic_wake = true,
+            "--coord-ca" => coord.ca = Some(PathBuf::from(value("--coord-ca")?)),
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
+    }
+    if let Some(url) = &coord.url {
+        akort_daemon::mesh::coord_tunnel::tunnel_url(url)
+            .map_err(|e| format!("--coord-url: {e}"))?;
+    } else if coord.operator_pub.is_some() || coord.generic_wake || coord.ca.is_some() {
+        return Err(
+            "--coord-operator-pub, --coord-generic-wake and --coord-ca need --coord-url".into(),
+        );
     }
     #[cfg(not(unix))]
     let listen = match listen {
@@ -376,6 +488,7 @@ fn parse(
     };
     Ok(Args {
         listen,
+        listen_tls,
         state_dir: state_dir.ok_or_else(|| format!("--state-dir is required\n{USAGE}"))?,
         seed_atlas,
         environment_id,
@@ -387,6 +500,9 @@ fn parse(
         route_endpoints,
         cgroup_delegated,
         egress_trusted,
+        mesh_lanes,
+        mesh_work_root,
+        coord,
         #[cfg(feature = "dev-insecure-plaintext")]
         allow_insecure_plaintext_remote,
     })
@@ -394,6 +510,9 @@ fn parse(
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
+        return akort_daemon::mesh::lane_process::shim_main(std::env::args().skip(2));
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -439,6 +558,13 @@ async fn main() -> ExitCode {
     {
         config = config.with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
     }
+    if let Some(root) = args.mesh_work_root.clone() {
+        if !args.mesh_lanes {
+            eprintln!("--mesh-work-root needs --mesh-lanes");
+            return ExitCode::from(2);
+        }
+        config = config.with_mesh_work_root(root);
+    }
     if let Some(id) = args.environment_id {
         config.environment_id = Some(id);
     }
@@ -461,6 +587,32 @@ async fn main() -> ExitCode {
         Ok(daemon) => daemon,
         Err(error) => {
             eprintln!("akortd: cannot open {}: {error}", args.state_dir.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let _mesh_lanes = if args.mesh_lanes {
+        use akort_daemon::mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
+        match boot_mesh_lanes(&daemon, MeshLanesConfig::production()).await {
+            Ok(lanes) => Some(lanes),
+            Err(error) => {
+                eprintln!("--mesh-lanes: {error}");
+                daemon.shutdown();
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
+    // Held for the daemon's lifetime: dropping the handle turns Mode 2 off.
+    let _mode2 = match args.coord.config().and_then(|config| {
+        akort_daemon::mesh::coord_tunnel::start(&daemon, config).map_err(|e| e.to_string())
+    }) {
+        Ok(mode2) => mode2,
+        Err(error) => {
+            eprintln!("akortd: cannot start Mode 2: {error}");
+            daemon.shutdown();
             return ExitCode::FAILURE;
         }
     };
@@ -657,6 +809,33 @@ async fn main() -> ExitCode {
         }
         None => None,
     };
+    let tls_listener = match args.listen_tls {
+        Some(addr) => {
+            let bound = async {
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                let bound = listener.local_addr()?;
+                Ok::<_, std::io::Error>((listener, bound))
+            };
+            match bound.await {
+                Ok(bound) => Some(bound),
+                Err(error) => {
+                    eprintln!("akortd: cannot listen for TLS on {addr}: {error}");
+                    #[cfg(unix)]
+                    {
+                        let _ = std::fs::remove_file(&socket_path);
+                        let _ = std::fs::remove_file(&mcp_socket_path);
+                    }
+                    daemon.shutdown();
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => None,
+    };
+    let tls_note = tls_listener
+        .as_ref()
+        .map(|(_, bound)| format!(" listen_tls={bound}"))
+        .unwrap_or_default();
     let boot = async {
         let adopted = mcp_gateway
             .pool()
@@ -723,14 +902,14 @@ async fn main() -> ExitCode {
     #[cfg(unix)]
     match &tcp_listener {
         Some((_, bound)) => println!(
-            "akortd ready environment={} epoch={} socket={} mcp_socket={} listen={bound}",
+            "akortd ready environment={} epoch={} socket={} mcp_socket={} listen={bound}{tls_note}",
             daemon.environment_id(),
             daemon.stream_epoch(),
             socket_path.display(),
             mcp_socket_path.display()
         ),
         None => println!(
-            "akortd ready environment={} epoch={} socket={} mcp_socket={}",
+            "akortd ready environment={} epoch={} socket={} mcp_socket={}{tls_note}",
             daemon.environment_id(),
             daemon.stream_epoch(),
             socket_path.display(),
@@ -738,12 +917,17 @@ async fn main() -> ExitCode {
         ),
     }
     #[cfg(not(unix))]
-    if let Some((_, bound)) = &tcp_listener {
-        println!(
-            "akortd ready environment={} epoch={} listen={bound}",
+    match &tcp_listener {
+        Some((_, bound)) => println!(
+            "akortd ready environment={} epoch={} listen={bound}{tls_note}",
             daemon.environment_id(),
             daemon.stream_epoch()
-        );
+        ),
+        None => println!(
+            "akortd ready environment={} epoch={}{tls_note}",
+            daemon.environment_id(),
+            daemon.stream_epoch()
+        ),
     }
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -755,67 +939,47 @@ async fn main() -> ExitCode {
     });
 
     let mut stop_seen = stop_rx.clone();
-    #[cfg(unix)]
-    let serve = async {
+    let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|v| *v).await;
+    };
+    let tcp_fut = async {
         match tcp_listener {
             Some((tcp, _)) => {
-                let mut rx_uds = stop_rx.clone();
-                let mut rx_mcp = stop_rx.clone();
-                let mut rx_tcp = stop_rx;
-                let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
-                    uds_listener,
-                    daemon.clone(),
-                    async move {
-                        let _ = rx_uds.wait_for(|v| *v).await;
-                    },
-                );
-                let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
-                    mcp_uds_listener,
-                    mcp_gateway.clone(),
-                    async move {
-                        let _ = rx_mcp.wait_for(|v| *v).await;
-                    },
-                );
-                let tcp_fut = akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
-                    let _ = rx_tcp.wait_for(|v| *v).await;
-                });
-                tokio::try_join!(uds_fut, mcp_fut, tcp_fut).map(|((), (), ())| ())
+                akort_daemon::serve_with_shutdown(tcp, daemon.clone(), stopped(stop_rx.clone()))
+                    .await
             }
-            None => {
-                let mut rx_uds = stop_rx.clone();
-                let mut rx_mcp = stop_rx;
-                let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
-                    uds_listener,
-                    daemon.clone(),
-                    async move {
-                        let _ = rx_uds.wait_for(|v| *v).await;
-                    },
-                );
-                let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
-                    mcp_uds_listener,
-                    mcp_gateway.clone(),
-                    async move {
-                        let _ = rx_mcp.wait_for(|v| *v).await;
-                    },
-                );
-                tokio::try_join!(uds_fut, mcp_fut).map(|((), ())| ())
-            }
+            None => Ok(()),
         }
     };
-
-    #[cfg(not(unix))]
-    let serve = async {
-        match tcp_listener {
-            Some((tcp, _)) => {
-                let mut rx_tcp = stop_rx;
-                akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
-                    let _ = rx_tcp.wait_for(|v| *v).await;
-                })
+    let tls_fut = async {
+        match tls_listener {
+            Some((tls, _)) => {
+                akort_daemon::mesh::transport::serve_tls_listener_with_shutdown(
+                    daemon.clone(),
+                    tls,
+                    stopped(stop_rx.clone()),
+                )
                 .await
             }
             None => Ok(()),
         }
     };
+    #[cfg(unix)]
+    let serve = async {
+        let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
+            uds_listener,
+            daemon.clone(),
+            stopped(stop_rx.clone()),
+        );
+        let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
+            mcp_uds_listener,
+            mcp_gateway.clone(),
+            stopped(stop_rx.clone()),
+        );
+        tokio::try_join!(uds_fut, mcp_fut, tcp_fut, tls_fut).map(|((), (), (), ())| ())
+    };
+    #[cfg(not(unix))]
+    let serve = async { tokio::try_join!(tcp_fut, tls_fut).map(|((), ())| ()) };
     tokio::pin!(serve);
 
     let finished = tokio::select! {
@@ -861,6 +1025,7 @@ async fn main() -> ExitCode {
     let _ = hibernation_task.await;
     daemon.shutdown();
     let _ = tokio::join!(verify_worker, revocation_worker, maintenance_task);
+    let _ = mesh_sweep.await;
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -1069,6 +1234,53 @@ mod tests {
         }
     }
 
+    fn coord_args(list: &[&str], url: Option<&str>) -> Result<Args, String> {
+        let vars: Vec<(&str, &str)> = url.map(|url| (COORD_URL_ENV, url)).into_iter().collect();
+        parse(args(list), env(&vars))
+    }
+
+    #[test]
+    fn without_coord_url_mode2_is_off() {
+        let parsed = coord_args(&["--state-dir", "/tmp/s"], None).expect("parse");
+        let config = parsed.coord.config().expect("config");
+        assert!(!config.enabled);
+        assert!(config.tls.is_none(), "no TLS config, no egress");
+        let blank = coord_args(&["--state-dir", "/tmp/s"], Some(" ")).expect("parse");
+        assert!(!blank.coord.config().expect("config").enabled);
+    }
+
+    struct CountingConnector(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl akort_daemon::mesh::coord_tunnel::TunnelConnector for CountingConnector {
+        type Link = akort_mesh::tunnel::TunnelClient;
+
+        fn connect(
+            &self,
+            _: akort_mesh::tunnel::DeliveryCursor,
+        ) -> impl Future<Output = Result<Self::Link, akort_mesh::tunnel::TunnelError>> + Send
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending()
+        }
+    }
+
+    struct CountingHttp(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl akort_daemon::mesh::coord_tunnel::CoordHttp for CountingHttp {
+        fn send(
+            &self,
+            _: akort_daemon::mesh::coord_tunnel::HttpRequest,
+        ) -> impl Future<
+            Output = Result<
+                akort_daemon::mesh::coord_tunnel::HttpReply,
+                akort_daemon::error::DaemonError,
+            >,
+        > + Send {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending()
+        }
+    }
+
     #[tokio::test]
     async fn a_restart_without_a_route_flag_never_proves_a_hold_against_the_retired_endpoint() {
         let dir = std::env::temp_dir().join(format!("akortd-reconcile-{}", std::process::id()));
@@ -1137,6 +1349,34 @@ mod tests {
             probed(&daemon).values().all(Option::is_none),
             "no flag clears every route"
         );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_coord_url_akortd_attempts_no_connection() {
+        let dir = std::env::temp_dir().join(format!("akortd-mode2-off-{}", std::process::id()));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("daemon");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = || {
+            coord_args(&["--state-dir", "/tmp/s"], None)
+                .expect("parse")
+                .coord
+                .config()
+                .expect("config")
+        };
+        let tunnel = akort_daemon::mesh::coord_tunnel::start_with(
+            &daemon,
+            &config(),
+            CountingConnector(attempts.clone()),
+            CountingHttp(attempts.clone()),
+        )
+        .expect("off");
+        assert!(tunnel.is_none());
+        let production = akort_daemon::mesh::coord_tunnel::start(&daemon, config()).expect("off");
+        assert!(production.is_none());
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1244,6 +1484,25 @@ mod tests {
     }
 
     #[test]
+    fn coord_url_must_be_https() {
+        for url in [
+            "http://relay.example",
+            "relay.example",
+            "https://",
+            "https://r.example/?x",
+        ] {
+            assert!(
+                coord_args(&["--state-dir", "/tmp/s", "--coord-url", url], None).is_err(),
+                "{url}"
+            );
+            assert!(
+                coord_args(&["--state-dir", "/tmp/s"], Some(url)).is_err(),
+                "env {url}"
+            );
+        }
+    }
+
+    #[test]
     fn trusted_egress_upstreams_are_exact_addresses() {
         use akort_daemon::containment::egress::validate_egress_target;
 
@@ -1339,5 +1598,61 @@ mod tests {
         )
         .unwrap();
         assert!(adapter_configs(&unknown).is_err());
+    }
+
+    #[test]
+    fn coord_flags_build_an_enabled_config() {
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4u8; 32]);
+        let parsed = coord_args(
+            &[
+                "--state-dir",
+                "/tmp/s",
+                "--coord-url",
+                "https://relay.example",
+                "--coord-operator-pub",
+                &key,
+                "--coord-generic-wake",
+            ],
+            Some("http://ignored.example"),
+        )
+        .expect("flag overrides env");
+        let config = parsed.coord.config().expect("config");
+        assert!(config.enabled);
+        assert_eq!(config.coordination_url, "https://relay.example");
+        assert_eq!(config.operator_pub, Some([4; 32]));
+        assert_eq!(config.wake_privacy, WakePrivacy::Generic);
+        assert!(config.tls.is_some());
+    }
+
+    #[test]
+    fn coord_options_need_a_url_and_valid_values() {
+        assert!(coord_args(&["--state-dir", "/tmp/s", "--coord-generic-wake"], None).is_err());
+        assert!(
+            coord_args(
+                &[
+                    "--state-dir",
+                    "/tmp/s",
+                    "--coord-url",
+                    "https://r.example",
+                    "--coord-operator-pub",
+                    "AAAA"
+                ],
+                None
+            )
+            .is_err()
+        );
+        let missing = coord_args(
+            &[
+                "--state-dir",
+                "/tmp/s",
+                "--coord-url",
+                "https://r.example",
+                "--coord-ca",
+                "/nonexistent.pem",
+            ],
+            None,
+        )
+        .expect("parse");
+        assert!(missing.coord.config().is_err());
     }
 }

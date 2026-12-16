@@ -4124,6 +4124,10 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
 }
 
 fn has_unreachable_participant(tx: &Tx, mission_id: &str) -> bool {
+    // A remote dispatch or reserved promotion is never proven quiesced by a timer (S8): pause stays pending.
+    if crate::mesh::interlock::ownership_settled(tx, mission_id, None).is_err() {
+        return true;
+    }
     tx.internal_ref().agents.iter().any(|(id, meta)| {
         meta.mission_id == mission_id
             && tx.get::<v1::Agent>(id).is_some_and(|agent| {

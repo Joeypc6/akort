@@ -21,6 +21,27 @@ pub enum ClientError {
     DeviceStorage(String),
     #[error("stream closed")]
     Closed,
+    /// The host presented a TLS key no signed rotation record covers; the user must re-pair.
+    #[error("host TLS key changed without a signed rotation; re-pair required")]
+    SpkiPinMismatch,
+    #[error("pairing failed: {0}")]
+    Pairing(PairingFailure),
+}
+
+/// Why a pairing attempt failed; the origin's uniform codes never reveal whether an offer exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PairingFailure {
+    /// Confirmation failed: wrong code or a substituted origin. The offer is burned.
+    #[error("wrong code or untrusted host")]
+    WrongCode,
+    #[error("offer expired")]
+    Expired,
+    #[error("pairing locked out after repeated failures")]
+    LockedOut,
+    #[error("no such offer")]
+    NotFound,
+    #[error("invalid pairing request")]
+    Invalid,
 }
 
 impl ClientError {

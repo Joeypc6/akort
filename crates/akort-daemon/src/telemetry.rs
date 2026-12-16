@@ -728,6 +728,7 @@ mod tests {
                 environment_id: Some(env),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )

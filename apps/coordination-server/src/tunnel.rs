@@ -38,6 +38,12 @@ use crate::wire::{
 };
 
 pub const QUEUE_CAPACITY: usize = 64;
+/// Reserved per-destination slots for control signals (`session_close`): they bypass the data
+/// budgets so a full queue can never swallow a close, and are never evicted to make room for
+/// data. Bounded by this count times `MAX_QUEUE_DESTINATIONS` tiny frames.
+pub const CONTROL_SLOTS_PER_DEST: usize = 8;
+/// Largest ciphertext a control signal may carry and still use a reserved slot.
+const CONTROL_MAX_CIPHERTEXT_BYTES: usize = 16;
 pub const QUEUE_TTL_MS: u64 = 60_000;
 /// Queue cost of a frame = its serialized JSON length + decoded ciphertext length.
 pub const MAX_QUEUE_BYTES_PER_DEST: usize = 8 * 1024 * 1024;
@@ -87,6 +93,8 @@ struct Queued {
     sent_on: Option<u64>,
     /// The channel accepted the send; until then the frame is charged but not ack-eligible.
     written: bool,
+    /// Uses a reserved control slot (see [`CONTROL_SLOTS_PER_DEST`]).
+    control: bool,
     frame: Arc<RelayFrame>,
 }
 
@@ -98,6 +106,7 @@ const SEQ_FIELD_MAX_BYTES: usize = r#""seq":18446744073709551615,"#.len();
 struct DestQueue {
     frames: VecDeque<Queued>,
     bytes: usize,
+    control: usize,
 }
 
 impl DestQueue {
@@ -109,16 +118,23 @@ impl DestQueue {
     }
 
     fn pop_front(&mut self) -> usize {
-        let cost = self.frames.pop_front().map_or(0, |q| q.cost);
-        self.bytes -= cost;
-        cost
+        let Some(index) = (!self.frames.is_empty()).then_some(0) else {
+            return 0;
+        };
+        self.remove_at(index).unwrap_or(0)
     }
 
-    /// Drops the oldest unsent frame; in-flight frames are never evicted.
+    fn remove_at(&mut self, index: usize) -> Option<usize> {
+        let queued = self.frames.remove(index)?;
+        self.bytes -= queued.cost;
+        self.control -= usize::from(queued.control);
+        Some(queued.cost)
+    }
+
+    /// Drops the oldest unsent data frame; in-flight and control frames are never evicted.
     fn evict_unsent(&mut self) -> Option<usize> {
-        let cost = self.frames.remove(self.sent_len())?.cost;
-        self.bytes -= cost;
-        Some(cost)
+        let index = (self.sent_len()..self.frames.len()).find(|&i| !self.frames[i].control)?;
+        self.remove_at(index)
     }
 
     /// Drops unsent frames past [`QUEUE_TTL_MS`]; in-flight frames wait for their ack or teardown.
@@ -130,7 +146,7 @@ impl DestQueue {
             .get(first_unsent)
             .is_some_and(|q| now_ms.saturating_sub(q.enqueued_at_ms) > QUEUE_TTL_MS)
         {
-            freed += self.evict_unsent().unwrap_or(0);
+            freed += self.remove_at(first_unsent).unwrap_or(0);
         }
         freed
     }
@@ -239,6 +255,9 @@ impl HubInner {
         cost: usize,
         now_ms: u64,
     ) -> Result<(), DeliverError> {
+        if is_control(&frame) {
+            return self.enqueue_control(dest, frame, wire_len, cost, now_ms);
+        }
         if cost > MAX_QUEUE_BYTES_PER_DEST {
             return Err(DeliverError::Capacity);
         }
@@ -280,8 +299,47 @@ impl HubInner {
             wire_len,
             sent_on: None,
             written: false,
+            control: false,
             frame,
         });
+        queue.bytes += cost;
+        self.queued_bytes += cost;
+        Ok(())
+    }
+
+    /// A control signal takes a reserved slot: the data budgets never refuse it, only its own.
+    fn enqueue_control(
+        &mut self,
+        dest: &str,
+        frame: Arc<RelayFrame>,
+        wire_len: usize,
+        cost: usize,
+        now_ms: u64,
+    ) -> Result<(), DeliverError> {
+        if !self.queues.contains_key(dest) && self.queues.len() >= MAX_QUEUE_DESTINATIONS {
+            self.purge_expired(now_ms);
+            if self.queues.len() >= MAX_QUEUE_DESTINATIONS {
+                return Err(DeliverError::Capacity);
+            }
+        }
+        let queue = self.queues.entry(dest.to_owned()).or_default();
+        self.queued_bytes -= queue.expire(now_ms);
+        if queue.control >= CONTROL_SLOTS_PER_DEST {
+            return Err(DeliverError::Capacity);
+        }
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        queue.frames.push_back(Queued {
+            seq,
+            enqueued_at_ms: now_ms,
+            cost,
+            wire_len,
+            sent_on: None,
+            written: false,
+            control: true,
+            frame,
+        });
+        queue.control += 1;
         queue.bytes += cost;
         self.queued_bytes += cost;
         Ok(())
@@ -542,8 +600,17 @@ impl TunnelHub {
         }
     }
 
-    /// Marks `seq` ack-eligible once `conn_id`'s outbound channel accepted it.
+    /// Marks `seq` ack-eligible just before `conn_id`'s writer sends it: a fast client can ack
+    /// before the send future resolves. [`Self::unmark_written`] rolls back a failed send.
     fn mark_written(&self, node_id: &str, conn_id: u64, seq: u64) {
+        self.set_written(node_id, conn_id, seq, true);
+    }
+
+    fn unmark_written(&self, node_id: &str, conn_id: u64, seq: u64) {
+        self.set_written(node_id, conn_id, seq, false);
+    }
+
+    fn set_written(&self, node_id: &str, conn_id: u64, seq: u64, written: bool) {
         let mut inner = self.lock();
         if let Some(queued) = inner
             .queues
@@ -551,7 +618,7 @@ impl TunnelHub {
             .and_then(|q| q.frames.iter_mut().find(|q| q.seq == seq))
             .filter(|q| q.sent_on == Some(conn_id))
         {
-            queued.written = true;
+            queued.written = written;
         }
     }
 
@@ -652,6 +719,13 @@ pub fn authenticate_frame(
     Ok(ciphertext)
 }
 
+/// `session_close` (a tiny reason byte) is a control signal: see [`CONTROL_SLOTS_PER_DEST`].
+fn is_control(frame: &RelayFrame) -> bool {
+    matches!(frame, RelayFrame::Signal(s)
+        if s.kind == SignalKind::SessionClose
+            && s.ciphertext_b64.len() <= CONTROL_MAX_CIPHERTEXT_BYTES.div_ceil(3) * 4)
+}
+
 fn signal_kind_code(kind: SignalKind) -> &'static str {
     match kind {
         SignalKind::IceOffer => "ice_offer",
@@ -659,6 +733,7 @@ fn signal_kind_code(kind: SignalKind) -> &'static str {
         SignalKind::IceCandidate => "ice_candidate",
         SignalKind::DirectUpgraded => "direct_upgraded",
         SignalKind::DirectLost => "direct_lost",
+        SignalKind::SessionClose => "session_close",
     }
 }
 
@@ -1006,13 +1081,14 @@ async fn write_loop(
             Next::Superseded => return End::Close(close_reason(CLOSE_REPLACED)),
             Next::Idle => wake.notified().await,
             Next::Frame { seq, frame } => {
+                state.tunnel.mark_written(node_id, conn_id, seq);
                 if send_frame(&mut session, &ServerFrame::relayed(seq, (*frame).clone()))
                     .await
                     .is_err()
                 {
+                    state.tunnel.unmark_written(node_id, conn_id, seq);
                     return End::Gone;
                 }
-                state.tunnel.mark_written(node_id, conn_id, seq);
             }
         }
     }
@@ -1190,6 +1266,27 @@ mod tests {
         let seq = pending_seq(hub.next_for(node, conn_id, now_ms));
         hub.mark_written(node, conn_id, seq);
         seq
+    }
+
+    /// K3: the client acked before the writer's send future resolved and got `invalid_ack`.
+    #[test]
+    fn an_ack_racing_the_write_is_accepted_and_a_failed_send_is_rolled_back() {
+        let hub = TunnelHub::new();
+        let reg = hub.register(NODE_B, "env", 0);
+        put(&hub, &data(NODE_A, NODE_B, "s", b"x", 1), 0).unwrap();
+        put(&hub, &data(NODE_A, NODE_B, "s", b"y", 2), 0).unwrap();
+        // The writer marks before sending, so an ack arriving mid-send is valid.
+        let first = send(&hub, NODE_B, reg.conn_id, 0);
+        assert_eq!(hub.ack(NODE_B, reg.conn_id, first), Ok(()));
+        // A failed send is rolled back: never acked, and requeued for the next connection.
+        let second = send(&hub, NODE_B, reg.conn_id, 0);
+        hub.unmark_written(NODE_B, reg.conn_id, second);
+        assert_eq!(hub.ack(NODE_B, reg.conn_id, second), Err(AckError::Invalid));
+        hub.unregister(NODE_B, reg.conn_id);
+        hub.release(NODE_B, reg.conn_id);
+        let reg = hub.register(NODE_B, "env", 1);
+        assert_eq!(send(&hub, NODE_B, reg.conn_id, 1), second);
+        hub.ack(NODE_B, reg.conn_id, second).unwrap();
     }
 
     #[test]
@@ -2208,5 +2305,42 @@ mod tests {
         .await;
         assert_eq!(next_close(&mut conn).await, Some(CLOSE_BAD_HELLO));
         assert_eq!(h.state.tunnel.connected_nodes(), 0);
+    }
+
+    #[test]
+    fn a_session_close_is_queued_through_a_reserved_slot_when_the_queue_is_full() {
+        let hub = TunnelHub::new();
+        let reg = hub.register(NODE_B, "env", 0);
+        for i in 0..QUEUE_CAPACITY as u64 {
+            put(&hub, &data(NODE_A, NODE_B, "s", b"x", i), 0).unwrap();
+        }
+        // Fill the destination with in-flight data, so eviction cannot make room either.
+        let mut sent = Vec::new();
+        while let Next::Frame { seq, .. } = hub.next_for(NODE_B, reg.conn_id, 0) {
+            sent.push(seq);
+        }
+        assert_eq!(
+            put(&hub, &data(NODE_A, NODE_B, "s", b"y", 99), 0),
+            Err(DeliverError::Capacity),
+            "data is refused at capacity"
+        );
+        let close = signal(NODE_A, NODE_B, "s", SignalKind::SessionClose);
+        put(&hub, &close, 0).expect("a close always gets a reserved slot");
+        for seq in sent {
+            hub.mark_written(NODE_B, reg.conn_id, seq);
+            hub.ack(NODE_B, reg.conn_id, seq).unwrap();
+        }
+        let Next::Frame { frame, .. } = hub.next_for(NODE_B, reg.conn_id, 0) else {
+            panic!("the close is delivered");
+        };
+        assert!(matches!(&*frame, RelayFrame::Signal(s) if s.kind == SignalKind::SessionClose));
+        for _ in 1..CONTROL_SLOTS_PER_DEST {
+            put(&hub, &close, 0).unwrap();
+        }
+        assert_eq!(
+            put(&hub, &close, 0),
+            Err(DeliverError::Capacity),
+            "control is bounded"
+        );
     }
 }
