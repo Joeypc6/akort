@@ -354,6 +354,16 @@ impl LedgerRedact for Option<v1::AccountSource> {
     }
 }
 
+impl LedgerRedact for Option<v1::LaneAttestation> {
+    fn redact(&mut self) {
+        if let Some(evidence) = self.as_mut().and_then(|a| a.red_before_green.as_mut()) {
+            ledger_scrub::field(&mut evidence.test_command);
+            ledger_scrub::field(&mut evidence.red_excerpt);
+            ledger_scrub::field(&mut evidence.green_excerpt);
+        }
+    }
+}
+
 impl LedgerRedact for Option<v1::attach_design_request::Source> {
     fn redact(&mut self) {
         if let Some(v1::attach_design_request::Source::ExternalRef(external)) = self {
@@ -618,7 +628,7 @@ commands! {
     UpdateFindingRequest => plan_engine::update_finding, auth |r, _id| CommandAction::UpdateFinding {
         evidence_ref: r.evidence_ref.clone(),
     };
-    MarkDoneRequest => plan_engine::mark_done, auth |_r, _id| CommandAction::LaneComplete;
+    MarkDoneRequest => plan_engine::mark_done, auth |_r, _id| CommandAction::LaneComplete, redact attestation;
     LandLaneRequest => plan_engine::land_lane, auth |_r, _id| CommandAction::LaneComplete;
     RetryLandingRequest => plan_engine::retry_landing, auth |r, _id| CommandAction::RetryLanding {
         stage_receipt: r.stage_receipt.clone(),
@@ -1628,6 +1638,29 @@ impl AkortDaemon {
 mod tests {
     use super::*;
     use crate::clock::ManualClock;
+
+    #[test]
+    fn mark_done_ledger_bytes_drop_attestation_free_text() {
+        let request = v1::MarkDoneRequest {
+            attestation: Some(v1::LaneAttestation {
+                red_before_green: Some(v1::RedBeforeGreen {
+                    test_command: "API_KEY=sk-cmd-secret cargo test".into(),
+                    red_excerpt: "token sk-red-secret".into(),
+                    green_excerpt: "token sk-green-secret".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = request
+            .ledger_bytes()
+            .expect("MarkDone stores redacted bytes");
+        let text = String::from_utf8_lossy(&bytes);
+        for secret in ["sk-cmd-secret", "sk-red-secret", "sk-green-secret"] {
+            assert!(!text.contains(secret), "{secret} reached the receipt");
+        }
+    }
 
     #[test]
     fn ledger_scrub_persists_no_part_of_a_secret_bearing_field() {
