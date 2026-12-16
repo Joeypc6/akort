@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use akort_client::BackendMode;
 use akort_gpui::session::VIEW_STEMS;
 
-pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://host:port] [--token-file <path>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
+pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://host:port] [--token-file <path>] [--t3-history <absolute-bridge.cjs>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub backend: BackendMode,
     pub token_file: Option<PathBuf>,
+    pub t3_history: Option<PathBuf>,
     pub dev: bool,
     pub size: (u32, u32),
     pub view: Option<String>,
@@ -52,6 +53,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut parsed = Args {
         backend: default_backend(),
         token_file: None,
+        t3_history: None,
         dev: false,
         size: (1440, 900),
         view: None,
@@ -65,6 +67,16 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     BackendMode::parse(&value("--backend")?).map_err(|e| e.to_string())?;
             }
             "--token-file" => parsed.token_file = Some(PathBuf::from(value("--token-file")?)),
+            "--t3-history" => {
+                let path = PathBuf::from(value("--t3-history")?);
+                if !path.is_absolute()
+                    || !path.is_file()
+                    || path.extension().and_then(|e| e.to_str()) != Some("cjs")
+                {
+                    return Err("--t3-history must name an existing absolute .cjs file".to_owned());
+                }
+                parsed.t3_history = Some(path);
+            }
             "--dev" => parsed.dev = true,
             "--size" => parsed.size = parse_size(&value("--size")?)?,
             "--view" => {
