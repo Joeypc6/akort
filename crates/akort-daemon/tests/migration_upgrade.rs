@@ -9,6 +9,7 @@ use akort_daemon::mission::{
 use akort_daemon::state::{AgentMeta, InternalState, MissionMeta, PendingRouteSwitch};
 use akort_daemon::storage::{
     CREDENTIAL_VERIFIER_VERSION, DATABASE_FILE, RECEIPT_FORMAT_VERSION, canonical_legacy_target,
+    migrate_through,
 };
 use akort_daemon::v1;
 use akort_daemon::{Actor, AkortDaemon, Command, DaemonConfig, DaemonError, Io};
@@ -57,6 +58,10 @@ const MIGRATION_SQLS: &[(i64, &str)] = &[
     (9, include_str!("../migrations/0009_mesh_runtime.sql")),
     (10, include_str!("../migrations/0010_credential_fences.sql")),
     (11, include_str!("../migrations/0011_peer_lane.sql")),
+    (
+        12,
+        include_str!("../migrations/0012_wave4_v1_completion.sql"),
+    ),
 ];
 
 fn queue_request(
@@ -4501,5 +4506,549 @@ async fn unproven_command_scan_uses_the_partial_index() {
         "SELECT command_id FROM remote_commands
          WHERE sandbox_cgroup_path IS NOT NULL AND sandbox_exited_at_ms IS NULL",
         "remote_commands_unproven_idx",
+    );
+}
+
+type Rows = Vec<Vec<rusqlite::types::Value>>;
+
+fn all_rows(conn: &Connection, sql: &str) -> Rows {
+    let mut stmt = conn.prepare(sql).expect("prepare");
+    let width = stmt.column_count();
+    stmt.query_map([], |row| (0..width).map(|i| row.get(i)).collect())
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+const CHECKSUMS: &str = "SELECT version, checksum FROM schema_migrations ORDER BY version";
+const RECEIPTS: &str =
+    "SELECT * FROM receipts ORDER BY actor, device_id, environment_id, client_request_id";
+
+/// A real database built by the shipped migrator through `last_version`, holding 0004-era receipts.
+fn seed_wave4_predecessor(name: &str, last_version: i64) -> (TestDir, Rows, Rows) {
+    let dir = TestDir::new(name);
+    let mut conn = db(&dir);
+    seed_0004_schema(&conn);
+    conn.execute(
+        "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+        params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
+    )
+    .expect("insert environment");
+    let target = v1::Target {
+        environment_id: ENV.into(),
+        mission_id: Some(MISSION_ID.into()),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    for (n, device) in [DEVICE_A, DEVICE_B].into_iter().enumerate() {
+        let request_id = format!("req-wave4-{n}");
+        let request = queue_request(&request_id, device, target.clone(), "message-1");
+        let receipt = make_receipt(
+            &request_id,
+            target.clone(),
+            &format!("queue-{n}"),
+            n as u64 + 1,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            device,
+            &request_id,
+            "QueueMessage",
+            &request.encode_to_vec(),
+            &receipt.encode_to_vec(),
+            n as i64 + 1,
+            RECEIPT_FORMAT_VERSION,
+        );
+    }
+    migrate_through(&mut conn, last_version).expect("migrate the predecessor");
+    let checksums = all_rows(&conn, CHECKSUMS);
+    assert_eq!(checksums.len() as i64, last_version);
+    let receipts = all_rows(&conn, RECEIPTS);
+    assert_eq!(receipts.len(), 2);
+    (dir, checksums, receipts)
+}
+
+fn assert_wave4_upgrade(name: &str, last_version: i64) {
+    let (dir, before, receipts) = seed_wave4_predecessor(name, last_version);
+    let shipped: Rows = MIGRATION_SQLS
+        .iter()
+        .map(|(v, sql)| vec![(*v).into(), digest_hex(&[sql.as_bytes()]).into()])
+        .collect();
+    for pass in ["upgrade", "reopen"] {
+        shutdown(open_plain(&dir, ENV, clock()));
+        let conn = db(&dir);
+        let after = all_rows(&conn, CHECKSUMS);
+        assert_eq!(after.len(), 12, "{pass}: 1..=12 are applied");
+        assert_eq!(
+            &after[..before.len()],
+            before.as_slice(),
+            "{pass}: old checksums unchanged"
+        );
+        assert_eq!(
+            &after[..11],
+            &shipped[..11],
+            "{pass}: 1..=11 match the shipped sql"
+        );
+        assert_eq!(
+            after[11], shipped[11],
+            "{pass}: 0012 records the shipped sql"
+        );
+        assert_eq!(
+            all_rows(&conn, RECEIPTS),
+            receipts,
+            "{pass}: receipts survive"
+        );
+    }
+    assert_wave4_schema(&db(&dir));
+}
+
+#[tokio::test]
+async fn wave4_0012_upgrade_from_a_real_0008_db() {
+    assert_wave4_upgrade("migration-0012-from-0008", 8);
+}
+
+#[tokio::test]
+async fn wave4_0012_upgrade_from_a_real_0011_db() {
+    assert_wave4_upgrade("migration-0012-from-0011", 11);
+}
+
+#[tokio::test]
+async fn wave4_0012_on_a_fresh_db() {
+    let (_dir, conn) = fresh_db("migration-0012-fresh");
+    assert_wave4_schema(&conn);
+}
+
+#[tokio::test]
+async fn a_db_with_a_tampered_0012_checksum_is_refused() {
+    let (dir, conn) = fresh_db("migration-0012-tampered");
+    conn.execute(
+        "UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 12",
+        [],
+    )
+    .expect("tamper");
+    drop(conn);
+    match AkortDaemon::open(
+        DaemonConfig::new(dir.path())
+            .with_environment(ENV, ENV)
+            .with_clock(clock()),
+    ) {
+        Err(DaemonError::MigrationChecksum {
+            version, recorded, ..
+        }) => assert_eq!((version, recorded.as_str()), (12, "tampered")),
+        Err(other) => panic!("expected a checksum refusal, got {other}"),
+        Ok(daemon) => {
+            shutdown(daemon);
+            panic!("a tampered-0012 database opened");
+        }
+    }
+}
+
+const WAVE4_TABLES: [&str; 11] = [
+    "thread_read_grants",
+    "account_sources",
+    "model_approval_policies",
+    "model_approval_bindings",
+    "update_activations",
+    "update_resume_list",
+    "rotation_attempts",
+    "import_sessions",
+    "design_approvals",
+    "browser_tab_policies",
+    "lane_completion_witnesses",
+];
+
+fn assert_wave4_schema(conn: &Connection) {
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign_keys as the daemon runs");
+    for table in WAVE4_TABLES {
+        assert!(has_object(conn, "table", table), "{table} exists");
+    }
+    for index in [
+        "thread_read_grants_active_idx",
+        "account_sources_one_refresh_owner_idx",
+        "account_sources_pool_idx",
+        "model_approval_bindings_live_idx",
+        "rotation_attempts_agent_idx",
+        "browser_tab_policies_active_idx",
+    ] {
+        assert!(has_object(conn, "index", index), "{index} exists");
+    }
+    let secret_like: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('account_sources')
+             WHERE name <> 'secret_ref'
+               AND (name LIKE '%secret%' OR name LIKE '%key%' OR name LIKE '%token%' OR name LIKE '%password%')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("pragma");
+    assert_eq!(secret_like, 0, "account_sources holds a secret_ref only");
+    assert!(has_column(conn, "account_sources", "secret_ref"));
+    let run = |sql: &str| match conn.execute_batch(sql) {
+        Ok(()) => true,
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            false
+        }
+        Err(other) => panic!("{sql} failed for a reason other than a constraint: {other}"),
+    };
+    let cases = [
+        // thread_read_grants
+        (
+            "a read grant",
+            true,
+            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms) VALUES ('g1', 'owner', 'principal', 'p', 't', 'm', 1)",
+        ),
+        (
+            "a second active grant for the same pair",
+            false,
+            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms) VALUES ('g2', 'owner', 'principal', 'p', 't', 'm', 1)",
+        ),
+        (
+            "an unknown grantee kind",
+            false,
+            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms) VALUES ('g3', 'owner', 'device', 'p', 't2', 'm', 1)",
+        ),
+        (
+            "a revocation without its revoker",
+            false,
+            "UPDATE thread_read_grants SET revoked_at_ms = 2 WHERE grant_id = 'g1'",
+        ),
+        (
+            "retargeting a grant",
+            false,
+            "UPDATE thread_read_grants SET target_thread_id = 'other' WHERE grant_id = 'g1'",
+        ),
+        // account_sources
+        (
+            "a local source",
+            true,
+            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, home_path, created_at_ms, updated_at_ms) VALUES ('a1', 'claude', 'me@x', 'local', 0, 'local_harness', '/s/accounts/claude/a1', 1, 1)",
+        ),
+        (
+            "a second enabled refresh owner for one upstream account",
+            false,
+            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a2', 'claude', 'me@x', 'cliproxy', 1, 'cliproxy', 'https://proxy', 'keychain:proxy', 1, 1)",
+        ),
+        (
+            "the same upstream account disabled in another source",
+            true,
+            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a2', 'claude', 'me@x', 'cliproxy', 1, 0, 'cliproxy', 'https://proxy', 'keychain:proxy', 1, 1)",
+        ),
+        (
+            "enabling the second owner",
+            false,
+            "UPDATE account_sources SET enabled = 1 WHERE account_id = 'a2'",
+        ),
+        (
+            "an unknown source kind",
+            false,
+            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, created_at_ms, updated_at_ms) VALUES ('a3', 'claude', 'u3', 'remote', 2, 'none', 1, 1)",
+        ),
+        (
+            "a raw key in secret_ref",
+            false,
+            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a4', 'local_v1', 'u4', 'custom', 3, 'none', 'http://127.0.0.1:8000/v1', 'sk-ant-raw', 1, 1)",
+        ),
+        (
+            "a custom source with a vault ref",
+            true,
+            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a4', 'local_v1', 'u4', 'custom', 3, 'none', 'http://127.0.0.1:8000/v1', 'vault:gw', 1, 1)",
+        ),
+        (
+            "a local source without its isolated home",
+            false,
+            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, created_at_ms, updated_at_ms) VALUES ('a5', 'codex', 'u5', 'local', 0, 'local_harness', 1, 1)",
+        ),
+        (
+            "a cliproxy source refreshed by the local harness",
+            false,
+            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a6', 'codex', 'u6', 'cliproxy', 0, 'local_harness', 'https://proxy', 'keychain:p', 1, 1)",
+        ),
+        (
+            "a generation that goes backwards",
+            false,
+            "UPDATE account_sources SET generation = 0 WHERE account_id = 'a1'",
+        ),
+        // model approvals
+        (
+            "an approval policy",
+            true,
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('implementer', 'gpt-6.3-astra', 1, 20, 1, 1)",
+        ),
+        (
+            "a quota floor over 100%",
+            false,
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('lead', 'm', 0, 101, 1, 1)",
+        ),
+        (
+            "a pending binding",
+            true,
+            "INSERT INTO model_approval_bindings (approval_id, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap1', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1, 'pending', 1)",
+        ),
+        (
+            "a second live binding for the exact tuple",
+            false,
+            "INSERT INTO model_approval_bindings (approval_id, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap2', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1, 'pending', 1)",
+        ),
+        (
+            "an unknown binding state",
+            false,
+            "INSERT INTO model_approval_bindings (approval_id, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap3', 'r', 'm', 'high', 'a1', 1, 1, 'expired', 1)",
+        ),
+        (
+            "using a pending binding",
+            false,
+            "UPDATE model_approval_bindings SET state = 'used', used_at_ms = 2 WHERE approval_id = 'ap1'",
+        ),
+        (
+            "approving it",
+            true,
+            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2, decided_by = 'owner' WHERE approval_id = 'ap1'",
+        ),
+        (
+            "using it",
+            true,
+            "UPDATE model_approval_bindings SET state = 'used', used_at_ms = 3 WHERE approval_id = 'ap1'",
+        ),
+        (
+            "reusing a used binding",
+            false,
+            "UPDATE model_approval_bindings SET state = 'approved' WHERE approval_id = 'ap1'",
+        ),
+        (
+            "a new binding once the old one is used",
+            true,
+            "INSERT INTO model_approval_bindings (approval_id, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap2', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1, 'pending', 4)",
+        ),
+        (
+            "rebinding a binding to another account generation",
+            false,
+            "UPDATE model_approval_bindings SET account_generation = 2 WHERE approval_id = 'ap2'",
+        ),
+        // update activation
+        (
+            "an update",
+            true,
+            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1); INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'agent', 1)",
+        ),
+        (
+            "a resume entry for an unknown update",
+            false,
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u-none', 'agent', 1)",
+        ),
+        (
+            "a committed flag without its timestamp",
+            false,
+            "UPDATE update_activations SET activation_committed = 1 WHERE update_id = 'u1'",
+        ),
+        (
+            "committing the activation",
+            true,
+            "UPDATE update_activations SET activation_committed = 1, activation_committed_at_ms = 2 WHERE update_id = 'u1'",
+        ),
+        (
+            "uncommitting it",
+            false,
+            "UPDATE update_activations SET activation_committed = 0, activation_committed_at_ms = NULL WHERE update_id = 'u1'",
+        ),
+        (
+            "resuming the agent",
+            true,
+            "UPDATE update_resume_list SET resumed_at_ms = 3 WHERE update_id = 'u1'",
+        ),
+        (
+            "resuming it twice",
+            false,
+            "UPDATE update_resume_list SET resumed_at_ms = 4 WHERE update_id = 'u1'",
+        ),
+        // rotation_attempts
+        (
+            "a rotation attempt",
+            true,
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id, to_account_id, reason, outcome, started_at_ms) VALUES ('r1', 'agent', 'claude', 'a1', 'a2', 'rate_limited', 'pending', 1)",
+        ),
+        (
+            "an unknown outcome",
+            false,
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms) VALUES ('r2', 'agent', 'claude', 'x', 'maybe', 1)",
+        ),
+        (
+            "a finished attempt without its end",
+            false,
+            "UPDATE rotation_attempts SET outcome = 'switched' WHERE attempt_id = 'r1'",
+        ),
+        (
+            "finishing it",
+            true,
+            "UPDATE rotation_attempts SET outcome = 'switched', finished_at_ms = 2 WHERE attempt_id = 'r1'",
+        ),
+        // import_sessions
+        (
+            "an import preview",
+            true,
+            "INSERT INTO import_sessions (import_id, actor, source_kind, source_path, state, created_at_ms, updated_at_ms) VALUES ('i1', 'owner', 'repo', '/r', 'previewed', 1, 1)",
+        ),
+        (
+            "an unknown import state",
+            false,
+            "INSERT INTO import_sessions (import_id, actor, source_kind, source_path, state, created_at_ms, updated_at_ms) VALUES ('i2', 'owner', 'repo', '/r', 'imported', 1, 1)",
+        ),
+        (
+            "committing an unstaged import",
+            false,
+            "UPDATE import_sessions SET state = 'committed' WHERE import_id = 'i1'",
+        ),
+        (
+            "staging",
+            true,
+            "UPDATE import_sessions SET state = 'staged' WHERE import_id = 'i1'",
+        ),
+        (
+            "committing",
+            true,
+            "UPDATE import_sessions SET state = 'committed' WHERE import_id = 'i1'",
+        ),
+        (
+            "cancelling a committed import",
+            false,
+            "UPDATE import_sessions SET state = 'cancelled' WHERE import_id = 'i1'",
+        ),
+        (
+            "removing it",
+            true,
+            "UPDATE import_sessions SET state = 'removed' WHERE import_id = 'i1'",
+        ),
+        (
+            "reviving a removed import",
+            false,
+            "UPDATE import_sessions SET state = 'staged' WHERE import_id = 'i1'",
+        ),
+        // design_approvals
+        (
+            "a pending design",
+            true,
+            "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms) VALUES ('p', 'n', 1, 'akort_design', 'ui/home.akort.design.json', 'd', 'pending', 1)",
+        ),
+        (
+            "a native design under another extension",
+            false,
+            "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms) VALUES ('p', 'n', 2, 'akort_design', 'ui/home.json', 'd', 'pending', 1)",
+        ),
+        (
+            "an unknown gate state",
+            false,
+            "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms) VALUES ('p', 'n', 2, 'external_fig', 'figma://f', 'd', 'skipped', 1)",
+        ),
+        (
+            "an approval without an approver",
+            false,
+            "UPDATE design_approvals SET gate_state = 'approved', decided_at_ms = 2 WHERE node_id = 'n'",
+        ),
+        (
+            "approving",
+            true,
+            "UPDATE design_approvals SET gate_state = 'approved', approver = 'owner', decided_at_ms = 2 WHERE node_id = 'n'",
+        ),
+        (
+            "swapping the approved artifact",
+            false,
+            "UPDATE design_approvals SET content_digest = 'd2' WHERE node_id = 'n'",
+        ),
+        (
+            "a waiver without a reason",
+            false,
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver, decided_at_ms, created_at_ms) VALUES ('p', 'w', 1, 'waived', 'owner', 1, 1)",
+        ),
+        (
+            "a waiver with a reason and no artifact",
+            true,
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver, decided_at_ms, waiver_reason, created_at_ms) VALUES ('p', 'w', 1, 'waived', 'owner', 1, 'backend only', 1)",
+        ),
+        (
+            "a pending gate without an artifact",
+            false,
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, created_at_ms) VALUES ('p', 'x', 1, 'pending', 1)",
+        ),
+        // browser_tab_policies
+        (
+            "a tab binding",
+            true,
+            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b1', 'agent', 'm', 'prof', '7', '0', 'doc', 'https://a.test', 'akort_tab_group', 'not_required', 1)",
+        ),
+        (
+            "a duplicate active binding",
+            false,
+            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b2', 'agent', 'm', 'prof', '7', '0', 'doc', 'https://a.test', 'akort_tab_group', 'not_required', 1)",
+        ),
+        (
+            "an unattached tab",
+            false,
+            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b3', 'agent', 'm', 'prof', '8', '0', 'doc', 'https://a.test', 'any_tab', 'not_required', 1)",
+        ),
+        (
+            "an unknown approval state",
+            false,
+            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b3', 'agent', 'm', 'prof', '8', '0', 'doc', 'https://a.test', 'user_attached', 'granted', 1)",
+        ),
+        (
+            "moving a binding to another document",
+            false,
+            "UPDATE browser_tab_policies SET document_id = 'doc2' WHERE binding_id = 'b1'",
+        ),
+        (
+            "revoking the binding",
+            true,
+            "UPDATE browser_tab_policies SET revoked_at_ms = 2 WHERE binding_id = 'b1'",
+        ),
+        (
+            "rebinding after revocation",
+            true,
+            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b2', 'agent', 'm', 'prof', '7', '0', 'doc', 'https://a.test', 'akort_tab_group', 'pending', 3)",
+        ),
+        // lane_completion_witnesses
+        (
+            "a witness",
+            true,
+            "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 1, 'cargo test', '[\"t\"]', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 101, 'dr', 'fail', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'dg', 'ok', 'cccccccccccccccccccccccccccccccccccccccc', '1 file', 1, 0, 1)",
+        ),
+        (
+            "a witness whose test ids are not a JSON array",
+            false,
+            "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 2, 'cargo test', 't', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 101, 'dr', 'fail', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'dg', 'ok', 'cccccccccccccccccccccccccccccccccccccccc', '1 file', 1, 0, 1)",
+        ),
+        (
+            "a witness with a non-hex sha",
+            false,
+            "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 2, 'cargo test', '[]', 'HEAD', 101, 'dr', 'fail', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'dg', 'ok', 'cccccccccccccccccccccccccccccccccccccccc', '1 file', 1, 0, 1)",
+        ),
+        (
+            "a witness with an over-long excerpt",
+            false,
+            "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 2, 'cargo test', '[]', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 101, 'dr', substr(hex(zeroblob(4097)), 1, 4097), 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'dg', 'ok', 'cccccccccccccccccccccccccccccccccccccccc', '1 file', 1, 0, 1)",
+        ),
+        (
+            "rewriting a witness",
+            false,
+            "UPDATE lane_completion_witnesses SET tests_failed = 1 WHERE plan_id = 'p'",
+        ),
+    ];
+    let failures: Vec<String> = cases
+        .iter()
+        .filter(|(_, expected, sql)| run(sql) != *expected)
+        .map(|(name, expected, _)| {
+            format!(
+                "{name}: expected {}",
+                if *expected { "accepted" } else { "refused" }
+            )
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "0012 constraints:\n{}",
+        failures.join("\n")
     );
 }

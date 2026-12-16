@@ -56,6 +56,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (9, include_str!("../migrations/0009_mesh_runtime.sql")),
     (10, include_str!("../migrations/0010_credential_fences.sql")),
     (11, include_str!("../migrations/0011_peer_lane.sql")),
+    (
+        12,
+        include_str!("../migrations/0012_wave4_v1_completion.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -1740,10 +1744,16 @@ fn migrate_receipts_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), DaemonError
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
+    migrate_through(conn, i64::MAX)
+}
+
+/// Applies the shipped migrations up to `last_version`, so upgrade tests can build a real older database.
+#[doc(hidden)]
+pub fn migrate_through(conn: &mut Connection, last_version: i64) -> Result<(), DaemonError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)",
     )?;
-    for (version, sql) in MIGRATIONS {
+    for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= last_version) {
         let shipped = digest_hex(&[sql.as_bytes()]);
         let recorded: Option<String> = conn
             .query_row(
@@ -1776,6 +1786,278 @@ fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
         }
     }
     Ok(())
+}
+
+/// An owner-issued, read-only grant letting one principal or agent read a thread in another mission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadReadGrant {
+    pub grant_id: String,
+    pub grantor_principal: String,
+    pub grantee_kind: String,
+    pub grantee_id: String,
+    pub target_thread_id: String,
+    pub target_mission_id: String,
+    pub created_at_ms: i64,
+}
+
+pub fn insert_thread_read_grant(
+    conn: &Connection,
+    grant: &ThreadReadGrant,
+) -> Result<(), DaemonError> {
+    conn.execute(
+        "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id,
+           target_thread_id, target_mission_id, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            grant.grant_id,
+            grant.grantor_principal,
+            grant.grantee_kind,
+            grant.grantee_id,
+            grant.target_thread_id,
+            grant.target_mission_id,
+            grant.created_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn active_thread_read_grant(
+    conn: &Connection,
+    grantee_kind: &str,
+    grantee_id: &str,
+    target_thread_id: &str,
+) -> Result<Option<ThreadReadGrant>, DaemonError> {
+    Ok(conn
+        .query_row(
+            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
+                    target_mission_id, created_at_ms
+             FROM thread_read_grants
+             WHERE grantee_kind = ?1 AND grantee_id = ?2 AND target_thread_id = ?3
+               AND revoked_at_ms IS NULL",
+            params![grantee_kind, grantee_id, target_thread_id],
+            |row| {
+                Ok(ThreadReadGrant {
+                    grant_id: row.get(0)?,
+                    grantor_principal: row.get(1)?,
+                    grantee_kind: row.get(2)?,
+                    grantee_id: row.get(3)?,
+                    target_thread_id: row.get(4)?,
+                    target_mission_id: row.get(5)?,
+                    created_at_ms: row.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Returns false when the grant is unknown or already revoked.
+pub fn revoke_thread_read_grant(
+    conn: &Connection,
+    grant_id: &str,
+    revoked_by: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let changed = conn.execute(
+        "UPDATE thread_read_grants SET revoked_at_ms = ?2, revoked_by = ?3
+         WHERE grant_id = ?1 AND revoked_at_ms IS NULL",
+        params![grant_id, now_ms, revoked_by],
+    )?;
+    Ok(changed == 1)
+}
+
+/// The F165 red-before-green record; the proto `RedBeforeGreen` message mirrors these fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneCompletionWitness {
+    pub plan_id: String,
+    pub node_id: String,
+    pub attempt: i64,
+    pub test_command: String,
+    pub test_ids: Vec<String>,
+    pub red_at_sha: String,
+    pub red_exit_code: i64,
+    pub red_output_digest: String,
+    pub red_excerpt: String,
+    pub green_at_sha: String,
+    pub green_exit_code: i64,
+    pub green_output_digest: String,
+    pub green_excerpt: String,
+    pub head_sha: String,
+    pub diffstat: String,
+    pub tests_passed: i64,
+    pub tests_failed: i64,
+    pub recorded_at: i64,
+}
+
+pub fn record_lane_completion_witness(
+    conn: &Connection,
+    witness: &LaneCompletionWitness,
+) -> Result<(), DaemonError> {
+    conn.execute(
+        "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids,
+           red_at_sha, red_exit_code, red_output_digest, red_excerpt,
+           green_at_sha, green_exit_code, green_output_digest, green_excerpt,
+           head_sha, diffstat, tests_passed, tests_failed, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        params![
+            witness.plan_id,
+            witness.node_id,
+            witness.attempt,
+            witness.test_command,
+            serde_json::to_string(&witness.test_ids)?,
+            witness.red_at_sha,
+            witness.red_exit_code,
+            witness.red_output_digest,
+            witness.red_excerpt,
+            witness.green_at_sha,
+            witness.green_exit_code,
+            witness.green_output_digest,
+            witness.green_excerpt,
+            witness.head_sha,
+            witness.diffstat,
+            witness.tests_passed,
+            witness.tests_failed,
+            witness.recorded_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn read_lane_completion_witness(
+    conn: &Connection,
+    plan_id: &str,
+    node_id: &str,
+    attempt: i64,
+) -> Result<Option<LaneCompletionWitness>, DaemonError> {
+    let row = conn
+        .query_row(
+            "SELECT test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt,
+                    green_at_sha, green_exit_code, green_output_digest, green_excerpt,
+                    head_sha, diffstat, tests_passed, tests_failed, recorded_at
+             FROM lane_completion_witnesses WHERE plan_id = ?1 AND node_id = ?2 AND attempt = ?3",
+            params![plan_id, node_id, attempt],
+            |row| {
+                let test_ids: String = row.get(1)?;
+                Ok((
+                    test_ids,
+                    LaneCompletionWitness {
+                        plan_id: plan_id.to_owned(),
+                        node_id: node_id.to_owned(),
+                        attempt,
+                        test_command: row.get(0)?,
+                        test_ids: Vec::new(),
+                        red_at_sha: row.get(2)?,
+                        red_exit_code: row.get(3)?,
+                        red_output_digest: row.get(4)?,
+                        red_excerpt: row.get(5)?,
+                        green_at_sha: row.get(6)?,
+                        green_exit_code: row.get(7)?,
+                        green_output_digest: row.get(8)?,
+                        green_excerpt: row.get(9)?,
+                        head_sha: row.get(10)?,
+                        diffstat: row.get(11)?,
+                        tests_passed: row.get(12)?,
+                        tests_failed: row.get(13)?,
+                        recorded_at: row.get(14)?,
+                    },
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(test_ids, witness)| {
+        Ok(LaneCompletionWitness {
+            test_ids: serde_json::from_str(&test_ids)?,
+            ..witness
+        })
+    })
+    .transpose()
+}
+
+/// The agents a daemon update must resume, and whether the candidate's activation committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateResumeList {
+    pub update_id: String,
+    pub activation_committed_at_ms: Option<i64>,
+    /// `(agent_id, resumed_at_ms)` in agent id order.
+    pub agents: Vec<(String, Option<i64>)>,
+}
+
+/// Records the resume list before the predecessor fences its writes; call inside the writer transaction.
+pub fn put_update_resume_list(
+    conn: &Connection,
+    update_id: &str,
+    agent_ids: &[String],
+    now_ms: i64,
+) -> Result<(), DaemonError> {
+    conn.execute(
+        "INSERT INTO update_activations (update_id, listed_at_ms) VALUES (?1, ?2)",
+        params![update_id, now_ms],
+    )?;
+    let mut insert = conn.prepare(
+        "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES (?1, ?2, ?3)",
+    )?;
+    for agent_id in agent_ids {
+        insert.execute(params![update_id, agent_id, now_ms])?;
+    }
+    Ok(())
+}
+
+pub fn get_update_resume_list(
+    conn: &Connection,
+    update_id: &str,
+) -> Result<Option<UpdateResumeList>, DaemonError> {
+    let Some(activation_committed_at_ms) = conn
+        .query_row(
+            "SELECT activation_committed_at_ms FROM update_activations WHERE update_id = ?1",
+            params![update_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let agents = conn
+        .prepare(
+            "SELECT agent_id, resumed_at_ms FROM update_resume_list
+             WHERE update_id = ?1 ORDER BY agent_id",
+        )?
+        .query_map(params![update_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(Some(UpdateResumeList {
+        update_id: update_id.to_owned(),
+        activation_committed_at_ms,
+        agents,
+    }))
+}
+
+/// Returns true only for the call that commits the activation; a replay is a no-op.
+pub fn commit_update_activation(
+    conn: &Connection,
+    update_id: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let changed = conn.execute(
+        "UPDATE update_activations SET activation_committed = 1, activation_committed_at_ms = ?2
+         WHERE update_id = ?1 AND activation_committed = 0",
+        params![update_id, now_ms],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Returns true only for the first resume after a committed activation, so a resume never runs twice.
+pub fn mark_update_agent_resumed(
+    conn: &Connection,
+    update_id: &str,
+    agent_id: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let changed = conn.execute(
+        "UPDATE update_resume_list SET resumed_at_ms = ?3
+         WHERE update_id = ?1 AND agent_id = ?2 AND resumed_at_ms IS NULL
+           AND EXISTS (SELECT 1 FROM update_activations a
+                       WHERE a.update_id = ?1 AND a.activation_committed = 1)",
+        params![update_id, agent_id, now_ms],
+    )?;
+    Ok(changed == 1)
 }
 
 fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> {
@@ -3703,5 +3985,172 @@ mod tests {
         assert_eq!(committed, 0, "the flushed lock rolled back with the tx");
         store.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wave4_db() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("open memory db");
+        migrate(&mut conn).expect("migrate");
+        conn
+    }
+
+    fn grant(id: &str, grantee: &str, thread: &str) -> ThreadReadGrant {
+        ThreadReadGrant {
+            grant_id: id.into(),
+            grantor_principal: "owner".into(),
+            grantee_kind: "agent".into(),
+            grantee_id: grantee.into(),
+            target_thread_id: thread.into(),
+            target_mission_id: "mission-b".into(),
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn thread_read_grant_is_active_until_revoked_and_then_regrantable() {
+        let conn = wave4_db();
+        let first = grant("g1", "agent-a", "thread-b");
+        insert_thread_read_grant(&conn, &first).expect("grant");
+        assert_eq!(
+            active_thread_read_grant(&conn, "agent", "agent-a", "thread-b").expect("lookup"),
+            Some(first.clone())
+        );
+        assert_eq!(
+            active_thread_read_grant(&conn, "agent", "agent-a", "thread-c").expect("lookup"),
+            None,
+            "a grant covers exactly its target thread"
+        );
+        assert!(
+            insert_thread_read_grant(&conn, &grant("g2", "agent-a", "thread-b")).is_err(),
+            "one active grant per grantee and thread"
+        );
+        assert!(revoke_thread_read_grant(&conn, "g1", "owner", 2).expect("revoke"));
+        assert!(!revoke_thread_read_grant(&conn, "g1", "owner", 3).expect("re-revoke"));
+        assert_eq!(
+            active_thread_read_grant(&conn, "agent", "agent-a", "thread-b").expect("lookup"),
+            None
+        );
+        insert_thread_read_grant(&conn, &grant("g2", "agent-a", "thread-b")).expect("regrant");
+        assert!(
+            conn.execute(
+                "UPDATE thread_read_grants SET revoked_at_ms = NULL, revoked_by = NULL WHERE grant_id = 'g1'",
+                []
+            )
+            .is_err(),
+            "a revoked grant never comes back"
+        );
+    }
+
+    fn witness() -> LaneCompletionWitness {
+        LaneCompletionWitness {
+            plan_id: "plan-1".into(),
+            node_id: "node-1".into(),
+            attempt: 1,
+            test_command: "cargo test -p akort-daemon".into(),
+            test_ids: vec!["storage::tests::red".into()],
+            red_at_sha: "a".repeat(40),
+            red_exit_code: 101,
+            red_output_digest: "d-red".into(),
+            red_excerpt: "assertion failed".into(),
+            green_at_sha: "b".repeat(40),
+            green_exit_code: 0,
+            green_output_digest: "d-green".into(),
+            green_excerpt: "test result: ok".into(),
+            head_sha: "c".repeat(40),
+            diffstat: " 1 file changed, 2 insertions(+)".into(),
+            tests_passed: 1,
+            tests_failed: 0,
+            recorded_at: 7,
+        }
+    }
+
+    #[test]
+    fn lane_completion_witness_round_trips_and_is_written_once() {
+        let conn = wave4_db();
+        let w = witness();
+        record_lane_completion_witness(&conn, &w).expect("record");
+        assert_eq!(
+            read_lane_completion_witness(&conn, "plan-1", "node-1", 1).expect("read"),
+            Some(w.clone())
+        );
+        assert_eq!(
+            read_lane_completion_witness(&conn, "plan-1", "node-1", 2).expect("read"),
+            None
+        );
+        assert!(
+            record_lane_completion_witness(&conn, &w).is_err(),
+            "one witness per attempt"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE lane_completion_witnesses SET green_exit_code = 0",
+                []
+            )
+            .is_err(),
+            "a witness is immutable"
+        );
+        let refused = |w: LaneCompletionWitness| record_lane_completion_witness(&conn, &w).is_err();
+        assert!(
+            refused(LaneCompletionWitness {
+                attempt: 2,
+                red_excerpt: "x".repeat(4097),
+                ..witness()
+            }),
+            "red excerpt is bounded to 4096 bytes"
+        );
+        assert!(
+            refused(LaneCompletionWitness {
+                attempt: 2,
+                green_excerpt: "é".repeat(2049),
+                ..witness()
+            }),
+            "the excerpt bound counts bytes, not characters"
+        );
+        assert!(
+            refused(LaneCompletionWitness {
+                attempt: 2,
+                red_exit_code: 0,
+                ..witness()
+            }),
+            "a red run that passed is not red"
+        );
+        assert!(
+            refused(LaneCompletionWitness {
+                attempt: 2,
+                green_exit_code: 1,
+                ..witness()
+            }),
+            "a green run that failed is not green"
+        );
+        let edge = LaneCompletionWitness {
+            attempt: 2,
+            red_excerpt: "x".repeat(4096),
+            ..witness()
+        };
+        record_lane_completion_witness(&conn, &edge).expect("4096 bytes fits");
+    }
+
+    #[test]
+    fn update_resume_list_resumes_each_agent_once_after_activation() {
+        let conn = wave4_db();
+        let agents = vec!["agent-2".to_owned(), "agent-1".to_owned()];
+        put_update_resume_list(&conn, "upd-1", &agents, 10).expect("put");
+        assert!(put_update_resume_list(&conn, "upd-1", &agents, 11).is_err());
+        assert!(
+            !mark_update_agent_resumed(&conn, "upd-1", "agent-1", 12).expect("early resume"),
+            "nothing resumes before the activation commits"
+        );
+        assert!(commit_update_activation(&conn, "upd-1", 13).expect("commit"));
+        assert!(!commit_update_activation(&conn, "upd-1", 14).expect("replay"));
+        assert!(mark_update_agent_resumed(&conn, "upd-1", "agent-1", 15).expect("resume"));
+        assert!(!mark_update_agent_resumed(&conn, "upd-1", "agent-1", 16).expect("replay"));
+        assert_eq!(
+            get_update_resume_list(&conn, "upd-1").expect("get"),
+            Some(UpdateResumeList {
+                update_id: "upd-1".into(),
+                activation_committed_at_ms: Some(13),
+                agents: vec![("agent-1".into(), Some(15)), ("agent-2".into(), None)],
+            })
+        );
+        assert_eq!(get_update_resume_list(&conn, "upd-x").expect("get"), None);
     }
 }
