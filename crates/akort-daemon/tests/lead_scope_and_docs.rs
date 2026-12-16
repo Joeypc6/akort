@@ -1723,8 +1723,8 @@ async fn rebuild_index_baselines_the_real_architecture_docs_as_external() {
     );
     assert_eq!(
         (files, sections),
-        (9, 87),
-        "expected baseline 9 files / 87 H2-H3 sections"
+        (10, 94),
+        "expected baseline 10 files / 94 H2-H3 sections"
     );
     let hits = docs(
         &daemon,
@@ -1744,7 +1744,7 @@ async fn rebuild_index_baselines_the_real_architecture_docs_as_external() {
     )
     .await
     .expect("index");
-    assert_eq!(ids_of(&external, "docs").len(), 9);
+    assert_eq!(ids_of(&external, "docs").len(), 10);
     let refuse = docs(
         &daemon,
         &lead,

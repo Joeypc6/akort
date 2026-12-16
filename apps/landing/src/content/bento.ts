@@ -6,7 +6,7 @@ export const BENTO_COPY = {
   headingMuted: "Stays out of your way.",
   connect: {
     title: "Your machines, zero cloud lock-in",
-    body: "Connect over Tailscale with a one-time pairing code, or self-host the sync server. Control your desktop, Mac or build box from desktop or mobile.",
+    body: "Connect over Tailscale with a one-time pairing code, or self-host the sync server. Control your desktop or build box from desktop or mobile.",
     alt: "Akort Desktop remote connect screen with a Tailscale pairing code and a sync server option.",
     mobileCrop: { width: 982, height: 614, x: -375, y: -108 },
     mobileHeight: 294,

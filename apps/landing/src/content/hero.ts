@@ -28,8 +28,8 @@ export const HERO_COPY = {
       id: "inline-chat",
       label: "Live Steer",
       caption:
-        "Open any delegated agent inline to watch tool runs, tests, and lossless model handoffs — or steer direction mid-turn.",
-      alt: "Akort workspace showing the Coordinator thread beside an active Map view agent running file edits, cargo tests, and a lossless context handoff.",
+        "Open any delegated agent inline to watch tool runs, tests, and model handoffs — or steer direction mid-turn.",
+      alt: "Akort workspace showing the Coordinator thread beside an active Map view agent running file edits, cargo tests, and a context handoff.",
       mobileCrop: { width: 920, height: 575, x: -460, y: -110 },
     },
     {
@@ -48,7 +48,7 @@ export const MISSION_COPY = {
   eyebrow: "Plan DAG · File Locks",
   titleLead: "Conflicts caught before Run,",
   titleTail: "not at merge.",
-  body: "Slice a mission into a visual Plan DAG of dependent seams and parallel lanes. File locks stop sibling agents from clobbering each other; UI lanes enforce design sign-off before coding starts.",
+  body: "Slice a mission into a visual Plan DAG of dependent seams and parallel lanes. File locks stop sibling agents from clobbering each other; UI lanes can go through a spec review before any code is written.",
   shotAlt:
     "Akort plan canvas with per-node status, a file-conflict warning on the Location stream lane and a Run ready action.",
   annotation: { label: "Conflict", text: "Conflict caught before Run" },
@@ -59,7 +59,7 @@ export const ROUTING_COPY = {
   eyebrow: "Routing & governance",
   titleLead: "Claude writes. Codex reviews.",
   titleTail: "Nothing burns scarce quota unasked.",
-  body: "Pin each role to its own model chain and account pool. Switch models mid-thread with lossless Context Handoff and enforce cross-family code reviews.",
+  body: "Pin each role to its own model chain and account pool. Switch models mid-thread with Context Handoff, a compact summary packet that carries the thread forward, and enforce cross-family code reviews.",
   soonLabel: "Arriving in 1.0",
   soon: "Arriving in 1.0: quota guardrails with 1-click approval before touching scarce models, and auto-resume when Wi-Fi or a provider drops.",
   shotAlt:

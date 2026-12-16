@@ -14,12 +14,12 @@ export const ECONOMICS_COPY = {
     {
       lead: "13.6",
       tail: "%",
-      text: "Total token spend burned by a single unrotated coordinator (2.72B tokens). Akort enforces lossless context rotation automatically.",
+      text: "Total token spend burned by a single unrotated coordinator (2.72B tokens). Akort sets per-role context caps that flag a coordinator before it balloons.",
     },
     {
       lead: "2",
       tail: " rounds",
-      text: "Hard warm-reviewer cap with Round 2 scope freeze enforced in daemon code, not prompts.",
+      text: "Default review budget per plan node, counted in daemon code, not prompts. Each round past the second needs an open P0/P1 finding on production code and a one-time Lead override.",
     },
   ],
   source: "Source: Dec 2026 audit, 2,453 production coding threads, 20.0B input / 134M output tokens.",

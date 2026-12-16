@@ -4,19 +4,26 @@ export const INSTALL_COPY = {
   id: "install",
   headingId: "install-heading",
   heading: "Take back the loop",
-  blockLabel: "Build from source",
-  commandsLabel: "Build from source commands",
+  blockLabel: "Build from source (Linux)",
+  commandsLabel: "Build from source commands for Linux",
   lines: [
     { id: "clone", command: "git clone https://github.com/akort-org/akort && cd akort" },
-    { id: "build", command: "cargo build --release -p akort-daemon -p akort-desktop" },
-    { id: "terminal-1", comment: "# Terminal 1: the daemon keeps running" },
+    {
+      id: "build",
+      command: "cargo build --release -p akort-daemon -p akort-mcp-bridge -p akort-desktop",
+    },
+    {
+      id: "terminal-1",
+      comment: "# Terminal 1: the daemon keeps running. Map a workspace id to your repo and point Claude at the bridge",
+    },
+    { id: "os-note", comment: "# Linux only for now: macOS builds are coming" },
     {
       id: "daemon",
       command:
-        'cargo run --release -p akort-daemon --bin akortd -- --state-dir "${XDG_STATE_HOME:-$HOME/.local/state}/akort"',
+        './target/release/akortd --state-dir "${AKORT_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/akort}" --seed-atlas --workspace beacon="$PWD" --mcp-bridge "$PWD/target/release/akort-mcp-bridge"',
     },
-    { id: "terminal-2", comment: "# Terminal 2 (in the akort checkout): the desktop app" },
-    { id: "desktop", command: "cargo run --release -p akort-desktop" },
+    { id: "terminal-2", comment: "# Terminal 2 (in the akort checkout): the desktop app, then start a thread in the Beacon project" },
+    { id: "desktop", command: "./target/release/akort-desktop" },
   ],
   copy: {
     idle: "Copy",
