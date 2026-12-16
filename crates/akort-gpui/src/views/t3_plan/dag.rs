@@ -1,24 +1,16 @@
-use super::graph::{
-    DependencyHighlight, FilteredPlan, PlanEdgeKind, PlanNodeKind, T3PlanDagLayout,
-};
+use super::graph::{DependencyHighlight, FilteredPlan, PlanEdgeKind, T3PlanDagLayout};
 use super::state::{
     T3_PLAN_ZOOM_STEP, T3PlanDragState, T3PlanUiRegistry, center_camera_on_rect, effective_camera,
     ensure_window_closed_observer, fit_camera, move_camera, start_camera_tween, zoom_at,
 };
-use super::style::{edge_color, kind_style, status_icon, status_style};
+use super::style::{card_bg, card_border, edge_color, status_pill_label, status_style};
 use crate::views::shortcuts::{ZoomIn, ZoomOut, ZoomReset};
-use crate::{
-    components,
-    layout::Rect,
-    perf::{Camera, Lod, lod_for_zoom},
-    session::DesktopSession,
-    theme,
-};
+use crate::{components, layout::Rect, perf::Camera, session::DesktopSession, theme};
 use gpui::{
-    AnyElement, Bounds, Context, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder,
-    PinchEvent, Pixels, ScrollEvent, StatefulInteractiveElement, Styled, Window, WindowId, canvas,
-    div, fill, point, px, size,
+    AnyElement, Bounds, Context, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
+    KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
+    PathBuilder, PinchEvent, Pixels, ScrollEvent, StatefulInteractiveElement, Styled, Window,
+    WindowId, canvas, div, fill, point, prelude::FluentBuilder as _, px, size,
 };
 
 fn dimensions(bounds: Option<Bounds<Pixels>>, fallback: (f32, f32)) -> (f32, f32) {
@@ -288,7 +280,7 @@ pub(super) fn render_dag(
                 fallback,
             );
             let to = fit_camera(world, w, h);
-            start_camera_tween(window, world, w, h, to, false, cx);
+            start_camera_tween(window, world, w, h, to, true, cx);
         }))
         .on_action(cx.listener(move |_, _: &ZoomIn, window, cx| {
             let (w, h) = dimensions(
@@ -472,7 +464,6 @@ pub(super) fn render_dag(
             }),
         )
         .child(backdrop);
-    let lod = lod_for_zoom(camera.zoom);
     for placed in &dag_layout.nodes {
         if !filtered.visible_ids.contains(&placed.id) {
             continue;
@@ -487,9 +478,14 @@ pub(super) fn render_dag(
         }
         let status = filtered.effective_statuses[&node.id];
         let ss = status_style(status);
-        let ks = kind_style(PlanNodeKind::parse(&node.kind));
         let active = selected.as_deref() == Some(node.id.as_str());
         let dim = highlight.is_active() && !highlight.is_node_related(&node.id);
+        let z = camera.zoom;
+        let hidden_deps = filtered
+            .hidden_dep_counts
+            .get(&node.id)
+            .copied()
+            .unwrap_or(0);
         let id = node.id.clone();
         let mut card = div()
             .id(SharedId::for_node(&id))
@@ -498,11 +494,20 @@ pub(super) fn render_dag(
             .top(px(y))
             .w(px(w))
             .h(px(h))
+            .flex()
+            .flex_row()
             .overflow_hidden()
-            .rounded(px(6.0))
-            .bg(theme::PANEL)
+            .rounded(px((8.0 * z).clamp(4.0, 10.0)))
+            .bg(card_bg(status))
             .border_1()
-            .border_color(if active { theme::PRIMARY } else { ss.accent })
+            .border_color(card_border(status, active))
+            .cursor_pointer()
+            .when(dim, |el| el.opacity(0.35))
+            .when(hidden_deps > 0, |el| {
+                el.tooltip(components::text_tooltip(format!(
+                    "{hidden_deps} hidden dependents"
+                )))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_, _, window, cx| {
@@ -513,63 +518,127 @@ pub(super) fn render_dag(
                     window.refresh();
                 }),
             )
-            .child(div().w_full().h(px(2.5)).bg(ss.accent));
-        if lod != Lod::Micro {
-            card = card
-                .child(
-                    div()
-                        .px(px(7.0))
-                        .pt(px(4.0))
-                        .flex()
-                        .gap(px(6.0))
-                        .items_center()
-                        .child(status_icon(format!("t3-status-{}", node.id), status, 12.0))
-                        .child(components::text(10.0 + bump, ks.fg, node.kind.clone()))
-                        .child(components::text(10.0 + bump, theme::MUTED, node.id.clone())),
-                )
-                .child(div().px(px(7.0)).child(components::text(
-                    12.0 + bump,
-                    if dim { theme::MUTED } else { theme::BODY },
-                    node.title.clone(),
-                )));
-        }
-        if lod == Lod::Full {
-            let mut labels = vec![status.label().to_owned()];
-            if node.review_pending {
-                labels.push("Review".into());
-            }
-            let findings = filtered.findings_by_node.get(&node.id).map_or(0, Vec::len);
-            if findings > 0 {
-                labels.push(format!("F:{findings}"));
-            }
-            if filtered
-                .decisions_by_node
-                .get(&node.id)
-                .is_some_and(|d| !d.is_empty())
-            {
-                labels.push("Decision".into());
-            }
-            let hidden = filtered
-                .hidden_prereq_counts
-                .get(&node.id)
-                .copied()
-                .unwrap_or(0);
-            if hidden > 0 {
-                labels.push(format!("+{hidden} hidden"));
-            }
-            if let Some(hidden) = filtered.hidden_dep_counts.get(&node.id) {
-                labels.push(format!("{hidden} dependents hidden"));
-            }
-            if node.thread_id.is_some() {
-                labels.push("\u{2197}".into());
-            }
-            card = card.child(
-                div().px(px(7.0)).flex().gap(px(5.0)).children(
-                    labels
-                        .into_iter()
-                        .map(|s| components::text(9.0 + bump, theme::MUTED, s)),
-                ),
+            .child(
+                div()
+                    .w(px((3.5 * z).clamp(2.0, 5.0)))
+                    .h_full()
+                    .flex_none()
+                    .bg(ss.accent),
             );
+        if h >= 16.0 {
+            let title = || {
+                div()
+                    .min_w_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(if h < 30.0 {
+                        (10.0 * z).clamp(7.5, 10.5)
+                    } else {
+                        (13.0 * z).clamp(9.5, 16.0)
+                    }))
+                    .text_color(theme::INK)
+                    .truncate()
+                    .child(node.title.clone())
+            };
+            let metadata = || {
+                div()
+                    .min_w_0()
+                    .text_size(px((11.0 * z).clamp(8.5, 13.5)))
+                    .text_color(theme::MUTED)
+                    .truncate()
+                    .child(format!("{} \u{00B7} {}", node.kind, node.id))
+            };
+            let status_pill = || {
+                div()
+                    .flex_none()
+                    .rounded_full()
+                    .bg(ss.fill)
+                    .px(px((8.0 * z).clamp(4.0, 10.0)))
+                    .py(px((1.5 * z).clamp(1.0, 2.5)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px((10.5 * z).clamp(8.0, 13.0)))
+                    .text_color(ss.accent)
+                    .child(status_pill_label(status))
+            };
+            let mut content = div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .px(px((10.0 * z).clamp(4.0, 12.0)))
+                .py(px((7.0 * z).clamp(3.0, 9.0)));
+            if h < 30.0 {
+                content = content.justify_center().child(title());
+            } else if h < 54.0 {
+                content = content.justify_between().child(title()).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px((5.0 * z).clamp(3.0, 6.0)))
+                        .overflow_hidden()
+                        .child(status_pill())
+                        .child(metadata()),
+                );
+            } else {
+                let mut labels = Vec::new();
+                if node.review_pending {
+                    labels.push((
+                        "review".to_owned(),
+                        super::style::status_color(super::graph::PlanNodeStatus::Blocked),
+                    ));
+                }
+                let findings = filtered.findings_by_node.get(&node.id).map_or(0, Vec::len);
+                if findings > 0 {
+                    labels.push((
+                        format!("F:{findings}"),
+                        super::style::status_color(super::graph::PlanNodeStatus::Failed),
+                    ));
+                }
+                if filtered
+                    .decisions_by_node
+                    .get(&node.id)
+                    .is_some_and(|d| !d.is_empty())
+                {
+                    labels.push((
+                        "decision".to_owned(),
+                        super::style::status_color(super::graph::PlanNodeStatus::Blocked),
+                    ));
+                }
+                let hidden = filtered
+                    .hidden_prereq_counts
+                    .get(&node.id)
+                    .copied()
+                    .unwrap_or(0);
+                if hidden > 0 {
+                    labels.push((format!("+{hidden}"), theme::MUTED));
+                }
+                if node.thread_id.is_some() {
+                    labels.push(("\u{2197}".into(), theme::MUTED));
+                }
+                let row = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px((5.0 * z).clamp(3.0, 6.0)))
+                    .overflow_hidden()
+                    .child(status_pill())
+                    .children(labels.into_iter().map(|(label, color)| {
+                        div()
+                            .flex_none()
+                            .rounded_full()
+                            .bg(theme::RAISED)
+                            .px(px((5.0 * z).clamp(3.0, 6.0)))
+                            .text_size(px((9.0 * z).clamp(7.5, 11.0)))
+                            .text_color(color)
+                            .child(label)
+                    }));
+                content = content
+                    .justify_between()
+                    .child(title())
+                    .child(metadata())
+                    .child(row);
+            }
+            card = card.child(content);
         }
         stage = stage.child(card);
     }
@@ -649,7 +718,7 @@ pub(super) fn render_dag(
                             .stage_bounds,
                         fallback,
                     );
-                    start_camera_tween(window, world, w, h, fit_camera(world, w, h), false, cx);
+                    start_camera_tween(window, world, w, h, fit_camera(world, w, h), true, cx);
                 },
             )),
         )

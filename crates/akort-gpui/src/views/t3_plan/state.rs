@@ -107,6 +107,21 @@ pub fn fit_camera(world: Rect, vp_w: f32, vp_h: f32) -> Camera {
     center_camera_on_rect(world, zoom, vp_w, vp_h)
 }
 
+pub fn initial_camera(world: Rect, vp_w: f32, vp_h: f32) -> Camera {
+    let fit = fit_camera(world, vp_w, vp_h);
+    if fit.zoom >= 0.85 {
+        fit
+    } else {
+        Camera {
+            pan: (
+                world.x - T3_FIT_PADDING / 0.90,
+                world.y - T3_FIT_PADDING / 0.90,
+            ),
+            zoom: 0.90,
+        }
+    }
+}
+
 /// Zooms around a stage-local anchor, clamped to the Plan zoom range.
 pub fn zoom_at(camera: &mut Camera, anchor: (f32, f32), target_zoom: f32) {
     camera.zoom_at(anchor, target_zoom.clamp(T3_ZOOM_MIN, T3_ZOOM_MAX));
@@ -415,7 +430,7 @@ impl T3PlanWindowSlot {
                 zoom: self.camera.zoom.clamp(T3_ZOOM_MIN, T3_ZOOM_MAX),
             };
         }
-        fit_camera(world, viewport.0, viewport.1)
+        initial_camera(world, viewport.0, viewport.1)
     }
 
     /// Moves to `to`, tweening unless motion is reduced or the camera is already there.
@@ -467,7 +482,7 @@ impl T3PlanWindowSlot {
             return true;
         };
         let to = fit_camera(self.last_world, viewport.0, viewport.1);
-        self.animate_to(to, false, reduce_motion, viewport, now);
+        self.animate_to(to, true, reduce_motion, viewport, now);
         true
     }
 }
@@ -932,6 +947,33 @@ mod tests {
     }
 
     #[test]
+    fn initial_camera_fits_small_world_and_anchors_large_world() {
+        let small = Rect::new(25.0, 40.0, 200.0, 100.0);
+        assert_eq!(
+            initial_camera(small, 1000.0, 600.0),
+            fit_camera(small, 1000.0, 600.0)
+        );
+        let large = Rect::new(25.0, 40.0, 4000.0, 3000.0);
+        let initial = initial_camera(large, 1000.0, 600.0);
+        assert_eq!(initial.zoom, 0.90);
+        let top_left = initial.world_to_screen((large.x, large.y));
+        assert!((top_left.0 - T3_FIT_PADDING).abs() < 1e-4);
+        assert!((top_left.1 - T3_FIT_PADDING).abs() < 1e-4);
+        assert!(fit_camera(large, 1000.0, 600.0).zoom < 0.85);
+        let mut slot = T3PlanWindowSlot {
+            last_world: large,
+            ..Default::default()
+        };
+        painted(&mut slot, 1000.0, 600.0);
+        assert!(slot.fit(true, Instant::now()));
+        assert!(slot.camera_custom);
+        assert_eq!(
+            slot.effective_camera(large, (1000.0, 600.0), Instant::now()),
+            fit_camera(large, 1000.0, 600.0)
+        );
+    }
+
+    #[test]
     fn zoom_steps_clamp_and_anchor_the_stage_centre() {
         let mut slot = T3PlanWindowSlot::default();
         let now = Instant::now();
@@ -998,7 +1040,7 @@ mod tests {
 
         painted(&mut reduced, 800.0, 600.0);
         assert!(reduced.fit(true, now));
-        assert!(!reduced.camera_custom);
+        assert!(reduced.camera_custom);
     }
 
     #[test]

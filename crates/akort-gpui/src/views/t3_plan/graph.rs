@@ -493,7 +493,7 @@ enum Slot {
 }
 pub fn layout_history_plan_dag(filtered: &FilteredPlan<'_>) -> T3PlanDagLayout {
     const W: f32 = 236.0;
-    const H: f32 = 106.0;
+    const H: f32 = 90.0;
     const X: f32 = 312.0;
     const Y: f32 = 138.0;
     const STANDALONE_BAND_GAP: f32 = 256.0;

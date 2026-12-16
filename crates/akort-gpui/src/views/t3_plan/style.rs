@@ -100,6 +100,36 @@ pub const fn status_color(status: PlanNodeStatus) -> Token {
     }
 }
 
+pub const fn card_bg(status: PlanNodeStatus) -> Token {
+    match status {
+        PlanNodeStatus::Running => Token(0x091A15),
+        PlanNodeStatus::Ready => Token(0x0B1324),
+        PlanNodeStatus::Pending => Token(0x121216),
+        PlanNodeStatus::Blocked => Token(0x1C150A),
+        PlanNodeStatus::Failed => Token(0x1E0E12),
+        PlanNodeStatus::Done => Token(0x0C1714),
+    }
+}
+
+pub fn card_border(status: PlanNodeStatus, selected: bool) -> Hsla {
+    if selected {
+        status_color(status).hsla()
+    } else {
+        status_color(status).alpha(0.34)
+    }
+}
+
+pub const fn status_pill_label(status: PlanNodeStatus) -> &'static str {
+    match status {
+        PlanNodeStatus::Running => "running",
+        PlanNodeStatus::Ready => "ready",
+        PlanNodeStatus::Pending => "pending",
+        PlanNodeStatus::Blocked => "blocked",
+        PlanNodeStatus::Failed => "failed",
+        PlanNodeStatus::Done => "done",
+    }
+}
+
 pub const fn status_fill(status: PlanNodeStatus) -> Token {
     match status {
         PlanNodeStatus::Running => theme::STATUS_POSITIVE,
