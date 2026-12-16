@@ -1249,8 +1249,32 @@ pub async fn boot_mesh_lanes(
         super::peer_lane::boot_reconcile(daemon).await.map(drop),
     )?;
     step("origin reconcile", boot_reconcile(daemon).await)?;
+    // Keyed on ledger membership alone, so a reconcile that failed or was skipped never loses its cgroup.
+    step("orphan git runs", reap_orphan_git_runs(daemon).await)?;
     dispatcher.start();
     Ok(MeshLanes { dispatcher })
+}
+
+/// Reaps every git run cgroup that no ledger row names, in any state.
+async fn reap_orphan_git_runs(daemon: &Arc<AkortDaemon>) -> Result<(), DaemonError> {
+    let ledgered = daemon
+        .query_ledger(|sql| {
+            let mut statement = sql.prepare(
+                "SELECT promotion_cgroup_path FROM remote_dispatches WHERE promotion_cgroup_path IS NOT NULL
+                 UNION SELECT sandbox_cgroup_path FROM dispatch_worktrees WHERE sandbox_cgroup_path IS NOT NULL
+                 UNION SELECT sandbox_cgroup_path FROM remote_commands WHERE sandbox_cgroup_path IS NOT NULL",
+            )?;
+            let paths = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .map(|path| path.map(PathBuf::from))
+                .collect::<Result<std::collections::HashSet<_>, _>>()?;
+            Ok(paths)
+        })
+        .await
+        .map_err(|status| DaemonError::Invalid(status.message().to_owned()))?;
+    LaneLauncher::reap_orphan_git_runs(&ledgered)
+        .await
+        .map(drop)
 }
 
 pub const META_CUTOVER: &str = "mesh.cutover_0011";

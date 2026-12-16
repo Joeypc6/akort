@@ -29,7 +29,8 @@ const FORWARDER_READY_READ_CHILD_FD: i32 = 5;
 const FORWARDER_READY_WRITE_CHILD_FD: i32 = 6;
 const SECCOMP_CHILD_FD: i32 = 7;
 const SCOPE_JOIN_CHILD_FD: i32 = 8;
-const RESERVED_CHILD_FDS: [u32; 6] = [3, 4, 5, 6, 7, 8];
+/// The one slot an inherited fd is handed in at; the trampoline never names an fd above 9 (dash rejects them).
+const INHERITED_CHILD_FD: i32 = 9;
 const LAUNCH_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const DEFAULT_ENV_ALLOWLIST: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM", "TZ"];
@@ -151,9 +152,10 @@ pub struct WorkerSandboxSpec {
     pub max_rss_bytes: Option<u64>,
     pub env_allowlist: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
-    pub allow_inherited_fds: Vec<u32>,
+    /// Handed to the program at fd [`INHERITED_CHILD_FD`]; at most one.
+    pub inherited_fds: Vec<Arc<OwnedFd>>,
     pub scope_join: Option<ScopeJoin>,
-    /// Argv run in front of the spawned program (S7 `__lane-shim`); the prefix execs the rest.
+    /// Argv run in front of bubblewrap that places itself in its own cgroup and gates the exec (S7 `__lane-shim`).
     pub launcher_prefix: Vec<OsString>,
 }
 
@@ -234,7 +236,7 @@ impl WorkerSandboxSpec {
                 .map(|key| (*key).to_owned())
                 .collect(),
             extra_env: BTreeMap::new(),
-            allow_inherited_fds: Vec::new(),
+            inherited_fds: Vec::new(),
             scope_join: None,
             launcher_prefix: Vec::new(),
         }
@@ -302,8 +304,8 @@ impl WorkerSandboxSpec {
         self
     }
 
-    pub fn with_allow_inherited_fd(mut self, fd: u32) -> Self {
-        self.allow_inherited_fds.push(fd);
+    pub fn with_inherited_fd(mut self, fd: OwnedFd) -> Self {
+        self.inherited_fds.push(Arc::new(fd));
         self
     }
 
@@ -361,6 +363,110 @@ impl ContainedChild {
     pub fn kill_process_group(&self) {
         if let Some(pid) = self.child.id() {
             kill_process_group(pid);
+        }
+    }
+}
+
+/// A spawned launch the program has not exec'd in yet; dropping it unreleased kills and reaps the launch.
+pub struct PendingLaunch {
+    launched: Option<ContainedChild>,
+    handshake: Option<Handshake>,
+}
+
+/// The trampoline signals `R` on its status socket, then execs only after reading the launcher's ack from it.
+struct Handshake {
+    status: LaunchStatus,
+    ack: Ack,
+}
+
+/// The launcher's end of the status socket; dropping it unacked shuts the write side, so the trampoline exits.
+struct Ack(std::os::unix::net::UnixStream);
+
+impl Ack {
+    fn release(&self) -> Result<(), ContainmentError> {
+        use std::io::Write;
+        (&self.0)
+            .write_all(b"A\n")
+            .map_err(|error| ContainmentError::LaunchRefused {
+                reason: format!("worker exited before its release: {error}"),
+            })
+    }
+}
+
+impl Drop for Ack {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+impl PendingLaunch {
+    fn launched(&self) -> &ContainedChild {
+        self.launched
+            .as_ref()
+            .expect("a pending launch holds its child until consumed")
+    }
+
+    fn take(mut self) -> ContainedChild {
+        self.handshake = None;
+        self.launched
+            .take()
+            .expect("a pending launch holds its child until consumed")
+    }
+
+    pub fn child(&self) -> &Child {
+        &self.launched().child
+    }
+
+    pub fn mode(&self) -> ContainmentMode {
+        self.launched().mode
+    }
+
+    /// Closes the ack so the program can never exec; the caller owns killing and reaping the child.
+    pub fn into_child(self) -> Child {
+        self.take().child
+    }
+
+    /// Blocks until the sandbox is ready, then releases the program.
+    pub fn ready(mut self) -> Result<ContainedChild, ContainmentError> {
+        let Some(handshake) = self.handshake.take() else {
+            return Ok(self.take());
+        };
+        handshake.status.await_ready(LAUNCH_READY_TIMEOUT)?;
+        handshake.ack.release()?;
+        Ok(self.take())
+    }
+
+    /// [`PendingLaunch::ready`] without blocking the runtime; cancelling it kills and reaps the launch.
+    pub async fn ready_async(mut self) -> Result<ContainedChild, ContainmentError> {
+        let Some(Handshake { status, ack }) = self.handshake.take() else {
+            return Ok(self.take());
+        };
+        let waited = tokio::task::spawn_blocking(move || status.await_ready(LAUNCH_READY_TIMEOUT))
+            .await
+            .map_err(|error| ContainmentError::LaunchRefused {
+                reason: format!("readiness wait failed: {error}"),
+            })?;
+        waited?;
+        ack.release()?;
+        Ok(self.take())
+    }
+}
+
+impl Drop for PendingLaunch {
+    fn drop(&mut self) {
+        self.handshake = None;
+        if let Some(launched) = self.launched.take() {
+            kill_and_reap(launched.child);
+        }
+    }
+}
+
+/// A launch with no readiness protocol of its own.
+impl From<ContainedChild> for PendingLaunch {
+    fn from(launched: ContainedChild) -> Self {
+        Self {
+            launched: Some(launched),
+            handshake: None,
         }
     }
 }
@@ -818,13 +924,9 @@ fn validate_spec(
             "{ENV_AGENT_TOKEN} must be passed as a sealed token fd, not env"
         )));
     }
-    if let Some(fd) = spec
-        .allow_inherited_fds
-        .iter()
-        .find(|fd| RESERVED_CHILD_FDS.contains(fd))
-    {
+    if spec.inherited_fds.len() > 1 {
         return Err(ContainmentError::InvalidSpec(format!(
-            "allow_inherited_fds may not use reserved fd {fd}"
+            "at most one inherited fd fits slot {INHERITED_CHILD_FD}"
         )));
     }
     let forwarder_bridge = match (&spec.egress_forwarder, &egress_sock_path) {
@@ -944,7 +1046,7 @@ fn collect_sandbox_env(
 
 #[cfg(target_os = "linux")]
 struct TrampolinePlan<'a> {
-    allow_inherited_fds: &'a [u32],
+    inherited: bool,
     max_rss_bytes: Option<u64>,
     token: bool,
     forwarder: Option<(&'a Path, &'a Path)>,
@@ -955,7 +1057,8 @@ fn sh_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
 
-/// Order matters: token read (fail closed) -> fd sweep -> forwarder ready -> ready byte -> exec.
+/// Order matters: token read (fail closed) -> fd sweep -> forwarder ready -> ready byte -> launcher ack -> exec.
+/// The sweep names single-digit fds only: [`mark_inherited_fds_cloexec`] keeps every higher one from reaching it.
 #[cfg(target_os = "linux")]
 fn build_fd_close_trampoline(plan: &TrampolinePlan<'_>) -> String {
     let mut keep = format!("0|1|2|{STATUS_CHILD_FD}");
@@ -964,11 +1067,8 @@ fn build_fd_close_trampoline(plan: &TrampolinePlan<'_>) -> String {
             "|{FORWARDER_READY_READ_CHILD_FD}|{FORWARDER_READY_WRITE_CHILD_FD}"
         ));
     }
-    for fd in plan.allow_inherited_fds {
-        if *fd >= 3 {
-            keep.push('|');
-            keep.push_str(&fd.to_string());
-        }
+    if plan.inherited {
+        keep.push_str(&format!("|{INHERITED_CHILD_FD}"));
     }
     let mut script = String::new();
     if plan.token {
@@ -977,7 +1077,7 @@ fn build_fd_close_trampoline(plan: &TrampolinePlan<'_>) -> String {
         ));
     }
     script.push_str(&format!(
-        "for f in /proc/self/fd/*; do fd=${{f##*/}}; case \"$fd\" in {keep}) ;; *[!0-9]*) ;; *) eval \"exec ${{fd}}<&-\" 2>/dev/null || true ;; esac; done;"
+        "for f in /proc/self/fd/*; do fd=${{f##*/}}; case \"$fd\" in {keep}) ;; [3-9]) eval \"exec ${{fd}}<&-\" 2>/dev/null || true ;; esac; done;"
     ));
     if let Some(bytes) = plan.max_rss_bytes {
         let kib = bytes.div_ceil(1024).max(1);
@@ -994,8 +1094,8 @@ fn build_fd_close_trampoline(plan: &TrampolinePlan<'_>) -> String {
         let proxy = format!("http://127.0.0.1:{port}");
         // The forwarder sees neither the (still unexported) bearer nor any worker-allowlisted fd.
         let mut closed = format!("{STATUS_CHILD_FD}>&- {ready_read}>&-");
-        for fd in plan.allow_inherited_fds.iter().filter(|fd| **fd >= 3) {
-            closed.push_str(&format!(" {fd}>&-"));
+        if plan.inherited {
+            closed.push_str(&format!(" {INHERITED_CHILD_FD}>&-"));
         }
         script.push_str(&format!(
             " {bridge} egress 127.0.0.1:{port} {sock} --ready-fd {ready_write} >/dev/null {closed} & exec {ready_write}>&-; [ \"$(head -c 1 <&{ready_read})\" = R ] || exit 98; exec {ready_read}<&-; export HTTPS_PROXY={proxy} HTTP_PROXY={proxy} https_proxy={proxy} http_proxy={proxy};",
@@ -1007,7 +1107,7 @@ fn build_fd_close_trampoline(plan: &TrampolinePlan<'_>) -> String {
         script.push_str(&format!(" export {ENV_AGENT_TOKEN};"));
     }
     script.push_str(&format!(
-        " printf R >&{STATUS_CHILD_FD} || exit 99; exec {STATUS_CHILD_FD}>&-; exec \"$@\""
+        " printf R >&{STATUS_CHILD_FD} || exit 99; IFS= read -r akort_ack <&{STATUS_CHILD_FD} && [ \"$akort_ack\" = A ] || exit 95; exec {STATUS_CHILD_FD}>&-; exec \"$@\""
     ));
     script
 }
@@ -1139,7 +1239,6 @@ fn require_seccomp_program(program: Option<Vec<u8>>) -> Result<Vec<u8>, Containm
 #[cfg(target_os = "linux")]
 fn create_seccomp_memfd(
     policy: &ContainmentPolicy,
-    inheritable: bool,
 ) -> Result<Option<std::fs::File>, ContainmentError> {
     use std::io::{Seek, SeekFrom, Write};
     if !policy.enable_seccomp {
@@ -1149,13 +1248,8 @@ fn create_seccomp_memfd(
     let unavailable = |error: std::io::Error| ContainmentError::ContainmentUnavailable {
         reason: format!("failed to prepare seccomp memfd: {error}"),
     };
-    // The probe passes the raw fd to bwrap; real launches remap a CLOEXEC copy in pre_exec.
-    let flags = if inheritable {
-        rustix::fs::MemfdFlags::empty()
-    } else {
-        rustix::fs::MemfdFlags::CLOEXEC
-    };
-    let fd = rustix::fs::memfd_create("akort-seccomp", flags)
+    // CLOEXEC always: every consumer reaches it through a command-fds mapping into the child's seccomp slot.
+    let fd = rustix::fs::memfd_create("akort-seccomp", rustix::fs::MemfdFlags::CLOEXEC)
         .map_err(|error| unavailable(error.into()))?;
     let mut file = std::fs::File::from(fd);
     file.write_all(&program).map_err(unavailable)?;
@@ -1278,8 +1372,6 @@ fn append_mounts(args: &mut Vec<OsString>, mounts: &[Mount]) {
 pub fn probe_containment_available(
     policy: &ContainmentPolicy,
 ) -> Result<ContainmentProbe, ContainmentError> {
-    use std::os::fd::AsRawFd;
-
     if !policy.bwrap_binary.is_file() {
         return Err(ContainmentError::ContainmentUnavailable {
             reason: format!(
@@ -1288,7 +1380,7 @@ pub fn probe_containment_available(
             ),
         });
     }
-    let seccomp_file = create_seccomp_memfd(policy, true)?;
+    let seccomp_file = create_seccomp_memfd(policy)?;
 
     let mut args: Vec<OsString> = vec![
         "--unshare-user".into(),
@@ -1309,19 +1401,26 @@ pub fn probe_containment_available(
         args.push("--disable-userns".into());
     }
     append_mounts(&mut args, &os_ro_mounts());
-    if let Some(file) = &seccomp_file {
+    if seccomp_file.is_some() {
         args.push("--seccomp".into());
-        args.push(file.as_raw_fd().to_string().into());
+        args.push(SECCOMP_CHILD_FD.to_string().into());
     }
     args.push("--".into());
     args.push("/bin/sh".into());
     args.push("-c".into());
     args.push("true".into());
 
-    let output = std::process::Command::new(&policy.bwrap_binary)
-        .env_clear()
-        .args(&args)
-        .stdin(Stdio::null())
+    let mut probe = std::process::Command::new(&policy.bwrap_binary);
+    probe.env_clear().args(&args).stdin(Stdio::null());
+    if let Some(file) = seccomp_file {
+        probe
+            .fd_mappings(vec![FdMapping {
+                parent_fd: file.into(),
+                child_fd: SECCOMP_CHILD_FD,
+            }])
+            .map_err(|_| ContainmentError::InvalidSpec("colliding child fd mappings".into()))?;
+    }
+    let output = probe
         .output()
         .map_err(|error| ContainmentError::ContainmentUnavailable {
             reason: format!(
@@ -1329,7 +1428,7 @@ pub fn probe_containment_available(
                 policy.bwrap_binary.display()
             ),
         })?;
-    drop(seccomp_file);
+    drop(probe);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
         return Err(ContainmentError::ContainmentUnavailable {
@@ -1372,76 +1471,102 @@ fn scope_join_fd(join: &ScopeJoin) -> Result<OwnedFd, ContainmentError> {
     Ok(join.procs.try_clone()?)
 }
 
-/// Reads the status pipe: `J` first when `join` is set (EOF before it proves a refusal, silence is ambiguous),
-/// then `R`.
-#[cfg(target_os = "linux")]
-fn await_launch_ready(
-    status: std::io::PipeReader,
-    timeout: std::time::Duration,
-    join: Option<&ScopeJoin>,
-) -> Result<(), ContainmentError> {
-    use std::io::Read;
-    let refused = |reason: String| ContainmentError::LaunchRefused { reason };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut status = status;
-        loop {
-            let mut byte = [0u8; 1];
-            let read = status.read(&mut byte).map(|n| (n == 1).then_some(byte[0]));
-            let done = !matches!(read, Ok(Some(_)));
-            if tx.send(read).is_err() || done {
-                break;
+/// The status bytes of one launch: `J` from the scope-join launcher (when set), then `R` from the trampoline.
+struct LaunchStatus(std::sync::mpsc::Receiver<std::io::Result<Option<u8>>>);
+
+impl LaunchStatus {
+    #[cfg(target_os = "linux")]
+    fn watch(status: impl std::io::Read + Send + 'static) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut status = status;
+            loop {
+                let mut byte = [0u8; 1];
+                let read = status.read(&mut byte).map(|n| (n == 1).then_some(byte[0]));
+                let done = !matches!(read, Ok(Some(_)));
+                if tx.send(read).is_err() || done {
+                    break;
+                }
             }
-        }
-    });
-    let deadline = std::time::Instant::now() + timeout;
-    let next = || rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
-    if let Some(join) = join {
+        });
+        Self(rx)
+    }
+
+    /// EOF before `J` proves a refusal; silence is ambiguous.
+    #[cfg(target_os = "linux")]
+    fn await_join(
+        &self,
+        join: &ScopeJoin,
+        timeout: std::time::Duration,
+    ) -> Result<(), ContainmentError> {
         let unconfirmed = |reason: String| {
             join.settle(JoinOutcome::Unconfirmed);
-            refused(reason)
+            ContainmentError::LaunchRefused { reason }
         };
-        match next() {
-            Ok(Ok(Some(b'J'))) => join.settle(JoinOutcome::Joined),
+        match self.0.recv_timeout(timeout) {
+            Ok(Ok(Some(b'J'))) => {
+                join.settle(JoinOutcome::Joined);
+                Ok(())
+            }
             Ok(Ok(None)) => {
                 join.settle(JoinOutcome::Refused);
-                return Err(ContainmentError::JoinRefused {
+                Err(ContainmentError::JoinRefused {
                     reason: "launcher exited before joining the lease scope".into(),
-                });
+                })
             }
-            Ok(Ok(Some(byte))) => {
-                return Err(unconfirmed(format!("unexpected join byte {byte:#04x}")));
-            }
-            Ok(Err(error)) => return Err(unconfirmed(format!("join pipe failed: {error}"))),
-            Err(_) => {
-                return Err(unconfirmed(format!(
-                    "scope join unacknowledged within {}ms",
-                    timeout.as_millis()
-                )));
-            }
+            Ok(Ok(Some(byte))) => Err(unconfirmed(format!("unexpected join byte {byte:#04x}"))),
+            Ok(Err(error)) => Err(unconfirmed(format!("join pipe failed: {error}"))),
+            Err(_) => Err(unconfirmed(format!(
+                "scope join unacknowledged within {}ms",
+                timeout.as_millis()
+            ))),
         }
     }
-    match next() {
-        Ok(Ok(Some(b'R'))) => Ok(()),
-        Ok(Ok(None)) => Err(refused("worker exited before signalling readiness".into())),
-        Ok(Ok(Some(byte))) => Err(refused(format!("unexpected readiness byte {byte:#04x}"))),
-        Ok(Err(error)) => Err(refused(format!("readiness pipe failed: {error}"))),
-        Err(_) => Err(refused(format!(
-            "worker not ready within {}ms",
-            timeout.as_millis()
-        ))),
+
+    fn await_ready(&self, timeout: std::time::Duration) -> Result<(), ContainmentError> {
+        let refused = |reason: String| ContainmentError::LaunchRefused { reason };
+        match self.0.recv_timeout(timeout) {
+            Ok(Ok(Some(b'R'))) => Ok(()),
+            Ok(Ok(None)) => Err(refused("worker exited before signalling readiness".into())),
+            Ok(Ok(Some(byte))) => Err(refused(format!("unexpected readiness byte {byte:#04x}"))),
+            Ok(Err(error)) => Err(refused(format!("readiness pipe failed: {error}"))),
+            Err(_) => Err(refused(format!(
+                "worker not ready within {}ms",
+                timeout.as_millis()
+            ))),
+        }
     }
 }
 
-/// Kills a launch that failed its handshake; the child leads its process group.
-#[cfg(target_os = "linux")]
-fn kill_failed_launch(child: Child) {
-    if let Some(pid) = child.id() {
-        kill_process_group(pid);
-    }
-    let mut child = child;
+/// SIGKILLs a launch that never released its program and reaps it; the child leads its process group.
+fn kill_and_reap(mut child: Child) {
+    let Some(pid) = child.id() else { return };
+    kill_process_group(pid);
     let _ = child.start_kill();
+    await_killed_exit(pid);
+    let _ = child.try_wait();
 }
+
+/// Blocks until our unreaped, SIGKILLed child exits; WNOWAIT leaves the reap to tokio so no pid reuse can race it.
+#[cfg(target_os = "linux")]
+fn await_killed_exit(pid: u32) {
+    let pidfd = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+        .and_then(|pid| {
+            rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
+        });
+    if let Some(pidfd) = &pidfd {
+        let _ = rustix::process::waitid(
+            rustix::process::WaitId::PidFd(std::os::fd::AsFd::as_fd(pidfd)),
+            rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+        );
+    }
+}
+
+/// Elsewhere only the uncontained fallback launches, and tokio reaps a killed child once it is dropped.
+#[cfg(not(target_os = "linux"))]
+fn await_killed_exit(_pid: u32) {}
 
 #[cfg(target_os = "linux")]
 fn spawn_bwrap_contained(
@@ -1452,11 +1577,12 @@ fn spawn_bwrap_contained(
     program: &OsStr,
     program_args: &[OsString],
     io: SpawnIo,
-) -> Result<Child, ContainmentError> {
+) -> Result<(Child, LaunchStatus, Ack), ContainmentError> {
     let mounts = worker_mounts(paths)?;
-    let seccomp_file = create_seccomp_memfd(policy, false)?;
+    let seccomp_file = create_seccomp_memfd(policy)?;
     let token_fd = launch_token_fd(spec)?;
-    let (status_read, status_write) = std::io::pipe()?;
+    let (status, status_child) = std::os::unix::net::UnixStream::pair()?;
+    let ack = Ack(status.try_clone()?);
     let forwarder_pipe = paths
         .forwarder_bridge
         .as_ref()
@@ -1494,7 +1620,7 @@ fn spawn_bwrap_contained(
         parent_fd: fd,
         child_fd,
     };
-    let mut mappings = vec![map(status_write.into(), STATUS_CHILD_FD)];
+    let mut mappings = vec![map(status_child.into(), STATUS_CHILD_FD)];
     if let Some(file) = seccomp_file {
         args.push("--seccomp".into());
         args.push(SECCOMP_CHILD_FD.to_string().into());
@@ -1504,13 +1630,16 @@ fn spawn_bwrap_contained(
     if let Some(fd) = token_fd {
         mappings.push(map(fd, TOKEN_CHILD_FD));
     }
+    if let Some(fd) = inherited_fd(spec)? {
+        mappings.push(map(fd, INHERITED_CHILD_FD));
+    }
     if let Some((read, write)) = forwarder_pipe {
         mappings.push(map(read.into(), FORWARDER_READY_READ_CHILD_FD));
         mappings.push(map(write.into(), FORWARDER_READY_WRITE_CHILD_FD));
     }
 
     let trampoline = build_fd_close_trampoline(&TrampolinePlan {
-        allow_inherited_fds: &spec.allow_inherited_fds,
+        inherited: !spec.inherited_fds.is_empty(),
         max_rss_bytes: spec.max_rss_bytes,
         token: has_token,
         forwarder: paths
@@ -1553,12 +1682,14 @@ fn spawn_bwrap_contained(
     drop(cmd);
     let child = child?;
 
-    let ready = await_launch_ready(status_read, LAUNCH_READY_TIMEOUT, spec.scope_join.as_ref());
-    if let Err(error) = ready {
-        kill_failed_launch(child);
+    let status = LaunchStatus::watch(status);
+    if let Some(join) = &spec.scope_join
+        && let Err(error) = status.await_join(join, LAUNCH_READY_TIMEOUT)
+    {
+        kill_and_reap(child);
         return Err(error);
     }
-    Ok(child)
+    Ok((child, status, ack))
 }
 
 fn spawn_uncontained(
@@ -1581,7 +1712,48 @@ fn spawn_uncontained(
     if let Some(token) = uncontained_token(spec)? {
         cmd.env(ENV_AGENT_TOKEN, token.as_str());
     }
+    if let Some(fd) = inherited_fd(spec)? {
+        cmd.fd_mappings(vec![FdMapping {
+            parent_fd: fd,
+            child_fd: INHERITED_CHILD_FD,
+        }])
+        .map_err(|_| ContainmentError::InvalidSpec("colliding child fd mappings".into()))?;
+    }
     Ok(cmd.spawn()?)
+}
+
+/// A per-launch duplicate of the inherited fd; command-fds dup2s it into [`INHERITED_CHILD_FD`] in the child.
+fn inherited_fd(spec: &WorkerSandboxSpec) -> Result<Option<OwnedFd>, ContainmentError> {
+    Ok(spec
+        .inherited_fds
+        .first()
+        .map(|fd| fd.try_clone())
+        .transpose()?)
+}
+
+/// Marks every fd this process inherited from its parent CLOEXEC, once, before the first launch.
+/// Sound because std and tokio open everything CLOEXEC: only fds our own parent leaked lack the flag.
+#[cfg(target_os = "linux")]
+fn mark_inherited_fds_cloexec() {
+    static SWEPT: OnceLock<()> = OnceLock::new();
+    SWEPT.get_or_init(|| {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+        let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+            return;
+        };
+        for fd in entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|fd| *fd > 2)
+        {
+            if let Ok(flags) = fcntl(fd, FcntlArg::F_GETFD) {
+                let flags = FdFlag::from_bits_truncate(flags);
+                if !flags.contains(FdFlag::FD_CLOEXEC) {
+                    let _ = fcntl(fd, FcntlArg::F_SETFD(flags | FdFlag::FD_CLOEXEC));
+                }
+            }
+        }
+    });
 }
 
 fn prefixed_command(prefix: &[OsString], program: &OsStr) -> Command {
@@ -1595,9 +1767,7 @@ fn prefixed_command(prefix: &[OsString], program: &OsStr) -> Command {
     }
 }
 
-/// Launches `program` contained; with [`WorkerSandboxSpec::scope_join`] the launcher joins the lease scope before
-/// bubblewrap forks and the join records its [`JoinOutcome`] (any failure before the launcher could join is
-/// `Refused`). A scope join is only ever honoured contained: it refuses the uncontained fallback before any exec.
+/// [`spawn_contained`], then [`PendingLaunch::ready`].
 pub fn launch_contained(
     policy: &ContainmentPolicy,
     spec: &WorkerSandboxSpec,
@@ -1605,33 +1775,57 @@ pub fn launch_contained(
     args: &[impl AsRef<OsStr>],
     io: SpawnIo,
 ) -> Result<ContainedChild, ContainmentError> {
-    let launched = launch_contained_inner(policy, spec, program.as_ref(), args, io);
+    spawn_contained(policy, spec, program, args, io)?.ready()
+}
+
+/// Spawns `program` contained; with [`WorkerSandboxSpec::scope_join`] the launcher joins the lease scope before
+/// bubblewrap forks and the join records its [`JoinOutcome`] (any failure before the launcher could join is
+/// `Refused`). A scope join is only honoured contained and never beside a launcher prefix (its own cgroup).
+pub fn spawn_contained(
+    policy: &ContainmentPolicy,
+    spec: &WorkerSandboxSpec,
+    program: impl AsRef<OsStr>,
+    args: &[impl AsRef<OsStr>],
+    io: SpawnIo,
+) -> Result<PendingLaunch, ContainmentError> {
+    let launched = spawn_contained_inner(policy, spec, program.as_ref(), args, io);
     if let (Err(_), Some(join)) = (&launched, &spec.scope_join) {
         join.settle(JoinOutcome::Refused);
     }
     launched
 }
 
-fn launch_contained_inner(
+fn spawn_contained_inner(
     policy: &ContainmentPolicy,
     spec: &WorkerSandboxSpec,
     program: &OsStr,
     args: &[impl AsRef<OsStr>],
     io: SpawnIo,
-) -> Result<ContainedChild, ContainmentError> {
+) -> Result<PendingLaunch, ContainmentError> {
+    if spec.scope_join.is_some() && !spec.launcher_prefix.is_empty() {
+        return Err(ContainmentError::JoinRefused {
+            reason: "a launcher prefix joins its own cgroup, which would leave the lease scope"
+                .into(),
+        });
+    }
     let paths = validate_spec(policy, spec)?;
     let env = collect_sandbox_env(spec, &paths);
     let program_args: Vec<OsString> = args.iter().map(|a| a.as_ref().to_owned()).collect();
+    #[cfg(target_os = "linux")]
+    mark_inherited_fds_cloexec();
 
     match probe_containment_available(policy) {
         Ok(_probe) => {
             #[cfg(target_os = "linux")]
             {
-                let child =
+                let (child, status, ack) =
                     spawn_bwrap_contained(policy, spec, &paths, &env, program, &program_args, io)?;
-                Ok(ContainedChild {
-                    child,
-                    mode: ContainmentMode::Contained,
+                Ok(PendingLaunch {
+                    launched: Some(ContainedChild {
+                        child,
+                        mode: ContainmentMode::Contained,
+                    }),
+                    handshake: Some(Handshake { status, ack }),
                 })
             }
             #[cfg(not(target_os = "linux"))]
@@ -1660,7 +1854,8 @@ fn launch_contained_inner(
             Ok(ContainedChild {
                 child,
                 mode: ContainmentMode::UncontainedOverride,
-            })
+            }
+            .into())
         }
     }
 }
@@ -2032,7 +2227,7 @@ mod tests {
         let bridge = PathBuf::from("/opt/it's/bridge");
         let sock = PathBuf::from("/run/egress.sock");
         build_fd_close_trampoline(&TrampolinePlan {
-            allow_inherited_fds: &[9],
+            inherited: true,
             max_rss_bytes: None,
             token,
             forwarder: forwarder.then_some((bridge.as_path(), sock.as_path())),
@@ -2057,7 +2252,12 @@ mod tests {
         let forwarder_cmd = &script[at("egress 127.0.0.1:3128")..at("export HTTPS_PROXY=")];
         assert!(forwarder_cmd.contains("4>&- 5>&- 9>&-"), "{forwarder_cmd}");
         assert!(at("printf R >&4") < at("exec 4>&-"));
-        assert!(script.ends_with("exec 4>&-; exec \"$@\""), "{script}");
+        assert!(
+            script.ends_with(
+                "printf R >&4 || exit 99; IFS= read -r akort_ack <&4 && [ \"$akort_ack\" = A ] || exit 95; exec 4>&-; exec \"$@\""
+            ),
+            "{script}"
+        );
         assert!(script.contains("--ready-fd 6"), "{script}");
         assert!(script.contains("0|1|2|4|5|6|9)"), "{script}");
         assert!(script.contains(r"'/opt/it'\''s/bridge'"), "{script}");
@@ -2070,6 +2270,125 @@ mod tests {
         assert!(!script.contains("AKORT_AGENT_TOKEN") && !script.contains("egress"));
         assert!(script.contains("0|1|2|4|9)"), "{script}");
         assert!(script.contains("printf R >&4"));
+    }
+
+    /// Whether `script` has a redirection naming an fd of two or more digits, which dash rejects.
+    fn names_multi_digit_fd(script: &str) -> bool {
+        let bytes = script.as_bytes();
+        let digits_before = |at: usize| {
+            bytes[..at]
+                .iter()
+                .rev()
+                .take_while(|b| b.is_ascii_digit())
+                .count()
+        };
+        let digits_after = |at: usize| {
+            bytes[at..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count()
+        };
+        script
+            .match_indices("<&")
+            .chain(script.match_indices(">&"))
+            .any(|(at, _)| digits_before(at) >= 2 || digits_after(at + 2) >= 2)
+    }
+
+    #[test]
+    fn trampoline_never_names_a_multi_digit_fd() {
+        let bridge = PathBuf::from("/opt/bridge");
+        let sock = PathBuf::from("/run/egress.sock");
+        let script = build_fd_close_trampoline(&TrampolinePlan {
+            inherited: true,
+            max_rss_bytes: None,
+            token: true,
+            forwarder: Some((bridge.as_path(), sock.as_path())),
+        });
+        assert!(!names_multi_digit_fd(&script), "{script}");
+        assert!(
+            script.contains(") ;; [3-9]) eval"),
+            "the sweep may only close single-digit fds: {script}"
+        );
+        assert!(names_multi_digit_fd("exec 10<&-") && names_multi_digit_fd("cmd 12>&-"));
+        assert!(!names_multi_digit_fd("exec 9<&- 4>&-"));
+    }
+
+    /// Runs the production trampoline under `shell` outside bubblewrap: `R`, then only the ack lets the program exec.
+    fn trampoline_run(shell: &Path, marker: &Path, acked: bool) -> std::process::ExitStatus {
+        use std::io::Read;
+        let script = build_fd_close_trampoline(&TrampolinePlan {
+            inherited: true,
+            max_rss_bytes: None,
+            token: false,
+            forwarder: None,
+        });
+        let (status, status_child) = std::os::unix::net::UnixStream::pair().expect("status socket");
+        let ack = Ack(status.try_clone().expect("ack"));
+        let mut cmd = std::process::Command::new(shell);
+        cmd.arg("-c")
+            .arg(script)
+            .args(["--", "/bin/sh", "-c", "touch \"$0\""])
+            .arg(marker);
+        cmd.fd_mappings(vec![FdMapping {
+            parent_fd: status_child.into(),
+            child_fd: STATUS_CHILD_FD,
+        }])
+        .expect("fd mappings");
+        let mut child = cmd.spawn().expect("spawn");
+        drop(cmd);
+        let mut ready = [0u8; 1];
+        (&status).read_exact(&mut ready).expect("ready byte");
+        assert_eq!(&ready, b"R");
+        assert!(!marker.exists(), "the program ran before its release");
+        if acked {
+            ack.release().expect("ack");
+        }
+        drop(ack);
+        child.wait().expect("wait")
+    }
+
+    fn assert_execs_only_after_ack(shell: &Path) {
+        let fx = Fixture::new();
+        let marker = fx.worktree.join("ran");
+        let refused = trampoline_run(shell, &marker, false);
+        assert_eq!(refused.code(), Some(95), "{}", shell.display());
+        assert!(!marker.exists(), "a closed ack must never exec the program");
+        assert!(trampoline_run(shell, &marker, true).success());
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn trampoline_execs_only_after_the_launcher_ack() {
+        assert_execs_only_after_ack(Path::new("/bin/sh"));
+    }
+
+    #[test]
+    fn trampoline_runs_under_a_strict_posix_sh() {
+        let fx = Fixture::new();
+        let busybox = ["/usr/bin/busybox", "/bin/busybox"]
+            .into_iter()
+            .map(Path::new)
+            .find(|path| path.is_file())
+            .map(|busybox| {
+                let sh = fx.root.join("sh");
+                std::os::unix::fs::symlink(busybox, &sh).expect("busybox sh applet");
+                sh
+            });
+        let shells: Vec<PathBuf> = ["/usr/bin/dash", "/bin/dash", "/usr/bin/posh", "/bin/posh"]
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+            .chain(busybox)
+            .collect();
+        if shells.is_empty() {
+            eprintln!(
+                "SKIPPED trampoline_runs_under_a_strict_posix_sh: no dash, posh or busybox on this host"
+            );
+            return;
+        }
+        for shell in shells {
+            assert_execs_only_after_ack(&shell);
+        }
     }
 
     const TEST_BEARER: &str = "bearer-0123456789";
@@ -2130,18 +2449,12 @@ mod tests {
     }
 
     #[test]
-    fn refuses_reserved_inherited_fds_and_forwarder_without_egress_proxy() {
+    fn refuses_a_second_inherited_fd_and_forwarder_without_egress_proxy() {
         let fx = Fixture::new();
-        for fd in RESERVED_CHILD_FDS {
-            assert_invalid(&fx.spec(&fx.worktree).with_allow_inherited_fd(fd));
-        }
-        assert!(
-            plan(
-                &ContainmentPolicy::new(),
-                &fx.spec(&fx.worktree).with_allow_inherited_fd(9)
-            )
-            .is_ok()
-        );
+        let fd = || seal_agent_token(TEST_BEARER).expect("an fd");
+        let one = fx.spec(&fx.worktree).with_inherited_fd(fd());
+        assert!(plan(&ContainmentPolicy::new(), &one).is_ok());
+        assert_invalid(&one.with_inherited_fd(fd()));
         assert_invalid(&fx.spec(&fx.worktree).with_egress_forwarder("/bin/sh"));
         let egress_sock = fx.sock_dir.join("egress.sock");
         let _egress = std::os::unix::net::UnixListener::bind(&egress_sock).expect("bind egress");
@@ -2167,13 +2480,37 @@ mod tests {
         use std::io::Write;
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         writer.write_all(bytes).expect("write");
-        if eof {
-            drop(writer);
-            return await_launch_ready(reader, timeout, join).map_err(|e| e.to_string());
-        }
-        let result = await_launch_ready(reader, timeout, join);
+        let writer = (!eof).then_some(writer);
+        let status = LaunchStatus::watch(reader);
+        let result = join
+            .map_or(Ok(()), |join| status.await_join(join, timeout))
+            .and_then(|()| status.await_ready(timeout));
         drop(writer);
         result.map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn a_launcher_prefix_never_combines_with_a_lease_scope_join() {
+        let fx = Fixture::new();
+        let marker = fx.worktree.join("ran");
+        // A writable stand-in for `cgroup.procs`, so only the refusal (not a failed write) can stop the launch.
+        let (_procs_reader, procs) = std::io::pipe().expect("pipe");
+        let join = ScopeJoin::new(procs.into());
+        let spec = fx
+            .spec(&fx.worktree)
+            .with_scope_join(Some(join.clone()))
+            .with_launcher_prefix(["/usr/bin/env"]);
+        let script = format!("touch {}", marker.display());
+        let refused = launch_contained(
+            &ContainmentPolicy::new(),
+            &spec,
+            "/bin/sh",
+            &["-c", script.as_str()],
+            SpawnIo::default(),
+        );
+        assert!(matches!(refused, Err(ContainmentError::JoinRefused { .. })));
+        assert_eq!(join.outcome(), Some(JoinOutcome::Refused));
+        assert!(!marker.exists(), "a refused launch must exec nothing");
     }
 
     fn unused_join() -> ScopeJoin {
@@ -2247,6 +2584,15 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_seccomp_memfd_is_never_inheritable() {
+        let file = create_seccomp_memfd(&ContainmentPolicy::new())
+            .expect("memfd")
+            .expect("seccomp is on by default");
+        let flags = rustix::io::fcntl_getfd(&file).expect("getfd");
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+    }
+
+    #[test]
     fn refuses_launch_when_seccomp_filter_missing_for_arch() {
         assert!(matches!(
             require_seccomp_program(None),
@@ -2272,7 +2618,7 @@ mod non_linux_tests {
             .with_agent_token_fd(
                 rustix::fs::open(
                     "/dev/null",
-                    rustix::fs::OFlags::RDONLY,
+                    rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
                     rustix::fs::Mode::empty(),
                 )
                 .expect("open"),

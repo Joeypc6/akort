@@ -95,6 +95,8 @@ fn acquire_request(holder: &str) -> v1::AcquireLeaseRequest {
         resource_key: "cargo-build".into(),
         holder_id: holder.into(),
         slots: 1,
+        phase: None,
+        plan_node_id: String::new(),
     }
 }
 

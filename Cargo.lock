@@ -209,6 +209,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "keyring",
+ "nix 0.29.0",
  "parking_lot",
  "prost",
  "prost-types",

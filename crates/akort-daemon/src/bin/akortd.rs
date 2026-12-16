@@ -142,6 +142,17 @@ fn normalize_bridge(bridge: McpBridge) -> Result<McpBridge, String> {
     })
 }
 
+/// Mode 2 serves paired clients' commits, so it opens only after boot reconciliation succeeded.
+async fn boot_then_mode2<T>(
+    daemon: &Arc<AkortDaemon>,
+    boot: impl Future<Output = Result<(), String>>,
+    config: CoordConfig,
+    start: impl FnOnce(&Arc<AkortDaemon>, CoordConfig) -> Result<T, akort_daemon::error::DaemonError>,
+) -> Result<T, String> {
+    boot.await?;
+    start(daemon, config).map_err(|error| format!("cannot start Mode 2: {error}"))
+}
+
 /// Makes every account's stored endpoint match the current flags: sets, replaces and clears, so a retired route is never probed.
 /// Also records the flags so an account connected after boot starts with its route.
 async fn reconcile_route_endpoints(
@@ -605,11 +616,8 @@ async fn main() -> ExitCode {
     };
 
     let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
-    // Held for the daemon's lifetime: dropping the handle turns Mode 2 off.
-    let _mode2 = match args.coord.config().and_then(|config| {
-        akort_daemon::mesh::coord_tunnel::start(&daemon, config).map_err(|e| e.to_string())
-    }) {
-        Ok(mode2) => mode2,
+    let coord_config = match args.coord.config() {
+        Ok(config) => config,
         Err(error) => {
             eprintln!("akortd: cannot start Mode 2: {error}");
             daemon.shutdown();
@@ -856,17 +864,28 @@ async fn main() -> ExitCode {
         tracing::info!(adopted, settled = settled.len(), "boot reconciliation");
         Ok::<(), String>(())
     };
-    if let Err(message) = boot.await {
-        eprintln!("akortd: {message}");
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&socket_path);
-            let _ = std::fs::remove_file(&mcp_socket_path);
+    let started = boot_then_mode2(
+        &daemon,
+        boot,
+        coord_config,
+        akort_daemon::mesh::coord_tunnel::start,
+    )
+    .await;
+    // Held for the daemon's lifetime: dropping the handle turns Mode 2 off.
+    let _mode2 = match started {
+        Ok(mode2) => mode2,
+        Err(message) => {
+            eprintln!("akortd: {message}");
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&socket_path);
+                let _ = std::fs::remove_file(&mcp_socket_path);
+            }
+            mcp_drain_consumer.stop().await;
+            daemon.shutdown();
+            return ExitCode::FAILURE;
         }
-        mcp_drain_consumer.stop().await;
-        daemon.shutdown();
-        return ExitCode::FAILURE;
-    }
+    };
     let outbox_worker = akort_daemon::harness::runner::spawn_outbox_worker(
         &daemon,
         &adapters,
@@ -1247,6 +1266,41 @@ mod tests {
         assert!(config.tls.is_none(), "no TLS config, no egress");
         let blank = coord_args(&["--state-dir", "/tmp/s"], Some(" ")).expect("parse");
         assert!(!blank.coord.config().expect("config").enabled);
+    }
+
+    #[tokio::test]
+    async fn mode2_never_starts_when_boot_reconciliation_fails() {
+        let dir = std::env::temp_dir().join(format!("akortd-mode2-boot-{}", std::process::id()));
+        let daemon = Arc::new(AkortDaemon::open(DaemonConfig::new(&dir)).unwrap());
+        let config = || {
+            coord_args(&["--state-dir", "/tmp/s"], None)
+                .expect("parse")
+                .coord
+                .config()
+                .expect("config")
+        };
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let start = |_: &Arc<AkortDaemon>, _: CoordConfig| {
+            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+
+        let failed = boot_then_mode2(
+            &daemon,
+            async { Err("reconcile failed".to_owned()) },
+            config(),
+            start,
+        )
+        .await;
+        assert_eq!(failed, Err("reconcile failed".to_owned()));
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        boot_then_mode2(&daemon, async { Ok(()) }, config(), start)
+            .await
+            .expect("boot ok");
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct CountingConnector(std::sync::Arc<std::sync::atomic::AtomicUsize>);

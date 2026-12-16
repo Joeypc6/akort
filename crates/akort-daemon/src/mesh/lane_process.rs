@@ -22,8 +22,8 @@ use super::failpoint::Point;
 use super::{BootClock, MeshRuntime, ProcIdentity, ProcState};
 use crate::Io;
 use crate::containment::{
-    ContainedChild, ContainmentError, ContainmentMode, ContainmentPolicy, SpawnIo,
-    WorkerSandboxSpec, launch_contained,
+    ContainedChild, ContainmentError, ContainmentMode, ContainmentPolicy, PendingLaunch, SpawnIo,
+    WorkerSandboxSpec, spawn_contained,
 };
 use crate::error::DaemonError;
 
@@ -260,7 +260,12 @@ impl RunCgroup {
 
     fn create(path: &Path, limits: &RunLimits) -> Result<Self, DaemonError> {
         let cgroup = Self::at(path)?;
-        std::fs::create_dir(&cgroup.path)?;
+        // Registered before it exists, so a sweep that lists it already knows this process owns it.
+        owned_runs().insert(cgroup.path.clone());
+        if let Err(error) = std::fs::create_dir(&cgroup.path) {
+            owned_runs().remove(&cgroup.path);
+            return Err(error.into());
+        }
         let applied = cgroup.apply(limits);
         if applied.is_err() {
             let _ = cgroup.remove();
@@ -321,9 +326,21 @@ impl RunCgroup {
     pub fn remove(&self) -> Result<(), DaemonError> {
         match std::fs::remove_dir(&self.path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
+            _ => {
+                owned_runs().remove(&self.path);
+                Ok(())
+            }
         }
     }
+}
+
+/// Run cgroups this process created and has not removed: never an earlier instance's orphan.
+fn owned_runs() -> std::sync::MutexGuard<'static, std::collections::HashSet<PathBuf>> {
+    static OWNED: OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
+    OWNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn valid_run_id(id: &str) -> bool {
@@ -343,9 +360,9 @@ pub fn start_identity(pid: i32) -> Option<String> {
 
 /// Spawns the shim with the prefix it is handed; runs on the dedicated launcher thread.
 pub type ShimSpawn =
-    Box<dyn FnOnce(Vec<OsString>) -> Result<ContainedChild, ContainmentError> + Send>;
+    Box<dyn FnOnce(Vec<OsString>) -> Result<PendingLaunch, ContainmentError> + Send>;
 
-/// The bwrap launch of `program` behind the shim prefix.
+/// The bwrap launch of `program` behind the shim prefix; its readiness can only follow the gate byte.
 pub fn contained(
     policy: ContainmentPolicy,
     spec: WorkerSandboxSpec,
@@ -355,7 +372,7 @@ pub fn contained(
 ) -> ShimSpawn {
     Box::new(move |prefix| {
         let spec = spec.with_launcher_prefix(prefix);
-        launch_contained(&policy, &spec, &program, &args[..], io)
+        spawn_contained(&policy, &spec, &program, &args[..], io)
     })
 }
 
@@ -380,7 +397,7 @@ fn launcher_thread() -> Result<&'static mpsc::Sender<Job>, DaemonError> {
 async fn spawn_on_launcher_thread(
     spawn: ShimSpawn,
     prefix: Vec<OsString>,
-) -> Result<ContainedChild, DaemonError> {
+) -> Result<PendingLaunch, DaemonError> {
     let handle = tokio::runtime::Handle::current();
     let (tx, rx) = tokio::sync::oneshot::channel();
     launcher_thread()?
@@ -512,7 +529,7 @@ impl LaneLauncher {
         self.runtime.clock().as_ref()
     }
 
-    /// S7 steps 1-4: `spawning`, cgroup, shim, ready ack, `gated`, `running` under its [`GatePermit`], then the gate byte.
+    /// S7 steps 1-4: `spawning`, cgroup, shim ack, `gated`, `running` under its [`GatePermit`], gate byte, bwrap ready.
     pub async fn launch(
         &self,
         ledger: &dyn ProcLedger,
@@ -557,8 +574,8 @@ impl LaneLauncher {
             if hold { HOLD_FLAG } else { "-" }.into(),
             "--".into(),
         ]);
-        let ContainedChild { child, mode } = match spawn_on_launcher_thread(spawn, prefix).await {
-            Ok(child) => child,
+        let pending = match spawn_on_launcher_thread(spawn, prefix).await {
+            Ok(pending) => pending,
             Err(error) => {
                 return Err(self
                     .abort(ledger, &mut identity, &cgroup, None, error)
@@ -567,7 +584,8 @@ impl LaneLauncher {
         };
 
         // Opened while the shim is our unreaped child, so the pidfd can never name a reused pid.
-        let shim = child
+        let shim = pending
+            .child()
             .id()
             .and_then(|pid| i32::try_from(pid).ok())
             .ok_or_else(|| containment("lane shim exited before its ready ack"))
@@ -576,17 +594,31 @@ impl LaneLauncher {
             Ok(shim) => shim,
             Err(error) => {
                 return Err(self
-                    .abort(ledger, &mut identity, &cgroup, Some(child), error)
+                    .abort(
+                        ledger,
+                        &mut identity,
+                        &cgroup,
+                        Some(pending.into_child()),
+                        error,
+                    )
                     .await);
             }
         };
-        let ready = self.await_ready(&listener, pid, &pidfd, mode, hold).await;
+        let ready = self
+            .await_ready(&listener, pid, &pidfd, pending.mode(), hold)
+            .await;
         let stream = match ready {
             Ok(stream) => stream,
             Err(error) if hold => return Err(error),
             Err(error) => {
                 return Err(self
-                    .abort(ledger, &mut identity, &cgroup, Some(child), error)
+                    .abort(
+                        ledger,
+                        &mut identity,
+                        &cgroup,
+                        Some(pending.into_child()),
+                        error,
+                    )
                     .await);
             }
         };
@@ -598,7 +630,13 @@ impl LaneLauncher {
                 .err()
                 .unwrap_or_else(|| containment("shim not in its run cgroup"));
             return Err(self
-                .abort(ledger, &mut identity, &cgroup, Some(child), error)
+                .abort(
+                    ledger,
+                    &mut identity,
+                    &cgroup,
+                    Some(pending.into_child()),
+                    error,
+                )
                 .await);
         }
         let gated = ProcIdentity {
@@ -609,7 +647,13 @@ impl LaneLauncher {
         };
         if let Err(error) = commit(ledger, &mut identity, gated).await {
             return Err(self
-                .abort(ledger, &mut identity, &cgroup, Some(child), error)
+                .abort(
+                    ledger,
+                    &mut identity,
+                    &cgroup,
+                    Some(pending.into_child()),
+                    error,
+                )
                 .await);
         }
         let running = ProcIdentity {
@@ -620,7 +664,13 @@ impl LaneLauncher {
             Ok(permit) => permit,
             Err(error) => {
                 return Err(self
-                    .abort(ledger, &mut identity, &cgroup, Some(child), error)
+                    .abort(
+                        ledger,
+                        &mut identity,
+                        &cgroup,
+                        Some(pending.into_child()),
+                        error,
+                    )
                     .await);
             }
         };
@@ -637,9 +687,24 @@ impl LaneLauncher {
         drop(permit);
         if let Err(error) = released {
             return Err(self
-                .abort(ledger, &mut identity, &cgroup, Some(child), error)
+                .abort(
+                    ledger,
+                    &mut identity,
+                    &cgroup,
+                    Some(pending.into_child()),
+                    error,
+                )
                 .await);
         }
+        // Only a released launch execs the program, so a failed or cancelled wait provably ran nothing.
+        let child = match pending.ready_async().await.map_err(containment) {
+            Ok(ContainedChild { child, .. }) => child,
+            Err(error) => {
+                return Err(self
+                    .abort(ledger, &mut identity, &cgroup, None, error)
+                    .await);
+            }
+        };
         Ok(Launched {
             identity,
             cgroup,
@@ -803,28 +868,17 @@ impl LaneLauncher {
             return Err(containment(format!("invalid run prefix {prefix:?}")));
         }
         let wanted = format!("run-{}", git_run_prefix(prefix));
-        let mut reaped = 0;
-        for entry in std::fs::read_dir(&CgroupRoot::get()?.runs)? {
-            let path = entry?.path();
-            let matches = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&wanted));
-            if !matches {
-                continue;
-            }
-            let cgroup = RunCgroup::at(&path)?;
-            match cgroup.kill() {
-                Err(DaemonError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                    continue;
-                }
-                killed => killed?,
-            }
-            cgroup.exited().await?;
-            cgroup.remove()?;
-            reaped += 1;
-        }
-        Ok(reaped)
+        reap_runs(|_, name| name.starts_with(&wanted)).await
+    }
+
+    /// Boot only: reaps each git run of an earlier instance that no ledger row names in any state.
+    pub async fn reap_orphan_git_runs(
+        ledgered: &std::collections::HashSet<PathBuf>,
+    ) -> Result<usize, DaemonError> {
+        reap_runs(|path, name| {
+            name.starts_with("run-git-") && !ledgered.contains(path) && !owned_runs().contains(path)
+        })
+        .await
     }
 
     /// G4: removes each `run-*` under `runs_root` proven empty and returns the populated ones; `Err` is uninspectable.
@@ -879,6 +933,32 @@ pub enum RunsRoot {
     Retired,
     /// Every unpopulated `run-*` was removed; these still hold processes.
     Inspected { populated: Vec<PathBuf> },
+}
+
+/// Kills each run cgroup `select` picks by path and name, proves it empty, then removes it.
+async fn reap_runs(select: impl Fn(&Path, &str) -> bool) -> Result<usize, DaemonError> {
+    let mut reaped = 0;
+    for entry in std::fs::read_dir(&CgroupRoot::get()?.runs)? {
+        let path = entry?.path();
+        let matches = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| select(&path, name));
+        if !matches {
+            continue;
+        }
+        let cgroup = RunCgroup::at(&path)?;
+        match cgroup.kill() {
+            Err(DaemonError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                continue;
+            }
+            killed => killed?,
+        }
+        cgroup.exited().await?;
+        cgroup.remove()?;
+        reaped += 1;
+    }
+    Ok(reaped)
 }
 
 fn git_run_prefix(prefix: &str) -> String {
@@ -1313,6 +1393,114 @@ mod tests {
         );
         assert!(RunCgroup::at(&root.root.join(LEAF)).is_err());
         assert!(RunCgroup::at(&root.runs.join("run-../x")).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
+    async fn cancelling_the_readiness_wait_after_the_gate_never_execs_and_reaps_the_launch() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new();
+        let ledger = Ledger::default();
+        // A forwarder that never reports ready stalls the trampoline before `R`, after the gate byte.
+        let started = fx.worktree.join("forwarder-started");
+        std::fs::write(&started, "").expect("started");
+        let bridge = fx.root.join("bridge");
+        std::fs::write(
+            &bridge,
+            format!(
+                "#!/bin/sh\necho up >> {}\nexec sleep 600\n",
+                started.display()
+            ),
+        )
+        .expect("bridge");
+        std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let egress = fx.sock_dir.join("egress.sock");
+        let _egress = std::os::unix::net::UnixListener::bind(&egress).expect("bind egress");
+        let spec = WorkerSandboxSpec::new("lane-t", &fx.worktree, &fx.sock_dir)
+            .with_network_mode(crate::containment::NetworkMode::EgressProxy {
+                egress_sock_path: egress,
+            })
+            .with_egress_forwarder(&bridge);
+        let spawn = contained(
+            ContainmentPolicy::new(),
+            spec,
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                format!("touch {}", fx.marker().display()).into(),
+            ],
+            SpawnIo::default(),
+        );
+        let run = run_id();
+        let launch = fx.launcher.launch(&ledger, &run, &LIMITS, spawn);
+        let forwarder_up =
+            sys::until_modified(&started, || Ok(std::fs::metadata(&started)?.len() > 0));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                result = launch => panic!("launch settled without readiness: {result:?}"),
+                up = forwarder_up => up.expect("forwarder watch"),
+            }
+        })
+        .await
+        .expect("the sandbox never reached its forwarder");
+
+        assert!(
+            ledger.1.written.load(Ordering::SeqCst),
+            "cancelled before the gate byte"
+        );
+        let gated = ledger.0.lock()[1].clone();
+        let shim = gated.shim_pid.expect("shim pid");
+        assert_ne!(
+            start_identity(shim),
+            gated.start_identity,
+            "the cancelled launch's shim was left unreaped"
+        );
+        let cgroup = RunCgroup::at(&gated.cgroup_path).expect("run cgroup");
+        tokio::time::timeout(std::time::Duration::from_secs(5), cgroup.exited())
+            .await
+            .expect("the cancelled launch left processes in its cgroup")
+            .expect("exit proof");
+        assert!(
+            !fx.marker().exists(),
+            "a cancelled launch executed its program"
+        );
+        let mut identity = ledger.last();
+        fx.launcher
+            .finish(&ledger, &mut identity)
+            .await
+            .expect("finish");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs exclusive delegated cgroup; run via the systemd-run runner in tests/bundle_security_containment.rs"]
+    async fn the_boot_sweep_never_reaps_a_git_run_this_process_still_owns() {
+        let fx = Fixture::new();
+        let ledger = Ledger::default();
+        let mut launched = fx
+            .launcher
+            .launch(
+                &ledger,
+                &git_run_id(None),
+                &LIMITS,
+                fx.bwrap_sh("exec cat", SpawnIo::piped()),
+            )
+            .await
+            .expect("launch");
+        // Not yet in any ledger snapshot, as a run admitted while an in-process boot sweeps.
+        LaneLauncher::reap_orphan_git_runs(&std::collections::HashSet::new())
+            .await
+            .expect("sweep");
+        assert!(
+            launched.cgroup.exists(),
+            "the sweep reaped a live run of this process"
+        );
+        drop(launched.child.stdin.take());
+        let status = launched.child.wait().await.expect("wait");
+        assert!(status.success(), "the live run was killed: {status:?}");
+        fx.launcher
+            .finish(&ledger, &mut launched.identity)
+            .await
+            .expect("exit proof");
     }
 
     #[tokio::test]
@@ -1827,7 +2015,8 @@ mod tests {
             Ok(ContainedChild {
                 child,
                 mode: ContainmentMode::Contained,
-            })
+            }
+            .into())
         });
         let mut launched = fx
             .launcher
@@ -1941,7 +2130,8 @@ mod tests {
             Ok(ContainedChild {
                 child,
                 mode: ContainmentMode::Contained,
-            })
+            }
+            .into())
         });
         let mut launched = fx
             .launcher
