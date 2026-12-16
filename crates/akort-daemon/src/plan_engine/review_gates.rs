@@ -982,6 +982,13 @@ fn completion_rejection(
 }
 
 pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision {
+    if request
+        .attestation
+        .as_ref()
+        .is_some_and(|attestation| attestation.red_before_green.is_some())
+    {
+        return Err(crate::error::unsupported());
+    }
     let node_id = node_target(&request.meta)?;
     let mut node = live_node(tx, &node_id)?;
     expect_revision(&request.meta, node.revision)?;

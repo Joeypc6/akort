@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Extension point for `akort.plan_manage` action `adopt`; the adopt lane replaces `adopt_agent`.
 
 use super::*;

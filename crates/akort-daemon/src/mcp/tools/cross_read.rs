@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! `akort.subtree_read` action `read_transcript`: validated bounds, then the cross-read lane's extension points.
 
 use akort_proto::v1;

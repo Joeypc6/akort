@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! F165 `red_before_green` evidence on `akort.lane_complete mark_done`; the witness lane replaces `record_red_before_green`.
 
 use akort_proto::v1;
