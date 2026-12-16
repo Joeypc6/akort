@@ -32,6 +32,17 @@ service RoutingService {
   rpc SetMcpServer(SetMcpServerRequest) returns (Receipt);
   rpc SetAccountStatus(SetAccountStatusRequest) returns (Receipt);
   rpc SetAgentRoute(SetAgentRouteRequest) returns (Receipt);
+
+  rpc GetModelApprovalPolicy(GetModelApprovalPolicyRequest) returns (ModelApprovalPolicy);
+  rpc SetModelApprovalPolicy(SetModelApprovalPolicyRequest) returns (Receipt);
+  rpc ApproveModel(ApproveModelRequest) returns (Receipt);
+  rpc DenyModel(DenyModelRequest) returns (Receipt);
+
+  rpc ListAccountSources(ListAccountSourcesRequest) returns (ListAccountSourcesResponse);
+  rpc AddAccountSource(AddAccountSourceRequest) returns (Receipt);
+  rpc UpdateAccountSource(UpdateAccountSourceRequest) returns (Receipt);
+  rpc RemoveAccountSource(RemoveAccountSourceRequest) returns (Receipt);
+  rpc ReorderAccountSources(ReorderAccountSourcesRequest) returns (Receipt);
 }
 
 enum RouteExecutionMode {
@@ -516,4 +527,112 @@ message SetAgentRouteRequest {
   optional RouteApplyTiming apply_timing = 5;
   uint64 expected_generation = 6;
   optional string target_account_key = 7;
+}
+
+message ModelApprovalPolicy {
+  string role_key = 1;
+  string model_key = 2;
+  bool require_owner_approval = 3;
+  optional uint32 min_remaining_quota_pct = 4;
+  uint64 policy_revision = 5;
+}
+
+message GetModelApprovalPolicyRequest {
+  Target target = 1;
+  string role_key = 2;
+  string model_key = 3;
+}
+
+// meta.expected_revision guards policy_revision.
+message SetModelApprovalPolicyRequest {
+  CommandMeta meta = 1;
+  ModelApprovalPolicy policy = 2;
+}
+
+// The exact route an approval authorizes; a changed account generation or policy revision voids it.
+message ModelApprovalBinding {
+  string route_spec = 1;
+  string selected_model = 2;
+  string reasoning_effort = 3;
+  string account_id = 4;
+  uint64 account_generation = 5;
+  uint64 policy_revision = 6;
+}
+
+// NeedsYou payload: allow binding.selected_model at binding.reasoning_effort, or use role_key's primary_model.
+message ModelApprovalBody {
+  string role_key = 1;
+  string primary_model = 2;
+  ModelApprovalBinding binding = 3;
+}
+
+message ApproveModelRequest {
+  CommandMeta meta = 1;
+  string request_id = 2;
+  ModelApprovalBinding binding = 3;
+}
+
+// Denial falls back to the role's standard primary model.
+message DenyModelRequest {
+  CommandMeta meta = 1;
+  string request_id = 2;
+}
+
+enum AccountRefreshOwner {
+  ACCOUNT_REFRESH_OWNER_LOCAL_HARNESS = 0;
+  ACCOUNT_REFRESH_OWNER_CLIPROXY = 1;
+  ACCOUNT_REFRESH_OWNER_NONE = 2;
+}
+
+enum AccountSourceKind {
+  ACCOUNT_SOURCE_KIND_LOCAL = 0;
+  ACCOUNT_SOURCE_KIND_CLIPROXY = 1;
+  ACCOUNT_SOURCE_KIND_CUSTOM = 2;
+}
+
+// Credentials are keychain:/vault: references only; one enabled source per upstream identity owns its refresh.
+message AccountSource {
+  Ref ref = 1;
+  optional AccountSourceKind kind = 2;
+  string harness_key = 3;
+  string label = 4;
+  uint32 priority = 5;
+  bool enabled = 6;
+  optional string base_url = 7;
+  optional string secret_ref = 8;
+  string upstream_identity = 9;
+  optional AccountRefreshOwner refresh_owner = 10;
+  optional string home_path = 11;
+  uint64 generation = 12;
+}
+
+message ListAccountSourcesRequest {
+  Window window = 1;
+}
+message ListAccountSourcesResponse {
+  repeated AccountSource rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message AddAccountSourceRequest {
+  CommandMeta meta = 1;
+  AccountSource source = 2;
+}
+
+message UpdateAccountSourceRequest {
+  CommandMeta meta = 1;
+  AccountSource source = 2;
+}
+
+message RemoveAccountSourceRequest {
+  CommandMeta meta = 1;
+  string source_id = 2;
+}
+
+// source_ids is the complete new priority order for harness_key.
+message ReorderAccountSourcesRequest {
+  CommandMeta meta = 1;
+  string harness_key = 2;
+  repeated string source_ids = 3;
 }

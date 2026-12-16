@@ -1267,6 +1267,7 @@ mod tests {
                         expected_revision: 1,
                         ..Default::default()
                     }),
+                    attestation: None,
                 };
                 Ok(mark_done(tx, &request).expect_err("untriaged blocks"))
             })

@@ -35,6 +35,14 @@ service PlanService {
   rpc RetryLanding(RetryLandingRequest) returns (Receipt);
   rpc CompactPlan(CompactPlanRequest) returns (Receipt);
   rpc UpdateScope(UpdateScopeRequest) returns (Receipt);
+
+  // Binds a running agent to the node in meta.target; a conflicting FileLock rejects with GATE_BLOCKED, winner = the lock.
+  rpc AdoptAgent(AdoptAgentRequest) returns (Receipt);
+  rpc AttachDesign(AttachDesignRequest) returns (Receipt);
+  rpc GetDesignGate(Target) returns (DesignGate);
+  rpc ApproveDesign(ApproveDesignRequest) returns (Receipt);
+  rpc ReviseDesign(ReviseDesignRequest) returns (Receipt);
+  rpc WaiveDesignGate(WaiveDesignGateRequest) returns (Receipt);
 }
 
 enum PlanNodeKind {
@@ -303,6 +311,71 @@ message LaneInspection {
   uint32 review_rounds = 7;
   optional Verdict verdict = 8;
   optional string reviewed_sha = 9;
+  PlanAdoption adoption = 10;
+  LaneAttestation attestation = 11;
+}
+
+// Receipt.result of AdoptAgent refers to this record.
+message PlanAdoption {
+  string agent_id = 1;
+  string node_id = 2;
+  string adopted_at_sha = 3;
+  // Pre-existing dirty state of a shared worktree, so later diffs separate earlier work from node work.
+  Ref dirty_snapshot_ref = 4;
+  google.protobuf.Timestamp adopted_at = 5;
+}
+
+// Mirrors the lane witness columns; validated by akort_proto::validate_red_before_green.
+message RedBeforeGreen {
+  string test_command = 1;
+  repeated string test_ids = 2;
+  string red_at_sha = 3;
+  int32 red_exit_code = 4;
+  string red_output_digest = 5;
+  string red_excerpt = 6;
+  string green_at_sha = 7;
+  int32 green_exit_code = 8;
+  string green_output_digest = 9;
+  string green_excerpt = 10;
+}
+
+message LaneAttestation {
+  string head_sha = 1;
+  string diffstat = 2;
+  uint64 tests_passed = 3;
+  uint64 tests_failed = 4;
+  google.protobuf.Timestamp recorded_at = 5;
+  RedBeforeGreen red_before_green = 6;
+}
+
+enum DesignGateState {
+  DESIGN_GATE_STATE_PENDING = 0;
+  DESIGN_GATE_STATE_APPROVED = 1;
+  DESIGN_GATE_STATE_REVISE = 2;
+  DESIGN_GATE_STATE_WAIVED = 3;
+}
+
+message DesignArtifact {
+  Ref ref = 1;
+  string plan_id = 2;
+  string node_id = 3;
+  oneof source {
+    // A repo-relative *.akort.design.json.
+    string path = 4;
+    // A user-integrated design reference such as a .fig file; never part of the shipped runtime.
+    string external_ref = 5;
+  }
+  string content_digest = 6;
+  uint64 revision = 7;
+}
+
+message DesignGate {
+  Target target = 1;
+  optional DesignGateState state = 2;
+  DesignArtifact artifact = 3;
+  optional string decided_by = 4;
+  optional string reason = 5;
+  google.protobuf.Timestamp decided_at = 6;
 }
 
 message LockedDecision {
@@ -559,6 +632,7 @@ message UpdateFindingRequest {
 
 message MarkDoneRequest {
   CommandMeta meta = 1;
+  LaneAttestation attestation = 2;
 }
 
 message LandLaneRequest {
@@ -584,4 +658,36 @@ message UpdateScopeRequest {
   CommandMeta meta = 1;
   uint64 expected_revision = 2;
   LeadScopePatch patch = 3;
+}
+
+message AdoptAgentRequest {
+  CommandMeta meta = 1;
+  string agent_id = 2;
+}
+
+message AttachDesignRequest {
+  CommandMeta meta = 1;
+  oneof source {
+    string path = 2;
+    string external_ref = 3;
+  }
+  string content_digest = 4;
+}
+
+// Approval binds to one artifact revision and digest, so a later re-attach needs a fresh approval.
+message ApproveDesignRequest {
+  CommandMeta meta = 1;
+  uint64 artifact_revision = 2;
+  string content_digest = 3;
+}
+
+message ReviseDesignRequest {
+  CommandMeta meta = 1;
+  uint64 artifact_revision = 2;
+  string feedback = 3;
+}
+
+message WaiveDesignGateRequest {
+  CommandMeta meta = 1;
+  string reason = 2;
 }

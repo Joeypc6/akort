@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Wave 4 wire limits; where a value is persisted, each rule mirrors the 0012 migration CHECK so wire and DB reject alike.
+
+use std::collections::HashSet;
+
+use prost::Message;
+
+use crate::{ConversionError, require_enum, v1};
+
+pub const MAX_ATTACHMENTS_PER_ITEM: usize = 16;
+/// Encoded size cap for one `Attachment`; bytes always travel through `ArtifactService.FetchArtifact`.
+pub const MAX_ATTACHMENT_METADATA_BYTES: usize = 1_024;
+pub const MAX_ARTIFACT_CHUNK_BYTES: usize = 256 * 1024;
+pub const MAX_TRANSCRIPT_READ_TOKENS: u32 = 2_000;
+pub const MAX_TRANSCRIPT_READ_ITEMS: u32 = 64;
+pub const MAX_TEST_EXCERPT_BYTES: usize = 4_096;
+pub const MAX_TEST_COMMAND_BYTES: usize = 4_096;
+/// Cap on `test_ids` as the compact JSON array the witness row stores.
+pub const MAX_TEST_IDS_JSON_BYTES: usize = 65_536;
+pub const MAX_DIFFSTAT_BYTES: usize = 16_384;
+pub const MAX_SECRET_REF_BYTES: usize = 512;
+pub const SECRET_REF_SCHEMES: [&str; 2] = ["keychain:", "vault:"];
+pub const MAX_QUOTA_PCT: u32 = 100;
+pub const MAX_DESIGN_WAIVER_REASON_BYTES: usize = 1_024;
+pub const DESIGN_FILE_SUFFIX: &str = ".akort.design.json";
+
+fn invalid(field: &'static str, reason: &'static str) -> ConversionError {
+    ConversionError::Invalid { field, reason }
+}
+
+fn above(field: &'static str, value: usize, max: usize) -> Result<(), ConversionError> {
+    if value > max {
+        return Err(ConversionError::AboveMaximum {
+            field,
+            value: value as u64,
+            max: max as u64,
+        });
+    }
+    Ok(())
+}
+
+fn required(field: &'static str, value: &str) -> Result<(), ConversionError> {
+    crate::require_id(field, value).map(|_| ())
+}
+
+fn bounded_text(field: &'static str, value: &str, max: usize) -> Result<(), ConversionError> {
+    required(field, value)?;
+    above(field, value.len(), max)
+}
+
+fn bounded(field: &'static str, value: Option<u32>, max: u32) -> Result<(), ConversionError> {
+    match value {
+        Some(0) => Err(ConversionError::BelowMinimum {
+            field,
+            value: 0,
+            min: 1,
+        }),
+        Some(value) => above(field, value as usize, max as usize),
+        None => Ok(()),
+    }
+}
+
+fn is_lower_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Lowercase hex SHA-256, the only content digest attachments and designs accept.
+pub fn validate_sha256(field: &'static str, value: &str) -> Result<(), ConversionError> {
+    if value.len() == 64 && is_lower_hex(value) {
+        Ok(())
+    } else {
+        Err(invalid(field, "expected 64 lowercase hex characters"))
+    }
+}
+
+/// A SHA-1 or SHA-256 git object id in lowercase hex.
+pub fn validate_git_sha(field: &'static str, value: &str) -> Result<(), ConversionError> {
+    if matches!(value.len(), 40 | 64) && is_lower_hex(value) {
+        Ok(())
+    } else {
+        Err(invalid(
+            field,
+            "expected a 40 or 64 character lowercase hex sha",
+        ))
+    }
+}
+
+pub fn validate_attachments(attachments: &[v1::Attachment]) -> Result<(), ConversionError> {
+    above("attachments", attachments.len(), MAX_ATTACHMENTS_PER_ITEM)?;
+    let mut ids = HashSet::with_capacity(attachments.len());
+    for attachment in attachments {
+        above(
+            "attachments.metadata_bytes",
+            attachment.encoded_len(),
+            MAX_ATTACHMENT_METADATA_BYTES,
+        )?;
+        required("attachments.id", &attachment.id)?;
+        required("attachments.media_type", &attachment.media_type)?;
+        validate_sha256("attachments.sha256", &attachment.sha256)?;
+        if attachment.artifact.as_ref().is_none_or(|r| r.id.is_empty()) {
+            return Err(ConversionError::Missing {
+                field: "attachments.artifact",
+            });
+        }
+        if !ids.insert(attachment.id.as_str()) {
+            return Err(invalid("attachments.id", "duplicate attachment id"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_transcript_read(bounds: &v1::TranscriptReadBounds) -> Result<(), ConversionError> {
+    use v1::transcript_read_bounds::Start;
+    if let Some(Start::Tail(tail)) = bounds.start {
+        bounded("tail", Some(tail), MAX_TRANSCRIPT_READ_ITEMS)?;
+    }
+    bounded("max_tokens", bounds.max_tokens, MAX_TRANSCRIPT_READ_TOKENS)?;
+    bounded("max_items", bounds.max_items, MAX_TRANSCRIPT_READ_ITEMS)
+}
+
+/// Length of `ids` serialized as a compact JSON array of strings.
+fn json_string_array_len(ids: &[String]) -> usize {
+    let escaped = |id: &String| -> usize {
+        id.chars()
+            .map(|c| match c {
+                '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
+                c if (c as u32) < 0x20 => 6,
+                c => c.len_utf8(),
+            })
+            .sum::<usize>()
+            + 2
+    };
+    2 + ids.iter().map(escaped).sum::<usize>() + ids.len().saturating_sub(1)
+}
+
+/// The record must show the named tests failing before the fix and passing after it.
+pub fn validate_red_before_green(record: &v1::RedBeforeGreen) -> Result<(), ConversionError> {
+    bounded_text("test_command", &record.test_command, MAX_TEST_COMMAND_BYTES)?;
+    above(
+        "test_ids",
+        json_string_array_len(&record.test_ids),
+        MAX_TEST_IDS_JSON_BYTES,
+    )?;
+    validate_git_sha("red_at_sha", &record.red_at_sha)?;
+    validate_git_sha("green_at_sha", &record.green_at_sha)?;
+    required("red_output_digest", &record.red_output_digest)?;
+    required("green_output_digest", &record.green_output_digest)?;
+    above(
+        "red_excerpt",
+        record.red_excerpt.len(),
+        MAX_TEST_EXCERPT_BYTES,
+    )?;
+    above(
+        "green_excerpt",
+        record.green_excerpt.len(),
+        MAX_TEST_EXCERPT_BYTES,
+    )?;
+    if record.red_exit_code == 0 {
+        return Err(invalid("red_exit_code", "the red run must fail"));
+    }
+    if record.green_exit_code != 0 {
+        return Err(invalid("green_exit_code", "the green run must pass"));
+    }
+    Ok(())
+}
+
+pub fn validate_lane_attestation(attestation: &v1::LaneAttestation) -> Result<(), ConversionError> {
+    validate_git_sha("head_sha", &attestation.head_sha)?;
+    above("diffstat", attestation.diffstat.len(), MAX_DIFFSTAT_BYTES)?;
+    attestation
+        .red_before_green
+        .as_ref()
+        .map_or(Ok(()), validate_red_before_green)
+}
+
+fn validate_secret_ref(secret_ref: &str) -> Result<(), ConversionError> {
+    above("secret_ref", secret_ref.len(), MAX_SECRET_REF_BYTES)
+        .map_err(|_| invalid("secret_ref", "longer than 512 bytes"))?;
+    let named = SECRET_REF_SCHEMES.iter().any(|scheme| {
+        secret_ref
+            .strip_prefix(scheme)
+            .is_some_and(|name| !name.is_empty())
+    });
+    if named {
+        Ok(())
+    } else {
+        Err(invalid(
+            "secret_ref",
+            "must be a keychain: or vault: reference",
+        ))
+    }
+}
+
+/// Mirrors the `account_sources` CHECKs: kind fixes the refresh owner, and only Local sources have a home.
+pub fn validate_account_source(source: &v1::AccountSource) -> Result<(), ConversionError> {
+    use v1::{AccountRefreshOwner as Owner, AccountSourceKind as Kind};
+    let kind: Kind = require_enum("kind", source.kind)?;
+    let owner: Owner = require_enum("refresh_owner", source.refresh_owner)?;
+    required("harness_key", &source.harness_key)?;
+    required("upstream_identity", &source.upstream_identity)?;
+    let expected_owner = match kind {
+        Kind::Local => Owner::LocalHarness,
+        Kind::Cliproxy => Owner::Cliproxy,
+        Kind::Custom => Owner::None,
+    };
+    if owner != expected_owner {
+        return Err(invalid("refresh_owner", "does not match the source kind"));
+    }
+    let local = kind == Kind::Local;
+    if local
+        != source
+            .home_path
+            .as_deref()
+            .is_some_and(|home| !home.is_empty())
+    {
+        return Err(invalid(
+            "home_path",
+            "required for Local sources and only for them",
+        ));
+    }
+    if local && source.base_url.is_some() {
+        return Err(invalid(
+            "base_url",
+            "Local sources talk to the provider directly",
+        ));
+    }
+    match source.secret_ref.as_deref() {
+        Some(secret_ref) => validate_secret_ref(secret_ref),
+        None if kind == Kind::Cliproxy => Err(ConversionError::Missing {
+            field: "secret_ref",
+        }),
+        None => Ok(()),
+    }
+}
+
+pub fn validate_model_approval_policy(
+    policy: &v1::ModelApprovalPolicy,
+) -> Result<(), ConversionError> {
+    required("role_key", &policy.role_key)?;
+    required("model_key", &policy.model_key)?;
+    if let Some(pct) = policy.min_remaining_quota_pct {
+        above(
+            "min_remaining_quota_pct",
+            pct as usize,
+            MAX_QUOTA_PCT as usize,
+        )?;
+    }
+    Ok(())
+}
+
+pub fn validate_attach_design(request: &v1::AttachDesignRequest) -> Result<(), ConversionError> {
+    use v1::attach_design_request::Source;
+    match &request.source {
+        None => return Err(ConversionError::Missing { field: "source" }),
+        Some(Source::ExternalRef(external)) => required("external_ref", external)?,
+        Some(Source::Path(path)) => validate_design_path(path)?,
+    }
+    validate_sha256("content_digest", &request.content_digest)
+}
+
+pub fn validate_waive_design_gate(
+    request: &v1::WaiveDesignGateRequest,
+) -> Result<(), ConversionError> {
+    bounded_text("reason", &request.reason, MAX_DESIGN_WAIVER_REASON_BYTES)
+}
+
+fn validate_design_path(path: &str) -> Result<(), ConversionError> {
+    let stem = path
+        .strip_suffix(DESIGN_FILE_SUFFIX)
+        .ok_or(invalid("path", "must end in .akort.design.json"))?;
+    if stem.rsplit('/').next().unwrap_or_default().is_empty() {
+        return Err(invalid("path", "missing file name"));
+    }
+    if path.starts_with('/') || path.split('/').any(|part| part.is_empty() || part == "..") {
+        return Err(invalid("path", "must be a normalized repo-relative path"));
+    }
+    Ok(())
+}

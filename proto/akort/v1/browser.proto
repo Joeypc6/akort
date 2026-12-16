@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/artifact.proto";
+import "akort/v1/common.proto";
+
+service BrowserService {
+  rpc ListTabBindings(ListTabBindingsRequest) returns (ListTabBindingsResponse);
+
+  rpc BindTab(BindTabRequest) returns (Receipt);
+  rpc UnbindTab(UnbindTabRequest) returns (Receipt);
+  rpc InvokeBrowserTool(BrowserToolRequest) returns (BrowserToolResponse);
+}
+
+enum BrowserTool {
+  BROWSER_TOOL_TABS_CONTEXT = 0;
+  BROWSER_TOOL_TABS_CREATE = 1;
+  BROWSER_TOOL_NAVIGATE = 2;
+  BROWSER_TOOL_RESIZE_WINDOW = 3;
+  BROWSER_TOOL_READ_PAGE = 4;
+  BROWSER_TOOL_FIND = 5;
+  BROWSER_TOOL_GET_PAGE_TEXT = 6;
+  BROWSER_TOOL_SCREENSHOT = 7;
+  BROWSER_TOOL_COMPUTER = 8;
+  BROWSER_TOOL_FORM_INPUT = 9;
+  BROWSER_TOOL_JAVASCRIPT_TOOL = 10;
+  BROWSER_TOOL_UPLOAD_IMAGE = 11;
+  BROWSER_TOOL_READ_CONSOLE_MESSAGES = 12;
+  BROWSER_TOOL_READ_NETWORK_REQUESTS = 13;
+  BROWSER_TOOL_CLIP_CAPTURE = 14;
+  BROWSER_TOOL_GIF_CAPTURE = 15;
+}
+
+enum BrowserTabAttachment {
+  BROWSER_TAB_ATTACHMENT_AKORT_TAB_GROUP = 0;
+  BROWSER_TAB_ATTACHMENT_USER_ATTACHED = 1;
+}
+
+enum ExternalOriginApproval {
+  EXTERNAL_ORIGIN_APPROVAL_NOT_REQUIRED = 0;
+  EXTERNAL_ORIGIN_APPROVAL_PENDING = 1;
+  EXTERNAL_ORIGIN_APPROVAL_APPROVED = 2;
+  EXTERNAL_ORIGIN_APPROVAL_DENIED = 3;
+}
+
+// Every tool call is checked against this whole tuple, so a changed tab, frame or document is never inherited.
+message BrowserTabBinding {
+  Ref ref = 1;
+  string actor_id = 2;
+  string mission_id = 3;
+  string profile_id = 4;
+  string tab_id = 5;
+  string frame_id = 6;
+  string document_id = 7;
+  string origin = 8;
+  optional BrowserTabAttachment attachment = 9;
+  optional ExternalOriginApproval external_origin_approval = 10;
+}
+
+message ListTabBindingsRequest {
+  Window window = 1;
+}
+message ListTabBindingsResponse {
+  repeated BrowserTabBinding rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message BindTabRequest {
+  CommandMeta meta = 1;
+  BrowserTabBinding binding = 2;
+}
+
+message UnbindTabRequest {
+  CommandMeta meta = 1;
+  string binding_id = 2;
+}
+
+// arguments_json follows the tool's MCP input schema.
+message BrowserToolRequest {
+  Target target = 1;
+  string call_id = 2;
+  optional BrowserTool tool = 3;
+  BrowserTabBinding binding = 4;
+  string arguments_json = 5;
+}
+
+message BrowserToolError {
+  string code = 1;
+  string message = 2;
+}
+
+// approval_request names the NeedsYou OwnerRequest an external-origin action is paused behind.
+message BrowserToolResponse {
+  string call_id = 1;
+  oneof outcome {
+    string result_json = 2;
+    BrowserToolError error = 3;
+    Ref approval_request = 4;
+  }
+  repeated Attachment attachments = 5;
+}
+
+// NeedsYou payload for an action or script against an origin outside the binding; answered via AnswerRequest.
+message BrowserOriginApprovalBody {
+  BrowserTabBinding binding = 1;
+  optional BrowserTool tool = 2;
+  string target_origin = 3;
+  string summary = 4;
+}

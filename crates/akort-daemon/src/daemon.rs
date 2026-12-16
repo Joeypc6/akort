@@ -454,6 +454,8 @@ commands! {
     };
     EscalateRequest => mission::control::escalate, auth |_r, _id| CommandAction::Escalate;
     SetPermissionsRequest => mission::control::set_permissions, auth |_r, _id| CommandAction::SetPermissions;
+    CreateThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("CreateThreadReadGrantRequest");
+    RevokeThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RevokeThreadReadGrantRequest");
 
     SpawnRequest => scheduler::spawn, auth |r, _id| CommandAction::Spawn {
         parent_id: r.parent_id.clone(),
@@ -535,6 +537,11 @@ commands! {
         selection: r.selection.clone(),
         selection_ref: r.selection_ref.clone(),
     };
+    AdoptAgentRequest => not_served;
+    AttachDesignRequest => not_served;
+    ApproveDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest");
+    ReviseDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest");
+    WaiveDesignGateRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest");
     UpdateScopeRequest => plan_engine::scope::update_scope, auth |r, _id| CommandAction::UpdateScope {
         criteria: r.patch.as_ref().map(|p| p.criteria.clone()).unwrap_or_default(),
     };
@@ -567,6 +574,15 @@ commands! {
     UpdateRoleRequest => harness::update_role, auth |_r, _id| CommandAction::OwnerOnly("UpdateRoleRequest");
     SetMcpServerRequest => harness::set_mcp_server, redact config, validate harness::admit_set_mcp_server;
     SetAgentRouteRequest => scheduler::set_agent_route;
+    SetModelApprovalPolicyRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("SetModelApprovalPolicyRequest");
+    ApproveModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveModelRequest");
+    DenyModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("DenyModelRequest");
+    AddAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("AddAccountSourceRequest");
+    UpdateAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("UpdateAccountSourceRequest");
+    RemoveAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RemoveAccountSourceRequest");
+    ReorderAccountSourcesRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
+    BindTabRequest => not_served;
+    UnbindTabRequest => not_served;
 
     BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
     PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;

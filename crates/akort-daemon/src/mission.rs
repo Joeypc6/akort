@@ -611,6 +611,7 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
                 author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
                 author_label: Some("Owner".to_owned()),
             })),
+            attachments: Vec::new(),
         });
     }
     if let Some(route) = &request.initial_route {
@@ -1064,6 +1065,7 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
             author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
             author_label: Some("Owner".to_owned()),
         })),
+        attachments: Vec::new(),
     };
     let result = item.r#ref.clone();
     let command_id = tx
@@ -1581,6 +1583,7 @@ pub(crate) fn report_cold_recovery(
                 marker_id,
                 label: format!("{OWNER_RECOVERED_COLD}:{account}"),
             })),
+            attachments: Vec::new(),
         });
     }
     Ok(())
@@ -1646,6 +1649,7 @@ fn release_hold(
                             "settle_failed:truncated {truncated_bytes} bytes, {truncated_rows} rows"
                         ),
                     })),
+                    attachments: Vec::new(),
                 });
             }
             crate::harness::settle::clear_attempt_in_tx(tx, agent_id, |active| {
@@ -1744,6 +1748,7 @@ pub(crate) fn restart_seeded_in_tx(
             marker_id,
             label: format!("restarted:{policy_label}"),
         })),
+        attachments: Vec::new(),
     });
     let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
     if !mission_id.is_empty() {
@@ -3529,6 +3534,7 @@ fn close_send(
                 marker_id,
                 label,
             })),
+            attachments: Vec::new(),
         });
     }
     settle_outbox_receipt(
@@ -4291,6 +4297,12 @@ pub(crate) fn search(
                 Some(v1::owner_request::Body::Escalation(body)) => body.question.clone(),
                 Some(v1::owner_request::Body::FailedCi(body)) => body.check_name.clone(),
                 Some(v1::owner_request::Body::Grant(body)) => body.reason.clone(),
+                Some(v1::owner_request::Body::ModelApproval(body)) => body
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.selected_model.clone())
+                    .unwrap_or_default(),
+                Some(v1::owner_request::Body::BrowserOrigin(body)) => body.summary.clone(),
                 None => String::new(),
             };
             candidates.push(hit(

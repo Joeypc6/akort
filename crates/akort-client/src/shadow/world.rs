@@ -525,6 +525,7 @@ impl World {
                 pin_generation,
                 artifact_ref: None,
             })),
+            attachments: Vec::new(),
         };
         self.transcript.insert(id, item.clone());
         self.emit(Change::TranscriptItem(item));

@@ -562,6 +562,7 @@ fn write_rotation_advisory(
                 cap / 1_000
             ),
         })),
+        attachments: Vec::new(),
     });
     true
 }
@@ -832,6 +833,7 @@ fn apply_ready(tx: &mut Tx, agent_id: &str, restart: RestartRotation) -> Result<
             marker_id: seed_marker_id(agent_id, rotation_gen),
             label: format!("{SEED_LABEL_PREFIX}{rotation_gen}"),
         })),
+        attachments: Vec::new(),
     });
     if let Some(rotation) = tx
         .internal()

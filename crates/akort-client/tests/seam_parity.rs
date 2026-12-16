@@ -726,6 +726,7 @@ async fn bootstrap(b: Backend) -> Bootstrap {
                     }),
                     ..Default::default()
                 }),
+                bounds: None,
             })
             .await
             .expect("coordinator transcript");
@@ -1530,6 +1531,7 @@ async fn staged_fallback_and_send(b: Backend) -> StagedCommands {
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("list transcript after send");
@@ -2292,6 +2294,7 @@ async fn map_view_transcript(b: Backend) -> Vec<TranscriptRow> {
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("list map view transcript");
@@ -2998,6 +3001,7 @@ async fn create_mission_and_thread_scenario(b: Backend) -> CreateMissionThreadOb
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("goal transcript")
@@ -4626,6 +4630,7 @@ async fn empty_mission_and_host_validation_scenario(
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("empty thread transcript")
@@ -4691,6 +4696,7 @@ async fn empty_mission_and_host_validation_scenario(
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("transcript after first prompt")
@@ -4783,6 +4789,7 @@ async fn empty_mission_and_host_validation_scenario(
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("map transcript")
@@ -4810,6 +4817,7 @@ async fn empty_mission_and_host_validation_scenario(
                 direction: Some(v1::Direction::Backward as i32),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("coord transcript")

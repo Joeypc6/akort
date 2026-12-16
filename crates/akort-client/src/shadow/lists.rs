@@ -88,11 +88,15 @@ fn target(window: &Option<v1::Window>) -> v1::Target {
 macro_rules! respond {
     ($resp:ident, $paged:expr) => {{
         let paged = $paged;
-        Ok(v1::$resp {
+        // Only some list responses carry fields beyond rows/page/at (e.g. ListTranscript's cursor).
+        #[allow(clippy::needless_update)]
+        let response = v1::$resp {
             rows: paged.rows,
             page: Some(paged.page),
             at: Some(paged.at),
-        })
+            ..Default::default()
+        };
+        Ok(response)
     }};
 }
 

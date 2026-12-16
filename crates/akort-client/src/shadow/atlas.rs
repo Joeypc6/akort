@@ -812,6 +812,7 @@ fn seed_coordinator(world: &mut World) {
                 ordinal,
                 occurred_at: ts(at(9, 0) + Duration::minutes(minutes)),
                 body: Some(body),
+                attachments: Vec::new(),
             },
         );
     };
@@ -984,6 +985,7 @@ fn seed_coordinator(world: &mut World) {
                 ordinal,
                 occurred_at: ts(occurred_at),
                 body: Some(body),
+                attachments: Vec::new(),
             },
         );
     }
@@ -1834,6 +1836,7 @@ fn seed_prs(world: &mut World) {
                 title: title.to_owned(),
                 summary: summary.to_owned(),
                 quote: Some(q),
+                red_before_green: None,
             },
         );
     }

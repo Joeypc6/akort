@@ -633,6 +633,7 @@ async fn cursor_pagination_covers_every_collection() {
     let first = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(thread(THREAD_COORDINATOR)),
+            bounds: None,
         })
         .await
         .unwrap();
@@ -666,6 +667,7 @@ async fn transcript_reads_backward_and_around_an_anchor() {
     let latest = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(w.clone()),
+            bounds: None,
         })
         .await
         .unwrap();
@@ -684,6 +686,7 @@ async fn transcript_reads_backward_and_around_an_anchor() {
                 }),
                 ..w.clone()
             }),
+            bounds: None,
         })
         .await
         .unwrap();
@@ -695,6 +698,7 @@ async fn transcript_reads_backward_and_around_an_anchor() {
     let middle = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(around),
+            bounds: None,
         })
         .await
         .unwrap();
@@ -1179,6 +1183,7 @@ async fn two_untriaged_follow_ups_gate_land_lane_until_both_are_triaged() {
                 },
                 rev,
             ),
+            attestation: None,
         })
         .await
         .unwrap();
@@ -2737,6 +2742,7 @@ async fn low_memory_capability_and_fixture_enrichments_are_populated() {
     let map_items = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(map_w),
+            bounds: None,
         })
         .await
         .unwrap()
@@ -2899,6 +2905,7 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
     let handoffs: Vec<v1::HandoffNotice> = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(map_w),
+            bounds: None,
         })
         .await
         .unwrap()
@@ -3031,7 +3038,10 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
     let mut ev_w = window(50, "").unwrap();
     ev_w.target.as_mut().unwrap().thread_id = Some("thread-events".into());
     let ev_handoffs: Vec<v1::HandoffReason> = c
-        .list_transcript(v1::ListTranscriptRequest { window: Some(ev_w) })
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(ev_w),
+            bounds: None,
+        })
         .await
         .unwrap()
         .rows
@@ -3144,6 +3154,7 @@ async fn live_ui_commands_execute_without_stubs() {
     let root_items = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(root_w),
+            bounds: None,
         })
         .await
         .unwrap()

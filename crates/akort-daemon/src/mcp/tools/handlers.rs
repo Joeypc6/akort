@@ -1338,7 +1338,17 @@ pub(super) async fn dispatch_lane_complete(
     let target = default_target(daemon, actor, None, node_id, None, None, None);
     let meta = build_meta(request_id, actor, target, expected_revision);
     let receipt = match action {
-        "mark_done" => daemon.submit(actor, v1::MarkDoneRequest { meta }).await?,
+        "mark_done" => {
+            daemon
+                .submit(
+                    actor,
+                    v1::MarkDoneRequest {
+                        meta,
+                        attestation: None,
+                    },
+                )
+                .await?
+        }
         "land_lane" => {
             let head_sha = req_str(args, "head_sha")?.to_owned();
             let attestation_ref = opt_ref(args, "attestation_ref")?;

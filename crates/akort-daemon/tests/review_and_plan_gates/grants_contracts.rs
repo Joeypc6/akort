@@ -379,6 +379,7 @@ async fn mark_done(daemon: &AkortDaemon, lane: &str) {
             &owner(),
             v1::MarkDoneRequest {
                 meta: meta(node(lane), node_revision(daemon, lane)),
+                attestation: None,
             },
         )
         .await

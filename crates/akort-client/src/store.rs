@@ -2230,6 +2230,7 @@ impl AkortStore {
         let (target, revision) = self.node_target(node_id);
         self.submit(Command::MarkDone(v1::MarkDoneRequest {
             meta: self.meta(target, revision),
+            attestation: None,
         }))
     }
 
@@ -2996,6 +2997,7 @@ impl Inner {
                     let r = client
                         .list_transcript(v1::ListTranscriptRequest {
                             window: window(v1::Direction::Backward),
+                            bounds: None,
                         })
                         .await?;
                     at = r.at;

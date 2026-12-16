@@ -265,6 +265,7 @@ impl World {
                 author_role: Some(author_role as i32),
                 author_label: Some(author_label),
             })),
+            attachments: Vec::new(),
         };
         let r = item.r#ref.clone().unwrap_or_default();
         self.transcript.insert(id, item.clone());
@@ -496,6 +497,7 @@ impl World {
                 marker_id,
                 label: format!("send_cancelled:{cause}"),
             })),
+            attachments: Vec::new(),
         };
         self.transcript.insert(item_id, item.clone());
         self.emit(Change::TranscriptItem(item));
@@ -1343,6 +1345,7 @@ impl Shared {
                     marker_id,
                     label: format!("restarted:{policy_label}"),
                 })),
+                attachments: Vec::new(),
             };
             w.transcript.insert(item_id, item.clone());
             w.emit(Change::TranscriptItem(item));

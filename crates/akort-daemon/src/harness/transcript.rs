@@ -145,6 +145,7 @@ pub fn write_in_tx(
             ordinal: ordinals.next(tx, &agent.thread_id),
             occurred_at: Some(ts(tx.now)),
             body: Some(body),
+            attachments: Vec::new(),
         }
     };
     for row in rows {

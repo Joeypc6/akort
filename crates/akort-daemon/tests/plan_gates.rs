@@ -30,6 +30,7 @@ async fn mark_done(daemon: &akort_daemon::AkortDaemon, id: &str) {
             &owner(),
             v1::MarkDoneRequest {
                 meta: meta(node(id), node_revision(daemon, id)),
+                attestation: None,
             },
         )
         .await

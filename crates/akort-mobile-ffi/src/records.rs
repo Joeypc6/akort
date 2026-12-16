@@ -761,6 +761,21 @@ pub(crate) fn project_snapshot(
                 f.head_sha.clone(),
                 Vec::new(),
             ),
+            Some(v1::owner_request::Body::ModelApproval(m)) => {
+                let binding = m.binding.clone().unwrap_or_default();
+                (
+                    "ModelApproval".to_owned(),
+                    format!("{} ({})", binding.selected_model, binding.reasoning_effort),
+                    format!("{} → {}", m.role_key, m.primary_model),
+                    Vec::new(),
+                )
+            }
+            Some(v1::owner_request::Body::BrowserOrigin(b)) => (
+                "BrowserOrigin".to_owned(),
+                b.summary.clone(),
+                b.target_origin.clone(),
+                Vec::new(),
+            ),
             None => (
                 "Unknown".to_owned(),
                 String::new(),

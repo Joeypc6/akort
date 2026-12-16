@@ -346,6 +346,7 @@ pub(crate) fn emit_handoff_transcript(
             pin_generation: to_pin.generation,
             artifact_ref: committed.artifact_ref,
         })),
+        attachments: Vec::new(),
     };
     tx.put(item);
     Ok(())

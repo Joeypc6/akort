@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use akort_proto::v1;
+use akort_proto::v1::artifact_service_server::ArtifactService;
+use akort_proto::v1::browser_service_server::BrowserService;
 use akort_proto::v1::docs_service_server::DocsService;
 use akort_proto::v1::environment_service_server::EnvironmentService;
 use akort_proto::v1::event_stream_service_server::EventStreamService;
@@ -126,6 +128,17 @@ impl AkortService {
         Ok((actor, verdict))
     }
 
+    /// An authenticated, policy-gated refusal for an RPC whose wave 4 lane has not landed yet.
+    async fn not_served<T, R>(
+        &self,
+        request: &Request<T>,
+        rpc: Rpc,
+        method: &str,
+    ) -> Result<Response<R>, Status> {
+        self.authorize(request, rpc).await?;
+        Err(Status::unimplemented(format!("{method} is not served yet")))
+    }
+
     async fn submit<C: Command>(
         &self,
         request: Request<C>,
@@ -237,7 +250,10 @@ macro_rules! service {
                         let rows = $lrows;
                         paging::page(&cut_for_read, $lr.window.as_ref(), &scope, rows)
                     }).await??;
-                    Ok(Response::new(v1::$lresp { rows, page: Some(page), at: Some(cut.cursor()) }))
+                    // Only some list responses carry fields beyond rows/page/at (e.g. ListTranscript's cursor).
+                    #[allow(clippy::needless_update)]
+                    let response = v1::$lresp { rows, page: Some(page), at: Some(cut.cursor()), ..Default::default() };
+                    Ok(Response::new(response))
                 }
             )*
             $(
@@ -289,6 +305,8 @@ service! {
         ask_parent(AskParentRequest);
         escalate(EscalateRequest);
         set_permissions(SetPermissionsRequest);
+        create_thread_read_grant(CreateThreadReadGrantRequest);
+        revoke_thread_read_grant(RevokeThreadReadGrantRequest);
     }
     lists {
         list_projects(ListProjectsRequest) -> ListProjectsResponse |s, _r, _actor| (ReadScope::HostAdmin) ["projects".into()] all::<v1::Project>(s);
@@ -403,6 +421,9 @@ service! {
             let rows = owned.iter().map(|(key, row)| (key.clone(), row)).collect();
             let (rows, page) = paging::page(&cut, r.window.as_ref(), &scope, rows)?;
             Ok(Response::new(v1::ListBlockersResponse { rows, page: Some(page), at: Some(cut.cursor()) }))
+        }
+        async fn list_thread_read_grants(&self, request: Request<v1::ListThreadReadGrantsRequest>) -> Result<Response<v1::ListThreadReadGrantsResponse>, Status> {
+            self.not_served(&request, Rpc::ExistingRead, "ListThreadReadGrants").await
         }
         async fn get_receipt(&self, request: Request<v1::ReceiptQuery>) -> Result<Response<v1::ReceiptLookup>, Status> {
             let actor = self.authenticate(&request).await?;
@@ -550,6 +571,11 @@ service! {
         retry_landing(RetryLandingRequest);
         compact_plan(CompactPlanRequest);
         update_scope(UpdateScopeRequest);
+        adopt_agent(AdoptAgentRequest);
+        attach_design(AttachDesignRequest);
+        approve_design(ApproveDesignRequest);
+        revise_design(ReviseDesignRequest);
+        waive_design_gate(WaiveDesignGateRequest);
     }
     lists {
         list_nodes(ListNodesRequest) -> ListNodesResponse |s, r, actor| (ReadScope::Plan { mission_id: window_target(&r.window).mission_id, node_id: window_target(&r.window).node_id }) [format!("nodes:{}", opt(&window_target(&r.window).mission_id))] {
@@ -597,6 +623,9 @@ service! {
     }
     owned {}
     custom {
+        async fn get_design_gate(&self, request: Request<v1::Target>) -> Result<Response<v1::DesignGate>, Status> {
+            self.not_served(&request, Rpc::ExistingRead, "GetDesignGate").await
+        }
         async fn list_milestone_range(&self, request: Request<v1::ListMilestoneRangeRequest>) -> Result<Response<v1::ListMilestoneRangeResponse>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
@@ -747,6 +776,13 @@ service! {
         set_mcp_server(SetMcpServerRequest);
         set_account_status(SetAccountStatusRequest);
         set_agent_route(SetAgentRouteRequest);
+        set_model_approval_policy(SetModelApprovalPolicyRequest);
+        approve_model(ApproveModelRequest);
+        deny_model(DenyModelRequest);
+        add_account_source(AddAccountSourceRequest);
+        update_account_source(UpdateAccountSourceRequest);
+        remove_account_source(RemoveAccountSourceRequest);
+        reorder_account_sources(ReorderAccountSourcesRequest);
     }
     lists {
         list_harnesses(ListHarnessesRequest) -> ListHarnessesResponse |s, _r, _actor| (ReadScope::HostAdmin) ["harnesses".into()] {
@@ -806,6 +842,12 @@ service! {
         };
     }
     custom {
+        async fn get_model_approval_policy(&self, request: Request<v1::GetModelApprovalPolicyRequest>) -> Result<Response<v1::ModelApprovalPolicy>, Status> {
+            self.not_served(&request, Rpc::ExistingRead, "GetModelApprovalPolicy").await
+        }
+        async fn list_account_sources(&self, request: Request<v1::ListAccountSourcesRequest>) -> Result<Response<v1::ListAccountSourcesResponse>, Status> {
+            self.not_served(&request, Rpc::ExistingRead, "ListAccountSources").await
+        }
         async fn get_mission_roi_summary(&self, request: Request<v1::Target>) -> Result<Response<v1::MissionRoiSummary>, Status> {
             let actor = self.authenticate(&request).await?;
             self.gate(&request, &actor, Rpc::ExistingRead)?;
@@ -814,6 +856,41 @@ service! {
                 .read_sql_authorized(&actor, ReadScope::HostAdmin, move |sql| crate::telemetry::roi_summary(sql, &target))
                 .await
                 .map(Response::new)
+        }
+    }
+}
+
+service! {
+    BrowserService;
+    commands {
+        bind_tab(BindTabRequest);
+        unbind_tab(UnbindTabRequest);
+    }
+    lists {}
+    owned {}
+    custom {
+        async fn list_tab_bindings(&self, request: Request<v1::ListTabBindingsRequest>) -> Result<Response<v1::ListTabBindingsResponse>, Status> {
+            self.not_served(&request, Rpc::ExistingRead, "ListTabBindings").await
+        }
+        async fn invoke_browser_tool(&self, request: Request<v1::BrowserToolRequest>) -> Result<Response<v1::BrowserToolResponse>, Status> {
+            self.not_served(&request, Rpc::ExistingCommand, "InvokeBrowserTool").await
+        }
+    }
+}
+
+type ArtifactChunkStream = std::pin::Pin<
+    Box<dyn tokio_stream::Stream<Item = Result<v1::ArtifactChunk, Status>> + Send + 'static>,
+>;
+
+service! {
+    ArtifactService;
+    commands {}
+    lists {}
+    owned {}
+    custom {
+        type FetchArtifactStream = ArtifactChunkStream;
+        async fn fetch_artifact(&self, request: Request<v1::FetchArtifactRequest>) -> Result<Response<Self::FetchArtifactStream>, Status> {
+            self.not_served(&request, Rpc::ExistingRead, "FetchArtifact").await
         }
     }
 }

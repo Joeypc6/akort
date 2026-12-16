@@ -49,6 +49,8 @@ pub fn router_with(
     mut builder: tonic::transport::Server,
     daemon: Arc<AkortDaemon>,
 ) -> tonic::transport::server::Router {
+    use v1::artifact_service_server::ArtifactServiceServer;
+    use v1::browser_service_server::BrowserServiceServer;
     use v1::docs_service_server::DocsServiceServer;
     use v1::environment_service_server::EnvironmentServiceServer;
     use v1::event_stream_service_server::EventStreamServiceServer;
@@ -70,6 +72,8 @@ pub fn router_with(
         .add_service(EnvironmentServiceServer::from_arc(service.clone()))
         .add_service(SearchServiceServer::from_arc(service.clone()))
         .add_service(DocsServiceServer::from_arc(service.clone()))
+        .add_service(ArtifactServiceServer::from_arc(service.clone()))
+        .add_service(BrowserServiceServer::from_arc(service.clone()))
         .add_service(mesh)
         .add_service(EventStreamServiceServer::from_arc(service))
 }

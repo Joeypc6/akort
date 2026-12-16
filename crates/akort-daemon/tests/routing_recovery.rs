@@ -2060,6 +2060,7 @@ mod handoff_synthesis {
                         ordinal,
                         occurred_at: Some(ts(tx.now)),
                         body: Some(body),
+                        attachments: Vec::new(),
                     };
                     tx.put(item);
                 }

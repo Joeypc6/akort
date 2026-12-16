@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use akort_daemon::fixture::ids;
 use akort_daemon::v1;
+use akort_daemon::v1::artifact_service_client::ArtifactServiceClient;
+use akort_daemon::v1::browser_service_client::BrowserServiceClient;
 use akort_daemon::v1::client_frame::Frame as Out;
 use akort_daemon::v1::environment_service_client::EnvironmentServiceClient;
 use akort_daemon::v1::event_stream_service_client::EventStreamServiceClient;
@@ -5417,4 +5419,114 @@ mod t5_pairing {
         plain_server.await.expect("join").expect("serve");
         tls_server.await.expect("join").expect("serve tls");
     }
+}
+
+fn assert_not_served<T: std::fmt::Debug>(result: Result<T, tonic::Status>, method: &str) {
+    let status = result.expect_err(method);
+    assert_eq!(
+        status.code(),
+        tonic::Code::Unimplemented,
+        "{method}: {status:?}"
+    );
+    assert_eq!(status.message(), format!("{method} is not served yet"));
+}
+
+#[tokio::test]
+async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
+    let dir = TestDir::new("wave4-stubs");
+    let daemon = open_seeded(&dir, clock());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let auth = owner_auth(&daemon);
+
+    let anonymous = BrowserServiceClient::new(channel.clone())
+        .invoke_browser_tool(v1::BrowserToolRequest::default())
+        .await
+        .expect_err("anonymous");
+    assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
+
+    let fetch = ArtifactServiceClient::with_interceptor(channel.clone(), auth.clone())
+        .fetch_artifact(v1::FetchArtifactRequest {
+            target: Some(local()),
+            ..Default::default()
+        })
+        .await;
+    assert_not_served(fetch.map(|_| ()), "FetchArtifact");
+    let mut browser = BrowserServiceClient::with_interceptor(channel.clone(), auth.clone());
+    assert_not_served(
+        browser
+            .invoke_browser_tool(v1::BrowserToolRequest::default())
+            .await,
+        "InvokeBrowserTool",
+    );
+    assert_not_served(
+        browser
+            .list_tab_bindings(v1::ListTabBindingsRequest {
+                window: window(10, ""),
+            })
+            .await,
+        "ListTabBindings",
+    );
+    let mut plan = PlanServiceClient::with_interceptor(channel.clone(), auth.clone());
+    assert_not_served(
+        plan.get_design_gate(node(ids::NODE_MAP_VIEW)).await,
+        "GetDesignGate",
+    );
+    assert_not_served(
+        MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
+            .list_thread_read_grants(v1::ListThreadReadGrantsRequest {
+                window: window(10, ""),
+            })
+            .await,
+        "ListThreadReadGrants",
+    );
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), auth.clone());
+    assert_not_served(
+        routing
+            .get_model_approval_policy(v1::GetModelApprovalPolicyRequest::default())
+            .await,
+        "GetModelApprovalPolicy",
+    );
+    assert_not_served(
+        routing
+            .list_account_sources(v1::ListAccountSourcesRequest {
+                window: window(10, ""),
+            })
+            .await,
+        "ListAccountSources",
+    );
+
+    let adopt = plan
+        .adopt_agent(v1::AdoptAgentRequest {
+            meta: meta(node(ids::NODE_MAP_VIEW), 0),
+            agent_id: ids::AGENT_COORDINATOR.into(),
+        })
+        .await;
+    let rejected = match adopt {
+        Ok(receipt) => receipt
+            .into_inner()
+            .issue
+            .and_then(|issue| issue.code)
+            .map(|code| code == v1::IssueCode::Unsupported as i32),
+        Err(status) => Some(status.code() == tonic::Code::Unimplemented),
+    };
+    assert_eq!(rejected, Some(true), "AdoptAgent is a not_served command");
+
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
 }

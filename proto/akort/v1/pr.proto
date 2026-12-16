@@ -3,6 +3,7 @@ syntax = "proto3";
 package akort.v1;
 
 import "akort/v1/common.proto";
+import "akort/v1/plan.proto";
 import "google/protobuf/timestamp.proto";
 
 service PrService {
@@ -91,6 +92,7 @@ message GuideEntry {
   string title = 4;
   string summary = 5;
   CodeQuote quote = 6;
+  RedBeforeGreen red_before_green = 7;
 }
 
 message ReviewThread {

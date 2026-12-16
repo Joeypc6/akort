@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use prost_types::Timestamp;
 use uuid::Uuid;
 
-/// Encoded `google.protobuf.FileDescriptorSet` covering all ten `akort/v1` files.
+/// Encoded `google.protobuf.FileDescriptorSet` covering every `akort/v1` file.
 pub const FILE_DESCRIPTOR_SET: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/akort_v1_descriptor.bin"));
 
@@ -36,7 +36,15 @@ pub enum ConversionError {
         value: u64,
         max: u64,
     },
+    #[error("{field} is invalid: {reason}")]
+    Invalid {
+        field: &'static str,
+        reason: &'static str,
+    },
 }
+
+mod limits;
+pub use limits::*;
 
 pub const MIN_OUTAGE_FAILOVER_SECS: u64 = 45;
 pub const MAX_OUTAGE_FAILOVER_SECS: u64 = 86_400;

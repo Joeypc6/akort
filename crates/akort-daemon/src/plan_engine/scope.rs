@@ -559,6 +559,8 @@ pub fn lane_inspect_with_blockers(
         review_rounds: meta.map_or(0, |m| m.review_rounds),
         verdict: node.verdict,
         reviewed_sha: node.reviewed_sha.clone(),
+        adoption: None,
+        attestation: None,
     };
     Ok(Some((inspection, blockers)))
 }

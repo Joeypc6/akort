@@ -77,6 +77,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
                     node(ids::NODE_MAP_VIEW),
                     node_revision(&daemon, ids::NODE_MAP_VIEW),
                 ),
+                attestation: None,
             },
         )
         .await
@@ -240,6 +241,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
             &owner(),
             v1::MarkDoneRequest {
                 meta: meta(node(&hotfix_id), node_revision(&daemon, &hotfix_id)),
+                attestation: None,
             },
         )
         .await
@@ -332,6 +334,7 @@ async fn land_lane_requires_triage_of_every_follow_up_and_green_checks() {
                     node(ids::NODE_MAP_VIEW),
                     node_revision(&daemon, ids::NODE_MAP_VIEW),
                 ),
+                attestation: None,
             },
         )
         .await

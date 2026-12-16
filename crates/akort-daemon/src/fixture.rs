@@ -759,6 +759,7 @@ fn seed_coordinator(tx: &mut Tx) {
             ordinal,
             occurred_at: Some(ts(occurred_at)),
             body: Some(body),
+            attachments: Vec::new(),
         });
     }
     if let Some(meta) = tx.internal().agents.get_mut(AGENT_COORDINATOR) {
@@ -872,6 +873,7 @@ fn seed_coordinator(tx: &mut Tx) {
             ordinal,
             occurred_at: Some(ts(occurred_at)),
             body: Some(body),
+            attachments: Vec::new(),
         });
     }
 
