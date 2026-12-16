@@ -30,16 +30,24 @@ internal static class AkortLauncher
     private static int Main(string[] args)
     {
         bool check = args.Length == 1 && args[0] == "--check";
+        bool openThread = args.Length == 2 && args[0] == "--t3-thread";
         try
         {
-            if (args.Length != 0 && !check)
-                throw new ArgumentException("Use Akort.exe with no arguments to open the workspace.");
+            if (args.Length != 0 && !check && !openThread)
+                throw new ArgumentException("Use Akort.exe [--check | --t3-thread <id>].");
 
-            string root = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", ".."));
+            string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+            string bridge = Path.Combine(baseDirectory, "history.cjs");
+            string root = Path.GetFullPath(Path.Combine(baseDirectory, "..", ".."));
+            string portableBridge = Path.Combine(baseDirectory, "AkortBridge", "history.cjs");
+            if (File.Exists(portableBridge))
+            {
+                bridge = portableBridge;
+                root = baseDirectory;
+            }
             string bin = Path.Combine(root, "target", "debug");
             string daemon = Path.Combine(bin, "akortd.exe");
             string desktop = Path.Combine(bin, "akort-desktop.exe");
-            string bridge = Path.Combine(root, "scripts", "windows", "history.cjs");
             string local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Akort");
             string state = Setting("AKORT_STATE_DIR", Path.Combine(local, "state"));
             string workspace = Setting("AKORT_CHAT_WORKSPACE", Path.Combine(local, "workspace"));
@@ -70,7 +78,8 @@ internal static class AkortLauncher
                             FileName = desktop,
                             Arguments = "--backend grpc://127.0.0.1:" + port
                                 + " --token-file " + Quote(tokenFile)
-                                + " --t3-history " + Quote(bridge),
+                                + " --t3-history " + Quote(bridge)
+                                + (openThread ? " --t3-thread " + Quote(args[1]) : ""),
                             WorkingDirectory = root,
                             UseShellExecute = false,
                             CreateNoWindow = true

@@ -10,7 +10,7 @@ use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, CursorStyle, Entity, FocusHandle,
     FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Subscription, WeakEntity, Window, WindowId, div, px,
+    Styled, Subscription, WeakEntity, Window, WindowId, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::brand;
@@ -21,7 +21,7 @@ use crate::layout::{
 };
 use crate::local_history::{
     HistoryMessage, HistoryProject, HistoryRequest, HistoryResponse, HistoryThread,
-    SharedHistorySource,
+    HistoryWorkspace, SharedHistorySource,
 };
 use crate::session::{
     AgentPresentation, AgentTarget, DesktopSession, DetailsSubView, EnvTab, ManagementView,
@@ -40,10 +40,12 @@ use crate::views::shortcuts::{
 };
 use crate::views::{
     agent_chat, details, environments, grid, local, needs_you, onboarding, overlays, placed, plan,
-    prs, routing, settings, tree,
+    prs, routing, settings, t3_panels, tree,
 };
 
 const PORTRAIT_DRAWER_W: f32 = 260.0;
+const HISTORY_TREE_PAGE: usize = 50;
+const HISTORY_TREE_PAGES: usize = 8;
 
 #[derive(Default)]
 struct ShellUiState {
@@ -64,6 +66,11 @@ struct ShellUiState {
     thread_generation: u64,
     message_generation: u64,
     history_error: Option<String>,
+    workspace: Option<HistoryWorkspace>,
+    workspace_offset: usize,
+    workspace_generation: u64,
+    workspace_loading: bool,
+    workspace_error: bool,
 }
 
 impl ShellUiState {
@@ -84,8 +91,16 @@ impl ShellUiState {
                 self.message_generation += 1;
                 self.message_generation
             }
+            HistoryRequest::Workspace { .. } => {
+                self.workspace_loading = true;
+                self.workspace_error = false;
+                self.workspace_generation += 1;
+                self.workspace_generation
+            }
         };
-        self.history_error = None;
+        if !matches!(request, HistoryRequest::Workspace { .. }) {
+            self.history_error = None;
+        }
         let background = cx.background_executor().spawn({
             let request = request.clone();
             async move { source.load(request) }
@@ -97,6 +112,7 @@ impl ShellUiState {
                     HistoryRequest::Projects => state.project_generation,
                     HistoryRequest::Threads { .. } => state.thread_generation,
                     HistoryRequest::Messages { .. } => state.message_generation,
+                    HistoryRequest::Workspace { .. } => state.workspace_generation,
                 };
                 if current != generation {
                     return;
@@ -119,11 +135,47 @@ impl ShellUiState {
                         HistoryRequest::Messages { offset, .. },
                         Ok(HistoryResponse::Messages { rows, more }),
                     ) => {
+                        tracing::debug!(count = rows.len(), more, "Loaded T3 transcript page");
                         if offset == 0 {
                             state.messages.clear();
                         }
                         state.messages.extend(rows);
                         state.messages_more = more;
+                    }
+                    (
+                        HistoryRequest::Workspace { thread_id, offset },
+                        Ok(HistoryResponse::Workspace(mut workspace)),
+                    ) if workspace.selected_id == thread_id => {
+                        tracing::debug!(
+                            threads = workspace.threads.len(),
+                            sections = workspace.sections.len(),
+                            more = workspace.more,
+                            "Loaded T3 workspace page"
+                        );
+                        state.workspace_loading = false;
+                        state.workspace_offset = offset + HISTORY_TREE_PAGE;
+                        if let Some(thread) = workspace.threads.iter().find(|t| t.id == thread_id) {
+                            if let Some(selected) = &mut state.selected {
+                                selected.title.clone_from(&thread.title);
+                            }
+                        }
+                        if offset == 0 {
+                            state.workspace = Some(workspace);
+                        } else if let Some(previous) = &mut state.workspace {
+                            previous.more = workspace.more;
+                            let mut seen: HashSet<_> =
+                                previous.threads.iter().map(|t| t.id.clone()).collect();
+                            previous.threads.extend(
+                                workspace
+                                    .threads
+                                    .drain(..)
+                                    .filter(|t| seen.insert(t.id.clone())),
+                            );
+                        }
+                    }
+                    (HistoryRequest::Workspace { .. }, _) => {
+                        state.workspace_loading = false;
+                        state.workspace_error = true;
                     }
                     (_, Err(_)) => {
                         state.history_error = Some("Could not load local T3 history.".into())
@@ -160,6 +212,38 @@ impl ShellUiState {
                 cx,
             );
         }
+    }
+
+    fn select_history(&mut self, thread: HistoryThread, cx: &mut Context<Self>) {
+        self.close_menus();
+        self.selected = Some(thread);
+        self.messages.clear();
+        self.messages_more = false;
+        self.workspace = None;
+        self.workspace_offset = 0;
+        self.load_messages(0, cx);
+        self.load_workspace(cx);
+        cx.notify();
+    }
+
+    fn load_workspace(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = &self.selected {
+            self.load(
+                HistoryRequest::Workspace {
+                    thread_id: thread.id.clone(),
+                    offset: self.workspace_offset,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn leave_history(&mut self, cx: &mut Context<Self>) {
+        self.selected = None;
+        self.workspace = None;
+        self.message_generation += 1;
+        self.workspace_generation += 1;
+        cx.notify();
     }
 
     fn has_open_menu(&self) -> bool {
@@ -209,12 +293,13 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_history(session, None, window, cx)
+        Self::new_with_history(session, None, None, window, cx)
     }
 
     pub fn new_with_history(
         session: Entity<DesktopSession>,
         history_source: Option<std::sync::Arc<dyn crate::local_history::HistorySource>>,
+        initial_history_thread: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -227,6 +312,15 @@ impl RootView {
         shell_ui.update(cx, |state, cx| {
             state.load(HistoryRequest::Projects, cx);
             state.load_threads(0, cx);
+            if let Some(id) = initial_history_thread {
+                state.select_history(
+                    HistoryThread {
+                        id,
+                        title: "T3 thread".into(),
+                    },
+                    cx,
+                );
+            }
         });
         let coordinator_ui = cx.new(|_| CoordinatorUiState::default());
         let observe_session = cx.observe(&session, |_, _, cx| cx.notify());
@@ -527,6 +621,9 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.shell_ui.read(cx).selected.is_some() {
+            return;
+        }
         self.session.update(cx, |s, cx| {
             let key = if let Some(target) = &s.inline_agent {
                 Some(target.popout_key())
@@ -642,6 +739,9 @@ impl RootView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.shell_ui.read(cx).selected.is_some() {
+            return;
+        }
         let ks = &event.keystroke;
         if !(ks.modifiers.shift && (ks.modifiers.control || ks.modifiers.platform)) {
             return;
@@ -940,7 +1040,7 @@ fn compose_with_state(
                         render_coordinator_with_state(session, layout, coordinator_ui, cx)
                     },
                 ))
-                .child(placed(layout.panel).child(render_panel(session, layout, cx)));
+                .child(placed(layout.panel).child(render_panel(session, layout, shell_ui, cx)));
             if layout.mode != LayoutMode::Portrait {
                 root = root.child(
                     placed(Rect::new(
@@ -1085,10 +1185,14 @@ fn management_area(layout: &LayoutRects) -> Rect {
 fn render_panel(
     session: &DesktopSession,
     layout: &LayoutRects,
+    shell_ui: Option<&Entity<ShellUiState>>,
     cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
     if session.settings_open {
         return settings::render_settings(session, layout, cx);
+    }
+    if let Some(ui) = shell_ui.filter(|ui| ui.read(cx).selected.is_some()) {
+        return render_history_panel(session, layout, ui, cx);
     }
     if let Some(target) = &session.inline_agent {
         return agent_chat::render_agent_chat(
@@ -1107,6 +1211,128 @@ fn render_panel(
         PanelTab::NeedsYou => needs_you::render_needs_you(session, layout, cx),
         PanelTab::Details => details::render_details(session, layout, cx),
     }
+}
+
+fn render_history_panel(
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    ui: &Entity<ShellUiState>,
+    cx: &mut Context<DesktopSession>,
+) -> AnyElement {
+    let state = ui.read(cx);
+    let bump = layout.type_bump;
+    let tab = session.active_tab;
+    let canvas = !session.tree_outline_mode;
+    let loading = state.workspace_loading;
+    let failed = state.workspace_error;
+    let target = ui.clone();
+    let body = match &state.workspace {
+        Some(workspace) => t3_panels::render(
+            workspace,
+            tab,
+            canvas,
+            bump,
+            std::sync::Arc::new(move |id, cx| {
+                target.update(cx, |state, cx| {
+                    let title = state
+                        .workspace
+                        .as_ref()
+                        .and_then(|w| w.threads.iter().find(|t| t.id == id))
+                        .map_or_else(|| "T3 thread".into(), |t| t.title.clone());
+                    state.select_history(HistoryThread { id, title }, cx);
+                });
+            }),
+        ),
+        None => crate::views::placeholder(
+            "T3 history",
+            if failed {
+                "Could not load the thread workspace."
+            } else {
+                "Loading thread workspace…"
+            },
+            bump,
+        ),
+    };
+    let hierarchy = matches!(tab, PanelTab::Tree | PanelTab::Grid);
+    let may_load = state.workspace.as_ref().is_some_and(|w| w.more);
+    let at_limit = state.workspace_offset >= HISTORY_TREE_PAGE * HISTORY_TREE_PAGES;
+    let mut bar = div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .px(px(12.0))
+        .py(px(4.0));
+    if tab == PanelTab::Tree {
+        for (id, title, outline) in [
+            ("t3-canvas", "Canvas", false),
+            ("t3-outline", "Outline", true),
+        ] {
+            bar = bar.child(
+                div()
+                    .id(id)
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .bg(if outline == !canvas {
+                        theme::CARD_EDGE
+                    } else {
+                        theme::PANEL
+                    })
+                    .child(components::text(
+                        theme::size::CHROME_SMALL + bump,
+                        theme::BODY,
+                        title,
+                    ))
+                    .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
+                        session.tree_outline_mode = outline;
+                        cx.notify();
+                    })),
+            );
+        }
+    }
+    if failed || hierarchy && may_load && !at_limit {
+        let target = ui.clone();
+        bar = bar.child(
+            div()
+                .id("t3-workspace-more")
+                .cursor_pointer()
+                .child(components::text(
+                    theme::size::CHROME_SMALL + bump,
+                    theme::ACCENT,
+                    if loading {
+                        "Loading…"
+                    } else if failed {
+                        "Retry"
+                    } else {
+                        "Load more threads"
+                    },
+                ))
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    target.update(cx, |state, cx| {
+                        if !state.workspace_loading {
+                            state.load_workspace(cx);
+                            cx.notify();
+                        }
+                    });
+                })),
+        );
+    } else if hierarchy && may_load {
+        bar = bar.child(components::text(
+            theme::size::CHROME_SMALL + bump,
+            theme::MUTED,
+            "Thread display limit reached",
+        ));
+    }
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .bg(theme::BG)
+        .when(
+            tab == PanelTab::Tree || failed || (hierarchy && may_load),
+            |el| el.child(bar),
+        )
+        .child(div().flex_1().min_h_0().child(body))
+        .into_any_element()
 }
 
 fn render_chrome(
@@ -1225,12 +1451,29 @@ fn render_chrome(
             .into_any_element();
     }
 
-    let mission = session
-        .active_mission()
-        .map_or("Live courier tracking", |m| m.title.as_str())
-        .to_owned();
+    let history = shell_ui
+        .map(|ui| ui.read(cx))
+        .filter(|state| state.selected.is_some());
+    let mission = if history.is_some() {
+        "Local T3 history"
+    } else {
+        session
+            .active_mission()
+            .map_or("Live courier tracking", |m| m.title.as_str())
+    }
+    .to_owned();
     let paused = session.is_paused();
-    let requests = session.snapshot.open_requests().len();
+    let requests = match history {
+        Some(state) => state.workspace.as_ref().map_or(0, |workspace| {
+            workspace
+                .sections
+                .iter()
+                .filter(|s| s.kind == "needs")
+                .map(|s| s.rows.len())
+                .sum()
+        }),
+        None => session.snapshot.open_requests().len(),
+    };
     let stage_label = "Build · 4/6";
 
     let pause_ui = shell_ui.cloned();
@@ -1325,9 +1568,12 @@ fn render_chrome(
             s.set_tab(PanelTab::Details, cx);
         }));
 
-    left = left.child(mission_el).child(stage_pill).child(split_pause);
+    left = left.child(mission_el);
+    if history.is_none() {
+        left = left.child(stage_pill).child(split_pause);
+    }
 
-    if paused {
+    if paused && history.is_none() {
         left = left.child(
             div()
                 .flex()
@@ -1415,7 +1661,8 @@ fn render_chrome(
         .gap(px(8.0));
 
     // Inline agent chat owns its own single Pop out button, and non-detachable surfaces omit it.
-    if session.inline_agent.is_none()
+    if history.is_none()
+        && session.inline_agent.is_none()
         && !session.settings_open
         && session.active_popout_key().is_some()
     {
@@ -1779,11 +2026,7 @@ fn render_history_projects(
                         )
                         .on_click(cx.listener(move |session, _: &ClickEvent, _, cx| {
                             target.update(cx, |state, cx| {
-                                state.selected = Some(thread.clone());
-                                state.messages.clear();
-                                state.messages_more = false;
-                                state.load_messages(0, cx);
-                                cx.notify();
+                                state.select_history(thread.clone(), cx);
                             });
                             session.open_management(None, cx);
                             session.set_settings_open(false, cx);
@@ -1902,11 +2145,7 @@ fn render_history_messages(
                         .cursor_pointer()
                         .child(components::text(theme::size::CHROME, theme::ACCENT, "Back"))
                         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            back.update(cx, |state, cx| {
-                                state.selected = None;
-                                state.message_generation += 1;
-                                cx.notify();
-                            });
+                            back.update(cx, |state, cx| state.leave_history(cx));
                         })),
                 )
                 .child(components::text(theme::size::CHROME, theme::INK, title).truncate()),
@@ -2335,11 +2574,7 @@ fn render_expanded_rail_content(
                         )
                         .on_click(cx.listener(move |s, _: &ClickEvent, _, cx| {
                             if let Some(ui) = &history_ui {
-                                ui.update(cx, |state, cx| {
-                                    state.selected = None;
-                                    state.message_generation += 1;
-                                    cx.notify();
-                                });
+                                ui.update(cx, |state, cx| state.leave_history(cx));
                             }
                             s.select_mission(id.clone(), cx);
                         })),

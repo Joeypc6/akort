@@ -21,7 +21,7 @@ const threads = `WITH threads AS (
 function run(db, input) {
   const { op, project = '', status = '', id = '' } = input;
   const offset = Number.isSafeInteger(input.offset) ? Math.max(0, input.offset) : 0;
-  if (op === 'workspace') return require('./workspace.cjs')(db, id, offset);
+  if (op === 'workspace') return require('./workspace.cjs')(db, id, offset, source);
   if (op === 'projects') return db.prepare(threads + `
     SELECT p.project_id id, p.title title FROM projection_projects p WHERE p.deleted_at IS NULL
     UNION ALL

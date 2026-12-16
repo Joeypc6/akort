@@ -3,7 +3,8 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use akort_gpui::local_history::{
-    HistoryMessage, HistoryProject, HistoryRequest, HistoryResponse, HistorySource, HistoryThread,
+    HistoryMessage, HistoryPanelRow, HistoryProject, HistoryRequest, HistoryResponse,
+    HistorySection, HistorySource, HistoryThread, HistoryTreeThread, HistoryWorkspace,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,7 +30,13 @@ impl T3History {
         let mut command =
             tokio::process::Command::new(if cfg!(windows) { "node.exe" } else { "node" });
         command.env_clear();
-        for name in ["PATH", "SystemRoot", "USERPROFILE", "HOME", "T3_HISTORY_DIR"] {
+        for name in [
+            "PATH",
+            "SystemRoot",
+            "USERPROFILE",
+            "HOME",
+            "T3_HISTORY_DIR",
+        ] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
             }
@@ -76,6 +83,54 @@ fn field(row: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| ERROR.to_owned())
 }
 
+fn array<'a>(value: &'a Value, key: &str) -> Result<&'a [Value], String> {
+    value[key]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| ERROR.to_owned())
+}
+
+fn optional_field(row: &Value, key: &str) -> Option<String> {
+    row[key].as_str().map(str::to_owned)
+}
+
+fn workspace(value: &Value) -> Result<HistoryResponse, String> {
+    Ok(HistoryResponse::Workspace(HistoryWorkspace {
+        selected_id: field(value, "selected_id")?,
+        more: value["more"].as_bool().ok_or_else(|| ERROR.to_owned())?,
+        threads: array(value, "threads")?
+            .iter()
+            .map(|row| {
+                Ok(HistoryTreeThread {
+                    id: field(row, "id")?,
+                    title: field(row, "title")?,
+                    status: field(row, "status")?,
+                    parent_id: optional_field(row, "parent_id"),
+                })
+            })
+            .collect::<Result<_, String>>()?,
+        sections: array(value, "sections")?
+            .iter()
+            .map(|section| {
+                Ok(HistorySection {
+                    kind: field(section, "kind")?,
+                    title: field(section, "title")?,
+                    rows: array(section, "rows")?
+                        .iter()
+                        .map(|row| {
+                            Ok(HistoryPanelRow {
+                                title: field(row, "title")?,
+                                detail: field(row, "detail")?,
+                                thread_id: optional_field(row, "thread_id"),
+                            })
+                        })
+                        .collect::<Result<_, String>>()?,
+                })
+            })
+            .collect::<Result<_, String>>()?,
+    }))
+}
+
 impl HistorySource for T3History {
     fn load(&self, request: HistoryRequest) -> Result<HistoryResponse, String> {
         let (query, kind, page) = match request {
@@ -94,12 +149,20 @@ impl HistorySource for T3History {
                 2,
                 20,
             ),
+            HistoryRequest::Workspace { thread_id, offset } => (
+                json!({"op":"workspace", "id":thread_id, "offset":offset}),
+                3,
+                0,
+            ),
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| ERROR.to_owned())?;
         let value = rt.block_on(self.query(query))?;
+        if kind == 3 {
+            return workspace(&value);
+        }
         let rows = value.as_array().ok_or_else(|| ERROR.to_owned())?;
         match kind {
             0 => Ok(HistoryResponse::Projects(

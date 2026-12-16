@@ -181,6 +181,7 @@ fn run_app(args: cli::Args, rt: Arc<tokio::runtime::Runtime>, backend: Backend) 
             } = backend;
             let dev_mode = args.dev;
             let view = args.view.clone();
+            let initial_history_thread = args.t3_thread.clone();
             let history = args.t3_history.clone().map(|path| {
                 Arc::new(t3_history::T3History::new(path))
                     as Arc<dyn akort_gpui::local_history::HistorySource>
@@ -222,7 +223,9 @@ fn run_app(args: cli::Args, rt: Arc<tokio::runtime::Runtime>, backend: Backend) 
                 ..Default::default()
             };
             let task = cx.open_window(options, move |window, cx| {
-                cx.new(|cx| RootView::new_with_history(session, history, window, cx))
+                cx.new(|cx| {
+                    RootView::new_with_history(session, history, initial_history_thread, window, cx)
+                })
             });
             match args.screenshot.clone() {
                 Some(path) => capture::capture_after_open(task, path, app_exit.clone(), cx),

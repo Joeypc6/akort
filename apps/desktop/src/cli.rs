@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use akort_client::BackendMode;
 use akort_gpui::session::VIEW_STEMS;
 
-pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://host:port] [--token-file <path>] [--t3-history <absolute-bridge.cjs>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
+pub const USAGE: &str = "usage: akort-desktop [--backend shadow|unix:///path/to/akortd.sock|grpc://host:port] [--token-file <path>] [--t3-history <absolute-bridge.cjs>] [--t3-thread <id>] [--dev] [--size WxH] [--view <stem>] [--screenshot <path.png>]";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Args {
     pub backend: BackendMode,
     pub token_file: Option<PathBuf>,
     pub t3_history: Option<PathBuf>,
+    pub t3_thread: Option<String>,
     pub dev: bool,
     pub size: (u32, u32),
     pub view: Option<String>,
@@ -54,6 +55,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         backend: default_backend(),
         token_file: None,
         t3_history: None,
+        t3_thread: None,
         dev: false,
         size: (1440, 900),
         view: None,
@@ -77,6 +79,13 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                 }
                 parsed.t3_history = Some(path);
             }
+            "--t3-thread" => {
+                let id = value("--t3-thread")?;
+                if id.trim().is_empty() || id.len() > 4096 || id.chars().any(char::is_control) {
+                    return Err("--t3-thread needs a valid thread ID".to_owned());
+                }
+                parsed.t3_thread = Some(id);
+            }
             "--dev" => parsed.dev = true,
             "--size" => parsed.size = parse_size(&value("--size")?)?,
             "--view" => {
@@ -96,6 +105,9 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument `{other}`")),
         }
+    }
+    if parsed.t3_thread.is_some() && parsed.t3_history.is_none() {
+        return Err("--t3-thread requires --t3-history".to_owned());
     }
     Ok(parsed)
 }
