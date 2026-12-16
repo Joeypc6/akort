@@ -51,6 +51,8 @@ pub struct ClaudeConfig {
     pub mcp_bridge: Option<McpBridge>,
     /// Route traffic through `agent-sockets/<agent_id>/egress.sock`; otherwise the session is offline.
     pub egress_proxy: bool,
+    /// The `akort-mcp-bridge` binary that runs the in-sandbox egress forwarder; `egress_proxy` refuses launches without it.
+    pub bridge_path: Option<PathBuf>,
     pub extra_args: Vec<String>,
     /// How long a session may take to exit on stdin EOF before it is SIGTERMed.
     pub eof_grace: Duration,
@@ -66,6 +68,7 @@ impl Default for ClaudeConfig {
             containment: ContainmentPolicy::new(),
             mcp_bridge: None,
             egress_proxy: false,
+            bridge_path: None,
             extra_args: Vec::new(),
             eof_grace: Duration::from_secs(5),
             term_grace: Duration::from_secs(5),
@@ -185,6 +188,16 @@ impl ClaudeCli {
                 "claude: no MCP bridge configured; refusing an MCP-less session".into(),
             )
         })?;
+        let egress_bridge = match (config.egress_proxy, config.bridge_path.as_ref()) {
+            (true, None) => {
+                return Err(PoolError::LaunchRefused(
+                    "claude: egress proxy requires a bridge_path; refusing a launch without egress control"
+                        .into(),
+                ));
+            }
+            (true, Some(path)) => Some(path),
+            (false, _) => None,
+        };
         let sock_dir = agent_socket_dir(state_dir, &key.agent_id).map_err(launch_error)?;
         let mcp_sock = sock_dir.join(MCP_SOCKET_FILE);
         // claude keeps its session store under CLAUDE_CONFIG_DIR; it must outlive the process for `--resume`.
@@ -205,10 +218,12 @@ impl ClaudeCli {
             .with_allow_uncontained_local_workers(
                 config.containment.allow_uncontained_local_workers,
             );
-        if config.egress_proxy {
-            sandbox = sandbox.with_network_mode(NetworkMode::EgressProxy {
-                egress_sock_path: sock_dir.join(EGRESS_SOCKET_FILE),
-            });
+        if let Some(bridge) = egress_bridge {
+            sandbox = sandbox
+                .with_network_mode(NetworkMode::EgressProxy {
+                    egress_sock_path: sock_dir.join(EGRESS_SOCKET_FILE),
+                })
+                .with_egress_forwarder(bridge);
         }
         for (name, value) in &spec.env {
             sandbox = match name.as_str() {

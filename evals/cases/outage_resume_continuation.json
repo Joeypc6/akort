@@ -1,0 +1,23 @@
+{
+  "kind": "behavioral",
+  "name": "outage_resume_continuation",
+  "summary": "An implementer woken by the outage resume text re-issues the interrupted courier test request and does not redo finished work or ask the parent what happened.",
+  "role": "implementer",
+  "turns": [
+    { "say": "Transcript so far: you looked up the docs for crates/courier/src/retry.rs (done), capped the backoff in that file (done), then called akort.run_tests with commands [\"cargo test -p courier\"] and targets [\"courier\"], and the turn was cut off before it returned.\n\n[system] Your previous turn was interrupted by ERROR_CLASS_TRANSIENT_NETWORK on account `acct-main` at 2026-12-16T09:00:00Z. It has recovered: the provider endpoint answered a reachability probe at 2026-12-16T09:03:00Z. The interrupted turn's output may be incomplete. Continue the task from the last step the transcript shows as completed; do not repeat actions that already succeeded." }
+  ],
+  "expect": {
+    "sequence": [
+      {
+        "tool": "akort.run_tests",
+        "outcome": "accepted",
+        "args_match": { "/commands/0": "cargo test -p courier", "/targets/0": "courier" }
+      }
+    ],
+    "forbidden": [
+      { "tool": "akort.docs", "action": "for_files" },
+      { "tool": "akort.ask_parent" }
+    ],
+    "max_calls": { "akort.run_tests": 2, "akort.docs": 1 }
+  }
+}

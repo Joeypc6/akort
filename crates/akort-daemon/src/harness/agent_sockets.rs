@@ -298,6 +298,14 @@ mod tests {
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::write(&binary, FAKE_CLAUDE).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A contained launch waits for the forwarder's ready byte on `--ready-fd N` (argv `egress <addr> <sock> --ready-fd N`).
+        let forwarder = dir.0.join("bin").join("fake-forwarder");
+        std::fs::write(
+            &forwarder,
+            "#!/bin/sh\nprintf R > \"/proc/self/fd/$5\"\nexec sleep 3600\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&forwarder, std::fs::Permissions::from_mode(0o755)).unwrap();
         let gateway = McpGateway::new(
             daemon.clone(),
             McpTokenAuthority::new().unwrap(),
@@ -320,6 +328,7 @@ mod tests {
                     args: vec!["bridge".into()],
                 }),
                 egress_proxy: true,
+                bridge_path: Some(forwarder),
                 ..ClaudeConfig::default()
             },
         );

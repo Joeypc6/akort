@@ -988,6 +988,31 @@ async fn turn_time_refusals_split_into_turn_rejected_and_transient_launch() {
 }
 
 #[tokio::test]
+async fn egress_proxy_without_a_bridge_path_refuses_every_launch() {
+    let rig = Rig::new().await;
+    let adapter = ClaudeCli::new(
+        Arc::new(ProcfsHost),
+        ClaudeConfig {
+            binary: rig.worktree.join("no-such-claude"),
+            state_dir: Some(rig.state_dir.clone()),
+            containment: ContainmentPolicy::new().with_allow_uncontained_local_workers(true),
+            mcp_bridge: Some(McpBridge {
+                command: "/bin/true".into(),
+                args: Vec::new(),
+            }),
+            egress_proxy: true,
+            bridge_path: None,
+            ..ClaudeConfig::default()
+        },
+    );
+    let refused = adapter.spawn(&key(), &rig.spec, &fresh_binding()).await;
+    assert!(
+        matches!(&refused, Err(PoolError::LaunchRefused(message)) if message.contains("bridge_path")),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
 async fn spawn_refuses_permanently_without_bridge_state_dir_or_binary() {
     let rig = Rig::new().await;
     for config in [

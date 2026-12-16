@@ -1,28 +1,41 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon::containment::ContainmentPolicy;
+use akort_daemon::containment::egress::EgressPolicy;
+use akort_daemon::harness::adapters::LocalOpenAiV1;
 use akort_daemon::harness::adapters::claude::McpBridge;
-use akort_daemon::harness::pool::AdapterConfigs;
+use akort_daemon::harness::adapters::local_v1::EndpointSource;
+use akort_daemon::harness::outage::models_uri;
+use akort_daemon::harness::pool::{AdapterConfigs, RuntimeAdapter};
+use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
+use akort_daemon::state::{AccountEndpoint, SecretRef};
 use akort_daemon::{AkortDaemon, DaemonConfig};
 
 const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
 const SERVER_DRAIN: Duration = Duration::from_secs(5);
+const BRIDGE_BINARY: &str = "akort-mcp-bridge";
 
 #[cfg(feature = "dev-insecure-plaintext")]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
 [--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
-[--adapter-bin <adapter>=<path>]... [--allow-insecure-plaintext-remote]";
+[--adapter-bin <adapter>=<path>]... \
+[--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
+[--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... [--allow-insecure-plaintext-remote]";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
 const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
 [--workspace <id>=<dir>]... [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
-[--adapter-bin <adapter>=<path>]...";
+[--adapter-bin <adapter>=<path>]... \
+[--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
+[--cgroup-delegated <dir>] [--egress-trusted <ip:port>]...";
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
 const WORKSPACES_ENV: &str = "AKORT_WORKSPACES";
@@ -39,8 +52,179 @@ struct Args {
     workspaces: Vec<(String, PathBuf)>,
     mcp_bridge: Option<McpBridge>,
     adapter_bins: Vec<(String, PathBuf)>,
+    route_endpoints: BTreeMap<String, AccountEndpoint>,
+    cgroup_delegated: Option<PathBuf>,
+    egress_trusted: Vec<SocketAddr>,
     #[cfg(feature = "dev-insecure-plaintext")]
     allow_insecure_plaintext_remote: bool,
+}
+
+/// Local /v1 routes from `--route-endpoint`, with the route epoch read from the account's `probe_epoch`.
+struct RouteEndpoints {
+    daemon: Arc<AkortDaemon>,
+    routes: BTreeMap<String, AccountEndpoint>,
+}
+
+impl EndpointSource for RouteEndpoints {
+    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint> {
+        self.routes.get(account_key).cloned()
+    }
+
+    fn route_epoch(&self, account_key: &str) -> u64 {
+        self.daemon.read(|state| {
+            state
+                .internal
+                .accounts
+                .get(account_key)
+                .map_or(0, |meta| meta.probe_epoch)
+        })
+    }
+}
+
+/// The `akort-mcp-bridge` installed next to this executable, run as its stdio MCP server.
+fn sibling_bridge(exe: &std::path::Path) -> Option<McpBridge> {
+    let path = exe.parent()?.join(BRIDGE_BINARY);
+    path.is_file().then(|| McpBridge {
+        command: path.to_string_lossy().into_owned(),
+        args: vec!["stdio".to_owned()],
+    })
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// An executable path the sandbox can mount: canonical, existing, and a `stdio` MCP server unless the operator gave args.
+fn normalize_bridge(bridge: McpBridge) -> Result<McpBridge, String> {
+    let refused = || {
+        format!(
+            "--mcp-bridge {}: must be the path of an existing, executable {BRIDGE_BINARY}",
+            bridge.command
+        )
+    };
+    if std::path::Path::new(&bridge.command).components().count() < 2 {
+        return Err(refused());
+    }
+    let path = std::fs::canonicalize(&bridge.command)
+        .ok()
+        .filter(|path| is_executable_file(path))
+        .ok_or_else(refused)?;
+    let args = if bridge.args.is_empty() {
+        vec!["stdio".to_owned()]
+    } else {
+        bridge.args
+    };
+    Ok(McpBridge {
+        command: path.to_string_lossy().into_owned(),
+        args,
+    })
+}
+
+// TODO(L12): scheduler account-insert preserves endpoint (a connect after boot rewrites the row and drops it).
+/// Makes every account's stored endpoint match the current flags: sets, replaces and clears, so a retired route is never probed.
+async fn reconcile_route_endpoints(
+    daemon: &AkortDaemon,
+    routes: &BTreeMap<String, AccountEndpoint>,
+) -> Result<usize, String> {
+    let wanted = routes.clone();
+    daemon
+        .host(move |tx| {
+            let mut changed = 0;
+            for (account, meta) in tx.internal().accounts.iter_mut() {
+                let endpoint = wanted.get(account).cloned();
+                if meta.endpoint != endpoint {
+                    meta.endpoint = endpoint;
+                    changed += 1;
+                }
+            }
+            Ok(changed)
+        })
+        .await
+        .map_err(|status| status.to_string())?
+        .map_err(|rejection| format!("{rejection:?}"))
+}
+
+/// A startup check that `dir` is a real (not symlinked) writable cgroup v2 directory this process may delegate leases into.
+#[cfg(target_os = "linux")]
+fn probe_cgroup_delegation(dir: &std::path::Path) -> Result<(), String> {
+    use rustix::fs::{Access, AtFlags, FsWord, Mode, OFlags};
+
+    const CGROUP2_SUPER_MAGIC: FsWord = 0x6367_7270;
+    let open = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(dir, open, Mode::empty())
+        .map_err(|error| format!("cannot open {}: {error}", dir.display()))?;
+    let fs = rustix::fs::fstatfs(&fd)
+        .map_err(|error| format!("cannot stat {}: {error}", dir.display()))?;
+    if fs.f_type != CGROUP2_SUPER_MAGIC {
+        return Err(format!("{} is not on a cgroup v2 mount", dir.display()));
+    }
+    for leaf in [".", "cgroup.procs"] {
+        rustix::fs::accessat(&fd, leaf, Access::WRITE_OK, AtFlags::empty()).map_err(|error| {
+            format!(
+                "{} is not delegated to this user ({leaf}: {error})",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_cgroup_delegation(_dir: &std::path::Path) -> Result<(), String> {
+    Err("cgroup v2 delegation is unsupported on this OS".to_owned())
+}
+
+/// Egress policy for sandboxed workers: private and loopback stay denied except these exact operator-trusted `ip:port`s.
+fn egress_policy(trusted: &[SocketAddr]) -> EgressPolicy {
+    trusted.iter().fold(EgressPolicy::new(), |policy, addr| {
+        policy.with_trusted_upstream(*addr)
+    })
+}
+
+/// Parses one `--route-endpoint`; errors never echo the value, which may carry a pasted credential.
+fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> {
+    let bad = |why: &str| format!("--route-endpoint: {why} (value not shown)");
+    let (account, rest) = raw
+        .split_once('=')
+        .filter(|(account, _)| !account.trim().is_empty())
+        .ok_or_else(|| bad("expected <account_key>=<https-url>[;secret=env:NAME|file:/abs]"))?;
+    let (url, secret) = match rest.split_once(';') {
+        Some((url, secret)) => (url, Some(secret)),
+        None => (rest, None),
+    };
+    if models_uri(url).is_none() {
+        return Err(bad(
+            "the url must be an https URL, or http on a loopback host, without credentials, query or fragment",
+        ));
+    }
+    let secret = secret
+        .map(|secret| match secret.strip_prefix("secret=") {
+            Some(source) => match source.split_once(':') {
+                Some(("env", name)) if !name.is_empty() => Ok(SecretRef::Env(name.to_owned())),
+                Some(("file", path)) if path.starts_with('/') => {
+                    Ok(SecretRef::File(path.to_owned()))
+                }
+                _ => Err(bad("the secret must be env:NAME or file:/abs/path")),
+            },
+            None => Err(bad("the only option is ;secret=env:NAME|file:/abs")),
+        })
+        .transpose()?;
+    Ok((
+        account.to_owned(),
+        AccountEndpoint {
+            url: url.to_owned(),
+            secret,
+        },
+    ))
 }
 
 /// Production adapter configs rooted at the daemon's (absolute) state dir; adapters missing required config refuse launches.
@@ -53,6 +237,12 @@ fn adapter_configs(args: &Args) -> Result<AdapterConfigs, String> {
     configs.claude.containment = ContainmentPolicy::new()
         .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers);
     configs.claude.egress_proxy = true;
+    configs.claude.bridge_path = args.mcp_bridge.as_ref().and_then(|bridge| {
+        let path = PathBuf::from(&bridge.command);
+        (path.components().count() > 1)
+            .then(|| std::path::absolute(path).ok())
+            .flatten()
+    });
     configs.acp.state_dir = Some(state_dir.clone());
     configs.codex.state_dir = state_dir.join("codex");
     configs.opencode.state_dir = state_dir.join("opencode");
@@ -98,6 +288,9 @@ fn parse(
         .filter(|command| !command.is_empty());
     let mut bridge_args = Vec::new();
     let mut adapter_bins = Vec::new();
+    let mut route_endpoints = BTreeMap::new();
+    let mut cgroup_delegated = None;
+    let mut egress_trusted = Vec::new();
     for entry in env(WORKSPACES_ENV).iter().flat_map(std::env::split_paths) {
         let raw = entry
             .to_str()
@@ -140,6 +333,29 @@ fn parse(
             "--adapter-bin" => {
                 adapter_bins.push(workspace_entry(&value("--adapter-bin")?, "--adapter-bin")?)
             }
+            "--route-endpoint" => {
+                let (account, endpoint) = route_endpoint_entry(&value("--route-endpoint")?)?;
+                if route_endpoints.insert(account.clone(), endpoint).is_some() {
+                    return Err(format!("--route-endpoint: {account:?} is given twice"));
+                }
+            }
+            "--cgroup-delegated" => {
+                let dir = PathBuf::from(value("--cgroup-delegated")?);
+                if !dir.is_absolute() {
+                    return Err("--cgroup-delegated needs an absolute directory".to_owned());
+                }
+                cgroup_delegated = Some(dir);
+            }
+            "--egress-trusted" => {
+                let addr: SocketAddr = value("--egress-trusted")?
+                    .parse()
+                    .ok()
+                    .filter(|addr: &SocketAddr| {
+                        addr.port() != 0 && !addr.ip().to_canonical().is_unspecified()
+                    })
+                    .ok_or("--egress-trusted needs a specific ip:port")?;
+                egress_trusted.push(addr);
+            }
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -167,6 +383,9 @@ fn parse(
         workspaces,
         mcp_bridge,
         adapter_bins,
+        route_endpoints,
+        cgroup_delegated,
+        egress_trusted,
         #[cfg(feature = "dev-insecure-plaintext")]
         allow_insecure_plaintext_remote,
     })
@@ -183,6 +402,15 @@ async fn main() -> ExitCode {
         .init();
     let (args, adapter_configs) =
         match parse(std::env::args().skip(1), |name| std::env::var_os(name))
+            .and_then(|mut args| {
+                if args.mcp_bridge.is_none() {
+                    args.mcp_bridge = std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| sibling_bridge(&exe));
+                }
+                args.mcp_bridge = args.mcp_bridge.take().map(normalize_bridge).transpose()?;
+                Ok(args)
+            })
             .and_then(|args| adapter_configs(&args).map(|configs| (args, configs)))
         {
             Ok(parsed) => parsed,
@@ -192,7 +420,9 @@ async fn main() -> ExitCode {
             }
         };
     if adapter_configs.claude.mcp_bridge.is_none() {
-        tracing::warn!("no --mcp-bridge / {MCP_BRIDGE_ENV}: claude sessions refuse to launch");
+        tracing::warn!(
+            "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
+        );
     }
     let workspaces =
         match akort_daemon::harness::workspace::WorkspaceResolver::new(args.workspaces.clone()) {
@@ -269,7 +499,13 @@ async fn main() -> ExitCode {
                 daemon.clone(),
                 mcp_gateway.advisories().clone(),
             )),
+            std::sync::Arc::new(akort_daemon::harness::transcript::TranscriptBridge::new(
+                turn_ledger.clone(),
+            )),
             std::sync::Arc::new(akort_daemon::harness::settle::SettlementBridge::new(
+                turn_ledger.clone(),
+            )),
+            std::sync::Arc::new(akort_daemon::harness::outage::HealthBridge::new(
                 turn_ledger.clone(),
             )),
             std::sync::Arc::new(akort_daemon::harness::pool::UsageRecorder::new(
@@ -286,13 +522,25 @@ async fn main() -> ExitCode {
             .clone()
             .expect("adapter_configs roots claude at the absolute state dir"),
         mcp_gateway.clone(),
-        Some(akort_daemon::containment::egress::EgressPolicy::new()),
+        Some(egress_policy(&args.egress_trusted)),
     );
-    let adapters = akort_daemon::harness::pool::AdapterRegistry::production_with(
+    let local_v1_config = adapter_configs.local_v1.clone();
+    let mut adapters = akort_daemon::harness::pool::AdapterRegistry::production_with(
         std::sync::Arc::new(akort_daemon::process::ProcfsHost),
-        Some(turn_observer),
+        Some(turn_observer.clone()),
         adapter_configs,
     );
+    if !args.route_endpoints.is_empty() {
+        let endpoints = Arc::new(RouteEndpoints {
+            daemon: daemon.clone(),
+            routes: args.route_endpoints.clone(),
+        });
+        adapters = adapters.with(Arc::new(
+            LocalOpenAiV1::new(local_v1_config)
+                .with_endpoints(endpoints)
+                .with_observer(turn_observer),
+        ));
+    }
     let adapters = match adapters.get("claude") {
         Some(claude) => adapters.with(std::sync::Arc::new(
             akort_daemon::harness::agent_sockets::WithAgentSockets::new(
@@ -306,6 +554,19 @@ async fn main() -> ExitCode {
         adapters = ?adapters.adapter_keys().collect::<Vec<_>>(),
         "adapter turn events feed the advisory tracker and turn settlement"
     );
+    let scopes: Arc<dyn ScopeFs> = match &args.cgroup_delegated {
+        Some(dir) => match probe_cgroup_delegation(dir) {
+            Ok(()) => Arc::new(CgroupFs::new(dir)),
+            Err(reason) => {
+                tracing::error!(%reason, "--cgroup-delegated is unusable: lease revocation stays Owner-confirm");
+                Arc::new(Undelegated)
+            }
+        },
+        None => {
+            tracing::info!("no --cgroup-delegated: lease revocation stays Owner-confirm");
+            Arc::new(Undelegated)
+        }
+    };
     let hibernator = std::sync::Arc::new(
         akort_daemon::harness::hibernation::Hibernator::new(
             daemon.clone(),
@@ -316,6 +577,7 @@ async fn main() -> ExitCode {
         .with_registry(&adapters)
         .with_launch_specs(workspaces.clone())
         .with_token_authority(mcp_authority.clone())
+        .with_scope_fs(scopes.clone())
         // Boot registers an adopted seed here so its terminal callback settles.
         .with_ledger(turn_ledger.clone()),
     );
@@ -407,6 +669,10 @@ async fn main() -> ExitCode {
         akort_daemon::maintenance::boot_pass(&daemon, &verify_config)
             .await
             .map_err(|error| format!("maintenance boot pass failed: {error}"))?;
+        let reconciled = reconcile_route_endpoints(&daemon, &args.route_endpoints)
+            .await
+            .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
+        tracing::info!(reconciled, "route endpoints match the flags");
         tracing::info!(adopted, settled = settled.len(), "boot reconciliation");
         Ok::<(), String>(())
     };
@@ -431,8 +697,20 @@ async fn main() -> ExitCode {
         daemon.clone(),
         verify_config.clone(),
     );
-    let revocation_worker =
-        akort_daemon::process::revocation::spawn_revocation_worker(daemon.clone());
+    let revocation_worker = akort_daemon::process::revocation::spawn_scoped_effects_worker(
+        daemon.clone(),
+        Arc::new(akort_daemon::process::ProcfsHost),
+        Arc::new(akort_daemon::process::revocation::PidfdKill),
+        scopes,
+    );
+    let supervisor = Arc::new(akort_daemon::harness::outage::Supervisor::new(
+        daemon.clone(),
+        adapters
+            .adapter_keys()
+            .filter_map(|key| adapters.get(key).map(|adapter| (key.to_owned(), adapter)))
+            .collect::<BTreeMap<String, Arc<dyn RuntimeAdapter>>>(),
+    ))
+    .spawn();
     let maintenance_task = akort_daemon::maintenance::spawn_maintenance(
         daemon.clone(),
         verify_config,
@@ -577,6 +855,7 @@ async fn main() -> ExitCode {
 
     signal_task.abort();
     let _ = signal_task.await;
+    supervisor.abort();
     mcp_drain_consumer.stop().await;
     let _ = hibernation_task.await;
     daemon.shutdown();
@@ -685,7 +964,340 @@ mod tests {
             configs.claude.egress_proxy,
             "claude reaches its provider through the agent's egress proxy"
         );
+        assert_eq!(
+            configs.claude.bridge_path,
+            Some(PathBuf::from("/usr/bin/akort-mcp")),
+            "the egress forwarder is the same bridge binary"
+        );
         assert_eq!(configs.acp.binary, PathBuf::from("/opt/ag/bin/antigravity"));
+    }
+
+    #[test]
+    fn route_endpoints_and_the_delegated_cgroup_parse() {
+        let parsed = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--route-endpoint",
+                "acct-a=https://llm.example:8443/v1;secret=env:LLM_KEY",
+                "--route-endpoint",
+                "acct-b=https://b.example;secret=file:/etc/akort/b.key",
+                "--route-endpoint",
+                "acct-c=http://127.0.0.1:8080",
+                "--cgroup-delegated",
+                "/sys/fs/cgroup/akort",
+            ]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.route_endpoints["acct-a"],
+            AccountEndpoint {
+                url: "https://llm.example:8443/v1".into(),
+                secret: Some(SecretRef::Env("LLM_KEY".into())),
+            }
+        );
+        assert_eq!(
+            parsed.route_endpoints["acct-b"].secret,
+            Some(SecretRef::File("/etc/akort/b.key".into()))
+        );
+        assert_eq!(parsed.route_endpoints["acct-c"].secret, None);
+        assert_eq!(
+            parsed.cgroup_delegated,
+            Some(PathBuf::from("/sys/fs/cgroup/akort"))
+        );
+        let bare = parse(args(&["--state-dir", "/s"]), no_env).unwrap();
+        assert!(bare.route_endpoints.is_empty() && bare.cgroup_delegated.is_none());
+    }
+
+    #[test]
+    fn malformed_route_endpoints_and_cgroup_dirs_are_startup_errors() {
+        for bad in [
+            "acct",
+            "=https://x",
+            "acct=ftp://x",
+            "acct=https://x;secret=env:",
+            "acct=https://x;secret=file:relative",
+            "acct=https://x;secret=vault:k",
+            "acct=https://x;token=env:K",
+        ] {
+            assert!(
+                parse(
+                    args(&["--state-dir", "/s", "--route-endpoint", bad]),
+                    no_env
+                )
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        let twice = args(&[
+            "--state-dir",
+            "/s",
+            "--route-endpoint",
+            "a=https://x",
+            "--route-endpoint",
+            "a=https://y",
+        ]);
+        assert!(parse(twice, no_env).is_err());
+        let relative = args(&["--state-dir", "/s", "--cgroup-delegated", "cg"]);
+        assert!(parse(relative, no_env).is_err());
+    }
+
+    fn held_agent(account: &str) -> akort_daemon::state::AgentMeta {
+        let mut meta: akort_daemon::state::AgentMeta = serde_json::from_value(serde_json::json!({
+            "mission_id": "m", "turn_id": "t", "explicit_stop": false, "recovery_paused": false,
+            "failback_pending": false, "route_ordinal": 0, "reconnect_attempts": 0, "ordinal": 0
+        }))
+        .unwrap();
+        meta.hold = Some(akort_daemon::state::AgentHold {
+            reason: akort_daemon::state::HoldReason::Outage {
+                account: account.to_owned(),
+                class: akort_daemon::v1::ErrorClass::TransientNetwork as i32,
+                retry_after_until_ms: None,
+                resets_at: None,
+            },
+            since_ms: 1,
+        });
+        meta
+    }
+
+    fn endpoint(url: &str) -> AccountEndpoint {
+        AccountEndpoint {
+            url: url.to_owned(),
+            secret: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_without_a_route_flag_never_proves_a_hold_against_the_retired_endpoint() {
+        let dir = std::env::temp_dir().join(format!("akortd-reconcile-{}", std::process::id()));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
+        daemon
+            .host(|tx| {
+                for (account, url) in [
+                    ("acct-a", "https://a-old.example"),
+                    ("acct-b", "https://b-old.example"),
+                ] {
+                    tx.internal()
+                        .accounts
+                        .entry(account.to_owned())
+                        .or_default()
+                        .endpoint = Some(endpoint(url));
+                    tx.internal()
+                        .agents
+                        .insert(format!("agent-{account}"), held_agent(account));
+                }
+                tx.internal()
+                    .accounts
+                    .entry("acct-c".to_owned())
+                    .or_default()
+                    .endpoint = Some(endpoint("https://c-old.example"));
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let probed = |daemon: &AkortDaemon| {
+            daemon.read(|state| {
+                akort_daemon::harness::outage::due_set(state, i64::MAX)
+                    .into_iter()
+                    .map(|due| (due.account, due.endpoint.map(|endpoint| endpoint.url)))
+                    .collect::<BTreeMap<_, _>>()
+            })
+        };
+        assert_eq!(
+            probed(&daemon)["acct-a"].as_deref(),
+            Some("https://a-old.example")
+        );
+
+        let routes = BTreeMap::from([("acct-b".to_owned(), endpoint("https://b-new.example"))]);
+        assert_eq!(
+            reconcile_route_endpoints(&daemon, &routes).await.unwrap(),
+            3
+        );
+        let after = probed(&daemon);
+        assert_eq!(
+            after["acct-a"], None,
+            "A's flag is gone, so its old endpoint is not a probe target"
+        );
+        assert_eq!(after["acct-b"].as_deref(), Some("https://b-new.example"));
+        assert_eq!(
+            reconcile_route_endpoints(&daemon, &routes).await.unwrap(),
+            0
+        );
+
+        assert_eq!(
+            reconcile_route_endpoints(&daemon, &BTreeMap::new())
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            probed(&daemon).values().all(Option::is_none),
+            "no flag clears every route"
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_inputs_follow_the_local_v1_url_policy_and_never_echo_the_value() {
+        for bad in [
+            "acct=http://example.com",
+            "acct=https://user:hunter2@example.com",
+            "acct=https://example.com?key=hunter2",
+            "acct=https://exa mple.com#hunter2",
+            "acct=https://example.com:0",
+            "acct=hunter2",
+            "acct=https://example.com;secret=file:hunter2",
+        ] {
+            let error = route_endpoint_entry(bad).unwrap_err();
+            assert!(
+                !error.contains("hunter2") && !error.contains("example.com"),
+                "{error}"
+            );
+        }
+        assert!(route_endpoint_entry("acct=http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn an_explicit_bridge_path_is_canonical_and_serves_stdio_like_the_sibling_default() {
+        let dir = std::env::temp_dir().join(format!("akortd-explicit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join(BRIDGE_BINARY);
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        std::fs::write(&real, b"").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical = std::fs::canonicalize(&real).unwrap();
+
+        let explicit = parse(
+            args(&["--state-dir", "/s", "--mcp-bridge", link.to_str().unwrap()]),
+            no_env,
+        )
+        .unwrap();
+        let normalized = normalize_bridge(explicit.mcp_bridge.clone().unwrap()).unwrap();
+        assert_eq!(normalized.command, canonical.to_string_lossy());
+        assert_eq!(
+            normalized.args,
+            ["stdio"],
+            "the path-only form selects the stdio MCP server"
+        );
+        let sibling = normalize_bridge(sibling_bridge(&dir.join("akortd")).unwrap()).unwrap();
+        assert_eq!(sibling, normalized);
+
+        let configs = adapter_configs(&Args {
+            mcp_bridge: Some(normalized.clone()),
+            ..explicit
+        })
+        .unwrap();
+        assert_eq!(configs.claude.mcp_bridge, Some(normalized));
+        assert_eq!(configs.claude.bridge_path, Some(canonical));
+
+        let custom = McpBridge {
+            command: real.to_string_lossy().into_owned(),
+            args: vec!["--stdio".into()],
+        };
+        assert_eq!(normalize_bridge(custom).unwrap().args, ["--stdio"]);
+        let not_a_launchable_path = [
+            "akort-mcp-bridge-not-here".to_owned(),
+            "/nonexistent/akort-mcp-bridge".to_owned(),
+            "Cargo.toml".to_owned(),
+            plain.to_string_lossy().into_owned(),
+        ];
+        for refused in not_a_launchable_path {
+            let bridge = McpBridge {
+                command: refused.clone(),
+                args: Vec::new(),
+            };
+            assert!(normalize_bridge(bridge).is_err(), "{refused}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_delegated_cgroup_subtree_is_probed_at_startup() {
+        assert!(probe_cgroup_delegation(std::path::Path::new("/nonexistent/akort")).is_err());
+        let tmp = std::env::temp_dir();
+        let error = probe_cgroup_delegation(&tmp).unwrap_err();
+        assert!(
+            error.contains("cgroup v2") || error.contains("delegated"),
+            "{error}"
+        );
+        if let Some(own) = akort_daemon::process::cgroup::self_delegated_root() {
+            probe_cgroup_delegation(&own).unwrap();
+            let link = tmp.join(format!("akortd-cgroup-link-{}", std::process::id()));
+            std::os::unix::fs::symlink(&own, &link).unwrap();
+            let followed = probe_cgroup_delegation(&link);
+            std::fs::remove_file(&link).unwrap();
+            assert!(
+                followed.is_err(),
+                "the operational open refuses a symlinked root"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_egress_upstreams_are_exact_addresses() {
+        use akort_daemon::containment::egress::validate_egress_target;
+
+        let parsed = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--egress-trusted",
+                "127.0.0.1:8080",
+                "--egress-trusted",
+                "[::1]:9090",
+            ]),
+            no_env,
+        )
+        .unwrap();
+        let policy = egress_policy(&parsed.egress_trusted);
+        let at = |raw: &str| validate_egress_target(raw.parse().unwrap(), &policy);
+        assert!(at("127.0.0.1:8080").is_ok() && at("[::1]:9090").is_ok());
+        assert!(
+            at("127.0.0.1:8081").is_err(),
+            "a neighbouring port stays denied"
+        );
+        assert!(at("10.0.0.5:8080").is_err());
+        assert!(
+            validate_egress_target("127.0.0.1:8080".parse().unwrap(), &egress_policy(&[])).is_err()
+        );
+        for bad in [
+            "127.0.0.1",
+            "0.0.0.0:80",
+            "[::ffff:0.0.0.0]:80",
+            "127.0.0.1:0",
+            "localhost:80",
+        ] {
+            let raw = ["--state-dir", "/s", "--egress-trusted", bad];
+            assert!(parse(args(&raw), no_env).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_default_bridge_is_the_sibling_binary_when_it_exists() {
+        let dir = std::env::temp_dir().join(format!("akortd-bridge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("akortd");
+        assert_eq!(sibling_bridge(&exe), None);
+        std::fs::write(dir.join(BRIDGE_BINARY), b"").unwrap();
+        let bridge = sibling_bridge(&exe).unwrap();
+        assert_eq!(PathBuf::from(&bridge.command), dir.join(BRIDGE_BINARY));
+        assert_eq!(bridge.args, ["stdio"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn usage_lists_the_route_and_cgroup_flags() {
+        let help = parse(args(&["--help"]), no_env).err().unwrap();
+        assert!(help.contains("--route-endpoint") && help.contains("--cgroup-delegated"));
     }
 
     #[test]
@@ -699,6 +1311,10 @@ mod tests {
         assert_eq!(
             configs.claude.mcp_bridge.map(|bridge| bridge.command),
             Some("akort-mcp".to_owned())
+        );
+        assert_eq!(
+            configs.claude.bridge_path, None,
+            "a bare command name is not a path the sandbox can mount"
         );
         let state_dir = configs.claude.state_dir.unwrap();
         assert!(state_dir.is_absolute() && state_dir.ends_with("rel/state"));

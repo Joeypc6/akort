@@ -26,6 +26,12 @@ This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contract
 6. **Cgroup v2 automatic group lease release (`H7`):**
    - Launch lease holders in per-lease Linux cgroup v2 scopes and implement atomic race-free `cgroup.kill` + `cgroup.events` `populated=0` automatic quiescence (lifting Wave 3C's interim Owner-confirm-only lease release) plus mid-spawn withdrawal fencing.
 
+**Status and flags.** Items 1–6 are wired in `akortd`. Claude launches run the in-sandbox egress forwarder from the `akort-mcp-bridge` binary, which is `--mcp-bridge <path>` (an existing executable; a path alone runs it as the `stdio` MCP server) or, by default, the `akort-mcp-bridge` next to `akortd`. A Claude launch with no bridge path is refused rather than started without egress control. Three operator flags configure the rest; all are optional:
+- `--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]` (repeatable) gives an account its own Local /v1 endpoint and bearer, which the outage supervisor also probes. The URL follows Local /v1's policy: https, or http on a loopback address, with no credentials, query or fragment; a rejected value is never echoed. Once any is given, a Local /v1 account without one is refused rather than sent to a default. Each start makes every account's stored endpoint match the flags, so a dropped flag is never probed.
+- `--cgroup-delegated <dir>` names a delegated cgroup v2 subtree, checked at startup. Without it, or if the check fails, leases stay Undelegated and need Owner-confirm; see [07 · Phase-scoped runtime leases](07-agent-tooling-and-mcp.md#atomic-grant_files-safe-forcerelease-contract-board-waitgroups-and-watchers).
+- `--egress-trusted <ip:port>` (repeatable) lets sandboxed workers dial exactly that address, even on loopback or a private range; neighbouring ports and every other private address stay denied.
+Resuming a held *session* discards its native context and does a fresh launch; verified-live Warm release is a post-1.0 follow-up.
+
 ---
 
 ## Track 4B · Strict model governance, unified account pools, cross-mission reads & zero `not_served` RPCs

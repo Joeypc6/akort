@@ -106,7 +106,7 @@ fn bridge_binary() -> PathBuf {
                     path.is_file(),
                     "AKORT_MCP_BRIDGE_BIN {path:?} is not a file"
                 );
-                return path;
+                return canonical(path);
             }
             let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
             let output = std::process::Command::new(cargo)
@@ -348,6 +348,83 @@ async fn bearer_absent_from_cmdline() {
     let mut child = contained.child;
     let _ = within("reap", child.wait()).await;
     assert_all_gone(&tree).await;
+}
+
+#[tokio::test]
+async fn claude_launch_runs_the_egress_forwarder_and_exports_the_proxy() {
+    use akort_daemon::containment::ENV_AGENT_TOKEN;
+    use akort_daemon::harness::adapters::claude::McpBridge;
+    use akort_daemon::harness::pool::{
+        ClaudeCli, ClaudeConfig, LaunchSpec, Prepared, RuntimeAdapter, SessionBinding, SessionKey,
+    };
+    use akort_daemon::process::ProcfsHost;
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(policy) = bwrap_policy() else { return };
+    let bridge = bridge_binary();
+    let fx = Fixture::new();
+    let _mcp = std::os::unix::net::UnixListener::bind(fx.sock_dir.join("mcp.sock")).expect("mcp");
+    let _egress =
+        std::os::unix::net::UnixListener::bind(fx.sock_dir.join("egress.sock")).expect("egress");
+    let bin = fx.worktree.parent().expect("root").join("bin");
+    std::fs::create_dir_all(&bin).expect("bin dir");
+    let claude = bin.join("claude");
+    std::fs::write(
+        &claude,
+        "#!/bin/sh\necho \"proxy=${HTTPS_PROXY:-unset}\" > \"$FAKE_CLAUDE_LOG\"\ncat >/dev/null\n",
+    )
+    .expect("fake claude");
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let log = fx.worktree.join("claude.log");
+    let adapter = ClaudeCli::new(
+        Arc::new(ProcfsHost),
+        ClaudeConfig {
+            binary: canonical(claude),
+            state_dir: Some(fx.state_dir.clone()),
+            containment: policy.with_extra_ro_path(canonical(bin)),
+            mcp_bridge: Some(McpBridge {
+                command: "/bin/true".into(),
+                args: Vec::new(),
+            }),
+            egress_proxy: true,
+            bridge_path: Some(bridge),
+            ..ClaudeConfig::default()
+        },
+    );
+    let key = SessionKey {
+        agent_id: AGENT_ID.into(),
+        harness_key: "claude".into(),
+        provider_key: "anthropic".into(),
+        account_key: "acct".into(),
+    };
+    let spec = LaunchSpec {
+        cwd: fx.worktree.clone(),
+        model: None,
+        env: [
+            ("FAKE_CLAUDE_LOG".to_owned(), log.display().to_string()),
+            (ENV_AGENT_TOKEN.to_owned(), TOKEN.to_owned()),
+        ]
+        .into(),
+        scope_join: None,
+    };
+    let binding = SessionBinding::fresh(Prepared {
+        control_channel_uri: None,
+    });
+    let launch = within("claude spawn", adapter.spawn(&key, &spec, &binding))
+        .await
+        .expect("a contained claude launch with the forwarder");
+    assert_eq!(
+        adapter.containment_mode(&launch),
+        Some(ContainmentMode::Contained)
+    );
+    within("claude terminate", adapter.terminate(&launch))
+        .await
+        .expect("terminate");
+    let seen = std::fs::read_to_string(&log).expect("fake claude ran");
+    assert!(
+        seen.trim().starts_with("proxy=http://127.0.0.1:"),
+        "the forwarder's proxy is exported before claude starts: {seen:?}"
+    );
 }
 
 #[tokio::test]
