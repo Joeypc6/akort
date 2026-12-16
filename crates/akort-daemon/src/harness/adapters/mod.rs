@@ -2,6 +2,10 @@
 
 pub mod acp;
 pub mod claude;
+#[cfg(unix)]
+pub mod codex;
+#[cfg(not(unix))]
+#[path = "codex_unsupported.rs"]
 pub mod codex;
 pub mod local_v1;
 pub mod opencode;

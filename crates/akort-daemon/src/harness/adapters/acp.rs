@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,13 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::unix::pipe;
+#[cfg(not(unix))]
+mod pipe {
+    pub type Sender = tokio::io::DuplexStream;
+    pub type Receiver = tokio::io::DuplexStream;
+}
 use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -26,7 +33,9 @@ use crate::harness::pool::{
     TurnAttempt, TurnObserver, TurnOutcome, TurnReconcile, TurnRequest, in_process_launch,
     terminate_verified,
 };
-use crate::process::{Liveness, ProcessHost, ProcfsHost};
+#[cfg(any(unix, test))]
+use crate::process::ProcfsHost;
+use crate::process::{Liveness, ProcessHost};
 
 const PROTOCOL_VERSION: u64 = 1;
 const URI_SCHEME: &str = "acp-fifo://";
@@ -336,6 +345,7 @@ impl AcpLauncher {
     }
 
     /// Opens both pipes and starts the reader; the agent's own read-write ends keep them open.
+    #[cfg(unix)]
     fn connect_pipes(&self, dir: &Path) -> Result<(Arc<Conn>, JoinHandle<()>), PoolError> {
         let io = |what: &str, error: std::io::Error| {
             PoolError::Launch(format!("acp: open {what} at {}: {error}", dir.display()))
@@ -359,6 +369,12 @@ impl AcpLauncher {
         Ok((conn, task))
     }
 
+    #[cfg(not(unix))]
+    fn connect_pipes(&self, _dir: &Path) -> Result<(Arc<Conn>, JoinHandle<()>), PoolError> {
+        Err(PoolError::Unsupported("ACP host transport"))
+    }
+
+    #[cfg(unix)]
     fn spawn_agent(&self, slot: &str, dir: &Path) -> Result<Child, PoolError> {
         let io = |what: &str, error: std::io::Error| {
             PoolError::Launch(format!("acp: {what} in {}: {error}", dir.display()))
@@ -412,6 +428,7 @@ impl AcpLauncher {
         })
     }
 
+    #[cfg(unix)]
     async fn start_in(&self, slot: &str, dir: &Path) -> Result<Arc<AcpHost>, PoolError> {
         let mut child = self.spawn_agent(slot, dir).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(dir);
@@ -462,6 +479,11 @@ impl AcpLauncher {
             }
             (Ok(_), Err(error)) => Err(error),
         }
+    }
+
+    #[cfg(not(unix))]
+    async fn start_in(&self, _slot: &str, _dir: &Path) -> Result<Arc<AcpHost>, PoolError> {
+        Err(PoolError::Unsupported("ACP host transport"))
     }
 
     async fn handshake(&self, conn: &Conn) -> Result<AcpCapabilities, PoolError> {
