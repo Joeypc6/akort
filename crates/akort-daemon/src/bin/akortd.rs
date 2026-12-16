@@ -129,8 +129,8 @@ fn normalize_bridge(bridge: McpBridge) -> Result<McpBridge, String> {
     })
 }
 
-// TODO(L12): scheduler account-insert preserves endpoint (a connect after boot rewrites the row and drops it).
 /// Makes every account's stored endpoint match the current flags: sets, replaces and clears, so a retired route is never probed.
+/// Also records the flags so an account connected after boot starts with its route.
 async fn reconcile_route_endpoints(
     daemon: &AkortDaemon,
     routes: &BTreeMap<String, AccountEndpoint>,
@@ -139,6 +139,7 @@ async fn reconcile_route_endpoints(
     daemon
         .host(move |tx| {
             let mut changed = 0;
+            tx.internal().route_endpoints = wanted.clone();
             for (account, meta) in tx.internal().accounts.iter_mut() {
                 let endpoint = wanted.get(account).cloned();
                 if meta.endpoint != endpoint {

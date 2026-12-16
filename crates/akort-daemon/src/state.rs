@@ -664,6 +664,9 @@ pub struct InternalState {
     /// Lease id to its cgroup scope.
     #[serde(default)]
     pub lease_scopes: BTreeMap<String, LeaseScope>,
+    /// `--route-endpoint` routes as of this boot, keyed by account; an account connected later starts with its route.
+    #[serde(default)]
+    pub route_endpoints: BTreeMap<String, AccountEndpoint>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

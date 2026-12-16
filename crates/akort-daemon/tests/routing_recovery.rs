@@ -1664,6 +1664,53 @@ async fn turn_boundary_settles_independently_and_draining_force_migrate_and_boun
 }
 
 #[tokio::test]
+async fn an_account_connected_after_boot_starts_with_its_route_endpoint() {
+    let dir = TestDir::new("connect-account-route-endpoint");
+    let daemon = open_seeded(&dir, clock());
+    let route = akort_daemon::state::AccountEndpoint {
+        url: "https://route.example".into(),
+        secret: None,
+    };
+    let wanted = route.clone();
+    daemon
+        .host(move |tx| {
+            tx.internal()
+                .route_endpoints
+                .insert("codex-routed".into(), wanted);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("routes");
+    daemon
+        .submit(
+            &owner(),
+            v1::ConnectAccountRequest {
+                meta: meta(entity(ids::POOL_CODEX_ATLAS), 0),
+                host_profile_ref: Some(v1::Ref {
+                    kind: ids::HARNESS_CODEX.into(),
+                    id: "codex-routed".into(),
+                    revision: 0,
+                    environment_id: ids::ENV_LOCAL.into(),
+                }),
+            },
+        )
+        .await
+        .expect("connect routed account");
+    let stored = daemon.read(|s| {
+        s.internal
+            .accounts
+            .get("codex-routed")
+            .and_then(|meta| meta.endpoint.clone())
+    });
+    assert_eq!(
+        stored,
+        Some(route),
+        "a connect after boot keeps the --route-endpoint route"
+    );
+}
+
+#[tokio::test]
 async fn connect_account_keeps_unverified_health_until_probed_and_admits_consistently() {
     let dir = TestDir::new("connect-account-unverified-health");
     let clock = clock();

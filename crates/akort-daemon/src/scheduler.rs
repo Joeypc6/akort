@@ -2830,12 +2830,14 @@ pub(crate) fn connect_account(tx: &mut Tx, request: &v1::ConnectAccountRequest) 
             pool.account_count += 1;
             bump(&mut pool.r#ref);
             tx.put(pool);
+            let endpoint = tx.internal_ref().route_endpoints.get(&entity).cloned();
             tx.internal().accounts.insert(
                 entity.clone(),
                 AccountMeta {
                     pool_key: pool_key.clone(),
                     aimd_window: DEFAULT_ACCOUNT_CAPACITY,
                     aimd_capacity: DEFAULT_ACCOUNT_CAPACITY,
+                    endpoint,
                     ..Default::default()
                 },
             );
