@@ -13,15 +13,23 @@ use crate::state::{DaemonState, ref_id};
 use crate::{mission, plan_engine};
 
 mod actions;
+mod adopt;
+mod cross_read;
 mod handlers;
 pub(crate) mod next_step;
 mod schema;
 #[cfg(test)]
 mod tests;
 mod wave3c;
+mod witness;
 
 use handlers::*;
 use schema::tool_definition;
+
+/// The refusal every wave 4 extension point returns until its lane lands, the same issue as the RPC stubs.
+fn not_served() -> McpError {
+    McpError::from_issue(crate::error::issue(v1::IssueCode::Unsupported).issue())
+}
 
 pub const MCP_TOOL_PREFIX: &str = "akort.";
 pub const SPILL_THRESHOLD_BYTES: usize = 32 * 1024;

@@ -33,7 +33,29 @@ fn choice(values: &[&str]) -> Value {
 }
 
 fn object(required: &[&str], properties: Value) -> Value {
+    if required.is_empty() {
+        return json!({ "type": "object", "properties": properties });
+    }
     json!({ "type": "object", "required": required, "properties": properties })
+}
+
+/// `mark_done` evidence mirroring proto `RedBeforeGreen`; untyped fields keep the schema small and the akort-proto validator enforces the rest.
+fn red_before_green() -> Value {
+    object(
+        &[],
+        json!({
+            "test_command": {},
+            "test_ids": {},
+            "red_at_sha": {},
+            "red_exit_code": {},
+            "red_output_digest": {},
+            "red_excerpt": {},
+            "green_at_sha": {},
+            "green_exit_code": {},
+            "green_output_digest": {},
+            "green_excerpt": {}
+        }),
+    )
 }
 
 fn merge(base: Value, extra: Value) -> Value {
@@ -76,6 +98,7 @@ const PLAN_FULL: &[&str] = &[
     "run_ready",
     "review_delta",
     "compact_plan",
+    "adopt",
 ];
 const SCOPE_READ: &[&str] = &["get", "check_criteria"];
 const SCOPE_WRITE: &[&str] = &["get", "update", "check_criteria"];
@@ -116,7 +139,7 @@ const AGENT_FULL: &[&str] = &[
 ];
 const ASK_PARENT: &[&str] = &["ask", "answer"];
 const ESCALATE: &[&str] = &["escalate", "answer"];
-const SUBTREE: &[&str] = &["subtree", "ancestors", "list_waves"];
+const SUBTREE: &[&str] = &["subtree", "ancestors", "list_waves", "read_transcript"];
 const WATCHER: &[&str] = &["enable", "disable", "remove"];
 const FILE_GRANT: &[&str] = &["grant", "release"];
 const CONTRACT_READ: &[&str] = &["list"];
@@ -220,6 +243,8 @@ fn plan_manage(access: Access) -> Value {
                 "review_generation": integer(),
                 "decision": choice(&["approve", "reject"]),
                 "milestone_id": string(),
+                "agent_id": string(),
+                "plan_id": string(),
                 "selection": {
                     "type": "array",
                     "items": object(
@@ -498,7 +523,12 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "root_id": string(),
                 "agent_id": string(),
                 "min_depth": integer(),
-                "max_depth": integer()
+                "max_depth": integer(),
+                "thread_id": {},
+                "after_ordinal": {},
+                "tail": {},
+                "max_tokens": {},
+                "max_items": {}
             }),
         ),
         M::WatcherSet => object(
@@ -554,7 +584,8 @@ fn input_schema(tool: McpTool, access: Access) -> Value {
                 "expected_revision": integer(),
                 "head_sha": string(),
                 "attestation_ref": ref_schema(),
-                "stage_receipt": ref_schema()
+                "stage_receipt": ref_schema(),
+                "red_before_green": red_before_green()
             }),
         ),
         M::PrManage => object(
@@ -593,7 +624,9 @@ const fn description(tool: McpTool) -> &'static str {
         M::RunTests => "Spawn a tester and get a compact summary.",
         M::WaveManage => "Open, seal, or list wave members.",
         M::AgentControl => "Send, resume, restart, or stop agents.",
-        M::SubtreeRead => "List subtree or ancestors.",
+        M::SubtreeRead => {
+            "List subtree or ancestors; read_transcript max_tokens<=2000, max_items<=64."
+        }
         M::WatcherSet => "Enable, disable, or remove watcher.",
         M::WatcherNotify => "Notify watcher parent on trigger.",
         M::PlanManage => "Read or edit the plan; inspect lanes.",
@@ -629,5 +662,86 @@ pub(super) fn delegate_custom_definition(custom_roles: &[String]) -> ToolDefinit
                 "task": string()
             }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn actions_of(schema: &Value) -> Vec<&str> {
+        schema["properties"]["action"]["enum"]
+            .as_array()
+            .expect("action enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn adopt_is_offered_to_full_plan_access_only() {
+        let full = input_schema(McpTool::PlanManage, Access::Full);
+        assert!(actions_of(&full).contains(&"adopt"));
+        for key in ["agent_id", "node_id", "plan_id"] {
+            assert!(full["properties"][key].is_object(), "{key}");
+        }
+        for access in [Access::Subtree, Access::ReadOnly] {
+            let narrowed = input_schema(McpTool::PlanManage, access);
+            assert!(!actions_of(&narrowed).contains(&"adopt"), "{access:?}");
+        }
+    }
+
+    #[test]
+    fn read_transcript_description_states_the_proto_bounds() {
+        let schema = input_schema(McpTool::SubtreeRead, Access::DirectDescendants);
+        assert!(actions_of(&schema).contains(&"read_transcript"));
+        let props = &schema["properties"];
+        for key in [
+            "thread_id",
+            "after_ordinal",
+            "tail",
+            "max_tokens",
+            "max_items",
+        ] {
+            assert!(props[key].is_object(), "{key}");
+        }
+        let described = description(McpTool::SubtreeRead);
+        assert!(described.contains(&format!(
+            "max_tokens<={}",
+            akort_proto::MAX_TRANSCRIPT_READ_TOKENS
+        )));
+        assert!(described.contains(&format!(
+            "max_items<={}",
+            akort_proto::MAX_TRANSCRIPT_READ_ITEMS
+        )));
+    }
+
+    #[test]
+    fn lane_complete_red_before_green_mirrors_the_proto_record() {
+        let schema = input_schema(McpTool::LaneComplete, Access::Subtree);
+        let record = &schema["properties"]["red_before_green"];
+        assert_eq!(record["type"], "object");
+        let fields = record["properties"].as_object().expect("fields");
+        for key in [
+            "test_command",
+            "test_ids",
+            "red_at_sha",
+            "red_exit_code",
+            "red_output_digest",
+            "red_excerpt",
+            "green_at_sha",
+            "green_exit_code",
+            "green_output_digest",
+            "green_excerpt",
+        ] {
+            assert!(fields.contains_key(key), "{key}");
+        }
+        assert!(
+            !schema["required"]
+                .as_array()
+                .expect("required")
+                .iter()
+                .any(|k| k == "red_before_green")
+        );
     }
 }

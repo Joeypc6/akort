@@ -1107,6 +1107,31 @@ pub(crate) fn require_configured_custom_role(
         .ok_or_else(not_found)
 }
 
+/// Whether the owner must approve a route's model before an agent may launch on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelApproval {
+    Approved,
+    #[allow(dead_code, reason = "returned by the model-governance lane")]
+    AwaitOwner,
+}
+
+/// Extension point for the model-governance lane; every route is approved until that lane lands.
+pub(crate) fn model_approval(
+    _state: &DaemonState,
+    _role_key: &str,
+    _route: &v1::RouteTarget,
+) -> ModelApproval {
+    ModelApproval::Approved
+}
+
+/// A route awaiting the owner is refused until `WaitingOwnerApproval` exists, so no unapproved model runs.
+fn admit_route(approval: ModelApproval) -> Result<(), crate::error::Rejection> {
+    match approval {
+        ModelApproval::Approved => Ok(()),
+        ModelApproval::AwaitOwner => Err(issue(IssueCode::Unsupported)),
+    }
+}
+
 pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
     let target = target(&request.meta)?.clone();
     if request.action == Some(v1::SpawnAction::Implement as i32)
@@ -1262,6 +1287,10 @@ pub(crate) fn spawn(tx: &mut Tx, request: &v1::SpawnRequest) -> Decision {
             family_blocked.or_else(|| cross_family_wait(tx.state(), author.as_deref()))
     {
         return Err(rejection);
+    }
+
+    if let Some((_, route, _)) = &chosen {
+        admit_route(model_approval(tx.state(), &request.role_key, route))?;
     }
 
     let agent_id = tx.next_id("agent");
@@ -3494,6 +3523,18 @@ pub(crate) mod tests {
             action: Some(action as i32),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn model_approval_defaults_to_approved_and_a_held_route_fails_closed() {
+        let route = v1::RouteTarget::default();
+        assert_eq!(
+            model_approval(&DaemonState::default(), "lead", &route),
+            ModelApproval::Approved
+        );
+        assert!(admit_route(ModelApproval::Approved).is_ok());
+        let held = admit_route(ModelApproval::AwaitOwner).expect_err("held route is refused");
+        assert_eq!(held.issue().code, Some(IssueCode::Unsupported as i32));
     }
 
     #[tokio::test]
