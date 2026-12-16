@@ -2051,22 +2051,58 @@ pub fn commit_update_activation(
     Ok(changed == 1)
 }
 
-/// Moves an approval to `used` only while its account generation and policy revision are still current.
+/// The spawn a caller resolved server-side; an approval is consumable only for exactly this tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSpawn<'a> {
+    pub role: &'a str,
+    pub route_spec: &'a str,
+    pub selected_model: &'a str,
+    pub reasoning_effort: &'a str,
+    pub account_id: &'a str,
+    pub account_generation: i64,
+    pub policy_revision: i64,
+}
+
+/// Moves an approval to `used` only when it binds exactly `spawn` and both epochs are still current.
 pub fn consume_model_approval(
     conn: &Connection,
     approval_id: &str,
+    spawn: &ResolvedSpawn<'_>,
     now_ms: i64,
 ) -> Result<bool, DaemonError> {
     let changed = conn.execute(
-        "UPDATE model_approval_bindings AS b SET state = 'used', used_at_ms = ?2
+        "UPDATE model_approval_bindings AS b SET state = 'used', used_at_ms = ?9
          WHERE b.approval_id = ?1 AND b.state = 'approved'
-           AND b.account_generation = (SELECT a.generation FROM account_sources a
-                                       WHERE a.account_id = b.account_id AND a.enabled = 1)
-           AND b.policy_revision = (SELECT p.policy_revision FROM model_approval_policies p
-                                    WHERE p.role = b.role AND p.model = b.selected_model)",
-        params![approval_id, now_ms],
+           AND b.role = ?2 AND b.route_spec = ?3 AND b.selected_model = ?4
+           AND b.reasoning_effort = ?5 AND b.account_id = ?6
+           AND b.account_generation = ?7 AND b.policy_revision = ?8
+           AND ?7 = (SELECT a.generation FROM account_sources a
+                     WHERE a.account_id = ?6 AND a.enabled = 1)
+           AND ?8 = (SELECT p.policy_revision FROM model_approval_policies p
+                     WHERE p.role = ?2 AND p.model = ?4)",
+        params![
+            approval_id,
+            spawn.role,
+            spawn.route_spec,
+            spawn.selected_model,
+            spawn.reasoning_effort,
+            spawn.account_id,
+            spawn.account_generation,
+            spawn.policy_revision,
+            now_ms,
+        ],
     )?;
     Ok(changed == 1)
+}
+
+/// SQL bounds `home_path` portably; absoluteness is platform-specific (drive letters, UNC), so it is checked here.
+pub fn validate_account_home(home_path: &str) -> Result<(), DaemonError> {
+    if home_path.is_empty() || home_path.contains('\0') || !Path::new(home_path).is_absolute() {
+        return Err(DaemonError::Invalid(format!(
+            "account home {home_path:?} must be an absolute path"
+        )));
+    }
+    Ok(())
 }
 
 /// Returns true only for the first resume after a committed activation, so a resume never runs twice.
@@ -4199,13 +4235,29 @@ mod tests {
         conn.execute(
             "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
                reasoning_effort, account_id, account_generation, policy_revision, state,
-               requested_at_ms, decided_at_ms, decided_by)
+               requested_at_ms)
              VALUES (?1, 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
-                     'approved', 1, 2, 'owner')",
+                     'pending', 1)",
             params![id],
         )
-        .expect("approved binding");
+        .expect("pending binding");
+        conn.execute(
+            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
+               decided_by = 'owner' WHERE approval_id = ?1",
+            params![id],
+        )
+        .expect("approve");
     }
+
+    const SPAWN: ResolvedSpawn<'static> = ResolvedSpawn {
+        role: "implementer",
+        route_spec: "implementer/primary",
+        selected_model: "m",
+        reasoning_effort: "high",
+        account_id: "acct",
+        account_generation: 1,
+        policy_revision: 1,
+    };
 
     fn approval_fixture() -> Connection {
         let conn = wave4_db();
@@ -4226,9 +4278,52 @@ mod tests {
     fn an_approval_is_consumed_once_while_its_bindings_are_current() {
         let conn = approval_fixture();
         approved_binding(&conn, "ap1");
-        assert!(consume_model_approval(&conn, "ap1", 3).expect("consume"));
-        assert!(!consume_model_approval(&conn, "ap1", 4).expect("replay"));
-        assert!(!consume_model_approval(&conn, "ap-none", 4).expect("unknown"));
+        assert!(consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("consume"));
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 4).expect("replay"));
+        assert!(!consume_model_approval(&conn, "ap-none", &SPAWN, 4).expect("unknown"));
+    }
+
+    #[test]
+    fn an_approval_is_consumed_only_for_its_exact_tuple() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        let mismatches = [
+            ResolvedSpawn {
+                role: "lead",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                route_spec: "implementer/fallback-1",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                selected_model: "m2",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                reasoning_effort: "xhigh",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                account_id: "acct-2",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                account_generation: 2,
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                policy_revision: 2,
+                ..SPAWN
+            },
+        ];
+        for spawn in &mismatches {
+            assert!(
+                !consume_model_approval(&conn, "ap1", spawn, 3).expect("consume"),
+                "{spawn:?} must not consume an approval for {SPAWN:?}"
+            );
+        }
+        assert!(consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("exact tuple"));
     }
 
     #[test]
@@ -4249,7 +4344,15 @@ mod tests {
             [],
         )
         .expect("bumped change");
-        assert!(!consume_model_approval(&conn, "ap1", 3).expect("stale generation"));
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("stale generation"));
+        let current = ResolvedSpawn {
+            account_generation: 2,
+            ..SPAWN
+        };
+        assert!(
+            !consume_model_approval(&conn, "ap1", &current, 3).expect("row still binds 1"),
+            "a caller on the new generation cannot consume an approval for the old one"
+        );
     }
 
     #[test]
@@ -4269,20 +4372,89 @@ mod tests {
             [],
         )
         .expect("bumped change");
-        assert!(!consume_model_approval(&conn, "ap1", 3).expect("stale revision"));
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("stale revision"));
     }
 
     #[test]
-    fn a_disabled_or_removed_account_stales_its_approvals() {
+    fn a_disabled_account_stales_its_approvals() {
         let conn = approval_fixture();
         approved_binding(&conn, "ap1");
         conn.execute("UPDATE account_sources SET enabled = 0", [])
             .expect("disable");
-        assert!(!consume_model_approval(&conn, "ap1", 3).expect("disabled account"));
-        conn.execute("DELETE FROM model_approval_policies", [])
-            .expect("drop policy");
-        conn.execute("UPDATE account_sources SET enabled = 1", [])
-            .expect("enable");
-        assert!(!consume_model_approval(&conn, "ap1", 3).expect("missing policy"));
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("disabled account"));
+    }
+
+    #[test]
+    fn recreating_a_policy_or_account_cannot_revive_an_old_epoch() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        assert!(
+            conn.execute("DELETE FROM model_approval_policies", [])
+                .is_err(),
+            "a policy cannot be deleted and recreated at revision 1"
+        );
+        assert!(
+            conn.execute("DELETE FROM account_sources", []).is_err(),
+            "an account cannot be deleted and recreated at generation 1"
+        );
+        conn.execute(
+            "UPDATE model_approval_policies SET require_owner_approval = 0, policy_revision = 2",
+            [],
+        )
+        .expect("relax by bump");
+        assert!(
+            conn.execute(
+                "UPDATE model_approval_policies SET require_owner_approval = 1, policy_revision = 1",
+                []
+            )
+            .is_err(),
+            "a revision never returns to a value an old approval holds"
+        );
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("stale"));
+    }
+
+    #[test]
+    fn account_homes_must_be_absolute_for_this_platform() {
+        assert!(validate_account_home("").is_err());
+        assert!(validate_account_home("accounts/claude/a1").is_err());
+        assert!(validate_account_home("/s/accounts/claude/a\0x").is_err());
+        #[cfg(unix)]
+        {
+            assert!(validate_account_home("/s/accounts/claude/a1").is_ok());
+            assert!(validate_account_home(r"C:\accounts\a1").is_err());
+        }
+        #[cfg(windows)]
+        {
+            assert!(validate_account_home(r"C:\Users\me\akort\accounts\a1").is_ok());
+            assert!(validate_account_home(r"\\server\share\akort\a1").is_ok());
+            assert!(validate_account_home(r"\accounts\a1").is_err());
+        }
+    }
+
+    #[test]
+    fn sql_accepts_windows_account_homes() {
+        let conn = wave4_db();
+        for (id, home) in [
+            ("w1", r"C:\Users\me\akort\a1"),
+            ("w2", r"\\server\share\a2"),
+        ] {
+            conn.execute(
+                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                   priority, refresh_owner, home_path, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'codex', ?1, 'local', 0, 'local_harness', ?2, 1, 1)",
+                params![id, home],
+            )
+            .expect("platform-neutral home bounds");
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                   priority, refresh_owner, home_path, created_at_ms, updated_at_ms)
+                 VALUES ('w3', 'codex', 'w3', 'local', 0, 'local_harness', ?1, 1, 1)",
+                params!["/a\0b"],
+            )
+            .is_err(),
+            "a NUL byte in the home path is refused"
+        );
     }
 }

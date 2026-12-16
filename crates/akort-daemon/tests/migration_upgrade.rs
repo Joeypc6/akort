@@ -4607,13 +4607,18 @@ fn seed_wave4_predecessor(name: &str, last_version: i64) -> (TestDir, Vec<Rows>)
         );
     }
     migrate_through(&mut conn, last_version).expect("migrate the predecessor");
-    conn.execute_batch(
+    conn.execute(
         "INSERT INTO custom_role_bases (role_key, base_role, updated_at)
-           VALUES ('custom:docs', 'implementer', '2026-11-02T00:00:00Z');
-         INSERT INTO scope_ledgers (mission_id, agent_id, plan_node_id, revision, body, updated_at)
-           VALUES ('mission-000001', 'agent-000001', 'node-1', 3, x'0a01', '2026-11-02T00:00:00Z');",
+         VALUES ('custom:docs', 'implementer', '2026-11-02T00:00:00Z')",
+        [],
     )
-    .expect("0008-native rows");
+    .expect("0008-native role base");
+    conn.execute(
+        "INSERT INTO scope_ledgers (mission_id, agent_id, plan_node_id, revision, body, updated_at)
+         VALUES (?1, ?2, 'node-1', 3, ?3, '2026-11-02T00:00:00Z')",
+        params![MISSION_ID, AGENT_ROOT, lead_scope().encode_to_vec()],
+    )
+    .expect("0008-native scope ledger");
     if last_version >= 11 {
         conn.execute(
             "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
@@ -4630,6 +4635,34 @@ fn seed_wave4_predecessor(name: &str, last_version: i64) -> (TestDir, Vec<Rows>)
     assert_eq!(snapshot[0].len(), 2);
     assert!(snapshot.iter().all(|rows| !rows.is_empty()));
     (dir, snapshot)
+}
+
+fn lead_scope() -> v1::LeadScope {
+    v1::LeadScope {
+        objective: "ship wave 4".into(),
+        in_scope: vec!["crates/akort-daemon".into()],
+        invariants: vec!["0001..=0011 bytes never change".into()],
+        ..Default::default()
+    }
+}
+
+/// The ledger reads back through the production decoder after the upgrade.
+fn assert_scope_survives(conn: &Connection) {
+    let target = v1::Target {
+        environment_id: ENV.into(),
+        mission_id: Some(MISSION_ID.into()),
+        entity_id: Some(AGENT_ROOT.into()),
+        ..Default::default()
+    };
+    let scope = akort_daemon::plan_engine::scope::get_scope(conn, &target).expect("scope reads");
+    assert_eq!(
+        (scope.objective, scope.in_scope, scope.invariants),
+        (
+            lead_scope().objective,
+            lead_scope().in_scope,
+            lead_scope().invariants
+        )
+    );
 }
 
 fn assert_wave4_upgrade(name: &str, last_version: i64) {
@@ -4655,6 +4688,7 @@ fn assert_wave4_upgrade(name: &str, last_version: i64) {
             .map(|sql| all_rows(&conn, sql))
             .collect::<Vec<_>>();
         assert_eq!(rows, before, "{pass}: predecessor rows survive");
+        assert_scope_survives(&conn);
     }
     assert_wave4_schema(&db(&dir));
 }
@@ -4667,6 +4701,66 @@ async fn wave4_0012_upgrade_from_a_real_0008_db() {
 #[tokio::test]
 async fn wave4_0012_upgrade_from_a_real_0011_db() {
     assert_wave4_upgrade("migration-0012-from-0011", 11);
+}
+
+/// Everything 0012 adds; its triggers and indexes go with their tables.
+const ROLLBACK_0012: &str = "
+    DROP TABLE thread_read_grants;
+    DROP TABLE account_sources;
+    DROP TABLE model_approval_policies;
+    DROP TABLE model_approval_bindings;
+    DROP TABLE update_resume_list;
+    DROP TABLE update_activations;
+    DROP TABLE rotation_attempts;
+    DROP TABLE import_sessions;
+    DROP TABLE design_approvals;
+    DROP TABLE browser_tab_policies;
+    DROP TABLE lane_completion_witnesses;
+    DELETE FROM schema_migrations WHERE version = 12;";
+
+const SCHEMA: &str = "SELECT type, name, tbl_name, sql FROM sqlite_master
+                      WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name";
+
+#[tokio::test]
+async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
+    let reference = TestDir::new("migration-0012-native-reference");
+    let mut conn = db(&reference);
+    migrate_through(&mut conn, 11).expect("reference 0011 schema");
+    let schema_0011 = all_rows(&conn, SCHEMA);
+    drop(conn);
+
+    let dir = TestDir::new("migration-0012-native");
+    let daemon = open_seeded(&dir, clock());
+    install_probe_policy(&daemon).await;
+    shutdown(daemon);
+    let conn = db(&dir);
+    conn.execute_batch(ROLLBACK_0012).expect("0011 shape");
+    assert_eq!(
+        all_rows(&conn, SCHEMA),
+        schema_0011,
+        "the rollback is a real 0011 schema"
+    );
+    assert_eq!(all_rows(&conn, CHECKSUMS), released(11));
+    let receipts = all_rows(&conn, predecessor_tables(11)[0]);
+    assert!(!receipts.is_empty(), "the daemon wrote receipts at 0011");
+    drop(conn);
+
+    for pass in ["upgrade", "reopen"] {
+        shutdown(open_seeded(&dir, clock()));
+        let conn = db(&dir);
+        let after = all_rows(&conn, CHECKSUMS);
+        assert_eq!(
+            &after[..11],
+            released(11).as_slice(),
+            "{pass}: released checksums"
+        );
+        assert_eq!(after.len(), 12, "{pass}: 0012 applied once");
+        assert_eq!(
+            all_rows(&conn, predecessor_tables(11)[0]),
+            receipts,
+            "{pass}: daemon-written receipts survive"
+        );
+    }
 }
 
 #[tokio::test]
@@ -4808,6 +4902,11 @@ fn wave4_cases() -> Vec<Case> {
         |id, kind, owner, enabled, secret, url| account_row(id, kind, owner, enabled, secret, url);
     vec![
         ok("a read grant", &grant_row("'g1'", "principal", "t")),
+        refused(
+            "a grant inserted revoked",
+            "a read grant starts active",
+            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms, revoked_at_ms, revoked_by) VALUES ('g5', 'owner', 'agent', 'q', 't', 'm', 1, 2, 'owner')",
+        ),
         refused(
             "a second active grant for one pair",
             "UNIQUE constraint failed: thread_read_grants.grantee_kind",
@@ -4963,6 +5062,48 @@ fn wave4_cases() -> Vec<Case> {
             "an endpoint change with a bump",
             "UPDATE account_sources SET base_url = 'https://gw2.test/v1', generation = 2 WHERE account_id = 'a4'",
         ),
+        refused(
+            "a query string in the base url",
+            "account_sources_base_url",
+            &a(
+                "a7",
+                "custom",
+                "none",
+                0,
+                "vault:gw",
+                "https://gw.test/v1?key=raw",
+            ),
+        ),
+        refused(
+            "a fragment in the base url",
+            "account_sources_base_url",
+            &a(
+                "a7",
+                "custom",
+                "none",
+                0,
+                "vault:gw",
+                "https://gw.test/v1#raw",
+            ),
+        ),
+        ok(
+            "a Windows drive-letter home",
+            r"INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, home_path, created_at_ms, updated_at_ms) VALUES ('w1', 'codex', 'w1', 'local', 0, 1, 'local_harness', 'C:\Users\me\akort\w1', 1, 1)",
+        ),
+        ok(
+            "a Windows UNC home",
+            r"INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, home_path, created_at_ms, updated_at_ms) VALUES ('w2', 'codex', 'w2', 'local', 0, 1, 'local_harness', '\\server\share\w2', 1, 1)",
+        ),
+        refused(
+            "an empty home",
+            "account_sources_home_path",
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, home_path, created_at_ms, updated_at_ms) VALUES ('w3', 'codex', 'w3', 'local', 0, 1, 'local_harness', '', 1, 1)",
+        ),
+        refused(
+            "deleting an account",
+            "accounts are disabled, never deleted",
+            "DELETE FROM account_sources WHERE account_id = 'a4'",
+        ),
         ok(
             "an approval policy",
             "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('implementer', 'gpt-6.3-astra', 1, 20, 1, 1)",
@@ -4981,6 +5122,11 @@ fn wave4_cases() -> Vec<Case> {
             "a policy change with a bump",
             "UPDATE model_approval_policies SET require_owner_approval = 0, policy_revision = 2 WHERE role = 'implementer'",
         ),
+        refused(
+            "deleting a policy",
+            "policies are relaxed by a revision bump, never deleted",
+            "DELETE FROM model_approval_policies WHERE role = 'implementer'",
+        ),
         ok("a pending binding", &binding_row("ap1", "pending")),
         refused(
             "a second live binding for the exact tuple",
@@ -4990,7 +5136,15 @@ fn wave4_cases() -> Vec<Case> {
         refused(
             "an unknown binding state",
             "model_approval_bindings_state",
-            &binding_row("ap3", "expired"),
+            &format!(
+                "DROP TRIGGER model_approval_bindings_insert_pending; {}",
+                binding_row("ap3", "expired")
+            ),
+        ),
+        refused(
+            "a binding inserted approved",
+            "an approval binding starts pending",
+            &binding_row("ap3", "approved"),
         ),
         refused(
             "using a pending binding",
@@ -5022,6 +5176,16 @@ fn wave4_cases() -> Vec<Case> {
         ok(
             "an update",
             "INSERT INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1); INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'agent', 1)",
+        ),
+        refused(
+            "an activation inserted committed",
+            "an activation starts uncommitted",
+            "INSERT INTO update_activations (update_id, listed_at_ms, activation_committed, activation_committed_at_ms) VALUES ('u2', 1, 1, 1)",
+        ),
+        refused(
+            "a resume entry inserted resumed",
+            "a resume entry starts unresumed",
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms, resumed_at_ms) VALUES ('u1', 'agent-2', 1, 2)",
         ),
         refused(
             "a NULL update id",
@@ -5066,9 +5230,22 @@ fn wave4_cases() -> Vec<Case> {
             "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id, to_account_id, reason, outcome, started_at_ms) VALUES ('r1', 'agent', 'claude', 'a1', 'a2', 'rate_limited', 'pending', 1)",
         ),
         refused(
+            "an attempt inserted finished",
+            "a rotation attempt starts pending",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms, finished_at_ms) VALUES ('r2', 'agent', 'claude', 'x', 'switched', 1, 2)",
+        ),
+        ok(
+            "an attempt with no target yet",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id, reason, outcome, started_at_ms) VALUES ('r3', 'agent', 'claude', 'a1', 'cooldown', 'pending', 1)",
+        ),
+        ok(
+            "assigning the target while switching",
+            "UPDATE rotation_attempts SET to_account_id = 'a4', outcome = 'switched', finished_at_ms = 2 WHERE attempt_id = 'r3'",
+        ),
+        refused(
             "an unknown outcome",
             "rotation_attempts_outcome",
-            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms, finished_at_ms) VALUES ('r2', 'agent', 'claude', 'x', 'maybe', 1, 2)",
+            "DROP TRIGGER rotation_attempts_insert_pending; INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms, finished_at_ms) VALUES ('r2', 'agent', 'claude', 'x', 'maybe', 1, 2)",
         ),
         refused(
             "a finished attempt without its end",
@@ -5080,6 +5257,11 @@ fn wave4_cases() -> Vec<Case> {
             "UPDATE rotation_attempts SET outcome = 'switched', finished_at_ms = 2 WHERE attempt_id = 'r1'",
         ),
         refused(
+            "retargeting a pending attempt",
+            "a rotation attempt is immutable once finished",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, to_account_id, reason, outcome, started_at_ms) VALUES ('r4', 'agent', 'claude', 'a1', 'x', 'pending', 1); UPDATE rotation_attempts SET to_account_id = 'a4' WHERE attempt_id = 'r4'",
+        ),
+        refused(
             "reopening a finished attempt",
             "a rotation attempt is immutable once finished",
             "UPDATE rotation_attempts SET outcome = 'pending', finished_at_ms = NULL WHERE attempt_id = 'r1'",
@@ -5088,7 +5270,15 @@ fn wave4_cases() -> Vec<Case> {
         refused(
             "an unknown import state",
             "import_sessions_state",
-            &import_row("i2", "repo", "imported"),
+            &format!(
+                "DROP TRIGGER import_sessions_insert_previewed; {}",
+                import_row("i2", "repo", "imported")
+            ),
+        ),
+        refused(
+            "an import inserted committed",
+            "an import starts previewed",
+            &import_row("i2", "repo", "committed"),
         ),
         refused(
             "an unknown import source",
@@ -5142,9 +5332,23 @@ fn wave4_cases() -> Vec<Case> {
             &design_row("n2", "sketch", "ui/home.sketch", "pending"),
         ),
         refused(
+            "a design inserted approved",
+            "a design revision starts pending or waived",
+            &design_row("n2", "external_fig", "figma://f", "approved"),
+        ),
+        refused(
+            "an over-long design digest",
+            "design_approvals_digest_len",
+            &design_row("n2", "external_fig", "figma://f", "pending")
+                .replace("'d'", "substr(hex(zeroblob(129)), 1, 129)"),
+        ),
+        refused(
             "an unknown gate state",
             "design_approvals_gate_state",
-            &design_row("n2", "external_fig", "figma://f", "skipped"),
+            &format!(
+                "DROP TRIGGER design_approvals_insert_initial; {}",
+                design_row("n2", "external_fig", "figma://f", "skipped")
+            ),
         ),
         refused(
             "an approval without an approver",
@@ -5199,9 +5403,24 @@ fn wave4_cases() -> Vec<Case> {
             &tab_row("b3", "8", "any_tab", "not_required"),
         ),
         refused(
+            "a binding inserted approved",
+            "a browser binding starts live and undecided",
+            &tab_row("b3", "8", "user_attached", "approved"),
+        ),
+        refused(
+            "a binding inserted revoked",
+            "a browser binding starts live and undecided",
+            &tab_row("b3", "8", "user_attached", "pending")
+                .replace("created_at_ms)", "created_at_ms, revoked_at_ms)")
+                .replace("'pending', 1)", "'pending', 1, 2)"),
+        ),
+        refused(
             "an unknown approval state",
             "browser_tab_policies_approval",
-            &tab_row("b3", "8", "user_attached", "granted"),
+            &format!(
+                "DROP TRIGGER browser_tab_policies_insert_initial; {}",
+                tab_row("b3", "8", "user_attached", "granted")
+            ),
         ),
         refused(
             "a NULL binding id",
@@ -5245,6 +5464,12 @@ fn wave4_cases() -> Vec<Case> {
             "test ids that are not strings",
             "test_ids is a JSON array of strings",
             &witness_row(2, "[1]", SHA_A, "'fail'"),
+        ),
+        refused(
+            "an over-long output digest",
+            "lane_completion_witnesses_red_digest",
+            &witness_row(2, "[]", SHA_A, "'fail'")
+                .replace("'dr'", "substr(hex(zeroblob(129)), 1, 129)"),
         ),
         refused(
             "a non-hex sha",
@@ -5294,6 +5519,8 @@ fn assert_wave4_schema(conn: &Connection) {
     let failures: Vec<String> = wave4_cases()
         .into_iter()
         .filter_map(|(name, expected, sql)| {
+            conn.execute_batch("SAVEPOINT wave4_case")
+                .expect("savepoint");
             let outcome = match conn.execute_batch(&sql) {
                 Ok(()) => None,
                 Err(rusqlite::Error::SqliteFailure(e, Some(message)))
@@ -5305,6 +5532,12 @@ fn assert_wave4_schema(conn: &Connection) {
                     panic!("{name}: failed for a reason other than a constraint: {other}")
                 }
             };
+            let undo = if outcome.is_some() || sql.starts_with("DROP TRIGGER") {
+                "ROLLBACK TO wave4_case; RELEASE wave4_case"
+            } else {
+                "RELEASE wave4_case"
+            };
+            conn.execute_batch(undo).expect("end case");
             match (expected, outcome) {
                 (None, None) => None,
                 (Some(reason), Some(message)) if message.contains(reason) => None,

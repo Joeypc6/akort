@@ -15,6 +15,9 @@ CREATE TABLE thread_read_grants (
 );
 CREATE UNIQUE INDEX thread_read_grants_active_idx
   ON thread_read_grants (grantee_kind, grantee_id, target_thread_id) WHERE revoked_at_ms IS NULL;
+CREATE TRIGGER thread_read_grants_insert_active
+BEFORE INSERT ON thread_read_grants WHEN NEW.revoked_at_ms IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a read grant starts active'); END;
 CREATE TRIGGER thread_read_grants_binding_immutable
 BEFORE UPDATE ON thread_read_grants
 WHEN NEW.grant_id IS NOT OLD.grant_id
@@ -38,10 +41,11 @@ CREATE TABLE account_sources (
   refresh_owner TEXT NOT NULL CONSTRAINT account_sources_refresh_owner
     CHECK (refresh_owner IN ('local_harness','cliproxy','none')),
   home_path TEXT CONSTRAINT account_sources_home_path
-    CHECK (home_path IS NULL OR (substr(home_path,1,1) = '/' AND length(CAST(home_path AS BLOB)) <= 4096)),
+    CHECK (home_path IS NULL OR (length(CAST(home_path AS BLOB)) BETWEEN 1 AND 4096
+      AND instr(CAST(home_path AS BLOB), x'00') = 0)),
   base_url TEXT CONSTRAINT account_sources_base_url
     CHECK (base_url IS NULL OR ((base_url GLOB 'https://?*' OR base_url GLOB 'http://?*')
-      AND base_url NOT GLOB '*@*' AND length(CAST(base_url AS BLOB)) <= 2048)),
+      AND base_url NOT GLOB '*[@?#]*' AND length(CAST(base_url AS BLOB)) <= 2048)),
   secret_ref TEXT CONSTRAINT account_sources_secret_ref
     CHECK (secret_ref IS NULL OR (length(CAST(secret_ref AS BLOB)) <= 512
       AND (secret_ref GLOB 'keychain:?*' OR secret_ref GLOB 'vault:?*'))),
@@ -57,6 +61,10 @@ CREATE TABLE account_sources (
 CREATE UNIQUE INDEX account_sources_one_refresh_owner_idx
   ON account_sources (provider, provider_account_id) WHERE enabled = 1;
 CREATE INDEX account_sources_pool_idx ON account_sources (provider, priority) WHERE enabled = 1;
+-- Accounts are disabled, never deleted, so a recreated id can never restart a generation an old approval holds.
+CREATE TRIGGER account_sources_never_deleted
+BEFORE DELETE ON account_sources
+BEGIN SELECT RAISE(ABORT, 'accounts are disabled, never deleted'); END;
 CREATE TRIGGER account_sources_id_immutable
 BEFORE UPDATE OF account_id ON account_sources
 WHEN NEW.account_id IS NOT OLD.account_id
@@ -86,6 +94,9 @@ CREATE TABLE model_approval_policies (
   updated_at_ms INTEGER NOT NULL,
   PRIMARY KEY (role, model)
 );
+CREATE TRIGGER model_approval_policies_never_deleted
+BEFORE DELETE ON model_approval_policies
+BEGIN SELECT RAISE(ABORT, 'policies are relaxed by a revision bump, never deleted'); END;
 CREATE TRIGGER model_approval_policies_change_bumps_revision
 BEFORE UPDATE ON model_approval_policies
 WHEN NEW.role IS NOT OLD.role OR NEW.model IS NOT OLD.model
@@ -119,6 +130,9 @@ CREATE UNIQUE INDEX model_approval_bindings_live_idx
   ON model_approval_bindings (role, route_spec, selected_model, reasoning_effort, account_id,
                               account_generation, policy_revision)
   WHERE state IN ('pending','approved');
+CREATE TRIGGER model_approval_bindings_insert_pending
+BEFORE INSERT ON model_approval_bindings WHEN NEW.state <> 'pending'
+BEGIN SELECT RAISE(ABORT, 'an approval binding starts pending'); END;
 CREATE TRIGGER model_approval_bindings_tuple_immutable
 BEFORE UPDATE ON model_approval_bindings
 WHEN NEW.approval_id IS NOT OLD.approval_id OR NEW.role IS NOT OLD.role
@@ -143,6 +157,9 @@ CREATE TABLE update_activations (
   CONSTRAINT update_activations_committed_at
     CHECK ((activation_committed = 1) = (activation_committed_at_ms IS NOT NULL))
 );
+CREATE TRIGGER update_activations_insert_uncommitted
+BEFORE INSERT ON update_activations WHEN NEW.activation_committed <> 0
+BEGIN SELECT RAISE(ABORT, 'an activation starts uncommitted'); END;
 CREATE TRIGGER update_activations_commit_final
 BEFORE UPDATE ON update_activations
 WHEN OLD.activation_committed = 1 OR NEW.update_id IS NOT OLD.update_id
@@ -156,6 +173,9 @@ CREATE TABLE update_resume_list (
   resumed_at_ms INTEGER,
   PRIMARY KEY (update_id, agent_id)
 );
+CREATE TRIGGER update_resume_list_insert_unresumed
+BEFORE INSERT ON update_resume_list WHEN NEW.resumed_at_ms IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a resume entry starts unresumed'); END;
 CREATE TRIGGER update_resume_list_resume_once
 BEFORE UPDATE ON update_resume_list
 WHEN OLD.resumed_at_ms IS NOT NULL OR NEW.update_id IS NOT OLD.update_id
@@ -182,11 +202,14 @@ CREATE TABLE rotation_attempts (
   CONSTRAINT rotation_attempts_finished_at CHECK ((outcome = 'pending') = (finished_at_ms IS NULL))
 );
 CREATE INDEX rotation_attempts_agent_idx ON rotation_attempts (agent_id, started_at_ms);
+CREATE TRIGGER rotation_attempts_insert_pending
+BEFORE INSERT ON rotation_attempts WHEN NEW.outcome <> 'pending'
+BEGIN SELECT RAISE(ABORT, 'a rotation attempt starts pending'); END;
 CREATE TRIGGER rotation_attempts_finish_final
 BEFORE UPDATE ON rotation_attempts
 WHEN OLD.outcome <> 'pending' OR NEW.attempt_id IS NOT OLD.attempt_id OR NEW.agent_id IS NOT OLD.agent_id
   OR NEW.provider IS NOT OLD.provider OR NEW.from_account_id IS NOT OLD.from_account_id
-  OR NEW.to_account_id IS NOT OLD.to_account_id OR NEW.reason IS NOT OLD.reason
+  OR (OLD.to_account_id IS NOT NULL AND NEW.to_account_id IS NOT OLD.to_account_id) OR NEW.reason IS NOT OLD.reason
   OR NEW.started_at_ms IS NOT OLD.started_at_ms
 BEGIN SELECT RAISE(ABORT, 'a rotation attempt is immutable once finished'); END;
 
@@ -202,6 +225,9 @@ CREATE TABLE import_sessions (
   created_at_ms INTEGER NOT NULL,
   updated_at_ms INTEGER NOT NULL
 );
+CREATE TRIGGER import_sessions_insert_previewed
+BEFORE INSERT ON import_sessions WHEN NEW.state <> 'previewed'
+BEGIN SELECT RAISE(ABORT, 'an import starts previewed'); END;
 CREATE TRIGGER import_sessions_identity_immutable
 BEFORE UPDATE ON import_sessions
 WHEN NEW.import_id IS NOT OLD.import_id OR NEW.actor IS NOT OLD.actor
@@ -224,7 +250,8 @@ CREATE TABLE design_approvals (
   artifact_kind TEXT CONSTRAINT design_approvals_artifact_kind
     CHECK (artifact_kind IS NULL OR artifact_kind IN ('akort_design','external_fig')),
   artifact_ref TEXT,
-  content_digest TEXT,
+  content_digest TEXT CONSTRAINT design_approvals_digest_len
+    CHECK (content_digest IS NULL OR length(CAST(content_digest AS BLOB)) BETWEEN 1 AND 128),
   gate_state TEXT NOT NULL CONSTRAINT design_approvals_gate_state
     CHECK (gate_state IN ('pending','approved','revise','waived')),
   approver TEXT,
@@ -241,6 +268,10 @@ CREATE TABLE design_approvals (
   CONSTRAINT design_approvals_decided_at CHECK ((gate_state = 'pending') = (decided_at_ms IS NULL)),
   CONSTRAINT design_approvals_waiver CHECK ((gate_state = 'waived') = (waiver_reason IS NOT NULL))
 );
+-- A revision starts pending on its artifact, or as an Owner skip waiver that has none.
+CREATE TRIGGER design_approvals_insert_initial
+BEFORE INSERT ON design_approvals WHEN NEW.gate_state NOT IN ('pending','waived')
+BEGIN SELECT RAISE(ABORT, 'a design revision starts pending or waived'); END;
 CREATE TRIGGER design_approvals_artifact_immutable
 BEFORE UPDATE ON design_approvals
 WHEN NEW.plan_id IS NOT OLD.plan_id OR NEW.node_id IS NOT OLD.node_id OR NEW.revision IS NOT OLD.revision
@@ -272,6 +303,10 @@ CREATE TABLE browser_tab_policies (
 CREATE UNIQUE INDEX browser_tab_policies_active_idx
   ON browser_tab_policies (actor, mission_id, profile_id, tab_id, frame_id, document_id, origin)
   WHERE revoked_at_ms IS NULL;
+CREATE TRIGGER browser_tab_policies_insert_initial
+BEFORE INSERT ON browser_tab_policies
+WHEN NEW.revoked_at_ms IS NOT NULL OR NEW.external_origin_approval NOT IN ('not_required','pending')
+BEGIN SELECT RAISE(ABORT, 'a browser binding starts live and undecided'); END;
 CREATE TRIGGER browser_tab_policies_binding_immutable
 BEFORE UPDATE ON browser_tab_policies
 WHEN NEW.binding_id IS NOT OLD.binding_id OR NEW.actor IS NOT OLD.actor
@@ -301,12 +336,13 @@ CREATE TABLE lane_completion_witnesses (
   red_at_sha TEXT NOT NULL CONSTRAINT lane_completion_witnesses_red_sha
     CHECK (length(red_at_sha) IN (40,64) AND red_at_sha NOT GLOB '*[^0-9a-f]*'),
   red_exit_code INTEGER NOT NULL CONSTRAINT lane_completion_witnesses_red_exit CHECK (red_exit_code <> 0),
-  red_output_digest TEXT NOT NULL CHECK (length(red_output_digest) > 0),
+  red_output_digest TEXT NOT NULL CONSTRAINT lane_completion_witnesses_red_digest
+    CHECK (length(CAST(red_output_digest AS BLOB)) BETWEEN 1 AND 128),
   red_excerpt TEXT NOT NULL CONSTRAINT lane_completion_witnesses_red_excerpt
     CHECK (length(CAST(red_excerpt AS BLOB)) <= 4096),
   green_at_sha TEXT NOT NULL CHECK (length(green_at_sha) IN (40,64) AND green_at_sha NOT GLOB '*[^0-9a-f]*'),
   green_exit_code INTEGER NOT NULL CONSTRAINT lane_completion_witnesses_green_exit CHECK (green_exit_code = 0),
-  green_output_digest TEXT NOT NULL CHECK (length(green_output_digest) > 0),
+  green_output_digest TEXT NOT NULL CHECK (length(CAST(green_output_digest AS BLOB)) BETWEEN 1 AND 128),
   green_excerpt TEXT NOT NULL CONSTRAINT lane_completion_witnesses_green_excerpt
     CHECK (length(CAST(green_excerpt AS BLOB)) <= 4096),
   head_sha TEXT NOT NULL CHECK (length(head_sha) IN (40,64) AND head_sha NOT GLOB '*[^0-9a-f]*'),
