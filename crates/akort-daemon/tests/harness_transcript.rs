@@ -1212,8 +1212,8 @@ async fn tick_wall_clock_a64_distinct_threads_50k_rows() {
     );
     assert_eq!(tick.writes.segments, ATTEMPTS * TICK_BYTES / SEGMENT_BYTES);
     assert!(
-        tick.in_tx.as_millis() <= 160,
-        "regression guard (median 104 ms measured + 50%): ledger work and savepoint flushes took {:?} at R=50k",
+        tick.in_tx.as_millis() <= 60,
+        "regression guard (median 40 ms measured + 50%): ledger work and savepoint flushes took {:?} at R=50k",
         tick.in_tx
     );
     assert!(
