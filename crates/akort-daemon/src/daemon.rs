@@ -336,61 +336,20 @@ impl LedgerRedact for v1::ConfigValue {
 }
 
 /// The one scrubber for secret-bearing wire strings; every `redact` impl for them routes here.
+/// It drops the whole value: partial URL parsing kept leaking credentials through parser quirks.
 pub(crate) mod ledger_scrub {
     pub const REDACTED: &str = "<redacted>";
 
-    /// Keeps `scheme://host[:port]` for audit and replaces userinfo, path, query and fragment.
-    pub fn url(value: &mut String) {
-        let scrubbed = match value.split_once("://") {
-            Some((scheme, rest)) if is_scheme(scheme) => {
-                // WHATWG parsers treat `\` as a path separator in special schemes.
-                let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
-                let host = authority.rsplit('@').next().unwrap_or_default();
-                let plain_host = !host.is_empty()
-                    && host.chars().all(|c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')
-                    });
-                if !plain_host {
-                    format!("{scheme}://{REDACTED}")
-                } else if host.len() == rest.len() {
-                    return;
-                } else {
-                    format!("{scheme}://{host}/{REDACTED}")
-                }
-            }
-            _ => opaque_ref(value),
-        };
-        *value = scrubbed;
-    }
-
-    /// A non-URL reference keeps only its `scheme:` label.
-    fn opaque_ref(value: &str) -> String {
-        match value.split_once(':') {
-            Some((scheme, _)) if is_scheme(scheme) => format!("{scheme}:{REDACTED}"),
-            _ => REDACTED.to_owned(),
-        }
-    }
-
-    pub fn secret_ref(value: &mut String) {
-        *value = opaque_ref(value);
-    }
-
-    fn is_scheme(scheme: &str) -> bool {
-        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    pub fn field(value: &mut String) {
+        REDACTED.clone_into(value);
     }
 }
 
 impl LedgerRedact for Option<v1::AccountSource> {
     fn redact(&mut self) {
         if let Some(source) = self.as_mut() {
-            source
-                .secret_ref
-                .iter_mut()
-                .for_each(ledger_scrub::secret_ref);
-            source.base_url.iter_mut().for_each(ledger_scrub::url);
+            source.secret_ref.iter_mut().for_each(ledger_scrub::field);
+            source.base_url.iter_mut().for_each(ledger_scrub::field);
         }
     }
 }
@@ -398,7 +357,7 @@ impl LedgerRedact for Option<v1::AccountSource> {
 impl LedgerRedact for Option<v1::attach_design_request::Source> {
     fn redact(&mut self) {
         if let Some(v1::attach_design_request::Source::ExternalRef(external)) = self {
-            ledger_scrub::url(external);
+            ledger_scrub::field(external);
         }
     }
 }
@@ -1671,45 +1630,21 @@ mod tests {
     use crate::clock::ManualClock;
 
     #[test]
-    fn ledger_scrub_keeps_only_the_auditable_origin() {
-        let scrubbed = |input: &str, scrub: fn(&mut String)| {
-            let mut value = input.to_owned();
-            scrub(&mut value);
-            value
-        };
-        for (input, expected) in [
-            (
-                "https://llm.example.test:8443",
-                "https://llm.example.test:8443",
-            ),
-            (
-                "https://llm.example.test/sk-key/v1",
-                "https://llm.example.test/<redacted>",
-            ),
-            (
-                "https://u:sk-key@llm.example.test",
-                "https://llm.example.test/<redacted>",
-            ),
-            ("http://h/v1?key=sk#frag", "http://h/<redacted>"),
-            (
-                "https://llm.example.test\\sk-key",
-                "https://llm.example.test/<redacted>",
-            ),
-            ("https://h\\..\\sk-key@x", "https://h/<redacted>"),
-            ("https://h%2Fsk-key", "https://<redacted>"),
-            ("figma:file-token", "figma:<redacted>"),
-            ("sk-ant-raw-key", "<redacted>"),
+    fn ledger_scrub_persists_no_part_of_a_secret_bearing_field() {
+        for input in [
+            "https://llm.example.test:8443",
+            "https://u:sk-key@llm.example.test",
+            "https://alice:sk-test-secret",
+            "https://llm.example.test\\sk-key",
+            "https://h%2Fsk-key",
+            "sk-test-secret:metadata",
+            "vault:llm/key",
+            "pasted-key",
         ] {
-            assert_eq!(scrubbed(input, ledger_scrub::url), expected, "{input}");
+            let mut value = input.to_owned();
+            ledger_scrub::field(&mut value);
+            assert_eq!(value, ledger_scrub::REDACTED, "{input}");
         }
-        assert_eq!(
-            scrubbed("vault:llm/key", ledger_scrub::secret_ref),
-            "vault:<redacted>"
-        );
-        assert_eq!(
-            scrubbed("pasted-key", ledger_scrub::secret_ref),
-            "<redacted>"
-        );
     }
     use crate::fixture::{at, ids};
 
