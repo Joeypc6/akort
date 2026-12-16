@@ -360,3 +360,67 @@ BEGIN SELECT RAISE(ABORT, 'test_ids is a JSON array of strings'); END;
 CREATE TRIGGER lane_completion_witnesses_immutable
 BEFORE UPDATE ON lane_completion_witnesses
 BEGIN SELECT RAISE(ABORT, 'a lane completion witness is immutable'); END;
+
+-- REPLACE deletes a conflicting row without firing delete triggers (recursive_triggers is off), so no key may be reused.
+CREATE TRIGGER thread_read_grants_never_replaced
+BEFORE INSERT ON thread_read_grants
+WHEN EXISTS (SELECT 1 FROM thread_read_grants WHERE grant_id = NEW.grant_id
+             OR (revoked_at_ms IS NULL AND grantee_kind = NEW.grantee_kind
+                 AND grantee_id = NEW.grantee_id AND target_thread_id = NEW.target_thread_id))
+BEGIN SELECT RAISE(ABORT, 'thread_read_grants rows are never replaced'); END;
+CREATE TRIGGER account_sources_never_replaced
+BEFORE INSERT ON account_sources
+WHEN EXISTS (SELECT 1 FROM account_sources WHERE account_id = NEW.account_id
+             OR (NEW.enabled = 1 AND enabled = 1 AND provider = NEW.provider
+                 AND provider_account_id = NEW.provider_account_id))
+BEGIN SELECT RAISE(ABORT, 'account_sources rows are never replaced'); END;
+CREATE TRIGGER account_sources_enable_never_replaces
+BEFORE UPDATE OF enabled, provider, provider_account_id ON account_sources
+WHEN NEW.enabled = 1 AND EXISTS (SELECT 1 FROM account_sources WHERE account_id <> OLD.account_id
+  AND enabled = 1 AND provider = NEW.provider AND provider_account_id = NEW.provider_account_id)
+BEGIN SELECT RAISE(ABORT, 'account_sources rows are never replaced'); END;
+CREATE TRIGGER model_approval_policies_never_replaced
+BEFORE INSERT ON model_approval_policies
+WHEN EXISTS (SELECT 1 FROM model_approval_policies WHERE role = NEW.role AND model = NEW.model)
+BEGIN SELECT RAISE(ABORT, 'model_approval_policies rows are never replaced'); END;
+CREATE TRIGGER model_approval_bindings_never_replaced
+BEFORE INSERT ON model_approval_bindings
+WHEN EXISTS (SELECT 1 FROM model_approval_bindings WHERE approval_id = NEW.approval_id
+             OR (state IN ('pending','approved') AND role = NEW.role AND route_spec = NEW.route_spec
+                 AND selected_model = NEW.selected_model AND reasoning_effort = NEW.reasoning_effort
+                 AND account_id = NEW.account_id AND account_generation = NEW.account_generation
+                 AND policy_revision = NEW.policy_revision))
+BEGIN SELECT RAISE(ABORT, 'model_approval_bindings rows are never replaced'); END;
+CREATE TRIGGER update_activations_never_replaced
+BEFORE INSERT ON update_activations
+WHEN EXISTS (SELECT 1 FROM update_activations WHERE update_id = NEW.update_id)
+BEGIN SELECT RAISE(ABORT, 'update_activations rows are never replaced'); END;
+CREATE TRIGGER update_resume_list_never_replaced
+BEFORE INSERT ON update_resume_list
+WHEN EXISTS (SELECT 1 FROM update_resume_list WHERE update_id = NEW.update_id AND agent_id = NEW.agent_id)
+BEGIN SELECT RAISE(ABORT, 'update_resume_list rows are never replaced'); END;
+CREATE TRIGGER rotation_attempts_never_replaced
+BEFORE INSERT ON rotation_attempts
+WHEN EXISTS (SELECT 1 FROM rotation_attempts WHERE attempt_id = NEW.attempt_id)
+BEGIN SELECT RAISE(ABORT, 'rotation_attempts rows are never replaced'); END;
+CREATE TRIGGER import_sessions_never_replaced
+BEFORE INSERT ON import_sessions
+WHEN EXISTS (SELECT 1 FROM import_sessions WHERE import_id = NEW.import_id)
+BEGIN SELECT RAISE(ABORT, 'import_sessions rows are never replaced'); END;
+CREATE TRIGGER design_approvals_never_replaced
+BEFORE INSERT ON design_approvals
+WHEN EXISTS (SELECT 1 FROM design_approvals
+             WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND revision = NEW.revision)
+BEGIN SELECT RAISE(ABORT, 'design_approvals rows are never replaced'); END;
+CREATE TRIGGER browser_tab_policies_never_replaced
+BEFORE INSERT ON browser_tab_policies
+WHEN EXISTS (SELECT 1 FROM browser_tab_policies WHERE binding_id = NEW.binding_id
+             OR (revoked_at_ms IS NULL AND actor = NEW.actor AND mission_id = NEW.mission_id
+                 AND profile_id = NEW.profile_id AND tab_id = NEW.tab_id AND frame_id = NEW.frame_id
+                 AND document_id = NEW.document_id AND origin = NEW.origin))
+BEGIN SELECT RAISE(ABORT, 'browser_tab_policies rows are never replaced'); END;
+CREATE TRIGGER lane_completion_witnesses_never_replaced
+BEFORE INSERT ON lane_completion_witnesses
+WHEN EXISTS (SELECT 1 FROM lane_completion_witnesses
+             WHERE plan_id = NEW.plan_id AND node_id = NEW.node_id AND attempt = NEW.attempt)
+BEGIN SELECT RAISE(ABORT, 'lane_completion_witnesses rows are never replaced'); END;

@@ -4909,7 +4909,7 @@ fn wave4_cases() -> Vec<Case> {
         ),
         refused(
             "a second active grant for one pair",
-            "UNIQUE constraint failed: thread_read_grants.grantee_kind",
+            "thread_read_grants rows are never replaced",
             &grant_row("'g2'", "principal", "t"),
         ),
         refused(
@@ -4952,7 +4952,7 @@ fn wave4_cases() -> Vec<Case> {
         ),
         refused(
             "a second enabled refresh owner for one provider account",
-            "UNIQUE constraint failed: account_sources.provider, account_sources.provider_account_id",
+            "account_sources rows are never replaced",
             &a(
                 "a2",
                 "cliproxy",
@@ -4975,7 +4975,7 @@ fn wave4_cases() -> Vec<Case> {
         ),
         refused(
             "enabling the second owner",
-            "UNIQUE constraint failed: account_sources.provider, account_sources.provider_account_id",
+            "account_sources rows are never replaced",
             "UPDATE account_sources SET enabled = 1 WHERE account_id = 'a2'",
         ),
         refused(
@@ -5130,7 +5130,7 @@ fn wave4_cases() -> Vec<Case> {
         ok("a pending binding", &binding_row("ap1", "pending")),
         refused(
             "a second live binding for the exact tuple",
-            "UNIQUE constraint failed: model_approval_bindings.role",
+            "model_approval_bindings rows are never replaced",
             &binding_row("ap2", "pending"),
         ),
         refused(
@@ -5138,13 +5138,13 @@ fn wave4_cases() -> Vec<Case> {
             "model_approval_bindings_state",
             &format!(
                 "DROP TRIGGER model_approval_bindings_insert_pending; {}",
-                binding_row("ap3", "expired")
+                binding_row("ap3", "expired").replace("'high'", "'low'")
             ),
         ),
         refused(
             "a binding inserted approved",
             "an approval binding starts pending",
-            &binding_row("ap3", "approved"),
+            &binding_row("ap3", "approved").replace("'high'", "'low'"),
         ),
         refused(
             "using a pending binding",
@@ -5394,7 +5394,7 @@ fn wave4_cases() -> Vec<Case> {
         ),
         refused(
             "a duplicate active binding",
-            "UNIQUE constraint failed: browser_tab_policies.actor",
+            "browser_tab_policies rows are never replaced",
             &tab_row("b2", "7", "akort_tab_group", "pending"),
         ),
         refused(
