@@ -6,14 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use akort_client::{
-    AkortStore, BackendMode, Collection, ConnectedClient, ConnectionState, DeviceScope, GrpcAuth,
-    InterestSpec, ShadowControls, connect as connect_client, connect_with_auth, v1,
+    AkortClient, AkortStore, BackendMode, Collection, ConnectedClient, ConnectionState,
+    DeviceScope, GrpcAuth, InterestSpec, RemoteRoute, ShadowControls, connect as connect_client,
+    connect_with_auth, v1,
 };
 use parking_lot::Mutex;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::hosts::MobileRouteHop;
 use crate::outbox::MobileDeviceStorage;
 use crate::records::{
     DEFAULT_MAX_ROWS, MobileBackendMode, MobileError, MobileRecoveryBatch,
@@ -46,12 +48,15 @@ struct ObserverEntry {
 pub struct MobileSession {
     pub(crate) runtime: Runtime,
     pub(crate) store: AkortStore,
+    client: Arc<dyn AkortClient>,
     pub(crate) scope: DeviceScope,
     pub(crate) storage: Arc<MobileDeviceStorage>,
     shadow: Option<ShadowControls>,
+    host_pins: Option<v1::HostPins>,
     max_rows: usize,
     offline: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    transport_down: AtomicBool,
     pub(crate) local: Arc<Mutex<LocalProjection>>,
     local_tx: watch::Sender<u64>,
     observers: Arc<Mutex<BTreeMap<u64, Arc<ObserverEntry>>>>,
@@ -70,31 +75,14 @@ impl MobileSession {
         device_id: String,
         storage_dir: Option<String>,
     ) -> Result<Arc<Self>, MobileError> {
-        let storage = match storage_dir {
-            Some(dir) if !dir.trim().is_empty() => {
-                Arc::new(MobileDeviceStorage::file_backed(PathBuf::from(dir))?)
-            }
-            _ => Arc::new(MobileDeviceStorage::in_memory()),
-        };
-        let scope = DeviceScope {
+        Self::connect_backend(
+            BackendMode::from(mode),
+            None,
             environment_id,
             principal_id,
             device_id,
-        };
-        let runtime = build_runtime()?;
-        let backend_mode: BackendMode = mode.into();
-        let connected = match &backend_mode {
-            BackendMode::Shadow => runtime
-                .block_on(connect_with_auth(
-                    backend_mode,
-                    Some(GrpcAuth::new(&scope.principal_id, &scope.device_id, "")),
-                ))
-                .map_err(MobileError::from)?,
-            _ => runtime
-                .block_on(connect_client(backend_mode))
-                .map_err(MobileError::from)?,
-        };
-        Self::init_with_runtime(runtime, connected, scope, storage, DEFAULT_MAX_ROWS)
+            storage_dir,
+        )
     }
 
     pub fn snapshot(&self) -> MobileSnapshot {
@@ -123,6 +111,22 @@ impl MobileSession {
         if !IN_OBSERVER_CALLBACK.with(Cell::get) {
             let _drain = self.emit_gate.lock();
         }
+    }
+
+    /// Hands the connected client the operator's route order for a host (see `MobileHosts` modes).
+    pub fn set_remote_route(
+        &self,
+        env_id: String,
+        hops: Vec<MobileRouteHop>,
+    ) -> Result<(), MobileError> {
+        self.ensure_open()?;
+        let route = RemoteRoute {
+            env_id,
+            hops: hops.into_iter().map(Into::into).collect(),
+        };
+        self.runtime
+            .block_on(self.client.set_remote_route(route))
+            .map_err(MobileError::from)
     }
 
     pub fn set_offline(&self, offline: bool) {
@@ -198,6 +202,7 @@ impl MobileSession {
             handle.abort();
         }
         self.store.close();
+        self.shutdown_transport();
         // Wait for any in-flight callback on another thread without deadlocking on re-entrant close().
         if !IN_OBSERVER_CALLBACK.with(Cell::get) {
             let _drain = self.emit_gate.lock();
@@ -223,6 +228,67 @@ impl Drop for MobileSession {
 }
 
 impl MobileSession {
+    /// Connects any backend; `credential` is the bearer pairing issued for direct TLS hosts.
+    pub(crate) fn connect_backend(
+        backend_mode: BackendMode,
+        credential: Option<String>,
+        environment_id: String,
+        principal_id: String,
+        device_id: String,
+        storage_dir: Option<String>,
+    ) -> Result<Arc<Self>, MobileError> {
+        let storage = match storage_dir {
+            Some(dir) if !dir.trim().is_empty() => {
+                Arc::new(MobileDeviceStorage::file_backed(PathBuf::from(dir))?)
+            }
+            _ => Arc::new(MobileDeviceStorage::in_memory()),
+        };
+        Self::connect_backend_with(
+            backend_mode,
+            credential,
+            environment_id,
+            principal_id,
+            device_id,
+            storage,
+        )
+    }
+
+    /// [`Self::connect_backend`] on storage the caller shares with its other sessions.
+    pub(crate) fn connect_backend_with(
+        backend_mode: BackendMode,
+        credential: Option<String>,
+        environment_id: String,
+        principal_id: String,
+        device_id: String,
+        storage: Arc<MobileDeviceStorage>,
+    ) -> Result<Arc<Self>, MobileError> {
+        let scope = DeviceScope {
+            environment_id,
+            principal_id,
+            device_id,
+        };
+        let runtime = build_runtime()?;
+        let connected = match &backend_mode {
+            BackendMode::Shadow | BackendMode::GrpcTls { .. } | BackendMode::Coord { .. } => {
+                let credential = credential.unwrap_or_default();
+                runtime
+                    .block_on(connect_with_auth(
+                        backend_mode,
+                        Some(GrpcAuth::new(
+                            &scope.principal_id,
+                            &scope.device_id,
+                            credential,
+                        )),
+                    ))
+                    .map_err(MobileError::from)?
+            }
+            _ => runtime
+                .block_on(connect_client(backend_mode))
+                .map_err(MobileError::from)?,
+        };
+        Self::init_with_runtime(runtime, connected, scope, storage, DEFAULT_MAX_ROWS)
+    }
+
     pub fn from_connected(
         connected: ConnectedClient,
         scope: DeviceScope,
@@ -240,6 +306,7 @@ impl MobileSession {
         storage: Arc<MobileDeviceStorage>,
         max_rows: usize,
     ) -> Result<Arc<Self>, MobileError> {
+        let client = connected.client.clone();
         let store = AkortStore::with_storage(connected.client, scope.clone(), storage.clone());
         let (local_tx, mut local_rx) = watch::channel(0u64);
         let offline = Arc::new(AtomicBool::new(false));
@@ -306,12 +373,15 @@ impl MobileSession {
         Ok(Arc::new(Self {
             runtime,
             store,
+            client,
             scope,
             storage,
             shadow: connected.shadow,
+            host_pins: connected.host_pins,
             max_rows: max_rows.max(1),
             offline,
             closed,
+            transport_down: AtomicBool::new(false),
             local,
             local_tx,
             observers,
@@ -319,6 +389,19 @@ impl MobileSession {
             emit_gate,
             forwarder: Mutex::new(Some(handle)),
         }))
+    }
+
+    /// Signals the transport to drop its connection, once. It never waits on observers, so a caller closing
+    /// several sessions can take every transport down before blocking on any one session's callbacks.
+    pub(crate) fn shutdown_transport(&self) {
+        if !self.transport_down.swap(true, Ordering::SeqCst) {
+            self.client.shutdown();
+        }
+    }
+
+    /// The verified pins from the connect-time refresh of a pinned TLS host, for the host store to persist.
+    pub(crate) fn host_pins(&self) -> Option<v1::HostPins> {
+        self.host_pins.clone()
     }
 
     pub fn shadow_controls(&self) -> Option<ShadowControls> {
@@ -512,7 +595,7 @@ fn deliver_one(
     });
 }
 
-fn build_runtime() -> Result<Runtime, MobileError> {
+pub(crate) fn build_runtime() -> Result<Runtime, MobileError> {
     Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

@@ -24,7 +24,7 @@ use crate::harness::session_store::{
 };
 use crate::scheduler;
 use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
-use crate::storage::{Accepted, Decision, Tx};
+use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
 pub mod control;
 pub mod rotation;
@@ -34,13 +34,24 @@ pub mod waves;
 pub const OUTBOX_KIND_STEER: &str = "steer_agent";
 pub const OUTBOX_KIND_RESTART_AGENT: &str = "restart_agent";
 pub const OUTBOX_KIND_SEND: &str = "send_agent";
+/// Stop's cancel of the attempt it found open; claimed ahead of the resume fence.
+pub const OUTBOX_KIND_CANCEL_TURN: &str = "cancel_turn";
+
+/// Every kind the agent outbox worker claims, in the order of the `IN (?1..?4)` lists below.
+const AGENT_OUTBOX_KINDS: [&str; 4] = [
+    OUTBOX_KIND_STEER,
+    OUTBOX_KIND_RESTART_AGENT,
+    OUTBOX_KIND_SEND,
+    OUTBOX_KIND_CANCEL_TURN,
+];
 
 /// Whether an outbox kind is runtime work the gated agent outbox worker dispatches.
 pub fn is_agent_outbox_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        OUTBOX_KIND_STEER | OUTBOX_KIND_RESTART_AGENT | OUTBOX_KIND_SEND
-    )
+    AGENT_OUTBOX_KINDS.contains(&kind)
+}
+
+pub fn cancel_intent_key(attempt_intent_key: &str) -> String {
+    format!("cancel:{attempt_intent_key}")
 }
 
 fn format_agent_intent_key(
@@ -129,6 +140,16 @@ pub enum AgentOutboxPayload {
     },
 }
 
+/// A Stop's cancel row; kept out of `AgentOutboxPayload` so its consumers need no new arm.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CancelOutboxPayload {
+    CancelTurn {
+        agent_id: String,
+        attempt: ActiveAttempt,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentDispatchAction {
     Steer {
@@ -142,6 +163,10 @@ pub enum AgentDispatchAction {
     /// Starts the new turn `turn_id`; the agent is marked Running only once the runtime acknowledges.
     Send {
         payload_text: String,
+    },
+    /// Cancels `attempt` as recorded when Stop committed; resolved from that record, never the pin.
+    CancelTurn {
+        attempt: ActiveAttempt,
     },
 }
 
@@ -228,6 +253,8 @@ pub enum RestartPhase {
     Retired,
     Seeding(SeedDelivery),
     Seeded(SeedAck),
+    /// The durable terminal decision (permanent rejection or the seed cap): reopen settles it, never re-dispatches.
+    Failed(String),
 }
 
 /// Where a restart intent got to, persisted so a reopen resumes it instead of repeating it.
@@ -248,6 +275,12 @@ pub struct RestartEnvelopes {
     pub origin: Option<TurnFence>,
     #[serde(default)]
     pub progress: Option<RestartProgress>,
+    /// T10 retry index stamped by the re-enqueue; 0 on the first enqueue.
+    #[serde(default)]
+    pub retry: u32,
+    /// A Compact restart's seed source and identity, fixed at enqueue; `None` on rotation and legacy rows.
+    #[serde(default)]
+    pub seed: Option<crate::handoff::RestartSeed>,
 }
 
 /// Result of querying a runtime by stable `intent_key` before retrying an interrupted claim.
@@ -275,6 +308,21 @@ pub trait AgentRunner: Send + Sync {
             Ok(ReconcileOutcome::Uncertain(
                 "reconciliation unsupported".into(),
             ))
+        })
+    }
+
+    /// An attempt of `agent_id` could not durably settle or hold; its claims must stay pending.
+    fn quarantined(&self, _agent_id: &str) -> bool {
+        false
+    }
+
+    /// Runs the hibernator's recovery transition for the agent's sessions in `recovery_hold`; it releases only what
+    /// it proves, so the agent stays held when exit, effects or a retire marker cannot be proven.
+    fn recover_held<'a>(&'a self, _agent_id: &'a str) -> Io<'a, HeldRecovery> {
+        Box::pin(async {
+            HeldRecovery::StillHeld {
+                reason: "recovery unsupported".into(),
+            }
         })
     }
 }
@@ -342,6 +390,8 @@ pub struct AgentOutboxReport {
     pub settled: usize,
     pub retryable: usize,
     pub failed: usize,
+    /// Restarts proven not executed that finished with their one T10 retry enqueued, not failed.
+    pub retried: usize,
     pub uncertain: usize,
 }
 
@@ -352,6 +402,7 @@ struct ClaimedAgentIntent {
     target: Option<v1::Target>,
     result_ref: Option<v1::Ref>,
     revision: u64,
+    draft: Option<v1::Ref>,
 }
 
 pub(crate) fn meta(
@@ -560,6 +611,7 @@ pub(crate) fn create_mission(tx: &mut Tx, request: &v1::CreateMissionRequest) ->
                 author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
                 author_label: Some("Owner".to_owned()),
             })),
+            attachments: Vec::new(),
         });
     }
     if let Some(route) = &request.initial_route {
@@ -971,13 +1023,16 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
             (text, Some(msg_ref), None)
         }
     };
-    let turn_generation = {
-        let meta = tx.internal().agents.entry(agent_id.clone()).or_default();
-        if method == v1::SteerMethod::SafeRestart {
-            meta.turn_generation += 1;
-            meta.turn_settled = false;
-        }
-        meta.turn_generation
+    // SafeRestart bumps the generation only once the runner proved the old attempt settled.
+    let turn_generation = tx
+        .internal()
+        .agents
+        .entry(agent_id.clone())
+        .or_default()
+        .turn_generation;
+    let draft = match &promoted_item_id {
+        None => source_ref.clone(),
+        Some(_) => None,
     };
     let (text, continuation_ref) = if full_text.len() > MAX_INLINE_EXCERPT {
         (
@@ -1010,6 +1065,7 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
             author_role: Some(v1::TranscriptSpeakerRole::TranscriptSpeakerOwner as i32),
             author_label: Some("Owner".to_owned()),
         })),
+        attachments: Vec::new(),
     };
     let result = item.r#ref.clone();
     let command_id = tx
@@ -1047,7 +1103,10 @@ pub(crate) fn steer(tx: &mut Tx, request: &v1::SteerRequest) -> Decision {
         result_ref_bytes,
         revision: turn_generation,
     };
-    let payload_bytes = encode_intent(tx, &agent_id, &payload)?;
+    let mut payload_bytes = encode_intent(tx, &agent_id, &payload)?;
+    if let Some(draft) = &draft {
+        payload_bytes = with_envelope(&payload_bytes, ENVELOPE_DRAFT, &draft.encode_to_vec())?;
+    }
     // Persist the promoted payload in the durable outbox and claim the queue item until runtime ack.
     tx.enqueue(
         intent_key,
@@ -1192,13 +1251,28 @@ fn stop_one(tx: &mut Tx, agent_id: &str) -> Result<bool, crate::error::Rejection
         return Ok(false);
     };
     crate::mcp::auth::revoke_agent_tokens_in_tx(tx, agent_id)?;
+    drop_owner_recovery(tx, agent_id);
     let live = !matches!(
         agent_state(&agent),
         Some(AgentState::Done | AgentState::Failed | AgentState::Stopped)
     );
     // Marked before its Sends close, so neither their retirement nor the terminal hook sees a deliverable agent.
-    if live && let Some(meta) = tx.internal().agents.get_mut(agent_id) {
-        meta.explicit_stop = true;
+    let open_attempt = match live {
+        true => tx.internal().agents.get_mut(agent_id).and_then(|meta| {
+            meta.explicit_stop = true;
+            meta.active_attempt.clone()
+        }),
+        false => None,
+    };
+    if let Some(attempt) = open_attempt {
+        let payload = CancelOutboxPayload::CancelTurn {
+            agent_id: agent_id.to_owned(),
+            attempt,
+        };
+        let CancelOutboxPayload::CancelTurn { attempt, .. } = &payload;
+        let key = cancel_intent_key(&attempt.intent_key);
+        let bytes = serde_json::to_vec(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
+        tx.enqueue(key, OUTBOX_KIND_CANCEL_TURN, ("agents", agent_id), bytes);
     }
     close_unsettled_sends(tx, agent_id, "stop")?;
     if !live {
@@ -1315,8 +1389,22 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
         .get::<v1::Agent>(&agent_id)
         .cloned()
         .ok_or_else(not_found)?;
-    if agent_state(&agent) != Some(AgentState::Stopped) {
+    let state = agent_state(&agent);
+    let stopped = state == Some(AgentState::Stopped);
+    let owner = !caller_is_agent(tx);
+    let hold = tx
+        .internal_ref()
+        .agents
+        .get(&agent_id)
+        .and_then(|meta| meta.hold.clone());
+    let live = matches!(state, Some(AgentState::Running | AgentState::Waiting));
+    let held = hold.is_some() || agent_session_held(tx, &agent_id)?;
+    if !stopped && !(live && held) && !has_held_sends(tx, &agent_id)? {
         return Err(issue(IssueCode::GateBlocked));
+    }
+    // Releasing a hold and asking for a session's recovery are the Owner's alone; a delegated agent may only resume.
+    if !stopped && !owner {
+        return Err(issue(IssueCode::PermissionDenied));
     }
     let mission_id = mission_of_agent(tx.state(), &agent_id).unwrap_or_default();
     if tx
@@ -1325,15 +1413,263 @@ pub(crate) fn resume_agent(tx: &mut Tx, request: &v1::ResumeAgentRequest) -> Dec
     {
         return Err(issue(IssueCode::GateBlocked));
     }
-    let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
-    scheduler::continue_turn(tx, &agent_id);
-    if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
-        meta.explicit_stop = false;
-        meta.recovery_paused = false;
+    let mut rev = revision(&agent.r#ref);
+    if stopped {
+        let before = turn_fence(tx, &agent_id);
+        rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
+        scheduler::continue_turn(tx, &agent_id);
+        // The Owner's escape never hangs on route capacity: an unadmitted re-pin leaves the agent unpinned, and dispatch waits.
+        let refused = repin_after_stop(tx, &agent_id).err();
+        if let Some(rejection) = &refused {
+            tracing::warn!(%agent_id, ?rejection, "resumed without a route pin; dispatch waits for one");
+        }
+        if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
+            meta.awaiting_repin = refused.is_some();
+            meta.explicit_stop = false;
+            meta.recovery_paused = false;
+            // Stop ended the old turn; nothing runs in the continued one until a Send or wake starts the next.
+            meta.turn_settled = true;
+        }
+        continue_pending_sends(tx, &agent_id, before)?;
+        waves::on_parent_resumed(tx, &agent_id)?;
+        waves::on_turn_settled(tx, &agent_id)?;
     }
-    waves::on_parent_resumed(tx, &agent_id)?;
+    if owner {
+        close_held_sends(tx, &agent_id)?;
+        if let Some(hold) = hold {
+            release_hold(tx, &agent_id, hold)?;
+        }
+        request_session_recovery(tx, &agent_id)?;
+    }
     refresh_mission(tx, &mission_id);
     Ok(Accepted::intent(rev, agent.r#ref))
+}
+
+/// True when the command comes from a delegated agent; the Owner and paired devices are never agents.
+fn caller_is_agent(tx: &Tx) -> bool {
+    tx.get::<v1::Agent>(tx.actor).is_some()
+}
+
+/// The one continuation of queued work across a fence change (Owner resume, its re-pin, a first pin install), in that
+/// change's tx: every pending Send minted at `from` moves to the live fence, its origin and the turn it will start together.
+pub(crate) fn continue_pending_sends(
+    tx: &mut Tx,
+    agent_id: &str,
+    from: TurnFence,
+) -> Result<(), crate::error::Rejection> {
+    let to = turn_fence(tx, agent_id);
+    if from == to {
+        return Ok(());
+    }
+    let rows: Vec<(String, Option<Vec<u8>>)> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key, payload FROM outbox
+                 WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state = 'pending'",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map(params![OUTBOX_KIND_SEND, agent_id], |row| {
+                Ok((row.get(0)?, blob_payload(row, 1)?))
+            })
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    // The Send starts the turn after the live one; a stale generation would have its terminal discarded as superseded.
+    let starts = to.turn_gen + 1;
+    // An unreadable row keeps its bytes for the drain to hold; restamping never decides its fate.
+    let readable = rows
+        .into_iter()
+        .filter_map(|(intent_key, payload)| Some((intent_key, payload?)));
+    for (intent_key, payload) in readable {
+        if envelope::<TurnFence>(&payload, ENVELOPE_ORIGIN) != Some(from) {
+            continue;
+        }
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert("turn_generation".into(), starts.into());
+        }
+        let payload = serde_json::to_vec(&value).map_err(|_| issue(IssueCode::Unsupported))?;
+        let restamped = with_envelope(&payload, ENVELOPE_ORIGIN, &to)?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1 AND state = 'pending'",
+                params![intent_key, restamped],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+    }
+    Ok(())
+}
+
+/// Records one Owner request per held session instance of the agent, on `AgentMeta` by hold id, and wakes the worker.
+fn request_session_recovery(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    use crate::harness::session_store::{HandleState, hold_slot, list_for_agent, mint_hold_id};
+    let held = list_for_agent(tx.sql, agent_id).map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return Ok(());
+    };
+    let mut requested = false;
+    for handle in held
+        .iter()
+        .filter(|handle| handle.state == HandleState::RecoveryHold)
+    {
+        let slot = hold_slot(&handle.key);
+        // A hold recorded before hold ids existed takes its id now, without a migration.
+        let hold_id = match meta.session_holds.get(&slot) {
+            Some(hold_id) => *hold_id,
+            None => {
+                let hold_id = mint_hold_id(meta);
+                meta.session_holds.insert(slot, hold_id);
+                hold_id
+            }
+        };
+        if !meta
+            .owner_recovery
+            .iter()
+            .any(|request| request.hold_id == hold_id)
+        {
+            meta.owner_recovery
+                .push(crate::state::OwnerRecovery { hold_id, claim: 0 });
+        }
+        requested = true;
+    }
+    if requested {
+        tx.wake_outbox();
+    }
+    Ok(())
+}
+
+/// The Owner-facing account of a cold recovery, recorded in the tx that released `key`'s hold.
+pub(crate) fn report_cold_recovery(
+    tx: &mut Tx,
+    key: &SessionKey,
+) -> Result<(), crate::error::Rejection> {
+    let account = key.account_key.chars().take(128).collect::<String>();
+    let text = format!(
+        "[system] The Owner resumed you after your session on account `{account}` was held for recovery. \
+         Its runtime was proven stopped and its native context was discarded; this turn continues in a fresh \
+         session from the transcript. Continue from the last step the transcript shows as completed."
+    );
+    let hold_key = format!("owner-recovered:{}", key.account_key);
+    waves::enqueue_system_wake(tx, &key.agent_id, &hold_key, text, None)?;
+    if let Some(agent) = tx.get::<v1::Agent>(&key.agent_id).cloned() {
+        let ordinal = tx
+            .rows::<v1::TranscriptItem>()
+            .values()
+            .filter(|item| item.thread_id == agent.thread_id)
+            .map(|item| item.ordinal)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let turn_id = tx
+            .internal_ref()
+            .agents
+            .get(&key.agent_id)
+            .map(|meta| meta.turn_id.clone())
+            .unwrap_or_default();
+        let (item_id, marker_id) = (tx.next_id("transcript"), tx.next_id("marker"));
+        tx.put(v1::TranscriptItem {
+            r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
+            thread_id: agent.thread_id,
+            turn_id,
+            wave_id: agent.wave_id.unwrap_or_default(),
+            ordinal,
+            occurred_at: Some(ts(tx.now)),
+            body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                marker_id,
+                label: format!("{OWNER_RECOVERED_COLD}:{account}"),
+            })),
+            attachments: Vec::new(),
+        });
+    }
+    Ok(())
+}
+
+/// Transcript marker of an Owner recovery that discarded a held session's native context.
+pub const OWNER_RECOVERED_COLD: &str = "owner_recovered:native_context_discarded";
+
+/// The Owner's release of `hold`, each reason with its own attestation; the hold is gone when this returns.
+fn release_hold(
+    tx: &mut Tx,
+    agent_id: &str,
+    hold: crate::state::AgentHold,
+) -> Result<(), crate::error::Rejection> {
+    use crate::state::HoldReason;
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.hold = None;
+    }
+    match hold.reason {
+        HoldReason::Outage { class, .. } => {
+            scheduler::clear_overlay(tx, agent_id);
+            let class = v1::ErrorClass::try_from(class)
+                .map(|class| class.as_str_name())
+                .unwrap_or("UNKNOWN");
+            let text = format!(
+                "[system] Your previous turn was interrupted by {class} at {since}. \
+                 The Owner resumed you. The interrupted turn's output may be incomplete. \
+                 Continue the task from the last step the transcript shows as completed; do not repeat actions that already succeeded.",
+                since = chrono::DateTime::from_timestamp_millis(hold.since_ms)
+                    .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+                    .unwrap_or_default(),
+            );
+            let key = format!("outage-resumed:{}", hold.since_ms);
+            waves::enqueue_system_wake(tx, agent_id, &key, text, None)
+        }
+        HoldReason::SettleFailed {
+            attempt,
+            usage,
+            truncated_bytes,
+            truncated_rows,
+        } => {
+            crate::harness::settle::record_usage_in_tx(tx, agent_id, &usage)?;
+            if let Some(agent) = tx.get::<v1::Agent>(agent_id).cloned() {
+                let ordinal = tx
+                    .rows::<v1::TranscriptItem>()
+                    .values()
+                    .filter(|item| item.thread_id == agent.thread_id)
+                    .map(|item| item.ordinal)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let (item_id, marker_id) = (tx.next_id("transcript"), tx.next_id("marker"));
+                tx.put(v1::TranscriptItem {
+                    r#ref: Some(tx.make_ref("transcript", &item_id, 1)),
+                    thread_id: agent.thread_id,
+                    turn_id: attempt.turn_id.clone(),
+                    wave_id: agent.wave_id.unwrap_or_default(),
+                    ordinal,
+                    occurred_at: Some(ts(tx.now)),
+                    body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
+                        marker_id,
+                        label: format!(
+                            "settle_failed:truncated {truncated_bytes} bytes, {truncated_rows} rows"
+                        ),
+                    })),
+                    attachments: Vec::new(),
+                });
+            }
+            crate::harness::settle::clear_attempt_in_tx(tx, agent_id, |active| {
+                active.intent_key == attempt.intent_key
+            });
+            if let Some(meta) = tx.internal().agents.get_mut(agent_id)
+                && meta.turn_id == attempt.turn_id
+                && meta.turn_generation == attempt.turn_generation
+            {
+                meta.turn_settled = true;
+            }
+            if tx
+                .get::<v1::Agent>(agent_id)
+                .is_some_and(|agent| agent_state(agent) == Some(AgentState::Running))
+            {
+                set_agent_state(tx, agent_id, AgentState::Waiting)?;
+            }
+            waves::on_turn_settled(tx, agent_id)
+        }
+    }
 }
 
 pub(crate) fn restart_agent(tx: &mut Tx, request: &v1::RestartAgentRequest) -> Decision {
@@ -1351,6 +1687,17 @@ pub(crate) fn restart_in_tx(
     rotation: Option<RestartRotation>,
     meta: Option<&v1::CommandMeta>,
 ) -> Decision {
+    restart_seeded_in_tx(tx, agent_id, policy, rotation, meta, None)
+}
+
+pub(crate) fn restart_seeded_in_tx(
+    tx: &mut Tx,
+    agent_id: String,
+    policy: v1::ContextPolicy,
+    rotation: Option<RestartRotation>,
+    meta: Option<&v1::CommandMeta>,
+    seed: Option<crate::handoff::RestartSeed>,
+) -> Decision {
     let agent = tx
         .get::<v1::Agent>(&agent_id)
         .cloned()
@@ -1363,6 +1710,7 @@ pub(crate) fn restart_in_tx(
         return Err(issue(IssueCode::GateBlocked));
     }
     close_unsettled_sends(tx, &agent_id, "restart")?;
+    repin_after_stop(tx, &agent_id)?;
     let ordinal = tx
         .rows::<v1::TranscriptItem>()
         .values()
@@ -1400,6 +1748,7 @@ pub(crate) fn restart_in_tx(
             marker_id,
             label: format!("restarted:{policy_label}"),
         })),
+        attachments: Vec::new(),
     });
     let rev = set_agent_state(tx, &agent_id, AgentState::Running)?.unwrap_or_default();
     if !mission_id.is_empty() {
@@ -1441,6 +1790,15 @@ pub(crate) fn restart_in_tx(
     if let Some(rotation) = &rotation {
         payload_bytes = with_envelope(&payload_bytes, ENVELOPE_ROTATION, rotation)?;
     }
+    let seed = match (policy, &rotation) {
+        (v1::ContextPolicy::Compact, None) => {
+            seed.or_else(|| crate::handoff::owner_seed(tx, &agent_id, &intent_key))
+        }
+        _ => None,
+    };
+    if let Some(seed) = &seed {
+        payload_bytes = with_envelope(&payload_bytes, "seed", seed)?;
+    }
     tx.enqueue(
         intent_key,
         OUTBOX_KIND_RESTART_AGENT,
@@ -1450,43 +1808,476 @@ pub(crate) fn restart_in_tx(
     Ok(Accepted::intent(rev, result))
 }
 
+/// Stop released the pin: a restart re-pins on the policy primary, else the last route the agent was moved to.
+fn repin_after_stop(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    if tx.get::<v1::Pin>(agent_id).is_some() {
+        return Ok(());
+    }
+    let last_route = || {
+        tx.rows::<v1::RouteEvent>()
+            .values()
+            .filter(|event| event.agent_id == agent_id && event.to_route.is_some())
+            .max_by_key(|event| {
+                (
+                    event.pin_generation,
+                    revision(&event.r#ref),
+                    ref_id(&event.r#ref),
+                )
+            })
+            .and_then(|event| event.to_route.clone())
+    };
+    let Some(route) = scheduler::policy_primary(tx.state(), agent_id).or_else(last_route) else {
+        return Ok(());
+    };
+    scheduler::pin_initial_route(tx, agent_id, &route).map(drop)
+}
+
+/// Whether `agent_id` is an Owner-resumed agent still without its re-pin; the first installed pin retires the marker.
+fn awaiting_repin(tx: &mut Tx, agent_id: &str) -> bool {
+    let pinned = tx.get::<v1::Pin>(agent_id).is_some();
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return false;
+    };
+    if pinned {
+        meta.awaiting_repin = false;
+    }
+    meta.awaiting_repin
+}
+
+/// True while any session of `agent_id`, on any route or account, is in `recovery_hold`: its turn may still run,
+/// so only the Owner's ResumeAgent may let new work start.
+pub(crate) fn agent_session_held(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    crate::harness::session_store::agent_has_session_recovery_hold(tx, agent_id)
+        .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+/// True while `agent_id`'s claims must stay pending: a durable `AgentMeta.hold` of any reason, or a session `recovery_hold`.
+pub(crate) fn agent_dispatch_held(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<bool, crate::error::Rejection> {
+    crate::harness::session_store::agent_has_recovery_hold(tx, agent_id)
+        .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+/// What the runner's recovery transition did for an agent's held sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldRecovery {
+    /// No session of the agent is held any more.
+    Released,
+    /// Exit, effects or a retire marker could not be proven; the agent stays held.
+    StillHeld { reason: String },
+}
+
+/// Whether the Owner's request for `hold_id` still authorizes acting on `key`: the request is recorded, `key` is in
+/// `recovery_hold` as exactly that instance, and no Stop or Pause came since. Read in the tx that acts on it.
+pub fn owner_recovery_authorized(
+    tx: &Tx,
+    key: &SessionKey,
+    hold_id: u64,
+) -> Result<bool, crate::error::Rejection> {
+    use crate::harness::session_store::{HandleState, load, session_hold_id};
+    let requested = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .is_some_and(|meta| {
+            meta.owner_recovery
+                .iter()
+                .any(|request| request.hold_id == hold_id)
+        });
+    if !requested
+        || session_hold_id(tx, key) != Some(hold_id)
+        || !waves::wake_deliverable(tx, &key.agent_id)
+    {
+        return Ok(false);
+    }
+    let held = load(tx.sql, key).map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(held.is_some_and(|handle| handle.state == HandleState::RecoveryHold))
+}
+
+/// Claims the still-authorized request for `hold_id` for one recovery pass at a fresh epoch, superseding any earlier
+/// pass's claim; `None` when nothing authorizes acting on `key`.
+pub(crate) fn claim_owner_recovery(
+    tx: &mut Tx,
+    key: &SessionKey,
+    hold_id: u64,
+) -> Result<Option<u64>, crate::error::Rejection> {
+    if !owner_recovery_authorized(tx, key, hold_id)? {
+        return Ok(None);
+    }
+    let Some(meta) = tx.internal().agents.get_mut(&key.agent_id) else {
+        return Ok(None);
+    };
+    let epoch = crate::harness::session_store::mint_hold_id(meta);
+    let request = meta
+        .owner_recovery
+        .iter_mut()
+        .find(|request| request.hold_id == hold_id);
+    Ok(request.map(|request| {
+        request.claim = epoch;
+        epoch
+    }))
+}
+
+/// Whether the pass that claimed `hold_id`'s request at `epoch` may still act; a Stop or Pause dropped the request,
+/// and a later pass re-claimed it at another epoch.
+pub(crate) fn owner_recovery_claimed(
+    tx: &Tx,
+    key: &SessionKey,
+    hold_id: u64,
+    epoch: u64,
+) -> Result<bool, crate::error::Rejection> {
+    let claimed = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .is_some_and(|meta| {
+            meta.owner_recovery
+                .iter()
+                .any(|request| request.hold_id == hold_id && request.claim == epoch)
+        });
+    Ok(claimed && owner_recovery_authorized(tx, key, hold_id)?)
+}
+
+/// Stop and Pause supersede every Owner recovery request of `agent_id`: a later recovery needs a fresh Owner decision.
+fn drop_owner_recovery(tx: &mut Tx, agent_id: &str) {
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.owner_recovery.clear();
+    }
+}
+
+/// The held session instances of `agent_id` the Owner asked to recover, each with its hold id; none for a Stopped,
+/// stopping or paused agent. A sample only: the releasing tx re-reads it through [`owner_recovery_authorized`].
+pub fn owner_recovery_sessions(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<Vec<(SessionKey, u64)>, crate::error::Rejection> {
+    let held = crate::harness::session_store::list_for_agent(tx.sql, agent_id)
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let mut sessions = Vec::new();
+    for handle in held {
+        let Some(hold_id) = crate::harness::session_store::session_hold_id(tx, &handle.key) else {
+            continue;
+        };
+        if owner_recovery_authorized(tx, &handle.key, hold_id)? {
+            sessions.push((handle.key, hold_id));
+        }
+    }
+    Ok(sessions)
+}
+
+/// Agents with at least one Owner-requested held session right now; requests whose hold instance is gone are dropped.
+fn owner_recovery_targets(tx: &mut Tx) -> Result<Vec<String>, crate::error::Rejection> {
+    let orphaned = |meta: &crate::state::AgentMeta| {
+        meta.owner_recovery.iter().any(|request| {
+            !meta
+                .session_holds
+                .values()
+                .any(|hold_id| *hold_id == request.hold_id)
+        })
+    };
+    let (targets, stale): (Vec<String>, Vec<String>) = {
+        let agents = &tx.internal_ref().agents;
+        (
+            agents
+                .iter()
+                .filter(|(_, meta)| !meta.owner_recovery.is_empty())
+                .map(|(id, _)| id.clone())
+                .collect(),
+            agents
+                .iter()
+                .filter(|(_, meta)| orphaned(meta))
+                .map(|(id, _)| id.clone())
+                .collect(),
+        )
+    };
+    for agent_id in stale {
+        if let Some(meta) = tx.internal().agents.get_mut(&agent_id) {
+            let holds: Vec<u64> = meta.session_holds.values().copied().collect();
+            meta.owner_recovery
+                .retain(|request| holds.contains(&request.hold_id));
+        }
+    }
+    let mut live = Vec::new();
+    for agent_id in targets {
+        if !owner_recovery_sessions(tx, &agent_id)?.is_empty() {
+            live.push(agent_id);
+        }
+    }
+    Ok(live)
+}
+
+/// Why a claimed Steer may not act on the agent now; `None` while its claim, Stop/Pause/lease fence, pin and turn
+/// generation all still hold. Checked in the same tx that acts, so a Stop or Restart committed after the claim wins.
+pub(crate) fn steer_fence_in_tx(
+    tx: &Tx,
+    agent_id: &str,
+    intent_key: &str,
+    claim_generation: u64,
+    pin_generation: u64,
+    turn_generation: u64,
+) -> Result<Option<SteerFence>, crate::error::Rejection> {
+    if !claim_held(tx, intent_key, claim_generation)? {
+        return Ok(Some(SteerFence::Moved("claim moved".into())));
+    }
+    match crate::harness::session_store::resume_fence(tx, agent_id) {
+        Some(crate::harness::session_store::ResumeFence::Stopped) => {
+            return Ok(Some(SteerFence::Moved("agent stopped".into())));
+        }
+        Some(fence) => return Ok(Some(SteerFence::Wait(format!("{fence:?}")))),
+        None => {}
+    }
+    if tx.get::<v1::Pin>(agent_id).map(|pin| pin.generation) != Some(pin_generation) {
+        return Ok(Some(SteerFence::Moved("pin moved".into())));
+    }
+    if agent_dispatch_held(tx, agent_id)? {
+        return Ok(Some(SteerFence::Wait("the agent is held".into())));
+    }
+    let live = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .map(|meta| meta.turn_generation);
+    Ok((live != Some(turn_generation)).then(|| {
+        SteerFence::Moved(format!(
+            "turn generation is {live:?}, not {turn_generation}"
+        ))
+    }))
+}
+
+/// A Steer fenced out of acting: `Moved` can never act (it never ran), `Wait` may once the fence lifts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SteerFence {
+    Moved(String),
+    Wait(String),
+}
+
+/// How `begin_safe_restart_in_tx` left a SafeRestart Steer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SafeRestartBegin {
+    /// This Steer owns `generation`, recorded on its outbox row.
+    Begun(u64),
+    /// The old turn is still open or a Pause/lease fence holds.
+    Wait(String),
+    /// Stopped, restarted or superseded: the steer turn can never start.
+    Fenced(String),
+}
+
+/// SafeRestart's start: with the steer's claim, fences and pin rechecked here, the old turn settled at the Steer's
+/// generation moves to the next one once, and the row records that it owns it, so a retry resumes rather than restarts.
+pub(crate) fn begin_safe_restart_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    intent_key: &str,
+    claim_generation: u64,
+    pin_generation: u64,
+    old_generation: u64,
+) -> Result<SafeRestartBegin, crate::error::Rejection> {
+    let owned = safe_restart_owner(tx, intent_key)?;
+    let checked_at = owned.unwrap_or(old_generation);
+    match steer_fence_in_tx(
+        tx,
+        agent_id,
+        intent_key,
+        claim_generation,
+        pin_generation,
+        checked_at,
+    )? {
+        Some(SteerFence::Moved(why)) => return Ok(SafeRestartBegin::Fenced(why)),
+        Some(SteerFence::Wait(why)) => return Ok(SafeRestartBegin::Wait(why)),
+        None => {}
+    }
+    if let Some(generation) = owned {
+        return Ok(SafeRestartBegin::Begun(generation));
+    }
+    let Some(meta) = tx.internal().agents.get_mut(agent_id) else {
+        return Ok(SafeRestartBegin::Fenced("agent has no meta".into()));
+    };
+    if meta.active_attempt.is_some() || !meta.turn_settled {
+        return Ok(SafeRestartBegin::Wait("old turn not settled yet".into()));
+    }
+    let next = old_generation + 1;
+    meta.turn_generation = next;
+    meta.turn_settled = false;
+    let payload: Vec<u8> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            params![intent_key],
+            |row| row.get(0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let stamped = with_envelope(&payload, ENVELOPE_SAFE_RESTART, &next)?;
+    tx.sql
+        .execute(
+            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
+            params![intent_key, stamped],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    set_agent_state(tx, agent_id, AgentState::Running)?;
+    if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
+        refresh_mission(tx, &mission_id);
+    }
+    Ok(SafeRestartBegin::Begun(next))
+}
+
+/// The generation a SafeRestart Steer started, from its own outbox row.
+/// Stamps the claim whose delivery `reserve_delivery` just reserved, in that tx.
+pub(crate) fn stamp_delivery_reserved(
+    tx: &mut Tx,
+    intent_key: &str,
+    claim_generation: u64,
+) -> Result<(), crate::error::Rejection> {
+    let payload: Vec<u8> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            params![intent_key],
+            |row| row.get(0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let stamped = with_envelope(&payload, ENVELOPE_RESERVED, &claim_generation)?;
+    tx.sql
+        .execute(
+            "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1",
+            params![intent_key, stamped],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(())
+}
+
+/// A claimed Send provably never reached a runtime only when its current claim was minted with pre-reservation
+/// evidence, never had its delivery reserved, and no durable attempt names it; legacy or undecodable claims stay uncertain.
+pub(crate) fn send_never_reserved(
+    tx: &Tx,
+    intent_key: &str,
+) -> Result<bool, crate::error::Rejection> {
+    let row: Option<(Vec<u8>, i64, String)> = tx
+        .sql
+        .query_row(
+            "SELECT payload, claim_generation, target_id FROM outbox
+             WHERE intent_key = ?1 AND kind = ?2 AND state = 'claimed' AND target_kind = 'agents'",
+            params![intent_key, OUTBOX_KIND_SEND],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some((payload, generation, agent_id)) = row else {
+        return Ok(false);
+    };
+    let generation = generation.max(0) as u64;
+    if envelope::<u64>(&payload, ENVELOPE_PRE_RESERVATION) != Some(generation)
+        || envelope::<u64>(&payload, ENVELOPE_RESERVED) == Some(generation)
+    {
+        return Ok(false);
+    }
+    let attempt_open = tx
+        .internal_ref()
+        .agents
+        .get(&agent_id)
+        .and_then(|meta| meta.active_attempt.as_ref())
+        .is_some_and(|attempt| attempt.intent_key == intent_key);
+    Ok(!attempt_open)
+}
+
+fn safe_restart_owner(tx: &Tx, intent_key: &str) -> Result<Option<u64>, crate::error::Rejection> {
+    let payload: Option<Vec<u8>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            params![intent_key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(payload.and_then(|payload| envelope::<u64>(&payload, ENVELOPE_SAFE_RESTART)))
+}
+
+/// A begun SafeRestart that proved it never ran: its own turn ends, so the agent is not left Running nothing.
+fn end_unexecuted_safe_restart(
+    tx: &mut Tx,
+    agent_id: &str,
+    intent_key: &str,
+) -> Result<(), crate::error::Rejection> {
+    let Some(generation) = safe_restart_owner(tx, intent_key)? else {
+        return Ok(());
+    };
+    let Some(meta) = tx.internal_ref().agents.get(agent_id).cloned() else {
+        return Ok(());
+    };
+    if meta.turn_generation != generation || meta.turn_settled || meta.active_attempt.is_some() {
+        return Ok(());
+    }
+    let pin_generation = tx
+        .get::<v1::Pin>(agent_id)
+        .map(|pin| pin.generation)
+        .unwrap_or_default();
+    match settle_turn(tx, agent_id, &meta.turn_id, generation, pin_generation) {
+        Ok(_) => Ok(()),
+        Err(rejection)
+            if [IssueCode::StaleTurn, IssueCode::OwnershipUncertain]
+                .iter()
+                .any(|code| rejection.issue().code == Some(*code as i32)) =>
+        {
+            Ok(())
+        }
+        Err(rejection) => Err(rejection),
+    }
+}
+
+/// An outbox payload SQLite stores as anything but a BLOB is unreadable on its own row, never a query error.
 fn load_claimed_agent_outbox(
     tx: &mut Tx,
 ) -> Result<Vec<ClaimedAgentIntent>, crate::error::Rejection> {
-    let rows: Vec<(String, Vec<u8>, i64)> = {
+    let rows: Vec<(String, Option<Vec<u8>>, i64)> = {
         let mut stmt = tx
             .sql
             .prepare(
                 "SELECT intent_key, payload, claim_generation FROM outbox
-                 WHERE kind IN (?1, ?2, ?3) AND state = 'claimed'
+                 WHERE kind IN (?1, ?2, ?3, ?4) AND state = 'claimed'
                  ORDER BY created_cursor ASC, intent_key ASC",
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let mapped = stmt
-            .query_map(
-                params![
-                    OUTBOX_KIND_STEER,
-                    OUTBOX_KIND_RESTART_AGENT,
-                    OUTBOX_KIND_SEND
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
+            .query_map(rusqlite::params_from_iter(AGENT_OUTBOX_KINDS), |row| {
+                Ok((row.get(0)?, blob_payload(row, 1)?, row.get(2)?))
+            })
             .map_err(|_| issue(IssueCode::Unsupported))?;
         mapped
             .collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    rows.into_iter()
-        .filter(|(intent_key, _, _)| {
-            !tx.internal_ref()
-                .uncertain_outbox_intents
-                .contains_key(intent_key)
-        })
-        .map(|(intent_key, payload_bytes, current_gen)| {
-            decode_claimed_intent(intent_key, current_gen.max(0) as u64, &payload_bytes)
-        })
-        .collect()
+    let mut claimed = Vec::new();
+    for (intent_key, payload_bytes, current_gen) in rows {
+        if held_for_owner(tx, &intent_key) {
+            continue;
+        }
+        match payload_bytes.map(|bytes| {
+            decode_claimed_intent(intent_key.clone(), current_gen.max(0) as u64, &bytes)
+        }) {
+            Some(Ok(intent)) => claimed.push(intent),
+            _ => hold_undecodable(tx, intent_key),
+        }
+    }
+    Ok(claimed)
 }
+
+fn held_for_owner(tx: &Tx, intent_key: &str) -> bool {
+    tx.internal_ref()
+        .uncertain_outbox_intents
+        .contains_key(intent_key)
+}
+
+/// Holds one row whose payload no longer decodes for the Owner, so it never blocks any other row.
+fn hold_undecodable(tx: &mut Tx, intent_key: String) {
+    tracing::warn!(%intent_key, "outbox payload does not decode; held for the Owner");
+    tx.internal()
+        .uncertain_outbox_intents
+        .insert(intent_key, UNDECODABLE_PAYLOAD.to_owned());
+}
+
+const UNDECODABLE_PAYLOAD: &str = "undecodable outbox payload";
 
 fn decode_claimed_intent(
     intent_key: String,
@@ -1495,12 +2286,163 @@ fn decode_claimed_intent(
 ) -> Result<ClaimedAgentIntent, crate::error::Rejection> {
     let mut intent = decode_outbox_payload(intent_key, claim_generation, payload_bytes)?;
     intent.dispatch.origin = envelope::<TurnFence>(payload_bytes, ENVELOPE_ORIGIN);
+    intent.draft = envelope::<Vec<u8>>(payload_bytes, ENVELOPE_DRAFT)
+        .and_then(|bytes| v1::Ref::decode(bytes.as_slice()).ok());
     Ok(intent)
 }
 
 const ENVELOPE_ORIGIN: &str = "origin";
 const ENVELOPE_CLAIM: &str = "claim";
 const ENVELOPE_ROTATION: &str = "rotation";
+const ENVELOPE_RETRY: &str = "retry";
+/// A SendNow's own message ref (encoded `v1::Ref`), restored to the queue when it never executes.
+const ENVELOPE_DRAFT: &str = "draft";
+/// The turn generation a SafeRestart Steer began; it owns that generation from then on.
+const ENVELOPE_SAFE_RESTART: &str = "safe_restart_gen";
+/// The claim generation whose delivery was reserved; nothing reaches a runtime before it is stamped.
+const ENVELOPE_RESERVED: &str = "reserved_claim";
+/// The claim generation minted with explicit pre-reservation evidence; claims without it (legacy) are never replayed.
+const ENVELOPE_PRE_RESERVATION: &str = "pre_reservation_claim";
+/// A Stop cancel's resolution phase, on its own `cancel:` row.
+const ENVELOPE_CANCEL: &str = "cancel_progress";
+
+/// How a Stop's cancel ended; only these close its row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CancelResolution {
+    Cancelled,
+    AlreadyTerminal,
+    /// The provider proved it never ran the reserved attempt.
+    NotExecuted,
+    /// The exact session process (pid and start identity) or binding is proven gone.
+    ProvenExit,
+    /// The attempt settled through its own terminal.
+    Terminal,
+}
+
+/// Where a Stop's cancel is; the row stays open until `Resolved`.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CancelPhase {
+    #[default]
+    Pending,
+    /// An interrupt was written to the session's own process; its terminal or a proven exit resolves it.
+    Sent {
+        at_ms: i64,
+    },
+    /// Unprovable: the session is in `recovery_hold` with the attempt kept.
+    Held {
+        reason: String,
+    },
+    Resolved(CancelResolution),
+}
+
+/// The phase recorded on the `cancel:` row for `attempt_intent_key`; `None` when Stop enqueued no row.
+pub(crate) fn cancel_phase(
+    tx: &Tx,
+    attempt_intent_key: &str,
+) -> Result<Option<CancelPhase>, crate::error::Rejection> {
+    let payload: Option<Vec<u8>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1",
+            params![cancel_intent_key(attempt_intent_key)],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    Ok(payload.map(|payload| envelope(&payload, ENVELOPE_CANCEL).unwrap_or_default()))
+}
+
+/// Records an unresolved phase on the still-open `cancel:` row.
+pub(crate) fn stamp_cancel_in_tx(
+    tx: &mut Tx,
+    attempt_intent_key: &str,
+    phase: &CancelPhase,
+) -> Result<(), crate::error::Rejection> {
+    let key = cancel_intent_key(attempt_intent_key);
+    let payload: Option<Vec<u8>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1 AND state != 'done'",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if let Some(payload) = payload {
+        let stamped = with_envelope(&payload, ENVELOPE_CANCEL, phase)?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET payload = ?2 WHERE intent_key = ?1 AND state != 'done'",
+                params![key, stamped],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+    }
+    Ok(())
+}
+
+/// The one commit that resolves a Stop's cancel: closes its row and lets the attempt go. It never releases a
+/// session hold; a proven exit goes through the hibernator's own recovery transition afterwards.
+pub(crate) fn resolve_cancel_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt_intent_key: &str,
+    resolution: CancelResolution,
+) -> Result<(), crate::error::Rejection> {
+    stamp_cancel_in_tx(tx, attempt_intent_key, &CancelPhase::Resolved(resolution))?;
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND state != 'done'",
+            params![cancel_intent_key(attempt_intent_key)],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    crate::harness::restart::release_attempt_in_tx(tx, agent_id, attempt_intent_key);
+    Ok(())
+}
+
+/// Every unresolved Stop cancel row of `agent_id` by durable identity, never its payload: `(intent key, held for the Owner)`.
+pub(crate) fn unresolved_cancels(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<Vec<(String, bool)>, crate::error::Rejection> {
+    let keys: Vec<String> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key FROM outbox
+                 WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done'",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map(params![OUTBOX_KIND_CANCEL_TURN, agent_id], |row| row.get(0))
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    Ok(keys
+        .into_iter()
+        .map(|key| {
+            let held = held_for_owner(tx, &key);
+            (key, held)
+        })
+        .collect())
+}
+
+/// Closes one Owner-held cancel row and its hold without reading its payload; the caller proved the runtime exited.
+pub(crate) fn close_held_cancel_in_tx(
+    tx: &mut Tx,
+    cancel_key: &str,
+) -> Result<(), crate::error::Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND kind = ?2 AND state != 'done'",
+            params![cancel_key, OUTBOX_KIND_CANCEL_TURN],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    tx.internal().uncertain_outbox_intents.remove(cancel_key);
+    Ok(())
+}
+pub(crate) const ENVELOPE_PROGRESS: &str = "progress";
 
 /// The claim's authorization persisted beside the payload, so quiescence can see which session it holds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1511,12 +2453,12 @@ struct ClaimRecord {
 }
 
 /// Reads an envelope field stored beside the tagged payload; serde ignores it when decoding the payload.
-fn envelope<T: serde::de::DeserializeOwned>(payload: &[u8], field: &str) -> Option<T> {
+pub(crate) fn envelope<T: serde::de::DeserializeOwned>(payload: &[u8], field: &str) -> Option<T> {
     let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
     serde_json::from_value(value.get(field)?.clone()).ok()
 }
 
-fn with_envelope<T: serde::Serialize>(
+pub(crate) fn with_envelope<T: serde::Serialize>(
     payload: &[u8],
     field: &str,
     entry: &T,
@@ -1548,14 +2490,15 @@ pub(crate) fn claimed_dispatch_keys(
 ) -> rusqlite::Result<Vec<Option<SessionKey>>> {
     let mut stmt = sql.prepare(
         "SELECT payload FROM outbox
-         WHERE kind IN (?1, ?2, ?3) AND state = 'claimed' AND target_kind = 'agents' AND target_id = ?4",
+         WHERE kind IN (?1, ?2, ?3, ?4) AND state = 'claimed' AND target_kind = 'agents' AND target_id = ?5",
     )?;
     let payloads = stmt
         .query_map(
             params![
-                OUTBOX_KIND_STEER,
-                OUTBOX_KIND_RESTART_AGENT,
-                OUTBOX_KIND_SEND,
+                AGENT_OUTBOX_KINDS[0],
+                AGENT_OUTBOX_KINDS[1],
+                AGENT_OUTBOX_KINDS[2],
+                AGENT_OUTBOX_KINDS[3],
                 agent_id
             ],
             |row| row.get::<_, Vec<u8>>(0),
@@ -1581,8 +2524,33 @@ fn decode_outbox_payload(
     claim_generation: u64,
     payload_bytes: &[u8],
 ) -> Result<ClaimedAgentIntent, crate::error::Rejection> {
-    let payload: AgentOutboxPayload =
-        serde_json::from_slice(payload_bytes).map_err(|_| invalid())?;
+    let payload: AgentOutboxPayload = match serde_json::from_slice(payload_bytes) {
+        Ok(payload) => payload,
+        Err(_) => {
+            let CancelOutboxPayload::CancelTurn { agent_id, attempt } =
+                serde_json::from_slice(payload_bytes).map_err(|_| invalid())?;
+            return Ok(ClaimedAgentIntent {
+                dispatch: AgentDispatch {
+                    command_id: intent_key.clone(),
+                    intent_key,
+                    claim_generation,
+                    agent_id,
+                    thread_id: String::new(),
+                    turn_id: attempt.turn_id.clone(),
+                    turn_generation: attempt.turn_generation,
+                    origin: None,
+                    authorization: None,
+                    action: AgentDispatchAction::CancelTurn { attempt },
+                },
+                actor: String::new(),
+                device_id: String::new(),
+                target: None,
+                result_ref: None,
+                revision: 0,
+                draft: None,
+            });
+        }
+    };
     let decode_target = |bytes: &[u8]| {
         (!bytes.is_empty())
             .then(|| v1::Target::decode(bytes).ok())
@@ -1632,6 +2600,7 @@ fn decode_outbox_payload(
                 target: decode_target(&target_bytes),
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
+                draft: None,
             })
         }
         AgentOutboxPayload::Send {
@@ -1664,6 +2633,7 @@ fn decode_outbox_payload(
             target: decode_target(&target_bytes),
             result_ref: decode_ref(&result_ref_bytes),
             revision,
+            draft: None,
         }),
         AgentOutboxPayload::RestartAgent {
             agent_id,
@@ -1698,45 +2668,51 @@ fn decode_outbox_payload(
                 target: decode_target(&target_bytes),
                 result_ref: decode_ref(&result_ref_bytes),
                 revision,
+                draft: None,
             })
         }
     }
 }
 
-/// `(intent_key, agent_id)` of every pending runtime intent, oldest first.
-fn pending_agent_outbox(tx: &mut Tx) -> Result<Vec<(String, String)>, crate::error::Rejection> {
-    let rows: Vec<(String, Vec<u8>, i64)> = {
+/// `(intent_key, agent_id, is_cancel)` of every pending runtime intent, oldest first.
+fn pending_agent_outbox(
+    tx: &mut Tx,
+) -> Result<Vec<(String, String, bool)>, crate::error::Rejection> {
+    let rows: Vec<(String, Option<Vec<u8>>, i64)> = {
         let mut stmt = tx
             .sql
             .prepare(
                 "SELECT intent_key, payload, claim_generation FROM outbox
-                 WHERE kind IN (?1, ?2, ?3) AND state = 'pending'
+                 WHERE kind IN (?1, ?2, ?3, ?4) AND state = 'pending'
                  ORDER BY created_cursor ASC, intent_key ASC",
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let mapped = stmt
-            .query_map(
-                params![
-                    OUTBOX_KIND_STEER,
-                    OUTBOX_KIND_RESTART_AGENT,
-                    OUTBOX_KIND_SEND
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
+            .query_map(rusqlite::params_from_iter(AGENT_OUTBOX_KINDS), |row| {
+                Ok((row.get(0)?, blob_payload(row, 1)?, row.get(2)?))
+            })
             .map_err(|_| issue(IssueCode::Unsupported))?;
         mapped
             .collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    rows.into_iter()
-        .map(|(intent_key, payload, generation)| {
-            let agent_id =
-                decode_claimed_intent(intent_key.clone(), generation.max(0) as u64, &payload)?
-                    .dispatch
-                    .agent_id;
-            Ok((intent_key, agent_id))
-        })
-        .collect()
+    let mut pending = Vec::new();
+    for (intent_key, payload, generation) in rows {
+        if held_for_owner(tx, &intent_key) {
+            continue;
+        }
+        match payload.map(|bytes| {
+            decode_claimed_intent(intent_key.clone(), generation.max(0) as u64, &bytes)
+        }) {
+            Some(Ok(intent)) => {
+                let dispatch = intent.dispatch;
+                let cancel = matches!(dispatch.action, AgentDispatchAction::CancelTurn { .. });
+                pending.push((intent_key, dispatch.agent_id, cancel));
+            }
+            _ => hold_undecodable(tx, intent_key),
+        }
+    }
+    Ok(pending)
 }
 
 enum IntentClaim {
@@ -1772,8 +2748,65 @@ fn claim_intent(
     if !admission_open {
         return Ok(IntentClaim::Blocked(DispatchBlock::ShuttingDown));
     }
+    // A Stop's cancel runs ahead of the resume fence: Stop itself raised that fence.
+    if let AgentDispatchAction::CancelTurn { attempt } = &intent.dispatch.action {
+        let record = ClaimRecord {
+            session: Some((
+                attempt.key.harness_key.clone(),
+                attempt.key.provider_key.clone(),
+                attempt.key.account_key.clone(),
+            )),
+            session_gen: attempt.session_gen,
+        };
+        let stamped = with_envelope(&payload, ENVELOPE_CLAIM, &record)?;
+        tx.sql
+            .execute(
+                "UPDATE outbox SET state = 'claimed', claim_generation = ?2, payload = ?3
+                 WHERE intent_key = ?1 AND state = 'pending'",
+                params![intent_key, next_gen as i64, stamped],
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let auth = DispatchAuthorization {
+            agent_id: intent.dispatch.agent_id.clone(),
+            key: None,
+            turn_gen: attempt.turn_generation,
+            pin_gen: attempt.pin_generation,
+            session_gen: attempt.session_gen,
+        };
+        return Ok(IntentClaim::Claimed(Box::new(intent), auth));
+    }
+    // Never two runtimes for one agent: nothing new starts on any route while any of its sessions is held.
+    if agent_dispatch_held(tx, &intent.dispatch.agent_id)? {
+        return Ok(IntentClaim::Blocked(DispatchBlock::RecoveryHold));
+    }
+    let restart = matches!(
+        intent.dispatch.action,
+        AgentDispatchAction::RestartAgent { .. }
+    );
+    // A resumed agent whose route could not be admitted has no pin yet: its Send waits for one instead of failing.
+    if matches!(intent.dispatch.action, AgentDispatchAction::Send { .. })
+        && awaiting_repin(tx, &intent.dispatch.agent_id)
+    {
+        return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
+    }
     let auth = match check_dispatch(tx, &intent.dispatch.agent_id) {
         DispatchCheck::Authorized(auth) => auth,
+        // W0-F1: waking a cold source would resume its old context natively; the restart plan retires it instead.
+        DispatchCheck::Cold(key) if restart => {
+            let Some(handle) = crate::harness::session_store::load(tx.sql, &key)
+                .map_err(|_| issue(IssueCode::Unsupported))?
+            else {
+                return Ok(IntentClaim::Blocked(DispatchBlock::FenceMoved));
+            };
+            let turn = turn_fence(tx, &intent.dispatch.agent_id);
+            DispatchAuthorization {
+                agent_id: intent.dispatch.agent_id.clone(),
+                key: Some(key),
+                turn_gen: turn.turn_gen,
+                pin_gen: turn.pin_gen,
+                session_gen: handle.session_gen,
+            }
+        }
         DispatchCheck::Cold(_) => return Ok(IntentClaim::Cold),
         DispatchCheck::Blocked(block) => return Ok(IntentClaim::Blocked(block)),
     };
@@ -1788,6 +2821,7 @@ fn claim_intent(
         session_gen: auth.session_gen,
     };
     let stamped = with_envelope(&payload, ENVELOPE_CLAIM, &record)?;
+    let stamped = with_envelope(&stamped, ENVELOPE_PRE_RESERVATION, &next_gen)?;
     tx.sql
         .execute(
             "UPDATE outbox SET state = 'claimed', claim_generation = ?2, payload = ?3
@@ -1796,8 +2830,11 @@ fn claim_intent(
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
     let created_for = intent.dispatch.origin;
-    if created_for
-        .is_some_and(|origin| origin.turn_gen != auth.turn_gen || origin.pin_gen != auth.pin_gen)
+    let owns_turn = envelope::<u64>(&payload, ENVELOPE_SAFE_RESTART) == Some(auth.turn_gen);
+    if !owns_turn
+        && created_for.is_some_and(|origin| {
+            origin.turn_gen != auth.turn_gen || origin.pin_gen != auth.pin_gen
+        })
     {
         fail_claim(
             tx,
@@ -1821,6 +2858,22 @@ fn revalidate_for_dispatch(
         item.dispatch.intent_key.clone(),
         item.dispatch.claim_generation,
     );
+    if !matches!(item.dispatch.action, AgentDispatchAction::CancelTurn { .. })
+        && agent_dispatch_held(tx, &item.dispatch.agent_id)?
+    {
+        requeue_claim(tx, &intent_key, claim_generation)?;
+        return Ok(Err(DispatchBlock::RecoveryHold));
+    }
+    if matches!(
+        item.dispatch.action,
+        AgentDispatchAction::RestartAgent { .. } | AgentDispatchAction::CancelTurn { .. }
+    ) {
+        // The restart's plan tx re-checks every fence against its durable progress; a cold source is expected here.
+        return Ok(match claim_held(tx, &intent_key, claim_generation)? {
+            true => Ok(Some(item)),
+            false => Err(DispatchBlock::FenceMoved),
+        });
+    }
     if let Err(block) = revalidate_claim(tx, &intent_key, claim_generation, auth)? {
         return Ok(Err(block));
     }
@@ -1870,15 +2923,7 @@ fn revalidate_claim(
     claim_generation: u64,
     auth: &DispatchAuthorization,
 ) -> Result<Result<(), DispatchBlock>, crate::error::Rejection> {
-    let still_ours: bool = tx
-        .sql
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
-            params![intent_key, claim_generation as i64],
-            |row| row.get::<_, i64>(0).map(|v| v != 0),
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
-    if !still_ours {
+    if !claim_held(tx, intent_key, claim_generation)? {
         return Ok(Err(DispatchBlock::FenceMoved));
     }
     let checked = revalidate_dispatch(tx, auth);
@@ -1915,10 +2960,21 @@ fn settle_outbox_receipt(
 /// Settlement data copied off a claimed intent before its dispatch moves into the runner.
 struct ClaimSettlement {
     intent_key: String,
+    agent_id: String,
     claim_generation: u64,
     command_id: String,
     promoted_item_id: Option<String>,
     started_turn: Option<(String, String)>,
+    /// A restart's own turn `(agent_id, turn_id, turn_generation)`, settled when the restart fails terminally.
+    restart_turn: Option<(String, String, u64)>,
+    /// A Stop's cancel: idempotent, so an interrupted claim is simply run again.
+    cancel: bool,
+    /// A Steer's own message `(thread_id, ref, preview)`, restored to the queue if it never executes (OD1).
+    draft: Option<(String, v1::Ref, String)>,
+    /// A SendNow's promoted item comes back held: it was meant for a turn that is gone.
+    hold_promoted: bool,
+    /// A SafeRestart owns the generation it began: an uncertain delivery keeps its claim for reconcile.
+    safe_restart: bool,
     origin: Option<TurnFence>,
     actor: String,
     device_id: String,
@@ -1934,18 +2990,54 @@ impl ClaimedAgentIntent {
             AgentDispatchAction::Steer {
                 promoted_item_id, ..
             } => (promoted_item_id.clone(), None),
-            AgentDispatchAction::RestartAgent { .. } => (None, None),
+            AgentDispatchAction::RestartAgent { .. } | AgentDispatchAction::CancelTurn { .. } => {
+                (None, None)
+            }
             AgentDispatchAction::Send { .. } => (
                 None,
                 Some((dispatch.agent_id.clone(), dispatch.turn_id.clone())),
             ),
         };
+        let restart_turn = matches!(dispatch.action, AgentDispatchAction::RestartAgent { .. })
+            .then(|| {
+                (
+                    dispatch.agent_id.clone(),
+                    dispatch.turn_id.clone(),
+                    dispatch.turn_generation,
+                )
+            });
         ClaimSettlement {
             intent_key: dispatch.intent_key.clone(),
+            agent_id: dispatch.agent_id.clone(),
             claim_generation: dispatch.claim_generation,
             command_id: dispatch.command_id.clone(),
             promoted_item_id,
             started_turn,
+            restart_turn,
+            cancel: matches!(dispatch.action, AgentDispatchAction::CancelTurn { .. }),
+            draft: self.draft.clone().map(|draft| {
+                let preview = match &dispatch.action {
+                    AgentDispatchAction::Steer { payload_text, .. } => {
+                        truncate_utf8(payload_text, MAX_QUEUE_PREVIEW).to_owned()
+                    }
+                    _ => String::new(),
+                };
+                (dispatch.thread_id.clone(), draft, preview)
+            }),
+            hold_promoted: matches!(
+                dispatch.action,
+                AgentDispatchAction::Steer {
+                    method: v1::SteerMethod::SendNow,
+                    ..
+                }
+            ),
+            safe_restart: matches!(
+                dispatch.action,
+                AgentDispatchAction::Steer {
+                    method: v1::SteerMethod::SafeRestart,
+                    ..
+                }
+            ),
             origin: dispatch.origin,
             actor: self.actor.clone(),
             device_id: self.device_id.clone(),
@@ -1974,8 +3066,187 @@ fn finish_claim(
     Ok(updated == 1)
 }
 
+/// True while `intent_key` is still claimed at exactly `claim_generation`.
+fn claim_held(
+    tx: &Tx,
+    intent_key: &str,
+    claim_generation: u64,
+) -> Result<bool, crate::error::Rejection> {
+    Ok(claim_state(tx, intent_key, claim_generation)?.as_deref() == Some("claimed"))
+}
+
+/// The outbox state of `intent_key` while its row is still at exactly `claim_generation`.
+fn claim_state(
+    tx: &Tx,
+    intent_key: &str,
+    claim_generation: u64,
+) -> Result<Option<String>, crate::error::Rejection> {
+    tx.sql
+        .query_row(
+            "SELECT state FROM outbox WHERE intent_key = ?1 AND claim_generation = ?2",
+            params![intent_key, claim_generation as i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))
+}
+
+/// A restart that left the runner `Transient`: a seed that may have reached a provider stays claimed for
+/// reconcile; otherwise it is requeued with its durable progress, and the restart plan (never a cold wake) resumes it.
+fn restart_transient(
+    tx: &mut Tx,
+    intent_key: &str,
+    claim_generation: u64,
+) -> Result<bool, crate::error::Rejection> {
+    let row = crate::harness::session_store::restart_row(tx, intent_key)
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if row.is_some_and(|row| crate::harness::restart::seed_in_flight(&row.envelopes)) {
+        return Ok(false);
+    }
+    requeue_claim(tx, intent_key, claim_generation)
+}
+
+/// How `fail_restart` finished a claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartEnd {
+    /// The claim had already moved; nothing changed.
+    Moved,
+    /// Finished with its one T10 retry enqueued.
+    Retried,
+    /// Failed terminally, its turn settled (OD2).
+    Failed,
+}
+
+impl RestartEnd {
+    fn count(self, report: &mut AgentOutboxReport) {
+        match self {
+            RestartEnd::Moved => {}
+            RestartEnd::Retried => report.retried += 1,
+            RestartEnd::Failed => report.failed += 1,
+        }
+    }
+}
+
+/// A restart that cannot or did not execute. T10: the first proven non-execution finishes this row and enqueues
+/// one `:r1` retry in the same tx; a retry, a Stop or an exhausted cap fails it, abandons its rotation and (OD2)
+/// settles its turn, since nothing of it runs.
+fn fail_restart(
+    tx: &mut Tx,
+    s: ClaimSettlement,
+    reason: String,
+    retryable: bool,
+) -> Result<RestartEnd, crate::error::Rejection> {
+    let finished = |done: bool| match done {
+        true => RestartEnd::Failed,
+        false => RestartEnd::Moved,
+    };
+    let Some((agent_id, turn_id, turn_generation)) = s.restart_turn.clone() else {
+        return fail_dispatched(tx, s, reason).map(finished);
+    };
+    let envelopes = crate::harness::session_store::restart_row(tx, &s.intent_key)
+        .map_err(|_| issue(IssueCode::Unsupported))?
+        .map(|row| row.envelopes)
+        .unwrap_or_default();
+    let stopped = crate::harness::session_store::resume_fence(tx, &agent_id)
+        == Some(crate::harness::session_store::ResumeFence::Stopped);
+    if retryable
+        && !stopped
+        && crate::harness::restart::retry_index(&envelopes) == 0
+        && let Some(retried) = retry_restart(tx, &s, &agent_id, &envelopes)?
+    {
+        return Ok(match retried {
+            true => RestartEnd::Retried,
+            false => RestartEnd::Moved,
+        });
+    }
+    if let Some(rotation) = &envelopes.rotation {
+        rotation::abandon_in_tx(tx, &agent_id, rotation.rotation_gen);
+    }
+    crate::harness::restart::release_attempt_in_tx(tx, &agent_id, &s.intent_key);
+    if !fail_dispatched(tx, s, reason)? {
+        return Ok(RestartEnd::Moved);
+    }
+    let pin_generation = tx
+        .get::<v1::Pin>(&agent_id)
+        .map(|pin| pin.generation)
+        .unwrap_or_default();
+    match settle_turn(tx, &agent_id, &turn_id, turn_generation, pin_generation) {
+        Ok(_) => Ok(RestartEnd::Failed),
+        Err(rejection)
+            if [IssueCode::StaleTurn, IssueCode::OwnershipUncertain]
+                .iter()
+                .any(|code| rejection.issue().code == Some(*code as i32)) =>
+        {
+            Ok(RestartEnd::Failed)
+        }
+        Err(rejection) => Err(rejection),
+    }
+}
+
+/// T10's one retry: done here plus `<key>:r1` carrying the origin and progress; `None` when the rotation it
+/// would retry is no longer the applied one.
+fn retry_restart(
+    tx: &mut Tx,
+    s: &ClaimSettlement,
+    agent_id: &str,
+    envelopes: &RestartEnvelopes,
+) -> Result<Option<bool>, crate::error::Rejection> {
+    let rotation = match &envelopes.rotation {
+        None => None,
+        Some(sent) => {
+            let applied = tx
+                .internal_ref()
+                .agents
+                .get(agent_id)
+                .and_then(|meta| meta.rotation.as_ref())
+                .filter(|intent| {
+                    intent.rotation_gen == sent.rotation_gen
+                        && intent.state == crate::state::RotationState::Applied
+                })
+                .and_then(|intent| rotation::restart_rotation(intent, 1));
+            match applied {
+                Some(retried) => Some(retried),
+                None => return Ok(None),
+            }
+        }
+    };
+    let payload: Option<Vec<u8>> = tx
+        .sql
+        .query_row(
+            "SELECT payload FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2",
+            params![s.intent_key, s.claim_generation as i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let Some(payload) = payload else {
+        return Ok(Some(false));
+    };
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&payload).map_err(|_| issue(IssueCode::Unsupported))?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove(ENVELOPE_CLAIM);
+    }
+    let mut bytes = serde_json::to_vec(&value).map_err(|_| issue(IssueCode::Unsupported))?;
+    if let Some(rotation) = &rotation {
+        bytes = with_envelope(&bytes, ENVELOPE_ROTATION, rotation)?;
+    }
+    let retry = crate::harness::restart::retry_index(envelopes) + 1;
+    bytes = with_envelope(&bytes, ENVELOPE_RETRY, &retry)?;
+    if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
+        return Ok(Some(false));
+    }
+    tx.enqueue(
+        crate::harness::restart::retry_key(&s.intent_key),
+        OUTBOX_KIND_RESTART_AGENT,
+        ("agents", agent_id),
+        bytes,
+    );
+    Ok(Some(true))
+}
+
 /// Returns an undispatched claim to `pending` so a later drain retries it.
-fn requeue_claim(
+pub(crate) fn requeue_claim(
     tx: &mut Tx,
     intent_key: &str,
     claim_generation: u64,
@@ -1983,16 +3254,44 @@ fn requeue_claim(
     finish_claim(tx, intent_key, claim_generation, "pending")
 }
 
-/// The runtime owns the intent: mark it done, consume its promoted item, start a Send's turn, complete the receipt.
-fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::error::Rejection> {
+/// How `settle_dispatched` left an acknowledged claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dispatched {
+    /// This call settled the claim, done or closed as stale.
+    Settled,
+    /// A Send already closed at this claim (Stop/Restart) while in flight: only its acceptance is recorded.
+    Closed,
+    /// The claim moved to another generation; nothing of this dispatch is recorded.
+    Moved,
+}
+
+/// The runtime owns the intent: its acceptance lands on the reservation, then mark it done, consume its promoted
+/// item, start a Send's turn, complete the receipt. A Send closed at this exact claim still records acceptance.
+fn settle_dispatched(
+    tx: &mut Tx,
+    s: ClaimSettlement,
+    accepted: Option<ActiveAttempt>,
+) -> Result<Dispatched, crate::error::Rejection> {
+    let closed = match claim_state(tx, &s.intent_key, s.claim_generation)?.as_deref() {
+        Some("claimed") => false,
+        Some("done") if s.started_turn.is_some() => true,
+        _ => return Ok(Dispatched::Moved),
+    };
+    if let Some(accepted) = accepted.filter(|accepted| accepted.intent_key == s.intent_key) {
+        crate::harness::settle::accept_attempt_in_tx(tx, &s.agent_id, &accepted);
+    }
+    if closed {
+        return Ok(Dispatched::Closed);
+    }
     if let Some((agent_id, _)) = &s.started_turn
         && s.origin
             .is_some_and(|origin| origin != turn_fence(tx, agent_id))
     {
-        return close_send(tx, &s.intent_key, true, "stale");
+        close_send(tx, &s.intent_key, true, "stale")?;
+        return Ok(Dispatched::Settled);
     }
     if !finish_claim(tx, &s.intent_key, s.claim_generation, "done")? {
-        return Ok(false);
+        return Ok(Dispatched::Moved);
     }
     if let Some(qid) = s.promoted_item_id
         && tx
@@ -2018,7 +3317,7 @@ fn settle_dispatched(tx: &mut Tx, s: ClaimSettlement) -> Result<bool, crate::err
             ..Default::default()
         },
     )?;
-    Ok(true)
+    Ok(Dispatched::Settled)
 }
 
 /// Runtime rejection or proven non-execution: fails the claim with a provider issue carrying `reason`.
@@ -2053,7 +3352,14 @@ fn fail_claim(
         let next_rev = revision(&q.r#ref) + 1;
         q.r#ref = Some(tx.make_ref("queue", &qid, next_rev));
         q.claim_id = None;
+        q.held |= s.hold_promoted;
         tx.put(q);
+    }
+    if let Some((thread_id, message, preview)) = s.draft {
+        restore_draft(tx, thread_id, message, preview);
+    }
+    if s.safe_restart {
+        end_unexecuted_safe_restart(tx, &s.agent_id, &s.intent_key)?;
     }
     settle_outbox_receipt(
         tx,
@@ -2072,21 +3378,30 @@ fn fail_claim(
     Ok(true)
 }
 
-/// Fences a still-claimed intent whose runtime outcome is unknowable; never blindly retried.
+/// OD1: a Steer that never ran comes back as the thread's first queued item, held so it is not sent unasked.
+fn restore_draft(tx: &mut Tx, thread_id: String, message: v1::Ref, text_preview: String) {
+    let id = tx.next_id("queue");
+    let order_key = format!("a{:012}", tx.internal_ref().sequence);
+    tx.put(v1::QueueItem {
+        r#ref: Some(tx.make_ref("queue", &id, 1)),
+        thread_id,
+        order_key,
+        message_ref: Some(message),
+        origin_device: tx.device.to_owned(),
+        held: true,
+        claim_id: None,
+        text_preview,
+    });
+}
+
+/// Holds a still-claimed intent whose runtime outcome is unknowable for the Owner; never retried or closed unasked.
 fn fence_uncertain(
     tx: &mut Tx,
     intent_key: String,
     claim_generation: u64,
     reason: String,
 ) -> Result<bool, crate::error::Rejection> {
-    let still_claimed: bool = tx
-        .sql
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
-            params![intent_key, claim_generation as i64],
-            |row| row.get::<_, i64>(0).map(|v| v != 0),
-        )
-        .map_err(|_| issue(IssueCode::Unsupported))?;
+    let still_claimed = claim_held(tx, &intent_key, claim_generation)?;
     if still_claimed {
         tx.internal()
             .uncertain_outbox_intents
@@ -2095,48 +3410,40 @@ fn fence_uncertain(
     Ok(still_claimed)
 }
 
-/// An unknowable runtime outcome: a Send closes as `unknown` (never re-dispatched), other intents stay fenced.
-fn unknown_outcome(
-    tx: &mut Tx,
-    s: ClaimSettlement,
-    reason: String,
-) -> Result<bool, crate::error::Rejection> {
-    match s.started_turn {
-        Some(_) => close_send(tx, &s.intent_key, true, "reconcile"),
-        None => fence_uncertain(tx, s.intent_key, s.claim_generation, reason),
-    }
-}
-
-/// Closes Sends fenced as uncertain by earlier reconciliation, so none blocks the agent's next Send.
-fn close_fenced_sends(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    let fenced: Vec<String> = tx
-        .internal_ref()
-        .uncertain_outbox_intents
-        .keys()
-        .cloned()
-        .collect();
-    for intent_key in fenced {
-        let is_claimed_send: bool = tx
-            .sql
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND kind = ?2 AND state = 'claimed')",
-                params![intent_key, OUTBOX_KIND_SEND],
-                |row| row.get::<_, i64>(0).map(|v| v != 0),
-            )
-            .map_err(|_| issue(IssueCode::Unsupported))?;
-        if is_claimed_send {
-            close_send(tx, &intent_key, true, "reconcile")?;
-        }
-    }
-    Ok(())
-}
-
 /// Closes every unsettled Send of `agent_id` in the caller's tx: unclaimed ones are voided, claimed ones end `unknown`.
 fn close_unsettled_sends(
     tx: &mut Tx,
     agent_id: &str,
     cause: &str,
 ) -> Result<(), crate::error::Rejection> {
+    for (intent_key, state) in unsettled_sends(tx, agent_id)? {
+        close_send(tx, &intent_key, state == "claimed", cause)?;
+    }
+    Ok(())
+}
+
+/// The Owner's explicit close of `agent_id`'s Sends held for an unknowable outcome or an undecodable payload.
+fn close_held_sends(tx: &mut Tx, agent_id: &str) -> Result<(), crate::error::Rejection> {
+    let held: Vec<(String, String)> = unsettled_sends(tx, agent_id)?
+        .into_iter()
+        .filter(|(intent_key, _)| held_for_owner(tx, intent_key))
+        .collect();
+    for (intent_key, state) in held {
+        close_send(tx, &intent_key, state == "claimed", "owner")?;
+    }
+    Ok(())
+}
+
+fn has_held_sends(tx: &Tx, agent_id: &str) -> Result<bool, crate::error::Rejection> {
+    Ok(unsettled_sends(tx, agent_id)?
+        .iter()
+        .any(|(intent_key, _)| held_for_owner(tx, intent_key)))
+}
+
+fn unsettled_sends(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<Vec<(String, String)>, crate::error::Rejection> {
     let rows: Vec<(String, String)> = {
         let mut stmt = tx
             .sql
@@ -2155,10 +3462,7 @@ fn close_unsettled_sends(
             .collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    for (intent_key, state) in rows {
-        close_send(tx, &intent_key, state == "claimed", cause)?;
-    }
-    Ok(())
+    Ok(rows)
 }
 
 /// Marks one Send done without starting its turn, fails its receipt and leaves a transcript notice.
@@ -2168,12 +3472,12 @@ fn close_send(
     claimed: bool,
     cause: &str,
 ) -> Result<bool, crate::error::Rejection> {
-    let payload: Option<Vec<u8>> = tx
+    let payload: Option<Option<Vec<u8>>> = tx
         .sql
         .query_row(
             "SELECT payload FROM outbox WHERE intent_key = ?1 AND state != 'done'",
             params![intent_key],
-            |row| row.get(0),
+            |row| blob_payload(row, 0),
         )
         .optional()
         .map_err(|_| issue(IssueCode::Unsupported))?;
@@ -2187,7 +3491,13 @@ fn close_send(
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
     tx.internal().uncertain_outbox_intents.remove(intent_key);
-    let s = decode_claimed_intent(intent_key.to_owned(), 0, &payload)?.settlement();
+    let Some(Ok(intent)) =
+        payload.map(|bytes| decode_claimed_intent(intent_key.to_owned(), 0, &bytes))
+    else {
+        tracing::warn!(%intent_key, cause, "closed an undecodable Send; its receipt cannot be settled");
+        return Ok(true);
+    };
+    let s = intent.settlement();
     let (code, label) = match claimed {
         true => (
             IssueCode::OwnershipUncertain,
@@ -2224,6 +3534,7 @@ fn close_send(
                 marker_id,
                 label,
             })),
+            attachments: Vec::new(),
         });
     }
     settle_outbox_receipt(
@@ -2252,9 +3563,15 @@ pub(crate) fn settle_turn(
     pin_generation: u64,
 ) -> Result<Option<v1::Pin>, crate::error::Rejection> {
     let next = scheduler::turn_boundary(tx, agent_id, turn_id, turn_generation, pin_generation)?;
-    if tx
-        .get::<v1::Agent>(agent_id)
-        .is_some_and(|agent| agent_state(agent) == Some(AgentState::Running))
+    let still_current = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.turn_id == turn_id);
+    if still_current
+        && tx
+            .get::<v1::Agent>(agent_id)
+            .is_some_and(|agent| agent_state(agent) == Some(AgentState::Running))
     {
         set_agent_state(tx, agent_id, AgentState::Waiting)?;
         if let Some(mission_id) = mission_of_agent(tx.state(), agent_id) {
@@ -2320,7 +3637,6 @@ impl AkortDaemon {
         let mut report = AgentOutboxReport::default();
 
         // Step 1: reconcile any previously claimed intents by stable intent_key before re-dispatching.
-        self.settle(close_fenced_sends).await?;
         let existing_claimed = self
             .host(load_claimed_agent_outbox)
             .await?
@@ -2329,15 +3645,33 @@ impl AkortDaemon {
             let settlement = item.settlement();
             let intent_key = settlement.intent_key.clone();
             let claim_generation = settlement.claim_generation;
+            if settlement.cancel {
+                self.settle(move |tx| requeue_claim(tx, &intent_key, claim_generation))
+                    .await?;
+                continue;
+            }
+            if settlement.safe_restart {
+                let unbegun = intent_key.clone();
+                // Nothing is delivered before the begin tx records ownership, so an unbegun SafeRestart never ran.
+                let requeued = self
+                    .settle(move |tx| match safe_restart_owner(tx, &unbegun)? {
+                        None => requeue_claim(tx, &unbegun, claim_generation),
+                        Some(_) => Ok(false),
+                    })
+                    .await?;
+                if requeued {
+                    continue;
+                }
+            }
             match runner.reconcile(&intent_key).await {
                 Ok(ReconcileOutcome::Confirmed(ack)) if !ack.runtime_ack_id.trim().is_empty() => {
-                    if self
-                        .settle(move |tx| settle_dispatched(tx, settlement))
-                        .await?
-                    {
-                        runner.dispatched(&intent_key).await;
-                        report.settled += 1;
-                    }
+                    self.acknowledged(runner, settlement, ack.active, &mut report)
+                        .await?;
+                }
+                Ok(ReconcileOutcome::NotExecuted) if settlement.restart_turn.is_some() => {
+                    let reason = "restart proven not executed".to_owned();
+                    self.end_restart(settlement, reason, true, &mut report)
+                        .await?;
                 }
                 Ok(ReconcileOutcome::NotExecuted) => {
                     self.settle(move |tx| requeue_claim(tx, &intent_key, claim_generation))
@@ -2346,7 +3680,7 @@ impl AkortDaemon {
                 Ok(ReconcileOutcome::Confirmed(_)) => {
                     let reason = "reconciliation returned empty runtime acknowledgment".to_owned();
                     if self
-                        .settle(move |tx| unknown_outcome(tx, settlement, reason))
+                        .settle(move |tx| fence_uncertain(tx, intent_key, claim_generation, reason))
                         .await?
                     {
                         report.uncertain += 1;
@@ -2354,19 +3688,15 @@ impl AkortDaemon {
                 }
                 Ok(ReconcileOutcome::Uncertain(reason)) | Err(DispatchError::Permanent(reason)) => {
                     if self
-                        .settle(move |tx| unknown_outcome(tx, settlement, reason))
+                        .settle(move |tx| fence_uncertain(tx, intent_key, claim_generation, reason))
                         .await?
                     {
                         report.uncertain += 1;
                     }
                 }
                 Err(DispatchError::NotExecuted(reason)) => {
-                    if self
-                        .settle(move |tx| fail_dispatched(tx, settlement, reason))
-                        .await?
-                    {
-                        report.failed += 1;
-                    }
+                    self.end_restart(settlement, reason, false, &mut report)
+                        .await?;
                 }
                 Err(DispatchError::Transient(_)) => {
                     report.retryable += 1;
@@ -2374,11 +3704,19 @@ impl AkortDaemon {
             }
         }
 
+        // Step 1b: an Owner's resume of a held session runs the recovery transition once, ahead of the claims it unblocks.
+        for agent_id in self.settle(owner_recovery_targets).await? {
+            if let HeldRecovery::StillHeld { reason } = runner.recover_held(&agent_id).await {
+                tracing::warn!(%agent_id, %reason, "owner resume left the session held; the request stays queued");
+                report.retryable += 1;
+            }
+        }
+
         // Step 2: claim each intent in its own check_dispatch transaction; cold agents resume off this path.
         let mut claimed = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
-        for (intent_key, agent_id) in self.settle(pending_agent_outbox).await? {
-            if skipped.contains(&agent_id) {
+        for (intent_key, agent_id, cancel) in self.settle(pending_agent_outbox).await? {
+            if !cancel && (skipped.contains(&agent_id) || runner.quarantined(&agent_id)) {
                 report.retryable += 1;
                 continue;
             }
@@ -2439,6 +3777,27 @@ impl AkortDaemon {
         Ok(report)
     }
 
+    /// Records a runtime acknowledgment; any dispatch the runtime now owns gets its terminal tracked.
+    async fn acknowledged(
+        &self,
+        runner: &dyn AgentRunner,
+        settlement: ClaimSettlement,
+        active: Option<ActiveAttempt>,
+        report: &mut AgentOutboxReport,
+    ) -> Result<(), Status> {
+        let intent_key = settlement.intent_key.clone();
+        let dispatched = self
+            .settle(move |tx| settle_dispatched(tx, settlement, active))
+            .await?;
+        if dispatched != Dispatched::Moved {
+            runner.dispatched(&intent_key).await;
+        }
+        if dispatched == Dispatched::Settled {
+            report.settled += 1;
+        }
+        Ok(())
+    }
+
     /// Hands one claimed intent to the runner and settles, requeues or fails its claim by the outcome.
     async fn dispatch_claimed(
         &self,
@@ -2455,19 +3814,37 @@ impl AkortDaemon {
             Err(error) => Err(error),
         };
         match dispatch_result {
-            Ok(_ack) => {
-                let intent_key = settlement.intent_key.clone();
-                if self
-                    .settle(move |tx| settle_dispatched(tx, settlement))
-                    .await?
-                {
-                    runner.dispatched(&intent_key).await;
-                    report.settled += 1;
-                }
+            Ok(ack) => {
+                self.acknowledged(runner, settlement, ack.active, report)
+                    .await?;
             }
             Err(DispatchError::Transient(_)) if settlement.started_turn.is_some() => {
                 // The runtime may have accepted it: only reconcile's proof of non-execution may retry a Send.
                 report.retryable += 1;
+            }
+            Err(DispatchError::Transient(_)) if settlement.safe_restart => {
+                // A begun SafeRestart may have reached the provider, so it keeps its claim for reconcile.
+                let (intent_key, claim_generation) =
+                    (settlement.intent_key, settlement.claim_generation);
+                self.settle(move |tx| match safe_restart_owner(tx, &intent_key)? {
+                    None => requeue_claim(tx, &intent_key, claim_generation),
+                    Some(_) => Ok(false),
+                })
+                .await?;
+                report.retryable += 1;
+            }
+            Err(DispatchError::Transient(_)) if settlement.restart_turn.is_some() => {
+                let (intent_key, claim_generation) =
+                    (settlement.intent_key, settlement.claim_generation);
+                self.settle(move |tx| restart_transient(tx, &intent_key, claim_generation))
+                    .await?;
+                report.retryable += 1;
+            }
+            Err(DispatchError::NotExecuted(reason)) if settlement.restart_turn.is_some() => {
+                self.end_restart(settlement, reason, true, report).await?;
+            }
+            Err(DispatchError::Permanent(reason)) if settlement.restart_turn.is_some() => {
+                self.end_restart(settlement, reason, false, report).await?;
             }
             Err(DispatchError::Transient(_)) => {
                 let (intent_key, claim_generation) =
@@ -2488,6 +3865,24 @@ impl AkortDaemon {
         Ok(())
     }
 
+    /// Fails or retries a restart that never ran; its released attempt may be gating queued Sends, so wake the worker.
+    async fn end_restart(
+        &self,
+        settlement: ClaimSettlement,
+        reason: String,
+        retryable: bool,
+        report: &mut AgentOutboxReport,
+    ) -> Result<(), Status> {
+        let end = self
+            .settle(move |tx| fail_restart(tx, settlement, reason, retryable))
+            .await?;
+        end.count(report);
+        if end != RestartEnd::Moved {
+            self.outbox_notify.notify_one();
+        }
+        Ok(())
+    }
+
     async fn settle<R: Send + 'static>(
         &self,
         decide: impl FnOnce(&mut Tx) -> Result<R, crate::error::Rejection> + Send + 'static,
@@ -2495,7 +3890,7 @@ impl AkortDaemon {
         self.host(decide).await?.map_err(issue_status)
     }
 
-    /// Resolves once the outbox worker has drained with no retry pending and parked on its armed notify.
+    /// Resolves once the outbox worker is blocked, parked or in backoff, with no wake pending on its armed notify.
     pub async fn outbox_worker_parked(&self) {
         self.outbox_parked.notified().await;
     }
@@ -2620,6 +4015,16 @@ impl AkortDaemon {
                 if worker_stopped(&daemon_shutdown, &local_stop) {
                     break;
                 }
+                // A wake that landed during the drain (or a stale permit) re-drains now; only a real block signals idle.
+                let woken = tokio::select! {
+                    biased;
+                    _ = &mut notified => true,
+                    _ = std::future::ready(()) => false,
+                };
+                if woken {
+                    continue;
+                }
+                daemon.outbox_parked.notify_one();
                 match retry_delay {
                     Some(delay) => {
                         tokio::select! {
@@ -2630,7 +4035,6 @@ impl AkortDaemon {
                         }
                     }
                     None => {
-                        daemon.outbox_parked.notify_one();
                         tokio::select! {
                             biased;
                             _ = wait_worker_stop(&mut daemon_shutdown, &mut local_stop) => break,
@@ -2726,6 +4130,10 @@ pub(crate) fn set_watcher(tx: &mut Tx, request: &v1::SetWatcherRequest) -> Decis
 }
 
 fn has_unreachable_participant(tx: &Tx, mission_id: &str) -> bool {
+    // A remote dispatch or reserved promotion is never proven quiesced by a timer (S8): pause stays pending.
+    if crate::mesh::interlock::ownership_settled(tx, mission_id, None).is_err() {
+        return true;
+    }
     tx.internal_ref().agents.iter().any(|(id, meta)| {
         meta.mission_id == mission_id
             && tx.get::<v1::Agent>(id).is_some_and(|agent| {
@@ -2801,16 +4209,17 @@ fn set_pause(tx: &mut Tx, meta_field: &Option<v1::CommandMeta>, pause: bool) -> 
                 owner_epoch,
             });
     }
-    if !pause {
-        let members: Vec<String> = tx
-            .internal_ref()
-            .agents
-            .iter()
-            .filter(|(_, meta)| meta.mission_id == mission_id)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for agent_id in members {
-            waves::on_parent_resumed(tx, &agent_id)?;
+    let members: Vec<String> = tx
+        .internal_ref()
+        .agents
+        .iter()
+        .filter(|(_, meta)| meta.mission_id == mission_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for agent_id in members {
+        match pause {
+            true => drop_owner_recovery(tx, &agent_id),
+            false => waves::on_parent_resumed(tx, &agent_id)?,
         }
     }
     if next == v1::PausePhase::PausePending {
@@ -2888,6 +4297,12 @@ pub(crate) fn search(
                 Some(v1::owner_request::Body::Escalation(body)) => body.question.clone(),
                 Some(v1::owner_request::Body::FailedCi(body)) => body.check_name.clone(),
                 Some(v1::owner_request::Body::Grant(body)) => body.reason.clone(),
+                Some(v1::owner_request::Body::ModelApproval(body)) => body
+                    .binding
+                    .as_ref()
+                    .map(|binding| binding.selected_model.clone())
+                    .unwrap_or_default(),
+                Some(v1::owner_request::Body::BrowserOrigin(body)) => body.summary.clone(),
                 None => String::new(),
             };
             candidates.push(hit(

@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package akort.v1;
 
+import "akort/v1/artifact.proto";
+import "akort/v1/browser.proto";
 import "akort/v1/common.proto";
 import "akort/v1/routing.proto";
 import "akort/v1/tree.proto";
@@ -23,6 +25,7 @@ service MissionService {
   rpc ListBlockers(ListBlockersRequest) returns (ListBlockersResponse);
   rpc ListArtifacts(ListArtifactsRequest) returns (ListArtifactsResponse);
   rpc ListChunks(ListChunksRequest) returns (ListChunksResponse);
+  rpc ListThreadReadGrants(ListThreadReadGrantsRequest) returns (ListThreadReadGrantsResponse);
 
   rpc StageBatch(StageBatchRequest) returns (Receipt);
   rpc GetReceipt(ReceiptQuery) returns (ReceiptLookup);
@@ -45,6 +48,8 @@ service MissionService {
   rpc AskParent(AskParentRequest) returns (Receipt);
   rpc Escalate(EscalateRequest) returns (Receipt);
   rpc SetPermissions(SetPermissionsRequest) returns (Receipt);
+  rpc CreateThreadReadGrant(CreateThreadReadGrantRequest) returns (Receipt);
+  rpc RevokeThreadReadGrant(RevokeThreadReadGrantRequest) returns (Receipt);
 }
 
 enum StagePurpose {
@@ -301,6 +306,7 @@ message TranscriptItem {
     Ref evidence = 12;
     HandoffNotice handoff = 13;
   }
+  repeated Attachment attachments = 14;
 }
 
 message Marker {
@@ -421,6 +427,8 @@ message OwnerRequest {
     GrantBody grant = 9;
     ApprovalBody approval = 10;
     FailedCiBody failed_ci = 11;
+    ModelApprovalBody model_approval = 17;
+    BrowserOriginApprovalBody browser_origin = 18;
   }
   RequestResolution resolution = 12;
   optional string source_mission_id = 13;
@@ -491,11 +499,63 @@ message ListWavesResponse {
 
 message ListTranscriptRequest {
   Window window = 1;
+  TranscriptReadBounds bounds = 2;
 }
 message ListTranscriptResponse {
   repeated TranscriptItem rows = 1;
   PageInfo page = 2;
   Cursor at = 3;
+  // Set only for a bounded read; resume with bounds.after_ordinal.
+  optional uint64 next_after_ordinal = 4;
+}
+
+// The read_transcript shape: the subject is window.target (thread_id, or entity_id naming an agent).
+message TranscriptReadBounds {
+  oneof start {
+    uint64 after_ordinal = 1;
+    uint32 tail = 2;
+  }
+  optional uint32 max_tokens = 3;
+  optional uint32 max_items = 4;
+}
+
+enum ThreadReadGranteeKind {
+  THREAD_READ_GRANTEE_KIND_PRINCIPAL = 0;
+  THREAD_READ_GRANTEE_KIND_AGENT = 1;
+}
+
+// An owner grant letting grantee_id read thread_id across missions; read-only, and revocation is final.
+message ThreadReadGrant {
+  Ref ref = 1;
+  string thread_id = 2;
+  string grantee_id = 3;
+  string granted_by = 4;
+  google.protobuf.Timestamp created_at = 5;
+  google.protobuf.Timestamp revoked_at = 6;
+  optional ThreadReadGranteeKind grantee_kind = 7;
+  string mission_id = 8;
+  optional string revoked_by = 9;
+}
+
+message ListThreadReadGrantsRequest {
+  Window window = 1;
+}
+message ListThreadReadGrantsResponse {
+  repeated ThreadReadGrant rows = 1;
+  PageInfo page = 2;
+  Cursor at = 3;
+}
+
+message CreateThreadReadGrantRequest {
+  CommandMeta meta = 1;
+  string thread_id = 2;
+  string grantee_id = 3;
+  optional ThreadReadGranteeKind grantee_kind = 4;
+}
+
+message RevokeThreadReadGrantRequest {
+  CommandMeta meta = 1;
+  string grant_id = 2;
 }
 
 message ListMarkersRequest {

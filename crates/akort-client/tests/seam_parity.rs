@@ -342,22 +342,44 @@ impl Backend {
         }
     }
 
-    async fn recover_studio_quota(&self) {
+    async fn recover_quota(&self, account_key: &str) {
         match &self.driver {
             Driver::Shadow(controls) => controls
                 .inject(ScenarioInput::QuotaReset {
-                    account_key: ACCOUNT_CODEX_STUDIO.into(),
+                    account_key: account_key.into(),
                 })
                 .await
-                .expect("reset studio quota"),
+                .expect("reset quota"),
             Driver::Live(live) => {
                 live.clock.advance(chrono::Duration::hours(4));
                 live.daemon
-                    .report_green(ACCOUNT_CODEX_STUDIO)
+                    .report_green(account_key)
                     .await
-                    .expect("studio green");
+                    .expect("account green");
             }
         }
+    }
+
+    async fn heal_account(&self, account_key: &str) {
+        match &self.driver {
+            Driver::Shadow(controls) => controls
+                .inject(ScenarioInput::ProviderRecovered {
+                    account_key: account_key.into(),
+                })
+                .await
+                .expect("recover provider"),
+            Driver::Live(live) => {
+                live.clock.advance(chrono::Duration::hours(1));
+                live.daemon
+                    .report_green(account_key)
+                    .await
+                    .expect("account green");
+            }
+        }
+    }
+
+    async fn recover_studio_quota(&self) {
+        self.recover_quota(ACCOUNT_CODEX_STUDIO).await;
     }
 
     async fn macro_quota_exhausted(&self, agent_id: &str, account_key: &str) {
@@ -704,6 +726,7 @@ async fn bootstrap(b: Backend) -> Bootstrap {
                     }),
                     ..Default::default()
                 }),
+                bounds: None,
             })
             .await
             .expect("coordinator transcript");
@@ -877,6 +900,7 @@ async fn queue_and_replay(b: Backend) -> QueueReplay {
                 after_cursor: None,
                 stream_epoch: None,
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -1507,6 +1531,7 @@ async fn staged_fallback_and_send(b: Backend) -> StagedCommands {
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("list transcript after send");
@@ -2269,6 +2294,7 @@ async fn map_view_transcript(b: Backend) -> Vec<TranscriptRow> {
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("list map view transcript");
@@ -2352,7 +2378,8 @@ struct SetAgentRouteObs {
     immediate_event: (Option<i32>, u64, String),
     immediate_handoff: (Option<i32>, Option<i32>, Option<i32>, String, String, u64),
     warm_phase: v1::ReceiptPhase,
-    warm_cache_impact: Option<i32>,
+    warm_revision: u64,
+    warm_pin_gen: u64,
     deferred_phase: v1::ReceiptPhase,
     deferred_pin_gen_before: u64,
     after_boundary_gen: u64,
@@ -2452,15 +2479,8 @@ async fn set_agent_route_scenario(b: Backend) -> SetAgentRouteObs {
         )
         .await
         .expect("warm immediate switch");
-    let s_warm = until(&b.store, |s| {
-        s.latest_handoff(THREAD_MAP_VIEW)
-            .is_some_and(|h| h.pin_generation == 4)
-    })
-    .await;
-    let warm_cache_impact = s_warm
-        .latest_handoff(THREAD_MAP_VIEW)
-        .expect("warm handoff")
-        .cache_impact;
+    // A same-route switch is a no-op at the current generation (daemon `keeps_pin`); the receipt revision is the synchronous proof.
+    let warm_revision = warm.revision;
 
     // NextTurn on running unsettled AGENT_EVENTS defers until turn boundary.
     let deferred = b
@@ -2486,6 +2506,8 @@ async fn set_agent_route_scenario(b: Backend) -> SetAgentRouteObs {
                 .is_some_and(|e| e.pin_generation == 2)
     })
     .await;
+    // The events pin lands after the warm switch on the same pin stream, so a stray gen-4 pin would already be applied here.
+    let warm_pin_gen = s_ev.pins[AGENT_MAP_VIEW].generation;
     let rs_ev = s_ev.agent_route_state(AGENT_EVENTS);
     let ev_pin = rs_ev.pin.expect("events pin");
     let ev_evt = rs_ev.latest_event.expect("events route event");
@@ -2506,7 +2528,8 @@ async fn set_agent_route_scenario(b: Backend) -> SetAgentRouteObs {
         immediate_event,
         immediate_handoff,
         warm_phase: phase(&warm),
-        warm_cache_impact,
+        warm_revision,
+        warm_pin_gen,
         deferred_phase: phase(&deferred),
         deferred_pin_gen_before,
         after_boundary_gen: ev_pin.generation,
@@ -2563,7 +2586,8 @@ async fn set_agent_route_immediate_and_next_turn_parity() {
         )
     );
     assert_eq!(seen.warm_phase, v1::ReceiptPhase::Completed);
-    assert_eq!(seen.warm_cache_impact, Some(v1::CacheImpact::Warm as i32));
+    assert_eq!(seen.warm_revision, 3);
+    assert_eq!(seen.warm_pin_gen, 3);
     assert_eq!(seen.deferred_phase, v1::ReceiptPhase::Accepted);
     assert_eq!(seen.deferred_pin_gen_before, 1);
     assert_eq!(seen.after_boundary_gen, 2);
@@ -2584,6 +2608,190 @@ async fn set_agent_route_immediate_and_next_turn_parity() {
             2,
         )
     );
+}
+
+#[derive(Debug, PartialEq)]
+struct TiedAccountObs {
+    first: (v1::ReceiptPhase, u64),
+    retarget: (v1::ReceiptPhase, u64),
+    pin: (String, u64),
+}
+
+async fn tied_account_pin_count_scenario(b: Backend) -> TiedAccountObs {
+    let pool = "pool-tied-claude";
+    for account in ["acct-tie-a", "acct-tie-b"] {
+        let connected = b
+            .store
+            .connect_account(HARNESS_CLAUDE, account, Some(pool))
+            .await
+            .expect("connect tied account");
+        assert_eq!(phase(&connected), v1::ReceiptPhase::Completed);
+    }
+    until(&b.store, |s| {
+        ["acct-tie-a", "acct-tie-b"].iter().all(|key| {
+            s.accounts.get(*key).is_some_and(|a| {
+                a.status == Some(v1::AccountLifecycleStatus::AccountStatusActive as i32)
+            })
+        })
+    })
+    .await;
+    let route = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, pool);
+    let first = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            route.clone(),
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+            Some("acct-tie-a".into()),
+        )
+        .await
+        .expect("pin the first tied account");
+    until(&b.store, |s| {
+        s.pins
+            .get(AGENT_MAP_VIEW)
+            .is_some_and(|p| p.generation == 3 && p.account_key == "acct-tie-a")
+    })
+    .await;
+    // Both accounts tie on health and quota, so only the daemon's fewest-pins rule can rank acct-tie-b first.
+    let retarget = b
+        .store
+        .set_agent_route(
+            AGENT_MAP_VIEW,
+            route,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::Immediate,
+            None,
+        )
+        .await
+        .expect("retarget through the ranked account");
+    let s = until(&b.store, |s| {
+        s.pins
+            .get(AGENT_MAP_VIEW)
+            .is_some_and(|p| p.generation == 4)
+    })
+    .await;
+    let pin = &s.pins[AGENT_MAP_VIEW];
+    let out = TiedAccountObs {
+        first: (phase(&first), first.revision),
+        retarget: (phase(&retarget), retarget.revision),
+        pin: (pin.account_key.clone(), pin.generation),
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn tied_accounts_rank_by_fewest_pins_before_key_parity() {
+    let seen = each_backend!(tied_account_pin_count_scenario);
+    assert_eq!(seen.first, (v1::ReceiptPhase::Completed, 3));
+    assert_eq!(seen.retarget, (v1::ReceiptPhase::Completed, 4));
+    assert_eq!(seen.pin, ("acct-tie-b".into(), 4));
+}
+
+#[derive(Debug, PartialEq)]
+struct PendingKeepsPinObs {
+    rollover_pin: (String, u64),
+    deferred_phase: v1::ReceiptPhase,
+    settled_phase: v1::ReceiptPhase,
+    settled_revision: u64,
+    pin_after_boundary: (String, u64),
+}
+
+async fn pending_keeps_pin_skips_failback_scenario(b: Backend) -> PendingKeepsPinObs {
+    let claude = local_route(HARNESS_CLAUDE, MODEL_CLAUDE_OPUS, POOL_CLAUDE);
+    let mut policy = b.store.snapshot().policies[POLICY_CODEX_POOL].clone();
+    policy.failback = Some(v1::FailbackPolicy::FailbackNextTurn as i32);
+    let entry = v1::FallbackEntry {
+        r#ref: None,
+        ordinal: 1,
+        route: Some(claude.clone()),
+        trigger_override: None,
+    };
+    let set = b
+        .store
+        .set_fallback_policy(policy, vec![entry])
+        .await
+        .expect("failback next turn policy");
+    assert_eq!(phase(&set), v1::ReceiptPhase::Completed);
+
+    // The pool's other account absorbs the first rollover; the chain entry takes the second.
+    b.macro_quota_exhausted(AGENT_EVENTS, ACCOUNT_NORTH).await;
+    until(&b.store, |s| {
+        s.pins
+            .get(AGENT_EVENTS)
+            .is_some_and(|p| p.generation == 2 && p.account_key == ACCOUNT_CODEX_TEAM)
+    })
+    .await;
+    b.macro_quota_exhausted(AGENT_EVENTS, ACCOUNT_CODEX_TEAM)
+        .await;
+    let s_roll = until(&b.store, |s| {
+        s.pins.get(AGENT_EVENTS).is_some_and(|p| p.generation == 3)
+    })
+    .await;
+    let rolled = &s_roll.pins[AGENT_EVENTS];
+    let rollover_pin = (rolled.account_key.clone(), rolled.generation);
+    b.recover_quota(ACCOUNT_NORTH).await;
+
+    let on = rolled.account_key.clone();
+    // A throttled fallback account ranks below its pool-mate, so the ranked switch defers instead of keeping the pin.
+    b.micro_rate_limit(AGENT_EVENTS, &on, 30_000).await;
+    let deferred = b
+        .store
+        .set_agent_route(
+            AGENT_EVENTS,
+            claude,
+            v1::ContextPolicy::Compact,
+            v1::RouteApplyTiming::NextTurn,
+            None,
+        )
+        .await
+        .expect("defer a ranked switch");
+    let cid = deferred.client_request_id.clone();
+    b.heal_account(&on).await;
+    b.turn_boundary(AGENT_EVENTS).await;
+    let wait = cid.clone();
+    let s_done = until(&b.store, move |s| {
+        s.receipts
+            .get(&wait)
+            .is_some_and(|r| phase(r) != v1::ReceiptPhase::Accepted)
+    })
+    .await;
+    let settled = s_done.receipts[&cid].clone();
+    // A later account row on the same stream orders any stray failback pin before the read below.
+    let barrier = b
+        .store
+        .connect_account(HARNESS_CLAUDE, "acct-boundary-barrier", Some(POOL_CLAUDE))
+        .await
+        .expect("barrier account");
+    assert_eq!(phase(&barrier), v1::ReceiptPhase::Completed);
+    let s_end = until(&b.store, |s| {
+        s.accounts.contains_key("acct-boundary-barrier")
+    })
+    .await;
+    // A pending switch that resolves to the current pin still consumes the boundary, so failback waits for the next one.
+    let pin_after_boundary = {
+        let pin = &s_end.pins[AGENT_EVENTS];
+        (pin.account_key.clone(), pin.generation)
+    };
+    let out = PendingKeepsPinObs {
+        rollover_pin,
+        deferred_phase: phase(&deferred),
+        settled_phase: phase(&settled),
+        settled_revision: settled.revision,
+        pin_after_boundary,
+    };
+    b.close();
+    out
+}
+
+#[tokio::test]
+async fn pending_switch_resolving_to_the_current_pin_skips_failback_parity() {
+    let seen = each_backend!(pending_keeps_pin_skips_failback_scenario);
+    assert_eq!(seen.deferred_phase, v1::ReceiptPhase::Accepted);
+    assert_eq!(seen.settled_phase, v1::ReceiptPhase::Completed);
+    assert_eq!(seen.settled_revision, seen.rollover_pin.1);
+    assert_eq!(seen.pin_after_boundary, seen.rollover_pin);
 }
 
 #[derive(Debug, PartialEq)]
@@ -2793,6 +3001,7 @@ async fn create_mission_and_thread_scenario(b: Backend) -> CreateMissionThreadOb
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("goal transcript")
@@ -4421,6 +4630,7 @@ async fn empty_mission_and_host_validation_scenario(
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("empty thread transcript")
@@ -4486,6 +4696,7 @@ async fn empty_mission_and_host_validation_scenario(
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("transcript after first prompt")
@@ -4578,6 +4789,7 @@ async fn empty_mission_and_host_validation_scenario(
                 }),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("map transcript")
@@ -4605,6 +4817,7 @@ async fn empty_mission_and_host_validation_scenario(
                 direction: Some(v1::Direction::Backward as i32),
                 ..Default::default()
             }),
+            bounds: None,
         })
         .await
         .expect("coord transcript")
@@ -5882,4 +6095,438 @@ async fn daemon_plan_verify_lane_rejects_non_full_lowercase_sha_pairs() {
         non_full_sha_issues(Kind::Grpc).await,
         [Some(v1::IssueCode::InvalidArgument); 4]
     );
+}
+
+/// Shadow semantics of the mesh methods. The daemon side of each case lands with T5/T6/T8; until then
+/// these pin the observable contract (offer lifecycle, signed forwards, read challenges) the daemon must match.
+mod shadow_mesh {
+    use akort_client::mesh::{DeviceKeys, ForwardOptions, sign_forwarded_command, sign_read_proof};
+    use akort_client::shadow::atlas::{ENV_LOCAL, MISSION_LIVE};
+    use akort_client::{
+        AkortClient, ClientError, Command, DeviceSigner, PairingFailure, PairingInput, RemoteRoute,
+        RouteHop, RouteKind, ScenarioInput, ShadowBackend, ShadowControls, v1,
+    };
+    use akort_mesh::canon::{self, DestinationBinding, DeviceReadProofFields};
+    use prost::Message;
+
+    use super::common::{DEVICE, issue_code, phase};
+
+    fn host() -> (ShadowBackend, ShadowControls) {
+        let (backend, controls) = ShadowBackend::atlas();
+        (backend.with_device_id(DEVICE), controls)
+    }
+
+    fn now_ms(controls: &ShadowControls) -> u64 {
+        controls.now().timestamp_millis() as u64
+    }
+
+    async fn offer(client: &ShadowBackend, scopes: &[&str]) -> v1::CreatePairingOfferResponse {
+        client
+            .create_pairing_offer(v1::CreatePairingOfferRequest {
+                requested_scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                ..Default::default()
+            })
+            .await
+            .expect("create offer")
+    }
+
+    async fn pair(client: &ShadowBackend) -> v1::PairingResult {
+        let created = offer(client, &["read", "write", "forward"]).await;
+        client
+            .pair_with_offer(PairingInput::Qr(created.qr.expect("qr")))
+            .await
+            .expect("pair")
+    }
+
+    fn pause_payload(request_id: &str, expected_revision: u64) -> Vec<u8> {
+        v1::PauseTreeRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: request_id.to_owned(),
+                target: Some(v1::Target {
+                    environment_id: ENV_LOCAL.to_owned(),
+                    mission_id: Some(MISSION_LIVE.to_owned()),
+                    owner_epoch: 1,
+                    ..Default::default()
+                }),
+                expected_revision,
+                device_id: DEVICE.to_owned(),
+            }),
+        }
+        .encode_to_vec()
+    }
+
+    fn envelope(
+        keys: &DeviceKeys,
+        payload: &[u8],
+        request_id: &str,
+        now: u64,
+    ) -> v1::ForwardedCommandEnvelope {
+        let command = Command::PauseTree(v1::PauseTreeRequest::decode(payload).expect("pause"));
+        assert_eq!(command.client_request_id(), request_id);
+        let keys = std::sync::Arc::new(DeviceKeys::from_bytes(&keys.to_bytes()[..]).expect("keys"));
+        let signer = DeviceSigner::new(keys, DEVICE, "principal-owner", ENV_LOCAL);
+        let options = ForwardOptions {
+            operation_scope: "write",
+            dispatch_fence: 0,
+            expires_at_ms: now + 60_000,
+        };
+        sign_forwarded_command(&signer, &command, options, now).expect("sign forward")
+    }
+
+    #[tokio::test]
+    async fn qr_pairing_issues_a_cert_and_verifiable_pins_and_the_offer_is_single_use() {
+        let (client, _) = host();
+        let created = offer(&client, &["read", "write", "forward"]).await;
+        let qr = created.qr.expect("qr");
+        let result = client
+            .pair_with_offer(PairingInput::Qr(qr.clone()))
+            .await
+            .expect("pair by qr");
+        let cert = result.cert.expect("cert");
+        assert_eq!(cert.device_id, DEVICE);
+        assert_eq!(cert.scopes, ["forward", "read", "write"]);
+        assert_eq!(cert.ed25519_pub, client.device_keys().ed25519_public());
+        let pins = result.host_pins.expect("pins");
+        assert_eq!(pins.ed25519_pub, qr.origin_ed25519_pub);
+
+        let replay = client.pair_with_offer(PairingInput::Qr(qr)).await;
+        assert!(
+            matches!(replay, Err(ClientError::Pairing(PairingFailure::NotFound))),
+            "{replay:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_code_pairing_runs_spake2_from_address_and_code_alone() {
+        let (client, _) = host();
+        let created = offer(&client, &[]).await;
+        assert_eq!(created.typed_code.len(), 19, "LLLLLLLL-SSSSSSSSSS");
+        let result = client
+            .pair_with_offer(PairingInput::TypedCode {
+                address: "shadow.local:7443".into(),
+                code: created.typed_code.to_lowercase(),
+            })
+            .await
+            .expect("pair by typed code");
+        assert_eq!(
+            result.cert.expect("cert").scopes,
+            ["answer", "read", "write"]
+        );
+        let replay = client
+            .pair_with_offer(PairingInput::TypedCode {
+                address: "shadow.local:7443".into(),
+                code: created.typed_code,
+            })
+            .await;
+        assert!(
+            matches!(replay, Err(ClientError::Pairing(PairingFailure::NotFound))),
+            "{replay:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_code_fails_confirmation_and_burns_the_offer() {
+        let (client, _) = host();
+        let created = offer(&client, &[]).await;
+        let (locator, secret) = created.typed_code.split_once('-').expect("dash");
+        let flipped = if secret.ends_with('0') { '1' } else { '0' };
+        let wrong = format!("{locator}-{}{flipped}", &secret[..secret.len() - 1]);
+        let first = client
+            .pair_with_offer(PairingInput::TypedCode {
+                address: "shadow.local:7443".into(),
+                code: wrong,
+            })
+            .await;
+        assert!(
+            matches!(first, Err(ClientError::Pairing(PairingFailure::WrongCode))),
+            "{first:?}"
+        );
+
+        let right = client
+            .pair_with_offer(PairingInput::TypedCode {
+                address: "shadow.local:7443".into(),
+                code: created.typed_code,
+            })
+            .await;
+        assert!(
+            matches!(right, Err(ClientError::Pairing(PairingFailure::NotFound))),
+            "{right:?}"
+        );
+        let qr = client
+            .pair_with_offer(PairingInput::Qr(created.qr.expect("qr")))
+            .await;
+        assert!(
+            matches!(qr, Err(ClientError::Pairing(PairingFailure::NotFound))),
+            "{qr:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forged_qr_secret_burns_the_offer_and_expired_or_unknown_offers_are_not_found() {
+        let (client, controls) = host();
+        let created = offer(&client, &[]).await;
+        let mut forged = created.qr.clone().expect("qr");
+        forged.secret[0] ^= 0xff;
+        let first = client.pair_with_offer(PairingInput::Qr(forged)).await;
+        assert!(
+            matches!(first, Err(ClientError::Pairing(PairingFailure::WrongCode))),
+            "{first:?}"
+        );
+        let honest = client
+            .pair_with_offer(PairingInput::Qr(created.qr.expect("qr")))
+            .await;
+        assert!(
+            matches!(honest, Err(ClientError::Pairing(PairingFailure::NotFound))),
+            "{honest:?}"
+        );
+
+        let short_lived = client
+            .create_pairing_offer(v1::CreatePairingOfferRequest {
+                ttl_secs: Some(1),
+                ..Default::default()
+            })
+            .await
+            .expect("short offer");
+        controls
+            .inject(ScenarioInput::AdvanceClock { seconds: 2 })
+            .await
+            .expect("advance");
+        let expired = client
+            .pair_with_offer(PairingInput::Qr(short_lived.qr.expect("qr")))
+            .await;
+        assert!(
+            matches!(expired, Err(ClientError::Pairing(PairingFailure::NotFound))),
+            "{expired:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn host_pins_are_signed_by_the_origin_key_the_pairing_pinned() {
+        let (client, _) = host();
+        let result = pair(&client).await;
+        let pinned = result.host_pins.expect("pairing pins");
+        let fresh = client
+            .get_host_pins(v1::GetHostPinsRequest {})
+            .await
+            .expect("pins")
+            .pins
+            .expect("pins");
+        assert_eq!(fresh.ed25519_pub, pinned.ed25519_pub);
+        assert_eq!(fresh.spki_rotation.expect("rotation").rotation_seq, 1);
+        assert_eq!(fresh.origin_ed25519_sig.len(), 64);
+        assert_ne!(fresh.origin_ed25519_sig, vec![0; 64]);
+    }
+
+    #[tokio::test]
+    async fn forwarded_commands_apply_once_and_retries_return_the_same_receipt() {
+        let (client, controls) = host();
+        pair(&client).await;
+        let keys = client.device_keys();
+        let request_id = akort_proto::new_request_id();
+        let signed = envelope(
+            &keys,
+            &pause_payload(&request_id, 1),
+            &request_id,
+            now_ms(&controls),
+        );
+
+        let first = client
+            .forward_signed_command(signed.clone())
+            .await
+            .expect("forward");
+        assert_ne!(
+            phase(&first),
+            v1::ReceiptPhase::Rejected,
+            "{:?}",
+            issue_code(&first)
+        );
+        let retry = client.forward_signed_command(signed).await.expect("retry");
+        assert_eq!(retry, first);
+        assert_eq!(controls.dispatch_count("pause_tree"), 1);
+    }
+
+    #[tokio::test]
+    async fn forwards_with_a_bad_signature_digest_expiry_or_scope_are_refused() {
+        let (client, controls) = host();
+        pair(&client).await;
+        let keys = client.device_keys();
+        let now = now_ms(&controls);
+        let request_id = akort_proto::new_request_id();
+        let good = envelope(&keys, &pause_payload(&request_id, 1), &request_id, now);
+
+        let mut bad_sig = good.clone();
+        bad_sig.device_ed25519_sig[0] ^= 1;
+        let mut bad_digest = good.clone();
+        bad_digest.canonical_command_sha256[0] ^= 1;
+        let mut swapped = good.clone();
+        swapped.command_payload = pause_payload(&request_id, 2);
+        let mut other_method = good.clone();
+        other_method.method = "/akort.v1.TreeService/ResumeTree".into();
+        let stranger = envelope(
+            &DeviceKeys::generate().expect("keys"),
+            &pause_payload(&request_id, 1),
+            &request_id,
+            now,
+        );
+        for (name, bad) in [
+            ("signature", bad_sig),
+            ("digest", bad_digest),
+            ("payload", swapped),
+            ("method", other_method),
+            ("signer", stranger),
+        ] {
+            let result = client.forward_signed_command(bad).await;
+            assert!(
+                matches!(result, Err(ClientError::Unauthorized(_))),
+                "{name}: {result:?}"
+            );
+        }
+        assert_eq!(controls.dispatch_count("pause_tree"), 0, "nothing applied");
+
+        controls
+            .inject(ScenarioInput::AdvanceClock { seconds: 120 })
+            .await
+            .expect("advance");
+        let expired = client.forward_signed_command(good).await;
+        assert!(
+            matches!(expired, Err(ClientError::Unauthorized(_))),
+            "{expired:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forwards_need_a_paired_device_holding_the_forward_scope() {
+        let (client, controls) = host();
+        let keys = client.device_keys();
+        let request_id = akort_proto::new_request_id();
+        let signed = envelope(
+            &keys,
+            &pause_payload(&request_id, 1),
+            &request_id,
+            now_ms(&controls),
+        );
+        let unpaired = client.forward_signed_command(signed.clone()).await;
+        assert!(
+            matches!(unpaired, Err(ClientError::Unauthorized(_))),
+            "{unpaired:?}"
+        );
+
+        let created = offer(&client, &["read", "write"]).await;
+        client
+            .pair_with_offer(PairingInput::Qr(created.qr.expect("qr")))
+            .await
+            .expect("pair without forward");
+        let unscoped = client.forward_signed_command(signed).await;
+        assert!(
+            matches!(unscoped, Err(ClientError::Unauthorized(_))),
+            "{unscoped:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_challenge_is_single_use_and_bound_to_its_device() {
+        let (client, controls) = host();
+        pair(&client).await;
+        let keys = client.device_keys();
+        let challenge = client
+            .issue_read_challenge(v1::IssueReadChallengeRequest {
+                device_id: DEVICE.into(),
+                destination_env_id: ENV_LOCAL.into(),
+            })
+            .await
+            .expect("challenge")
+            .challenge
+            .expect("challenge");
+        assert_eq!(challenge.nonce.len(), 32);
+
+        let now = now_ms(&controls);
+        let request = canon::sha256(b"subscribe");
+        let scope = akort_client::subscribe_scope_digest(&v1::SubscribeRequest {
+            collection: "threads".into(),
+            ..Default::default()
+        });
+        let binding = canon::h_cd(DestinationBinding::DestChallenge(&challenge.nonce));
+        let proof = sign_read_proof(
+            &keys,
+            &DeviceReadProofFields {
+                device_id: DEVICE,
+                principal_id: "principal-owner",
+                destination_env_id: ENV_LOCAL,
+                method: canon::SYNC_EVENTS_METHOD,
+                request_sha256: &request,
+                subscription_id: Some("sub-1"),
+                interest_scope_digest: &scope,
+                channel_binding_hash: &binding,
+                read_nonce: &challenge.nonce,
+                issued_at_ms: now,
+                expires_at_ms: now + 60_000,
+            },
+            now,
+        )
+        .expect("proof");
+        client.consume_read_proof(&proof).expect("first use");
+        let reuse = client.consume_read_proof(&proof);
+        assert!(
+            matches!(reuse, Err(ClientError::Unauthorized(_))),
+            "{reuse:?}"
+        );
+
+        let other_device = client
+            .issue_read_challenge(v1::IssueReadChallengeRequest {
+                device_id: "someone-else".into(),
+                destination_env_id: ENV_LOCAL.into(),
+            })
+            .await;
+        assert!(
+            matches!(other_device, Err(ClientError::Unauthorized(_))),
+            "{other_device:?}"
+        );
+        let other_env = client
+            .issue_read_challenge(v1::IssueReadChallengeRequest {
+                device_id: DEVICE.into(),
+                destination_env_id: "env-elsewhere".into(),
+            })
+            .await;
+        assert!(
+            matches!(other_env, Err(ClientError::NotFound(_))),
+            "{other_env:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_routes_keep_the_operators_order() {
+        let (client, _) = host();
+        let route = RemoteRoute {
+            env_id: "env-studio".into(),
+            hops: vec![
+                RouteHop {
+                    kind: RouteKind::Coord,
+                    endpoint: "wss://relay.example/tunnel".into(),
+                },
+                RouteHop {
+                    kind: RouteKind::DirectTls,
+                    endpoint: "studio.lan:7443".into(),
+                },
+                RouteHop {
+                    kind: RouteKind::MeshNoise,
+                    endpoint: "studio.tailnet:7444".into(),
+                },
+            ],
+        };
+        client
+            .set_remote_route(route.clone())
+            .await
+            .expect("set route");
+        assert_eq!(client.remote_route("env-studio"), Some(route));
+        let empty = client
+            .set_remote_route(RemoteRoute {
+                env_id: ENV_LOCAL.into(),
+                hops: Vec::new(),
+            })
+            .await;
+        assert!(
+            matches!(empty, Err(ClientError::InvalidArgument(_))),
+            "{empty:?}"
+        );
+    }
 }

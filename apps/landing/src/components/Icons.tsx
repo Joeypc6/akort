@@ -1,181 +1,121 @@
-import type { AgentState } from "../demo/atlas";
+import type { ReactNode } from "react";
 
+// 24-grid, currentColor, decorative unless `title` is passed. Stroke is 1.5; the small UI glyphs default to 2 so they hold weight at 14-18px.
 interface IconProps {
   size?: number;
   className?: string;
+  title?: string;
+  strokeWidth?: number;
 }
 
-export function AgentStateIcon({
-  state,
-  size = 14,
+interface FrameProps extends IconProps {
+  defaultSize: number;
+  defaultStroke?: number;
+  filled?: boolean;
+  children: ReactNode;
+}
+
+function Frame({
+  size,
+  defaultSize,
   className,
-}: {
-  state: AgentState;
-  size?: number;
-  className?: string;
-}) {
-  const common = {
-    width: size,
-    height: size,
-    viewBox: "0 0 16 16",
-    fill: "none",
-    stroke: "currentColor",
-    strokeWidth: 1.6,
-    strokeLinecap: "round" as const,
-    strokeLinejoin: "round" as const,
-    "aria-hidden": "true" as const,
-    focusable: "false" as const,
-    className,
-  };
-
-  switch (state) {
-    case "running":
-      return (
-        <svg {...common}>
-          <path d="M8 1.5v2.4M8 12.1v2.4M1.5 8h2.4M12.1 8h2.4M3.4 3.4l1.7 1.7M10.9 10.9l1.7 1.7M12.6 3.4l-1.7 1.7M5.1 10.9l-1.7 1.7" />
-        </svg>
-      );
-    case "waiting":
-      return (
-        <svg {...common}>
-          <circle cx="4.5" cy="3.5" r="1.5" />
-          <circle cx="11.5" cy="3.5" r="1.5" />
-          <circle cx="8" cy="12.5" r="1.5" />
-          <path d="M4.5 5v2a2 2 0 0 0 2 2h3a2 2 0 0 0 2-2V5M8 9v2" />
-        </svg>
-      );
-    case "needs_you":
-      return (
-        <svg {...common}>
-          <path d="M8 1.6 14.4 8 8 14.4 1.6 8 8 1.6Z" />
-          <path d="M8 5.2v5.6M5.2 8h5.6" />
-        </svg>
-      );
-    case "queued":
-      return (
-        <svg {...common}>
-          <path d="M5.5 3.2v9.6M10.5 3.2v9.6" />
-        </svg>
-      );
-    case "done":
-      return (
-        <svg {...common}>
-          <circle cx="8" cy="8" r="6" />
-          <path d="m5.5 8.1 1.7 1.7 3.4-3.6" />
-        </svg>
-      );
-    case "failed":
-      return (
-        <svg {...common}>
-          <circle cx="8" cy="8" r="6" />
-          <path d="m5.7 5.7 4.6 4.6M10.3 5.7l-4.6 4.6" />
-        </svg>
-      );
-    case "stopped":
-      return (
-        <svg {...common}>
-          <rect x="3.5" y="3.5" width="9" height="9" rx="1.2" />
-        </svg>
-      );
-  }
-}
-
-export function ReconnectIcon({ size = 13, className }: IconProps) {
+  title,
+  strokeWidth,
+  defaultStroke = 1.5,
+  filled = false,
+  children,
+}: FrameProps) {
+  const px = size ?? defaultSize;
+  const a11y = title
+    ? ({ role: "img", "aria-label": title } as const)
+    : ({ "aria-hidden": true, focusable: false } as const);
   return (
     <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
+      width={px}
+      height={px}
+      viewBox="0 0 24 24"
       className={className}
+      {...(filled
+        ? { fill: "currentColor" }
+        : {
+            fill: "none",
+            stroke: "currentColor",
+            strokeWidth: strokeWidth ?? defaultStroke,
+            strokeLinecap: "round",
+            strokeLinejoin: "round",
+          })}
+      {...a11y}
     >
-      <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1" />
-      <path d="M13.5 2.5v3h-3" />
+      {title ? <title>{title}</title> : null}
+      {children}
     </svg>
   );
 }
 
-export function CopyIcon({ size = 14, className }: IconProps) {
+export function CopyIcon(props: IconProps) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.5}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-      className={className}
-    >
-      <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" />
-      <path d="M3.5 10.5h-1a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v1" />
-    </svg>
+    <Frame defaultSize={14} defaultStroke={2} {...props}>
+      <rect x="8.5" y="8.5" width="12" height="12" rx="2.25" />
+      <path d="M5.5 15.5h-.75a1.5 1.5 0 0 1-1.5-1.5V4.75a1.5 1.5 0 0 1 1.5-1.5H14a1.5 1.5 0 0 1 1.5 1.5v.75" />
+    </Frame>
   );
 }
 
-export function CheckIcon({ size = 14, className }: IconProps) {
+export function CheckIcon(props: IconProps) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      focusable="false"
-      className={className}
-    >
-      <path d="m3.5 8.5 3 3 6-6.5" />
-    </svg>
+    <Frame defaultSize={14} defaultStroke={2} {...props}>
+      <path d="m4.5 12.75 5 5 10-11" />
+    </Frame>
   );
 }
 
-export function MenuIcon({ size = 18, className }: IconProps) {
+export function MenuIcon(props: IconProps) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      aria-hidden="true"
-      focusable="false"
-      className={className}
-    >
-      <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />
-    </svg>
+    <Frame defaultSize={18} defaultStroke={2} {...props}>
+      <path d="M3.5 6.75h17M3.5 12h17M3.5 17.25h17" />
+    </Frame>
   );
 }
 
-export function CloseIcon({ size = 16, className }: IconProps) {
+export function CloseIcon(props: IconProps) {
   return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 16 16"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.6}
-      strokeLinecap="round"
-      aria-hidden="true"
-      focusable="false"
-      className={className}
-    >
-      <path d="m4 4 8 8M12 4l-8 8" />
-    </svg>
+    <Frame defaultSize={16} defaultStroke={2} {...props}>
+      <path d="m6 6 12 12M18 6 6 18" />
+    </Frame>
+  );
+}
+
+export function ExpandIcon(props: IconProps) {
+  return (
+    <Frame defaultSize={16} {...props}>
+      <path d="M14.5 3.5h6v6M9.5 20.5h-6v-6M20.5 3.5l-7 7M3.5 20.5l7-7" />
+    </Frame>
+  );
+}
+
+export function ArrowRightIcon(props: IconProps) {
+  return (
+    <Frame defaultSize={16} {...props}>
+      <path d="M4 12h16M13.5 5.5 20 12l-6.5 6.5" />
+    </Frame>
+  );
+}
+
+export function ExternalIcon(props: IconProps) {
+  return (
+    <Frame defaultSize={14} {...props}>
+      <path d="M10 5H6.5A2 2 0 0 0 4.5 7v10.5a2 2 0 0 0 2 2H17a2 2 0 0 0 2-2V14M14 4.5h5.5V10M19.5 4.5l-9 9" />
+    </Frame>
+  );
+}
+
+export function GitHubIcon(props: IconProps) {
+  return (
+    <Frame defaultSize={18} filled {...props}>
+      <path
+        transform="scale(1.5)"
+        d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"
+      />
+    </Frame>
   );
 }

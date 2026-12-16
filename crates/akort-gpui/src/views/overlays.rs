@@ -866,6 +866,14 @@ fn request_title(req: &v1::OwnerRequest) -> String {
         Some(v1::owner_request::Body::FailedCi(c)) => {
             format!("CI check failed: {}", c.check_name)
         }
+        Some(v1::owner_request::Body::ModelApproval(m)) => {
+            let binding = m.binding.clone().unwrap_or_default();
+            format!(
+                "Allow {} ({})",
+                binding.selected_model, binding.reasoning_effort
+            )
+        }
+        Some(v1::owner_request::Body::BrowserOrigin(b)) => b.summary.clone(),
         None => "Pending owner request".to_owned(),
     }
 }

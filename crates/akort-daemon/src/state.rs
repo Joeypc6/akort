@@ -30,6 +30,10 @@ pub trait Entity: prost::Message + Default + Clone + Send + Sync + 'static {
     fn change(&self) -> Option<Change> {
         None
     }
+    /// Wire limits a row must meet before any write, so neither the ledger nor SyncEvents ever carries it.
+    fn admit(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub fn ref_id(value: &Option<v1::Ref>) -> String {
@@ -37,7 +41,7 @@ pub fn ref_id(value: &Option<v1::Ref>) -> String {
 }
 
 macro_rules! tables {
-    ($($field:ident : $ty:ty => $kind:literal, |$v:ident| $key:expr $(, change $variant:ident)? ;)*) => {
+    ($($field:ident : $ty:ty => $kind:literal, |$v:ident| $key:expr $(, change $variant:ident)? $(, admit $admit:path)? ;)*) => {
         #[derive(Debug, Default, Clone)]
         pub struct Tables {
             $(pub $field: BTreeMap<String, $ty>,)*
@@ -58,6 +62,9 @@ macro_rules! tables {
                 }
                 $(fn change(&self) -> Option<Change> {
                     Some(Change::$variant(self.clone()))
+                })?
+                $(fn admit(&self) -> Result<(), String> {
+                    $admit(self)
                 })?
             }
         )*
@@ -84,7 +91,7 @@ tables! {
     missions: v1::Mission => "missions", |v| ref_id(&v.r#ref), change Mission;
     waves: v1::Wave => "waves", |v| ref_id(&v.r#ref), change Wave;
     queue_items: v1::QueueItem => "queue", |v| ref_id(&v.r#ref), change QueueItem;
-    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem;
+    transcript: v1::TranscriptItem => "transcript", |v| ref_id(&v.r#ref), change TranscriptItem, admit admit_transcript_item;
     requests: v1::OwnerRequest => "requests", |v| ref_id(&v.r#ref), change OwnerRequest;
     todos: v1::Todo => "todos", |v| ref_id(&v.r#ref);
     projects: v1::Project => "projects", |v| ref_id(&v.r#ref);
@@ -130,6 +137,10 @@ tables! {
     watcher_runs: v1::WatcherRun => "watcher_runs", |v| ref_id(&v.r#ref);
     contracts: v1::Contract => "contracts", |v| ref_id(&v.r#ref);
     log_chunks: v1::LogChunk => "log_chunks", |v| ref_id(&v.r#ref);
+}
+
+fn admit_transcript_item(item: &v1::TranscriptItem) -> Result<(), String> {
+    akort_proto::validate_attachments(&item.attachments).map_err(|error| error.to_string())
 }
 
 fn default_turn_generation() -> u64 {
@@ -204,6 +215,59 @@ pub struct AgentMeta {
     /// Durable reason the agent's outbox claims stay pending; cleared only by proof of recovery or an Owner resume.
     #[serde(default)]
     pub hold: Option<AgentHold>,
+    /// Highest pin generation ever issued to the agent; a re-pin after a released pin never reuses one.
+    #[serde(default)]
+    pub pin_high_water: u64,
+    /// Last hold id minted for the agent; every new hold instance, agent or session, takes the next one.
+    #[serde(default)]
+    pub hold_seq: u64,
+    /// Hold id minted with the latest `hold`; meaningful only while `hold` is set.
+    #[serde(default)]
+    pub agent_hold_id: u64,
+    /// Hold id of each of the agent's sessions in `recovery_hold`, keyed by `session_store::hold_slot`.
+    #[serde(default)]
+    pub session_holds: BTreeMap<String, u64>,
+    /// The Owner's requests to recover exactly these session hold instances.
+    #[serde(default)]
+    pub owner_recovery: Vec<OwnerRecovery>,
+    /// The daemon instance that reserved the open attempt.
+    #[serde(default)]
+    pub attempt_daemon: Option<AttemptDaemon>,
+    /// Boot's proof that this exact open in-process attempt's runtime died with an earlier daemon instance.
+    #[serde(default)]
+    pub boot_absence: Option<ActiveAttempt>,
+    /// The Owner resumed this agent after Stop, and its re-pin was not admitted; its Sends wait for a pin.
+    #[serde(default)]
+    pub awaiting_repin: bool,
+}
+
+/// The daemon instance that reserved one attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptDaemon {
+    pub intent_key: String,
+    pub turn_id: String,
+    pub turn_generation: u64,
+    pub instance: String,
+    /// The delivering adapter's runtime class was InProcess at reservation.
+    #[serde(default)]
+    pub in_process: bool,
+}
+
+impl AttemptDaemon {
+    pub fn names(&self, attempt: &ActiveAttempt) -> bool {
+        self.intent_key == attempt.intent_key
+            && self.turn_id == attempt.turn_id
+            && self.turn_generation == attempt.turn_generation
+    }
+}
+
+/// The Owner's request to recover one held session instance; it never authorizes another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerRecovery {
+    pub hold_id: u64,
+    /// Epoch of the recovery pass that claimed this request (0: unclaimed); only that pass may tear down the runtime.
+    #[serde(default)]
+    pub claim: u64,
 }
 
 /// Session identity an attempt was delivered to.
@@ -260,8 +324,18 @@ pub enum HoldReason {
         #[serde(default)]
         resets_at: Option<i64>,
     },
-    /// The attempt's settle failed in isolation; only an Owner `ResumeAgent` clears it.
-    SettleFailed { attempt: ActiveAttempt },
+    /// The DB refused the attempt's settle; it is never settled, and only an Owner `ResumeAgent` clears it.
+    SettleFailed {
+        attempt: ActiveAttempt,
+        /// The attempt's usage, never written to `usage_calls`; the Owner resume replays it.
+        #[serde(default)]
+        usage: Vec<crate::mcp::advisories::UsageSample>,
+        /// The transcript tail that was never written.
+        #[serde(default)]
+        truncated_bytes: u64,
+        #[serde(default)]
+        truncated_rows: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -364,6 +438,14 @@ impl Default for AgentMeta {
             owned_files: Vec::new(),
             active_attempt: None,
             hold: None,
+            pin_high_water: 0,
+            hold_seq: 0,
+            agent_hold_id: 0,
+            session_holds: BTreeMap::new(),
+            owner_recovery: Vec::new(),
+            attempt_daemon: None,
+            boot_absence: None,
+            awaiting_repin: false,
         }
     }
 }
@@ -468,6 +550,9 @@ pub struct AccountMeta {
     /// Bumped whenever a hold is recorded for the account; a probe result carrying an older epoch is stale.
     #[serde(default)]
     pub probe_epoch: u64,
+    /// Native codex thread id to the cumulative token total already counted for it; one u64 per thread per account, pruned when sessions retire (L4b follow-up).
+    #[serde(default)]
+    pub codex_thread_totals: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -490,6 +575,14 @@ pub enum LeaseScopeState {
     Removed,
 }
 
+/// The `leases` directory under the delegated root, pinned by its `(st_dev, st_ino)` at `mkdir`; always reopened
+/// beneath the current root, never by a stored path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeParent {
+    pub dev: u64,
+    pub ino: u64,
+}
+
 /// One lease's cgroup scope `<delegated>/leases/<lease_id>-<seq>`; `seq` is never reused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseScope {
@@ -499,10 +592,17 @@ pub struct LeaseScope {
     pub created: bool,
     /// Every process of the holder and its lanes was inside the scope from the grant on.
     pub covered: bool,
+    /// The holder's ownership revision the grant's coverage proof was taken at; any other revision voids it.
+    #[serde(default)]
+    pub granted_revision: u64,
+    /// The `leases` directory the scope was made in; `None` (never made, or a name collision) is never joined,
+    /// killed or ENOENT proof.
+    #[serde(default)]
+    pub parent: Option<ScopeParent>,
     /// `resume_attempt_id`s authorized to join, not yet recorded as processes.
     #[serde(default)]
     pub reservations: BTreeSet<String>,
-    /// Recorded process identities that joined the scope.
+    /// Exact admitted identities `<pid>:<start_identity>` (see `cgroup::member_key`); a ref alone is reusable.
     #[serde(default)]
     pub members: BTreeSet<String>,
 }
@@ -575,6 +675,9 @@ pub struct InternalState {
     /// Lease id to its cgroup scope.
     #[serde(default)]
     pub lease_scopes: BTreeMap<String, LeaseScope>,
+    /// `--route-endpoint` routes as of this boot, keyed by account; an account connected later starts with its route.
+    #[serde(default)]
+    pub route_endpoints: BTreeMap<String, AccountEndpoint>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -751,7 +854,15 @@ mod tests {
                 retry_after_until_ms: Some(10),
                 resets_at: Some(20),
             },
-            HoldReason::SettleFailed { attempt },
+            HoldReason::SettleFailed {
+                attempt: attempt.clone(),
+                usage: vec![crate::mcp::advisories::UsageSample {
+                    context_tokens: 3,
+                    ..Default::default()
+                }],
+                truncated_bytes: 9,
+                truncated_rows: 2,
+            },
         ] {
             let hold = AgentHold {
                 reason,
@@ -761,5 +872,20 @@ mod tests {
                 serde_json::from_slice(&serde_json::to_vec(&hold).unwrap()).unwrap();
             assert_eq!(back, hold);
         }
+        let old = format!(
+            r#"{{"reason":{{"SettleFailed":{{"attempt":{}}}}},"since_ms":5}}"#,
+            serde_json::to_string(&attempt).unwrap()
+        );
+        let decoded: AgentHold =
+            serde_json::from_str(&old).expect("pre-evidence settle-failed hold");
+        assert_eq!(
+            decoded.reason,
+            HoldReason::SettleFailed {
+                attempt,
+                usage: Vec::new(),
+                truncated_bytes: 0,
+                truncated_rows: 0,
+            }
+        );
     }
 }

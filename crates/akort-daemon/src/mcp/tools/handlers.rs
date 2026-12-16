@@ -56,6 +56,7 @@ const PLAN_ACTIONS: &[ActionSpec] = &[
     write_action("run_ready"),
     full_action("review_delta"),
     full_action("compact_plan"),
+    full_action("adopt"),
 ];
 const SCOPE_ACTIONS: &[ActionSpec] = &[
     read_action("get"),
@@ -96,6 +97,7 @@ const SUBTREE_ACTIONS: &[ActionSpec] = &[
     read_action("subtree"),
     read_action("ancestors"),
     read_action("list_waves"),
+    read_action("read_transcript"),
 ];
 const FILE_GRANT_ACTIONS: &[ActionSpec] = &[write_action("grant"), write_action("release")];
 const CONTRACT_ACTIONS: &[ActionSpec] = &[read_action("list"), write_action("publish")];
@@ -255,6 +257,9 @@ pub(super) async fn dispatch_mcp_tool(
         }
         McpTool::WaveManage => wave3c::waves::dispatch_wave_manage(daemon, actor, &args).await?,
         McpTool::AgentControl => dispatch_agent_control(daemon, actor, &args, &request_id).await?,
+        McpTool::SubtreeRead if spec.name == "read_transcript" => {
+            super::cross_read::dispatch_read_transcript(daemon, actor, &read_args).await?
+        }
         McpTool::SubtreeRead => {
             let mut forwarded = read_args;
             forwarded.insert("action".into(), json!(spec.name));
@@ -324,6 +329,7 @@ async fn dispatch_plan_manage(
         "compact_plan" => {
             dispatch_plan_compact(daemon, actor, &without(args, &["action"]), request_id).await
         }
+        "adopt" => super::adopt::dispatch_adopt(daemon, actor, args, request_id).await,
         _ => dispatch_plan_edit(daemon, actor, args, request_id).await,
     }
 }
@@ -1329,6 +1335,7 @@ pub(super) async fn dispatch_lane_complete(
             "head_sha",
             "attestation_ref",
             "stage_receipt",
+            "red_before_green",
             "client_request_id",
         ],
     )?;
@@ -1337,8 +1344,29 @@ pub(super) async fn dispatch_lane_complete(
     let expected_revision = opt_u64(args, "expected_revision")?.unwrap_or(0);
     let target = default_target(daemon, actor, None, node_id, None, None, None);
     let meta = build_meta(request_id, actor, target, expected_revision);
+    if let Some(raw) = args.get("red_before_green").filter(|raw| !raw.is_null()) {
+        if action != "mark_done" {
+            return Err(McpError::InvalidArgument(
+                "red_before_green is accepted only by mark_done".into(),
+            ));
+        }
+        let record = super::witness::parse_red_before_green(raw)?;
+        let node_id =
+            node_id.ok_or_else(|| McpError::InvalidArgument("node_id is required".into()))?;
+        super::witness::record_red_before_green(daemon, actor, node_id, &record).await?;
+    }
     let receipt = match action {
-        "mark_done" => daemon.submit(actor, v1::MarkDoneRequest { meta }).await?,
+        "mark_done" => {
+            daemon
+                .submit(
+                    actor,
+                    v1::MarkDoneRequest {
+                        meta,
+                        attestation: None,
+                    },
+                )
+                .await?
+        }
         "land_lane" => {
             let head_sha = req_str(args, "head_sha")?.to_owned();
             let attestation_ref = opt_ref(args, "attestation_ref")?;
@@ -2441,6 +2469,212 @@ pub(super) mod dispatch_tests {
                 .len(),
             4
         );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn adopt_args() -> Value {
+        json!({ "action": "adopt", "agent_id": "agent-x", "node_id": "node-x", "plan_id": "plan-x" })
+    }
+
+    #[tokio::test]
+    async fn plan_adopt_is_root_only_validated_and_routes_to_the_adopt_seam() {
+        let (daemon, dir) = open_daemon("adopt");
+        let owner = Actor::owner();
+        let call = |access, args: Value| {
+            let (daemon, owner) = (&daemon, &owner);
+            async move { dispatch_mcp_tool(daemon, owner, McpTool::PlanManage, access, &args).await }
+        };
+        let routed = call(Access::Full, adopt_args()).await.expect_err("seam");
+        assert_eq!(routed.code(), "UNSUPPORTED");
+        for access in [Access::Subtree, Access::ReadOnly] {
+            let denied = call(access, adopt_args()).await.expect_err("full only");
+            assert_eq!(denied.code(), "PERMISSION_DENIED", "{access:?}");
+        }
+        for missing in ["agent_id", "node_id", "plan_id"] {
+            let mut args = adopt_args();
+            args.as_object_mut().expect("object").remove(missing);
+            let invalid = call(Access::Full, args).await.expect_err("required");
+            assert_eq!(invalid.code(), "INVALID_ARGUMENT", "{missing}");
+        }
+        let mut stray = adopt_args();
+        stray["patch_ref"] = json!({ "id": "p" });
+        let invalid = call(Access::Full, stray).await.expect_err("stray key");
+        assert_eq!(invalid.code(), "INVALID_ARGUMENT");
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn transcript_args(extra: Value) -> Value {
+        let mut args = json!({ "action": "read_transcript", "agent_id": ids::AGENT_EVENTS });
+        for (key, value) in extra.as_object().expect("object") {
+            args[key] = value.clone();
+        }
+        args
+    }
+
+    #[tokio::test]
+    async fn read_transcript_validates_bounds_then_fails_closed_for_every_actor() {
+        use akort_proto::{MAX_TRANSCRIPT_READ_ITEMS, MAX_TRANSCRIPT_READ_TOKENS};
+        let (daemon, dir) = open_daemon("read-transcript");
+        let lead = Actor::agent(
+            "tok-lead",
+            ids::AGENT_COORDINATOR,
+            "lead",
+            ids::MISSION_LIVE,
+            1,
+            0,
+        );
+        let call = |actor: &Actor, args: Value| {
+            let daemon = &daemon;
+            let actor = actor.clone();
+            async move {
+                dispatch_mcp_tool(daemon, &actor, McpTool::SubtreeRead, Access::Full, &args).await
+            }
+        };
+        let invalid_cases = [
+            json!({ "max_tokens": MAX_TRANSCRIPT_READ_TOKENS + 1 }),
+            json!({ "max_tokens": 0 }),
+            json!({ "max_items": MAX_TRANSCRIPT_READ_ITEMS + 1 }),
+            json!({ "max_items": 0 }),
+            json!({ "tail": MAX_TRANSCRIPT_READ_ITEMS + 1 }),
+            json!({ "tail": 0 }),
+            json!({ "tail": 3, "after_ordinal": 7 }),
+            json!({ "thread_id": "thread-x" }),
+        ];
+        for extra in invalid_cases {
+            let err = call(&Actor::owner(), transcript_args(extra.clone()))
+                .await
+                .expect_err("invalid bounds");
+            assert_eq!(err.code(), "INVALID_ARGUMENT", "{extra}");
+        }
+        let mut neither = transcript_args(json!({}));
+        neither.as_object_mut().expect("object").remove("agent_id");
+        let err = call(&Actor::owner(), neither).await.expect_err("target");
+        assert_eq!(err.code(), "INVALID_ARGUMENT");
+        let valid_cases = [
+            json!({}),
+            json!({ "max_tokens": MAX_TRANSCRIPT_READ_TOKENS, "max_items": MAX_TRANSCRIPT_READ_ITEMS }),
+            json!({ "tail": MAX_TRANSCRIPT_READ_ITEMS }),
+            json!({ "after_ordinal": 0 }),
+        ];
+        for actor in [Actor::owner(), lead] {
+            for extra in valid_cases.clone() {
+                let err = call(&actor, transcript_args(extra.clone()))
+                    .await
+                    .expect_err("fail closed until the cross-read lane lands");
+                assert_eq!(err.code(), "PERMISSION_DENIED", "{extra}");
+            }
+        }
+        let by_thread = json!({ "action": "read_transcript", "thread_id": "thread-x" });
+        let err = call(&Actor::owner(), by_thread).await.expect_err("denied");
+        assert_eq!(err.code(), "PERMISSION_DENIED");
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn red_before_green() -> Value {
+        let sha = "a".repeat(40);
+        json!({
+            "test_command": "cargo test -p akort-daemon --lib x",
+            "test_ids": ["x::y"],
+            "red_at_sha": sha,
+            "red_exit_code": 101,
+            "red_output_digest": "sha256:red",
+            "red_excerpt": "panicked",
+            "green_at_sha": sha,
+            "green_exit_code": 0,
+            "green_output_digest": "sha256:green",
+            "green_excerpt": "ok"
+        })
+    }
+
+    #[tokio::test]
+    async fn lane_complete_validates_red_before_green_and_routes_to_the_witness_hook() {
+        let (daemon, dir) = open_daemon("rbg");
+        let owner = Actor::owner();
+        let call = |args: Value| {
+            let (daemon, owner) = (&daemon, &owner);
+            async move {
+                dispatch_mcp_tool(daemon, owner, McpTool::LaneComplete, Access::Full, &args).await
+            }
+        };
+        let done = |rbg: Value| json!({ "action": "mark_done", "node_id": ids::NODE_MAP_VIEW, "red_before_green": rbg });
+        let hooked = call(done(red_before_green())).await.expect_err("hook");
+        assert_eq!(hooked.code(), "UNSUPPORTED");
+        let mut green_failed = red_before_green();
+        green_failed["green_exit_code"] = json!(1);
+        let mut red_passed = red_before_green();
+        red_passed["red_exit_code"] = json!(0);
+        let mut bad_sha = red_before_green();
+        bad_sha["red_at_sha"] = json!("HEAD");
+        let mut oversized = red_before_green();
+        oversized["red_excerpt"] = json!("x".repeat(akort_proto::MAX_TEST_EXCERPT_BYTES + 1));
+        let mut unknown = red_before_green();
+        unknown["extra"] = json!(1);
+        let mut missing = red_before_green();
+        missing
+            .as_object_mut()
+            .expect("object")
+            .remove("test_command");
+        for bad in [
+            green_failed,
+            red_passed,
+            bad_sha,
+            oversized,
+            unknown,
+            missing,
+            json!("x"),
+        ] {
+            let err = call(done(bad.clone())).await.expect_err("validator");
+            assert_eq!(err.code(), "INVALID_ARGUMENT", "{bad}");
+        }
+        let land = call(json!({
+            "action": "land_lane",
+            "node_id": ids::NODE_MAP_VIEW,
+            "head_sha": "a".repeat(40),
+            "red_before_green": red_before_green()
+        }))
+        .await
+        .expect_err("only mark_done carries evidence");
+        assert_eq!(land.code(), "INVALID_ARGUMENT");
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn agent_spawn_tools_reject_model_provider_and_effort_arguments() {
+        let (daemon, dir) = open_daemon("spawn-no-model");
+        let lead = Actor::agent(
+            "tok-lead",
+            ids::AGENT_COORDINATOR,
+            "lead",
+            ids::MISSION_LIVE,
+            1,
+            0,
+        );
+        for tool in McpTool::ALL
+            .into_iter()
+            .filter(|t| t.spawn_action().is_some())
+        {
+            for key in ["model", "provider", "effort", "model_key", "effort_key"] {
+                let err = dispatch_mcp_tool(
+                    &daemon,
+                    &lead,
+                    tool,
+                    Access::Full,
+                    &json!({ key: "x", "task": "t" }),
+                )
+                .await
+                .expect_err("override key is refused");
+                assert_eq!(err.code(), "INVALID_ARGUMENT", "{} {key}", tool.name());
+                assert!(
+                    err.to_string().contains(key),
+                    "{} {key}: {err}",
+                    tool.name()
+                );
+            }
+        }
         daemon.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }

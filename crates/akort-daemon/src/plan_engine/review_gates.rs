@@ -857,23 +857,20 @@ fn mission_fenced_blockers(
 ) -> Result<Vec<v1::Blocker>, DaemonError> {
     let mut out = Vec::new();
     for intent_key in state.internal.uncertain_outbox_intents.keys() {
-        let payload: Option<Vec<u8>> = sql
+        let agent_id: Option<String> = sql
             .query_row(
-                "SELECT payload FROM outbox WHERE intent_key = ?1",
-                rusqlite::params![intent_key],
+                "SELECT target_id FROM outbox
+                 WHERE intent_key = ?1 AND target_kind = 'agents' AND kind IN (?2, ?3, ?4)",
+                rusqlite::params![
+                    intent_key,
+                    crate::mission::OUTBOX_KIND_STEER,
+                    crate::mission::OUTBOX_KIND_SEND,
+                    crate::mission::OUTBOX_KIND_RESTART_AGENT
+                ],
                 |row| row.get(0),
             )
             .optional()
             .map_err(|_| DaemonError::Rejected(issue(IssueCode::Unsupported)))?;
-        let agent_id = payload
-            .and_then(|bytes| {
-                serde_json::from_slice::<crate::mission::AgentOutboxPayload>(&bytes).ok()
-            })
-            .map(|payload| match payload {
-                crate::mission::AgentOutboxPayload::Steer { agent_id, .. }
-                | crate::mission::AgentOutboxPayload::Send { agent_id, .. }
-                | crate::mission::AgentOutboxPayload::RestartAgent { agent_id, .. } => agent_id,
-            });
         let in_mission = agent_id.is_some_and(|agent| {
             crate::mission::mission_of_agent(state, &agent).as_deref() == Some(mission_id)
         });
@@ -985,6 +982,10 @@ fn completion_rejection(
 }
 
 pub(crate) fn mark_done(tx: &mut Tx, request: &v1::MarkDoneRequest) -> Decision {
+    // No attestation field is persisted yet, so any supplied evidence is refused, never dropped.
+    if request.attestation.is_some() {
+        return Err(crate::error::unsupported());
+    }
     let node_id = node_target(&request.meta)?;
     let mut node = live_node(tx, &node_id)?;
     expect_revision(&request.meta, node.revision)?;
@@ -1270,6 +1271,7 @@ mod tests {
                         expected_revision: 1,
                         ..Default::default()
                     }),
+                    attestation: None,
                 };
                 Ok(mark_done(tx, &request).expect_err("untriaged blocks"))
             })

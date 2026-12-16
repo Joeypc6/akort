@@ -1,37 +1,59 @@
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use akort_daemon::containment::ContainmentPolicy;
+use akort_daemon::containment::egress::EgressPolicy;
+use akort_daemon::harness::adapters::LocalOpenAiV1;
 use akort_daemon::harness::adapters::claude::McpBridge;
-use akort_daemon::harness::pool::AdapterConfigs;
+use akort_daemon::harness::adapters::local_v1::EndpointSource;
+use akort_daemon::harness::outage::models_uri;
+use akort_daemon::harness::pool::{AdapterConfigs, RuntimeAdapter};
+use akort_daemon::mesh::coord_tunnel::{CoordConfig, WakePrivacy};
+use akort_daemon::process::cgroup::{CgroupFs, ScopeFs, Undelegated};
+use akort_daemon::state::{AccountEndpoint, SecretRef};
 use akort_daemon::{Actor, AkortDaemon, DaemonConfig, v1};
+use base64::Engine;
 
 const POOL_SHUTDOWN: Duration = Duration::from_secs(5);
 const SERVER_DRAIN: Duration = Duration::from_secs(5);
+const BRIDGE_BINARY: &str = "akort-mcp-bridge";
 
 #[cfg(feature = "dev-insecure-plaintext")]
-const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
+const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
 [--workspace <id>=<dir>]... [--local-chat-workspace <dir>] [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
-[--adapter-bin <adapter>=<path>]... [--allow-insecure-plaintext-remote]";
+[--adapter-bin <adapter>=<path>]... \
+[--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
+[--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
+[--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
+[--mesh-lanes [--mesh-work-root <dir>]] [--allow-insecure-plaintext-remote]";
 
 #[cfg(not(feature = "dev-insecure-plaintext"))]
-const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--seed-atlas] \
+const USAGE: &str = "usage: akortd --state-dir <dir> [--listen 127.0.0.1:50051] [--listen-tls 0.0.0.0:50443] [--seed-atlas] \
 [--environment-id <id>] [--environment-name <name>] [--allow-uncontained-local-workers] \
 [--workspace <id>=<dir>]... [--local-chat-workspace <dir>] [--mcp-bridge <cmd> [--mcp-bridge-arg <arg>]...] \
-[--adapter-bin <adapter>=<path>]...";
+[--adapter-bin <adapter>=<path>]... \
+[--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]]... \
+[--cgroup-delegated <dir>] [--egress-trusted <ip:port>]... \
+[--coord-url https://<relay>] [--coord-operator-pub <b64url>] [--coord-generic-wake] [--coord-ca <pem>] \
+[--mesh-lanes [--mesh-work-root <dir>]]";
 
 /// Path-list (`:`-separated on unix) of `<id>=<dir>` entries, merged with `--workspace`.
 const WORKSPACES_ENV: &str = "AKORT_WORKSPACES";
 const LOCAL_CHAT_WORKSPACE: &str = "Local Chat";
 /// Command Claude sessions run as their stdio MCP server; overridden by `--mcp-bridge`.
 const MCP_BRIDGE_ENV: &str = "AKORT_MCP_BRIDGE";
+/// Mode 2 relay URL; `--coord-url` overrides it.
+const COORD_URL_ENV: &str = "AKORT_COORD_URL";
 
 struct Args {
     listen: Option<SocketAddr>,
+    listen_tls: Option<SocketAddr>,
     state_dir: PathBuf,
     seed_atlas: bool,
     local_chat_workspace: Option<PathBuf>,
@@ -41,8 +63,195 @@ struct Args {
     workspaces: Vec<(String, PathBuf)>,
     mcp_bridge: Option<McpBridge>,
     adapter_bins: Vec<(String, PathBuf)>,
+    route_endpoints: BTreeMap<String, AccountEndpoint>,
+    cgroup_delegated: Option<PathBuf>,
+    egress_trusted: Vec<SocketAddr>,
+    /// Contained git and lanes (origin dispatch and peer); needs exclusive cgroup v2 delegation.
+    mesh_lanes: bool,
+    mesh_work_root: Option<PathBuf>,
+    coord: Coord,
     #[cfg(feature = "dev-insecure-plaintext")]
     allow_insecure_plaintext_remote: bool,
+}
+
+/// Local /v1 routes from `--route-endpoint`, with the route epoch read from the account's `probe_epoch`.
+struct RouteEndpoints {
+    daemon: Arc<AkortDaemon>,
+    routes: BTreeMap<String, AccountEndpoint>,
+}
+
+impl EndpointSource for RouteEndpoints {
+    fn endpoint(&self, account_key: &str) -> Option<AccountEndpoint> {
+        self.routes.get(account_key).cloned()
+    }
+
+    fn route_epoch(&self, account_key: &str) -> u64 {
+        self.daemon.read(|state| {
+            state
+                .internal
+                .accounts
+                .get(account_key)
+                .map_or(0, |meta| meta.probe_epoch)
+        })
+    }
+}
+
+/// The `akort-mcp-bridge` installed next to this executable, run as its stdio MCP server.
+fn sibling_bridge(exe: &std::path::Path) -> Option<McpBridge> {
+    let path = exe.parent()?.join(BRIDGE_BINARY);
+    path.is_file().then(|| McpBridge {
+        command: path.to_string_lossy().into_owned(),
+        args: vec!["stdio".to_owned()],
+    })
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// An executable path the sandbox can mount: canonical, existing, and a `stdio` MCP server unless the operator gave args.
+fn normalize_bridge(bridge: McpBridge) -> Result<McpBridge, String> {
+    let refused = || {
+        format!(
+            "--mcp-bridge {}: must be the path of an existing, executable {BRIDGE_BINARY}",
+            bridge.command
+        )
+    };
+    if std::path::Path::new(&bridge.command).components().count() < 2 {
+        return Err(refused());
+    }
+    let path = std::fs::canonicalize(&bridge.command)
+        .ok()
+        .filter(|path| is_executable_file(path))
+        .ok_or_else(refused)?;
+    let args = if bridge.args.is_empty() {
+        vec!["stdio".to_owned()]
+    } else {
+        bridge.args
+    };
+    Ok(McpBridge {
+        command: path.to_string_lossy().into_owned(),
+        args,
+    })
+}
+
+/// Mode 2 serves paired clients' commits, so it opens only after boot reconciliation succeeded.
+async fn boot_then_mode2<T>(
+    daemon: &Arc<AkortDaemon>,
+    boot: impl Future<Output = Result<(), String>>,
+    config: CoordConfig,
+    start: impl FnOnce(&Arc<AkortDaemon>, CoordConfig) -> Result<T, akort_daemon::error::DaemonError>,
+) -> Result<T, String> {
+    boot.await?;
+    start(daemon, config).map_err(|error| format!("cannot start Mode 2: {error}"))
+}
+
+/// Makes every account's stored endpoint match the current flags: sets, replaces and clears, so a retired route is never probed.
+/// Also records the flags so an account connected after boot starts with its route.
+async fn reconcile_route_endpoints(
+    daemon: &AkortDaemon,
+    routes: &BTreeMap<String, AccountEndpoint>,
+) -> Result<usize, String> {
+    let wanted = routes.clone();
+    daemon
+        .host(move |tx| {
+            let mut changed = 0;
+            tx.internal().route_endpoints = wanted.clone();
+            for (account, meta) in tx.internal().accounts.iter_mut() {
+                let endpoint = wanted.get(account).cloned();
+                if meta.endpoint != endpoint {
+                    meta.endpoint = endpoint;
+                    changed += 1;
+                }
+            }
+            Ok(changed)
+        })
+        .await
+        .map_err(|status| status.to_string())?
+        .map_err(|rejection| format!("{rejection:?}"))
+}
+
+/// A startup check that `dir` is a real (not symlinked) writable cgroup v2 directory this process may delegate leases into.
+#[cfg(target_os = "linux")]
+fn probe_cgroup_delegation(dir: &std::path::Path) -> Result<(), String> {
+    use rustix::fs::{Access, AtFlags, FsWord, Mode, OFlags};
+
+    const CGROUP2_SUPER_MAGIC: FsWord = 0x6367_7270;
+    let open = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::open(dir, open, Mode::empty())
+        .map_err(|error| format!("cannot open {}: {error}", dir.display()))?;
+    let fs = rustix::fs::fstatfs(&fd)
+        .map_err(|error| format!("cannot stat {}: {error}", dir.display()))?;
+    if fs.f_type != CGROUP2_SUPER_MAGIC {
+        return Err(format!("{} is not on a cgroup v2 mount", dir.display()));
+    }
+    for leaf in [".", "cgroup.procs"] {
+        rustix::fs::accessat(&fd, leaf, Access::WRITE_OK, AtFlags::empty()).map_err(|error| {
+            format!(
+                "{} is not delegated to this user ({leaf}: {error})",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn probe_cgroup_delegation(_dir: &std::path::Path) -> Result<(), String> {
+    Err("cgroup v2 delegation is unsupported on this OS".to_owned())
+}
+
+/// Egress policy for sandboxed workers: private and loopback stay denied except these exact operator-trusted `ip:port`s.
+fn egress_policy(trusted: &[SocketAddr]) -> EgressPolicy {
+    trusted.iter().fold(EgressPolicy::new(), |policy, addr| {
+        policy.with_trusted_upstream(*addr)
+    })
+}
+
+/// Parses one `--route-endpoint`; errors never echo the value, which may carry a pasted credential.
+fn route_endpoint_entry(raw: &str) -> Result<(String, AccountEndpoint), String> {
+    let bad = |why: &str| format!("--route-endpoint: {why} (value not shown)");
+    let (account, rest) = raw
+        .split_once('=')
+        .filter(|(account, _)| !account.trim().is_empty())
+        .ok_or_else(|| bad("expected <account_key>=<https-url>[;secret=env:NAME|file:/abs]"))?;
+    let (url, secret) = match rest.split_once(';') {
+        Some((url, secret)) => (url, Some(secret)),
+        None => (rest, None),
+    };
+    if models_uri(url).is_none() {
+        return Err(bad(
+            "the url must be an https URL, or http on a loopback host, without credentials, query or fragment",
+        ));
+    }
+    let secret = secret
+        .map(|secret| match secret.strip_prefix("secret=") {
+            Some(source) => match source.split_once(':') {
+                Some(("env", name)) if !name.is_empty() => Ok(SecretRef::Env(name.to_owned())),
+                Some(("file", path)) if path.starts_with('/') => {
+                    Ok(SecretRef::File(path.to_owned()))
+                }
+                _ => Err(bad("the secret must be env:NAME or file:/abs/path")),
+            },
+            None => Err(bad("the only option is ;secret=env:NAME|file:/abs")),
+        })
+        .transpose()?;
+    Ok((
+        account.to_owned(),
+        AccountEndpoint {
+            url: url.to_owned(),
+            secret,
+        },
+    ))
 }
 
 /// Production adapter configs rooted at the daemon's (absolute) state dir; adapters missing required config refuse launches.
@@ -55,6 +264,12 @@ fn adapter_configs(args: &Args) -> Result<AdapterConfigs, String> {
     configs.claude.containment = ContainmentPolicy::new()
         .with_allow_uncontained_local_workers(args.allow_uncontained_local_workers);
     configs.claude.egress_proxy = true;
+    configs.claude.bridge_path = args.mcp_bridge.as_ref().and_then(|bridge| {
+        let path = PathBuf::from(&bridge.command);
+        (path.components().count() > 1)
+            .then(|| std::path::absolute(path).ok())
+            .flatten()
+    });
     configs.acp.state_dir = Some(state_dir.clone());
     configs.codex.state_dir = state_dir.join("codex");
     configs.opencode.state_dir = state_dir.join("opencode");
@@ -80,11 +295,69 @@ fn workspace_entry(raw: &str, source: &str) -> Result<(String, PathBuf), String>
     }
 }
 
+/// Mode 2 settings; without `url` Mode 2 is off and nothing leaves the host.
+#[derive(Debug, Default)]
+struct Coord {
+    url: Option<String>,
+    operator_pub: Option<[u8; 32]>,
+    generic_wake: bool,
+    ca: Option<PathBuf>,
+}
+
+impl Coord {
+    fn config(self) -> Result<CoordConfig, String> {
+        let tls = match &self.url {
+            Some(_) => Some(coord_tls(self.ca.as_deref())?),
+            None => None,
+        };
+        Ok(CoordConfig {
+            enabled: self.url.is_some(),
+            coordination_url: self.url.unwrap_or_default(),
+            operator_pub: self.operator_pub,
+            wake_privacy: match self.generic_wake {
+                true => WakePrivacy::Generic,
+                false => WakePrivacy::Typed,
+            },
+            tls,
+        })
+    }
+}
+
+/// Web PKI roots by default; `--coord-ca` replaces them for a relay behind a private CA.
+fn coord_tls(ca: Option<&std::path::Path>) -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    use rustls::pki_types::CertificateDer;
+    use rustls::pki_types::pem::PemObject;
+    let mut roots = rustls::RootCertStore::empty();
+    match ca {
+        None => roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
+        Some(path) => {
+            for cert in CertificateDer::pem_file_iter(path)
+                .map_err(|e| format!("--coord-ca {}: {e}", path.display()))?
+            {
+                let cert = cert.map_err(|e| format!("--coord-ca {}: {e}", path.display()))?;
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("--coord-ca {}: {e}", path.display()))?;
+            }
+            if roots.is_empty() {
+                return Err(format!("--coord-ca {}: no certificates", path.display()));
+            }
+        }
+    }
+    let config = rustls::ClientConfig::builder_with_provider(akort_mesh::tls::crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("coordination TLS: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(std::sync::Arc::new(config))
+}
+
 fn parse(
     mut argv: impl Iterator<Item = String>,
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Args, String> {
     let mut listen: Option<SocketAddr> = None;
+    let mut listen_tls: Option<SocketAddr> = None;
     let mut state_dir = None;
     let mut seed_atlas = false;
     let mut local_chat_workspace = None;
@@ -101,6 +374,9 @@ fn parse(
         .filter(|command| !command.is_empty());
     let mut bridge_args = Vec::new();
     let mut adapter_bins = Vec::new();
+    let mut route_endpoints = BTreeMap::new();
+    let mut cgroup_delegated = None;
+    let mut egress_trusted = Vec::new();
     for entry in env(WORKSPACES_ENV).iter().flat_map(std::env::split_paths) {
         let raw = entry
             .to_str()
@@ -109,6 +385,18 @@ fn parse(
             workspaces.push(workspace_entry(raw, WORKSPACES_ENV)?);
         }
     }
+    let mut mesh_lanes = false;
+    let mut mesh_work_root = None;
+    let mut coord = Coord {
+        url: env(COORD_URL_ENV)
+            .map(|raw| {
+                raw.into_string()
+                    .map_err(|raw| format!("{COORD_URL_ENV}: {raw:?} is not UTF-8"))
+            })
+            .transpose()?
+            .filter(|url| !url.trim().is_empty()),
+        ..Coord::default()
+    };
     #[cfg(feature = "dev-insecure-plaintext")]
     let mut allow_insecure_plaintext_remote = false;
     while let Some(arg) = argv.next() {
@@ -121,11 +409,20 @@ fn parse(
                         .map_err(|e| format!("--listen: {e}"))?,
                 );
             }
+            "--listen-tls" => {
+                listen_tls = Some(
+                    value("--listen-tls")?
+                        .parse()
+                        .map_err(|e| format!("--listen-tls: {e}"))?,
+                );
+            }
             "--state-dir" => state_dir = Some(PathBuf::from(value("--state-dir")?)),
             "--seed-atlas" => seed_atlas = true,
             "--local-chat-workspace" => {
                 local_chat_workspace = Some(PathBuf::from(value("--local-chat-workspace")?));
             }
+            "--mesh-lanes" => mesh_lanes = true,
+            "--mesh-work-root" => mesh_work_root = Some(PathBuf::from(value("--mesh-work-root")?)),
             "--allow-uncontained-local-workers" => allow_uncontained_local_workers = true,
             #[cfg(feature = "dev-insecure-plaintext")]
             "--allow-insecure-plaintext-remote" => allow_insecure_plaintext_remote = true,
@@ -146,9 +443,52 @@ fn parse(
             "--adapter-bin" => {
                 adapter_bins.push(workspace_entry(&value("--adapter-bin")?, "--adapter-bin")?)
             }
+            "--route-endpoint" => {
+                let (account, endpoint) = route_endpoint_entry(&value("--route-endpoint")?)?;
+                if route_endpoints.insert(account.clone(), endpoint).is_some() {
+                    return Err(format!("--route-endpoint: {account:?} is given twice"));
+                }
+            }
+            "--cgroup-delegated" => {
+                let dir = PathBuf::from(value("--cgroup-delegated")?);
+                if !dir.is_absolute() {
+                    return Err("--cgroup-delegated needs an absolute directory".to_owned());
+                }
+                cgroup_delegated = Some(dir);
+            }
+            "--egress-trusted" => {
+                let addr: SocketAddr = value("--egress-trusted")?
+                    .parse()
+                    .ok()
+                    .filter(|addr: &SocketAddr| {
+                        addr.port() != 0 && !addr.ip().to_canonical().is_unspecified()
+                    })
+                    .ok_or("--egress-trusted needs a specific ip:port")?;
+                egress_trusted.push(addr);
+            }
+            "--coord-url" => coord.url = Some(value("--coord-url")?),
+            "--coord-operator-pub" => {
+                let raw = value("--coord-operator-pub")?;
+                let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(raw.trim_end_matches('='))
+                    .map_err(|e| format!("--coord-operator-pub: {e}"))?;
+                coord.operator_pub = Some(bytes.try_into().map_err(|_| {
+                    "--coord-operator-pub: expected a 32-byte Ed25519 key".to_owned()
+                })?);
+            }
+            "--coord-generic-wake" => coord.generic_wake = true,
+            "--coord-ca" => coord.ca = Some(PathBuf::from(value("--coord-ca")?)),
             "-h" | "--help" => return Err(USAGE.to_owned()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
+    }
+    if let Some(url) = &coord.url {
+        akort_daemon::mesh::coord_tunnel::tunnel_url(url)
+            .map_err(|e| format!("--coord-url: {e}"))?;
+    } else if coord.operator_pub.is_some() || coord.generic_wake || coord.ca.is_some() {
+        return Err(
+            "--coord-operator-pub, --coord-generic-wake and --coord-ca need --coord-url".into(),
+        );
     }
     #[cfg(not(unix))]
     let listen = match listen {
@@ -165,6 +505,7 @@ fn parse(
     };
     Ok(Args {
         listen,
+        listen_tls,
         state_dir: state_dir.ok_or_else(|| format!("--state-dir is required\n{USAGE}"))?,
         seed_atlas,
         local_chat_workspace,
@@ -174,6 +515,12 @@ fn parse(
         workspaces,
         mcp_bridge,
         adapter_bins,
+        route_endpoints,
+        cgroup_delegated,
+        egress_trusted,
+        mesh_lanes,
+        mesh_work_root,
+        coord,
         #[cfg(feature = "dev-insecure-plaintext")]
         allow_insecure_plaintext_remote,
     })
@@ -224,6 +571,9 @@ async fn ensure_local_chat_project(daemon: &AkortDaemon) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("__lane-shim") {
+        return akort_daemon::mesh::lane_process::shim_main(std::env::args().skip(2));
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -233,6 +583,15 @@ async fn main() -> ExitCode {
         .init();
     let (mut args, adapter_configs) =
         match parse(std::env::args().skip(1), |name| std::env::var_os(name))
+            .and_then(|mut args| {
+                if args.mcp_bridge.is_none() {
+                    args.mcp_bridge = std::env::current_exe()
+                        .ok()
+                        .and_then(|exe| sibling_bridge(&exe));
+                }
+                args.mcp_bridge = args.mcp_bridge.take().map(normalize_bridge).transpose()?;
+                Ok(args)
+            })
             .and_then(|args| adapter_configs(&args).map(|configs| (args, configs)))
         {
             Ok(parsed) => parsed,
@@ -242,7 +601,9 @@ async fn main() -> ExitCode {
             }
         };
     if adapter_configs.claude.mcp_bridge.is_none() {
-        tracing::warn!("no --mcp-bridge / {MCP_BRIDGE_ENV}: claude sessions refuse to launch");
+        tracing::warn!(
+            "no --mcp-bridge / {MCP_BRIDGE_ENV} and no {BRIDGE_BINARY} next to akortd: claude sessions refuse to launch"
+        );
     }
     if let Some(directory) = args.local_chat_workspace.clone() {
         args.workspaces
@@ -261,6 +622,13 @@ async fn main() -> ExitCode {
     #[cfg(feature = "dev-insecure-plaintext")]
     {
         config = config.with_insecure_plaintext_remote(args.allow_insecure_plaintext_remote);
+    }
+    if let Some(root) = args.mesh_work_root.clone() {
+        if !args.mesh_lanes {
+            eprintln!("--mesh-work-root needs --mesh-lanes");
+            return ExitCode::from(2);
+        }
+        config = config.with_mesh_work_root(root);
     }
     if let Some(id) = args.environment_id {
         config.environment_id = Some(id);
@@ -294,8 +662,31 @@ async fn main() -> ExitCode {
         daemon.shutdown();
         return ExitCode::FAILURE;
     }
+    let _mesh_lanes = if args.mesh_lanes {
+        use akort_daemon::mesh::dispatch::{MeshLanesConfig, boot_mesh_lanes};
+        match boot_mesh_lanes(&daemon, MeshLanesConfig::production()).await {
+            Ok(lanes) => Some(lanes),
+            Err(error) => {
+                eprintln!("--mesh-lanes: {error}");
+                daemon.shutdown();
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let mesh_sweep = akort_daemon::mesh::host_keys::start(&daemon);
+    let coord_config = match args.coord.config() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("akortd: cannot start Mode 2: {error}");
+            daemon.shutdown();
+            return ExitCode::FAILURE;
+        }
+    };
     let mcp_authority = match akort_daemon::mcp::McpTokenAuthority::new() {
-        Ok(authority) => authority,
+        Ok(authority) => std::sync::Arc::new(authority),
         Err(error) => {
             eprintln!("akortd: cannot initialize MCP token authority: {error}");
             daemon.shutdown();
@@ -308,7 +699,7 @@ async fn main() -> ExitCode {
     );
     let mcp_gateway = akort_daemon::mcp::McpGateway::with_seams(
         daemon.clone(),
-        std::sync::Arc::new(mcp_authority),
+        mcp_authority.clone(),
         std::sync::Arc::new(mcp_pool),
         akort_daemon::mcp::McpGatewayConfig::new(),
         std::sync::Arc::new(akort_daemon::mcp::advisories::AdvisoryTracker::new()),
@@ -330,7 +721,13 @@ async fn main() -> ExitCode {
                 daemon.clone(),
                 mcp_gateway.advisories().clone(),
             )),
+            std::sync::Arc::new(akort_daemon::harness::transcript::TranscriptBridge::new(
+                turn_ledger.clone(),
+            )),
             std::sync::Arc::new(akort_daemon::harness::settle::SettlementBridge::new(
+                turn_ledger.clone(),
+            )),
+            std::sync::Arc::new(akort_daemon::harness::outage::HealthBridge::new(
                 turn_ledger.clone(),
             )),
             std::sync::Arc::new(akort_daemon::harness::pool::UsageRecorder::new(
@@ -347,13 +744,25 @@ async fn main() -> ExitCode {
             .clone()
             .expect("adapter_configs roots claude at the absolute state dir"),
         mcp_gateway.clone(),
-        Some(akort_daemon::containment::egress::EgressPolicy::new()),
+        Some(egress_policy(&args.egress_trusted)),
     );
-    let adapters = akort_daemon::harness::pool::AdapterRegistry::production_with(
+    let local_v1_config = adapter_configs.local_v1.clone();
+    let mut adapters = akort_daemon::harness::pool::AdapterRegistry::production_with(
         std::sync::Arc::new(akort_daemon::process::ProcfsHost),
-        Some(turn_observer),
+        Some(turn_observer.clone()),
         adapter_configs,
     );
+    if !args.route_endpoints.is_empty() {
+        let endpoints = Arc::new(RouteEndpoints {
+            daemon: daemon.clone(),
+            routes: args.route_endpoints.clone(),
+        });
+        adapters = adapters.with(Arc::new(
+            LocalOpenAiV1::new(local_v1_config)
+                .with_endpoints(endpoints)
+                .with_observer(turn_observer),
+        ));
+    }
     let adapters = match adapters.get("claude") {
         Some(claude) => adapters.with(std::sync::Arc::new(
             akort_daemon::harness::agent_sockets::WithAgentSockets::new(
@@ -367,6 +776,19 @@ async fn main() -> ExitCode {
         adapters = ?adapters.adapter_keys().collect::<Vec<_>>(),
         "adapter turn events feed the advisory tracker and turn settlement"
     );
+    let scopes: Arc<dyn ScopeFs> = match &args.cgroup_delegated {
+        Some(dir) => match probe_cgroup_delegation(dir) {
+            Ok(()) => Arc::new(CgroupFs::new(dir)),
+            Err(reason) => {
+                tracing::error!(%reason, "--cgroup-delegated is unusable: lease revocation stays Owner-confirm");
+                Arc::new(Undelegated)
+            }
+        },
+        None => {
+            tracing::info!("no --cgroup-delegated: lease revocation stays Owner-confirm");
+            Arc::new(Undelegated)
+        }
+    };
     let hibernator = std::sync::Arc::new(
         akort_daemon::harness::hibernation::Hibernator::new(
             daemon.clone(),
@@ -375,7 +797,11 @@ async fn main() -> ExitCode {
             std::sync::Arc::new(akort_daemon::process::ProcfsHost),
         )
         .with_registry(&adapters)
-        .with_launch_specs(workspaces.clone()),
+        .with_launch_specs(workspaces.clone())
+        .with_token_authority(mcp_authority.clone())
+        .with_scope_fs(scopes.clone())
+        // Boot registers an adopted seed here so its terminal callback settles.
+        .with_ledger(turn_ledger.clone()),
     );
     let mcp_drain_consumer =
         akort_daemon::harness::spawn_mcp_drain_consumer(daemon.clone(), mcp_gateway.pool().clone());
@@ -452,6 +878,33 @@ async fn main() -> ExitCode {
         }
         None => None,
     };
+    let tls_listener = match args.listen_tls {
+        Some(addr) => {
+            let bound = async {
+                let listener = tokio::net::TcpListener::bind(addr).await?;
+                let bound = listener.local_addr()?;
+                Ok::<_, std::io::Error>((listener, bound))
+            };
+            match bound.await {
+                Ok(bound) => Some(bound),
+                Err(error) => {
+                    eprintln!("akortd: cannot listen for TLS on {addr}: {error}");
+                    #[cfg(unix)]
+                    {
+                        let _ = std::fs::remove_file(&socket_path);
+                        let _ = std::fs::remove_file(&mcp_socket_path);
+                    }
+                    daemon.shutdown();
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => None,
+    };
+    let tls_note = tls_listener
+        .as_ref()
+        .map(|(_, bound)| format!(" listen_tls={bound}"))
+        .unwrap_or_default();
     let boot = async {
         let adopted = mcp_gateway
             .pool()
@@ -465,20 +918,35 @@ async fn main() -> ExitCode {
         akort_daemon::maintenance::boot_pass(&daemon, &verify_config)
             .await
             .map_err(|error| format!("maintenance boot pass failed: {error}"))?;
+        let reconciled = reconcile_route_endpoints(&daemon, &args.route_endpoints)
+            .await
+            .map_err(|error| format!("route endpoints not reconciled: {error}"))?;
+        tracing::info!(reconciled, "route endpoints match the flags");
         tracing::info!(adopted, settled = settled.len(), "boot reconciliation");
         Ok::<(), String>(())
     };
-    if let Err(message) = boot.await {
-        eprintln!("akortd: {message}");
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&socket_path);
-            let _ = std::fs::remove_file(&mcp_socket_path);
+    let started = boot_then_mode2(
+        &daemon,
+        boot,
+        coord_config,
+        akort_daemon::mesh::coord_tunnel::start,
+    )
+    .await;
+    // Held for the daemon's lifetime: dropping the handle turns Mode 2 off.
+    let _mode2 = match started {
+        Ok(mode2) => mode2,
+        Err(message) => {
+            eprintln!("akortd: {message}");
+            #[cfg(unix)]
+            {
+                let _ = std::fs::remove_file(&socket_path);
+                let _ = std::fs::remove_file(&mcp_socket_path);
+            }
+            mcp_drain_consumer.stop().await;
+            daemon.shutdown();
+            return ExitCode::FAILURE;
         }
-        mcp_drain_consumer.stop().await;
-        daemon.shutdown();
-        return ExitCode::FAILURE;
-    }
+    };
     let outbox_worker = akort_daemon::harness::runner::spawn_outbox_worker(
         &daemon,
         &adapters,
@@ -489,8 +957,20 @@ async fn main() -> ExitCode {
         daemon.clone(),
         verify_config.clone(),
     );
-    let revocation_worker =
-        akort_daemon::process::revocation::spawn_revocation_worker(daemon.clone());
+    let revocation_worker = akort_daemon::process::revocation::spawn_scoped_effects_worker(
+        daemon.clone(),
+        Arc::new(akort_daemon::process::ProcfsHost),
+        Arc::new(akort_daemon::process::revocation::PidfdKill),
+        scopes,
+    );
+    let supervisor = Arc::new(akort_daemon::harness::outage::Supervisor::new(
+        daemon.clone(),
+        adapters
+            .adapter_keys()
+            .filter_map(|key| adapters.get(key).map(|adapter| (key.to_owned(), adapter)))
+            .collect::<BTreeMap<String, Arc<dyn RuntimeAdapter>>>(),
+    ))
+    .spawn();
     let maintenance_task = akort_daemon::maintenance::spawn_maintenance(
         daemon.clone(),
         verify_config,
@@ -502,14 +982,14 @@ async fn main() -> ExitCode {
     #[cfg(unix)]
     match &tcp_listener {
         Some((_, bound)) => println!(
-            "akortd ready environment={} epoch={} socket={} mcp_socket={} listen={bound}",
+            "akortd ready environment={} epoch={} socket={} mcp_socket={} listen={bound}{tls_note}",
             daemon.environment_id(),
             daemon.stream_epoch(),
             socket_path.display(),
             mcp_socket_path.display()
         ),
         None => println!(
-            "akortd ready environment={} epoch={} socket={} mcp_socket={}",
+            "akortd ready environment={} epoch={} socket={} mcp_socket={}{tls_note}",
             daemon.environment_id(),
             daemon.stream_epoch(),
             socket_path.display(),
@@ -517,12 +997,17 @@ async fn main() -> ExitCode {
         ),
     }
     #[cfg(not(unix))]
-    if let Some((_, bound)) = &tcp_listener {
-        println!(
-            "akortd ready environment={} epoch={} listen={bound}",
+    match &tcp_listener {
+        Some((_, bound)) => println!(
+            "akortd ready environment={} epoch={} listen={bound}{tls_note}",
             daemon.environment_id(),
             daemon.stream_epoch()
-        );
+        ),
+        None => println!(
+            "akortd ready environment={} epoch={}{tls_note}",
+            daemon.environment_id(),
+            daemon.stream_epoch()
+        ),
     }
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -534,67 +1019,47 @@ async fn main() -> ExitCode {
     });
 
     let mut stop_seen = stop_rx.clone();
-    #[cfg(unix)]
-    let serve = async {
+    let stopped = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+        let _ = rx.wait_for(|v| *v).await;
+    };
+    let tcp_fut = async {
         match tcp_listener {
             Some((tcp, _)) => {
-                let mut rx_uds = stop_rx.clone();
-                let mut rx_mcp = stop_rx.clone();
-                let mut rx_tcp = stop_rx;
-                let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
-                    uds_listener,
-                    daemon.clone(),
-                    async move {
-                        let _ = rx_uds.wait_for(|v| *v).await;
-                    },
-                );
-                let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
-                    mcp_uds_listener,
-                    mcp_gateway.clone(),
-                    async move {
-                        let _ = rx_mcp.wait_for(|v| *v).await;
-                    },
-                );
-                let tcp_fut = akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
-                    let _ = rx_tcp.wait_for(|v| *v).await;
-                });
-                tokio::try_join!(uds_fut, mcp_fut, tcp_fut).map(|((), (), ())| ())
+                akort_daemon::serve_with_shutdown(tcp, daemon.clone(), stopped(stop_rx.clone()))
+                    .await
             }
-            None => {
-                let mut rx_uds = stop_rx.clone();
-                let mut rx_mcp = stop_rx;
-                let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
-                    uds_listener,
-                    daemon.clone(),
-                    async move {
-                        let _ = rx_uds.wait_for(|v| *v).await;
-                    },
-                );
-                let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
-                    mcp_uds_listener,
-                    mcp_gateway.clone(),
-                    async move {
-                        let _ = rx_mcp.wait_for(|v| *v).await;
-                    },
-                );
-                tokio::try_join!(uds_fut, mcp_fut).map(|((), ())| ())
-            }
+            None => Ok(()),
         }
     };
-
-    #[cfg(not(unix))]
-    let serve = async {
-        match tcp_listener {
-            Some((tcp, _)) => {
-                let mut rx_tcp = stop_rx;
-                akort_daemon::serve_with_shutdown(tcp, daemon.clone(), async move {
-                    let _ = rx_tcp.wait_for(|v| *v).await;
-                })
+    let tls_fut = async {
+        match tls_listener {
+            Some((tls, _)) => {
+                akort_daemon::mesh::transport::serve_tls_listener_with_shutdown(
+                    daemon.clone(),
+                    tls,
+                    stopped(stop_rx.clone()),
+                )
                 .await
             }
             None => Ok(()),
         }
     };
+    #[cfg(unix)]
+    let serve = async {
+        let uds_fut = akort_daemon::server::serve_unix_listener_with_shutdown(
+            uds_listener,
+            daemon.clone(),
+            stopped(stop_rx.clone()),
+        );
+        let mcp_fut = akort_daemon::mcp::serve_mcp_uds_with_shutdown(
+            mcp_uds_listener,
+            mcp_gateway.clone(),
+            stopped(stop_rx.clone()),
+        );
+        tokio::try_join!(uds_fut, mcp_fut, tcp_fut, tls_fut).map(|((), (), (), ())| ())
+    };
+    #[cfg(not(unix))]
+    let serve = async { tokio::try_join!(tcp_fut, tls_fut).map(|((), ())| ()) };
     tokio::pin!(serve);
 
     let finished = tokio::select! {
@@ -635,10 +1100,12 @@ async fn main() -> ExitCode {
 
     signal_task.abort();
     let _ = signal_task.await;
+    supervisor.abort();
     mcp_drain_consumer.stop().await;
     let _ = hibernation_task.await;
     daemon.shutdown();
     let _ = tokio::join!(verify_worker, revocation_worker, maintenance_task);
+    let _ = mesh_sweep.await;
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -743,7 +1210,469 @@ mod tests {
             configs.claude.egress_proxy,
             "claude reaches its provider through the agent's egress proxy"
         );
+        assert_eq!(
+            configs.claude.bridge_path,
+            Some(PathBuf::from("/usr/bin/akort-mcp")),
+            "the egress forwarder is the same bridge binary"
+        );
         assert_eq!(configs.acp.binary, PathBuf::from("/opt/ag/bin/antigravity"));
+    }
+
+    #[test]
+    fn route_endpoints_and_the_delegated_cgroup_parse() {
+        let parsed = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--route-endpoint",
+                "acct-a=https://llm.example:8443/v1;secret=env:LLM_KEY",
+                "--route-endpoint",
+                "acct-b=https://b.example;secret=file:/etc/akort/b.key",
+                "--route-endpoint",
+                "acct-c=http://127.0.0.1:8080",
+                "--cgroup-delegated",
+                "/sys/fs/cgroup/akort",
+            ]),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.route_endpoints["acct-a"],
+            AccountEndpoint {
+                url: "https://llm.example:8443/v1".into(),
+                secret: Some(SecretRef::Env("LLM_KEY".into())),
+            }
+        );
+        assert_eq!(
+            parsed.route_endpoints["acct-b"].secret,
+            Some(SecretRef::File("/etc/akort/b.key".into()))
+        );
+        assert_eq!(parsed.route_endpoints["acct-c"].secret, None);
+        assert_eq!(
+            parsed.cgroup_delegated,
+            Some(PathBuf::from("/sys/fs/cgroup/akort"))
+        );
+        let bare = parse(args(&["--state-dir", "/s"]), no_env).unwrap();
+        assert!(bare.route_endpoints.is_empty() && bare.cgroup_delegated.is_none());
+    }
+
+    #[test]
+    fn malformed_route_endpoints_and_cgroup_dirs_are_startup_errors() {
+        for bad in [
+            "acct",
+            "=https://x",
+            "acct=ftp://x",
+            "acct=https://x;secret=env:",
+            "acct=https://x;secret=file:relative",
+            "acct=https://x;secret=vault:k",
+            "acct=https://x;token=env:K",
+        ] {
+            assert!(
+                parse(
+                    args(&["--state-dir", "/s", "--route-endpoint", bad]),
+                    no_env
+                )
+                .is_err(),
+                "{bad:?}"
+            );
+        }
+        let twice = args(&[
+            "--state-dir",
+            "/s",
+            "--route-endpoint",
+            "a=https://x",
+            "--route-endpoint",
+            "a=https://y",
+        ]);
+        assert!(parse(twice, no_env).is_err());
+        let relative = args(&["--state-dir", "/s", "--cgroup-delegated", "cg"]);
+        assert!(parse(relative, no_env).is_err());
+    }
+
+    fn held_agent(account: &str) -> akort_daemon::state::AgentMeta {
+        let mut meta: akort_daemon::state::AgentMeta = serde_json::from_value(serde_json::json!({
+            "mission_id": "m", "turn_id": "t", "explicit_stop": false, "recovery_paused": false,
+            "failback_pending": false, "route_ordinal": 0, "reconnect_attempts": 0, "ordinal": 0
+        }))
+        .unwrap();
+        meta.hold = Some(akort_daemon::state::AgentHold {
+            reason: akort_daemon::state::HoldReason::Outage {
+                account: account.to_owned(),
+                class: akort_daemon::v1::ErrorClass::TransientNetwork as i32,
+                retry_after_until_ms: None,
+                resets_at: None,
+            },
+            since_ms: 1,
+        });
+        meta
+    }
+
+    fn endpoint(url: &str) -> AccountEndpoint {
+        AccountEndpoint {
+            url: url.to_owned(),
+            secret: None,
+        }
+    }
+
+    fn coord_args(list: &[&str], url: Option<&str>) -> Result<Args, String> {
+        let vars: Vec<(&str, &str)> = url.map(|url| (COORD_URL_ENV, url)).into_iter().collect();
+        parse(args(list), env(&vars))
+    }
+
+    #[test]
+    fn without_coord_url_mode2_is_off() {
+        let parsed = coord_args(&["--state-dir", "/tmp/s"], None).expect("parse");
+        let config = parsed.coord.config().expect("config");
+        assert!(!config.enabled);
+        assert!(config.tls.is_none(), "no TLS config, no egress");
+        let blank = coord_args(&["--state-dir", "/tmp/s"], Some(" ")).expect("parse");
+        assert!(!blank.coord.config().expect("config").enabled);
+    }
+
+    #[tokio::test]
+    async fn mode2_never_starts_when_boot_reconciliation_fails() {
+        let dir = std::env::temp_dir().join(format!("akortd-mode2-boot-{}", std::process::id()));
+        let daemon = Arc::new(AkortDaemon::open(DaemonConfig::new(&dir)).unwrap());
+        let config = || {
+            coord_args(&["--state-dir", "/tmp/s"], None)
+                .expect("parse")
+                .coord
+                .config()
+                .expect("config")
+        };
+        let started = std::sync::atomic::AtomicUsize::new(0);
+        let start = |_: &Arc<AkortDaemon>, _: CoordConfig| {
+            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+
+        let failed = boot_then_mode2(
+            &daemon,
+            async { Err("reconcile failed".to_owned()) },
+            config(),
+            start,
+        )
+        .await;
+        assert_eq!(failed, Err("reconcile failed".to_owned()));
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        boot_then_mode2(&daemon, async { Ok(()) }, config(), start)
+            .await
+            .expect("boot ok");
+        assert_eq!(started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CountingConnector(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl akort_daemon::mesh::coord_tunnel::TunnelConnector for CountingConnector {
+        type Link = akort_mesh::tunnel::TunnelClient;
+
+        fn connect(
+            &self,
+            _: akort_mesh::tunnel::DeliveryCursor,
+        ) -> impl Future<Output = Result<Self::Link, akort_mesh::tunnel::TunnelError>> + Send
+        {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending()
+        }
+    }
+
+    struct CountingHttp(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl akort_daemon::mesh::coord_tunnel::CoordHttp for CountingHttp {
+        fn send(
+            &self,
+            _: akort_daemon::mesh::coord_tunnel::HttpRequest,
+        ) -> impl Future<
+            Output = Result<
+                akort_daemon::mesh::coord_tunnel::HttpReply,
+                akort_daemon::error::DaemonError,
+            >,
+        > + Send {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_without_a_route_flag_never_proves_a_hold_against_the_retired_endpoint() {
+        let dir = std::env::temp_dir().join(format!("akortd-reconcile-{}", std::process::id()));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).unwrap();
+        daemon
+            .host(|tx| {
+                for (account, url) in [
+                    ("acct-a", "https://a-old.example"),
+                    ("acct-b", "https://b-old.example"),
+                ] {
+                    tx.internal()
+                        .accounts
+                        .entry(account.to_owned())
+                        .or_default()
+                        .endpoint = Some(endpoint(url));
+                    tx.internal()
+                        .agents
+                        .insert(format!("agent-{account}"), held_agent(account));
+                }
+                tx.internal()
+                    .accounts
+                    .entry("acct-c".to_owned())
+                    .or_default()
+                    .endpoint = Some(endpoint("https://c-old.example"));
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let probed = |daemon: &AkortDaemon| {
+            daemon.read(|state| {
+                akort_daemon::harness::outage::due_set(state, i64::MAX)
+                    .into_iter()
+                    .map(|due| (due.account, due.endpoint.map(|endpoint| endpoint.url)))
+                    .collect::<BTreeMap<_, _>>()
+            })
+        };
+        assert_eq!(
+            probed(&daemon)["acct-a"].as_deref(),
+            Some("https://a-old.example")
+        );
+
+        let routes = BTreeMap::from([("acct-b".to_owned(), endpoint("https://b-new.example"))]);
+        assert_eq!(
+            reconcile_route_endpoints(&daemon, &routes).await.unwrap(),
+            3
+        );
+        let after = probed(&daemon);
+        assert_eq!(
+            after["acct-a"], None,
+            "A's flag is gone, so its old endpoint is not a probe target"
+        );
+        assert_eq!(after["acct-b"].as_deref(), Some("https://b-new.example"));
+        assert_eq!(
+            reconcile_route_endpoints(&daemon, &routes).await.unwrap(),
+            0
+        );
+
+        assert_eq!(
+            reconcile_route_endpoints(&daemon, &BTreeMap::new())
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            probed(&daemon).values().all(Option::is_none),
+            "no flag clears every route"
+        );
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn without_coord_url_akortd_attempts_no_connection() {
+        let dir = std::env::temp_dir().join(format!("akortd-mode2-off-{}", std::process::id()));
+        let daemon = AkortDaemon::open(DaemonConfig::new(&dir)).expect("daemon");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let config = || {
+            coord_args(&["--state-dir", "/tmp/s"], None)
+                .expect("parse")
+                .coord
+                .config()
+                .expect("config")
+        };
+        let tunnel = akort_daemon::mesh::coord_tunnel::start_with(
+            &daemon,
+            &config(),
+            CountingConnector(attempts.clone()),
+            CountingHttp(attempts.clone()),
+        )
+        .expect("off");
+        assert!(tunnel.is_none());
+        let production = akort_daemon::mesh::coord_tunnel::start(&daemon, config()).expect("off");
+        assert!(production.is_none());
+        tokio::task::yield_now().await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
+        daemon.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn route_inputs_follow_the_local_v1_url_policy_and_never_echo_the_value() {
+        for bad in [
+            "acct=http://example.com",
+            "acct=https://user:hunter2@example.com",
+            "acct=https://example.com?key=hunter2",
+            "acct=https://exa mple.com#hunter2",
+            "acct=https://example.com:0",
+            "acct=hunter2",
+            "acct=https://example.com;secret=file:hunter2",
+        ] {
+            let error = route_endpoint_entry(bad).unwrap_err();
+            assert!(
+                !error.contains("hunter2") && !error.contains("example.com"),
+                "{error}"
+            );
+        }
+        assert!(route_endpoint_entry("acct=http://[::1]:8080").is_ok());
+    }
+
+    #[test]
+    fn an_explicit_bridge_path_is_canonical_and_serves_stdio_like_the_sibling_default() {
+        let dir = std::env::temp_dir().join(format!("akortd-explicit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join(BRIDGE_BINARY);
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        std::fs::write(&real, b"").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let canonical = std::fs::canonicalize(&real).unwrap();
+
+        let explicit = parse(
+            args(&["--state-dir", "/s", "--mcp-bridge", link.to_str().unwrap()]),
+            no_env,
+        )
+        .unwrap();
+        let normalized = normalize_bridge(explicit.mcp_bridge.clone().unwrap()).unwrap();
+        assert_eq!(normalized.command, canonical.to_string_lossy());
+        assert_eq!(
+            normalized.args,
+            ["stdio"],
+            "the path-only form selects the stdio MCP server"
+        );
+        let sibling = normalize_bridge(sibling_bridge(&dir.join("akortd")).unwrap()).unwrap();
+        assert_eq!(sibling, normalized);
+
+        let configs = adapter_configs(&Args {
+            mcp_bridge: Some(normalized.clone()),
+            ..explicit
+        })
+        .unwrap();
+        assert_eq!(configs.claude.mcp_bridge, Some(normalized));
+        assert_eq!(configs.claude.bridge_path, Some(canonical));
+
+        let custom = McpBridge {
+            command: real.to_string_lossy().into_owned(),
+            args: vec!["--stdio".into()],
+        };
+        assert_eq!(normalize_bridge(custom).unwrap().args, ["--stdio"]);
+        let not_a_launchable_path = [
+            "akort-mcp-bridge-not-here".to_owned(),
+            "/nonexistent/akort-mcp-bridge".to_owned(),
+            "Cargo.toml".to_owned(),
+            plain.to_string_lossy().into_owned(),
+        ];
+        for refused in not_a_launchable_path {
+            let bridge = McpBridge {
+                command: refused.clone(),
+                args: Vec::new(),
+            };
+            assert!(normalize_bridge(bridge).is_err(), "{refused}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_delegated_cgroup_subtree_is_probed_at_startup() {
+        assert!(probe_cgroup_delegation(std::path::Path::new("/nonexistent/akort")).is_err());
+        let tmp = std::env::temp_dir();
+        let error = probe_cgroup_delegation(&tmp).unwrap_err();
+        assert!(
+            error.contains("cgroup v2") || error.contains("delegated"),
+            "{error}"
+        );
+        if let Some(own) = akort_daemon::process::cgroup::self_delegated_root() {
+            probe_cgroup_delegation(&own).unwrap();
+            let link = tmp.join(format!("akortd-cgroup-link-{}", std::process::id()));
+            std::os::unix::fs::symlink(&own, &link).unwrap();
+            let followed = probe_cgroup_delegation(&link);
+            std::fs::remove_file(&link).unwrap();
+            assert!(
+                followed.is_err(),
+                "the operational open refuses a symlinked root"
+            );
+        }
+    }
+
+    #[test]
+    fn coord_url_must_be_https() {
+        for url in [
+            "http://relay.example",
+            "relay.example",
+            "https://",
+            "https://r.example/?x",
+        ] {
+            assert!(
+                coord_args(&["--state-dir", "/tmp/s", "--coord-url", url], None).is_err(),
+                "{url}"
+            );
+            assert!(
+                coord_args(&["--state-dir", "/tmp/s"], Some(url)).is_err(),
+                "env {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_egress_upstreams_are_exact_addresses() {
+        use akort_daemon::containment::egress::validate_egress_target;
+
+        let parsed = parse(
+            args(&[
+                "--state-dir",
+                "/s",
+                "--egress-trusted",
+                "127.0.0.1:8080",
+                "--egress-trusted",
+                "[::1]:9090",
+            ]),
+            no_env,
+        )
+        .unwrap();
+        let policy = egress_policy(&parsed.egress_trusted);
+        let at = |raw: &str| validate_egress_target(raw.parse().unwrap(), &policy);
+        assert!(at("127.0.0.1:8080").is_ok() && at("[::1]:9090").is_ok());
+        assert!(
+            at("127.0.0.1:8081").is_err(),
+            "a neighbouring port stays denied"
+        );
+        assert!(at("10.0.0.5:8080").is_err());
+        assert!(
+            validate_egress_target("127.0.0.1:8080".parse().unwrap(), &egress_policy(&[])).is_err()
+        );
+        for bad in [
+            "127.0.0.1",
+            "0.0.0.0:80",
+            "[::ffff:0.0.0.0]:80",
+            "127.0.0.1:0",
+            "localhost:80",
+        ] {
+            let raw = ["--state-dir", "/s", "--egress-trusted", bad];
+            assert!(parse(args(&raw), no_env).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_default_bridge_is_the_sibling_binary_when_it_exists() {
+        let dir = std::env::temp_dir().join(format!("akortd-bridge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("akortd");
+        assert_eq!(sibling_bridge(&exe), None);
+        std::fs::write(dir.join(BRIDGE_BINARY), b"").unwrap();
+        let bridge = sibling_bridge(&exe).unwrap();
+        assert_eq!(PathBuf::from(&bridge.command), dir.join(BRIDGE_BINARY));
+        assert_eq!(bridge.args, ["stdio"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn usage_lists_the_route_and_cgroup_flags() {
+        let help = parse(args(&["--help"]), no_env).err().unwrap();
+        assert!(help.contains("--route-endpoint") && help.contains("--cgroup-delegated"));
     }
 
     #[test]
@@ -757,6 +1686,10 @@ mod tests {
         assert_eq!(
             configs.claude.mcp_bridge.map(|bridge| bridge.command),
             Some("akort-mcp".to_owned())
+        );
+        assert_eq!(
+            configs.claude.bridge_path, None,
+            "a bare command name is not a path the sandbox can mount"
         );
         let state_dir = configs.claude.state_dir.unwrap();
         assert!(state_dir.is_absolute() && state_dir.ends_with("rel/state"));
@@ -780,5 +1713,61 @@ mod tests {
         )
         .unwrap();
         assert!(adapter_configs(&unknown).is_err());
+    }
+
+    #[test]
+    fn coord_flags_build_an_enabled_config() {
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([4u8; 32]);
+        let parsed = coord_args(
+            &[
+                "--state-dir",
+                "/tmp/s",
+                "--coord-url",
+                "https://relay.example",
+                "--coord-operator-pub",
+                &key,
+                "--coord-generic-wake",
+            ],
+            Some("http://ignored.example"),
+        )
+        .expect("flag overrides env");
+        let config = parsed.coord.config().expect("config");
+        assert!(config.enabled);
+        assert_eq!(config.coordination_url, "https://relay.example");
+        assert_eq!(config.operator_pub, Some([4; 32]));
+        assert_eq!(config.wake_privacy, WakePrivacy::Generic);
+        assert!(config.tls.is_some());
+    }
+
+    #[test]
+    fn coord_options_need_a_url_and_valid_values() {
+        assert!(coord_args(&["--state-dir", "/tmp/s", "--coord-generic-wake"], None).is_err());
+        assert!(
+            coord_args(
+                &[
+                    "--state-dir",
+                    "/tmp/s",
+                    "--coord-url",
+                    "https://r.example",
+                    "--coord-operator-pub",
+                    "AAAA"
+                ],
+                None
+            )
+            .is_err()
+        );
+        let missing = coord_args(
+            &[
+                "--state-dir",
+                "/tmp/s",
+                "--coord-url",
+                "https://r.example",
+                "--coord-ca",
+                "/nonexistent.pem",
+            ],
+            None,
+        )
+        .expect("parse");
+        assert!(missing.coord.config().is_err());
     }
 }

@@ -80,7 +80,7 @@ impl AdvisoryTrigger {
 }
 
 /// Full identity of the session that produced a sample: its `session_handles` key and generation.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct SampleSession {
     pub harness_key: String,
     pub provider_key: String,
@@ -88,7 +88,7 @@ pub struct SampleSession {
     pub session_gen: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UsageSample {
     pub context_tokens: u64,
     pub cumulative_input_tokens: u64,
@@ -100,7 +100,7 @@ pub struct UsageSample {
 }
 
 /// Tokens of one runtime-reported usage unit (a model call, or a turn when the runtime only reports that); unreported fields stay 0/`None`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CallUsage {
     /// Unique within the producing session: the delivering `intent_key`, plus a step index for per-call runtimes.
     pub call_key: String,
@@ -552,6 +552,7 @@ async fn write_advisory(
                     marker_id,
                     label: trigger.text(),
                 })),
+                attachments: Vec::new(),
             });
             Ok(Some(crate::state::ref_id(&parent.r#ref)))
         })

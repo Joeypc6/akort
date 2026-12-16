@@ -15,6 +15,8 @@ pub enum ApiError {
     StaleTimestamp,
     SourceMismatch,
     Unauthorized,
+    /// 403 with a specific code such as `signer_not_enrolled`.
+    Forbidden(&'static str),
     NotFound,
     /// 409: `handle_exists`, `sender_mismatch`, `replay`.
     Conflict(&'static str),
@@ -38,7 +40,7 @@ impl ApiError {
 
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Validation(code) | Self::Conflict(code) => code,
+            Self::Validation(code) | Self::Conflict(code) | Self::Forbidden(code) => code,
             Self::UnknownField => "unknown_field",
             Self::BadSignature => "bad_signature",
             Self::StaleTimestamp => "stale_timestamp",
@@ -70,6 +72,7 @@ impl ResponseError for ApiError {
             | Self::StaleTimestamp
             | Self::SourceMismatch => StatusCode::BAD_REQUEST,
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,

@@ -88,11 +88,15 @@ fn target(window: &Option<v1::Window>) -> v1::Target {
 macro_rules! respond {
     ($resp:ident, $paged:expr) => {{
         let paged = $paged;
-        Ok(v1::$resp {
+        // Only some list responses carry fields beyond rows/page/at (e.g. ListTranscript's cursor).
+        #[allow(clippy::needless_update)]
+        let response = v1::$resp {
             rows: paged.rows,
             page: Some(paged.page),
             at: Some(paged.at),
-        })
+            ..Default::default()
+        };
+        Ok(response)
     }};
 }
 
@@ -187,6 +191,11 @@ impl Shared {
         &self,
         req: v1::ListTranscriptRequest,
     ) -> R<v1::ListTranscriptResponse> {
+        if req.bounds.is_some() {
+            return Err(ClientError::IncompatibleProtocol(
+                akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED.to_owned(),
+            ));
+        }
         let w = self.world.lock();
         let t = target(&req.window);
         let rows = w

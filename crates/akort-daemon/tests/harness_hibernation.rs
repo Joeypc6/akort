@@ -1889,6 +1889,22 @@ mod gated_dispatch {
             assert!(self.has_marker(&format!("send_outcome_unknown:{cause}")));
         }
 
+        /// The Owner's ResumeAgent, which closes the coordinator's Sends held for an unknowable outcome.
+        async fn owner_close(&self) {
+            let receipt = self
+                .daemon
+                .submit(
+                    &owner(),
+                    v1::ResumeAgentRequest {
+                        meta: meta(entity(ids::AGENT_COORDINATOR), 0),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("owner close");
+            assert_accepted(&receipt);
+        }
+
         async fn set_coordinator_waiting(&self) {
             store::write(&self.daemon, |tx| {
                 let mut agent = tx
@@ -1941,7 +1957,8 @@ mod gated_dispatch {
     }
 
     #[tokio::test]
-    async fn reconcile_closes_an_unknowable_send_without_redispatch_and_the_next_send_succeeds() {
+    async fn reconcile_holds_an_unknowable_send_until_the_owner_closes_it_and_the_next_send_succeeds()
+     {
         let rig = SeededRig::hibernated("d1-reconcile-send").await;
         rig.hibernator.wake(&rig.session).await.expect("wake");
         let receipt = rig.send("stuck").await;
@@ -1957,8 +1974,15 @@ mod gated_dispatch {
             "an unknown Send is never re-dispatched"
         );
         assert_eq!(report.uncertain, 1, "{report:?}");
+        rig.daemon
+            .drain_agent_outbox_gated(&runner, rig.hibernator.clone())
+            .await
+            .expect("drain");
+        assert_eq!(rig.daemon.uncertain_outbox_intents().len(), 1, "still held");
+        assert_eq!(rig.unsettled_sends(), 1);
+        rig.owner_close().await;
         assert!(rig.daemon.uncertain_outbox_intents().is_empty());
-        rig.assert_closed_unknown(&receipt, "reconcile").await;
+        rig.assert_closed_unknown(&receipt, "owner").await;
         rig.send("after reconcile").await;
         assert_eq!(rig.unsettled_sends(), 1);
     }
@@ -2105,22 +2129,20 @@ mod gated_dispatch {
             _ => Ok(()),
         }));
         rig.drain_with(&runner).await;
-        let turn_id = rig.coordinator().1.expect("turn");
-        let moved = rig
-            .daemon
-            .submit(
-                &owner(),
-                v1::SteerRequest {
-                    meta: meta(SeededRig::coordinator_target(), 0),
-                    turn_id,
-                    method: Some(v1::SteerMethod::SafeRestart as i32),
-                    message_ref: Some(rig.stage("move the turn").await),
-                    promote_item_id: None,
-                },
-            )
+        // A Steer no longer moves the turn at enqueue (D2a); move it as a begun SafeRestart would.
+        rig.daemon
+            .host(|tx| {
+                let meta = tx
+                    .internal()
+                    .agents
+                    .get_mut(ids::AGENT_COORDINATOR)
+                    .unwrap();
+                meta.turn_generation += 1;
+                Ok(())
+            })
             .await
-            .expect("safe restart steer");
-        assert_accepted(&moved);
+            .expect("host")
+            .expect("move the turn");
         *runner.reconcile.lock().unwrap() = Some(akort_daemon::ReconcileOutcome::Confirmed(
             DispatchAck::new("late-ack"),
         ));
@@ -2157,7 +2179,9 @@ mod gated_dispatch {
         rig.drain_with(&runner).await;
         rig.drain_with(&runner).await;
         assert_eq!(runner.seen().len(), 1, "dispatched exactly once");
-        rig.assert_closed_unknown(&send, "reconcile").await;
+        assert_eq!(rig.unsettled_sends(), 1, "held for the Owner across drains");
+        rig.owner_close().await;
+        rig.assert_closed_unknown(&send, "owner").await;
     }
 
     #[tokio::test]
@@ -3760,5 +3784,891 @@ mod dispatch_runner {
             phase(&receipt(&daemon, &queued.client_request_id).await),
             v1::ReceiptPhase::Accepted
         );
+    }
+}
+
+#[tokio::test]
+async fn boot_does_not_resume_a_second_account_while_the_first_is_held() {
+    let rig = Rig::new("review-boot-hold");
+    let held = key("a1", "previous");
+    let resume = key("a1", "current");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    rig.warm(&held, 0).await;
+    rig.warm(&resume, 0).await;
+    let cold = rig.hibernator.hibernate(&resume).await.unwrap();
+
+    let (held_key, resume_key) = (held.clone(), resume.clone());
+    store::write(&rig.daemon, move |tx| {
+        let pending = store::reserve_resume(tx, &resume_key, cold.fence(), false)?;
+        assert_eq!(pending.launch_marker, LaunchMarker::PreSpawn);
+        let previous = store::load(tx.sql, &held_key)?.expect("previous session");
+        store::hold_for_recovery(tx, &held_key, previous.fence())?;
+        Ok(())
+    })
+    .await
+    .expect("persist the resume reservation and the independently held account");
+
+    struct UnknownHost;
+    impl ProcessHost for UnknownHost {
+        fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+            Liveness::Unknown
+        }
+    }
+
+    let Rig {
+        _dir,
+        daemon,
+        clock,
+        sampler,
+        claude,
+        hibernator,
+    } = rig;
+    drop(hibernator);
+    common::shutdown(daemon);
+    let daemon = AkortDaemon::open(DaemonConfig::new(_dir.path()).with_clock(clock.clone()))
+        .expect("reopen daemon");
+    let hibernator = Hibernator::new(daemon.clone(), sampler, clock, Arc::new(UnknownHost))
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", claude.clone());
+    let before = resume_calls(&claude);
+    let outcomes = hibernator
+        .reconcile_on_boot()
+        .await
+        .expect("boot reconciliation");
+    assert_eq!(get(&daemon, &held).await.state, HandleState::RecoveryHold);
+    assert_eq!(
+        resume_calls(&claude),
+        before,
+        "boot must leave the alternate account cold until Owner recovery: {outcomes:?}"
+    );
+}
+
+struct AdvanceTurnOnTerminate {
+    adapter: Arc<FakeAdapter>,
+    daemon: Arc<AkortDaemon>,
+}
+
+impl RuntimeAdapter for AdvanceTurnOnTerminate {
+    fn adapter_key(&self) -> &'static str {
+        self.adapter.adapter_key()
+    }
+
+    fn runtime_class(&self) -> RuntimeClass {
+        self.adapter.runtime_class()
+    }
+
+    fn spawn<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        self.adapter.spawn(key, spec, binding)
+    }
+
+    fn resume<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        spec: &'a LaunchSpec,
+        external: &'a str,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+        self.adapter.resume(key, spec, external, binding)
+    }
+
+    fn reattach<'a>(
+        &'a self,
+        key: &'a SessionKey,
+        binding: &'a SessionBinding,
+    ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+        self.adapter.reattach(key, binding)
+    }
+
+    fn terminate<'a>(
+        &'a self,
+        launch: &'a SessionLaunch,
+    ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+        Box::pin(async move {
+            let terminated = self.adapter.terminate(launch).await?;
+            store::write(&self.daemon, |tx| {
+                tx.internal().agents.get_mut("a1").unwrap().turn_generation += 1;
+                Ok(())
+            })
+            .await
+            .expect("advance the turn while eviction is in progress");
+            Ok(terminated)
+        })
+    }
+}
+
+#[tokio::test]
+async fn maintenance_does_not_resume_a_second_account_while_the_first_is_held() {
+    let rig = Rig::new("review-maintenance-hold");
+    let held = key("a1", "previous");
+    let resume = key("a1", "current");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    rig.warm(&held, 0).await;
+    rig.warm(&resume, 0).await;
+
+    let held_key = held.clone();
+    store::write(&rig.daemon, move |tx| {
+        tx.internal()
+            .agents
+            .entry("a1".into())
+            .or_default()
+            .turn_settled = true;
+        let previous = store::load(tx.sql, &held_key)?.expect("previous session");
+        store::hold_for_recovery(tx, &held_key, previous.fence())?;
+        Ok(())
+    })
+    .await
+    .expect("enter recovery hold on the previous account");
+
+    let hibernator = Hibernator::new(
+        rig.daemon.clone(),
+        rig.sampler.clone(),
+        rig.clock.clone(),
+        Arc::new(ExitedHost),
+    )
+    .with_launch_specs(test_specs())
+    .with_adapter(
+        "claude",
+        Arc::new(AdvanceTurnOnTerminate {
+            adapter: rig.claude.clone(),
+            daemon: rig.daemon.clone(),
+        }),
+    );
+    let before = resume_calls(&rig.claude);
+    let report = hibernator.tick().await.expect("hibernation tick");
+    assert_eq!(
+        get(&rig.daemon, &held).await.state,
+        HandleState::RecoveryHold
+    );
+    assert_eq!(
+        resume_calls(&rig.claude),
+        before,
+        "maintenance must not relaunch the alternate account before Owner recovery: {report:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_held_account_fences_every_launch_of_another_account_until_its_release() {
+    let rig = Rig::new("held-account-fences-launch");
+    let held = key("a1", "previous");
+    let other = key("a1", "current");
+    seed_agent(&rig.daemon, "a1", v1::AgentState::Waiting).await;
+    rig.warm(&held, 0).await;
+    rig.warm(&other, 0).await;
+    let cold = rig.hibernator.hibernate(&other).await.unwrap().fence();
+    let (held_key, other_key) = (held.clone(), other.clone());
+    let refused = store::write(&rig.daemon, move |tx| {
+        let previous = store::load(tx.sql, &held_key)?.expect("previous session");
+        store::hold_for_recovery(tx, &held_key, previous.fence())?;
+        assert!(store::agent_has_recovery_hold(tx, "a1")?);
+        Ok(store::reserve_resume(tx, &other_key, cold, false).err())
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            refused,
+            Some(StoreError::Blocked(DispatchBlock::RecoveryHold))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        get(&rig.daemon, &other).await.state,
+        HandleState::Hibernated
+    );
+
+    // Stands in for the Owner's ResumeAgent release (L7b); after it the other account resumes as usual.
+    let (held_key, other_key) = (held.clone(), other.clone());
+    let reserved = store::write(&rig.daemon, move |tx| {
+        let mut previous = store::load(tx.sql, &held_key)?.expect("previous session");
+        previous.state = HandleState::Hibernated;
+        store::put_handle(tx, &previous)?;
+        assert!(!store::agent_has_recovery_hold(tx, "a1")?);
+        store::reserve_resume(tx, &other_key, cold, false)
+    })
+    .await
+    .expect("resumes once released");
+    assert_eq!(reserved.launch_marker, LaunchMarker::PreSpawn);
+}
+
+/// Owner recovery of a held session (C scope): only an Owner pass acts, and it is always a proven cold transition.
+mod owner_live_release {
+    use akort_daemon::fixture::ids;
+    use akort_daemon::harness::pool::AdapterRegistry;
+    use akort_daemon::harness::runner::PoolRunner;
+    use akort_daemon::harness::settle::TurnLedger;
+    use akort_daemon::mission::{AgentRunner, HeldRecovery};
+    use akort_daemon::state::{ActiveAttempt, AttemptKey, AttemptKind, AttemptPhase};
+    use common::{assert_accepted, entity, meta, open_seeded, owner, rid};
+
+    use super::*;
+
+    const AGENT: &str = ids::AGENT_COORDINATOR;
+
+    /// Inspects nothing it could prove: boot cannot confirm a shared host's exit.
+    struct UnknownHost;
+
+    impl ProcessHost for UnknownHost {
+        fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+            Liveness::Unknown
+        }
+    }
+
+    struct LiveRig {
+        _dir: TestDir,
+        daemon: Arc<AkortDaemon>,
+        adapter: Arc<FakeAdapter>,
+        hibernator: Arc<Hibernator>,
+        runner: PoolRunner,
+        session: SessionKey,
+    }
+
+    impl LiveRig {
+        /// The coordinator, idle on a warm Multiplexed session that a Stop's cancel left in `recovery_hold`.
+        async fn held(label: &str) -> Self {
+            let dir = TestDir::new(label);
+            let daemon = open_seeded(&dir, common::clock());
+            let session = SessionKey {
+                agent_id: AGENT.into(),
+                harness_key: "codex".into(),
+                provider_key: "codex".into(),
+                account_key: ids::ACCOUNT_CLAUDE_TEAM.into(),
+            };
+            let pinned = session.clone();
+            store::write(&daemon, move |tx| {
+                let backlog: Vec<String> = tx
+                    .rows::<v1::QueueItem>()
+                    .iter()
+                    .filter(|(_, item)| item.thread_id == ids::THREAD_COORDINATOR)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in backlog {
+                    tx.remove::<v1::QueueItem>(&id);
+                }
+                let waves: Vec<String> = tx
+                    .rows::<v1::Wave>()
+                    .iter()
+                    .filter(|(_, wave)| wave.parent_id == AGENT)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in waves {
+                    tx.remove::<v1::Wave>(&id);
+                }
+                store::put_live_pin(tx, &pinned);
+                let meta = tx.internal().agents.get_mut(AGENT).expect("meta");
+                meta.active_attempt = None;
+                meta.turn_settled = true;
+                let mut agent = tx.get::<v1::Agent>(AGENT).cloned().expect("agent");
+                agent.state = Some(v1::AgentState::Waiting as i32);
+                tx.put(agent);
+                Ok(())
+            })
+            .await
+            .expect("idle coordinator");
+            let adapter = Arc::new(FakeAdapter::new("codex", RuntimeClass::Multiplexed));
+            let registry =
+                AdapterRegistry::empty().with(adapter.clone() as Arc<dyn RuntimeAdapter>);
+            let hibernator = Arc::new(
+                Hibernator::new(
+                    daemon.clone(),
+                    Arc::new(FakeSampler::new(10.0)),
+                    common::clock(),
+                    Arc::new(UnknownHost),
+                )
+                .with_registry(&registry)
+                .with_launch_specs(test_specs()),
+            );
+            let runner = PoolRunner::new(
+                daemon.clone(),
+                &registry,
+                hibernator.clone(),
+                Arc::new(TurnLedger::manual(daemon.clone())),
+            );
+            let turn = store::write(&daemon, |tx| Ok(store::turn_fence(tx, AGENT)))
+                .await
+                .unwrap();
+            let launched = hibernator
+                .launch_fresh(&session, turn)
+                .await
+                .expect("launch");
+            assert!(
+                matches!(launched, WakeOutcome::Resumed { .. }),
+                "{launched:?}"
+            );
+            let held = session.clone();
+            store::write(&daemon, move |tx| {
+                let handle = store::load(tx.sql, &held)?.expect("session");
+                store::hold_for_recovery(tx, &held, handle.fence())?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            Self {
+                _dir: dir,
+                daemon,
+                adapter,
+                hibernator,
+                runner,
+                session,
+            }
+        }
+
+        async fn state(&self) -> HandleState {
+            get(&self.daemon, &self.session).await.state
+        }
+
+        /// The Owner's ResumeAgent, then the pass drain step 1b runs for it.
+        async fn owner_pass(&self) -> HeldRecovery {
+            let before = self.reattaches();
+            let outcome = self.owner_resume_and_pass().await;
+            assert!(
+                self.reattaches() > before,
+                "the Owner pass reached the session"
+            );
+            outcome
+        }
+
+        async fn owner_resume_and_pass(&self) -> HeldRecovery {
+            let resumed = self
+                .submit_owner(v1::ResumeAgentRequest {
+                    meta: meta(entity(AGENT), 0),
+                    ..Default::default()
+                })
+                .await;
+            assert_accepted(&resumed);
+            self.runner.recover_held(AGENT).await
+        }
+
+        async fn set_checkpoint(&self, raw: &str) {
+            let (key, raw) = (self.session.clone(), raw.to_owned());
+            store::write(&self.daemon, move |tx| {
+                let mut handle = store::load(tx.sql, &key)?.expect("session");
+                handle.checkpoint_ref = Some(raw);
+                store::put_handle(tx, &handle)
+            })
+            .await
+            .unwrap();
+        }
+
+        async fn open_attempt(&self) {
+            let key = self.session.clone();
+            store::write(&self.daemon, move |tx| {
+                let handle = store::load(tx.sql, &key)?.expect("session");
+                tx.internal()
+                    .agents
+                    .get_mut(AGENT)
+                    .expect("meta")
+                    .active_attempt = Some(ActiveAttempt {
+                    intent_key: "open-attempt".into(),
+                    turn_id: "turn-open".into(),
+                    turn_generation: 1,
+                    kind: AttemptKind::Send,
+                    key: AttemptKey {
+                        harness_key: key.harness_key.clone(),
+                        provider_key: key.provider_key.clone(),
+                        account_key: key.account_key.clone(),
+                    },
+                    session_gen: handle.session_gen,
+                    session_bind_token: "bind".into(),
+                    pin_generation: 1,
+                    phase: AttemptPhase::Accepted {
+                        provider_turn_id: None,
+                    },
+                });
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+
+        /// The Owner-facing transcript marker that native context was discarded.
+        fn recovered_cold(&self) -> bool {
+            self.daemon.read(|s| {
+                s.rows::<v1::TranscriptItem>().values().any(|item| {
+                    matches!(
+                        &item.body,
+                        Some(v1::transcript_item::Body::Marker(marker))
+                            if marker.label.starts_with(akort_daemon::mission::OWNER_RECOVERED_COLD)
+                    )
+                })
+            })
+        }
+
+        fn reattaches(&self) -> usize {
+            self.adapter
+                .calls()
+                .iter()
+                .filter(|call| matches!(call, FakeCall::Reattach { .. }))
+                .count()
+        }
+
+        async fn submit_owner<R>(&self, request: R) -> v1::Receipt
+        where
+            R: akort_daemon::Command,
+        {
+            self.daemon.submit(&owner(), request).await.expect("submit")
+        }
+
+        async fn drain(&self) {
+            self.daemon
+                .drain_agent_outbox_gated(&self.runner, self.hibernator.clone())
+                .await
+                .expect("drain");
+        }
+    }
+
+    fn coordinator_target() -> v1::Target {
+        v1::Target {
+            environment_id: ids::ENV_LOCAL.into(),
+            mission_id: Some(ids::MISSION_LIVE.into()),
+            thread_id: Some(ids::THREAD_COORDINATOR.into()),
+            entity_id: Some(AGENT.into()),
+            ..Default::default()
+        }
+    }
+
+    /// C scope: no Warm release of a live session. The Owner's resume proves the shared-host binding gone (verified,
+    /// then terminated), discards its native context, and the next Send launches a fresh session.
+    #[tokio::test]
+    async fn owner_resume_cold_recovers_a_verified_live_held_session_and_the_next_send_dispatches_fresh()
+     {
+        let rig = LiveRig::held("olr-cold").await;
+        let staged = rig
+            .submit_owner(v1::StageBatchRequest {
+                meta: meta(coordinator_target(), 0),
+                batch_id: rid(),
+                purpose: Some(v1::StagePurpose::MessageBody as i32),
+                ordinal: 0,
+                digest: akort_daemon::staging::digest(b"queued while held"),
+                chunk: b"queued while held".to_vec(),
+                final_chunk: true,
+            })
+            .await
+            .result
+            .expect("staged ref");
+        let sent = rig
+            .submit_owner(v1::SendRequest {
+                meta: meta(coordinator_target(), 0),
+                message_ref: Some(staged),
+            })
+            .await;
+        assert_accepted(&sent);
+        rig.drain().await;
+        assert_eq!(rig.state().await, HandleState::RecoveryHold);
+        assert!(
+            rig.adapter.delivered_turns().is_empty(),
+            "the hold gates the Send"
+        );
+
+        let resumed = rig
+            .submit_owner(v1::ResumeAgentRequest {
+                meta: meta(entity(AGENT), 0),
+                ..Default::default()
+            })
+            .await;
+        assert_accepted(&resumed);
+        rig.drain().await;
+        let released = get(&rig.daemon, &rig.session).await;
+        assert_eq!(released.state, HandleState::Hibernated);
+        assert_eq!(
+            released.external_session_id, None,
+            "native context discarded"
+        );
+        assert_eq!(rig.adapter.live_sessions(&rig.session), 0, "unbound");
+        assert!(rig.recovered_cold());
+        rig.drain().await;
+        rig.hibernator.join_resumes().await;
+        rig.drain().await;
+        let delivered = rig.adapter.delivered_turns();
+        assert!(
+            delivered
+                .iter()
+                .any(|turn| turn.text.contains("queued while held")),
+            "{delivered:?}"
+        );
+        assert_eq!(rig.state().await, HandleState::Warm);
+        let spawns = rig
+            .adapter
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, FakeCall::Spawn(_)))
+            .count();
+        assert_eq!(spawns, 2, "the original launch, then a fresh one");
+    }
+
+    #[tokio::test]
+    async fn owner_resume_keeps_the_hold_when_the_reattach_fails() {
+        let rig = LiveRig::held("olr-reattach-fails").await;
+        rig.adapter.script_reattach(Err(ReattachRefused::Mismatch));
+        assert!(matches!(
+            rig.owner_pass().await,
+            HeldRecovery::StillHeld { .. }
+        ));
+        assert_eq!(rig.state().await, HandleState::RecoveryHold);
+        assert!(!rig.recovered_cold());
+    }
+
+    /// VL #2: an exact durable unbind (`Absent`) proves a shared-host session gone; the Owner's pass recovers it cold.
+    #[tokio::test]
+    async fn owner_resume_recovers_an_exactly_unbound_shared_host_session() {
+        let rig = LiveRig::held("olr-absent").await;
+        rig.adapter.script_reattach(Err(ReattachRefused::Absent));
+        assert_eq!(rig.owner_pass().await, HeldRecovery::Released);
+        assert_eq!(rig.state().await, HandleState::Hibernated);
+        assert!(rig.recovered_cold());
+    }
+
+    /// VL #2: rows a Warm release would refuse (`fresh:`, another live pin, another held session) are never stuck: the
+    /// Owner's cold transition recovers each; a `retire:` row of a stale restart is recovered cold, never warm.
+    #[tokio::test]
+    async fn owner_resume_recovers_rows_that_could_never_go_warm() {
+        let rig = LiveRig::held("olr-fresh-marker").await;
+        rig.set_checkpoint("fresh:3").await;
+        assert_eq!(rig.owner_pass().await, HeldRecovery::Released);
+        assert_eq!(rig.state().await, HandleState::Hibernated);
+
+        let rig = LiveRig::held("olr-other-pin").await;
+        store::write(&rig.daemon, |tx| {
+            store::put_live_pin(
+                tx,
+                &SessionKey {
+                    account_key: "acct-elsewhere".into(),
+                    ..SessionKey {
+                        agent_id: AGENT.into(),
+                        harness_key: "codex".into(),
+                        provider_key: "codex".into(),
+                        account_key: String::new(),
+                    }
+                },
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(rig.owner_pass().await, HeldRecovery::Released);
+        assert_eq!(rig.state().await, HandleState::Hibernated);
+
+        let rig = LiveRig::held("olr-retire-marker").await;
+        rig.set_checkpoint("retire:restart-intent").await;
+        assert_eq!(rig.owner_pass().await, HeldRecovery::Released);
+        let row = get(&rig.daemon, &rig.session).await;
+        assert_eq!(row.state, HandleState::Hibernated);
+        assert_eq!(row.external_session_id, None, "never kept natively");
+    }
+
+    /// VL #2: two held sessions of one agent no longer block each other; one Owner resume recovers both.
+    #[tokio::test]
+    async fn owner_resume_recovers_two_held_sessions_of_one_agent() {
+        let rig = LiveRig::held("olr-two-held").await;
+        let other = SessionKey {
+            account_key: "acct-second".into(),
+            ..rig.session.clone()
+        };
+        let spec = LaunchSpec::default();
+        let prepared = rig.adapter.prepare(&other, &spec).await.expect("prepare");
+        let binding = SessionBinding::fresh(prepared);
+        let launched = rig
+            .adapter
+            .spawn(&other, &spec, &binding)
+            .await
+            .expect("spawn");
+        let (held, first) = (other.clone(), rig.session.clone());
+        store::write(&rig.daemon, move |tx| {
+            let warm = SessionHandle {
+                key: held.clone(),
+                external_session_id: Some(launched.external_session_id.clone()),
+                state: HandleState::Warm,
+                resume_attempt_id: Some(binding.resume_attempt_id.clone()),
+                control_channel_uri: launched.control_channel_uri.clone(),
+                session_bind_token: Some(launched.session_bind_token.clone()),
+                ..store::load(tx.sql, &first)?.expect("first session")
+            };
+            store::put_handle(tx, &warm)?;
+            store::hold_for_recovery(tx, &held, warm.fence())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(rig.owner_pass().await, HeldRecovery::Released);
+        assert_eq!(rig.state().await, HandleState::Hibernated);
+        assert_eq!(
+            get(&rig.daemon, &other).await.state,
+            HandleState::Hibernated
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_resume_keeps_the_hold_while_an_attempt_is_open() {
+        let rig = LiveRig::held("olr-open-attempt").await;
+        rig.open_attempt().await;
+        let before = rig.reattaches();
+        assert!(matches!(
+            rig.owner_resume_and_pass().await,
+            HeldRecovery::StillHeld { .. }
+        ));
+        assert_eq!(rig.state().await, HandleState::RecoveryHold);
+        assert!(!rig.recovered_cold());
+        assert_eq!(
+            rig.reattaches(),
+            before,
+            "the authorizing tx refuses before any provider call"
+        );
+        assert_eq!(
+            rig.adapter.live_sessions(&rig.session),
+            1,
+            "the binding stays until its open attempt is resolved"
+        );
+    }
+
+    /// Commits the Owner's Stop while a recovery pass awaits the provider's reattach, as a concurrent RPC would.
+    struct StopDuringReattach {
+        fake: Arc<FakeAdapter>,
+        daemon: Arc<AkortDaemon>,
+    }
+
+    impl RuntimeAdapter for StopDuringReattach {
+        fn adapter_key(&self) -> &'static str {
+            self.fake.adapter_key()
+        }
+
+        fn runtime_class(&self) -> RuntimeClass {
+            self.fake.runtime_class()
+        }
+
+        fn spawn<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.fake.spawn(key, spec, binding)
+        }
+
+        fn resume<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            spec: &'a LaunchSpec,
+            external: &'a str,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<SessionLaunch, PoolError>> {
+            self.fake.resume(key, spec, external, binding)
+        }
+
+        fn reattach<'a>(
+            &'a self,
+            key: &'a SessionKey,
+            binding: &'a SessionBinding,
+        ) -> Io<'a, Result<Reattached, ReattachRefused>> {
+            Box::pin(async move {
+                let stopped = self
+                    .daemon
+                    .submit(
+                        &owner(),
+                        v1::StopAgentRequest {
+                            meta: meta(entity(AGENT), 0),
+                            turn_id: String::new(),
+                        },
+                    )
+                    .await
+                    .expect("stop");
+                assert_accepted(&stopped);
+                self.fake.reattach(key, binding).await
+            })
+        }
+
+        fn terminate<'a>(
+            &'a self,
+            launch: &'a SessionLaunch,
+        ) -> Io<'a, Result<TerminateOutcome, PoolError>> {
+            self.fake.terminate(launch)
+        }
+    }
+
+    /// Round-1 P1-6: a Stop that commits while the Owner's pass awaits the provider drops the claimed request, so the
+    /// terminate that would follow re-reads its claim and refuses.
+    #[tokio::test]
+    async fn a_stop_during_the_provider_await_makes_the_later_terminate_refuse() {
+        let rig = LiveRig::held("olr-stop-mid-await").await;
+        let resumed = rig
+            .submit_owner(v1::ResumeAgentRequest {
+                meta: meta(entity(AGENT), 0),
+                ..Default::default()
+            })
+            .await;
+        assert_accepted(&resumed);
+        let hooked = Arc::new(StopDuringReattach {
+            fake: rig.adapter.clone(),
+            daemon: rig.daemon.clone(),
+        });
+        let registry = AdapterRegistry::empty().with(hooked as Arc<dyn RuntimeAdapter>);
+        let hibernator = Arc::new(
+            Hibernator::new(
+                rig.daemon.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                common::clock(),
+                Arc::new(UnknownHost),
+            )
+            .with_registry(&registry)
+            .with_launch_specs(test_specs()),
+        );
+        let runner = PoolRunner::new(
+            rig.daemon.clone(),
+            &registry,
+            hibernator,
+            Arc::new(TurnLedger::manual(rig.daemon.clone())),
+        );
+        assert!(matches!(
+            runner.recover_held(AGENT).await,
+            HeldRecovery::StillHeld { .. }
+        ));
+        assert_eq!(rig.state().await, HandleState::RecoveryHold);
+        assert!(!rig.recovered_cold());
+        assert!(
+            !rig.adapter
+                .calls()
+                .iter()
+                .any(|call| matches!(call, FakeCall::Terminate(_))),
+            "the Stop voided the claim before the terminate"
+        );
+        assert_eq!(rig.adapter.live_sessions(&rig.session), 1);
+    }
+
+    #[tokio::test]
+    async fn boot_and_maintenance_never_release_a_live_held_session() {
+        let rig = LiveRig::held("olr-boot").await;
+        let before = rig.reattaches();
+        let booted = rig.hibernator.reconcile_on_boot().await.expect("boot");
+        assert_eq!(
+            booted,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        rig.hibernator.tick().await.expect("tick");
+        assert_eq!(rig.state().await, HandleState::RecoveryHold);
+        assert_eq!(
+            rig.reattaches(),
+            before,
+            "boot never reaches the live release"
+        );
+        assert_eq!(rig.adapter.live_sessions(&rig.session), 1);
+    }
+
+    /// Reports every recorded process alive, so only a signal could end it.
+    struct AliveHost;
+
+    impl ProcessHost for AliveHost {
+        fn inspect(&self, _pid: u32, _start_identity: &str) -> Liveness {
+            Liveness::Alive
+        }
+    }
+
+    #[tokio::test]
+    async fn boot_never_signals_a_live_recorded_subprocess_in_recovery_hold() {
+        let dir = TestDir::new("olr-boot-no-signal");
+        let clock = common::clock();
+        let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+            .expect("open daemon");
+        seed_agent(&daemon, "a1", v1::AgentState::Waiting).await;
+        let claude = Arc::new(FakeAdapter::new(
+            "claude",
+            RuntimeClass::PerSessionSubprocess,
+        ));
+        let mut config = akort_daemon::harness::hibernation::HibernatorConfig::from_daemon(&daemon);
+        config.exit_timeout = std::time::Duration::from_millis(200);
+        let hibernator = Hibernator::new(
+            daemon.clone(),
+            Arc::new(FakeSampler::new(10.0)),
+            clock,
+            Arc::new(AliveHost),
+        )
+        .with_launch_specs(test_specs())
+        .with_adapter("claude", claude.clone())
+        .with_config(config);
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("spawn sleep");
+        let session = key("a1", "acct");
+        let mut launch = spawn_fresh(&*claude, &session).await;
+        launch.pid = Some(child.id());
+        launch.start_identity = Some("alive".into());
+        let held = session.clone();
+        store::write(&daemon, move |tx| {
+            store::put_live_pin(tx, &held);
+            let warm = store::create_warm(tx, &held, &launch, 0)?;
+            store::hold_for_recovery(tx, &held, warm.fence())?;
+            Ok(())
+        })
+        .await
+        .expect("held subprocess");
+
+        let booted = hibernator.reconcile_on_boot().await.expect("boot");
+        let survived = child.try_wait().expect("try_wait").is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(survived, "boot signalled the held subprocess");
+        assert_eq!(booted, vec![(session.clone(), Reconciled::RecoveryHold)]);
+        assert_eq!(
+            get(&daemon, &session).await.state,
+            HandleState::RecoveryHold
+        );
+    }
+
+    /// VL #4: boot is read-only for every state, not only held rows: a live recorded subprocess behind a `warm` or a
+    /// `hibernating` row is held for the Owner and never signalled.
+    #[tokio::test]
+    async fn boot_never_signals_a_live_subprocess_behind_a_warm_or_hibernating_row() {
+        for state in [HandleState::Warm, HandleState::Hibernating] {
+            let dir = TestDir::new(&format!("olr-boot-read-only-{}", state.as_str()));
+            let clock = common::clock();
+            let daemon = AkortDaemon::open(DaemonConfig::new(dir.path()).with_clock(clock.clone()))
+                .expect("open daemon");
+            seed_agent(&daemon, "a1", v1::AgentState::Waiting).await;
+            let claude = Arc::new(FakeAdapter::new(
+                "claude",
+                RuntimeClass::PerSessionSubprocess,
+            ));
+            let mut config =
+                akort_daemon::harness::hibernation::HibernatorConfig::from_daemon(&daemon);
+            config.exit_timeout = std::time::Duration::from_millis(200);
+            let hibernator = Hibernator::new(
+                daemon.clone(),
+                Arc::new(FakeSampler::new(10.0)),
+                clock,
+                Arc::new(AliveHost),
+            )
+            .with_launch_specs(test_specs())
+            .with_adapter("claude", claude.clone())
+            .with_config(config);
+            let mut child = std::process::Command::new("sleep")
+                .arg("600")
+                .spawn()
+                .expect("spawn sleep");
+            let session = key("a1", "acct");
+            let mut launch = spawn_fresh(&*claude, &session).await;
+            launch.pid = Some(child.id());
+            launch.start_identity = Some("alive".into());
+            let row = session.clone();
+            store::write(&daemon, move |tx| {
+                store::put_live_pin(tx, &row);
+                let warm = store::create_warm(tx, &row, &launch, 0)?;
+                if state == HandleState::Hibernating {
+                    store::put_handle(tx, &SessionHandle { state, ..warm })?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("live subprocess row");
+
+            let booted = hibernator.reconcile_on_boot().await.expect("boot");
+            let survived = child.try_wait().expect("try_wait").is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(survived, "boot signalled a live {state:?} subprocess");
+            assert_eq!(booted, vec![(session.clone(), Reconciled::RecoveryHold)]);
+        }
     }
 }

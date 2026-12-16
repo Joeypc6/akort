@@ -265,6 +265,7 @@ impl World {
                 author_role: Some(author_role as i32),
                 author_label: Some(author_label),
             })),
+            attachments: Vec::new(),
         };
         let r = item.r#ref.clone().unwrap_or_default();
         self.transcript.insert(id, item.clone());
@@ -496,6 +497,7 @@ impl World {
                 marker_id,
                 label: format!("send_cancelled:{cause}"),
             })),
+            attachments: Vec::new(),
         };
         self.transcript.insert(item_id, item.clone());
         self.emit(Change::TranscriptItem(item));
@@ -1343,6 +1345,7 @@ impl Shared {
                     marker_id,
                     label: format!("restarted:{policy_label}"),
                 })),
+                attachments: Vec::new(),
             };
             w.transcript.insert(item_id, item.clone());
             w.emit(Change::TranscriptItem(item));
@@ -1863,6 +1866,9 @@ impl Shared {
 
     pub(crate) fn mark_done(&self, req: v1::MarkDoneRequest) -> R<v1::Receipt> {
         self.command("mark_done", &req, req.meta.as_ref(), |w, ctx| {
+            if req.attestation.is_some() {
+                return Err(issue(v1::IssueCode::Unsupported));
+            }
             let node_id = w.node_target(ctx)?;
             check_revision(ctx.expected_revision, w.nodes[&node_id].node.revision)?;
             let blockers = w.lane_blockers(&node_id, false);
@@ -2378,17 +2384,28 @@ impl Shared {
     }
 
     pub(crate) fn revoke_device(&self, req: v1::RevokeDeviceRequest) -> R<v1::Receipt> {
-        self.command("revoke_device", &req, req.meta.as_ref(), |w, _| {
-            let device = w
-                .devices
-                .get_mut(&req.device_id)
-                .ok_or_else(|| issue(v1::IssueCode::NotFound))?;
+        let mesh_paired = self.mesh.is_paired(&req.device_id);
+        let receipt = self.command("revoke_device", &req, req.meta.as_ref(), |w, _| {
+            let Some(device) = w.devices.get_mut(&req.device_id) else {
+                if mesh_paired {
+                    let r = rref("device", &req.device_id, 2, &w.env_id);
+                    w.emit(Change::Invalidated(r.clone()));
+                    return Ok(Committed::completed(r));
+                }
+                return Err(issue(v1::IssueCode::NotFound));
+            };
             device.revoked = true;
             bump(&mut device.r#ref);
             let r = device.r#ref.clone().unwrap_or_default();
             w.emit(Change::Invalidated(r.clone()));
             Ok(Committed::completed(r))
-        })
+        })?;
+        // A rejected command still returns Ok(receipt); only a Completed revoke drops the mesh cert.
+        let completed = receipt.phase == Some(v1::ReceiptPhase::Completed as i32);
+        if mesh_paired && completed {
+            self.mesh.revoke(&req.device_id);
+        }
+        Ok(receipt)
     }
 
     pub(crate) fn prepare_transfer(&self, req: v1::PrepareTransferRequest) -> R<v1::Receipt> {

@@ -23,3 +23,8 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 prost-types.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+akort-client = { workspace = true, features = ["test-support"] }
+akort-mesh.workspace = true

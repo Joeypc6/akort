@@ -1,14 +1,18 @@
 pub mod authz;
 pub mod clock;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod containment;
 pub mod daemon;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod docs;
 pub mod error;
 pub mod fixture;
+pub mod handoff;
 pub mod harness;
 mod host;
 pub mod maintenance;
 pub mod mcp;
+pub mod mesh;
 pub mod mission;
 pub mod paging;
 pub mod plan_engine;
@@ -39,6 +43,16 @@ pub use state::DaemonState;
 pub type Io<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
+    router_with(tonic::transport::Server::builder(), daemon)
+}
+
+/// [`router`] on a configured server builder (e.g. the mesh h2 keepalive).
+pub fn router_with(
+    mut builder: tonic::transport::Server,
+    daemon: Arc<AkortDaemon>,
+) -> tonic::transport::server::Router {
+    use v1::artifact_service_server::ArtifactServiceServer;
+    use v1::browser_service_server::BrowserServiceServer;
     use v1::docs_service_server::DocsServiceServer;
     use v1::environment_service_server::EnvironmentServiceServer;
     use v1::event_stream_service_server::EventStreamServiceServer;
@@ -50,7 +64,8 @@ pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
     use v1::tree_service_server::TreeServiceServer;
 
     let service = Arc::new(server::AkortService::new(daemon));
-    tonic::transport::Server::builder()
+    let mesh = mesh_router(service.clone());
+    builder
         .add_service(MissionServiceServer::from_arc(service.clone()))
         .add_service(TreeServiceServer::from_arc(service.clone()))
         .add_service(PlanServiceServer::from_arc(service.clone()))
@@ -59,5 +74,28 @@ pub fn router(daemon: Arc<AkortDaemon>) -> tonic::transport::server::Router {
         .add_service(EnvironmentServiceServer::from_arc(service.clone()))
         .add_service(SearchServiceServer::from_arc(service.clone()))
         .add_service(DocsServiceServer::from_arc(service.clone()))
+        .add_service(ArtifactServiceServer::from_arc(service.clone()))
+        .add_service(BrowserServiceServer::from_arc(service.clone()))
+        .add_service(mesh)
         .add_service(EventStreamServiceServer::from_arc(service))
+}
+
+/// `PeerMeshService` over the shared handler; served on every listener, gated per call by S3 policy.
+pub fn mesh_router(
+    service: Arc<server::AkortService>,
+) -> v1::peer_mesh_service_server::PeerMeshServiceServer<server::AkortService> {
+    v1::peer_mesh_service_server::PeerMeshServiceServer::from_arc(service)
+}
+pub mod os_fd {
+    #[cfg(unix)]
+    pub use std::os::fd::{AsFd, OwnedFd};
+    #[cfg(not(unix))]
+    #[derive(Debug)]
+    pub struct OwnedFd(std::convert::Infallible);
+    #[cfg(not(unix))]
+    pub trait AsFd {}
+    #[cfg(not(unix))]
+    impl AsFd for OwnedFd {}
+    #[cfg(not(unix))]
+    impl<T: AsFd + ?Sized> AsFd for &T {}
 }

@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+syntax = "proto3";
+
+package akort.v1;
+
+import "akort/v1/common.proto";
+
+// Out-of-band artifact bytes; transcripts and events carry only Attachment metadata.
+service ArtifactService {
+  rpc FetchArtifact(FetchArtifactRequest) returns (stream ArtifactChunk);
+}
+
+// Metadata only, never inline bytes; bounded by akort_proto::validate_attachments.
+message Attachment {
+  string id = 1;
+  string media_type = 2;
+  uint64 byte_size = 3;
+  // Lowercase hex SHA-256 of the artifact bytes.
+  string sha256 = 4;
+  string name = 5;
+  optional uint32 width = 6;
+  optional uint32 height = 7;
+  Ref artifact = 8;
+}
+
+// Authorized against target like ListArtifacts; a digest mismatch fails instead of streaming other bytes.
+message FetchArtifactRequest {
+  Target target = 1;
+  string artifact_id = 2;
+  string expected_sha256 = 3;
+  uint64 offset = 4;
+}
+
+// total_bytes and sha256 describe the whole artifact, not the chunk.
+message ArtifactChunk {
+  uint64 offset = 1;
+  bytes data = 2;
+  bool final_chunk = 3;
+  uint64 total_bytes = 4;
+  string sha256 = 5;
+}

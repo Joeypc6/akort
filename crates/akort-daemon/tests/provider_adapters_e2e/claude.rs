@@ -13,16 +13,18 @@ use akort_daemon::harness::adapters::claude::McpBridge;
 use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
-    AdapterRegistry, ClaudeCli, ClaudeConfig, LaunchSpec, PoolError, Prepared, ReattachRefused,
-    Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey, SessionLaunch,
-    TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver, TurnOutcome,
-    TurnReconcile, TurnRequest, terminate_verified,
+    AdapterRegistry, CancelOutcome, ClaudeCli, ClaudeConfig, LaunchSpec, PoolError, Prepared,
+    ReattachRefused, Reattached, RuntimeAdapter, RuntimeClass, SessionBinding, SessionKey,
+    SessionLaunch, TerminateOutcome, ToolCallEvent, TurnAccepted, TurnAttempt, TurnObserver,
+    TurnOutcome, TurnReconcile, TurnRequest, terminate_verified,
 };
 use akort_daemon::harness::session_store::{self as store, HandleState};
 use akort_daemon::harness::workspace::{LaunchSpecSource, WorkspaceError};
+use akort_daemon::harness::{ProviderSignal, QuotaWindowKind, classify};
 use akort_daemon::mcp::advisories::{CallUsage, CommandSample, UsageSample};
 use akort_daemon::process::{Liveness, ProcessHost, ProcfsHost};
 use akort_daemon::state::DaemonState;
+use akort_daemon::v1::ErrorClass;
 use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use parking_lot::Mutex;
 use tokio::net::UnixListener;
@@ -66,7 +68,8 @@ impl Drop for TempDir {
 enum Seen {
     Text(String, String),
     Tool(String, ToolCallEvent),
-    Usage(UsageSample),
+    Usage(String, UsageSample),
+    Signal(String, ProviderSignal),
     Settled(String, TurnOutcome),
 }
 
@@ -115,9 +118,29 @@ impl Recorder {
 }
 
 impl TurnObserver for Recorder {
-    fn on_usage<'a>(&'a self, agent_id: &'a str, sample: UsageSample) -> Io<'a, ()> {
+    fn on_usage<'a>(&'a self, _: &'a str, _: UsageSample) -> Io<'a, ()> {
+        panic!("claude must report usage through on_attempt_usage");
+    }
+
+    fn on_attempt_usage<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        sample: UsageSample,
+    ) -> Io<'a, ()> {
         assert_eq!(agent_id, AGENT);
-        self.push(Seen::Usage(sample));
+        self.push(Seen::Usage(attempt.turn_id.clone(), sample));
+        Box::pin(async {})
+    }
+
+    fn on_provider_error<'a>(
+        &'a self,
+        agent_id: &'a str,
+        attempt: &'a TurnAttempt,
+        signal: ProviderSignal,
+    ) -> Io<'a, ()> {
+        assert_eq!(agent_id, AGENT);
+        self.push(Seen::Signal(attempt.turn_id.clone(), signal));
         Box::pin(async {})
     }
 
@@ -352,6 +375,7 @@ impl Rig {
                 (ENV_AGENT_TOKEN.to_owned(), "agent-token-secret".to_owned()),
             ]
             .into(),
+            scope_join: None,
         };
         Self {
             _root: root,
@@ -483,13 +507,16 @@ async fn streams_turns_and_survives_hibernation_with_native_resume() {
                     arguments_json: r#"{"turn":1}"#.into(),
                 }
             ),
-            Seen::Usage(UsageSample {
-                context_tokens: 150,
-                cumulative_input_tokens: 150,
-                elapsed: Duration::from_millis(1200),
-                session: Some(k.sample_session(binding.session_gen)),
-                call: Some(fake_call("intent-1")),
-            }),
+            Seen::Usage(
+                "turn-1".into(),
+                UsageSample {
+                    context_tokens: 150,
+                    cumulative_input_tokens: 150,
+                    elapsed: Duration::from_millis(1200),
+                    session: Some(k.sample_session(binding.session_gen)),
+                    call: Some(fake_call("intent-1")),
+                }
+            ),
             Seen::Settled("turn-1".into(), TurnOutcome::Completed),
         ]
     );
@@ -623,13 +650,16 @@ async fn streams_turns_and_survives_hibernation_with_native_resume() {
     );
     assert!(handle.session_gen > binding.session_gen);
     assert!(
-        seen.contains(&Seen::Usage(UsageSample {
-            context_tokens: 150,
-            cumulative_input_tokens: 150,
-            elapsed: Duration::from_millis(1200),
-            session: Some(k.sample_session(handle.session_gen)),
-            call: Some(fake_call("intent-4")),
-        })),
+        seen.contains(&Seen::Usage(
+            "turn-4".into(),
+            UsageSample {
+                context_tokens: 150,
+                cumulative_input_tokens: 150,
+                elapsed: Duration::from_millis(1200),
+                session: Some(k.sample_session(handle.session_gen)),
+                call: Some(fake_call("intent-4")),
+            }
+        )),
         "the resumed launch reports its own session_gen: {seen:?}"
     );
 
@@ -657,7 +687,10 @@ async fn context_tokens_track_the_latest_main_loop_request_not_the_turn_aggregat
         .take()
         .into_iter()
         .find_map(|seen| match seen {
-            Seen::Usage(usage) => Some(usage),
+            Seen::Usage(turn_id, usage) => {
+                assert_eq!(turn_id, "turn-m");
+                Some(usage)
+            }
             _ => None,
         })
         .expect("the multi-step turn reports usage");
@@ -680,6 +713,238 @@ async fn context_tokens_track_the_latest_main_loop_request_not_the_turn_aggregat
         }),
         "the usage_calls payload keeps the billed turn aggregate"
     );
+    rig.claude.terminate(&launch).await.unwrap();
+}
+
+/// Runs one turn to its settlement and returns the provider signals and settle outcome it produced.
+async fn signals_of(text: &str) -> (Vec<ProviderSignal>, TurnOutcome) {
+    let rig = Rig::new().await;
+    let launch = rig
+        .claude
+        .spawn(&key(), &rig.spec, &fresh_binding())
+        .await
+        .unwrap();
+    rig.deliver(&launch, &turn("intent-e", "turn-e", text))
+        .await;
+    rig.recorder.settled("turn-e").await;
+    rig.claude.terminate(&launch).await.unwrap();
+    let seen = rig.recorder.take();
+    let signals = seen
+        .iter()
+        .filter_map(|seen| match seen {
+            Seen::Signal(turn_id, signal) => {
+                assert_eq!(turn_id, "turn-e");
+                Some(signal.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let Some(Seen::Settled(_, outcome)) = seen.last().cloned() else {
+        panic!("the turn settles last: {seen:?}");
+    };
+    (signals, outcome)
+}
+
+#[tokio::test]
+async fn provider_errors_are_classified_per_attempt_and_the_turn_still_fails() {
+    let (signals, outcome) = signals_of("ERR429 now").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Failed("API Error: 429 rate_limit_error".into())
+    );
+    let [signal] = signals.as_slice() else {
+        panic!("one signal: {signals:?}");
+    };
+    assert_eq!(signal.http_status, Some(429));
+    assert_eq!(signal.retry_after_ms, Some(2500));
+    assert_eq!(classify(signal), ErrorClass::MicroRateLimit);
+
+    let (signals, _) = signals_of("ERRLIMIT now").await;
+    let [signal] = signals.as_slice() else {
+        panic!("one signal: {signals:?}");
+    };
+    assert_eq!(signal.quota_window, Some(QuotaWindowKind::FiveHour));
+    assert_eq!(
+        signal.resets_at.map(|at| at.timestamp()),
+        Some(1_900_000_000)
+    );
+    assert_eq!(classify(signal), ErrorClass::MacroQuotaExhausted);
+
+    let (signals, _) = signals_of("ERR529 now").await;
+    assert_eq!(classify(&signals[0]), ErrorClass::ProviderOutage);
+
+    let (signals, _) = signals_of("ERRNET now").await;
+    assert!(signals[0].network_failure && signals[0].http_status.is_none());
+    assert_eq!(classify(&signals[0]), ErrorClass::TransientNetwork);
+
+    let (signals, _) = signals_of("ERR401 now").await;
+    assert!(signals[0].credential_rejected);
+    assert_eq!(classify(&signals[0]), ErrorClass::FatalConfig);
+
+    let (signals, outcome) = signals_of("ERRTOOL now").await;
+    assert!(
+        signals.is_empty(),
+        "claude's own failures are not provider evidence"
+    );
+    assert_eq!(outcome, TurnOutcome::Failed("tool exploded".into()));
+
+    let (signals, outcome) = signals_of("fine").await;
+    assert!(signals.is_empty());
+    assert_eq!(outcome, TurnOutcome::Completed);
+}
+
+async fn the_signal(text: &str) -> ProviderSignal {
+    let (signals, outcome) = signals_of(text).await;
+    assert!(matches!(outcome, TurnOutcome::Failed(_)), "{outcome:?}");
+    let [signal] = <[ProviderSignal; 1]>::try_from(signals).expect("exactly one signal");
+    signal
+}
+
+fn reset_epoch(signal: &ProviderSignal) -> Option<i64> {
+    signal.resets_at.map(|at| at.timestamp())
+}
+
+#[tokio::test]
+async fn rate_limit_event_supplies_the_quota_window_and_reset() {
+    let five = the_signal("RLFIVE now").await;
+    assert_eq!(five.quota_window, Some(QuotaWindowKind::FiveHour));
+    assert_eq!(reset_epoch(&five), Some(1_900_000_000));
+    assert_eq!(classify(&five), ErrorClass::MacroQuotaExhausted);
+
+    let week = the_signal("RLWEEK now").await;
+    assert_eq!(week.quota_window, Some(QuotaWindowKind::Weekly));
+    assert_eq!(reset_epoch(&week), Some(1_900_100_000));
+    assert_eq!(classify(&week), ErrorClass::MacroQuotaExhausted);
+
+    let millis = the_signal("RLMS now").await;
+    assert_eq!(reset_epoch(&millis), Some(1_900_000_000));
+
+    let (_, outcome) = signals_of("RLFIVE now").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Failed("You have hit your limit".into()),
+        "the failure message comes from result.errors[]"
+    );
+}
+
+#[tokio::test]
+async fn assistant_error_codes_classify_without_message_text() {
+    let limited = the_signal("ASSISTRL now").await;
+    assert_eq!(limited.http_status, Some(429));
+    assert_eq!(limited.retry_after_ms, Some(4000));
+    assert_eq!(limited.resets_at, None);
+    assert_eq!(classify(&limited), ErrorClass::MicroRateLimit);
+
+    for (code, class) in [
+        ("authentication_failed", ErrorClass::FatalConfig),
+        ("billing_error", ErrorClass::FatalConfig),
+        ("invalid_request", ErrorClass::FatalConfig),
+        ("server_error", ErrorClass::ProviderOutage),
+    ] {
+        let signal = the_signal(&format!("ASSISTERR_{code} now")).await;
+        assert_eq!(classify(&signal), class, "{code}: {signal:?}");
+    }
+    for code in ["unknown", "max_output_tokens"] {
+        let (signals, _) = signals_of(&format!("ASSISTERR_{code} now")).await;
+        assert!(signals.is_empty(), "{code} is not provider evidence");
+    }
+}
+
+#[tokio::test]
+async fn result_errors_array_feeds_the_text_fallback() {
+    let (signals, outcome) = signals_of("ERRARR now").await;
+    assert_eq!(
+        outcome,
+        TurnOutcome::Failed("API Error: 529 overloaded_error".into())
+    );
+    assert_eq!(classify(&signals[0]), ErrorClass::ProviderOutage);
+}
+
+#[tokio::test]
+async fn a_later_healthy_event_clears_the_attempts_retry_evidence() {
+    for text in ["RECOVERA now", "RECOVERB now"] {
+        let signal = the_signal(text).await;
+        assert_eq!(signal.http_status, Some(529), "{text}");
+        assert_eq!(signal.retry_after_ms, None, "{text}: stale retry delay");
+        assert_eq!(signal.resets_at, None, "{text}: stale reset");
+        assert_eq!(signal.quota_window, None, "{text}");
+        assert_eq!(classify(&signal), ErrorClass::ProviderOutage, "{text}");
+    }
+
+    let kept = the_signal("KEEPSIDE now").await;
+    assert_eq!(
+        reset_epoch(&kept),
+        Some(1_900_000_000),
+        "a healthy subagent event does not clear main-loop evidence"
+    );
+}
+
+#[tokio::test]
+async fn usage_is_keyed_to_the_producing_attempt() {
+    let rig = Rig::new().await;
+    let launch = rig
+        .claude
+        .spawn(&key(), &rig.spec, &fresh_binding())
+        .await
+        .unwrap();
+    rig.deliver(&launch, &turn("intent-a", "turn-a", "one"))
+        .await;
+    rig.deliver(&launch, &turn("intent-b", "turn-b", "two"))
+        .await;
+    rig.recorder.settled("turn-b").await;
+    rig.claude.terminate(&launch).await.unwrap();
+    let usage: Vec<_> = rig
+        .recorder
+        .take()
+        .into_iter()
+        .filter_map(|seen| match seen {
+            Seen::Usage(turn_id, sample) => {
+                Some((turn_id, sample.call.expect("call usage").call_key))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        usage,
+        vec![
+            ("turn-a".to_owned(), "intent-a".to_owned()),
+            ("turn-b".to_owned(), "intent-b".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn steer_identity_and_provider_cancel_stay_unsupported_for_a_process_bound_session() {
+    let rig = Rig::new().await;
+    let launch = rig
+        .claude
+        .spawn(&key(), &rig.spec, &fresh_binding())
+        .await
+        .unwrap();
+    let request = turn("intent-s", "turn-s", "SLOW work");
+    rig.deliver(&launch, &request).await;
+    assert!(matches!(
+        rig.claude
+            .steer_turn(&launch, &request.attempt, "redirect")
+            .await,
+        Err(PoolError::Unsupported(_))
+    ));
+    assert_eq!(
+        rig.claude.turn_identity(&launch, &request.attempt).await,
+        None
+    );
+    assert_eq!(
+        rig.claude
+            .cancel_provider_turn(&launch, &request.attempt, "any-id")
+            .await,
+        CancelOutcome::Unknown
+    );
+    assert!(matches!(
+        rig.claude
+            .resume_tracking(&launch, &request.attempt, None)
+            .await,
+        Err(PoolError::Unsupported(_))
+    ));
     rig.claude.terminate(&launch).await.unwrap();
 }
 
@@ -720,6 +985,31 @@ async fn turn_time_refusals_split_into_turn_rejected_and_transient_launch() {
         rig.claude.cancel_turn(&launch, &after.attempt).await,
         Err(PoolError::TurnRejected(_))
     ));
+}
+
+#[tokio::test]
+async fn egress_proxy_without_a_bridge_path_refuses_every_launch() {
+    let rig = Rig::new().await;
+    let adapter = ClaudeCli::new(
+        Arc::new(ProcfsHost),
+        ClaudeConfig {
+            binary: rig.worktree.join("no-such-claude"),
+            state_dir: Some(rig.state_dir.clone()),
+            containment: ContainmentPolicy::new().with_allow_uncontained_local_workers(true),
+            mcp_bridge: Some(McpBridge {
+                command: "/bin/true".into(),
+                args: Vec::new(),
+            }),
+            egress_proxy: true,
+            bridge_path: None,
+            ..ClaudeConfig::default()
+        },
+    );
+    let refused = adapter.spawn(&key(), &rig.spec, &fresh_binding()).await;
+    assert!(
+        matches!(&refused, Err(PoolError::LaunchRefused(message)) if message.contains("bridge_path")),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]

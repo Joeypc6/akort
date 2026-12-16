@@ -16,6 +16,7 @@ This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contract
    - Implement unified atomic rotation + restart delivery (`H3b`, per `/projects/.hz-tmp/akort-wave4-h3b-restart-handoff.md`): single state machine combining atomic in-settle over-cap arming (`TurnAttempt`-keyed `on_usage`), fenced apply, and runtime restart delivery across both per-session (`claude`) and shared-host (`codex`, `opencode`, `agy`) adapters.
 3. **Real Context Handoff packet generation on `SetAgentRoute`:**
    - When switching models or harnesses mid-thread (`SetAgentRoute`, Tier-2 rollover, or failback), synthesize and persist the immutable `HandoffPacket` artifact (`≤ 1,500` tokens or `delta_since_target_last_seen` per [07](07-agent-tooling-and-mcp.md#mid-thread-context-handoff-protocol)), link `HandoffNotice.artifact_ref`, and inject it on the new provider's next turn so prior context carries over seamlessly with zero model lock-in.
+   - **Same-route warm switch is a no-op (`L9b`):** `SetAgentRoute` to the route the agent already runs on leaves the warm session alone at the current `session_gen` and mints no new generation; a switch that changes nothing must not fence or restart a live session. The rule covers only the same-route case, and a real route change keeps the handoff path above. `akort-client` shadow routing (`shadow/routing.rs`) applies the rule to both immediate and deferred same-route switches: a pending switch that resolves to the current pin is a no-op at the current `session_gen` and skips failback, as in the daemon. Parity tests in `tests/seam_parity.rs` pin both (`set_agent_route_immediate_and_next_turn_parity`, `pending_switch_resolving_to_the_current_pin_skips_failback_parity`), plus the daemon's fewest-pins tie-breaker for tied accounts (`tied_accounts_rank_by_fewest_pins_before_key_parity`), so the client never predicts a generation the daemon will not create.
 4. **Live outage recovery, auto-failback & auto-resume loop:**
    - Background health/connectivity supervisor inside `akortd` watching active `ReconnectingOverlay`s, transient network errors (`ERROR_CLASS_TRANSIENT_NETWORK`), and provider/account cooldown timers (`retry_after_ms` / CLIProxy `remaining_seconds`).
    - The instant internet or provider reachability returns (or cooldown expires): clears `ReconnectingOverlay`, transitions `AccountHealth` back to healthy, optionally triggers `HANDOFF_REASON_FAILBACK` back to the primary route if policy opts in, and **automatically resumes agents paused/held by the outage** right where they left off (zero manual babysitting).
@@ -25,6 +26,23 @@ This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contract
    - Wire `LocalOpenAiV1` to read per-route endpoint URL, TLS (`https://`), and bearer `SecretRef` from the agent's active route instead of plain-HTTP daemon defaults.
 6. **Cgroup v2 automatic group lease release (`H7`):**
    - Launch lease holders in per-lease Linux cgroup v2 scopes and implement atomic race-free `cgroup.kill` + `cgroup.events` `populated=0` automatic quiescence (lifting Wave 3C's interim Owner-confirm-only lease release) plus mid-spawn withdrawal fencing.
+
+**Status and flags.** Items 1–6 are wired in `akortd`. Claude launches run the in-sandbox egress forwarder from the `akort-mcp-bridge` binary, which is `--mcp-bridge <path>` (an existing executable; a path alone runs it as the `stdio` MCP server) or, by default, the `akort-mcp-bridge` next to `akortd`. A Claude launch with no bridge path is refused rather than started without egress control. Three operator flags configure the rest; all are optional:
+- `--route-endpoint <account_key>=<https-url>[;secret=env:NAME|file:/abs]` (repeatable) gives an account its own Local /v1 endpoint and bearer, which the outage supervisor also probes. The URL follows Local /v1's policy: https, or http on a loopback address, with no credentials, query or fragment; a rejected value is never echoed. Once any is given, a Local /v1 account without one is refused rather than sent to a default. Each start makes every account's stored endpoint match the flags, so a dropped flag is never probed.
+- `--cgroup-delegated <dir>` names a delegated cgroup v2 subtree, checked at startup. Without it, or if the check fails, leases stay Undelegated and need Owner-confirm; see [07 · Phase-scoped runtime leases](07-agent-tooling-and-mcp.md#atomic-grant_files-safe-forcerelease-contract-board-waitgroups-and-watchers).
+- `--egress-trusted <ip:port>` (repeatable) lets sandboxed workers dial exactly that address, even on loopback or a private range; neighbouring ports and every other private address stay denied.
+Resuming a held *session* discards its native context and does a fresh launch; verified-live Warm release is a post-1.0 follow-up.
+
+### Pre-`v1-cert` Owner-recovery hardening
+
+Four recorded hardening targets are intended to land before `v1-cert`, closing gaps found when re-checking Owner recovery at `f3e5e93`. They are not yet wired as a certification dependency. Each target makes recovery prove what actually happened instead of trusting an absence of records:
+
+1. **H-1 · `TEXT` cancel needs a verified exit (`session_store.rs`, `local_v1.rs`):** Owner recovery of a `TEXT` cancel requires verified exit of the stamped process, or termination by the adapter that owns that exact binding. A replacement Local `/v1` adapter reporting `NotRunning` only says it has no record of the process, so it never counts as proof.
+2. **H-2 · Seed settlement needs an absence proof (`hibernation.rs`):** Acknowledged seed recovery requires the exact attempt's absence proof inside the settlement transaction. Without it, rebuilding the hibernator in the original daemon could settle a seed that is still live.
+3. **H-3 · Legacy Local `/v1` attempts need verifiable identities (`daemon.rs`):** Legacy UUID-stamped attempts, including stamps minted while procfs is unavailable, need verifiable native identities and a verified handoff. Otherwise they cannot be recovered after a real restart.
+4. **H-4 · Owner Resume closes unstarted `TEXT` restarts (`mission.rs`, `scheduler.rs`):** Owner Resume may close a provably unstarted `TEXT` restart row by key, while claimed rows keep requiring exit proof. A restart held before its first dispatch otherwise fences route changes indefinitely.
+
+The same pass carries two P2s: a close path for unreadable MCP rows, and a per-attempt error in `plan_engine/verify/mod.rs`.
 
 ---
 
@@ -50,6 +68,10 @@ This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contract
    - Wire the **live model eval driver (`H8`)** in `crates/akort-evals` alongside the existing CI structural suite.
 5. **Append-only SQLite migration (`0012_wave4_v1_completion.sql`):**
    - Strictly after `0008` (Wave 3C) and `0009`–`0011` (Wave 3D-1: `0009_mesh_runtime.sql`, `0010_credential_fences.sql`, `0011_peer_lane.sql`), preserving all applied `0001..=0011` checksums untouched — adding `thread_read_grants`, `account_sources`, `model_approval_policies`, `update_resume_list`, `rotation_attempts`, and `import_sessions`.
+6. **Red-first TDD in the default role guidelines, with `red_before_green` evidence:**
+   - The built-in guidelines for `lead`, `implementer`, `high-reasoning-implementer`, `tester` and `reviewer` make red-first the default, alongside the root-cause and review-convergence policy in [07](07-agent-tooling-and-mcp.md). The reproducing test is written and run **before** production code is edited, and it must fail for the exact target invariant. A test that is already green is caught at once instead of after the fix.
+   - Test sensitivity is never proven afterwards by reverting or mutating production files or adding toggles. In a shared worktree that churn lands on sibling lanes, and locking the failing invariant first keeps the production fix minimal and scoped.
+   - Lane completion and the `AI Review Narrative` can carry an optional structured `red_before_green` record (pre-fix failure, post-fix pass). A cross-family reviewer sees both results without mutating code to re-create the failure.
 
 ---
 
@@ -81,6 +103,8 @@ This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contract
 
 1. **GPUI Desktop 1.0.0 views (`crates/akort-gpui`):**
    - **Docs** view (live subsystem map, `Stale` badges, 1-click **Initialize Project Docs** via `sub_coordinator`, **Refresh Stale Docs**, and **Re-audit Subsystem**).
+   - **Coordinator composer addressing (`views/coordinator.rs`):** The left Coordinator pane's composer always addresses `Coordinator`. Opening a sub-agent's inline chat pane on the right, which has its own `Message <Agent>…` composer, never retargets the left composer to `To: <Agent> ×`, so no sub-agent is ever the target of two composers at once.
+   - **Rich Chat Media** and the **Design Inspector** are native GPUI views specified under [Track 4F](#track-4f--plan-adoption-the-pure-rust-design-engine--the-daemon-enforced-designgate).
    - **Plan DAG** Wave 3C/4 badges (`review_rounds`, `code_kind`, `LeadScope`, `Stale` docs).
    - **Unified Accounts** view (`Local` + `CLIProxy` live 5h/7d bars & cooldown countdowns + `Custom / Local /v1`, drag-to-rank priority, `+ Add source`).
    - **`Update ready`** 1-click updater pill + progress/rollback status, **`Needs you` scarce-model approval card**, and **Import** flow.
@@ -93,3 +117,37 @@ This specifies Akort's 1.0.0 completion tracks (extending [01](01-proto-contract
    - Live end-to-end smoke runs against real `claude` (inside `bwrap` + `akort-mcp-bridge`), `codex`, `opencode`, `agy acp`, and live `CLIProxy` / `Local /v1` endpoints.
    - Real outage-simulation gate: drop network/proxy mid-mission → agents hold cleanly with `ReconnectingOverlay` → restore connectivity → agents automatically pop back in and complete.
    - Real 1-click update + post-migration rollback gate: test with a predecessor `akortd` that persists `update_resume_list` and a candidate `akortd` that commits a real forward schema migration before an injected post-migration boot failure — verifying write-fenced `akortd.sqlite3.pre-update` + WAL/SHM cleanup + `akortd.prev` restore, surviving live hosts & receipts, and idempotent resumption with zero duplicate turn execution.
+
+---
+
+## Track 4E · Akort Browser Extension & the Native Messaging bridge
+
+1. **Two pieces, one core (`apps/browser-extension`, `crates/akort-browser-host`):**
+   - A Manifest V3 extension (Chrome, Brave, Edge, Arc) and a Firefox WebExtension share one TypeScript core, so browser behavior is implemented once.
+   - A Rust Native Messaging host, `akort-browser-host`, is the only thing the browser launches. It bridges to `akortd` over an authenticated Unix domain socket (mode `0600`) or, on Windows, a named pipe with a user-only DACL, plus `session.token`.
+   - **0 open localhost HTTP ports for the extension bridge.** This covers the extension only, not the rest of Akort. A listening port is reachable by any local process and any web page, while a socket gated by file permissions, DACL and token is reachable only by the user's own processes.
+2. **Browser-tool parity for every provider:**
+   - Claude Code's browser-tool API is exposed through Akort's MCP gateway so every provider gets the same tools, not only Claude: `tabs_context`/`tabs_create`, `navigate`, `resize_window`, `read_page`, `find`, `get_page_text`, `screenshot`, `computer`, `form_input`, `javascript_tool`, `upload_image`, `read_console_messages`, `read_network_requests`, plus clip and GIF capture.
+   - `read_network_requests` redacts auth headers and cookies by default.
+3. **Containment of agent browsing:**
+   - Agents act only in tabs of the amber (`#E5A93B`) `Akort` tab group or tabs the user explicitly attached. An in-tab **Stop** banner halts the agent from the page itself.
+   - Every call is checked against `(actor, mission, profile, tab, frame, doc, origin)`, so a tab, frame or document that changed since the grant is not silently inherited.
+   - Actions and JavaScript against external origins pause behind a 1-click `NeedsYou` approval.
+
+---
+
+## Track 4F · Plan adoption, the pure-Rust design engine & the daemon-enforced `DesignGate`
+
+1. **`AdoptAgent` (`akort.plan_manage(action="adopt")`, 0 extra MCP tools):**
+   - The Coordinator binds an already-running ad-hoc `Agent`, or a depth-1 `Lead`, onto a `PENDING` or `READY` `PlanNode`: `node.owner = agent_id` and `node.state = RUNNING`. Work started outside the plan joins it without a restart or a duplicate worker.
+   - Adoption records `adopted_at_sha` and, when the worktree is shared, a snapshot of the pre-existing dirty state, so later diffs and verification can tell earlier work from work done for the node.
+   - It fails closed on any conflicting `FileLock`, because adoption must never give a node's writer a path another lane holds.
+2. **Lightweight pure-Rust design engine (no JS/WASM sidecar):**
+   - Akort bundles no Node or Skia-WASM runtime for design. A design is a declarative `.akort.design.json` holding artboards, a layer tree, bounds and tokens, laid out by Rust `taffy` auto-layout and rendered to SVG/PNG.
+   - A `.fig` file can be attached through an external MCP server when the user plugs in OpenPencil or Figma, but that is the user's own integration and never part of the shipped runtime.
+3. **Daemon-enforced `DesignGate`:**
+   - `PlanService` requires a `PlanNode` that matches a UI glob to have an attached `DesignArtifact` and a 1-click Owner **Approve Design** before it moves `SPEC → IMPLEMENT`. `hotfix` nodes and a 1-click skip waiver bypass it.
+   - The check sits on the service transition, so every way into implementation hits it: `RunReady`, `AdoptAgent` and a direct MCP `Implement`. A caller-side check would leave a path around it.
+4. **Native GPUI Rich Chat Media & Design Inspector (zero JS/WASM sidecar):**
+   - **Rich Chat Media** targets T3 parity: inline PNG/WebP/JPEG/SVG; composer paste and drop; a 25–800% zoom/pan lightbox; Before/After swipe diff; Mermaid; syntax-highlighted code, diffs and tables; clickable `file:line`; and inert HTML and chart previews. Previews run with net, file and bridge access default-denied, so agent-produced HTML cannot reach out of the preview.
+   - **Design Inspector** gives an interactive layer tree, hover bounds and redline spacing, token and CSS copy, click-to-pin steer feedback delivered straight to the agent, and 1-click Approve or Revise. Approve is the Owner action that satisfies the `DesignGate`.

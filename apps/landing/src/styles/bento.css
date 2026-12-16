@@ -1,0 +1,261 @@
+/* Bento: three cards, one real screenshot */
+
+.bento {
+  position: relative;
+  padding: var(--space-20) var(--space-5);
+  border-top: 1px solid var(--border-hairline);
+  background-color: var(--surface-raised);
+}
+
+.bento-inner {
+  width: 100%;
+  max-width: var(--container-max);
+  margin-inline: auto;
+}
+
+.bento-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  margin-bottom: var(--space-8);
+}
+
+.bento-eyebrow {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  font-weight: 500;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.bento-title {
+  max-width: 840px;
+  font-size: clamp(2.125rem, 1.5rem + 1.6vw, 2.75rem);
+  line-height: 1.08;
+  font-weight: 600;
+  letter-spacing: var(--tracking-display);
+  color: var(--text-primary);
+  text-wrap: wrap;
+}
+
+.bento-title-muted {
+  color: var(--text-faint);
+}
+
+.bento-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-4);
+}
+
+.bento-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: var(--space-6) var(--space-5);
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-card);
+}
+
+.bento-card-title {
+  font-size: var(--text-h3);
+  line-height: 1.2;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+.bento-card-body {
+  margin-top: var(--space-4);
+  font-size: var(--text-body);
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.bento-card--connect .bento-shot {
+  margin-top: var(--space-6);
+}
+
+.bento-chips {
+  display: none;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-6) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bento-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 var(--space-3);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  font-size: 0.8125rem;
+  line-height: 1.25;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.bento-chip[data-selected="true"] {
+  background: var(--cobalt-soft);
+  border-color: var(--cobalt-edge);
+  color: var(--cobalt-text);
+}
+
+.bento-soon {
+  align-self: flex-start;
+  margin-bottom: var(--space-3);
+}
+
+.bento-example {
+  display: none;
+  margin-top: var(--space-6);
+}
+
+.bento-example-label {
+  margin: 0 0 var(--space-2);
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.bento-status {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 40px;
+  margin: 0;
+  padding: 0 var(--space-3);
+  background: var(--surface-page);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-panel);
+  font-size: 0.8125rem;
+  line-height: 1.25;
+  color: var(--text-secondary);
+}
+
+.bento-status-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--status-success);
+}
+
+.bento-status-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.bento-status-count {
+  flex: none;
+  color: var(--status-success);
+}
+
+@media (min-width: 640px) {
+  .bento {
+    padding-block: var(--space-24);
+    padding-inline: var(--gutter);
+  }
+
+  .bento-chips {
+    display: flex;
+  }
+
+  .bento-example {
+    display: block;
+  }
+
+  .bento-head {
+    margin-bottom: var(--space-10);
+  }
+
+  .bento-card {
+    padding: var(--space-8);
+  }
+}
+
+@media (min-width: 960px) {
+  .bento {
+    padding-block: 140px;
+  }
+
+  .bento-head {
+    margin-bottom: 56px;
+  }
+
+  .bento-grid {
+    grid-template-columns: minmax(0, 744fr) minmax(0, 440fr);
+    grid-template-rows: repeat(2, minmax(312px, auto));
+  }
+
+  .bento-card--connect {
+    grid-row: 1 / span 2;
+  }
+
+  .bento-card--connect .bento-card-title {
+    font-size: 1.625rem;
+  }
+
+  .bento-card--connect .bento-card-body {
+    font-size: 1.0625rem;
+  }
+
+  .bento-card--browser .bento-card-body,
+  .bento-card--updates .bento-card-body {
+    font-size: 0.9375rem;
+  }
+
+  .bento-chips {
+    margin-top: auto;
+    padding-top: var(--space-6);
+  }
+
+  .bento-example {
+    margin-top: auto;
+  }
+}
+
+/* In-card frame only: the lightbox dialog lives inside the figure and must keep its own image sizing */
+
+.bento-card .bento-shot {
+  margin: var(--space-6) 0 0;
+}
+
+.bento-shot .shot-frame {
+  border-radius: var(--radius-md);
+  box-shadow: none;
+}
+
+.bento-shot .shot-expand {
+  left: auto;
+  right: var(--space-3);
+  bottom: var(--space-3);
+}
+
+@media (min-width: 640px) {
+  .bento-shot .shot-frame {
+    aspect-ratio: 680 / 430;
+  }
+
+  .bento-shot .shot-frame .shot-open {
+    position: absolute;
+    inset: 0;
+  }
+
+  .bento-shot .shot-frame .shot-stage {
+    position: absolute;
+    left: -56.4%;
+    top: -27.5%;
+    width: 157%;
+  }
+}

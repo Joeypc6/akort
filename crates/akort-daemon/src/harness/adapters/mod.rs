@@ -1,5 +1,6 @@
 //! Provider runtime adapters behind [`RuntimeAdapter`](super::pool::RuntimeAdapter), one module per lane.
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub mod acp;
 pub mod claude;
 #[cfg(unix)]

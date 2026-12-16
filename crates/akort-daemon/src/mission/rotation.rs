@@ -16,6 +16,7 @@ use crate::authz::CanonicalRole;
 use crate::clock::ts;
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue, issue_status, not_found};
+use crate::harness::session_store::{HandleState, resume_fence};
 use crate::mcp::advisories::{
     ADVISORY_MARKER_PREFIX, DirectWorkCounts, LeadDelegationNudge, SampleSession, UsageSample,
 };
@@ -108,6 +109,33 @@ fn intent_source<'a>(state: &'a DaemonState, intent: &RotationIntent) -> Option<
     Some(record.source_revision.as_str())
 }
 
+/// The seed record's `source_revision` for `key`'s session at `session_gen`; `None` for a negative gen.
+pub fn session_source_tag(
+    key: &crate::harness::pool::SessionKey,
+    session_gen: i64,
+) -> Option<String> {
+    Some(source_tag(&SampleSession {
+        harness_key: key.harness_key.clone(),
+        provider_key: key.provider_key.clone(),
+        account_key: key.account_key.clone(),
+        session_gen: u64::try_from(session_gen).ok()?,
+    }))
+}
+
+/// Whether `key` at `session_gen` is the exact session `rotation` was recorded from (harness, provider, account and gen).
+pub(crate) fn is_rotation_source(
+    tx: &Tx,
+    rotation: &RestartRotation,
+    key: &crate::harness::pool::SessionKey,
+    session_gen: i64,
+) -> bool {
+    let Some(tag) = session_source_tag(key, session_gen) else {
+        return false;
+    };
+    tx.get::<v1::Artifact>(&rotation.seed_ref)
+        .is_some_and(|record| record.source_revision == tag)
+}
+
 /// Token budget for a seed so that, with the critical envelope and a worst-case overflow pointer, it
 /// always fits the preamble's critical meter and the critical cursor can advance past it.
 pub fn seed_budget_tokens() -> usize {
@@ -133,10 +161,11 @@ fn fences_hold(state: &DaemonState, agent_id: &str, intent: &RotationIntent) -> 
     })
 }
 
-/// Stopped, terminal or recovery-paused agents neither record nor apply rotations; a restart would revive them.
+/// Stopped, held, terminal or recovery-paused agents neither record nor apply rotations; a restart would revive them.
 fn rotation_blocked(state: &DaemonState, agent_id: &str, meta: &AgentMeta) -> bool {
     meta.explicit_stop
         || meta.recovery_paused
+        || meta.hold.is_some()
         || state.get::<v1::Agent>(agent_id).is_none_or(|agent| {
             matches!(
                 agent_state(agent),
@@ -377,36 +406,56 @@ pub fn live_session(tx: &Tx, agent_id: &str) -> Option<SampleSession> {
     })
 }
 
+/// The turn and pin generations an armed intent is fenced on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fence {
+    turn_generation: u64,
+    pin_generation: u64,
+}
+
+impl Fence {
+    fn of(intent: &RotationIntent) -> Self {
+        Self {
+            turn_generation: intent.turn_generation,
+            pin_generation: intent.pin_generation,
+        }
+    }
+}
+
 /// The sink's path: stores `last_context_tokens` and writes the advisory, but never arms an intent; a sample
-/// carries no turn, so arming belongs inside the settle transaction (Wave 4).
+/// carries no turn, so arming happens only in `arm_on_settle_in_tx`.
 pub fn observe_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     tokens: u64,
     session: Option<&SampleSession>,
 ) -> Result<ObserveOutcome, Rejection> {
-    observe(tx, agent_id, tokens, session, false)
+    observe(tx, agent_id, tokens, session, None)
 }
 
-/// Unfenced arming primitive for the Wave 4 settle-transaction state machine and `apply_rotation` tests; no
-/// production caller, since it fences on whatever turn is current.
+/// Test seam that arms on whatever turn and pin are current; production arms only through `arm_on_settle_in_tx`.
 pub fn arm_rotation_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     tokens: u64,
     session: Option<&SampleSession>,
 ) -> Result<ObserveOutcome, Rejection> {
-    observe(tx, agent_id, tokens, session, true)
+    let fence = tx.internal_ref().agents.get(agent_id).map(|meta| Fence {
+        turn_generation: meta.turn_generation,
+        pin_generation: pin_generation(tx.state(), agent_id),
+    });
+    observe(tx, agent_id, tokens, session, fence)
 }
 
 /// For leads and sub-coordinators, evaluates the thresholds only for a sample whose full session identity is the
-/// live session, so a queued sample of any other session never advises or arms.
+/// live session, so a queued sample of any other session never advises or arms. Every gate is checked before the
+/// first write, so a refused arm never fails the caller's transaction.
 fn observe(
     tx: &mut Tx,
     agent_id: &str,
     tokens: u64,
     session: Option<&SampleSession>,
-    arm: bool,
+    arm: Option<Fence>,
 ) -> Result<ObserveOutcome, Rejection> {
     let Some(meta) = tx.internal_ref().agents.get(agent_id).cloned() else {
         return Ok(ObserveOutcome::default());
@@ -439,16 +488,38 @@ fn observe(
         return Ok(outcome);
     }
     let cap = hard_cap(tx.state(), agent_id);
-    let live_pending = from_this_session
-        && latest.is_some_and(|r| {
-            r.state == RotationState::Pending && fences_hold(tx.state(), agent_id, r)
-        });
-    let rotation_gen = upcoming_gen(latest, live_pending);
+    // A Pending intent of this session is refreshed in place, so its generation, seed id and advisory carry over.
+    let refreshable =
+        from_this_session && latest.is_some_and(|r| r.state == RotationState::Pending);
+    let rotation_gen = upcoming_gen(latest, refreshable);
+    let arm = arm
+        .filter(|_| tokens >= cap)
+        .filter(|fence| !(refreshable && latest.is_some_and(|r| Fence::of(r) == *fence)));
+    let seed = match arm {
+        Some(_) => match render_seed(tx, &meta.mission_id, agent_id, rotation_gen) {
+            Ok(seed) => Some(seed),
+            Err(rejection) => {
+                tracing::warn!(agent_id, ?rejection, "rotation seed unreadable; not arming");
+                None
+            }
+        },
+        None => None,
+    };
     if write_rotation_advisory(tx, agent_id, rotation_gen, tokens, cap) {
         outcome.advised_gen = Some(rotation_gen);
     }
-    if arm && tokens >= cap && !live_pending {
-        outcome.recorded = Some(record_rotation_intent(tx, agent_id, tokens, &source)?);
+    if let (Some(fence), Some(seed)) = (arm, seed) {
+        let intent = RotationIntent {
+            rotation_gen,
+            target_session_gen: source.session_gen + 1,
+            seed_ref: Some(seed_record_id(agent_id, rotation_gen)),
+            observed_tokens: tokens,
+            turn_generation: fence.turn_generation,
+            pin_generation: fence.pin_generation,
+            state: RotationState::Pending,
+        };
+        record_rotation_intent(tx, agent_id, &intent, &source, seed);
+        outcome.recorded = Some(intent);
     }
     Ok(outcome)
 }
@@ -486,11 +557,12 @@ fn write_rotation_advisory(
         body: Some(v1::transcript_item::Body::Marker(v1::MarkerNotice {
             marker_id: marker_id.clone(),
             label: format!(
-                "Advisory: context at {}k tokens; this session rotates to a fresh one at {}k once the turn settles. Record locked decisions and open criteria with scope_manage now; the seed carries only the ledger.",
+                "Advisory: context pressure: {}k tokens used of this route's {}k working limit. Record your locked decisions and open criteria with scope_manage now, so the work can continue from that ledger.",
                 tokens / 1_000,
                 cap / 1_000
             ),
         })),
+        attachments: Vec::new(),
     });
     true
 }
@@ -505,55 +577,44 @@ fn next_ordinal(tx: &Tx, thread_id: &str) -> u64 {
         + 1
 }
 
-/// Records a Pending intent from the already validated live `source` session, fenced on the current turn and
-/// pin generations; the seed record carries the source identity that `apply_rotation_in_tx` re-checks.
+/// Stores `intent` and its seed record from the already validated live `source` session; a refresh rewrites the
+/// same record at the next revision. The record carries the source identity that the apply pre-check re-checks.
 fn record_rotation_intent(
     tx: &mut Tx,
     agent_id: &str,
-    observed_tokens: u64,
+    intent: &RotationIntent,
     source: &SampleSession,
-) -> Result<RotationIntent, Rejection> {
-    let meta = tx
-        .internal_ref()
-        .agents
-        .get(agent_id)
-        .cloned()
-        .ok_or_else(not_found)?;
-    if rotation_blocked(tx.state(), agent_id, &meta) {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    let previous = meta.rotation.as_ref();
-    let rotation_gen = previous.map_or(0, |r| r.rotation_gen) + 1;
-    let target_session_gen = source.session_gen + 1;
-    let seed = render_seed(tx, &meta.mission_id, agent_id, rotation_gen)?;
-    let record_id = seed_record_id(agent_id, rotation_gen);
+    seed: String,
+) {
+    let record_id = seed_record_id(agent_id, intent.rotation_gen);
+    let chunk_id = format!("{record_id}/0");
+    let revision = |r: Option<&v1::Ref>| r.map_or(0, |r| r.revision) + 1;
+    let artifact_rev = revision(
+        tx.get::<v1::Artifact>(&record_id)
+            .and_then(|a| a.r#ref.as_ref()),
+    );
+    let chunk_rev = revision(
+        tx.get::<v1::Chunk>(&chunk_id)
+            .and_then(|c| c.r#ref.as_ref()),
+    );
+    let digest = hex::encode(Sha256::digest(seed.as_bytes()));
     tx.put(v1::Artifact {
-        r#ref: Some(tx.make_ref("artifacts", &record_id, 1)),
+        r#ref: Some(tx.make_ref("artifacts", &record_id, artifact_rev)),
         source_revision: source_tag(source),
-        digest: hex::encode(Sha256::digest(seed.as_bytes())),
+        digest: digest.clone(),
         media_type: "text/markdown".into(),
         size_bytes: seed.len() as u64,
         author_id: agent_id.to_owned(),
     });
     tx.put(v1::Chunk {
-        r#ref: Some(tx.make_ref("chunks", &format!("{record_id}/0"), 1)),
+        r#ref: Some(tx.make_ref("chunks", &chunk_id, chunk_rev)),
         ordinal: 0,
-        digest: hex::encode(Sha256::digest(seed.as_bytes())),
+        digest,
         data: seed.into_bytes(),
     });
-    let intent = RotationIntent {
-        rotation_gen,
-        target_session_gen,
-        seed_ref: Some(record_id),
-        observed_tokens,
-        turn_generation: meta.turn_generation,
-        pin_generation: pin_generation(tx.state(), agent_id),
-        state: RotationState::Pending,
-    };
     if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
         meta.rotation = Some(intent.clone());
     }
-    Ok(intent)
 }
 
 fn load_scope(
@@ -577,7 +638,7 @@ fn load_scope(
 }
 
 /// Seed text (objective, locked decisions, open criteria) within `seed_budget_tokens`, else a pointer.
-fn render_seed(
+pub(crate) fn render_seed(
     tx: &Tx,
     mission_id: &str,
     agent_id: &str,
@@ -642,47 +703,111 @@ pub fn seed_line(state: &DaemonState, item: &v1::TranscriptItem) -> Option<Strin
     String::from_utf8(chunk.data.clone()).ok()
 }
 
+/// What the read-only apply pre-check found.
+enum ApplyReady {
+    Closed,
+    Ready(RestartRotation),
+}
+
+/// Outbox kinds whose queued work a rotation restart would cancel or race.
+const QUEUED_WORK_KINDS: [&str; 3] = [
+    crate::mission::OUTBOX_KIND_SEND,
+    crate::mission::OUTBOX_KIND_STEER,
+    crate::mission::OUTBOX_KIND_RESTART_AGENT,
+];
+
+/// True while a Send, Steer or Restart for the agent is not done, whether written or still staged in this tx
+/// (such as a wake the same settle queued); a rotation restart would close it unexecuted.
+fn queued_work(tx: &Tx, agent_id: &str) -> Result<bool, Rejection> {
+    if tx.has_staged_outbox_for(("agents", agent_id), &QUEUED_WORK_KINDS) {
+        return Ok(true);
+    }
+    let queued: i64 = tx
+        .sql
+        .query_row(
+            "SELECT COUNT(*) FROM outbox WHERE target_kind = 'agents' AND target_id = ?1 AND state != 'done'
+             AND kind IN (?2, ?3, ?4)",
+            params![
+                agent_id,
+                QUEUED_WORK_KINDS[0],
+                QUEUED_WORK_KINDS[1],
+                QUEUED_WORK_KINDS[2]
+            ],
+            |row| row.get(0),
+        )
+        .map_err(sql_failed)?;
+    Ok(queued > 0)
+}
+
+/// Every gate `apply_rotation_in_tx` and `restart_in_tx` enforce, checked without writing, so a refusal never
+/// fails the enclosing (settle) transaction.
+fn apply_precheck(tx: &Tx, agent_id: &str, rotation_gen: u64) -> Result<ApplyReady, Rejection> {
+    let meta = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .ok_or_else(not_found)?;
+    let intent = meta.rotation.as_ref().ok_or_else(not_found)?;
+    if intent.rotation_gen != rotation_gen {
+        return Err(issue(IssueCode::StaleTurn));
+    }
+    if intent.state.is_closed() {
+        return Ok(ApplyReady::Closed);
+    }
+    if rotation_blocked(tx.state(), agent_id, meta) {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    let source = intent_source(tx.state(), intent).ok_or_else(not_found)?;
+    let live = live_session(tx, agent_id).map(|live| source_tag(&live));
+    if !fences_hold(tx.state(), agent_id, intent) || live.as_deref() != Some(source) {
+        return Err(issue(IssueCode::StaleTurn));
+    }
+    let held = crate::harness::session_store::live_session(tx, agent_id)
+        .map_err(|_| issue(IssueCode::GateBlocked))?
+        .is_some_and(|handle| handle.state == HandleState::RecoveryHold);
+    if !meta.turn_settled
+        || meta.active_attempt.is_some()
+        || held
+        || resume_fence(tx, agent_id).is_some()
+        || queued_work(tx, agent_id)?
+    {
+        return Err(issue(IssueCode::GateBlocked));
+    }
+    restart_rotation(intent, 0)
+        .map(ApplyReady::Ready)
+        .ok_or_else(not_found)
+}
+
+/// The restart envelope for `intent`; the first enqueue passes `retry = 0`, L4a's one allowed re-enqueue `1`.
+pub fn restart_rotation(intent: &RotationIntent, retry: u32) -> Option<RestartRotation> {
+    Some(RestartRotation {
+        rotation_gen: intent.rotation_gen,
+        target_session_gen: intent.target_session_gen,
+        seed_ref: intent.seed_ref.clone()?,
+        retry,
+    })
+}
+
 /// Applies the matching Pending intent: COMPACT restart plus a pointer-only seed marker; Applied replays no-op.
 pub fn apply_rotation_in_tx(
     tx: &mut Tx,
     agent_id: &str,
     rotation_gen: u64,
 ) -> Result<bool, Rejection> {
-    let meta = tx
-        .internal_ref()
-        .agents
-        .get(agent_id)
-        .cloned()
-        .ok_or_else(not_found)?;
-    let intent = meta.rotation.clone().ok_or_else(not_found)?;
-    if intent.rotation_gen != rotation_gen {
-        return Err(issue(IssueCode::StaleTurn));
+    match apply_precheck(tx, agent_id, rotation_gen)? {
+        ApplyReady::Closed => Ok(false),
+        ApplyReady::Ready(restart) => apply_ready(tx, agent_id, restart).map(|()| true),
     }
-    if intent.state.is_closed() {
-        return Ok(false);
-    }
-    if rotation_blocked(tx.state(), agent_id, &meta) {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    let source = intent_source(tx.state(), &intent).ok_or_else(not_found)?;
-    let live = live_session(tx, agent_id).map(|live| source_tag(&live));
-    if !fences_hold(tx.state(), agent_id, &intent) || live.as_deref() != Some(source) {
-        return Err(issue(IssueCode::StaleTurn));
-    }
-    if !meta.turn_settled {
-        return Err(issue(IssueCode::GateBlocked));
-    }
-    let seed_ref = intent.seed_ref.clone().ok_or_else(not_found)?;
+}
+
+/// The apply's writes, after `apply_precheck` passed in the same transaction.
+fn apply_ready(tx: &mut Tx, agent_id: &str, restart: RestartRotation) -> Result<(), Rejection> {
+    let rotation_gen = restart.rotation_gen;
     restart_in_tx(
         tx,
         agent_id.to_owned(),
         v1::ContextPolicy::Compact,
-        Some(RestartRotation {
-            rotation_gen,
-            target_session_gen: intent.target_session_gen,
-            seed_ref,
-            retry: 0,
-        }),
+        Some(restart),
         None,
     )?;
     let agent = tx
@@ -708,6 +833,7 @@ pub fn apply_rotation_in_tx(
             marker_id: seed_marker_id(agent_id, rotation_gen),
             label: format!("{SEED_LABEL_PREFIX}{rotation_gen}"),
         })),
+        attachments: Vec::new(),
     });
     if let Some(rotation) = tx
         .internal()
@@ -717,7 +843,7 @@ pub fn apply_rotation_in_tx(
     {
         rotation.state = RotationState::Applied;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// What `try_apply_in_tx` did with the matching intent.
@@ -729,25 +855,127 @@ pub enum ApplyOutcome {
     Deferred,
 }
 
-/// Arms a fenced Pending intent inside the settle tx from the settled attempt and its own usage `sample`;
-/// `settled.pin_generation` is the pin captured at reservation, so a route change mid-settle never arms the new pin. Stub: L3 implements it.
-pub fn arm_on_settle_in_tx(
-    _tx: &mut Tx,
-    _agent_id: &str,
-    _settled: &ActiveAttempt,
-    _sample: Option<&UsageSample>,
-) -> Result<Option<RotationIntent>, Rejection> {
-    Ok(None)
+/// True when `settled` is still the agent's settled turn on its reservation pin and `session` is the attempt's own.
+fn settled_attempt_current(
+    state: &DaemonState,
+    agent_id: &str,
+    settled: &ActiveAttempt,
+    session: &SampleSession,
+) -> bool {
+    let own_session = session.harness_key == settled.key.harness_key
+        && session.provider_key == settled.key.provider_key
+        && session.account_key == settled.key.account_key
+        && i64::try_from(session.session_gen).is_ok_and(|gen_| gen_ == settled.session_gen);
+    own_session
+        && pin_generation(state, agent_id) == settled.pin_generation
+        && state.internal.agents.get(agent_id).is_some_and(|meta| {
+            meta.turn_settled
+                && meta.turn_id == settled.turn_id
+                && meta.turn_generation == settled.turn_generation
+        })
 }
 
-/// Applies the matching intent, returning `Deferred` instead of an error when the apply is refused. Stub: always `Deferred`
-/// with no side effects until L3 supplies the read-only pre-check.
+/// Arms a fenced Pending intent inside the settle tx from the settled attempt and its own usage `sample`, then
+/// tries to apply it there. `settled.pin_generation` is the pin captured at reservation, so a route change
+/// committed by the settle never arms the new pin. A refused arm or apply writes nothing and never fails the settle.
+pub fn arm_on_settle_in_tx(
+    tx: &mut Tx,
+    agent_id: &str,
+    settled: &ActiveAttempt,
+    sample: Option<&UsageSample>,
+) -> Result<Option<RotationIntent>, Rejection> {
+    let Some((tokens, session)) =
+        sample.and_then(|sample| Some((sample.context_tokens, sample.session.as_ref()?)))
+    else {
+        return Ok(None);
+    };
+    if !settled_attempt_current(tx.state(), agent_id, settled, session) {
+        return Ok(None);
+    }
+    let fence = Fence {
+        turn_generation: settled.turn_generation,
+        pin_generation: settled.pin_generation,
+    };
+    // Only a settle that armed or refreshed the intent applies it; a replayed settle is a no-op, and maintenance retries.
+    let Some(armed) = observe(tx, agent_id, tokens, Some(session), Some(fence))?.recorded else {
+        return Ok(None);
+    };
+    try_apply_in_tx(tx, agent_id, armed.rotation_gen)?;
+    Ok(tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.rotation.clone()))
+}
+
+/// Applies the matching intent once the read-only pre-check passes; a refusal is `Deferred`, writes nothing and
+/// keeps the Pending intent for a later settle or `recover_pending`.
 pub fn try_apply_in_tx(
-    _tx: &mut Tx,
-    _agent_id: &str,
-    _rotation_gen: u64,
+    tx: &mut Tx,
+    agent_id: &str,
+    rotation_gen: u64,
 ) -> Result<ApplyOutcome, Rejection> {
-    Ok(ApplyOutcome::Deferred)
+    match apply_precheck(tx, agent_id, rotation_gen) {
+        Ok(ApplyReady::Closed) => Ok(ApplyOutcome::AlreadyClosed),
+        Ok(ApplyReady::Ready(restart)) => {
+            apply_ready(tx, agent_id, restart)?;
+            Ok(ApplyOutcome::Applied)
+        }
+        Err(rejection) => {
+            tracing::debug!(
+                agent_id,
+                rotation_gen,
+                ?rejection,
+                "rotation apply deferred"
+            );
+            Ok(ApplyOutcome::Deferred)
+        }
+    }
+}
+
+/// Closes an Applied intent whose restart was proven never to execute within its retry cap (T10, L4a); true
+/// when this call closed it.
+pub fn abandon_in_tx(tx: &mut Tx, agent_id: &str, rotation_gen: u64) -> bool {
+    let Some(intent) = tx
+        .internal()
+        .agents
+        .get_mut(agent_id)
+        .and_then(|meta| meta.rotation.as_mut())
+        .filter(|intent| {
+            intent.rotation_gen == rotation_gen && intent.state == RotationState::Applied
+        })
+    else {
+        return false;
+    };
+    intent.state = RotationState::Abandoned;
+    true
+}
+
+/// Maintenance: applies every Pending intent whose pre-check now passes (for example after a reopen or once a
+/// paused mission resumes); one transaction per agent, so one failure never blocks the others.
+pub async fn recover_pending(daemon: &AkortDaemon) -> Result<(), Status> {
+    let pending: Vec<(String, u64)> = daemon.read(|state| {
+        state
+            .internal
+            .agents
+            .iter()
+            .filter_map(|(id, meta)| {
+                let intent = meta.rotation.as_ref()?;
+                (intent.state == RotationState::Pending).then(|| (id.clone(), intent.rotation_gen))
+            })
+            .collect()
+    });
+    for (agent_id, rotation_gen) in pending {
+        let agent = agent_id.clone();
+        let result = daemon
+            .host(move |tx| try_apply_in_tx(tx, &agent, rotation_gen))
+            .await?
+            .map_err(issue_status);
+        if let Err(status) = result {
+            tracing::warn!(%agent_id, rotation_gen, %status, "pending rotation recovery failed");
+        }
+    }
+    Ok(())
 }
 
 fn sql_failed(err: rusqlite::Error) -> Rejection {
@@ -1034,6 +1262,20 @@ mod tests {
             .unwrap();
     }
 
+    /// Marks every queued outbox row done, as delivering it would.
+    async fn finish_queued_work(daemon: &AkortDaemon) {
+        daemon
+            .host(|tx| {
+                tx.sql
+                    .execute("UPDATE outbox SET state = 'done'", [])
+                    .unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     fn meta(daemon: &AkortDaemon) -> AgentMeta {
         daemon.read(|s| s.internal.agents.get(LEAD).cloned().unwrap())
     }
@@ -1238,6 +1480,38 @@ mod tests {
             meta(&daemon).rotation.unwrap().state,
             RotationState::Pending
         );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn rotation_source_matches_full_identity_not_generation_alone() {
+        let (_dir, daemon) = setup("ship").await;
+        let intent = observe(&daemon, 195_000).await.recorded.unwrap();
+        let rotation = restart_rotation(&intent, 0).unwrap();
+        let key = |account: &str| crate::harness::pool::SessionKey {
+            agent_id: LEAD.into(),
+            harness_key: "claude".into(),
+            provider_key: "anthropic".into(),
+            account_key: account.into(),
+        };
+        let gen_ = LIVE_SESSION as i64;
+        let (same, other_account, other_gen) = daemon
+            .host(move |tx| {
+                Ok((
+                    is_rotation_source(tx, &rotation, &key(ACCOUNT_A), gen_),
+                    is_rotation_source(tx, &rotation, &key(ACCOUNT_B), gen_),
+                    is_rotation_source(tx, &rotation, &key(ACCOUNT_A), gen_ + 1),
+                ))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(same);
+        assert!(
+            !other_account,
+            "an old account's handle at the same gen is not the source"
+        );
+        assert!(!other_gen);
         daemon.shutdown();
     }
 
@@ -1492,20 +1766,58 @@ mod tests {
                 .all(|i| !label(i).starts_with("restarted:"))
         );
 
-        let superseded = observe(&daemon, 196_000).await;
+        let refreshed = observe(&daemon, 196_000).await;
         assert_eq!(
-            superseded.advised_gen,
-            Some(2),
-            "the replacement generation is advised, not deduped against the stale one"
+            refreshed.advised_gen, None,
+            "same session: gen 1 is refreshed in place, so its advisory is not repeated"
         );
+        let refreshed = refreshed.recorded.unwrap();
+        assert_eq!(
+            (
+                refreshed.rotation_gen,
+                refreshed.turn_generation,
+                refreshed.target_session_gen
+            ),
+            (1, 2, 3)
+        );
+        assert_eq!(
+            refreshed.seed_ref.as_deref(),
+            Some(seed_record_id(LEAD, 1).as_str())
+        );
+        assert_eq!(
+            apply(&daemon, 2).await,
+            Err(Some(IssueCode::StaleTurn)),
+            "no gen 2 exists"
+        );
+        daemon
+            .host(|tx| {
+                let mut pin = tx.get::<v1::Pin>(LEAD).cloned().unwrap();
+                pin.generation += 1;
+                tx.put(pin);
+                Ok(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            apply(&daemon, 1).await,
+            Err(Some(IssueCode::StaleTurn)),
+            "pin moved"
+        );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_pending_intent_of_a_replaced_session_is_superseded_by_the_next_generation() {
+        let (_dir, daemon) = setup("ship").await;
+        observe(&daemon, 195_000).await.recorded.unwrap();
+        set_live_session(&daemon, 3).await;
+        let superseded = observe_agent(&daemon, LEAD, 196_000, Some(3)).await;
+        assert_eq!(superseded.advised_gen, Some(2));
         let superseded = superseded.recorded.unwrap();
         assert_eq!(
-            (superseded.rotation_gen, superseded.turn_generation),
-            (2, 2)
-        );
-        assert_eq!(
-            superseded.target_session_gen, 3,
-            "same live session; the never-applied seed record is replaced"
+            (superseded.rotation_gen, superseded.target_session_gen),
+            (2, 4)
         );
         assert_eq!(
             apply(&daemon, 1).await,
@@ -1683,7 +1995,7 @@ mod tests {
         assert_eq!(next.advised_gen, Some(2));
         let later = builder.build(&daemon, LEAD, None).await.unwrap();
         assert!(
-            later.as_str().contains("rotates to a fresh one"),
+            later.as_str().contains("context pressure"),
             "later delta delivered: {}",
             later.as_str()
         );
@@ -1860,6 +2172,12 @@ mod tests {
             "A's applied seed still resolves unchanged"
         );
         edit_meta(&daemon, |m| m.turn_settled = true).await;
+        assert_eq!(
+            apply(&daemon, 2).await,
+            Err(Some(IssueCode::GateBlocked)),
+            "gen 1's restart is still queued"
+        );
+        finish_queued_work(&daemon).await;
         daemon.apply_rotation(LEAD, 2).await.unwrap();
         assert!(seed_of(2).starts_with("Rotation seed (gen 2)"));
         assert_eq!(seed_of(1), a_seed);
@@ -1896,6 +2214,36 @@ mod tests {
             2,
             "the fresh session arms its own intent"
         );
+        daemon.shutdown();
+    }
+
+    #[tokio::test]
+    async fn abandon_closes_only_the_applied_generation_and_blocks_rearming_that_session() {
+        let (_dir, daemon) = setup("ship").await;
+        observe(&daemon, 195_000).await.recorded.unwrap();
+        async fn abandon(daemon: &AkortDaemon, gen_: u64) -> bool {
+            daemon
+                .host(move |tx| Ok(abandon_in_tx(tx, LEAD, gen_)))
+                .await
+                .unwrap()
+                .unwrap()
+        }
+        assert!(
+            !abandon(&daemon, 1).await,
+            "a Pending intent is not abandoned"
+        );
+        edit_meta(&daemon, |m| m.turn_settled = true).await;
+        daemon.apply_rotation(LEAD, 1).await.unwrap();
+        assert!(!abandon(&daemon, 2).await);
+        assert!(abandon(&daemon, 1).await);
+        assert!(!abandon(&daemon, 1).await, "already closed");
+        assert_eq!(
+            meta(&daemon).rotation.unwrap().state,
+            RotationState::Abandoned
+        );
+        finish_queued_work(&daemon).await;
+        edit_meta(&daemon, |m| m.turn_generation += 1).await;
+        assert!(quiet(&observe(&daemon, 230_000).await));
         daemon.shutdown();
     }
 

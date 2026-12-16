@@ -30,11 +30,60 @@ async fn mark_done(daemon: &akort_daemon::AkortDaemon, id: &str) {
             &owner(),
             v1::MarkDoneRequest {
                 meta: meta(node(id), node_revision(daemon, id)),
+                attestation: None,
             },
         )
         .await
         .expect("mark done");
     assert_accepted(&receipt);
+}
+
+#[tokio::test]
+async fn mark_done_refuses_any_attestation_it_cannot_persist() {
+    let dir = TestDir::new("mark-done-evidence");
+    let daemon = open_seeded(&dir, clock());
+    add_lane(&daemon, "evidence-lane").await;
+    let sha = "a".repeat(40);
+    let with_record = v1::LaneAttestation {
+        head_sha: sha.clone(),
+        red_before_green: Some(v1::RedBeforeGreen {
+            test_command: "cargo test".into(),
+            red_at_sha: sha.clone(),
+            red_exit_code: 101,
+            red_output_digest: "red".into(),
+            green_at_sha: sha.clone(),
+            green_output_digest: "green".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let sha_and_diffstat = v1::LaneAttestation {
+        head_sha: sha,
+        diffstat: " 1 file changed, 2 insertions(+)".into(),
+        tests_passed: 3,
+        ..Default::default()
+    };
+    for attestation in [
+        with_record,
+        sha_and_diffstat,
+        v1::LaneAttestation::default(),
+    ] {
+        let receipt = daemon
+            .submit(
+                &owner(),
+                v1::MarkDoneRequest {
+                    meta: meta(
+                        node("evidence-lane"),
+                        node_revision(&daemon, "evidence-lane"),
+                    ),
+                    attestation: Some(attestation.clone()),
+                },
+            )
+            .await
+            .expect("submit");
+        assert_rejected(&receipt, IssueCode::Unsupported);
+    }
+    mark_done(&daemon, "evidence-lane").await;
 }
 
 fn compact(milestone: &str, selection: &[(&str, u64)]) -> v1::CompactPlanRequest {

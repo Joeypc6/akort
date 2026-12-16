@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use akort_daemon::fixture::ids;
 use akort_daemon::v1;
+use akort_daemon::v1::artifact_service_client::ArtifactServiceClient;
+use akort_daemon::v1::browser_service_client::BrowserServiceClient;
 use akort_daemon::v1::client_frame::Frame as Out;
 use akort_daemon::v1::environment_service_client::EnvironmentServiceClient;
 use akort_daemon::v1::event_stream_service_client::EventStreamServiceClient;
@@ -306,6 +308,7 @@ async fn loopback_tonic_serves_unary_and_bidirectional_sync() {
                 after_cursor: after,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         };
     outbound
@@ -635,6 +638,7 @@ async fn paired_devices_need_verified_credentials_on_unary_and_sync_events() {
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -733,6 +737,7 @@ async fn sync_events_filters_deltas_by_interest_target() {
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -754,6 +759,7 @@ async fn sync_events_filters_deltas_by_interest_target() {
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -938,6 +944,7 @@ fn open_interest(
     let frames = akort_daemon::stream::sync_events(
         daemon.clone(),
         owner(),
+        akort_daemon::mesh::ConnCtx::from_peer_transport(akort_daemon::PeerTransport::InProcess),
         tokio_stream::wrappers::ReceiverStream::new(rx),
     );
     tx.try_send(Ok(v1::ClientFrame {
@@ -953,6 +960,7 @@ fn open_interest(
             after_cursor,
             stream_epoch: Some(daemon.stream_epoch().into()),
             read_proof: None,
+            gateway_read_proof: None,
         })),
     }))
     .expect("subscribe");
@@ -1740,6 +1748,7 @@ fn open_mission_interest(
     let frames = akort_daemon::stream::sync_events(
         daemon.clone(),
         owner(),
+        akort_daemon::mesh::ConnCtx::from_peer_transport(akort_daemon::PeerTransport::InProcess),
         tokio_stream::wrappers::ReceiverStream::new(rx),
     );
     tx.try_send(Ok(v1::ClientFrame {
@@ -1752,6 +1761,7 @@ fn open_mission_interest(
             after_cursor,
             stream_epoch: Some(daemon.stream_epoch().into()),
             read_proof: None,
+            gateway_read_proof: None,
         })),
     }))
     .expect("subscribe");
@@ -2423,10 +2433,8 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
         .expect("drain promoted steer");
     assert_eq!(drain_report.settled, 1);
     assert!(daemon.read(|s| s.get::<v1::QueueItem>(&q1_id).is_none()));
-    assert_eq!(
-        daemon.active_turn_generation(&root_id),
-        Some(gen_before + 1)
-    );
+    // The SafeRestart bump now happens in `begin_safe_restart_in_tx` once the old attempt settled.
+    assert_eq!(daemon.active_turn_generation(&root_id), Some(gen_before));
 
     // StopAll with singular "mission" scope kind + RestartAgent (and paused mission GateBlocked).
     let stopped_all = tree
@@ -2599,6 +2607,7 @@ async fn create_mission_steer_restart_watcher_queue_mcp_and_typed_sync_events() 
                     after_cursor: None,
                     stream_epoch: Some(daemon.stream_epoch().into()),
                     read_proof: None,
+                    gateway_read_proof: None,
                 })),
             })
             .await
@@ -2944,14 +2953,15 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         .drain_agent_outbox(&pass1_runner)
         .await
         .expect("drain pass 1");
-    // Stale-intent rule: the inline steer's turn moved under the later SafeRestart, so it settles stale undispatched.
+    // SafeRestart no longer moves the generation at enqueue, so the earlier inline steer still targets the live turn.
     assert_eq!(
         report1,
         AgentOutboxReport {
-            claimed: 2,
-            settled: 0,
+            claimed: 3,
+            settled: 1,
             retryable: 2,
-            failed: 1,
+            failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -2963,13 +2973,8 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         Some(promote_receipt.client_request_id.clone()),
         "transient failure keeps promoted queue item claimed rather than dropping it"
     );
-    // Stale-intent rule: the superseded inline steer's receipt fails with StaleTurn.
     let inline_settled = lookup_receipt(&daemon, &inline_receipt.client_request_id).await;
-    assert_eq!(phase(&inline_settled), v1::ReceiptPhase::Failed);
-    assert_eq!(
-        inline_settled.issue.and_then(|issue| issue.code),
-        Some(v1::IssueCode::StaleTurn as i32)
-    );
+    assert_eq!(phase(&inline_settled), v1::ReceiptPhase::Completed);
     assert_eq!(
         phase(&lookup_receipt(&daemon, &promote_receipt.client_request_id).await),
         v1::ReceiptPhase::Accepted
@@ -3025,7 +3030,8 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
     assert_eq!(pending_after_restart, 1);
     assert_eq!(claimed_after_restart, 1);
 
-    // Pass 2 after restart: reconcile proves restart was NotExecuted, then both retry at claim_generation 2 and settle.
+    // Pass 2 after restart: reconcile proves the restart NotExecuted, so T10 finishes it and enqueues its one `:r1`
+    // retry; the promoted steer re-claims at generation 2 and the fresh `:r1` row claims at generation 1.
     let pass2_log = Arc::new(Mutex::new(Vec::new()));
     let pass2_runner = ScriptedRunner {
         dispatches: pass2_log.clone(),
@@ -3045,6 +3051,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 2,
             retryable: 0,
             failed: 0,
+            retried: 1,
             uncertain: 0,
         }
     );
@@ -3063,7 +3070,11 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             promoted_item_id: Some(queued_id),
         }
     );
-    assert_eq!(retried[1].claim_generation, 2);
+    assert_eq!(
+        retried[1].intent_key,
+        akort_daemon::harness::restart::retry_key(&outbox_rows[2].0)
+    );
+    assert_eq!(retried[1].claim_generation, 1);
     assert_eq!(
         retried[1].action,
         AgentDispatchAction::RestartAgent {
@@ -3088,7 +3099,10 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
         })
         .await
         .expect("count done");
-    assert_eq!(done_count, 3);
+    assert_eq!(
+        done_count, 4,
+        "both steers, the restart and its `:r1` retry"
+    );
 
     // Pass 3 is a no-op once every intent settled.
     let report3 = reopened
@@ -3172,6 +3186,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 0,
             retryable: 0,
             failed: 2,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -3256,6 +3271,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 1,
             retryable: 0,
             failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -3358,6 +3374,7 @@ async fn steer_and_restart_agent_durable_actions_survive_daemon_restart() {
             settled: 1,
             retryable: 0,
             failed: 0,
+            retried: 0,
             uncertain: 1,
         }
     );
@@ -3682,6 +3699,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
                 after_cursor: None,
                 stream_epoch: Some(daemon.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -4005,6 +4023,7 @@ async fn background_outbox_worker_settles_grpc_steer_and_restart_without_manual_
                 after_cursor: Some(0),
                 stream_epoch: Some(reopened.stream_epoch().into()),
                 read_proof: None,
+                gateway_read_proof: None,
             })),
         })
         .await
@@ -4347,6 +4366,7 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
             settled: 1,
             retryable: 1,
             failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -4373,6 +4393,7 @@ async fn two_devices_same_request_id_steer_and_restart_same_agent_enqueue_distin
             settled: 1,
             retryable: 0,
             failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -4673,5 +4694,1180 @@ async fn colon_containing_actor_and_device_do_not_collide_in_outbox_keys() {
         v1::ReceiptPhase::Completed
     );
 
+    shutdown(daemon);
+}
+
+mod t5_pairing {
+    use super::*;
+    use akort_daemon::daemon::{Actor, AkortDaemon};
+    use akort_daemon::mesh::policy::{self, Rpc, Verdict};
+    use akort_daemon::mesh::{
+        ChannelBinding, ConnCtx, DeviceGrant, Locality, MeshPeer, PeerPin, Scope, ScopeSet,
+        Transport,
+    };
+    use akort_mesh::canon;
+    use akort_mesh::pake;
+    use ed25519_dalek::SigningKey;
+    use prost::Message;
+
+    const PEER_ENV: &str = "env-peer";
+
+    fn ctx(transport: Transport) -> ConnCtx {
+        ConnCtx {
+            locality: Locality::Remote,
+            transport,
+            binding: match transport {
+                Transport::Tls => ChannelBinding::TlsExporter([1; 32]),
+                Transport::MeshNoise | Transport::CoordNoise => ChannelBinding::Noise([1; 32]),
+                _ => ChannelBinding::Unbound,
+            },
+            mesh_peer: None,
+            device_static: None,
+        }
+    }
+
+    fn peer_ctx(env: &str, noise_static: u8) -> ConnCtx {
+        ConnCtx {
+            mesh_peer: Some(MeshPeer {
+                env_id: env.into(),
+                noise_static: [noise_static; 32],
+            }),
+            ..ctx(Transport::MeshNoise)
+        }
+    }
+
+    fn peer_actor(env: &str) -> Actor {
+        let id = format!("peer:{env}");
+        Actor::device(id.clone(), id)
+    }
+
+    fn begin(device_id: &str) -> v1::BeginPairingRequest {
+        v1::BeginPairingRequest {
+            meta: meta(local(), 0),
+            identity: Some(v1::DeviceIdentity {
+                device_id: device_id.into(),
+                public_key: "legacy-key".into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_pairing_is_local_owner_only_and_never_shadows_mesh_keys() {
+        let dir = TestDir::new("t5-legacy");
+        let daemon = open_seeded(&dir, clock());
+        let begin_rpc = Rpc::command("BeginPairingRequest");
+        for transport in [Transport::Tls, Transport::MeshNoise, Transport::CoordNoise] {
+            assert_eq!(
+                policy::check(begin_rpc, &owner(), &ctx(transport), None),
+                Verdict::Deny,
+                "owner legacy pairing over {transport:?}"
+            );
+            let legacy_read = policy::check(
+                Rpc::ExistingRead,
+                &Actor::device("owner", "legacy-phone"),
+                &ctx(transport),
+                None,
+            );
+            assert_eq!(
+                legacy_read == Verdict::Deny,
+                transport != Transport::Tls,
+                "legacy bearer over {transport:?}"
+            );
+        }
+
+        let not_owner = Actor::owner_with("delegate", owner().device);
+        assert_rejected(
+            &daemon
+                .submit(&not_owner, begin("tablet"))
+                .await
+                .expect("decision runs"),
+            v1::IssueCode::PermissionDenied,
+        );
+        assert_rejected(
+            &daemon
+                .submit(&owner(), begin("peer:env-x"))
+                .await
+                .expect("submit"),
+            v1::IssueCode::InvalidArgument,
+        );
+        let grant = DeviceGrant {
+            device_id: "mesh-phone".into(),
+            principal_id: "owner".into(),
+            ed25519_pub: [1; 32],
+            x25519_pub: [2; 32],
+            scopes: ScopeSet::of(&[Scope::Read]),
+            revoked: false,
+        };
+        daemon
+            .host(move |tx| akort_daemon::mesh::insert_device_key(tx, &grant, b"cert", 0))
+            .await
+            .expect("host")
+            .expect("insert");
+        assert_rejected(
+            &daemon
+                .submit(&owner(), begin("mesh-phone"))
+                .await
+                .expect("submit"),
+            v1::IssueCode::RevisionConflict,
+        );
+        assert_accepted(
+            &daemon
+                .submit(&owner(), begin("tablet"))
+                .await
+                .expect("submit"),
+        );
+    }
+
+    const OTHER_ENV: &str = "env-other";
+
+    fn envelope(
+        key: &SigningKey,
+        origin: &str,
+        destination: &str,
+        message_id: &str,
+    ) -> v1::PeerEnvelope {
+        signed_envelope(key, origin, destination, message_id, &[], 1_700_000_000_000)
+    }
+
+    fn signed_envelope(
+        key: &SigningKey,
+        origin: &str,
+        destination: &str,
+        message_id: &str,
+        payload: &[u8],
+        sent_at_ms: u64,
+    ) -> v1::PeerEnvelope {
+        let payload = payload.to_vec();
+        let signature = canon::sign(
+            key,
+            &canon::peer_envelope(&canon::PeerEnvelopeFields {
+                origin_env_id: origin,
+                destination_env_id: destination,
+                message_id,
+                sent_at_ms,
+                payload: &payload,
+            }),
+        );
+        v1::PeerEnvelope {
+            origin_env_id: origin.into(),
+            destination_env_id: destination.into(),
+            message_id: message_id.into(),
+            sent_at: canon::timestamp_from_ms(sent_at_ms).ok(),
+            payload,
+            origin_ed25519_sig: signature.to_vec(),
+        }
+    }
+
+    fn deliver(
+        actor: &Actor,
+        origin_id: &str,
+        envelope: v1::PeerEnvelope,
+    ) -> v1::DeliverPeerMessageRequest {
+        v1::DeliverPeerMessageRequest {
+            meta: Some(v1::CommandMeta {
+                client_request_id: rid(),
+                target: Some(local()),
+                expected_revision: 0,
+                device_id: actor.device.clone(),
+            }),
+            origin_id: origin_id.into(),
+            message_id: envelope.message_id.clone(),
+            payload_ref: Some(v1::Ref {
+                kind: "peer_payloads".into(),
+                id: envelope.message_id.clone(),
+                ..Default::default()
+            }),
+            envelope: Some(envelope),
+        }
+    }
+
+    async fn pin(daemon: &AkortDaemon, env: &str, key: &SigningKey, noise_static: u8) {
+        let pin = PeerPin {
+            env_id: env.into(),
+            ed25519_pub: key.verifying_key().to_bytes(),
+            noise_x25519_pub: [noise_static; 32],
+            sealing_x25519_pub: [noise_static.wrapping_add(1); 32],
+            revoked: false,
+        };
+        daemon
+            .host(move |tx| akort_daemon::mesh::pin_peer(tx, &pin, 0))
+            .await
+            .expect("host")
+            .expect("pin");
+    }
+
+    fn inbox(daemon: &AkortDaemon) -> i64 {
+        count(
+            daemon,
+            "SELECT COUNT(*) FROM entities WHERE kind = 'host_receipts'",
+        )
+    }
+
+    fn assert_denied(outcome: Result<v1::Receipt, tonic::Status>, case: &str) {
+        match outcome {
+            Ok(receipt) => assert_eq!(
+                issue(&receipt),
+                Some(v1::IssueCode::PermissionDenied),
+                "{case}: {receipt:?}"
+            ),
+            Err(status) => assert_eq!(
+                status.code(),
+                tonic::Code::PermissionDenied,
+                "{case}: {status:?}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn deliver_peer_message_route_denies_spoofed_forged_revoked_and_non_peer_callers() {
+        let dir = TestDir::new("t5-inbox");
+        let daemon = open_seeded(&dir, clock());
+        let here = daemon.environment_id().to_owned();
+        let key = SigningKey::from_bytes(&[8; 32]);
+        let other_key = SigningKey::from_bytes(&[18; 32]);
+        pin(&daemon, PEER_ENV, &key, 5).await;
+        pin(&daemon, OTHER_ENV, &other_key, 15).await;
+        let peer = peer_actor(PEER_ENV);
+        let other = peer_actor(OTHER_ENV);
+        let via_peer = peer_ctx(PEER_ENV, 5);
+        let via_other = peer_ctx(OTHER_ENV, 15);
+
+        let mut unsigned = envelope(&key, PEER_ENV, &here, "m-unsigned");
+        unsigned.origin_ed25519_sig.clear();
+        let mut tampered = envelope(&key, PEER_ENV, &here, "m-tampered");
+        tampered.payload = b"other".to_vec();
+        let denied = [
+            (
+                "spoofed origin",
+                &other,
+                &via_other,
+                deliver(&other, PEER_ENV, envelope(&key, PEER_ENV, &here, "m-spoof")),
+            ),
+            (
+                "spoofed origin_id",
+                &peer,
+                &via_peer,
+                deliver(
+                    &peer,
+                    OTHER_ENV,
+                    envelope(&key, PEER_ENV, &here, "m-spoof-id"),
+                ),
+            ),
+            (
+                "unsigned",
+                &peer,
+                &via_peer,
+                deliver(&peer, PEER_ENV, unsigned),
+            ),
+            (
+                "tampered",
+                &peer,
+                &via_peer,
+                deliver(&peer, PEER_ENV, tampered),
+            ),
+            (
+                "forged",
+                &peer,
+                &via_peer,
+                deliver(
+                    &peer,
+                    PEER_ENV,
+                    envelope(&other_key, PEER_ENV, &here, "m-forged"),
+                ),
+            ),
+            (
+                "misrouted",
+                &peer,
+                &via_peer,
+                deliver(
+                    &peer,
+                    PEER_ENV,
+                    envelope(&key, PEER_ENV, "env-elsewhere", "m-misrouted"),
+                ),
+            ),
+            (
+                "wrong static",
+                &peer,
+                &via_other,
+                deliver(&peer, PEER_ENV, envelope(&key, PEER_ENV, &here, "m-static")),
+            ),
+        ];
+        for (case, actor, ctx, request) in denied {
+            assert_denied(daemon.submit_from(actor, ctx, request).await, case);
+            assert_eq!(inbox(&daemon), 0, "{case} wrote nothing");
+        }
+        let owner_actor = owner();
+        assert_denied(
+            daemon
+                .submit_from(
+                    &owner_actor,
+                    &ConnCtx::from_peer_transport(akort_daemon::daemon::PeerTransport::UnixSocket),
+                    deliver(
+                        &owner_actor,
+                        PEER_ENV,
+                        envelope(&key, PEER_ENV, &here, "m-owner"),
+                    ),
+                )
+                .await,
+            "non-peer actor",
+        );
+        assert_eq!(inbox(&daemon), 0, "a non-peer actor wrote nothing");
+
+        let signed = envelope(&key, PEER_ENV, &here, "m-ok");
+        let first = deliver(&peer, PEER_ENV, signed.clone());
+        let accepted = daemon
+            .submit_from(&peer, &via_peer, first.clone())
+            .await
+            .expect("deliver");
+        assert_accepted(&accepted);
+        assert_eq!(inbox(&daemon), 1);
+        assert_eq!(
+            daemon
+                .submit_from(&peer, &via_peer, first.clone())
+                .await
+                .expect("retry"),
+            accepted,
+            "the same peer's retry replays its own receipt"
+        );
+
+        let key_ok = akort_daemon::remote::peer_message_key(PEER_ENV, "m-ok");
+        let row =
+            |daemon: &AkortDaemon| daemon.read(|s| s.get::<v1::HostReceipt>(&key_ok).cloned());
+        let phase_of =
+            |daemon: &AkortDaemon| row(daemon).and_then(|r| r.receipt).and_then(|r| r.phase);
+        assert_eq!(
+            phase(&accepted),
+            v1::ReceiptPhase::Accepted,
+            "pending until applied"
+        );
+        assert_eq!(phase_of(&daemon), Some(v1::ReceiptPhase::Accepted as i32));
+
+        let resign = |at: u64| signed_envelope(&key, PEER_ENV, &here, "m-ok", &[], at);
+        let pending_retry = daemon
+            .submit_from(
+                &peer,
+                &via_peer,
+                deliver(&peer, PEER_ENV, resign(1_700_000_000_500)),
+            )
+            .await
+            .expect("retry after a crash before completion");
+        assert_eq!(
+            phase(&pending_retry),
+            v1::ReceiptPhase::Accepted,
+            "re-apply, then complete"
+        );
+        assert_eq!(pending_retry.result, accepted.result);
+
+        for attempt in ["complete", "completion is idempotent"] {
+            daemon
+                .host(|tx| akort_daemon::remote::complete_peer_message(tx, PEER_ENV, "m-ok"))
+                .await
+                .expect("host")
+                .expect(attempt);
+        }
+        assert_eq!(phase_of(&daemon), Some(v1::ReceiptPhase::Completed as i32));
+
+        let body_before = row(&daemon);
+        let resigned = resign(1_700_000_000_999);
+        assert_ne!(resigned.origin_ed25519_sig, signed.origin_ed25519_sig);
+        let retried = daemon
+            .submit_from(&peer, &via_peer, deliver(&peer, PEER_ENV, resigned))
+            .await
+            .expect("re-signed retry");
+        assert_eq!(phase(&retried), v1::ReceiptPhase::Completed);
+        assert_eq!(
+            retried.result, accepted.result,
+            "a re-signed retry gets the original HostReceipt ref"
+        );
+        assert_eq!(
+            row(&daemon),
+            body_before,
+            "the stored HostReceipt is untouched"
+        );
+        assert_eq!(inbox(&daemon), 1, "applied exactly once");
+
+        let altered = signed_envelope(
+            &key,
+            PEER_ENV,
+            &here,
+            "m-ok",
+            // A decodable PeerPayload (DispatchHeartbeat{dispatch_id: "d"}) that differs from the first.
+            &[0x12, 0x03, 0x0a, 0x01, b'd'],
+            1_700_000_001_000,
+        );
+        assert_rejected(
+            &daemon
+                .submit_from(&peer, &via_peer, deliver(&peer, PEER_ENV, altered))
+                .await
+                .expect("conflicting payload"),
+            v1::IssueCode::IdempotencyConflict,
+        );
+        assert_eq!(inbox(&daemon), 1);
+
+        let mut replayed = first;
+        replayed.meta.as_mut().unwrap().device_id = other.device.clone();
+        assert_denied(
+            daemon.submit_from(&other, &via_other, replayed).await,
+            "another peer replaying the same message_id",
+        );
+        assert_eq!(inbox(&daemon), 1, "the cross-peer replay wrote nothing");
+
+        daemon
+            .host(|tx| akort_daemon::mesh::revoke_peer_pin(tx, PEER_ENV))
+            .await
+            .expect("host")
+            .expect("revoke");
+        assert_denied(
+            daemon
+                .submit_from(
+                    &peer,
+                    &via_peer,
+                    deliver(&peer, PEER_ENV, envelope(&key, PEER_ENV, &here, "m-late")),
+                )
+                .await,
+            "revoked peer",
+        );
+        assert_eq!(inbox(&daemon), 1, "a revoked peer wrote nothing");
+    }
+
+    #[test]
+    fn peer_message_keys_never_collide_across_delimiters() {
+        use akort_daemon::remote::peer_message_key;
+        assert_ne!(
+            peer_message_key("env-a:b", "c"),
+            peer_message_key("env-a", "b:c")
+        );
+        assert_ne!(peer_message_key("env-a", ""), peer_message_key("", "env-a"));
+        assert_eq!(
+            peer_message_key("env-a", "m"),
+            peer_message_key("env-a", "m")
+        );
+    }
+
+    #[tokio::test]
+    async fn handoff_mission_waits_for_the_s8_interlock() {
+        let dir = TestDir::new("t5-handoff");
+        let daemon = open_seeded(&dir, clock());
+        let mission_rev = daemon.read(|s| {
+            s.get::<v1::Mission>(ids::MISSION_LIVE)
+                .and_then(|m| m.r#ref.as_ref().map(|r| r.revision))
+                .expect("mission")
+        });
+        assert_accepted(
+            &daemon
+                .submit(
+                    &owner(),
+                    v1::PauseTreeRequest {
+                        meta: meta(mission(ids::MISSION_LIVE), mission_rev),
+                    },
+                )
+                .await
+                .expect("pause"),
+        );
+        let checkpoint = daemon
+            .read(|s| akort_daemon::remote::mission_checkpoint(s, ids::MISSION_LIVE))
+            .expect("checkpoint");
+        let handoff = || v1::HandoffMissionRequest {
+            meta: meta(mission(ids::MISSION_LIVE), 0),
+            destination_id: ids::ENV_STUDIO.into(),
+            checkpoint_ref: Some(checkpoint.clone()),
+            handoff_fence: 2,
+        };
+        let set_dispatch = |state: &'static str, promotion: &'static str| {
+            daemon.host(move |tx| {
+                tx.sql()
+                    .execute(
+                        "INSERT OR REPLACE INTO remote_dispatches
+                           (dispatch_id, mission_id, lane_id, agent_id, peer_env_id, owner_epoch,
+                            dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state,
+                            promotion_state, updated_cursor)
+                         VALUES ('d-1', ?1, 'lane-1', 'agent-1', 'env-studio', 1, 1, 'a', 'a', 0, ?2, ?3, 0)",
+                        rusqlite::params![ids::MISSION_LIVE, state, promotion],
+                    )
+                    .map(|_| ())
+                    .map_err(|_| akort_daemon::error::unsupported())
+            })
+        };
+        for (state, promotion) in [("completed", "reserved"), ("running", "none")] {
+            set_dispatch(state, promotion)
+                .await
+                .expect("host")
+                .expect("row");
+            assert_rejected(
+                &daemon.submit(&owner(), handoff()).await.expect("handoff"),
+                v1::IssueCode::OwnershipUncertain,
+            );
+        }
+        set_dispatch("completed", "committed")
+            .await
+            .expect("host")
+            .expect("row");
+        assert_rejected(
+            &daemon.submit(&owner(), handoff()).await.expect("handoff"),
+            v1::IssueCode::GateBlocked,
+        );
+    }
+
+    #[derive(Debug)]
+    struct PinnedSpki([u8; 32]);
+
+    impl akort_mesh::tls::SpkiPolicy for PinnedSpki {
+        fn accepts(&self, spki_sha256: &[u8; 32], _now_ms: u64) -> bool {
+            *spki_sha256 == self.0
+        }
+    }
+
+    /// A pinned TLS h2 channel to `addr`, plus the RFC 9266 exporter the joiner observed on it.
+    async fn tls_channel(
+        addr: std::net::SocketAddr,
+        spki: [u8; 32],
+    ) -> (tonic::transport::Channel, [u8; 32]) {
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let slot = observed.clone();
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            .expect("endpoint")
+            .connect_with_connector(tower::service_fn(move |_: http::Uri| {
+                let slot = slot.clone();
+                async move {
+                    let config = akort_mesh::tls::pinned_client_config(
+                        std::sync::Arc::new(PinnedSpki(spki)),
+                        &[akort_mesh::tls::ALPN_H2],
+                    )
+                    .map_err(std::io::Error::other)?;
+                    let tcp = tokio::net::TcpStream::connect(addr).await?;
+                    let name = rustls::pki_types::ServerName::try_from("akortd").expect("name");
+                    let tls = tokio_rustls::TlsConnector::from(config)
+                        .connect(name, tcp)
+                        .await?;
+                    let exporter = akort_mesh::tls::tls_exporter(tls.get_ref().1)
+                        .map_err(std::io::Error::other)?;
+                    *slot.lock().unwrap() = Some(exporter);
+                    Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
+                }
+            }))
+            .await
+            .expect("tls connect");
+        let exporter = observed.lock().unwrap().expect("exporter observed");
+        (channel, exporter)
+    }
+
+    #[tokio::test]
+    async fn pairing_rpcs_pair_over_tls_and_refuse_unbound_loopback() {
+        let dir = TestDir::new("t5-grpc-pair");
+        let daemon = open_seeded(&dir, clock());
+        let spki = daemon
+            .mesh()
+            .host_keys()
+            .expect("keys")
+            .tls_leaf
+            .spki_sha256;
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let shutdown = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
+            let _ = rx.wait_for(|stop| *stop).await;
+        };
+        let plain = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let plain_addr = plain.local_addr().expect("addr");
+        let plain_server = tokio::spawn(akort_daemon::serve_with_shutdown(
+            plain,
+            daemon.clone(),
+            shutdown(stopped.clone()),
+        ));
+        let tls = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let tls_addr = tls.local_addr().expect("addr");
+        let tls_server = tokio::spawn(
+            akort_daemon::mesh::transport::serve_tls_listener_with_shutdown(
+                daemon.clone(),
+                tls,
+                shutdown(stopped.clone()),
+            ),
+        );
+        let loopback = tonic::transport::Endpoint::from_shared(format!("http://{plain_addr}"))
+            .expect("endpoint")
+            .connect()
+            .await
+            .expect("connect");
+        let mut owner_env =
+            EnvironmentServiceClient::with_interceptor(loopback.clone(), owner_auth(&daemon));
+        let mut unbound = EnvironmentServiceClient::new(loopback);
+        let (channel, exporter) = tls_channel(tls_addr, spki).await;
+        let mut joiner = EnvironmentServiceClient::new(channel);
+
+        let created = owner_env
+            .create_pairing_offer(v1::CreatePairingOfferRequest {
+                requested_scopes: vec!["read".into(), "forward".into()],
+                ..Default::default()
+            })
+            .await
+            .expect("owner creates an offer")
+            .into_inner();
+        let qr = created.qr.expect("qr");
+        let denied = unbound
+            .create_pairing_offer(v1::CreatePairingOfferRequest::default())
+            .await
+            .expect_err("offers are owner-only");
+        assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+
+        let w = pake::password_scalar(&qr.secret, &pake::pake_salt_qr(&qr.offer_id)).unwrap();
+        let start = |p_a: Vec<u8>| v1::PairStartRequest {
+            offer: Some(v1::pair_start_request::Offer::OfferId(qr.offer_id.clone())),
+            p_a,
+        };
+        let (_, p_a) = pake::Spake2::start(pake::Role::Joiner, &w).unwrap();
+        let refused = unbound
+            .pair_start(start(p_a))
+            .await
+            .expect_err("loopback has no binding");
+        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            refused
+                .message()
+                .starts_with(akort_daemon::mesh::pairing::CHANNEL_BINDING_REQUIRED)
+        );
+
+        let (spake, p_a) = pake::Spake2::start(pake::Role::Joiner, &w).unwrap();
+        let started = joiner
+            .pair_start(start(p_a))
+            .await
+            .expect("pair start")
+            .into_inner();
+        let context = started.context.expect("context");
+        assert_eq!(context.scopes, vec!["forward", "read"]);
+        let aad = akort_daemon::mesh::pairing::pair_aad(&context, &spki, &exporter).unwrap();
+        let keys = spake
+            .finish(
+                &pake::identity_a(canon::JoinerKind::Device),
+                &pake::identity_b(&context.origin_env_id),
+                &started.p_b,
+                &aad,
+            )
+            .expect("keys");
+        keys.verify_peer_confirmation(&started.c_b)
+            .expect("cB over the observed TLS binding");
+        let join = v1::PairingJoin {
+            device: Some(v1::DeviceIdentity {
+                device_id: "grpc-phone".into(),
+                label: "Phone".into(),
+                ..Default::default()
+            }),
+            ed25519_pub: SigningKey::from_bytes(&[2; 32])
+                .verifying_key()
+                .to_bytes()
+                .to_vec(),
+            noise_x25519_pub: vec![3; 32],
+            ..Default::default()
+        };
+        let finish = v1::PairFinishRequest {
+            offer_id: qr.offer_id.clone(),
+            attempt_id: started.attempt_id,
+            c_a: keys.confirm_mine.to_vec(),
+            join_ciphertext: keys
+                .take_sealer()
+                .and_then(|sealer| sealer.seal(&join.encode_to_vec()))
+                .map(|sealed| sealed.into_bytes())
+                .unwrap(),
+        };
+        let foreign = unbound
+            .pair_finish(finish.clone())
+            .await
+            .expect_err("unbound finish");
+        assert_eq!(foreign.code(), tonic::Code::FailedPrecondition);
+        let finished = joiner
+            .pair_finish(finish)
+            .await
+            .expect("pair finish")
+            .into_inner();
+        let result = v1::PairingResult::decode(
+            keys.open_from_peer(&finished.result_ciphertext)
+                .unwrap()
+                .as_slice(),
+        )
+        .expect("result");
+        assert!(
+            result.bearer.is_some(),
+            "a direct TLS device receives a bearer"
+        );
+        assert_eq!(result.cert.expect("cert").scopes, vec!["read", "forward"]);
+
+        let pins = joiner
+            .get_host_pins(v1::GetHostPinsRequest {})
+            .await
+            .expect("host pins are pre-auth")
+            .into_inner()
+            .pins
+            .expect("pins");
+        let record = pins.spki_rotation.clone().expect("rotation record");
+        let origin_pub: [u8; 32] = pins.ed25519_pub.as_slice().try_into().unwrap();
+        let rotation = akort_mesh::tls::RotationPolicy::new(pins.env_id.clone(), origin_pub);
+        rotation
+            .install(
+                akort_daemon::mesh::pairing::rotation_message(&record).as_bytes(),
+                &record.origin_ed25519_sig,
+            )
+            .expect("client accepts the signed record");
+        assert!(akort_mesh::tls::SpkiPolicy::accepts(
+            &rotation,
+            &spki,
+            record.issued_at_ms
+        ));
+
+        let _ = stop.send(true);
+        plain_server.await.expect("join").expect("serve");
+        tls_server.await.expect("join").expect("serve tls");
+    }
+}
+
+fn assert_not_served<T: std::fmt::Debug>(result: Result<T, tonic::Status>, method: &str) {
+    let status = result.expect_err(method);
+    assert_eq!(
+        status.code(),
+        tonic::Code::Unimplemented,
+        "{method}: {status:?}"
+    );
+    assert_eq!(status.message(), format!("{method} is not served yet"));
+}
+
+#[tokio::test]
+async fn wave4_rpcs_are_routed_to_authenticated_stubs() {
+    let dir = TestDir::new("wave4-stubs");
+    let daemon = open_seeded(&dir, clock());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let auth = owner_auth(&daemon);
+
+    let anonymous = BrowserServiceClient::new(channel.clone())
+        .invoke_browser_tool(v1::BrowserToolRequest::default())
+        .await
+        .expect_err("anonymous");
+    assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
+
+    let fetch = ArtifactServiceClient::with_interceptor(channel.clone(), auth.clone())
+        .fetch_artifact(v1::FetchArtifactRequest {
+            target: Some(local()),
+            ..Default::default()
+        })
+        .await;
+    assert_not_served(fetch.map(|_| ()), "FetchArtifact");
+    let mut browser = BrowserServiceClient::with_interceptor(channel.clone(), auth.clone());
+    assert_not_served(
+        browser
+            .invoke_browser_tool(v1::BrowserToolRequest::default())
+            .await,
+        "InvokeBrowserTool",
+    );
+    assert_not_served(
+        browser
+            .list_tab_bindings(v1::ListTabBindingsRequest {
+                window: window(10, ""),
+            })
+            .await,
+        "ListTabBindings",
+    );
+    let mut plan = PlanServiceClient::with_interceptor(channel.clone(), auth.clone());
+    assert_not_served(
+        plan.get_design_gate(node(ids::NODE_MAP_VIEW)).await,
+        "GetDesignGate",
+    );
+    assert_not_served(
+        MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
+            .list_thread_read_grants(v1::ListThreadReadGrantsRequest {
+                window: window(10, ""),
+            })
+            .await,
+        "ListThreadReadGrants",
+    );
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), auth.clone());
+    assert_not_served(
+        routing
+            .get_model_approval_policy(v1::GetModelApprovalPolicyRequest::default())
+            .await,
+        "GetModelApprovalPolicy",
+    );
+    assert_not_served(
+        routing
+            .list_account_sources(v1::ListAccountSourcesRequest {
+                window: window(10, ""),
+            })
+            .await,
+        "ListAccountSources",
+    );
+
+    let bounded = MissionServiceClient::with_interceptor(channel.clone(), auth.clone())
+        .list_transcript(v1::ListTranscriptRequest {
+            window: window(10, ""),
+            bounds: Some(v1::TranscriptReadBounds {
+                max_items: Some(2),
+                ..Default::default()
+            }),
+        })
+        .await
+        .expect_err("bounded ListTranscript is refused, not silently unbounded");
+    assert_eq!(bounded.code(), tonic::Code::Unimplemented);
+    assert_eq!(
+        bounded.message(),
+        akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED
+    );
+
+    let adopt = plan
+        .adopt_agent(v1::AdoptAgentRequest {
+            meta: meta(node(ids::NODE_MAP_VIEW), 0),
+            agent_id: ids::AGENT_COORDINATOR.into(),
+        })
+        .await;
+    let rejected = match adopt {
+        Ok(receipt) => receipt
+            .into_inner()
+            .issue
+            .and_then(|issue| issue.code)
+            .map(|code| code == v1::IssueCode::Unsupported as i32),
+        Err(status) => Some(status.code() == tonic::Code::Unimplemented),
+    };
+    assert_eq!(rejected, Some(true), "AdoptAgent is a not_served command");
+
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
+}
+
+fn files_containing(root: &std::path::Path, needle: &[u8]) -> Vec<std::path::PathBuf> {
+    let mut hits = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|w| w == needle))
+            {
+                hits.push(path);
+            }
+        }
+    }
+    hits
+}
+
+fn custom_source(base_url: &str, secret_ref: &str) -> v1::AccountSource {
+    v1::AccountSource {
+        r#ref: Some(v1::Ref {
+            kind: "account".into(),
+            id: "acct-paste".into(),
+            ..Default::default()
+        }),
+        kind: Some(v1::AccountSourceKind::Custom as i32),
+        harness_key: "local_v1".into(),
+        label: "Gateway".into(),
+        priority: 0,
+        enabled: true,
+        base_url: Some(base_url.into()),
+        secret_ref: Some(secret_ref.into()),
+        upstream_identity: "gateway-user".into(),
+        refresh_owner: Some(v1::AccountRefreshOwner::None as i32),
+        home_path: None,
+        generation: 1,
+    }
+}
+
+#[tokio::test]
+async fn pasted_account_credentials_never_reach_sqlite() {
+    const PASTED_KEY: &str = "sk-ant-api03-PASTEDKEYCANARY";
+    const URL_KEY: &str = "sk-ant-api03-URLKEYCANARY";
+    const REF_NAME: &str = "REFNAMECANARY";
+    const PATH_KEY: &str = "sk-ant-api03-PATHKEYCANARY";
+    const SIGNED_QUERY: &str = "SIGNEDQUERYCANARY";
+    const SIGNED_PATH: &str = "SIGNEDPATHCANARY";
+    const OPAQUE_TOKEN: &str = "OPAQUETOKENCANARY";
+    let dir = TestDir::new("wave4-pasted-key");
+    let daemon = open_seeded(&dir, clock());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), owner_auth(&daemon));
+    let receipts_before = count(&daemon, "SELECT COUNT(*) FROM receipts");
+
+    let invalid = [
+        custom_source("https://llm.example.test/v1", PASTED_KEY),
+        custom_source(
+            &format!("https://user:{URL_KEY}@llm.example.test/v1"),
+            "vault:llm",
+        ),
+        custom_source(
+            &format!("https://llm.example.test/v1?key={URL_KEY}"),
+            "vault:llm",
+        ),
+    ];
+    for source in invalid {
+        let add = routing
+            .add_account_source(v1::AddAccountSourceRequest {
+                meta: meta(local(), 0),
+                source: Some(source.clone()),
+            })
+            .await
+            .expect_err("add refuses a pasted credential");
+        assert_eq!(add.code(), tonic::Code::InvalidArgument, "{add:?}");
+        let update = routing
+            .update_account_source(v1::UpdateAccountSourceRequest {
+                meta: meta(local(), 0),
+                source: Some(source),
+            })
+            .await
+            .expect_err("update refuses a pasted credential");
+        assert_eq!(update.code(), tonic::Code::InvalidArgument, "{update:?}");
+    }
+    assert_eq!(
+        count(&daemon, "SELECT COUNT(*) FROM receipts"),
+        receipts_before,
+        "a refused credential records no receipt"
+    );
+
+    let recorded = routing
+        .add_account_source(v1::AddAccountSourceRequest {
+            meta: meta(local(), 0),
+            source: Some(custom_source(
+                "https://llm.example.test/v1",
+                &format!("vault:{REF_NAME}"),
+            )),
+        })
+        .await
+        .expect("a valid source reaches the not-served decision")
+        .into_inner();
+    assert_eq!(issue(&recorded), Some(v1::IssueCode::Unsupported));
+
+    let path_key = custom_source(
+        &format!("https://llm.example.test/{PATH_KEY}/v1"),
+        "vault:llm",
+    );
+    let add_meta = meta(local(), 0);
+    for _attempt in 0..2 {
+        let replayed = routing
+            .add_account_source(v1::AddAccountSourceRequest {
+                meta: add_meta.clone(),
+                source: Some(path_key.clone()),
+            })
+            .await
+            .expect("a key in a valid URL path still reaches the decision")
+            .into_inner();
+        assert_eq!(issue(&replayed), Some(v1::IssueCode::Unsupported));
+    }
+    let updated = routing
+        .update_account_source(v1::UpdateAccountSourceRequest {
+            meta: meta(local(), 0),
+            source: Some(path_key),
+        })
+        .await
+        .expect("update reaches the decision")
+        .into_inner();
+    assert_eq!(issue(&updated), Some(v1::IssueCode::Unsupported));
+
+    let mut plan = PlanServiceClient::with_interceptor(channel.clone(), owner_auth(&daemon));
+    for external in [
+        format!("https://figma.example.test/file/abc.fig?token={SIGNED_QUERY}"),
+        format!("https://bucket.example.test/{SIGNED_PATH}/home.fig"),
+        format!("figma:{OPAQUE_TOKEN}"),
+    ] {
+        let attached = plan
+            .attach_design(v1::AttachDesignRequest {
+                meta: meta(local(), 0),
+                source: Some(v1::attach_design_request::Source::ExternalRef(external)),
+                content_digest: "0".repeat(64),
+            })
+            .await
+            .expect("a signed external ref reaches the decision")
+            .into_inner();
+        assert_eq!(issue(&attached), Some(v1::IssueCode::Unsupported));
+    }
+
+    let approve = routing
+        .approve_model(v1::ApproveModelRequest {
+            meta: meta(local(), 0),
+            request_id: "req-1".into(),
+            binding: Some(v1::ModelApprovalBinding {
+                role_key: "implementer".into(),
+                route_spec: "implementer/primary".into(),
+                selected_model: "m".into(),
+                reasoning_effort: "high".into(),
+                account_id: "acct".into(),
+                account_generation: 0,
+                policy_revision: 1,
+            }),
+        })
+        .await
+        .expect_err("generation 0 is refused");
+    assert_eq!(approve.code(), tonic::Code::InvalidArgument);
+    let policy = routing
+        .set_model_approval_policy(v1::SetModelApprovalPolicyRequest {
+            meta: meta(local(), 0),
+            policy: Some(v1::ModelApprovalPolicy {
+                role_key: "implementer".into(),
+                model_key: "m".into(),
+                require_owner_approval: true,
+                min_remaining_quota_pct: Some(101),
+                policy_revision: 1,
+            }),
+        })
+        .await
+        .expect_err("a 101% floor is refused");
+    assert_eq!(policy.code(), tonic::Code::InvalidArgument);
+
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
+    shutdown(daemon);
+    for needle in [
+        PASTED_KEY,
+        URL_KEY,
+        REF_NAME,
+        PATH_KEY,
+        SIGNED_QUERY,
+        SIGNED_PATH,
+        OPAQUE_TOKEN,
+    ] {
+        assert_eq!(
+            files_containing(dir.path(), needle.as_bytes()),
+            Vec::<std::path::PathBuf>::new(),
+            "{needle} persisted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wave4_commands_mirror_0012_before_any_receipt() {
+    let dir = TestDir::new("wave4-0012-mirror");
+    let daemon = open_seeded(&dir, clock());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(akort_daemon::serve_with_shutdown(
+        listener,
+        daemon.clone(),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+        .expect("endpoint")
+        .connect()
+        .await
+        .expect("connect");
+    let auth = owner_auth(&daemon);
+    let mut routing = RoutingServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut missions = MissionServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut browser = BrowserServiceClient::with_interceptor(channel.clone(), auth.clone());
+    let mut plan = PlanServiceClient::with_interceptor(channel.clone(), auth);
+    let receipts_before = count(&daemon, "SELECT COUNT(*) FROM receipts");
+    let refused = |result: Result<tonic::Response<v1::Receipt>, tonic::Status>, what: &str| {
+        let status = result.expect_err(what);
+        assert_eq!(
+            status.code(),
+            tonic::Code::InvalidArgument,
+            "{what}: {status:?}"
+        );
+    };
+
+    let mut fresh = custom_source("https://llm.example.test/v1", "vault:llm");
+    fresh.generation = 0;
+    refused(
+        routing
+            .add_account_source(v1::AddAccountSourceRequest {
+                meta: meta(local(), 0),
+                source: Some(fresh),
+            })
+            .await,
+        "generation 0",
+    );
+    refused(
+        routing
+            .set_model_approval_policy(v1::SetModelApprovalPolicyRequest {
+                meta: meta(local(), 0),
+                policy: Some(v1::ModelApprovalPolicy {
+                    role_key: "implementer".into(),
+                    model_key: "m".into(),
+                    require_owner_approval: true,
+                    min_remaining_quota_pct: None,
+                    policy_revision: 0,
+                }),
+            })
+            .await,
+        "policy revision 0",
+    );
+    refused(
+        missions
+            .create_thread_read_grant(v1::CreateThreadReadGrantRequest {
+                meta: meta(local(), 0),
+                thread_id: "thread-1".into(),
+                grantee_id: "agent-1".into(),
+                grantee_kind: None,
+            })
+            .await,
+        "grant without a grantee kind",
+    );
+    refused(
+        browser
+            .bind_tab(v1::BindTabRequest {
+                meta: meta(local(), 0),
+                binding: Some(v1::BrowserTabBinding::default()),
+            })
+            .await,
+        "binding without attachment state",
+    );
+    refused(
+        plan.approve_design(v1::ApproveDesignRequest {
+            meta: meta(local(), 0),
+            artifact_revision: 0,
+            content_digest: "0".repeat(64),
+        })
+        .await,
+        "design revision 0",
+    );
+    refused(
+        plan.revise_design(v1::ReviseDesignRequest {
+            meta: meta(local(), 0),
+            artifact_revision: 0,
+            feedback: "x".into(),
+        })
+        .await,
+        "revise revision 0",
+    );
+    assert_eq!(
+        count(&daemon, "SELECT COUNT(*) FROM receipts"),
+        receipts_before,
+        "refusals record no receipt"
+    );
+
+    let _ = stop.send(());
+    server.await.expect("join").expect("serve");
     shutdown(daemon);
 }

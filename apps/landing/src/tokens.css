@@ -1,58 +1,100 @@
+/*
+  Akort design tokens. Editorial OLED obsidian + amber signal + cobalt.
+  Breakpoints (CSS cannot use vars in @media): 640 (tablet) / 960 (desktop) / 1200 (wide). Mobile-first min-width.
+  Contrast (WCAG, computed) on card #111114 / elevated #17171B / overlay #1E1E23:
+    text-primary #F5F5F7 17.3 / 16.4 / 15.2   text-secondary #C9CAD3 11.6 / 11.0 / 10.2
+    text-muted   #A6A7B3  7.9 /  7.5 /  7.0   text-faint     #8F909C  6.0 /  5.7 /  5.3
+    amber-text #F0BC5E 10.8   cobalt-text #8AAAFF 8.3   success 10.5   warn 9.4   danger 9.3
+    on-amber #1A1203 on #E5A93B 8.9   white on cobalt #3064E8 5.1   raw cobalt as text only 3.7 (use cobalt-text)
+  Every text token is >= 4.5:1 on every surface, so any of them is safe for body copy.
+*/
+
 :root {
-  --bg: #000000;
-  --nav: #0A0A0B;
-  --panel: #121214;
-  --composer: #121214;
-  --raised: #18181B;
-  --tray: #1C1D21;
-  --menu: #1F2024;
-  --palette: #232428;
+  color-scheme: dark;
 
-  --hairline: #19191A;
-  --line: #262629;
-  --card-edge: #2A2A2C;
-  --hover-edge: #3D3D3F;
-  --input-edge: #666770;
+  /* Surfaces */
+  --surface-page: #050507;
+  --surface-raised: #0A0A0C;
+  --surface-card: #111114;
+  --surface-elevated: #17171B;
+  --surface-overlay: #1E1E23;
+  --scrim: rgba(3, 3, 5, 0.72);
 
-  --edge-idle: #747682;
-  --path: #7A7B8A;
-  --lip: #36373B;
-  --highlight: #303136;
-  --canvas-dot: #0D0D0F;
+  /* Text ramp */
+  --text-primary: #F5F5F7;
+  --text-secondary: #C9CAD3;
+  --text-muted: #A6A7B3;
+  --text-faint: #8F909C;
 
-  --ink: #F4F4F5;
-  --body: #D4D4DC;
-  --muted: #A1A1AA;
-  --tertiary: #8E8E98;
-  --disabled: #71717A;
+  /* Borders and specular lip */
+  --border-hairline: rgba(255, 255, 255, 0.06);
+  --border-subtle: rgba(255, 255, 255, 0.09);
+  --border-default: rgba(255, 255, 255, 0.13);
+  --border-strong: rgba(255, 255, 255, 0.24);
+  --border-input: #6E7080;
+  --highlight-lip: rgba(255, 255, 255, 0.09);
+  --sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0) 45%);
 
-  --primary: #3064E8;
-  --primary-hover: #2957CC;
-  --on-primary: #FFFFFF;
-  --accent: #AD8DFD;
-  --focus: #A689F1;
-  --tint: #222F4A;
-  --danger: #F89CA8;
+  /* Accents */
+  --amber: #E5A93B;
+  --amber-hover: #F0B84E;
+  --amber-text: #F0BC5E;
+  --amber-soft: rgba(229, 169, 59, 0.12);
+  --amber-edge: rgba(229, 169, 59, 0.38);
+  --amber-glow: rgba(229, 169, 59, 0.32);
+  --on-amber: #1A1203;
+  --cobalt: #3064E8;
+  --cobalt-hover: #2957CC;
+  --cobalt-text: #8AAAFF;
+  --cobalt-soft: rgba(48, 100, 232, 0.16);
+  --cobalt-edge: rgba(48, 100, 232, 0.45);
+  --cobalt-glow: rgba(48, 100, 232, 0.35);
+  --on-cobalt: #FFFFFF;
 
-  --brand: #E5A93B;
-  --reconnect: #F0A85B;
-  --warn: #271F13;
+  /* Support states: success = supported, warn = partial, neutral = unavailable, danger = failed */
+  --status-success: #5FD7A2;
+  --status-success-soft: rgba(95, 215, 162, 0.12);
+  --status-warn: #F0A85B;
+  --status-warn-soft: rgba(240, 168, 91, 0.12);
+  --status-danger: #FF9A9A;
+  --status-danger-soft: rgba(255, 154, 154, 0.12);
+  --status-neutral: #A6A7B3;
+  --status-neutral-soft: rgba(166, 167, 179, 0.12);
 
-  --state-running: #72E0B0;
-  --state-waiting: #93BBFF;
-  --state-needs-you: #FFCA6A;
-  --state-queued: #C3ACFF;
-  --state-done: #A9BBCF;
-  --state-failed: #FF9292;
-  --state-stopped: #BCC3CC;
+  /* Focus */
+  --focus-ring: #8AAAFF;
+  --focus-width: 2px;
+  --focus-offset: 2px;
 
-  --scrim: rgba(0, 0, 0, 0.64);
-
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  /* Typography */
+  --font-sans: "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --text-display: clamp(2.5rem, 1.6rem + 3.6vw, 4.5rem);
+  --text-h1: clamp(2.25rem, 1.7rem + 2.2vw, 3.5rem);
+  --text-h2: clamp(1.75rem, 1.4rem + 1.4vw, 2.5rem);
+  --text-h3: clamp(1.25rem, 1.1rem + 0.6vw, 1.5rem);
+  --text-lead: clamp(1.0625rem, 1rem + 0.3vw, 1.25rem);
+  --text-body: 1rem;
+  --text-small: 0.875rem;
+  --text-caption: 0.75rem;
+  --leading-display: 1.04;
+  --leading-heading: 1.12;
+  --leading-body: 1.6;
+  --tracking-display: -0.035em;
+  --tracking-heading: -0.025em;
+  --tracking-eyebrow: 0.08em;
+  --measure: 62ch;
 
-  --radius-control: 8px;
-  --radius-panel: 10px;
+  /* Radii */
+  --radius-xs: 4px;
+  --radius-control: 6px;
+  --radius-panel: 8px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 20px;
+  --radius-pill: 999px;
+
+  /* Spacing (4px scale) */
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -60,8 +102,105 @@
   --space-5: 20px;
   --space-6: 24px;
   --space-8: 32px;
+  --space-10: 40px;
   --space-12: 48px;
+  --space-14: 56px;
   --space-16: 64px;
   --space-20: 80px;
   --space-24: 96px;
+  --space-32: 128px;
+
+  /* Layout and section rhythm: mobile values, raised at 640 and 960 below */
+  --container-max: 1200px;
+  --container-narrow: 880px;
+  --gutter: 16px;
+  --section-y: 64px;
+  --section-head-gap: 32px;
+  --header-h: 64px;
+  --hit-target: 44px;
+
+  /* Elevation */
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.5), 0 16px 32px -16px rgba(0, 0, 0, 0.6);
+  --shadow-raised: 0 2px 4px rgba(0, 0, 0, 0.5), 0 28px 56px -20px rgba(0, 0, 0, 0.75);
+  --shadow-glow-amber: 0 0 0 1px var(--amber-edge), 0 8px 28px -6px var(--amber-glow);
+  --shadow-glow-cobalt: 0 0 0 1px var(--cobalt-edge), 0 8px 28px -6px var(--cobalt-glow);
+
+  /* Motion */
+  --dur-fast: 120ms;
+  --dur-base: 200ms;
+  --dur-slow: 420ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+
+  /* Layers */
+  --z-base: 0;
+  --z-raised: 10;
+  --z-sticky: 40;
+  --z-header: 50;
+  --z-drawer: 60;
+  --z-overlay: 70;
+  --z-modal: 80;
+  --z-toast: 90;
+  --z-skip: 100;
+
+  /* Architectural grid utility */
+  --grid-size: 64px;
+  --grid-line: rgba(255, 255, 255, 0.035);
+
+  /* Legacy aliases: existing section CSS reads these; migrate lanes off them as they restyle */
+  --bg: var(--surface-page);
+  --nav: var(--surface-raised);
+  --panel: var(--surface-card);
+  --composer: var(--surface-card);
+  --raised: var(--surface-elevated);
+  --tray: var(--surface-elevated);
+  --menu: var(--surface-overlay);
+  --palette: var(--surface-overlay);
+  --hairline: var(--border-hairline);
+  --line: var(--border-subtle);
+  --card-edge: var(--border-default);
+  --hover-edge: var(--border-strong);
+  --input-edge: var(--border-input);
+  --edge-idle: var(--border-input);
+  --path: #7C7D8C;
+  --lip: var(--highlight-lip);
+  --highlight: var(--highlight-lip);
+  --ink: var(--text-primary);
+  --body: var(--text-secondary);
+  --muted: var(--text-muted);
+  --tertiary: var(--text-faint);
+  --disabled: var(--text-faint);
+  --primary: var(--cobalt);
+  --primary-hover: var(--cobalt-hover);
+  --on-primary: var(--on-cobalt);
+  --accent: #AD8DFD;
+  --focus: var(--focus-ring);
+  --tint: #222F4A;
+  --danger: var(--status-danger);
+  --brand: var(--amber);
+  --reconnect: var(--status-warn);
+  --warn: #271F13;
+  --state-running: #72E0B0;
+  --state-waiting: #93BBFF;
+  --state-needs-you: #FFCA6A;
+  --state-queued: #C3ACFF;
+  --state-done: #A9BBCF;
+  --state-failed: #FF9292;
+  --state-stopped: #BCC3CC;
+}
+
+@media (min-width: 640px) {
+  :root {
+    --gutter: 24px;
+    --section-y: 96px;
+    --section-head-gap: 40px;
+  }
+}
+
+@media (min-width: 960px) {
+  :root {
+    --gutter: 32px;
+    --section-y: 128px;
+    --section-head-gap: 56px;
+  }
 }

@@ -19,6 +19,11 @@ fn mode_of(route: &v1::RouteTarget) -> Option<v1::RouteExecutionMode> {
         .and_then(|m| v1::RouteExecutionMode::try_from(m).ok())
 }
 
+/// Mirrors the daemon's `handoff::keeps_pin`: the installed pin already is this full target, so no new generation starts.
+fn keeps_pin(pin: &v1::Pin, route: &v1::RouteTarget, account_key: &str) -> bool {
+    pin.account_key == account_key && pin.route.as_ref() == Some(route)
+}
+
 /// Why a pin moves; drives Tier 1 versus Tier 2 eligibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MoveCause {
@@ -137,7 +142,7 @@ impl World {
             .fold(0.0, f64::max)
     }
 
-    /// The healthiest ACTIVE account in a pool, by lowest quota use then key.
+    /// The healthiest ACTIVE account in a pool, by lowest quota use, then fewest pins, then key (the daemon's `ranked_accounts` order).
     pub(crate) fn best_account(&self, pool: &str, exclude: &[&str]) -> Option<String> {
         let mut candidates: Vec<&String> = self
             .accounts
@@ -155,6 +160,7 @@ impl World {
             rank(a)
                 .cmp(&rank(b))
                 .then_with(|| self.quota_used(a).total_cmp(&self.quota_used(b)))
+                .then_with(|| self.pin_count(a).cmp(&self.pin_count(b)))
                 .then_with(|| a.cmp(b))
         });
         candidates.first().map(|k| (*k).clone())
@@ -543,6 +549,20 @@ impl World {
         Some(pin)
     }
 
+    fn supersede_pending_route(&mut self, agent_id: &str, pin: &v1::Pin) {
+        if let Some(s) = self.fallback.get_mut(agent_id) {
+            s.failback_pending = false;
+        }
+        if let Some(pending) = self.pending_routes.remove(agent_id) {
+            self.settle_pending_route_rejected(
+                pending,
+                v1::IssueCode::RevisionConflict,
+                pin.generation,
+                pin.r#ref.clone(),
+            );
+        }
+    }
+
     fn settle_pending_route_completed(&mut self, pending: PendingRouteSwitch, pin: &v1::Pin) {
         if pending.command_id.is_empty() {
             return;
@@ -589,6 +609,7 @@ impl World {
         );
     }
 
+    /// Whether the boundary was consumed by the pending switch; like the daemon, a switch that resolves to the current pin still skips failback.
     pub(crate) fn apply_pending_route(&mut self, agent_id: &str) -> bool {
         let Some(pending) = self.pending_routes.remove(agent_id) else {
             return false;
@@ -640,6 +661,15 @@ impl World {
             );
             return false;
         };
+        if let Some(pin) = self
+            .pins
+            .get(agent_id)
+            .filter(|pin| keeps_pin(pin, &pending.route, &account))
+            .cloned()
+        {
+            self.settle_pending_route_completed(pending, &pin);
+            return true;
+        }
         let context_policy =
             v1::ContextPolicy::try_from(pending.context_policy).unwrap_or(v1::ContextPolicy::Keep);
         let Some(pin) = self.repin_with_handoff(
@@ -1243,6 +1273,15 @@ impl Shared {
             }
             let account_key =
                 w.resolve_route_account(&target_route, req.target_account_key.as_deref())?;
+            if let Some(pin) = w
+                .pins
+                .get(&req.agent_id)
+                .filter(|pin| keeps_pin(pin, &target_route, &account_key))
+                .cloned()
+            {
+                w.supersede_pending_route(&req.agent_id, &pin);
+                return Ok(Committed::completed(pin.r#ref.unwrap_or_default()));
+            }
             let mid_turn = rec.agent.state == Some(v1::AgentState::Running as i32);
             if apply_timing == v1::RouteApplyTiming::NextTurn && mid_turn {
                 let pin_ref = w
@@ -1482,6 +1521,84 @@ fn set_status(w: &mut World, req: &v1::SetAccountStatusRequest) -> Outcome {
     })
 }
 
+fn configure_local_v1(
+    w: &mut World,
+    ctx: &super::Ctx,
+    config: &v1::LocalV1ProviderConfig,
+    typed_only: bool,
+) -> Outcome {
+    const KEY: &str = "local-v1";
+    if !typed_only
+        || ctx.target.entity_id.as_deref() != Some(KEY)
+        || akort_proto::validate_local_v1_config(config).is_err()
+    {
+        return Err(issue(v1::IssueCode::InvalidArgument));
+    }
+    let previous = w.harnesses.get(KEY);
+    let revision = previous
+        .and_then(|h| h.r#ref.as_ref())
+        .map_or(0, |r| r.revision);
+    if revision != ctx.expected_revision {
+        return Err(revision_conflict(revision));
+    }
+    let reference = w.r("harness", KEY, revision + 1);
+    w.harnesses.insert(
+        KEY.into(),
+        v1::Harness {
+            r#ref: Some(reference.clone()),
+            harness_key: KEY.into(),
+            label: "Local /v1".into(),
+            adapter_key: KEY.into(),
+            connection: Some(v1::HarnessConnection::Connected as i32),
+            model_count: 1,
+            account_count: 1,
+            local_v1_config: Some(config.clone()),
+            ..Default::default()
+        },
+    );
+    let id = format!("{KEY}/{}", config.model);
+    w.models
+        .retain(|_, model| model.harness_key != KEY || model.model_key == config.model);
+    let model_ref = w.r("model", &id, revision + 1);
+    w.models.insert(
+        id,
+        v1::Model {
+            r#ref: Some(model_ref.clone()),
+            harness_key: KEY.into(),
+            model_key: config.model.clone(),
+            label: config.model.clone(),
+            host_environment_id: ctx.target.environment_id.clone(),
+            discovered_at: ts(w.now),
+        },
+    );
+    let pool_ref = w.r("pool", KEY, 1);
+    w.pools.entry(KEY.into()).or_insert(v1::Pool {
+        r#ref: Some(pool_ref.clone()),
+        pool_key: KEY.into(),
+        harness_key: KEY.into(),
+        label: "Local /v1".into(),
+        account_count: 1,
+    });
+    let account_ref = w.r("account", KEY, 1);
+    w.accounts.entry(KEY.into()).or_insert(AccountRec {
+        account: v1::Account {
+            r#ref: Some(account_ref.clone()),
+            harness_key: KEY.into(),
+            label: "Local /v1".into(),
+            status: Some(Status::AccountStatusActive as i32),
+            health: Some(v1::AccountHealth::Healthy as i32),
+            ..Default::default()
+        },
+        pool_key: KEY.into(),
+        outage_since: None,
+        fatal: false,
+    });
+    for changed in [&reference, &model_ref, &pool_ref, &account_ref] {
+        w.emit(Change::Invalidated(changed.clone()));
+    }
+    Ok(Committed::completed(reference))
+}
+
 #[cfg(test)]
 mod tests {
     use akort_daemon::{AkortDaemon, DaemonConfig};
@@ -1582,82 +1699,4 @@ mod tests {
             (400, 300, 300, 100, 1)
         );
     }
-}
-
-fn configure_local_v1(
-    w: &mut World,
-    ctx: &super::Ctx,
-    config: &v1::LocalV1ProviderConfig,
-    typed_only: bool,
-) -> Outcome {
-    const KEY: &str = "local-v1";
-    if !typed_only
-        || ctx.target.entity_id.as_deref() != Some(KEY)
-        || akort_proto::validate_local_v1_config(config).is_err()
-    {
-        return Err(issue(v1::IssueCode::InvalidArgument));
-    }
-    let previous = w.harnesses.get(KEY);
-    let revision = previous
-        .and_then(|h| h.r#ref.as_ref())
-        .map_or(0, |r| r.revision);
-    if revision != ctx.expected_revision {
-        return Err(revision_conflict(revision));
-    }
-    let reference = w.r("harness", KEY, revision + 1);
-    w.harnesses.insert(
-        KEY.into(),
-        v1::Harness {
-            r#ref: Some(reference.clone()),
-            harness_key: KEY.into(),
-            label: "Local /v1".into(),
-            adapter_key: KEY.into(),
-            connection: Some(v1::HarnessConnection::Connected as i32),
-            model_count: 1,
-            account_count: 1,
-            local_v1_config: Some(config.clone()),
-            ..Default::default()
-        },
-    );
-    let id = format!("{KEY}/{}", config.model);
-    w.models
-        .retain(|_, model| model.harness_key != KEY || model.model_key == config.model);
-    let model_ref = w.r("model", &id, revision + 1);
-    w.models.insert(
-        id,
-        v1::Model {
-            r#ref: Some(model_ref.clone()),
-            harness_key: KEY.into(),
-            model_key: config.model.clone(),
-            label: config.model.clone(),
-            host_environment_id: ctx.target.environment_id.clone(),
-            discovered_at: ts(w.now),
-        },
-    );
-    let pool_ref = w.r("pool", KEY, 1);
-    w.pools.entry(KEY.into()).or_insert(v1::Pool {
-        r#ref: Some(pool_ref.clone()),
-        pool_key: KEY.into(),
-        harness_key: KEY.into(),
-        label: "Local /v1".into(),
-        account_count: 1,
-    });
-    let account_ref = w.r("account", KEY, 1);
-    w.accounts.entry(KEY.into()).or_insert(AccountRec {
-        account: v1::Account {
-            r#ref: Some(account_ref.clone()),
-            harness_key: KEY.into(),
-            label: "Local /v1".into(),
-            status: Some(Status::AccountStatusActive as i32),
-            health: Some(v1::AccountHealth::Healthy as i32),
-            ..Default::default()
-        },
-        pool_key: KEY.into(),
-        outage_since: None,
-        fatal: false,
-    });
-    for changed in [&reference, &model_ref, &pool_ref, &account_ref] {
-        w.emit(Change::Invalidated(changed.clone()));
-    }
-    Ok(Committed::completed(reference))
 }

@@ -53,6 +53,13 @@ const MIGRATIONS: &[(i64, &str)] = &[
         8,
         include_str!("../migrations/0008_lead_scope_and_project_docs.sql"),
     ),
+    (9, include_str!("../migrations/0009_mesh_runtime.sql")),
+    (10, include_str!("../migrations/0010_credential_fences.sql")),
+    (11, include_str!("../migrations/0011_peer_lane.sql")),
+    (
+        12,
+        include_str!("../migrations/0012_wave4_v1_completion.sql"),
+    ),
 ];
 
 #[derive(Debug, Clone)]
@@ -105,6 +112,7 @@ pub struct CommandEnvelope {
 
 type Undo = Box<dyn FnOnce(&mut Tables) + Send>;
 
+#[derive(Clone)]
 struct RowWrite {
     kind: &'static str,
     key: String,
@@ -118,6 +126,10 @@ struct OutboxIntent {
     target_id: String,
     payload: Vec<u8>,
 }
+
+/// The environment of every Tx that reached the S8 interlock in a writer.
+#[cfg(test)]
+static INTERLOCK_CONSULTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Decision-scoped view of the writer: mutations are recorded for the commit and undoable on rejection.
 pub struct Tx<'a> {
@@ -134,7 +146,16 @@ pub struct Tx<'a> {
     events: Vec<(Change, EventScope)>,
     settled_receipts: Vec<(String, String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
+    /// Wake the agent outbox worker once this tx commits, for a durable request that enqueues no intent.
+    wake_outbox: bool,
     internal_backup: Option<InternalState>,
+    epoch: &'a str,
+    flushed: Flushed,
+    /// A savepoint left the SQL tx unusable; row writes are refused and the writer aborts instead of committing.
+    fatal: Option<String>,
+    /// First-touch encoded value of every `file_locks` key this transaction wrote (S8 before-image).
+    file_lock_before: std::collections::BTreeMap<String, Option<Vec<u8>>>,
+    mesh_effects: Vec<crate::mesh::MeshEffect>,
 }
 
 impl<'a> Tx<'a> {
@@ -151,7 +172,15 @@ impl<'a> Tx<'a> {
     }
 
     pub fn put<T: Entity>(&mut self, value: T) {
+        if self.fatal.is_some() {
+            return;
+        }
         let key = value.key();
+        if let Err(reason) = value.admit() {
+            tracing::warn!(kind = T::KIND, %key, %reason, "refusing an inadmissible row; the tx aborts");
+            self.fatal = Some(format!("{} {key}: {reason}", T::KIND));
+            return;
+        }
         let event = value.change().unwrap_or_else(|| {
             Change::Invalidated(v1::Ref {
                 kind: T::KIND.to_owned(),
@@ -162,6 +191,11 @@ impl<'a> Tx<'a> {
         });
         let body = value.encode_to_vec();
         let previous = T::table_mut(&mut self.state.tables).insert(key.clone(), value);
+        if T::KIND == v1::FileLock::KIND {
+            self.file_lock_before
+                .entry(key.clone())
+                .or_insert_with(|| previous.as_ref().map(Message::encode_to_vec));
+        }
         let scope = event_scope(self.state, &event);
         let undo_key = key.clone();
         self.undo.push(Box::new(move |tables| {
@@ -185,6 +219,9 @@ impl<'a> Tx<'a> {
 
     /// Removes a row; its deletion event keeps the scope of the row's last value.
     pub fn remove<T: Entity>(&mut self, key: &str) -> Option<T> {
+        if self.fatal.is_some() {
+            return None;
+        }
         let deleted = Change::Deleted(v1::Ref {
             kind: T::KIND.to_owned(),
             id: key.to_owned(),
@@ -194,6 +231,11 @@ impl<'a> Tx<'a> {
         let last = T::table(&self.state.tables).get(key)?.change();
         let scope = event_scope(self.state, last.as_ref().unwrap_or(&deleted));
         let previous = T::table_mut(&mut self.state.tables).remove(key)?;
+        if T::KIND == v1::FileLock::KIND {
+            self.file_lock_before
+                .entry(key.to_owned())
+                .or_insert_with(|| Some(previous.encode_to_vec()));
+        }
         let restore = previous.clone();
         let undo_key = key.to_owned();
         self.undo.push(Box::new(move |tables| {
@@ -217,6 +259,35 @@ impl<'a> Tx<'a> {
 
     pub fn internal_ref(&self) -> &InternalState {
         &self.state.internal
+    }
+
+    pub fn sql(&self) -> &Connection {
+        self.sql
+    }
+
+    /// Every `FileLock` put this tx made (savepoint-flushed first), in order, paired with its key's first-touch before-image.
+    pub(crate) fn file_lock_puts(
+        &self,
+    ) -> impl Iterator<Item = (v1::FileLock, Option<v1::FileLock>)> + '_ {
+        self.flushed
+            .file_lock_writes
+            .iter()
+            .chain(&self.writes)
+            .filter(|write| write.kind == v1::FileLock::KIND)
+            .filter_map(|write| {
+                let put = v1::FileLock::decode(write.body.as_deref()?).ok()?;
+                let before = self
+                    .file_lock_before
+                    .get(&write.key)
+                    .and_then(|before| before.as_deref())
+                    .and_then(|bytes| v1::FileLock::decode(bytes).ok());
+                Some((put, before))
+            })
+    }
+
+    /// Applied to the mesh runtime only after this transaction commits, before the projection unlocks.
+    pub(crate) fn after_commit(&mut self, effect: crate::mesh::MeshEffect) {
+        self.mesh_effects.push(effect);
     }
 
     pub fn emit(&mut self, change: Change) {
@@ -280,6 +351,20 @@ impl<'a> Tx<'a> {
         });
     }
 
+    /// Wakes the agent outbox worker after this tx commits; a rolled-back tx or savepoint drops it.
+    pub fn wake_outbox(&mut self) {
+        self.wake_outbox = true;
+    }
+
+    /// True when an intent of one of `kinds` for `target` is staged in this tx and not yet written to `outbox`.
+    pub fn has_staged_outbox_for(&self, target: (&str, &str), kinds: &[&str]) -> bool {
+        self.outbox.iter().any(|intent| {
+            intent.target_kind == target.0
+                && intent.target_id == target.1
+                && kinds.contains(&intent.kind.as_str())
+        })
+    }
+
     pub fn next_id(&mut self, prefix: &str) -> String {
         let internal = self.internal();
         internal.sequence += 1;
@@ -295,6 +380,145 @@ impl<'a> Tx<'a> {
         }
     }
 
+    /// Runs `body` in a nested SQL savepoint that flushes everything it staged; `Ok(Err)` undid only `body`, `Err` aborts the whole tx at the writer.
+    pub fn savepoint<T, E: From<DaemonError>>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<Result<T, E>, DaemonError> {
+        if let Some(reason) = &self.fatal {
+            return Err(DaemonError::Invalid(format!(
+                "savepoint after a fatal savepoint error: {reason}"
+            )));
+        }
+        let result = self.savepoint_inner(body);
+        if let Err(error) = &result {
+            self.fatal.get_or_insert_with(|| error.to_string());
+        }
+        result
+    }
+
+    fn savepoint_inner<T, E: From<DaemonError>>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<Result<T, E>, DaemonError> {
+        self.flush_staged()?;
+        self.sql.execute_batch("SAVEPOINT tx_segment")?;
+        let flushed = self.flushed.mark();
+        let undo = self.undo.len();
+        let mesh_effects = self.mesh_effects.len();
+        let outer_backup = self.internal_backup.take();
+        let result = body(self).and_then(|value| {
+            self.flush_staged()?;
+            if self.internal_backup.is_some() {
+                persist_snapshot(self.sql, self.flushed_head(), &self.state.internal)?;
+            }
+            Ok(value)
+        });
+        let segment_backup = self.internal_backup.take();
+        match result {
+            Ok(value) => {
+                self.internal_backup = outer_backup.or(segment_backup);
+                self.sql.execute_batch("RELEASE tx_segment")?;
+                Ok(Ok(value))
+            }
+            Err(error) => {
+                Staged {
+                    undo: self.undo.split_off(undo),
+                    internal_backup: segment_backup,
+                    ..Staged::default()
+                }
+                .rollback(self.state);
+                self.events.clear();
+                self.settled_receipts.clear();
+                self.outbox.clear();
+                self.wake_outbox = false;
+                self.writes.clear();
+                self.mesh_effects.truncate(mesh_effects);
+                self.internal_backup = outer_backup;
+                self.flushed.rewind(flushed);
+                self.sql
+                    .execute_batch("ROLLBACK TO tx_segment; RELEASE tx_segment")?;
+                Ok(Err(error))
+            }
+        }
+    }
+
+    /// The cursor of the last event already written to `event_log` in this tx.
+    fn flushed_head(&self) -> u64 {
+        self.flushed
+            .batch
+            .as_ref()
+            .map_or(self.next_cursor.saturating_sub(1), |batch| batch.head)
+    }
+
+    /// Writes every staged row, event, settled receipt and outbox intent now; they publish only after the commit.
+    fn flush_staged(&mut self) -> Result<(), DaemonError> {
+        // A fatal nested error ended the SQL tx; flushing now would autocommit.
+        if let Some(reason) = &self.fatal {
+            return Err(DaemonError::Invalid(format!(
+                "flush after a fatal savepoint error: {reason}"
+            )));
+        }
+        let mut segment = Staged {
+            writes: std::mem::take(&mut self.writes),
+            events: std::mem::take(&mut self.events),
+            settled_receipts: std::mem::take(&mut self.settled_receipts),
+            outbox: std::mem::take(&mut self.outbox),
+            ..Staged::default()
+        };
+        let kinds: Vec<String> = segment.outbox.iter().map(|i| i.kind.clone()).collect();
+        let file_locks: Vec<RowWrite> = segment
+            .writes
+            .iter()
+            .filter(|write| write.kind == v1::FileLock::KIND)
+            .cloned()
+            .collect();
+        let batch = flush(
+            self.sql,
+            self.env,
+            self.epoch,
+            self.flushed_head(),
+            &mut segment,
+            &self.state.internal,
+            None,
+            self.request_id,
+        )?;
+        self.flushed.outbox_kinds.extend(kinds);
+        self.flushed.file_lock_writes.extend(file_locks);
+        if std::mem::take(&mut self.wake_outbox) {
+            self.flushed.wakes += 1;
+        }
+        match &mut self.flushed.batch {
+            Some(flushed) => {
+                flushed.events.extend(batch.events);
+                flushed.head = batch.head;
+            }
+            None => self.flushed.batch = Some(batch),
+        }
+        Ok(())
+    }
+
+    /// Ends the decision: a poisoned tx aborts with its reason and never reaches the S8 interlock.
+    fn close<R>(
+        mut self,
+        decision: Result<R, crate::error::Rejection>,
+    ) -> (
+        Staged,
+        Result<Result<R, crate::error::Rejection>, DaemonError>,
+    ) {
+        if let Some(reason) = self.fatal.take() {
+            return (self.into_staged(), Err(DaemonError::Invalid(reason)));
+        }
+        let decision = decision.and_then(|value| self.check_interlock().map(|()| value));
+        (self.into_staged(), Ok(decision))
+    }
+
+    fn check_interlock(&self) -> Result<(), crate::error::Rejection> {
+        #[cfg(test)]
+        INTERLOCK_CONSULTED.lock().push(self.env.to_owned());
+        crate::mesh::interlock::check_writes(self)
+    }
+
     fn into_staged(self) -> Staged {
         Staged {
             undo: self.undo,
@@ -302,8 +526,51 @@ impl<'a> Tx<'a> {
             events: self.events,
             settled_receipts: self.settled_receipts,
             outbox: self.outbox,
+            wake_outbox: self.wake_outbox,
             internal_backup: self.internal_backup,
+            flushed: self.flushed,
+            mesh_effects: self.mesh_effects,
         }
+    }
+}
+
+/// What savepoints already wrote in this tx: their events, still unpublished, and their outbox kinds.
+#[derive(Default)]
+struct Flushed {
+    batch: Option<CommitBatch>,
+    outbox_kinds: Vec<String>,
+    wakes: usize,
+    file_lock_writes: Vec<RowWrite>,
+}
+
+/// How much of [`Flushed`] existed when a savepoint opened.
+type FlushedMark = (Option<u64>, usize, usize, usize, usize);
+
+impl Flushed {
+    fn mark(&self) -> FlushedMark {
+        (
+            self.batch.as_ref().map(|batch| batch.head),
+            self.batch.as_ref().map_or(0, |batch| batch.events.len()),
+            self.outbox_kinds.len(),
+            self.wakes,
+            self.file_lock_writes.len(),
+        )
+    }
+
+    /// Forgets what a rolled-back savepoint and its released children wrote, so none of it publishes.
+    fn rewind(&mut self, (head, events, kinds, wakes, file_locks): FlushedMark) {
+        match head {
+            Some(head) => {
+                if let Some(batch) = self.batch.as_mut() {
+                    batch.events.truncate(events);
+                    batch.head = head;
+                }
+            }
+            None => self.batch = None,
+        }
+        self.outbox_kinds.truncate(kinds);
+        self.wakes = wakes;
+        self.file_lock_writes.truncate(file_locks);
     }
 }
 
@@ -314,10 +581,29 @@ struct Staged {
     events: Vec<(Change, EventScope)>,
     settled_receipts: Vec<(String, String, v1::Receipt)>,
     outbox: Vec<OutboxIntent>,
+    wake_outbox: bool,
     internal_backup: Option<InternalState>,
+    flushed: Flushed,
+    mesh_effects: Vec<crate::mesh::MeshEffect>,
 }
 
 impl Staged {
+    /// Whether the commit must wake the agent outbox and the process-effects worker.
+    fn notifies(&self) -> (bool, bool) {
+        let kinds = || {
+            self.outbox
+                .iter()
+                .map(|intent| intent.kind.as_str())
+                .chain(self.flushed.outbox_kinds.iter().map(String::as_str))
+        };
+        (
+            kinds().any(crate::mission::is_agent_outbox_kind)
+                || self.wake_outbox
+                || self.flushed.wakes > 0,
+            kinds().any(crate::process::revocation::is_process_effect_kind),
+        )
+    }
+
     fn rollback(&mut self, state: &mut DaemonState) {
         for undo in self.undo.drain(..).rev() {
             undo(&mut state.tables);
@@ -366,6 +652,7 @@ pub(crate) struct Writer {
     outbox_notify: Arc<Notify>,
     process_effects_notify: Arc<Notify>,
     clock: Arc<dyn crate::clock::Clock>,
+    mesh: crate::mesh::MeshRuntime,
 }
 
 type Job = Box<dyn FnOnce(&mut Writer) + Send>;
@@ -395,7 +682,7 @@ impl Writer {
         guard: Option<PreReplayGuard>,
         decide: impl FnOnce(&mut Tx) -> Decision,
     ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
-        self.command_checked(envelope, guard, || Ok(()), decide)
+        self.command_checked(envelope, guard, |_, _| Ok(()), decide)
     }
 
     /// `fresh` vets only a request that did not replay; its refusal is returned unrecorded.
@@ -403,7 +690,7 @@ impl Writer {
         &mut self,
         envelope: &CommandEnvelope,
         guard: Option<PreReplayGuard>,
-        fresh: impl FnOnce() -> Result<(), tonic::Status>,
+        fresh: impl FnOnce(&Connection, &DaemonState) -> Result<(), tonic::Status>,
         decide: impl FnOnce(&mut Tx) -> Decision,
     ) -> Result<Result<v1::Receipt, tonic::Status>, DaemonError> {
         if envelope.device.is_empty() {
@@ -425,7 +712,8 @@ impl Writer {
             drop(sql);
             return Ok(Ok(receipt));
         }
-        if let Err(status) = fresh() {
+        let fresh_result = fresh(&sql, &self.state.read());
+        if let Err(status) = fresh_result {
             drop(sql);
             return Ok(Err(status));
         }
@@ -449,10 +737,23 @@ impl Writer {
             events: Vec::new(),
             settled_receipts: Vec::new(),
             outbox: Vec::new(),
+            wake_outbox: false,
             internal_backup: None,
+            epoch: &self.epoch,
+            flushed: Flushed::default(),
+            fatal: None,
+            file_lock_before: Default::default(),
+            mesh_effects: Vec::new(),
         };
         let decision = decide(&mut tx);
-        let mut staged = tx.into_staged();
+        let (mut staged, decision) = tx.close(decision);
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(fatal) => {
+                staged.rollback(&mut state_guard);
+                return Err(fatal);
+            }
+        };
         let decision = match decision {
             Ok(accepted) => {
                 sql.execute_batch("RELEASE decide")?;
@@ -491,14 +792,7 @@ impl Writer {
                 receipt.issue = Some(rejection.into_issue());
             }
         }
-        let notify_agent_outbox = staged
-            .outbox
-            .iter()
-            .any(|intent| crate::mission::is_agent_outbox_kind(&intent.kind));
-        let notify_process_effects = staged
-            .outbox
-            .iter()
-            .any(|intent| crate::process::revocation::is_process_effect_kind(&intent.kind));
+        let (notify_agent_outbox, notify_process_effects) = staged.notifies();
         let flushed = flush(
             &sql,
             &self.env,
@@ -510,14 +804,12 @@ impl Writer {
             Some(&envelope.request_id),
         )
         .and_then(|batch| {
-            sql.execute(
-                "INSERT INTO receipts (
+            sql.prepare_cached("INSERT INTO receipts (
                     actor, environment_id, client_request_id, device_id, method, digest, request, receipt,
                     committed_cursor, format_version, owner_epoch, owner_epoch_raw, command_digest, legacy_target_id,
                     is_legacy_pre_0006, legacy_epoch_unset, provenance_unknown
                  )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, 0, 0, 0)",
-                params![
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, NULL, 0, 0, 0)")?.execute(params![
                     envelope.actor,
                     self.env,
                     envelope.request_id,
@@ -541,6 +833,7 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
+                self.mesh.apply_all(staged.mesh_effects.drain(..));
                 drop(state_guard);
                 self.publish(batch);
                 if notify_agent_outbox {
@@ -582,10 +875,23 @@ impl Writer {
             events: Vec::new(),
             settled_receipts: Vec::new(),
             outbox: Vec::new(),
+            wake_outbox: false,
             internal_backup: None,
+            epoch: &self.epoch,
+            flushed: Flushed::default(),
+            fatal: None,
+            file_lock_before: Default::default(),
+            mesh_effects: Vec::new(),
         };
         let decision = decide(&mut tx);
-        let mut staged = tx.into_staged();
+        let (mut staged, decision) = tx.close(decision);
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(fatal) => {
+                staged.rollback(&mut guard);
+                return Err(fatal);
+            }
+        };
         let value = match decision {
             Ok(value) => value,
             Err(rejection) => {
@@ -594,14 +900,7 @@ impl Writer {
                 return Ok(Err(rejection));
             }
         };
-        let notify_agent_outbox = staged
-            .outbox
-            .iter()
-            .any(|intent| crate::mission::is_agent_outbox_kind(&intent.kind));
-        let notify_process_effects = staged
-            .outbox
-            .iter()
-            .any(|intent| crate::process::revocation::is_process_effect_kind(&intent.kind));
+        let (notify_agent_outbox, notify_process_effects) = staged.notifies();
         let flushed = flush(
             &sql,
             &self.env,
@@ -618,6 +917,7 @@ impl Writer {
         });
         match flushed {
             Ok(batch) => {
+                self.mesh.apply_all(staged.mesh_effects.drain(..));
                 drop(guard);
                 self.publish(batch);
                 if notify_agent_outbox {
@@ -664,8 +964,11 @@ fn flush(
     receipt: Option<&mut v1::Receipt>,
     request_id: Option<&str>,
 ) -> Result<CommitBatch, DaemonError> {
+    let (mut events, head) = match staged.flushed.batch.take() {
+        Some(flushed) => (flushed.events, flushed.head),
+        None => (Vec::new(), head),
+    };
     let mut cursor = head;
-    let mut events = Vec::with_capacity(staged.events.len() + staged.settled_receipts.len() + 1);
     let mut changes = std::mem::take(&mut staged.events);
     let mut settled_updates: Vec<(String, String, String, Vec<u8>, u64)> = Vec::new();
     for (actor, device_id, mut settled) in staged.settled_receipts.drain(..) {
@@ -704,10 +1007,8 @@ fn flush(
             client_request_id: event_request_id,
             change: Some(change),
         };
-        sql.execute(
-            "INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body, scope)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
+        sql.prepare_cached("INSERT INTO event_log (environment_id, stream_epoch, cursor, event_id, aggregate_kind, aggregate_id, client_request_id, body, scope)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?.execute(params![
                 env,
                 epoch,
                 cursor as i64,
@@ -722,30 +1023,18 @@ fn flush(
         events.push((cursor, event, scope));
     }
     for (actor, device_id, cid, body, settled_cursor) in settled_updates {
-        sql.execute(
-            "UPDATE receipts SET receipt = ?1, committed_cursor = ?2
-             WHERE actor = ?3 AND device_id = ?4 AND environment_id = ?5 AND client_request_id = ?6 AND provenance_unknown = 0",
-            params![body, settled_cursor as i64, actor, device_id, env, cid],
+        sql.prepare_cached("UPDATE receipts SET receipt = ?1, committed_cursor = ?2
+             WHERE actor = ?3 AND device_id = ?4 AND environment_id = ?5 AND client_request_id = ?6 AND provenance_unknown = 0")?.execute(params![body, settled_cursor as i64, actor, device_id, env, cid],
         )?;
     }
     for write in staged.writes.drain(..) {
         persist_row(sql, &write, cursor)?;
     }
     if staged.internal_backup.is_some() {
-        sql.execute(
-            "INSERT INTO state_snapshots (key, cursor, body) VALUES (?1, ?2, ?3)
-             ON CONFLICT (key) DO UPDATE SET cursor = excluded.cursor, body = excluded.body",
-            params![
-                INTERNAL_SNAPSHOT_KEY,
-                cursor as i64,
-                serde_json::to_string(internal)?
-            ],
-        )?;
+        persist_snapshot(sql, cursor, internal)?;
     }
     for intent in staged.outbox.drain(..) {
-        sql.execute(
-            "INSERT OR IGNORE INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
-            params![
+        sql.prepare_cached("INSERT OR IGNORE INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)")?.execute(params![
                 intent.key,
                 intent.kind,
                 intent.target_kind,
@@ -761,22 +1050,35 @@ fn flush(
     })
 }
 
+fn persist_snapshot(
+    sql: &Connection,
+    cursor: u64,
+    internal: &InternalState,
+) -> Result<(), DaemonError> {
+    sql.prepare_cached(
+        "INSERT INTO state_snapshots (key, cursor, body) VALUES (?1, ?2, ?3)
+         ON CONFLICT (key) DO UPDATE SET cursor = excluded.cursor, body = excluded.body",
+    )?
+    .execute(params![
+        INTERNAL_SNAPSHOT_KEY,
+        cursor as i64,
+        serde_json::to_string(internal)?
+    ])?;
+    Ok(())
+}
+
 fn persist_row(sql: &Connection, write: &RowWrite, cursor: u64) -> Result<(), DaemonError> {
     match (write.kind, &write.body) {
         ("recovery_batches", Some(body)) => {
             let batch = v1::RecoveryBatch::decode(body.as_slice())?;
-            sql.execute(
-                "INSERT INTO recovery_batches (recovery_id, revision, body) VALUES (?1, ?2, ?3)
-                 ON CONFLICT (recovery_id) DO UPDATE SET revision = excluded.revision, body = excluded.body",
-                params![write.key, batch.revision as i64, body],
+            sql.prepare_cached("INSERT INTO recovery_batches (recovery_id, revision, body) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (recovery_id) DO UPDATE SET revision = excluded.revision, body = excluded.body")?.execute(params![write.key, batch.revision as i64, body],
             )?;
         }
         ("recovery_leads", Some(body)) => {
             let lead = v1::RecoveryLeadEntry::decode(body.as_slice())?;
-            sql.execute(
-                "INSERT INTO recovery_leads (recovery_id, lead_id, unresolved, body) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (recovery_id, lead_id) DO UPDATE SET unresolved = excluded.unresolved, body = excluded.body",
-                params![lead.recovery_id, lead.lead_id, lead.unresolved, body],
+            sql.prepare_cached("INSERT INTO recovery_leads (recovery_id, lead_id, unresolved, body) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (recovery_id, lead_id) DO UPDATE SET unresolved = excluded.unresolved, body = excluded.body")?.execute(params![lead.recovery_id, lead.lead_id, lead.unresolved, body],
             )?;
         }
         ("recovery_batches" | "recovery_leads", None) => {
@@ -785,20 +1087,27 @@ fn persist_row(sql: &Connection, write: &RowWrite, cursor: u64) -> Result<(), Da
             ));
         }
         (kind, Some(body)) => {
-            sql.execute(
-                "INSERT INTO entities (kind, id, body, updated_cursor) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (kind, id) DO UPDATE SET body = excluded.body, updated_cursor = excluded.updated_cursor",
-                params![kind, write.key, body, cursor as i64],
+            sql.prepare_cached("INSERT INTO entities (kind, id, body, updated_cursor) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (kind, id) DO UPDATE SET body = excluded.body, updated_cursor = excluded.updated_cursor")?.execute(params![kind, write.key, body, cursor as i64],
             )?;
         }
         (kind, None) => {
-            sql.execute(
-                "DELETE FROM entities WHERE kind = ?1 AND id = ?2",
-                params![kind, write.key],
-            )?;
+            sql.prepare_cached("DELETE FROM entities WHERE kind = ?1 AND id = ?2")?
+                .execute(params![kind, write.key])?;
         }
     }
     Ok(())
+}
+
+/// An outbox payload column read by its SQLite type: `None` for anything but a BLOB, so one row never aborts a reader.
+pub(crate) fn blob_payload(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<Vec<u8>>> {
+    Ok(match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Blob(bytes) => Some(bytes.to_vec()),
+        _ => None,
+    })
 }
 
 pub fn command_digest(method: &str, request: &[u8]) -> Vec<u8> {
@@ -1440,10 +1749,16 @@ fn migrate_receipts_v6(tx: &rusqlite::Transaction<'_>) -> Result<(), DaemonError
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
+    migrate_through(conn, i64::MAX)
+}
+
+/// Applies the shipped migrations up to `last_version`, so upgrade tests can build a real older database.
+#[doc(hidden)]
+pub fn migrate_through(conn: &mut Connection, last_version: i64) -> Result<(), DaemonError> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)",
     )?;
-    for (version, sql) in MIGRATIONS {
+    for (version, sql) in MIGRATIONS.iter().filter(|(v, _)| *v <= last_version) {
         let shipped = digest_hex(&[sql.as_bytes()]);
         let recorded: Option<String> = conn
             .query_row(
@@ -1476,6 +1791,336 @@ fn migrate(conn: &mut Connection) -> Result<(), DaemonError> {
         }
     }
     Ok(())
+}
+
+/// An owner-issued, read-only grant letting one principal or agent read a thread in another mission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadReadGrant {
+    pub grant_id: String,
+    pub grantor_principal: String,
+    pub grantee_kind: String,
+    pub grantee_id: String,
+    pub target_thread_id: String,
+    pub target_mission_id: String,
+    pub created_at_ms: i64,
+}
+
+pub fn insert_thread_read_grant(
+    conn: &Connection,
+    grant: &ThreadReadGrant,
+) -> Result<(), DaemonError> {
+    conn.execute(
+        "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id,
+           target_thread_id, target_mission_id, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            grant.grant_id,
+            grant.grantor_principal,
+            grant.grantee_kind,
+            grant.grantee_id,
+            grant.target_thread_id,
+            grant.target_mission_id,
+            grant.created_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn active_thread_read_grant(
+    conn: &Connection,
+    grantee_kind: &str,
+    grantee_id: &str,
+    target_thread_id: &str,
+) -> Result<Option<ThreadReadGrant>, DaemonError> {
+    Ok(conn
+        .query_row(
+            "SELECT grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id,
+                    target_mission_id, created_at_ms
+             FROM thread_read_grants
+             WHERE grantee_kind = ?1 AND grantee_id = ?2 AND target_thread_id = ?3
+               AND revoked_at_ms IS NULL",
+            params![grantee_kind, grantee_id, target_thread_id],
+            |row| {
+                Ok(ThreadReadGrant {
+                    grant_id: row.get(0)?,
+                    grantor_principal: row.get(1)?,
+                    grantee_kind: row.get(2)?,
+                    grantee_id: row.get(3)?,
+                    target_thread_id: row.get(4)?,
+                    target_mission_id: row.get(5)?,
+                    created_at_ms: row.get(6)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+/// Returns false when the grant is unknown or already revoked.
+pub fn revoke_thread_read_grant(
+    conn: &Connection,
+    grant_id: &str,
+    revoked_by: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let changed = conn.execute(
+        "UPDATE thread_read_grants SET revoked_at_ms = ?2, revoked_by = ?3
+         WHERE grant_id = ?1 AND revoked_at_ms IS NULL",
+        params![grant_id, now_ms, revoked_by],
+    )?;
+    Ok(changed == 1)
+}
+
+/// The F165 red-before-green record; the proto `RedBeforeGreen` message mirrors these fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneCompletionWitness {
+    pub plan_id: String,
+    pub node_id: String,
+    pub attempt: i64,
+    pub test_command: String,
+    pub test_ids: Vec<String>,
+    pub red_at_sha: String,
+    pub red_exit_code: i64,
+    pub red_output_digest: String,
+    pub red_excerpt: String,
+    pub green_at_sha: String,
+    pub green_exit_code: i64,
+    pub green_output_digest: String,
+    pub green_excerpt: String,
+    pub head_sha: String,
+    pub diffstat: String,
+    pub tests_passed: i64,
+    pub tests_failed: i64,
+    pub recorded_at: i64,
+}
+
+pub fn record_lane_completion_witness(
+    conn: &Connection,
+    witness: &LaneCompletionWitness,
+) -> Result<(), DaemonError> {
+    conn.execute(
+        "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids,
+           red_at_sha, red_exit_code, red_output_digest, red_excerpt,
+           green_at_sha, green_exit_code, green_output_digest, green_excerpt,
+           head_sha, diffstat, tests_passed, tests_failed, recorded_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+        params![
+            witness.plan_id,
+            witness.node_id,
+            witness.attempt,
+            witness.test_command,
+            serde_json::to_string(&witness.test_ids)?,
+            witness.red_at_sha,
+            witness.red_exit_code,
+            witness.red_output_digest,
+            witness.red_excerpt,
+            witness.green_at_sha,
+            witness.green_exit_code,
+            witness.green_output_digest,
+            witness.green_excerpt,
+            witness.head_sha,
+            witness.diffstat,
+            witness.tests_passed,
+            witness.tests_failed,
+            witness.recorded_at,
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn read_lane_completion_witness(
+    conn: &Connection,
+    plan_id: &str,
+    node_id: &str,
+    attempt: i64,
+) -> Result<Option<LaneCompletionWitness>, DaemonError> {
+    let row = conn
+        .query_row(
+            "SELECT test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt,
+                    green_at_sha, green_exit_code, green_output_digest, green_excerpt,
+                    head_sha, diffstat, tests_passed, tests_failed, recorded_at
+             FROM lane_completion_witnesses WHERE plan_id = ?1 AND node_id = ?2 AND attempt = ?3",
+            params![plan_id, node_id, attempt],
+            |row| {
+                let test_ids: String = row.get(1)?;
+                Ok((
+                    test_ids,
+                    LaneCompletionWitness {
+                        plan_id: plan_id.to_owned(),
+                        node_id: node_id.to_owned(),
+                        attempt,
+                        test_command: row.get(0)?,
+                        test_ids: Vec::new(),
+                        red_at_sha: row.get(2)?,
+                        red_exit_code: row.get(3)?,
+                        red_output_digest: row.get(4)?,
+                        red_excerpt: row.get(5)?,
+                        green_at_sha: row.get(6)?,
+                        green_exit_code: row.get(7)?,
+                        green_output_digest: row.get(8)?,
+                        green_excerpt: row.get(9)?,
+                        head_sha: row.get(10)?,
+                        diffstat: row.get(11)?,
+                        tests_passed: row.get(12)?,
+                        tests_failed: row.get(13)?,
+                        recorded_at: row.get(14)?,
+                    },
+                ))
+            },
+        )
+        .optional()?;
+    row.map(|(test_ids, witness)| {
+        Ok(LaneCompletionWitness {
+            test_ids: serde_json::from_str(&test_ids)?,
+            ..witness
+        })
+    })
+    .transpose()
+}
+
+/// The agents a daemon update must resume, and whether the candidate's activation committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateResumeList {
+    pub update_id: String,
+    pub activation_committed_at_ms: Option<i64>,
+    /// `(agent_id, resumed_at_ms)` in agent id order.
+    pub agents: Vec<(String, Option<i64>)>,
+}
+
+/// Records the resume list before the predecessor fences its writes; all rows land or none do.
+pub fn put_update_resume_list(
+    conn: &Connection,
+    update_id: &str,
+    agent_ids: &[String],
+    now_ms: i64,
+) -> Result<(), DaemonError> {
+    conn.execute_batch("SAVEPOINT put_update_resume_list")?;
+    let written = (|| -> Result<(), DaemonError> {
+        conn.execute(
+            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES (?1, ?2)",
+            params![update_id, now_ms],
+        )?;
+        let mut insert = conn.prepare(
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES (?1, ?2, ?3)",
+        )?;
+        for agent_id in agent_ids {
+            insert.execute(params![update_id, agent_id, now_ms])?;
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        conn.execute_batch("ROLLBACK TO put_update_resume_list")?;
+    }
+    conn.execute_batch("RELEASE put_update_resume_list")?;
+    written
+}
+
+pub fn get_update_resume_list(
+    conn: &Connection,
+    update_id: &str,
+) -> Result<Option<UpdateResumeList>, DaemonError> {
+    let Some(activation_committed_at_ms) = conn
+        .query_row(
+            "SELECT activation_committed_at_ms FROM update_activations WHERE update_id = ?1",
+            params![update_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let agents = conn
+        .prepare(
+            "SELECT agent_id, resumed_at_ms FROM update_resume_list
+             WHERE update_id = ?1 ORDER BY agent_id",
+        )?
+        .query_map(params![update_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(Some(UpdateResumeList {
+        update_id: update_id.to_owned(),
+        activation_committed_at_ms,
+        agents,
+    }))
+}
+
+/// Returns true only for the call that commits the activation; a replay is a no-op.
+pub fn commit_update_activation(
+    conn: &Connection,
+    update_id: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let changed = conn.execute(
+        "UPDATE update_activations SET activation_committed = 1, activation_committed_at_ms = ?2
+         WHERE update_id = ?1 AND activation_committed = 0",
+        params![update_id, now_ms],
+    )?;
+    Ok(changed == 1)
+}
+
+/// The spawn a caller resolved server-side; an approval is consumable only for exactly this tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSpawn<'a> {
+    pub role: &'a str,
+    pub route_spec: &'a str,
+    pub selected_model: &'a str,
+    pub reasoning_effort: &'a str,
+    pub account_id: &'a str,
+    pub account_generation: i64,
+    pub policy_revision: i64,
+}
+
+/// Moves an approval to `used` only when it binds exactly `spawn` and both epochs are still current.
+pub fn consume_model_approval(
+    conn: &Connection,
+    approval_id: &str,
+    spawn: &ResolvedSpawn<'_>,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let changed = conn.execute(
+        "UPDATE model_approval_bindings AS b SET state = 'used', used_at_ms = ?9
+         WHERE b.approval_id = ?1 AND b.state = 'approved'
+           AND b.role = ?2 AND b.route_spec = ?3 AND b.selected_model = ?4
+           AND b.reasoning_effort = ?5 AND b.account_id = ?6
+           AND b.account_generation = ?7 AND b.policy_revision = ?8
+           AND ?7 = (SELECT a.generation FROM account_sources a
+                     WHERE a.account_id = ?6 AND a.enabled = 1)
+           AND ?8 = (SELECT p.policy_revision FROM model_approval_policies p
+                     WHERE p.role = ?2 AND p.model = ?4)",
+        params![
+            approval_id,
+            spawn.role,
+            spawn.route_spec,
+            spawn.selected_model,
+            spawn.reasoning_effort,
+            spawn.account_id,
+            spawn.account_generation,
+            spawn.policy_revision,
+            now_ms,
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
+/// SQL bounds `home_path` portably; absoluteness is platform-specific (drive letters, UNC), so it is checked here.
+pub fn validate_account_home(home_path: &str) -> Result<(), DaemonError> {
+    akort_proto::validate_account_home_path(home_path)
+        .map_err(|error| DaemonError::Invalid(format!("account home {home_path:?}: {error}")))
+}
+
+/// Returns true only for the first resume after a committed activation, so a resume never runs twice.
+pub fn mark_update_agent_resumed(
+    conn: &Connection,
+    update_id: &str,
+    agent_id: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let changed = conn.execute(
+        "UPDATE update_resume_list SET resumed_at_ms = ?3
+         WHERE update_id = ?1 AND agent_id = ?2 AND resumed_at_ms IS NULL
+           AND EXISTS (SELECT 1 FROM update_activations a
+                       WHERE a.update_id = ?1 AND a.activation_committed = 1)",
+        params![update_id, agent_id, now_ms],
+    )?;
+    Ok(changed == 1)
 }
 
 fn load_state(conn: &Connection) -> Result<DaemonState, DaemonError> {
@@ -1544,6 +2189,7 @@ pub(crate) struct OpenOptions<'a> {
     pub environment_id: Option<&'a str>,
     pub clock: Arc<dyn crate::clock::Clock>,
     pub outbox_notify: Arc<Notify>,
+    pub mesh: crate::mesh::MeshRuntime,
 }
 
 impl Store {
@@ -1611,6 +2257,7 @@ impl Store {
             outbox_notify: options.outbox_notify,
             process_effects_notify: process_effects_notify.clone(),
             clock: options.clock,
+            mesh: options.mesh,
         };
         prepare(&mut writer)?;
 
@@ -1760,10 +2407,21 @@ pub(crate) fn run_detached<R>(
         events: Vec::new(),
         settled_receipts: Vec::new(),
         outbox: Vec::new(),
+        wake_outbox: false,
         internal_backup: None,
+        epoch: "",
+        flushed: Flushed::default(),
+        fatal: None,
+        file_lock_before: Default::default(),
+        mesh_effects: Vec::new(),
     };
     let result = decide(&mut tx);
+    let fatal = tx.fatal.take();
     let mut staged = tx.into_staged();
+    if let Some(reason) = fatal {
+        staged.rollback(state);
+        return Err(DaemonError::Invalid(reason));
+    }
     if result.is_err() {
         staged.rollback(state);
     }
@@ -1882,6 +2540,7 @@ mod tests {
                     environment_id: Some("env-test"),
                     clock: Arc::new(crate::clock::SystemClock),
                     outbox_notify: Arc::new(Notify::new()),
+                    mesh: Default::default(),
                 },
                 |_| Ok(()),
             )
@@ -2127,6 +2786,7 @@ mod tests {
                 environment_id: Some("env-epoch"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2325,6 +2985,7 @@ mod tests {
                 environment_id: Some("env-settle"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2432,6 +3093,7 @@ mod tests {
                 environment_id: Some("env-legacy"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2531,6 +3193,7 @@ mod tests {
                 environment_id: Some("env-guard"),
                 clock: Arc::new(crate::clock::SystemClock),
                 outbox_notify: Arc::new(Notify::new()),
+                mesh: Default::default(),
             },
             |_| Ok(()),
         )
@@ -2646,6 +3309,1397 @@ mod tests {
         assert_eq!(absent, None);
 
         store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn savepoint_store(name: &str) -> (std::path::PathBuf, Store) {
+        savepoint_store_with(name, "env-savepoint", Default::default())
+    }
+
+    fn savepoint_store_with(
+        name: &str,
+        env: &str,
+        mesh: crate::mesh::MeshRuntime,
+    ) -> (std::path::PathBuf, Store) {
+        let dir = std::env::temp_dir().join(format!("akort-{name}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir,
+                environment_id: Some(env),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: Arc::new(Notify::new()),
+                mesh,
+            },
+            |writer| {
+                writer.conn.execute_batch(
+                    "CREATE TRIGGER refuse_bad BEFORE INSERT ON entities WHEN NEW.id LIKE 'bad%' BEGIN SELECT RAISE(ABORT, 'bad'); END;
+                     CREATE TRIGGER refuse_bad_event BEFORE INSERT ON event_log WHEN NEW.aggregate_id = 'bad-event' BEGIN SELECT RAISE(ABORT, 'bad'); END;
+                     CREATE TRIGGER refuse_snapshot_insert BEFORE INSERT ON state_snapshots WHEN NEW.body LIKE '%snapfail%' BEGIN SELECT RAISE(ABORT, 'snap'); END;
+                     CREATE TRIGGER refuse_snapshot_update BEFORE UPDATE ON state_snapshots WHEN NEW.body LIKE '%snapfail%' BEGIN SELECT RAISE(ABORT, 'snap'); END;
+                     CREATE TRIGGER rollback_all BEFORE INSERT ON entities WHEN NEW.id = 'rollback-all' BEGIN SELECT RAISE(ROLLBACK, 'gone'); END;",
+                )?;
+                Ok(())
+            },
+        )
+        .expect("open store");
+        (dir, store)
+    }
+
+    fn agent(id: &str) -> v1::Agent {
+        v1::Agent {
+            r#ref: Some(v1::Ref {
+                kind: "agents".into(),
+                id: id.into(),
+                revision: 1,
+                environment_id: "env-savepoint".into(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// Committed agent ids, logged events and the internal sequence, as stored.
+    async fn savepoint_outcome(store: &Store) -> (Vec<String>, i64, u64) {
+        let sequence = store.state.read().internal.sequence;
+        let (ids, events) = store
+            .read_sql(|conn| {
+                let mut stmt =
+                    conn.prepare("SELECT id FROM entities WHERE kind = 'agents' ORDER BY id")?;
+                let ids = stmt
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let events: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM event_log", [], |row| row.get(0))?;
+                Ok((ids, events))
+            })
+            .await
+            .expect("read");
+        (ids, events, sequence)
+    }
+
+    async fn receipt_row(store: &Store, id: &str) -> (i64, Vec<u8>) {
+        let id = id.to_owned();
+        store
+            .read_sql(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT committed_cursor, receipt FROM receipts WHERE client_request_id = ?1",
+                    params![id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .await
+            .expect("receipt row")
+    }
+
+    async fn woke(notify: &Notify) -> bool {
+        tokio::time::timeout(std::time::Duration::ZERO, notify.notified())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn wake_outbox_notifies_only_after_a_commit() {
+        let notify = Arc::new(Notify::new());
+        let dir = std::env::temp_dir().join(format!("akort-wake-outbox-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = Store::open(
+            OpenOptions {
+                state_dir: &dir,
+                environment_id: Some("env-wake"),
+                clock: Arc::new(crate::clock::SystemClock),
+                outbox_notify: notify.clone(),
+                mesh: Default::default(),
+            },
+            |_| Ok(()),
+        )
+        .expect("open store");
+        let envelope = |label: &str| CommandEnvelope {
+            method: "QueueRequest",
+            actor: "owner".into(),
+            device: "desktop-local".into(),
+            request_id: akort_proto::new_request_id(),
+            target: None,
+            request: label.as_bytes().to_vec(),
+            redacted_request: None,
+        };
+        let rejected = envelope("rejected");
+        store
+            .run(move |w| {
+                w.command(&rejected, |tx| {
+                    tx.wake_outbox();
+                    Err(crate::error::invalid())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("receipt");
+        assert!(!woke(&notify).await, "a rejected decision wakes nothing");
+
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    let refused = tx
+                        .savepoint(|tx| {
+                            tx.wake_outbox();
+                            Err::<(), _>(DaemonError::Invalid("refused".into()))
+                        })
+                        .expect("savepoint usable");
+                    assert!(refused.is_err());
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert!(
+            !woke(&notify).await,
+            "a rolled-back savepoint wakes nothing"
+        );
+
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.savepoint(|tx| {
+                        tx.wake_outbox();
+                        Ok::<_, DaemonError>(())
+                    })
+                    .expect("savepoint usable")
+                    .expect("kept");
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert!(
+            woke(&notify).await,
+            "a committed savepoint wakes the worker"
+        );
+
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.wake_outbox();
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert!(woke(&notify).await, "a committed tx wakes the worker");
+
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn failed_savepoint_undoes_only_its_own_sql_memory_and_events() {
+        let (dir, store) = savepoint_store("savepoint-fail");
+        let envelope = CommandEnvelope {
+            method: "QueueRequest",
+            actor: "agent-1".into(),
+            device: "agent:agent-1".into(),
+            request_id: akort_proto::new_request_id(),
+            target: None,
+            request: b"settled-later".to_vec(),
+            redacted_request: None,
+        };
+        let receipt_id = envelope.request_id.clone();
+        store
+            .run(move |w| w.command(&envelope, |_| Ok(Accepted::completed(1, None))))
+            .await
+            .expect("run")
+            .expect("receipt");
+        let receipt_before = receipt_row(&store, &receipt_id).await;
+        let settled_id = receipt_id.clone();
+        let mut live = store.events.subscribe();
+        let head_before = store.head();
+        let (_, events_before, sequence_before) = savepoint_outcome(&store).await;
+        let failures = store
+            .run(move |w| {
+                w.internal(|tx| {
+                    tx.put(agent("early"));
+                    let kept = tx
+                        .savepoint(|tx| {
+                            tx.put(agent("kept"));
+                            tx.next_id("kept");
+                            Ok::<_, DaemonError>(())
+                        })
+                        .expect("savepoint usable");
+                    let flushed = tx
+                        .savepoint(|tx| {
+                            tx.next_id("bad");
+                            tx.emit(Change::Invalidated(v1::Ref::default()));
+                            tx.settle_receipt(
+                                "agent-1",
+                                "agent:agent-1",
+                                v1::Receipt {
+                                    client_request_id: settled_id,
+                                    revision: 99,
+                                    ..Default::default()
+                                },
+                            );
+                            tx.put(agent("bad-row"));
+                            Ok::<_, DaemonError>(())
+                        })
+                        .expect("savepoint usable");
+                    let event_refused = tx
+                        .savepoint(|tx| {
+                            tx.put(agent("event-row"));
+                            tx.emit(Change::Invalidated(v1::Ref {
+                                kind: "agents".into(),
+                                id: "bad-event".into(),
+                                ..Default::default()
+                            }));
+                            Ok::<_, DaemonError>(())
+                        })
+                        .expect("savepoint usable");
+                    let refused = tx
+                        .savepoint(|tx| {
+                            tx.put(agent("refused"));
+                            tx.next_id("refused");
+                            tx.enqueue("refused", "send", ("agents", "refused"), Vec::new());
+                            Err::<(), _>(DaemonError::Invalid("refused".into()))
+                        })
+                        .expect("savepoint usable");
+                    assert!(tx.get::<v1::Agent>("bad-row").is_none());
+                    assert!(tx.get::<v1::Agent>("refused").is_none());
+                    assert!(tx.get::<v1::Agent>("event-row").is_none());
+                    tx.put(agent("late"));
+                    Ok([
+                        kept.is_err(),
+                        flushed.is_err(),
+                        event_refused.is_err(),
+                        refused.is_err(),
+                    ])
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert_eq!(
+            failures,
+            [false, true, true, true],
+            "a row or event refused at flush fails its own savepoint"
+        );
+        assert_eq!(
+            receipt_row(&store, &receipt_id).await,
+            receipt_before,
+            "the failed savepoint's receipt settle rolled back"
+        );
+        let batch = live.try_recv().expect("one published batch");
+        let cursors: Vec<u64> = batch.events.iter().map(|(cursor, ..)| *cursor).collect();
+        assert_eq!(
+            cursors,
+            (head_before + 1..=head_before + 3).collect::<Vec<_>>(),
+            "published cursors are contiguous across savepoints"
+        );
+        assert_eq!(
+            (batch.head, store.head()),
+            (head_before + 3, head_before + 3)
+        );
+        assert!(live.try_recv().is_err(), "published once, after the commit");
+
+        let (ids, events, sequence) = savepoint_outcome(&store).await;
+        assert_eq!(ids, ["early", "kept", "late"]);
+        let logged: Vec<i64> = store
+            .read_sql(move |conn| {
+                let mut stmt =
+                    conn.prepare("SELECT cursor FROM event_log WHERE cursor > ?1 ORDER BY cursor")?;
+                let rows = stmt
+                    .query_map(params![head_before as i64], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .expect("cursors");
+        assert_eq!(
+            logged,
+            cursors.iter().map(|c| *c as i64).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            events - events_before,
+            3,
+            "the failed savepoints' events never log"
+        );
+        assert_eq!(
+            sequence,
+            sequence_before + 1,
+            "only the kept savepoint's internal change survives"
+        );
+        assert!(store.state.read().tables.agents.contains_key("kept"));
+        let outbox: i64 = store
+            .read_sql(|conn| Ok(conn.query_row("SELECT COUNT(*) FROM outbox", [], |r| r.get(0))?))
+            .await
+            .expect("outbox");
+        assert_eq!(outbox, 0);
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nested_savepoints_roll_back_innermost_first_and_with_their_parent() {
+        let (dir, store) = savepoint_store("savepoint-nested");
+        let (_, events_before, sequence_before) = savepoint_outcome(&store).await;
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    let parent = tx
+                        .savepoint(|tx| {
+                            tx.put(agent("parent"));
+                            let child = tx
+                                .savepoint(|tx| {
+                                    tx.next_id("child");
+                                    tx.put(agent("bad-child"));
+                                    Ok::<_, DaemonError>(())
+                                })
+                                .expect("usable");
+                            assert!(child.is_err());
+                            tx.next_id("parent");
+                            Ok::<_, DaemonError>(())
+                        })
+                        .expect("usable");
+                    assert!(parent.is_ok());
+                    let doomed = tx
+                        .savepoint(|tx| {
+                            tx.savepoint(|tx| {
+                                tx.put(agent("child-of-doomed"));
+                                tx.next_id("child");
+                                Ok::<_, DaemonError>(())
+                            })?
+                            .expect("inner commits");
+                            Err::<(), _>(DaemonError::Invalid("doomed".into()))
+                        })
+                        .expect("usable");
+                    assert!(doomed.is_err());
+                    assert!(tx.get::<v1::Agent>("child-of-doomed").is_none());
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+
+        let (ids, events, sequence) = savepoint_outcome(&store).await;
+        assert_eq!(ids, ["parent"]);
+        assert_eq!(events - events_before, 1);
+        assert_eq!(sequence, sequence_before + 1);
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn transcript_with_attachments(id: &str, count: usize) -> v1::TranscriptItem {
+        let attachments = (0..count)
+            .map(|i| v1::Attachment {
+                id: format!("{id}-a{i}"),
+                media_type: "image/png".into(),
+                byte_size: 1,
+                sha256: "0".repeat(64),
+                name: "shot.png".into(),
+                artifact: Some(v1::Ref {
+                    kind: "artifact".into(),
+                    id: format!("art-{i}"),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        v1::TranscriptItem {
+            r#ref: Some(v1::Ref {
+                kind: "transcript".into(),
+                id: id.into(),
+                revision: 1,
+                environment_id: "env-savepoint".into(),
+            }),
+            thread_id: "thread".into(),
+            ordinal: 1,
+            attachments,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_items_over_the_attachment_caps_never_commit_or_stream() {
+        let (dir, store) = savepoint_store("attachment-caps");
+        let mut live = store.events.subscribe();
+        let head_before = store.head();
+        let within = store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.put(transcript_with_attachments(
+                        "ok",
+                        akort_proto::MAX_ATTACHMENTS_PER_ITEM,
+                    ));
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run");
+        assert!(within.is_ok(), "{within:?}");
+        assert!(live.try_recv().is_ok(), "an admitted item streams");
+        let head_after_ok = store.head();
+        assert!(head_after_ok > head_before);
+
+        let mut oversized = transcript_with_attachments("big", 1);
+        oversized.attachments[0].name = "n".repeat(akort_proto::MAX_ATTACHMENT_METADATA_BYTES);
+        for item in [
+            transcript_with_attachments("many", akort_proto::MAX_ATTACHMENTS_PER_ITEM + 1),
+            oversized,
+        ] {
+            let id = crate::state::ref_id(&item.r#ref);
+            let refused = store
+                .run(move |w| {
+                    w.internal(move |tx| {
+                        tx.put(agent("alongside"));
+                        tx.put(item);
+                        Ok(())
+                    })
+                })
+                .await
+                .expect("run");
+            assert!(refused.is_err(), "{id} must abort the tx");
+            assert_eq!(store.head(), head_after_ok, "{id} commits nothing");
+            assert!(live.try_recv().is_err(), "{id} never reaches SyncEvents");
+            let state = store.state.read();
+            assert!(!state.tables.transcript.contains_key(&id));
+            assert!(!state.tables.agents.contains_key("alongside"));
+        }
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_fatal_savepoint_error_aborts_the_tx_even_if_ignored() {
+        let (dir, store) = savepoint_store("savepoint-fatal");
+        let head_before = store.head();
+        let aborted = store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.put(agent("before-fatal"));
+                    let broken = tx.savepoint(|tx| {
+                        tx.sql.execute_batch("RELEASE tx_segment")?;
+                        Err::<(), _>(DaemonError::Invalid("then fails".into()))
+                    });
+                    assert!(broken.is_err(), "ROLLBACK TO a released savepoint fails");
+                    tx.put(agent("after-fatal"));
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run");
+        assert!(aborted.is_err(), "the writer refuses to commit");
+        let (ids, ..) = savepoint_outcome(&store).await;
+        assert!(ids.is_empty());
+        assert_eq!(store.head(), head_before);
+        assert!(store.state.read().tables.agents.is_empty(), "memory undone");
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rolled_back_savepoints_never_publish_their_flushed_events() {
+        let (dir, store) = savepoint_store("savepoint-publish");
+        let mut live = store.events.subscribe();
+        let head_before = store.head();
+        let outcomes = store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.put(agent("early"));
+                    let snapshot = tx
+                        .savepoint(|tx| {
+                            tx.put(agent("snapshot-row"));
+                            tx.internal()
+                                .agents
+                                .insert("snapfail".into(), Default::default());
+                            Ok::<_, DaemonError>(())
+                        })
+                        .expect("usable");
+                    let parent = tx
+                        .savepoint(|tx| {
+                            tx.savepoint(|tx| {
+                                tx.put(agent("released-child"));
+                                tx.enqueue("child", "send", ("agents", "child"), Vec::new());
+                                Ok::<_, DaemonError>(())
+                            })?
+                            .expect("child released");
+                            Err::<(), _>(DaemonError::Invalid("parent fails".into()))
+                        })
+                        .expect("usable");
+                    tx.put(agent("late"));
+                    Ok((snapshot.is_err(), parent.is_err()))
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert_eq!(outcomes, (true, true));
+
+        let batch = live.try_recv().expect("one published batch");
+        let published: Vec<i64> = batch.events.iter().map(|(c, ..)| *c as i64).collect();
+        let logged: Vec<i64> = store
+            .read_sql(move |conn| {
+                let mut stmt =
+                    conn.prepare("SELECT cursor FROM event_log WHERE cursor > ?1 ORDER BY cursor")?;
+                let rows = stmt
+                    .query_map(params![head_before as i64], |row| row.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .expect("cursors");
+        let contiguous: Vec<i64> = (head_before as i64 + 1..=head_before as i64 + 2).collect();
+        assert_eq!(published, contiguous, "only early and late publish");
+        assert_eq!(logged, contiguous);
+        assert_eq!(store.head(), head_before + 2);
+        let (ids, ..) = savepoint_outcome(&store).await;
+        assert_eq!(ids, ["early", "late"]);
+        assert!(!store.state.read().internal.agents.contains_key("snapfail"));
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn no_savepoint_writes_after_a_fatal_one_even_if_ignored() {
+        let (dir, store) = savepoint_store("savepoint-fatal-next");
+        let head_before = store.head();
+        let aborted = store
+            .run(|w| {
+                w.internal(|tx| {
+                    let fatal = tx.savepoint(|tx| {
+                        tx.put(agent("rollback-all"));
+                        Ok::<_, DaemonError>(())
+                    });
+                    assert!(fatal.is_err(), "RAISE(ROLLBACK) ended the whole SQL tx");
+                    let next = tx.savepoint(|tx| {
+                        tx.put(agent("after-fatal"));
+                        Ok::<_, DaemonError>(())
+                    });
+                    assert!(next.is_err(), "refused before writing anything");
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run");
+        assert!(aborted.is_err(), "the writer refuses to commit");
+        let (ids, ..) = savepoint_outcome(&store).await;
+        assert!(ids.is_empty(), "nothing autocommitted: {ids:?}");
+        assert_eq!(store.head(), head_before);
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_parent_never_flushes_after_an_ignored_fatal_child() {
+        let (dir, store) = savepoint_store("savepoint-fatal-nested");
+        let head_before = store.head();
+        let aborted = store
+            .run(|w| {
+                w.internal(|tx| {
+                    let parent = tx.savepoint(|tx| {
+                        let child = tx.savepoint(|tx| {
+                            tx.put(agent("rollback-all"));
+                            Ok::<_, DaemonError>(())
+                        });
+                        assert!(child.is_err(), "RAISE(ROLLBACK) ended the whole SQL tx");
+                        tx.put(agent("parent-after-fatal"));
+                        Ok::<_, DaemonError>(())
+                    });
+                    assert!(parent.is_err(), "the parent's post-body flush is refused");
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run");
+        assert!(aborted.is_err(), "the writer refuses to commit");
+        let (ids, ..) = savepoint_outcome(&store).await;
+        assert!(ids.is_empty(), "nothing autocommitted: {ids:?}");
+        assert_eq!(store.head(), head_before);
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const LOCK_LANE: &str = "lane-a";
+
+    fn held_lock() -> v1::FileLock {
+        v1::FileLock {
+            r#ref: Some(v1::Ref {
+                kind: "file_locks".into(),
+                id: "repo:src/a.rs".into(),
+                revision: 1,
+                environment_id: "env-savepoint".into(),
+            }),
+            repo_id: "repo".into(),
+            canonical_path: "src/a.rs".into(),
+            holder_lane_id: LOCK_LANE.into(),
+            ownership_version: 1,
+            ..Default::default()
+        }
+    }
+
+    fn insert_active_dispatch(tx: &Tx) {
+        tx.sql
+            .execute(
+                "INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id, peer_env_id,
+                   owner_epoch, dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state,
+                   promotion_state, updated_cursor)
+                 VALUES ('d1', 'mission-1', ?1, 'agent', 'peer', 1, 1, 'b', 'd', 0, ?2, ?3, 0)",
+                params![
+                    LOCK_LANE,
+                    crate::mesh::DispatchState::ACTIVE[0].as_str(),
+                    crate::mesh::PromotionState::None.as_str()
+                ],
+            )
+            .expect("insert dispatch");
+    }
+
+    fn device_grant(device_id: &str) -> crate::mesh::DeviceGrant {
+        crate::mesh::DeviceGrant {
+            device_id: device_id.into(),
+            principal_id: "owner".into(),
+            ed25519_pub: [1; 32],
+            x25519_pub: [2; 32],
+            scopes: crate::mesh::ScopeSet::default(),
+            revoked: false,
+        }
+    }
+
+    #[test]
+    fn a_poisoned_tx_refuses_file_lock_writes_and_never_meets_the_interlock() {
+        let mut state = DaemonState::default();
+        let outcome = run_detached(&mut state, "env-savepoint", Utc::now(), |tx| {
+            insert_active_dispatch(tx);
+            let fatal = tx.savepoint(|tx| {
+                tx.sql.execute_batch("RELEASE tx_segment")?;
+                Err::<(), _>(DaemonError::Invalid("then fails".into()))
+            });
+            assert!(fatal.is_err(), "ROLLBACK TO a released savepoint fails");
+            tx.put(held_lock());
+            assert_eq!(
+                tx.file_lock_puts().count(),
+                0,
+                "no lock staged after poison"
+            );
+            assert!(tx.rows::<v1::FileLock>().is_empty(), "memory untouched");
+            assert!(tx.remove::<v1::FileLock>("repo:src/a.rs").is_none());
+            assert!(crate::mesh::interlock::check_writes(tx).is_ok());
+            Ok(())
+        });
+        assert!(outcome.is_err(), "the poisoned tx still aborts");
+        assert!(state.tables.file_locks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_writer_aborts_a_poisoned_tx_without_consulting_the_interlock() {
+        const ENV: &str = "env-poison-probe";
+        let consulted = || {
+            INTERLOCK_CONSULTED
+                .lock()
+                .iter()
+                .filter(|env| *env == ENV)
+                .count()
+        };
+        let (dir, store) = savepoint_store_with("savepoint-poison-lock", ENV, Default::default());
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.put(agent("healthy"));
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert_eq!(consulted(), 1, "a healthy tx reaches the interlock");
+
+        let head_before = store.head();
+        let aborted = store
+            .run(|w| {
+                w.internal(|tx| {
+                    insert_active_dispatch(tx);
+                    let fatal = tx.savepoint(|tx| {
+                        tx.put(agent("rollback-all"));
+                        Ok::<_, DaemonError>(())
+                    });
+                    assert!(fatal.is_err());
+                    tx.put(held_lock());
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run");
+        assert!(
+            matches!(aborted, Err(DaemonError::Invalid(_))),
+            "{aborted:?}"
+        );
+        assert_eq!(consulted(), 1, "a poisoned tx never reaches the interlock");
+        assert_eq!(store.head(), head_before);
+        assert!(store.state.read().tables.file_locks.is_empty());
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rolled_back_savepoints_never_apply_their_mesh_effects() {
+        let mesh = crate::mesh::MeshRuntime::default();
+        let (dir, store) = savepoint_store_with("savepoint-mesh", "env-savepoint", mesh.clone());
+        store
+            .run(|w| {
+                w.internal(|tx| {
+                    tx.after_commit(crate::mesh::MeshEffect::Grant(device_grant("outer")));
+                    let failed = tx
+                        .savepoint(|tx| {
+                            tx.after_commit(crate::mesh::MeshEffect::Grant(device_grant("rolled")));
+                            tx.savepoint(|tx| {
+                                tx.after_commit(crate::mesh::MeshEffect::Grant(device_grant(
+                                    "released-child",
+                                )));
+                                Ok::<_, DaemonError>(())
+                            })?
+                            .expect("child released");
+                            Err::<(), _>(DaemonError::Invalid("parent fails".into()))
+                        })
+                        .expect("savepoint usable");
+                    assert!(failed.is_err());
+                    tx.savepoint(|tx| {
+                        tx.after_commit(crate::mesh::MeshEffect::Grant(device_grant("kept")));
+                        Ok::<_, DaemonError>(())
+                    })
+                    .expect("savepoint usable")
+                    .expect("kept");
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit")
+            .expect("decided");
+        assert!(mesh.device_grant("outer").is_some());
+        assert!(mesh.device_grant("kept").is_some());
+        assert!(mesh.device_grant("rolled").is_none());
+        assert!(mesh.device_grant("released-child").is_none());
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_lock_flushed_by_a_savepoint_still_meets_the_interlock() {
+        let (dir, store) = savepoint_store("savepoint-interlock");
+        let head_before = store.head();
+        let decided = store
+            .run(|w| {
+                w.internal(|tx| {
+                    insert_active_dispatch(tx);
+                    tx.savepoint(|tx| {
+                        tx.put(held_lock());
+                        Ok::<_, DaemonError>(())
+                    })
+                    .expect("savepoint usable")
+                    .expect("kept");
+                    Ok(())
+                })
+            })
+            .await
+            .expect("run")
+            .expect("commit");
+        let rejection = decided.expect_err("the active dispatch refuses the acquisition");
+        assert_eq!(
+            rejection.code(),
+            Some(akort_proto::v1::IssueCode::OwnershipUncertain)
+        );
+        assert_eq!(store.head(), head_before);
+        assert!(store.state.read().tables.file_locks.is_empty());
+        let committed: i64 = store
+            .read_sql(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM entities WHERE kind = 'file_locks'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .expect("count");
+        assert_eq!(committed, 0, "the flushed lock rolled back with the tx");
+        store.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wave4_db() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("open memory db");
+        migrate(&mut conn).expect("migrate");
+        conn
+    }
+
+    fn grant(id: &str, grantee: &str, thread: &str) -> ThreadReadGrant {
+        ThreadReadGrant {
+            grant_id: id.into(),
+            grantor_principal: "owner".into(),
+            grantee_kind: "agent".into(),
+            grantee_id: grantee.into(),
+            target_thread_id: thread.into(),
+            target_mission_id: "mission-b".into(),
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn thread_read_grant_is_active_until_revoked_and_then_regrantable() {
+        let conn = wave4_db();
+        let first = grant("g1", "agent-a", "thread-b");
+        insert_thread_read_grant(&conn, &first).expect("grant");
+        assert_eq!(
+            active_thread_read_grant(&conn, "agent", "agent-a", "thread-b").expect("lookup"),
+            Some(first.clone())
+        );
+        assert_eq!(
+            active_thread_read_grant(&conn, "agent", "agent-a", "thread-c").expect("lookup"),
+            None,
+            "a grant covers exactly its target thread"
+        );
+        assert!(
+            insert_thread_read_grant(&conn, &grant("g2", "agent-a", "thread-b")).is_err(),
+            "one active grant per grantee and thread"
+        );
+        assert!(revoke_thread_read_grant(&conn, "g1", "owner", 2).expect("revoke"));
+        assert!(!revoke_thread_read_grant(&conn, "g1", "owner", 3).expect("re-revoke"));
+        assert_eq!(
+            active_thread_read_grant(&conn, "agent", "agent-a", "thread-b").expect("lookup"),
+            None
+        );
+        insert_thread_read_grant(&conn, &grant("g2", "agent-a", "thread-b")).expect("regrant");
+        assert!(
+            conn.execute(
+                "UPDATE thread_read_grants SET revoked_at_ms = NULL, revoked_by = NULL WHERE grant_id = 'g1'",
+                []
+            )
+            .is_err(),
+            "a revoked grant never comes back"
+        );
+    }
+
+    fn witness() -> LaneCompletionWitness {
+        LaneCompletionWitness {
+            plan_id: "plan-1".into(),
+            node_id: "node-1".into(),
+            attempt: 1,
+            test_command: "cargo test -p akort-daemon".into(),
+            test_ids: vec!["storage::tests::red".into()],
+            red_at_sha: "a".repeat(40),
+            red_exit_code: 101,
+            red_output_digest: "d-red".into(),
+            red_excerpt: "assertion failed".into(),
+            green_at_sha: "b".repeat(40),
+            green_exit_code: 0,
+            green_output_digest: "d-green".into(),
+            green_excerpt: "test result: ok".into(),
+            head_sha: "c".repeat(40),
+            diffstat: " 1 file changed, 2 insertions(+)".into(),
+            tests_passed: 1,
+            tests_failed: 0,
+            recorded_at: 7,
+        }
+    }
+
+    #[test]
+    fn lane_completion_witness_round_trips_and_is_written_once() {
+        let conn = wave4_db();
+        let w = witness();
+        record_lane_completion_witness(&conn, &w).expect("record");
+        assert_eq!(
+            read_lane_completion_witness(&conn, "plan-1", "node-1", 1).expect("read"),
+            Some(w.clone())
+        );
+        assert_eq!(
+            read_lane_completion_witness(&conn, "plan-1", "node-1", 2).expect("read"),
+            None
+        );
+        assert!(
+            record_lane_completion_witness(&conn, &w).is_err(),
+            "one witness per attempt"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE lane_completion_witnesses SET green_exit_code = 0",
+                []
+            )
+            .is_err(),
+            "a witness is immutable"
+        );
+        let refused = |w: LaneCompletionWitness| record_lane_completion_witness(&conn, &w).is_err();
+        assert!(
+            refused(LaneCompletionWitness {
+                attempt: 2,
+                red_excerpt: "x".repeat(4097),
+                ..witness()
+            }),
+            "red excerpt is bounded to 4096 bytes"
+        );
+        assert!(
+            refused(LaneCompletionWitness {
+                attempt: 2,
+                green_excerpt: "é".repeat(2049),
+                ..witness()
+            }),
+            "the excerpt bound counts bytes, not characters"
+        );
+        assert!(
+            refused(LaneCompletionWitness {
+                attempt: 2,
+                red_exit_code: 0,
+                ..witness()
+            }),
+            "a red run that passed is not red"
+        );
+        assert!(
+            refused(LaneCompletionWitness {
+                attempt: 2,
+                green_exit_code: 1,
+                ..witness()
+            }),
+            "a green run that failed is not green"
+        );
+        let edge = LaneCompletionWitness {
+            attempt: 2,
+            red_excerpt: "x".repeat(4096),
+            ..witness()
+        };
+        record_lane_completion_witness(&conn, &edge).expect("4096 bytes fits");
+    }
+
+    #[test]
+    fn update_resume_list_resumes_each_agent_once_after_activation() {
+        let conn = wave4_db();
+        let agents = vec!["agent-2".to_owned(), "agent-1".to_owned()];
+        put_update_resume_list(&conn, "upd-1", &agents, 10).expect("put");
+        assert!(put_update_resume_list(&conn, "upd-1", &agents, 11).is_err());
+        assert!(
+            !mark_update_agent_resumed(&conn, "upd-1", "agent-1", 12).expect("early resume"),
+            "nothing resumes before the activation commits"
+        );
+        assert!(commit_update_activation(&conn, "upd-1", 13).expect("commit"));
+        assert!(!commit_update_activation(&conn, "upd-1", 14).expect("replay"));
+        assert!(mark_update_agent_resumed(&conn, "upd-1", "agent-1", 15).expect("resume"));
+        assert!(!mark_update_agent_resumed(&conn, "upd-1", "agent-1", 16).expect("replay"));
+        assert_eq!(
+            get_update_resume_list(&conn, "upd-1").expect("get"),
+            Some(UpdateResumeList {
+                update_id: "upd-1".into(),
+                activation_committed_at_ms: Some(13),
+                agents: vec![("agent-1".into(), Some(15)), ("agent-2".into(), None)],
+            })
+        );
+        assert_eq!(get_update_resume_list(&conn, "upd-x").expect("get"), None);
+    }
+
+    #[test]
+    fn a_failed_resume_list_put_leaves_nothing_behind() {
+        let conn = wave4_db();
+        let agents = vec!["agent-1".to_owned(), "agent-1".to_owned()];
+        assert!(put_update_resume_list(&conn, "upd-1", &agents, 10).is_err());
+        assert_eq!(get_update_resume_list(&conn, "upd-1").expect("get"), None);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM update_resume_list", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(rows, 0, "no partial list survives");
+        put_update_resume_list(&conn, "upd-1", &["agent-1".to_owned()], 11).expect("retry");
+    }
+
+    fn approved_binding(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state,
+               requested_at_ms)
+             VALUES (?1, 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
+                     'pending', 1)",
+            params![id],
+        )
+        .expect("pending binding");
+        conn.execute(
+            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2,
+               decided_by = 'owner' WHERE approval_id = ?1",
+            params![id],
+        )
+        .expect("approve");
+    }
+
+    const SPAWN: ResolvedSpawn<'static> = ResolvedSpawn {
+        role: "implementer",
+        route_spec: "implementer/primary",
+        selected_model: "m",
+        reasoning_effort: "high",
+        account_id: "acct",
+        account_generation: 1,
+        policy_revision: 1,
+    };
+
+    fn approval_fixture() -> Connection {
+        let conn = wave4_db();
+        conn.execute_batch(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+             VALUES ('acct', 'claude', 'org-1', 'cliproxy', 0, 'cliproxy', 'https://proxy.test',
+                     'keychain:p', 1, 1);
+             INSERT INTO model_approval_policies (role, model, require_owner_approval,
+               min_remaining_quota_pct, policy_revision, updated_at_ms)
+             VALUES ('implementer', 'm', 1, 20, 1, 1);",
+        )
+        .expect("account and policy");
+        conn
+    }
+
+    #[test]
+    fn an_approval_is_consumed_once_while_its_bindings_are_current() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        assert!(consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("consume"));
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 4).expect("replay"));
+        assert!(!consume_model_approval(&conn, "ap-none", &SPAWN, 4).expect("unknown"));
+    }
+
+    #[test]
+    fn an_approval_is_consumed_only_for_its_exact_tuple() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        let mismatches = [
+            ResolvedSpawn {
+                role: "lead",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                route_spec: "implementer/fallback-1",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                selected_model: "m2",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                reasoning_effort: "xhigh",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                account_id: "acct-2",
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                account_generation: 2,
+                ..SPAWN
+            },
+            ResolvedSpawn {
+                policy_revision: 2,
+                ..SPAWN
+            },
+        ];
+        for spawn in &mismatches {
+            assert!(
+                !consume_model_approval(&conn, "ap1", spawn, 3).expect("consume"),
+                "{spawn:?} must not consume an approval for {SPAWN:?}"
+            );
+        }
+        assert!(consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("exact tuple"));
+    }
+
+    #[test]
+    fn an_account_endpoint_change_stales_its_approvals() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        assert!(
+            conn.execute(
+                "UPDATE account_sources SET base_url = 'https://other.test' WHERE account_id = 'acct'",
+                []
+            )
+            .is_err(),
+            "an endpoint change without a generation bump is refused"
+        );
+        conn.execute(
+            "UPDATE account_sources SET base_url = 'https://other.test', generation = 2
+             WHERE account_id = 'acct'",
+            [],
+        )
+        .expect("bumped change");
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("stale generation"));
+        let current = ResolvedSpawn {
+            account_generation: 2,
+            ..SPAWN
+        };
+        assert!(
+            !consume_model_approval(&conn, "ap1", &current, 3).expect("row still binds 1"),
+            "a caller on the new generation cannot consume an approval for the old one"
+        );
+    }
+
+    #[test]
+    fn a_policy_change_stales_its_approvals() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        assert!(
+            conn.execute(
+                "UPDATE model_approval_policies SET min_remaining_quota_pct = 5",
+                []
+            )
+            .is_err(),
+            "a policy change without a revision bump is refused"
+        );
+        conn.execute(
+            "UPDATE model_approval_policies SET min_remaining_quota_pct = 5, policy_revision = 2",
+            [],
+        )
+        .expect("bumped change");
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("stale revision"));
+    }
+
+    #[test]
+    fn a_disabled_account_stales_its_approvals() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        conn.execute("UPDATE account_sources SET enabled = 0", [])
+            .expect("disable");
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("disabled account"));
+    }
+
+    #[test]
+    fn recreating_a_policy_or_account_cannot_revive_an_old_epoch() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        assert!(
+            conn.execute("DELETE FROM model_approval_policies", [])
+                .is_err(),
+            "a policy cannot be deleted and recreated at revision 1"
+        );
+        assert!(
+            conn.execute("DELETE FROM account_sources", []).is_err(),
+            "an account cannot be deleted and recreated at generation 1"
+        );
+        conn.execute(
+            "UPDATE model_approval_policies SET require_owner_approval = 0, policy_revision = 2",
+            [],
+        )
+        .expect("relax by bump");
+        assert!(
+            conn.execute(
+                "UPDATE model_approval_policies SET require_owner_approval = 1, policy_revision = 1",
+                []
+            )
+            .is_err(),
+            "a revision never returns to a value an old approval holds"
+        );
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("stale"));
+    }
+
+    #[test]
+    fn account_homes_must_be_absolute_for_this_platform() {
+        assert!(validate_account_home("").is_err());
+        assert!(validate_account_home("accounts/claude/a1").is_err());
+        assert!(validate_account_home("/s/accounts/claude/a\0x").is_err());
+        #[cfg(unix)]
+        {
+            assert!(validate_account_home("/s/accounts/claude/a1").is_ok());
+            assert!(validate_account_home(r"C:\accounts\a1").is_err());
+        }
+        #[cfg(windows)]
+        {
+            assert!(validate_account_home(r"C:\Users\me\akort\accounts\a1").is_ok());
+            assert!(validate_account_home(r"\\server\share\akort\a1").is_ok());
+            assert!(validate_account_home(r"\accounts\a1").is_err());
+        }
+    }
+
+    #[test]
+    fn sql_accepts_windows_account_homes() {
+        let conn = wave4_db();
+        for (id, home) in [
+            ("w1", r"C:\Users\me\akort\a1"),
+            ("w2", r"\\server\share\a2"),
+        ] {
+            conn.execute(
+                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                   priority, refresh_owner, home_path, created_at_ms, updated_at_ms)
+                 VALUES (?1, 'codex', ?1, 'local', 0, 'local_harness', ?2, 1, 1)",
+                params![id, home],
+            )
+            .expect("platform-neutral home bounds");
+        }
+        assert!(
+            conn.execute(
+                "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+                   priority, refresh_owner, home_path, created_at_ms, updated_at_ms)
+                 VALUES ('w3', 'codex', 'w3', 'local', 0, 'local_harness', ?1, 1, 1)",
+                params!["/a\0b"],
+            )
+            .is_err(),
+            "a NUL byte in the home path is refused"
+        );
+    }
+
+    /// A file database opened with the daemon's own pragmas, where `recursive_triggers` stays off.
+    fn daemon_configured_db(name: &str) -> (PathBuf, Connection) {
+        let dir = std::env::temp_dir().join(format!("akort-{name}-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut conn = Connection::open(dir.join(DATABASE_FILE)).expect("open");
+        configure(&conn).expect("configure");
+        migrate(&mut conn).expect("migrate");
+        let recursive: i64 = conn
+            .query_row("PRAGMA recursive_triggers", [], |row| row.get(0))
+            .expect("pragma");
+        assert_eq!(
+            recursive, 0,
+            "the hazard under test needs recursive_triggers off"
+        );
+        (dir, conn)
+    }
+
+    fn refused_with(conn: &Connection, sql: &str, message: &str) {
+        match conn.execute_batch(sql) {
+            Err(rusqlite::Error::SqliteFailure(_, Some(got))) if got.contains(message) => {}
+            other => panic!("{sql}\nexpected {message:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replace_cannot_restart_an_epoch_or_revive_a_used_approval() {
+        let (dir, conn) = daemon_configured_db("replace-epochs");
+        conn.execute_batch(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+             VALUES ('acct', 'claude', 'org-1', 'cliproxy', 0, 'cliproxy', 'https://proxy.test',
+                     'keychain:p', 1, 1);
+             INSERT INTO model_approval_policies (role, model, require_owner_approval,
+               min_remaining_quota_pct, policy_revision, updated_at_ms)
+             VALUES ('implementer', 'm', 1, 20, 1, 1);",
+        )
+        .expect("account and policy");
+        approved_binding(&conn, "ap1");
+        conn.execute_batch(
+            "UPDATE account_sources SET secret_ref = 'keychain:p2', generation = 2;
+             UPDATE model_approval_policies SET min_remaining_quota_pct = 5, policy_revision = 2;",
+        )
+        .expect("bump both epochs");
+        refused_with(
+            &conn,
+            "INSERT OR REPLACE INTO account_sources (account_id, provider, provider_account_id,
+               source_kind, priority, refresh_owner, base_url, secret_ref, generation,
+               created_at_ms, updated_at_ms)
+             VALUES ('acct', 'claude', 'org-1', 'cliproxy', 0, 'cliproxy', 'https://proxy.test',
+                     'keychain:p', 1, 1, 1)",
+            "account_sources rows are never replaced",
+        );
+        refused_with(
+            &conn,
+            "INSERT OR REPLACE INTO account_sources (account_id, provider, provider_account_id,
+               source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+             VALUES ('acct-alias', 'claude', 'org-1', 'cliproxy', 0, 'cliproxy', 'https://proxy.test',
+                     'keychain:p', 1, 1)",
+            "account_sources rows are never replaced",
+        );
+        refused_with(
+            &conn,
+            "REPLACE INTO model_approval_policies (role, model, require_owner_approval,
+               min_remaining_quota_pct, policy_revision, updated_at_ms)
+             VALUES ('implementer', 'm', 1, 20, 1, 1)",
+            "model_approval_policies rows are never replaced",
+        );
+        assert!(!consume_model_approval(&conn, "ap1", &SPAWN, 3).expect("stale"));
+        let stale = SPAWN;
+        assert!(
+            !consume_model_approval(&conn, "ap1", &stale, 4).expect("still stale"),
+            "the epochs stayed at 2, so the approval for 1 never comes back"
+        );
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_or_replace_cannot_enable_a_second_refresh_owner() {
+        let (dir, conn) = daemon_configured_db("replace-owner");
+        conn.execute_batch(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+             VALUES ('a1', 'claude', 'org-1', 'cliproxy', 0, 1, 'cliproxy', 'https://p.test', 'keychain:p', 1, 1),
+                    ('a2', 'claude', 'org-1', 'custom', 1, 0, 'none', 'https://g.test', 'vault:g', 1, 1);",
+        )
+        .expect("two sources");
+        refused_with(
+            &conn,
+            "UPDATE OR REPLACE account_sources SET enabled = 1 WHERE account_id = 'a2'",
+            "account_sources rows are never replaced",
+        );
+        let accounts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM account_sources", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(accounts, 2, "no account was deleted by the conflict");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_cannot_reset_any_wave4_terminal_row() {
+        let (dir, conn) = daemon_configured_db("replace-terminal");
+        conn.execute_batch(&format!(
+            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id,
+               target_thread_id, target_mission_id, created_at_ms) VALUES ('g1', 'o', 'agent', 'a', 't', 'm', 1);
+             UPDATE thread_read_grants SET revoked_at_ms = 2, revoked_by = 'o';
+             INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms)
+               VALUES ('ap1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1);
+             UPDATE model_approval_bindings SET state = 'denied', decided_at_ms = 2, decided_by = 'o';
+             INSERT INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1);
+             INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'a', 1);
+             UPDATE update_activations SET activation_committed = 1, activation_committed_at_ms = 2;
+             UPDATE update_resume_list SET resumed_at_ms = 3;
+             INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms)
+               VALUES ('r1', 'a', 'claude', 'x', 'pending', 1);
+             UPDATE rotation_attempts SET outcome = 'failed', finished_at_ms = 2;
+             INSERT INTO import_sessions (import_id, actor, source_kind, source_path, state,
+               created_at_ms, updated_at_ms) VALUES ('i1', 'o', 'repo', '/r', 'previewed', 1, 1);
+             UPDATE import_sessions SET state = 'cancelled';
+             INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref,
+               content_digest, gate_state, created_at_ms)
+               VALUES ('p', 'n', 1, 'external_fig', 'figma://f', 'd', 'pending', 1);
+             UPDATE design_approvals SET gate_state = 'revise', approver = 'o', decided_at_ms = 2;
+             INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id,
+               frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms)
+               VALUES ('b1', 'a', 'm', 'p', '1', '0', 'd', 'https://a.test', 'akort_tab_group', 'pending', 1);
+             UPDATE browser_tab_policies SET revoked_at_ms = 2;
+             INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids,
+               red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code,
+               green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at)
+               VALUES ('p', 'n', 1, 'c', '[]', '{sha}', 1, 'd', '', '{sha}', 0, 'd', '', '{sha}', '', 1, 0, 1);",
+            sha = "a".repeat(40)
+        ))
+        .expect("terminal rows");
+        let sha = "a".repeat(40);
+        let replays = [
+            ("thread_read_grants", "INSERT OR REPLACE INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms) VALUES ('g1', 'o', 'agent', 'a', 't', 'm', 1)".to_owned()),
+            ("model_approval_bindings", "REPLACE INTO model_approval_bindings (approval_id, role, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap1', 'r', 's', 'm', 'high', 'acct', 1, 1, 'pending', 1)".to_owned()),
+            ("update_activations", "REPLACE INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1)".to_owned()),
+            ("update_resume_list", "REPLACE INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'a', 1)".to_owned()),
+            ("rotation_attempts", "REPLACE INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms) VALUES ('r1', 'a', 'claude', 'x', 'pending', 1)".to_owned()),
+            ("import_sessions", "REPLACE INTO import_sessions (import_id, actor, source_kind, source_path, state, created_at_ms, updated_at_ms) VALUES ('i1', 'o', 'repo', '/r', 'previewed', 1, 1)".to_owned()),
+            ("design_approvals", "REPLACE INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms) VALUES ('p', 'n', 1, 'external_fig', 'figma://g', 'd2', 'pending', 1)".to_owned()),
+            ("browser_tab_policies", "REPLACE INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b1', 'a', 'm', 'p', '1', '0', 'd', 'https://a.test', 'akort_tab_group', 'pending', 1)".to_owned()),
+            ("lane_completion_witnesses", format!("REPLACE INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 1, 'c2', '[]', '{sha}', 1, 'd', '', '{sha}', 0, 'd', '', '{sha}', '', 9, 0, 1)")),
+        ];
+        for (table, sql) in &replays {
+            refused_with(&conn, sql, &format!("{table} rows are never replaced"));
+        }
+        refused_with(
+            &conn,
+            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id,
+               target_thread_id, target_mission_id, created_at_ms) VALUES ('g2', 'o', 'agent', 'a', 't', 'm', 1);
+             INSERT OR REPLACE INTO thread_read_grants (grant_id, grantor_principal, grantee_kind,
+               grantee_id, target_thread_id, target_mission_id, created_at_ms)
+               VALUES ('g3', 'o', 'agent', 'a', 't', 'm', 2)",
+            "thread_read_grants rows are never replaced",
+        );
+        drop(conn);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

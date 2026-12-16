@@ -2462,6 +2462,7 @@ mod tests {
             ordinal,
             occurred_at: None,
             body: Some(body),
+            attachments: Vec::new(),
         }
     }
 

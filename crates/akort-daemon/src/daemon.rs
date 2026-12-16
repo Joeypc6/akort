@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use crate::authz::{self, ActorKind, CommandAction, ReadScope};
 use crate::clock::{Clock, SystemClock};
 use crate::error::{DaemonError, unsupported};
+use crate::mesh;
 use crate::paging::ReadCut;
 use crate::state::DaemonState;
 use crate::storage::{self, CommandEnvelope, Decision, OpenOptions, Store, Tx};
@@ -43,6 +44,58 @@ pub struct DaemonConfig {
     pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     pub verify: plan_engine::verify::VerifyConfig,
     pub maintenance_interval: std::time::Duration,
+    /// The OS process this daemon runs in; tests name another to model a daemon in a separate process.
+    pub process: Option<DaemonInstance>,
+    pub mesh_clock: Arc<dyn mesh::BootClock>,
+    pub credentials: mesh::credentials::CredentialConfig,
+    /// Pattern A work dirs (quarantine, WIP, mirrors); must sit outside `state_dir`.
+    pub mesh_work_root: Option<PathBuf>,
+}
+
+/// One daemon process, verifiable later: its pid and procfs start identity (boot id + start ticks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonInstance {
+    pub pid: u32,
+    pub start_identity: String,
+}
+
+impl DaemonInstance {
+    pub fn of(pid: u32) -> Option<Self> {
+        Some(Self {
+            pid,
+            start_identity: process::ProcfsHost::start_identity(pid)?,
+        })
+    }
+
+    pub fn current() -> Option<Self> {
+        static CURRENT: std::sync::OnceLock<Option<DaemonInstance>> = std::sync::OnceLock::new();
+        CURRENT.get_or_init(|| Self::of(std::process::id())).clone()
+    }
+
+    pub fn parse(encoded: &str) -> Option<Self> {
+        let (pid, start_identity) = encoded.split_once('@')?;
+        Some(Self {
+            pid: pid.parse().ok()?,
+            start_identity: start_identity.to_owned(),
+        })
+    }
+
+    pub fn encode(&self) -> String {
+        format!("{}@{}", self.pid, self.start_identity)
+    }
+
+    /// Only an exited pid, a reused pid or another boot proves the process gone; anything unreadable is alive.
+    pub fn verifiably_gone(&self, host: &dyn process::ProcessHost) -> bool {
+        matches!(
+            host.inspect(self.pid, &self.start_identity),
+            process::Liveness::Exited | process::Liveness::Reused
+        )
+    }
+}
+
+/// Whether `encoded` names a daemon process verifiably gone; an unparseable (pre-upgrade) instance never is.
+pub fn instance_gone(encoded: &str, host: &dyn process::ProcessHost) -> bool {
+    DaemonInstance::parse(encoded).is_some_and(|instance| instance.verifiably_gone(host))
 }
 
 impl DaemonConfig {
@@ -64,7 +117,16 @@ impl DaemonConfig {
             agent_runner: None,
             verify: plan_engine::verify::VerifyConfig::default(),
             maintenance_interval: maintenance::DEFAULT_MAINTENANCE_INTERVAL,
+            process: None,
+            mesh_clock: Arc::new(mesh::clock::SystemBootClock),
+            credentials: Default::default(),
+            mesh_work_root: None,
         }
+    }
+
+    pub fn with_process(mut self, process: DaemonInstance) -> Self {
+        self.process = Some(process);
+        self
     }
 
     pub fn with_agent_runner(mut self, runner: Arc<dyn mission::AgentRunner>) -> Self {
@@ -112,6 +174,21 @@ impl DaemonConfig {
 
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    pub fn with_mesh_clock(mut self, clock: Arc<dyn mesh::BootClock>) -> Self {
+        self.mesh_clock = clock;
+        self
+    }
+
+    pub fn with_credentials(mut self, credentials: mesh::credentials::CredentialConfig) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    pub fn with_mesh_work_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.mesh_work_root = Some(root.into());
         self
     }
 
@@ -258,6 +335,43 @@ impl LedgerRedact for v1::ConfigValue {
     }
 }
 
+/// The one scrubber for secret-bearing wire strings; every `redact` impl for them routes here.
+/// It drops the whole value: partial URL parsing kept leaking credentials through parser quirks.
+pub(crate) mod ledger_scrub {
+    pub const REDACTED: &str = "<redacted>";
+
+    pub fn field(value: &mut String) {
+        REDACTED.clone_into(value);
+    }
+}
+
+impl LedgerRedact for Option<v1::AccountSource> {
+    fn redact(&mut self) {
+        if let Some(source) = self.as_mut() {
+            source.secret_ref.iter_mut().for_each(ledger_scrub::field);
+            source.base_url.iter_mut().for_each(ledger_scrub::field);
+        }
+    }
+}
+
+impl LedgerRedact for Option<v1::LaneAttestation> {
+    fn redact(&mut self) {
+        if let Some(evidence) = self.as_mut().and_then(|a| a.red_before_green.as_mut()) {
+            ledger_scrub::field(&mut evidence.test_command);
+            ledger_scrub::field(&mut evidence.red_excerpt);
+            ledger_scrub::field(&mut evidence.green_excerpt);
+        }
+    }
+}
+
+impl LedgerRedact for Option<v1::attach_design_request::Source> {
+    fn redact(&mut self) {
+        if let Some(v1::attach_design_request::Source::ExternalRef(external)) = self {
+            ledger_scrub::field(external);
+        }
+    }
+}
+
 impl LedgerRedact for Option<v1::McpServerConfig> {
     fn redact(&mut self) {
         use v1::mcp_server_config::Transport;
@@ -299,6 +413,69 @@ fn meta_identity(meta: Option<&v1::CommandMeta>, env: &str) -> Result<CommandIde
 
 /// Retryable refusal for any agent work, built-in or external, while its session is not admitting.
 pub(crate) const AGENT_NOT_ADMITTING: &str = "agent session is not admitting work; retry";
+
+/// Wire validators run in `Command::validate`, which refuses before any receipt row is written.
+mod admit {
+    use akort_proto::ConversionError;
+    use tonic::Status;
+
+    use crate::v1;
+
+    fn admitted(result: Result<(), ConversionError>) -> Result<(), Status> {
+        result.map_err(|error| Status::invalid_argument(error.to_string()))
+    }
+
+    fn present<'a, T>(value: &'a Option<T>, field: &'static str) -> Result<&'a T, ConversionError> {
+        value.as_ref().ok_or(ConversionError::Missing { field })
+    }
+
+    pub fn add_account_source(request: &v1::AddAccountSourceRequest) -> Result<(), Status> {
+        admitted(present(&request.source, "source").and_then(akort_proto::validate_account_source))
+    }
+
+    pub fn update_account_source(request: &v1::UpdateAccountSourceRequest) -> Result<(), Status> {
+        admitted(present(&request.source, "source").and_then(akort_proto::validate_account_source))
+    }
+
+    pub fn set_model_approval_policy(
+        request: &v1::SetModelApprovalPolicyRequest,
+    ) -> Result<(), Status> {
+        admitted(
+            present(&request.policy, "policy")
+                .and_then(akort_proto::validate_model_approval_policy),
+        )
+    }
+
+    pub fn approve_model(request: &v1::ApproveModelRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_approve_model(request))
+    }
+
+    pub fn attach_design(request: &v1::AttachDesignRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_attach_design(request))
+    }
+
+    pub fn waive_design_gate(request: &v1::WaiveDesignGateRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_waive_design_gate(request))
+    }
+
+    pub fn approve_design(request: &v1::ApproveDesignRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_approve_design(request))
+    }
+
+    pub fn revise_design(request: &v1::ReviseDesignRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_revise_design(request))
+    }
+
+    pub fn create_thread_read_grant(
+        request: &v1::CreateThreadReadGrantRequest,
+    ) -> Result<(), Status> {
+        admitted(akort_proto::validate_create_thread_read_grant(request))
+    }
+
+    pub fn bind_tab(request: &v1::BindTabRequest) -> Result<(), Status> {
+        admitted(akort_proto::validate_bind_tab(request))
+    }
+}
 
 fn not_served<R>(_tx: &mut Tx, _request: &R) -> Decision {
     Err(unsupported())
@@ -377,6 +554,8 @@ commands! {
     };
     EscalateRequest => mission::control::escalate, auth |_r, _id| CommandAction::Escalate;
     SetPermissionsRequest => mission::control::set_permissions, auth |_r, _id| CommandAction::SetPermissions;
+    CreateThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("CreateThreadReadGrantRequest"), validate admit::create_thread_read_grant;
+    RevokeThreadReadGrantRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RevokeThreadReadGrantRequest");
 
     SpawnRequest => scheduler::spawn, auth |r, _id| CommandAction::Spawn {
         parent_id: r.parent_id.clone(),
@@ -428,7 +607,7 @@ commands! {
         selection_ref: r.selection_ref.clone(),
     };
     GrantFilesRequest => plan_engine::grant_files, auth |_r, _id| CommandAction::GrantFiles;
-    ReleaseFilesRequest => plan_engine::release_files, auth |r, _id| CommandAction::ReleaseFiles {
+    ReleaseFilesRequest => mesh::interlock::guarded_release_files, auth |r, _id| CommandAction::ReleaseFiles {
         grant_id: r.grant_ref.as_ref().map(|g| g.id.clone()),
     };
     PublishContractRequest => plan_engine::contracts::publish_contract, auth |r, _id| CommandAction::PublishContract {
@@ -449,7 +628,7 @@ commands! {
     UpdateFindingRequest => plan_engine::update_finding, auth |r, _id| CommandAction::UpdateFinding {
         evidence_ref: r.evidence_ref.clone(),
     };
-    MarkDoneRequest => plan_engine::mark_done, auth |_r, _id| CommandAction::LaneComplete;
+    MarkDoneRequest => plan_engine::mark_done, auth |_r, _id| CommandAction::LaneComplete, redact attestation;
     LandLaneRequest => plan_engine::land_lane, auth |_r, _id| CommandAction::LaneComplete;
     RetryLandingRequest => plan_engine::retry_landing, auth |r, _id| CommandAction::RetryLanding {
         stage_receipt: r.stage_receipt.clone(),
@@ -458,6 +637,11 @@ commands! {
         selection: r.selection.clone(),
         selection_ref: r.selection_ref.clone(),
     };
+    AdoptAgentRequest => not_served;
+    AttachDesignRequest => not_served, redact source, validate admit::attach_design;
+    ApproveDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveDesignRequest"), validate admit::approve_design;
+    ReviseDesignRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReviseDesignRequest"), validate admit::revise_design;
+    WaiveDesignGateRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("WaiveDesignGateRequest"), validate admit::waive_design_gate;
     UpdateScopeRequest => plan_engine::scope::update_scope, auth |r, _id| CommandAction::UpdateScope {
         criteria: r.patch.as_ref().map(|p| p.criteria.clone()).unwrap_or_default(),
     };
@@ -496,13 +680,23 @@ commands! {
     UpdateRoleRequest => harness::update_role, auth |_r, _id| CommandAction::OwnerOnly("UpdateRoleRequest");
     SetMcpServerRequest => harness::set_mcp_server, redact config, validate harness::admit_set_mcp_server;
     SetAgentRouteRequest => scheduler::set_agent_route;
+    SetModelApprovalPolicyRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("SetModelApprovalPolicyRequest"), validate admit::set_model_approval_policy;
+    ApproveModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ApproveModelRequest"), validate admit::approve_model;
+    DenyModelRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("DenyModelRequest");
+    AddAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("AddAccountSourceRequest"), redact source, validate admit::add_account_source;
+    UpdateAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("UpdateAccountSourceRequest"), redact source, validate admit::update_account_source;
+    RemoveAccountSourceRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("RemoveAccountSourceRequest");
+    ReorderAccountSourcesRequest => not_served, auth |_r, _id| CommandAction::OwnerOnly("ReorderAccountSourcesRequest");
+    BindTabRequest => not_served, validate admit::bind_tab;
+    UnbindTabRequest => not_served;
 
     BeginPairingRequest => remote::begin_pairing, auth |_r, _id| CommandAction::OwnerOnly("BeginPairingRequest"), canonical identity;
     PairDeviceRequest => remote::pair_device, auth |_r, _id| CommandAction::OwnerOnly("PairDeviceRequest"), canonical identity;
     RevokeDeviceRequest => remote::revoke_device, auth |_r, _id| CommandAction::OwnerOnly("RevokeDeviceRequest");
     LinkEnvironmentRequest => remote::link_environment;
     UnlinkEnvironmentRequest => remote::unlink_environment;
-    DispatchBranchRequest => not_served;
+    DispatchBranchRequest => mesh::service::dispatch_branch;
+    RunRemoteCommandRequest => mesh::remote_command::reserve_exec;
     HandoffMissionRequest => remote::handoff_mission;
     PrepareTransferRequest => remote::prepare_transfer;
     DeliverPeerMessageRequest => remote::deliver_peer_message;
@@ -545,13 +739,17 @@ pub struct AkortDaemon {
     pub(crate) store: Store,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) outbox_notify: Arc<Notify>,
-    /// Signalled each time the outbox worker parks with no retry pending, waiting only on `outbox_notify`.
+    /// Signalled each time the outbox worker blocks (parked or in backoff) with no `outbox_notify` wake pending.
     pub(crate) outbox_parked: Arc<Notify>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     pub(crate) active_outbox_workers: Arc<AtomicUsize>,
     pub(crate) agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     state_dir: PathBuf,
     state_lock: parking_lot::Mutex<Option<std::fs::File>>,
+    /// This daemon's process, stamped on every attempt it reserves.
+    instance: String,
+    /// Earlier daemon processes of this store not yet proven gone when this one took the lock.
+    predecessors: Vec<DaemonInstance>,
     trusted_local_device: Option<String>,
     owner_session_token: Zeroizing<String>,
     allow_uncontained_local_workers: bool,
@@ -560,6 +758,23 @@ pub struct AkortDaemon {
     idle_hibernate_secs: u64,
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
+    mesh: mesh::MeshRuntime,
+    mesh_work_root: Option<PathBuf>,
+}
+
+/// Contained git refuses sandbox paths that overlap the state dir, so the work root never may.
+fn check_mesh_work_root(state_dir: &Path, root: &Path) -> Result<PathBuf, DaemonError> {
+    std::fs::create_dir_all(root)?;
+    let root = std::fs::canonicalize(root)?;
+    let state = std::fs::canonicalize(state_dir)?;
+    if root.starts_with(&state) || state.starts_with(&root) {
+        return Err(DaemonError::Containment(format!(
+            "mesh work root {} overlaps the state dir {}",
+            root.display(),
+            state.display()
+        )));
+    }
+    Ok(root)
 }
 
 pub fn credential_digest(device_id: &str, credential: &str) -> String {
@@ -623,6 +838,38 @@ fn acquire_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
     Ok(file)
 }
 
+/// Swaps the lock file's record of live daemon processes for `current` plus every predecessor not yet proven gone;
+/// the lock is released before its process exits, so the next holder must verify each one.
+fn record_store_owner(
+    mut file: &std::fs::File,
+    current: Option<&DaemonInstance>,
+) -> Result<Vec<DaemonInstance>, DaemonError> {
+    use std::io::{Read, Seek, Write};
+    let mut recorded = String::new();
+    file.read_to_string(&mut recorded)?;
+    let mut predecessors: Vec<DaemonInstance> = recorded
+        .lines()
+        .filter_map(DaemonInstance::parse)
+        .filter(|instance| !instance.verifiably_gone(&process::ProcfsHost))
+        .collect();
+    predecessors.dedup();
+    let mut owners = predecessors.clone();
+    owners.extend(
+        current
+            .filter(|current| !predecessors.contains(current))
+            .cloned(),
+    );
+    let record: String = owners
+        .iter()
+        .map(|owner| format!("{}\n", owner.encode()))
+        .collect();
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(record.as_bytes())?;
+    file.sync_data()?;
+    Ok(predecessors)
+}
+
 fn write_session_token_file(state_dir: &Path, token: &str) -> Result<(), DaemonError> {
     use std::io::Write;
     let target = state_dir.join(SESSION_TOKEN_FILE);
@@ -670,6 +917,8 @@ impl AkortDaemon {
         let allow_uncontained = config.allow_uncontained_local_workers;
         let outbox_notify = Arc::new(Notify::new());
         let (shutdown_tx, _) = watch::channel(false);
+        let mesh = mesh::MeshRuntime::new(config.mesh_clock.clone());
+        let mesh_boot = mesh.clone();
         let state_lock = if !state_dir.as_os_str().is_empty() {
             std::fs::create_dir_all(&state_dir)?;
             #[cfg(unix)]
@@ -681,12 +930,29 @@ impl AkortDaemon {
         } else {
             None
         };
+        let process = config.process.clone().or_else(DaemonInstance::current);
+        let predecessors = match &state_lock {
+            Some(file) => record_store_owner(file, process.as_ref())?,
+            None => Vec::new(),
+        };
+        let instance = process
+            .as_ref()
+            .map_or_else(|| uuid::Uuid::now_v7().to_string(), DaemonInstance::encode);
+        let mesh_work_root = config
+            .mesh_work_root
+            .as_deref()
+            .map(|root| check_mesh_work_root(&state_dir, root))
+            .transpose()?;
+        let (boot_state_dir, boot_work_root) = (state_dir.clone(), mesh_work_root.clone());
+        mesh::host_keys::load_or_create_and_install(&state_dir, &mesh)?;
+        mesh::credentials::install_at_boot(&state_dir, &mesh, &config.credentials)?;
         let store = Store::open(
             OpenOptions {
                 state_dir: &state_dir,
                 environment_id: config.environment_id.as_deref(),
                 clock: config.clock.clone(),
                 outbox_notify: outbox_notify.clone(),
+                mesh: mesh.clone(),
             },
             move |writer| {
                 writer
@@ -695,6 +961,11 @@ impl AkortDaemon {
                         storage::scrub_legacy_pairing_credentials(tx)?;
                         plan_engine::backfill_outbox_targets(tx)?;
                         remote::backfill_reservations(tx)?;
+                        let report = mesh::boot_reconcile(tx, &mesh_boot)?;
+                        mesh::host_keys::converge_rotation(tx, &mesh_boot)?;
+                        mesh::credentials::settle_interrupted_refreshes(tx)?;
+                        mesh::dispatch::record_roots(tx, &boot_state_dir, boot_work_root.as_deref())?;
+                        tracing::info!(device_grants = report.device_grants, reserved_promotions = ?report.reserved_promotions, "mesh boot reconcile");
                         if allow_uncontained {
                             storage::set_meta(
                                 tx.sql,
@@ -738,6 +1009,8 @@ impl AkortDaemon {
             agent_runner: config.agent_runner,
             state_dir,
             state_lock: parking_lot::Mutex::new(state_lock),
+            instance,
+            predecessors,
             trusted_local_device: config.trusted_local_device,
             owner_session_token,
             allow_uncontained_local_workers: allow_uncontained,
@@ -746,7 +1019,23 @@ impl AkortDaemon {
             idle_hibernate_secs: config.idle_hibernate_secs,
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
+            mesh,
+            mesh_work_root,
         }))
+    }
+
+    /// This daemon's OS process (`pid@start identity`): an in-process runtime outlives a store reopen, never the process.
+    pub(crate) fn instance_id(&self) -> &str {
+        &self.instance
+    }
+
+    /// Earlier daemon processes of this store, the current one included on a same-process reopen, not proven gone at open.
+    pub(crate) fn predecessors(&self) -> &[DaemonInstance] {
+        &self.predecessors
+    }
+
+    pub fn mesh(&self) -> &mesh::MeshRuntime {
+        &self.mesh
     }
 
     pub fn owner_session_token(&self) -> &str {
@@ -755,6 +1044,15 @@ impl AkortDaemon {
 
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
+    }
+
+    /// Pattern A work dirs; dispatch refuses with `Containment` when akortd has no `--mesh-work-root`.
+    pub fn mesh_work_root(&self) -> Result<&Path, DaemonError> {
+        self.mesh_work_root.as_deref().ok_or_else(|| {
+            DaemonError::Containment(
+                "mesh lanes need a work root: start akortd with --mesh-work-root".into(),
+            )
+        })
     }
 
     pub fn trusted_local_device(&self) -> Option<&str> {
@@ -1136,6 +1434,17 @@ impl AkortDaemon {
         actor: &Actor,
         request: C,
     ) -> Result<v1::Receipt, Status> {
+        let local = mesh::ConnCtx::from_peer_transport(PeerTransport::InProcess);
+        self.submit_from(actor, &local, request).await
+    }
+
+    /// `ctx` carries the verified connection identity (S1) that peer admission re-checks in the writer.
+    pub async fn submit_from<C: Command>(
+        &self,
+        actor: &Actor,
+        ctx: &mesh::ConnCtx,
+        request: C,
+    ) -> Result<v1::Receipt, Status> {
         if actor.device.is_empty() {
             return Err(Status::unauthenticated(
                 "authenticated device_id is required",
@@ -1153,6 +1462,8 @@ impl AkortDaemon {
             ));
         }
         let action = request.auth_action(&identity);
+        let peer_command = mesh::policy::PeerCommand::extract(actor, ctx, &request);
+        let fresh_peer_command = peer_command.clone();
         let actor_for_guard = actor.clone();
         let target_for_guard = identity.target.clone();
         let envelope = CommandEnvelope {
@@ -1165,6 +1476,11 @@ impl AkortDaemon {
             redacted_request: request.ledger_bytes(),
         };
         let guard: storage::PreReplayGuard = Box::new(move |sql, state| {
+            if mesh::policy::pre_replay(sql, &actor_for_guard, peer_command.as_ref())?
+                == mesh::policy::PreReplay::Settled
+            {
+                return Ok(());
+            }
             authz::verify_actor_active_in_tx(sql, state, &actor_for_guard)?;
             authz::authorize_command_with_sql(
                 Some(sql),
@@ -1188,7 +1504,10 @@ impl AkortDaemon {
                 writer.command_checked(
                     &envelope,
                     Some(guard),
-                    || request.validate(),
+                    |sql, state| {
+                        request.validate()?;
+                        mesh::policy::fresh_peer(sql, state, fresh_peer_command.as_ref())
+                    },
                     |tx| C::decide(tx, &request),
                 )
             })
@@ -1313,6 +1632,9 @@ impl AkortDaemon {
     pub fn shutdown(&self) {
         self.shutdown_tx.send_replace(true);
         self.outbox_notify.notify_waiters();
+        if let Some(credentials) = self.mesh.credentials() {
+            credentials.drain();
+        }
         self.store.shutdown();
         self.state_lock.lock().take();
     }
@@ -1322,6 +1644,47 @@ impl AkortDaemon {
 mod tests {
     use super::*;
     use crate::clock::ManualClock;
+
+    #[test]
+    fn mark_done_ledger_bytes_drop_attestation_free_text() {
+        let request = v1::MarkDoneRequest {
+            attestation: Some(v1::LaneAttestation {
+                red_before_green: Some(v1::RedBeforeGreen {
+                    test_command: "API_KEY=sk-cmd-secret cargo test".into(),
+                    red_excerpt: "token sk-red-secret".into(),
+                    green_excerpt: "token sk-green-secret".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let bytes = request
+            .ledger_bytes()
+            .expect("MarkDone stores redacted bytes");
+        let text = String::from_utf8_lossy(&bytes);
+        for secret in ["sk-cmd-secret", "sk-red-secret", "sk-green-secret"] {
+            assert!(!text.contains(secret), "{secret} reached the receipt");
+        }
+    }
+
+    #[test]
+    fn ledger_scrub_persists_no_part_of_a_secret_bearing_field() {
+        for input in [
+            "https://llm.example.test:8443",
+            "https://u:sk-key@llm.example.test",
+            "https://alice:sk-test-secret",
+            "https://llm.example.test\\sk-key",
+            "https://h%2Fsk-key",
+            "sk-test-secret:metadata",
+            "vault:llm/key",
+            "pasted-key",
+        ] {
+            let mut value = input.to_owned();
+            ledger_scrub::field(&mut value);
+            assert_eq!(value, ledger_scrub::REDACTED, "{input}");
+        }
+    }
     use crate::fixture::{at, ids};
 
     struct TempDir(PathBuf);

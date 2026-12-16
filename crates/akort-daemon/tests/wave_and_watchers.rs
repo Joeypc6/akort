@@ -393,9 +393,9 @@ async fn a_stopped_parent_holds_its_inbox_and_resume_delivers_exactly_once() {
         "held while stopped"
     );
 
-    // Resume continues the turn; its boundary wakes the parent, as it would admit an owner Send.
+    // Owner-recovery r1 #5: Resume settles the continued turn, so the wake is minted at Resume and never twice.
     resume(&daemon, &parent).await;
-    assert!(continuations(&daemon, &parent, "pending").is_empty());
+    assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
     settle_turn(&daemon, &parent).await;
     assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
     // Stop closes the undispatched wake Send; the entry stays and resume mints a successor.
@@ -403,7 +403,6 @@ async fn a_stopped_parent_holds_its_inbox_and_resume_delivers_exactly_once() {
     assert!(continuations(&daemon, &parent, "pending").is_empty());
     assert_eq!(inbox(&daemon, &parent).len(), 1);
     resume(&daemon, &parent).await;
-    settle_turn(&daemon, &parent).await;
     assert_eq!(continuations(&daemon, &parent, "pending").len(), 1);
 
     let rec = Recorder::default();
@@ -443,8 +442,8 @@ async fn two_waves_and_a_nudge_drain_in_one_turn() {
         .expect("nudge");
     assert_eq!(inbox(&daemon, &parent).len(), 3);
 
+    // Owner-recovery r1 #5: Resume settles the continued turn and mints the wake itself.
     resume(&daemon, &parent).await;
-    settle_turn(&daemon, &parent).await;
     let rec = Recorder::default();
     let report = daemon.drain_agent_outbox(&rec).await.expect("drain");
     assert_eq!((report.settled, rec.dispatches()), (1, 1), "one turn");
@@ -1518,7 +1517,12 @@ async fn an_uncertain_wake_keeps_its_entries_until_a_later_turn_starts() {
         "no second wake in flight"
     );
 
+    // Owner-recovery r3 fix 3: an uncertain Send stays held across drains until the Owner closes it.
     daemon.drain_agent_outbox(&runner).await.expect("reconcile");
+    daemon.drain_agent_outbox(&runner).await.expect("held");
+    assert_eq!(continuations(&daemon, &agent, "claimed").len(), 1);
+    assert_eq!(runner.sent().len(), 1, "held, never redispatched");
+    resume(&daemon, &agent).await;
     assert_eq!(continuations(&daemon, &agent, "done").len(), 1);
     assert_eq!(inbox(&daemon, &agent), ["nudge:1", "nudge:2"]);
     push_wake(&daemon, &agent, "nudge:3", "Third body.").await;

@@ -2,10 +2,13 @@ pub mod adapters;
 pub mod agent_sockets;
 pub mod hibernation;
 pub mod memory;
+pub mod outage;
 pub mod pool;
+pub mod restart;
 pub mod runner;
 pub mod session_store;
 pub mod settle;
+pub mod transcript;
 pub mod workspace;
 
 use std::collections::BTreeSet;
@@ -613,7 +616,10 @@ async fn pending_mcp_drain_intents(daemon: &AkortDaemon) -> Vec<(String, McpServ
             )?;
             let rows = stmt
                 .query_map(rusqlite::params![OUTBOX_KIND_MCP_SERVER_DRAIN], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        crate::storage::blob_payload(row, 1)?,
+                    ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
@@ -625,11 +631,12 @@ async fn pending_mcp_drain_intents(daemon: &AkortDaemon) -> Vec<(String, McpServ
     });
     rows.into_iter()
         .filter_map(|(intent_key, payload)| {
-            match serde_json::from_slice::<McpServerDrainEvent>(&payload) {
-                Ok(event) => Some((intent_key, event)),
-                Err(err) => {
+            match payload.map(|bytes| serde_json::from_slice::<McpServerDrainEvent>(&bytes)) {
+                Some(Ok(event)) => Some((intent_key, event)),
+                decoded => {
                     tracing::warn!(
-                        "mcp drain intent {intent_key} has an unreadable payload: {err}"
+                        "mcp drain intent {intent_key} has an unreadable payload: {:?}",
+                        decoded.map(|err| err.err())
                     );
                     None
                 }
@@ -1096,6 +1103,7 @@ pub struct ProviderSignal {
     pub http_status: Option<u16>,
     pub network_failure: bool,
     pub quota_window: Option<QuotaWindowKind>,
+    /// `None` only when the provider gave no wait; [`UNUSABLE_RETRY_AFTER_MS`] when it gave one that cannot be used.
     pub retry_after_ms: Option<u64>,
     pub resets_at: Option<chrono::DateTime<chrono::Utc>>,
     pub session_missing: bool,
@@ -1104,6 +1112,9 @@ pub struct ProviderSignal {
     pub invalid_route: bool,
     pub reason_code: String,
 }
+
+/// A supplied but malformed or oversized wait: no deadline can be derived, so a timer hold on it is Owner-only.
+pub const UNUSABLE_RETRY_AFTER_MS: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuotaWindowKind {
@@ -1120,8 +1131,9 @@ pub fn classify(signal: &ProviderSignal) -> ErrorClass {
         return ErrorClass::SessionLost;
     }
     match signal.http_status {
-        Some(429) => match (signal.quota_window, signal.resets_at) {
-            (Some(QuotaWindowKind::FiveHour | QuotaWindowKind::Weekly), Some(_)) => {
+        // An explicit long window is quota exhaustion even without a reset; cooling still requires `resets_at`.
+        Some(429) => match signal.quota_window {
+            Some(QuotaWindowKind::FiveHour | QuotaWindowKind::Weekly) => {
                 ErrorClass::MacroQuotaExhausted
             }
             _ => ErrorClass::MicroRateLimit,
@@ -1288,6 +1300,51 @@ mod tests {
                 ("github".to_owned(), "done".to_owned()),
                 ("linear".to_owned(), "done".to_owned())
             ]
+        );
+
+        daemon.shutdown();
+        consumer.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_text_typed_drain_row_is_skipped_alone_and_never_stalls_another_servers_drain() {
+        use crate::mcp::pool::test_support::{live_pool, start_worker};
+
+        let (daemon, dir) = temp_daemon();
+        daemon
+            .host(|tx| {
+                tx.sql
+                    .execute(
+                        "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, created_cursor)
+                         VALUES ('mcp-text', ?1, 'mcp_servers', 'legacy', 'unreadable', 'pending', 0)",
+                        rusqlite::params![OUTBOX_KIND_MCP_SERVER_DRAIN],
+                    )
+                    .map_err(|_| issue(IssueCode::Unsupported))
+            })
+            .await
+            .expect("host")
+            .expect("insert");
+        let (pool, fake) = live_pool();
+        start_worker(&pool, "github").await;
+        let consumer = spawn_mcp_drain_consumer(daemon.clone(), pool.clone());
+        submit_set_server(&daemon, "github", v1::McpServerAction::Disable).await;
+        terminated(&fake).await;
+        let mut settled = consumer.settled_intents();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            settled.wait_for(|count| *count >= 1),
+        )
+        .await
+        .expect("the healthy intent settles beside the TEXT row")
+        .expect("consumer alive");
+        assert_eq!(
+            drain_outbox_states(&daemon).await,
+            [
+                ("legacy".to_owned(), "pending".to_owned()),
+                ("github".to_owned(), "done".to_owned())
+            ],
+            "the TEXT row is kept for an explicit close"
         );
 
         daemon.shutdown();

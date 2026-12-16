@@ -458,7 +458,10 @@ fn confirm_focused_request(
                 cx,
             );
         }
-        None => {}
+        Some(
+            v1::owner_request::Body::ModelApproval(_) | v1::owner_request::Body::BrowserOrigin(_),
+        )
+        | None => {}
     }
 }
 
@@ -647,7 +650,11 @@ pub fn render_needs_you(
                         session, req, esc, is_focused, bump, cx,
                     ));
                 }
-                None => {}
+                Some(
+                    v1::owner_request::Body::ModelApproval(_)
+                    | v1::owner_request::Body::BrowserOrigin(_),
+                )
+                | None => {}
             }
         }
 

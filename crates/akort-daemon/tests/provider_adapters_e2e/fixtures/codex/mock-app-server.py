@@ -4,7 +4,13 @@
 Threads stay loaded after their subscribers disconnect, as a detached host must for reattach.
 Turn text drives the stream: words are echoed as deltas; `slow` streams for ~20s; `tool` runs a
 command item; `edit` applies a file change; `reject` fails turn/start as invalid params; `pinned`
-refuses turn/interrupt as an invalid request. Every request is appended to requests.jsonl.
+refuses turn/interrupt as an invalid request; `replay` repeats the previous turn's usage snapshot under
+the new turn id first; `fail:KIND` ends the turn failed with a codex error (usage, rate, net, auth,
+overload); `reject:KIND` refuses turn/start with that error as structured data; `burst` first streams
+16 x 8 KiB deltas without pauses; `status:X` ends the turn with status X. A resumed thread replays its
+latest usage snapshot unless MOCK_RESUME_REPLAY=0;
+`status:X` turns finish within one step. turn/steer echoes
+`steer<text>` into the running turn. Every request is appended to requests.jsonl.
 """
 
 import asyncio
@@ -42,6 +48,8 @@ class Thread:
         self.subscribers = set()
         self.turns = {}
         self.total = {}
+        self.usage = None
+        self.status = {}
 
     def json(self):
         return {
@@ -94,6 +102,15 @@ def notify(thread, method, params):
         conn.send({"method": method, "params": params})
 
 
+FAILURES = {
+    "usage": ("You've hit your usage limit. Try again in 2 days 3 hours 5 minutes.", "usageLimitExceeded"),
+    "rate": ("Rate limit reached. Please try again in 20s.", "rateLimitExceeded"),
+    "net": ("error sending request", {"httpConnectionFailed": {"httpStatusCode": None}}),
+    "auth": ("Incorrect API key provided", "unauthorized"),
+    "overload": ("Selected model is at capacity", "serverOverloaded"),
+}
+
+
 def log_request(message):
     with open("requests.jsonl", "a") as log:
         log.write(json.dumps(message) + "\n")
@@ -105,6 +122,18 @@ async def run_turn(thread, turn_id, text):
     slow = words[0] == "slow"
     item_id = f"msg-{turn_id}"
     status = "completed"
+    error = None
+    for word in words:
+        if word.startswith("fail:"):
+            text_of, info = FAILURES[word[len("fail:"):]]
+            status = "failed"
+            error = {"message": text_of, "codexErrorInfo": info, "additionalDetails": None}
+    pause = 0.05 if slow else 0.03
+    for word in words:
+        if word.startswith("status:"):
+            status = word[len("status:"):]
+            pause = None
+    thread.status[turn_id] = "inProgress"
     notify(thread, "turn/started", {"threadId": thread.id, "turn": {"id": turn_id, "status": "inProgress", "items": []}})
     try:
         if "tool" in words:
@@ -117,16 +146,25 @@ async def run_turn(thread, turn_id, text):
             change = {"path": "src/lib.rs", "kind": {"type": "update"}, "diff": "--- a\n+++ b\n@@\n-old\n+new\n+more\n"}
             item = {"type": "fileChange", "id": f"edit-{turn_id}", "changes": [change], "status": "completed"}
             notify(thread, "item/completed", {"threadId": thread.id, "turnId": turn_id, "item": item, "completedAtMs": 0})
+        if "burst" in words:
+            for i in range(16):
+                notify(thread, "item/agentMessage/delta", {"threadId": thread.id, "turnId": turn_id, "itemId": item_id,
+                                                           "delta": f"burst#{i} " + "x" * 8192 + " "})
+                await asyncio.sleep(0)
         count = 400 if slow else len(words)
         for i in range(count):
             delta = f"{words[i % len(words)]}#{i} "
             notify(thread, "item/agentMessage/delta", {"threadId": thread.id, "turnId": turn_id, "itemId": item_id, "delta": delta})
-            await asyncio.sleep(0.05 if slow else 0.03)
+            if pause:
+                await asyncio.sleep(pause)
         last = {"inputTokens": 100 + len(text), "cachedInputTokens": 0, "outputTokens": count,
                 "reasoningOutputTokens": 0, "totalTokens": 100 + len(text) + count}
         for field, value in last.items():
             thread.total[field] = thread.total.get(field, 0) + value
         usage = {"threadId": thread.id, "turnId": turn_id, "tokenUsage": {"last": last, "total": dict(thread.total)}}
+        if "replay" in words and thread.usage:
+            notify(thread, "thread/tokenUsage/updated", dict(thread.usage, turnId=turn_id))
+        thread.usage = usage
         notify(thread, "thread/tokenUsage/updated", usage)
         if "resend" in words:
             # A rate-limit-only refresh repeats the snapshot: same `last`, unchanged cumulative `total`.
@@ -134,7 +172,8 @@ async def run_turn(thread, turn_id, text):
     except asyncio.CancelledError:
         status = "interrupted"
     thread.turns.pop(turn_id, None)
-    turn = {"id": turn_id, "status": status, "items": [], "error": None,
+    thread.status[turn_id] = status
+    turn = {"id": turn_id, "status": status, "items": [], "error": error,
             "durationMs": int((time.monotonic() - started) * 1000)}
     notify(thread, "turn/completed", {"threadId": thread.id, "turn": turn})
 
@@ -149,39 +188,57 @@ def handle(conn, message):
     def reply(result):
         conn.send({"id": message["id"], "result": result})
 
-    def error(code, text):
-        conn.send({"id": message["id"], "error": {"code": code, "message": text}})
+    def error(code, text, data=None):
+        failure = {"code": code, "message": text}
+        if data is not None:
+            failure["data"] = data
+        conn.send({"id": message["id"], "error": failure})
 
     if method == "initialize":
         conn.initialized = True
-        return reply({"userAgent": "mock-codex/0", "codexHome": os.getcwd(), "platformFamily": "unix", "platformOs": "linux"})
+        return reply({"userAgent": "mock-codex/0.200.0", "codexHome": os.getcwd(), "platformFamily": "unix", "platformOs": "linux"})
     if not conn.initialized:
         return error(-32002, "Not initialized")
     if method == "thread/start":
         thread = Thread(str(uuid.uuid4()), params.get("threadSource"), params.get("cwd"))
         threads[thread.id] = thread
         thread.subscribers.add(conn)
+        if os.environ.get("MOCK_START_ERROR_AFTER_CREATE"):
+            with open("omit-thread-list", "w") as marker:
+                marker.write(thread.id)
+            return error(-32603, "internal error after registration")
         reply({"thread": thread.json(), "model": params.get("model") or "mock", "modelProvider": "mock",
                "cwd": thread.cwd, "approvalPolicy": params.get("approvalPolicy"), "approvalsReviewer": "user",
                "sandbox": {"type": "workspaceWrite"}})
         return notify(thread, "thread/started", {"thread": thread.json()})
     thread = threads.get(params.get("threadId"))
     if method == "thread/loaded/list":
-        return reply({"data": list(threads), "nextCursor": None})
+        return reply({"data": [] if os.path.exists("omit-thread-list") else list(threads), "nextCursor": None})
     if thread is None:
         return error(-32600, f"thread not found: {params.get('threadId')}")
     if method == "thread/resume":
         thread.subscribers.add(conn)
-        return reply({"thread": thread.json(), "model": "mock", "modelProvider": "mock", "cwd": thread.cwd,
-                      "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "workspaceWrite"}})
+        reply({"thread": thread.json(), "model": "mock", "modelProvider": "mock", "cwd": thread.cwd,
+               "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "workspaceWrite"}})
+        if thread.usage and os.environ.get("MOCK_RESUME_REPLAY") != "0":
+            conn.send({"method": "thread/tokenUsage/updated", "params": thread.usage})
+        return
     if method == "thread/read":
         return reply({"thread": thread.json()})
+    if method == "thread/turns/list":
+        data = [{"id": turn_id, "status": status, "items": [], "itemsView": "notLoaded", "error": None}
+                for turn_id, status in reversed(list(thread.status.items()))]
+        return reply({"data": data, "nextCursor": None})
     if method == "thread/unsubscribe":
         thread.subscribers.discard(conn)
         return reply({"status": "unsubscribed"})
     if method == "turn/start":
         turn_id = str(uuid.uuid4())
         text = " ".join(part.get("text", "") for part in params.get("input", []))
+        for word in text.split():
+            if word.startswith("reject:"):
+                reason, info = FAILURES[word[len("reject:"):]]
+                return error(-32600, reason, {"codexErrorInfo": info})
         if "reject" in text.split():
             return error(-32602, "invalid params: input rejected")
         reply({"turn": {"id": turn_id, "status": "inProgress", "items": [], "error": None}})
@@ -189,6 +246,14 @@ def handle(conn, message):
         task.pinned = "pinned" in text.split()
         thread.turns[turn_id] = task
         return
+    if method == "turn/steer":
+        turn_id = params.get("expectedTurnId")
+        if turn_id not in thread.turns:
+            return error(-32600, "expected turn is not the active turn")
+        text = " ".join(part.get("text", "") for part in params.get("input", []))
+        notify(thread, "item/agentMessage/delta", {"threadId": thread.id, "turnId": turn_id,
+                                                   "itemId": f"msg-{turn_id}", "delta": f"steer<{text}> "})
+        return reply({"turnId": turn_id})
     if method == "turn/interrupt":
         task = thread.turns.get(params.get("turnId"))
         if task is None:

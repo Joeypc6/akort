@@ -9,6 +9,7 @@ use akort_daemon::mission::{
 use akort_daemon::state::{AgentMeta, InternalState, MissionMeta, PendingRouteSwitch};
 use akort_daemon::storage::{
     CREDENTIAL_VERIFIER_VERSION, DATABASE_FILE, RECEIPT_FORMAT_VERSION, canonical_legacy_target,
+    migrate_through,
 };
 use akort_daemon::v1;
 use akort_daemon::{Actor, AkortDaemon, Command, DaemonConfig, DaemonError, Io};
@@ -53,6 +54,13 @@ const MIGRATION_SQLS: &[(i64, &str)] = &[
     (
         8,
         include_str!("../migrations/0008_lead_scope_and_project_docs.sql"),
+    ),
+    (9, include_str!("../migrations/0009_mesh_runtime.sql")),
+    (10, include_str!("../migrations/0010_credential_fences.sql")),
+    (11, include_str!("../migrations/0011_peer_lane.sql")),
+    (
+        12,
+        include_str!("../migrations/0012_wave4_v1_completion.sql"),
     ),
 ];
 
@@ -636,7 +644,7 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         .collect();
     assert_eq!(
         recorded_migrations, expected_migrations,
-        "strict FNV-64 checksums for migrations 1..=8"
+        "strict FNV-64 checksums for migrations 1..=11"
     );
 
     let objects: Vec<(String, String)> = daemon
@@ -684,6 +692,15 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         "project_docs_fts",
         "custom_role_bases",
         "project_repo_bindings",
+        "mesh_peer_pins",
+        "device_keys",
+        "read_challenges",
+        "coord_revocations_seen",
+        "quarantine_attempts",
+        "dispatch_credentials",
+        "remote_command_logs",
+        "dispatch_tombstones",
+        "credential_accounts",
     ] {
         assert!(has("table", table), "missing migrated table {table}");
     }
@@ -698,6 +715,11 @@ async fn upgrade_0004_to_0007_preserves_receipts_and_enforces_device_epoch_check
         "usage_calls_node_idx",
         "review_telemetry_mission_idx",
         "guardrail_events_mission_idx",
+        "read_challenges_expires_idx",
+        "read_nonce_seen_expires_idx",
+        "peer_snapshot_cache_device_idx",
+        "remote_dispatches_reserved_idx",
+        "dispatch_worktrees_state_idx",
     ] {
         assert!(has("index", index), "missing migrated index {index}");
     }
@@ -1945,6 +1967,7 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
             settled: 1,
             retryable: 1,
             failed: 0,
+            retried: 0,
             uncertain: 0,
         }
     );
@@ -2022,6 +2045,23 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
         effort_key: None,
         execution_mode: Some(v1::RouteExecutionMode::LocalExecution as i32),
     };
+    // OD2 settled A's failed restart turn; reopen it so the next-turn route is deferred as before.
+    let reopen_a = agent_a.clone();
+    daemon
+        .host(move |tx| {
+            tx.internal()
+                .agents
+                .get_mut(&reopen_a)
+                .expect("meta a")
+                .turn_settled = false;
+            let mut agent = tx.get::<v1::Agent>(&reopen_a).cloned().expect("agent a");
+            agent.state = Some(v1::AgentState::Running as i32);
+            tx.put(agent);
+            Ok(())
+        })
+        .await
+        .expect("host")
+        .expect("reopen a");
     let gen_a = daemon.read(|s| s.get::<v1::Pin>(&agent_a).expect("pin a").generation);
     let gen_b = daemon.read(|s| s.get::<v1::Pin>(&agent_b).expect("pin b").generation);
     let shared_route_rid = rid();
@@ -2059,7 +2099,11 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
                     device_id: DEVICE_B.into(),
                 }),
                 agent_id: agent_b.clone(),
-                target_route: Some(codex_route.clone()),
+                // B already runs on `codex_route`, where an identical target is a Completed no-op; change effort so B defers a real switch.
+                target_route: Some(v1::RouteTarget {
+                    effort_key: Some("high".into()),
+                    ..codex_route.clone()
+                }),
                 context_policy: Some(v1::ContextPolicy::Compact as i32),
                 apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
                 expected_generation: gen_b,
@@ -2118,7 +2162,11 @@ async fn deferred_outbox_and_route_switch_settlement_are_device_scoped() {
                     device_id: DEVICE_A.into(),
                 }),
                 agent_id: agent_a.clone(),
-                target_route: Some(codex_route.clone()),
+                // A now runs on `codex_route`; an effort change keeps this a real switch that can be superseded.
+                target_route: Some(v1::RouteTarget {
+                    effort_key: Some("high".into()),
+                    ..codex_route.clone()
+                }),
                 context_policy: Some(v1::ContextPolicy::Compact as i32),
                 apply_timing: Some(v1::RouteApplyTiming::NextTurn as i32),
                 expected_generation: gen_a_next,
@@ -3429,4 +3477,2079 @@ async fn upgrade_0004_to_0007_settles_legacy_deferred_outbox_and_route_switch() 
     );
 
     shutdown(daemon);
+}
+
+#[tokio::test]
+async fn mesh_runtime_0009_enforces_reserved_ids_transfer_pairing_and_proc_states() {
+    let dir = TestDir::new("migration-0009");
+    let daemon = open_plain(&dir, ENV, clock());
+    let outcomes = daemon
+        .host(|tx| {
+            let run = |sql: &str| tx.sql.execute(sql, []).is_ok();
+            Ok(vec![
+                (
+                    "paired device",
+                    run("INSERT INTO device_keys VALUES ('phone', 'owner', zeroblob(32), zeroblob(32), x'00', '[\"read\"]', 1, 0)"),
+                    true,
+                ),
+                (
+                    "peer: device ids are reserved",
+                    run("INSERT INTO device_keys VALUES ('peer:env-b', 'owner', zeroblob(32), randomblob(32), x'00', '[]', 1, 0)"),
+                    false,
+                ),
+                (
+                    "short public key",
+                    run("INSERT INTO mesh_peer_pins (env_id, ed25519_pub, noise_x25519_pub, sealing_x25519_pub, linked_at) VALUES ('env-b', zeroblob(31), zeroblob(32), zeroblob(32), 1)"),
+                    false,
+                ),
+                (
+                    "transfer without successor",
+                    run("INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, transfer_id, updated_at_ms) VALUES ('acct', 'env', 1, 'draining', 't1', 1)"),
+                    false,
+                ),
+                (
+                    "recorded transfer",
+                    run("INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, transfer_id, successor_env_id, updated_at_ms) VALUES ('acct', 'env', 1, 'draining', 't1', 'env-b', 1)"),
+                    true,
+                ),
+                (
+                    "unknown quarantine state",
+                    run("INSERT INTO quarantine_attempts (dispatch_id, attempt_id, direction, state) VALUES ('d', 'a', 'peer_receive', 'done')"),
+                    false,
+                ),
+                (
+                    "unknown dispatch credential kind",
+                    run("INSERT INTO dispatch_credentials (dispatch_id, credential_id, kind, expires_at_ms) VALUES ('d', 'c', 'bearer', 1)"),
+                    false,
+                ),
+                (
+                    "reserved promotion with proc identity",
+                    run("INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id, peer_env_id, owner_epoch, dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state, promotion_state, updated_cursor, promotion_proc_state, promotion_cgroup_path) VALUES ('d', 'm', 'l', 'a', 'p', 1, 1, 'b', 'd', 0, 'running', 'reserved', 0, 'gated', '/sys/fs/cgroup/x')"),
+                    true,
+                ),
+                (
+                    "unknown proc state",
+                    run("UPDATE remote_dispatches SET promotion_proc_state = 'zombie' WHERE dispatch_id = 'd'"),
+                    false,
+                ),
+            ])
+        })
+        .await
+        .expect("host")
+        .expect("decide");
+    for (name, accepted, expected) in outcomes {
+        assert_eq!(accepted, expected, "{name}");
+    }
+    let applied: i64 = daemon
+        .query_ledger(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 9",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .expect("schema_migrations");
+    assert_eq!(applied, 1);
+    shutdown(daemon);
+    let reopened = open_plain(&dir, ENV, clock());
+    let grant = reopened
+        .mesh()
+        .device_grant("phone")
+        .expect("boot reconcile loads device_keys");
+    assert!(grant.scopes.contains(akort_daemon::mesh::Scope::Read));
+    assert!(!grant.scopes.contains(akort_daemon::mesh::Scope::Write));
+    shutdown(reopened);
+}
+
+#[tokio::test]
+async fn activation_cas_activates_once_and_rejects_replay_under_0009_checks() {
+    use akort_daemon::mesh::{Activation, activate_credential_owner};
+    let dir = TestDir::new("migration-0009-activation");
+    let daemon = open_plain(&dir, ENV, clock());
+    let outcome = daemon
+        .host(|tx| {
+            let sql = tx.sql();
+            sql.execute(
+                "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms)
+                 VALUES ('acct', 'env-old', 3, 'active', 1)",
+                [],
+            )
+            .expect("successor's view of the account");
+            let outbound_draining = sql
+                .execute(
+                    "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, transfer_id, successor_env_id, updated_at_ms)
+                     VALUES ('other', 'env', 1, 'draining', 't9', 'env-b', 1)",
+                    [],
+                )
+                .is_ok();
+            let activation = Activation {
+                account_key: "acct",
+                self_env_id: ENV,
+                old_owner_env_id: "env-old",
+                transfer_id: "t1",
+                old_epoch: 3,
+                updated_at_ms: 2,
+            };
+            let first = activate_credential_owner(sql, &activation).expect("cas");
+            let replay = activate_credential_owner(sql, &activation).expect("cas");
+            let stale = activate_credential_owner(
+                sql,
+                &Activation {
+                    transfer_id: "t2",
+                    ..activation
+                },
+            )
+            .expect("cas");
+            let row: (String, i64, String, Option<String>, Option<String>) = sql
+                .query_row(
+                    "SELECT owner_env_id, owner_epoch, state, transfer_id, successor_env_id
+                     FROM credential_accounts WHERE account_key = 'acct'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .expect("row");
+            Ok((outbound_draining, first, replay, stale, row))
+        })
+        .await
+        .expect("host")
+        .expect("decide");
+    let (outbound_draining, first, replay, stale, row) = outcome;
+    assert!(
+        outbound_draining,
+        "an outbound transfer records both transfer_id and successor"
+    );
+    assert!(first, "the CAS activates exactly once");
+    assert!(!replay, "the same proof cannot activate twice");
+    assert!(
+        !stale,
+        "a proof for the old epoch cannot activate after the epoch moved"
+    );
+    assert_eq!(
+        row,
+        (
+            ENV.to_owned(),
+            4,
+            "awaiting_reauth".to_owned(),
+            Some("t1".to_owned()),
+            None
+        )
+    );
+    shutdown(daemon);
+}
+
+fn credential_fence_outcomes(conn: &Connection) -> Vec<(&'static str, bool)> {
+    let run = |sql: &str| conn.execute(sql, []).is_ok();
+    vec![
+        (
+            "kind is fixed at enrollment",
+            run("UPDATE credential_accounts SET kind = 'static' WHERE account_key = 'acct'"),
+        ),
+        (
+            "unknown kind",
+            run(
+                "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, kind, updated_at_ms) VALUES ('bad', 'env', 1, 'active', 'cli', 1)",
+            ),
+        ),
+        (
+            "first issuance",
+            run(
+                "INSERT INTO credential_issuances (account_key, peer_env_id, owner_epoch, grant_generation, token_generation, token_revision, expires_at_ms) VALUES ('acct', 'env-b', 1, 1, 1, 1, 10)",
+            ),
+        ),
+        (
+            "duplicate issuance tuple",
+            run(
+                "INSERT INTO credential_issuances (account_key, peer_env_id, owner_epoch, grant_generation, token_generation, token_revision, expires_at_ms) VALUES ('acct', 'env-b', 1, 1, 1, 2, 20)",
+            ),
+        ),
+    ]
+}
+
+fn assert_credential_fences(conn: &Connection) {
+    let (kind, revision): (String, i64) = conn
+        .query_row(
+            "SELECT kind, token_revision FROM credential_accounts WHERE account_key = 'acct'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("0009-shaped row survives 0010");
+    assert_eq!((kind.as_str(), revision), ("oauth_lease", 0));
+    assert_eq!(
+        credential_fence_outcomes(conn),
+        vec![
+            ("kind is fixed at enrollment", false),
+            ("unknown kind", false),
+            ("first issuance", true),
+            ("duplicate issuance tuple", false),
+        ]
+    );
+    let index: String = conn
+        .query_row(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'credential_issuances'
+               AND name = 'credential_issuances_peer_expiry_idx'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("peer/expiry index");
+    assert_eq!(index, "credential_issuances_peer_expiry_idx");
+}
+
+#[tokio::test]
+async fn credential_fences_0010_on_a_fresh_db() {
+    let dir = TestDir::new("migration-0010-fresh");
+    let daemon = open_plain(&dir, ENV, clock());
+    shutdown(daemon);
+    let conn = Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
+    conn.execute(
+        "INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms)
+         VALUES ('acct', 'env', 1, 'active', 1)",
+        [],
+    )
+    .expect("account defaults to oauth_lease");
+    assert_credential_fences(&conn);
+}
+
+#[tokio::test]
+async fn credential_fences_0010_upgrade_from_0009() {
+    let dir = TestDir::new("migration-0010-upgrade");
+    shutdown(open_plain(&dir, ENV, clock()));
+    {
+        // Roll the database back to its 0009 shape, with a pre-0010 credential row.
+        let conn =
+            Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
+        conn.execute_batch(
+            "DROP TRIGGER credential_accounts_kind_immutable;
+             DROP TABLE credential_issuances;
+             ALTER TABLE credential_accounts DROP COLUMN kind;
+             ALTER TABLE credential_accounts DROP COLUMN token_revision;
+             ALTER TABLE credential_accounts DROP COLUMN activation_acked_at_ms;
+             ALTER TABLE credential_accounts DROP COLUMN activated_transfer_id;
+             DELETE FROM schema_migrations WHERE version = 10;
+             INSERT INTO credential_accounts (account_key, owner_env_id, owner_epoch, state, updated_at_ms)
+             VALUES ('acct', 'env', 1, 'active', 1);",
+        )
+        .expect("0009 shape");
+    }
+    shutdown(open_plain(&dir, ENV, clock()));
+    let conn = Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
+    let applied: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 10",
+            [],
+            |row| row.get(0),
+        )
+        .expect("migration row");
+    assert_eq!(applied, 1);
+    assert_credential_fences(&conn);
+}
+
+const PEER_DISPATCH: &str =
+    "INSERT INTO dispatch_worktrees (dispatch_id, repo_id, trust_profile, slot_id,
+     origin_env_id, lease_expires_at, state, last_contact_ms)
+     VALUES ('d1', 'repo', 'trusted', 'pool-0', 'env-a', 10, 'running', 1)";
+
+fn assert_peer_lane_fence(conn: &Connection) {
+    let defaults: (i64, i64) = conn
+        .query_row(
+            "SELECT owner_epoch, dispatch_fence FROM dispatch_worktrees WHERE dispatch_id = 'd1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("pre-0011 row survives 0011");
+    assert_eq!(defaults, (1, 0));
+    let run = |sql: &str| conn.execute(sql, []).is_ok();
+    assert!(run(
+        "UPDATE dispatch_worktrees SET owner_epoch = 2, dispatch_fence = 5, lane_id = 'l',
+           attempt_id = 'a', tip_sha = 't', exit_code = 0 WHERE dispatch_id = 'd1'"
+    ));
+    assert!(
+        run("UPDATE dispatch_worktrees SET dispatch_fence = 5 WHERE dispatch_id = 'd1'"),
+        "an equal fence is not a decrease"
+    );
+    assert!(
+        !run("UPDATE dispatch_worktrees SET dispatch_fence = 4 WHERE dispatch_id = 'd1'"),
+        "the fence never decreases"
+    );
+    assert!(
+        !run("UPDATE dispatch_worktrees SET owner_epoch = 1 WHERE dispatch_id = 'd1'"),
+        "the epoch never decreases"
+    );
+    assert!(
+        !run(
+            "UPDATE dispatch_worktrees SET owner_epoch = 0, dispatch_fence = 9 WHERE dispatch_id = 'd1'"
+        ),
+        "the epoch is at least 1"
+    );
+    let kept: (i64, i64) = conn
+        .query_row(
+            "SELECT owner_epoch, dispatch_fence FROM dispatch_worktrees WHERE dispatch_id = 'd1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("row");
+    assert_eq!(kept, (2, 5));
+    let column: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('remote_dispatches') WHERE name = 'worktree_path'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("pragma");
+    assert_eq!(
+        column, 1,
+        "origin staging rows persist the validated worktree"
+    );
+}
+
+#[tokio::test]
+async fn peer_lane_0011_on_a_fresh_db() {
+    let dir = TestDir::new("migration-0011-fresh");
+    shutdown(open_plain(&dir, ENV, clock()));
+    let conn = Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
+    conn.execute(PEER_DISPATCH, []).expect("dispatch row");
+    assert_peer_lane_fence(&conn);
+}
+
+#[tokio::test]
+async fn peer_lane_0011_upgrade_from_0010() {
+    let dir = TestDir::new("migration-0011-upgrade");
+    shutdown(open_plain(&dir, ENV, clock()));
+    {
+        // Roll the database back to its 0010 shape, with a pre-0011 peer dispatch row.
+        let conn =
+            Connection::open(dir.path().join(akort_daemon::storage::DATABASE_FILE)).expect("db");
+        conn.execute_batch(ROLLBACK_0011).expect("0010 shape");
+        conn.execute(PEER_DISPATCH, [])
+            .expect("pre-0011 dispatch row");
+    }
+    let conn = reopen_and_migrate(&dir);
+    assert_peer_lane_fence(&conn);
+    assert_peer_lane_schema(&conn);
+}
+
+/// Everything 0011 adds, dropped in dependency order (triggers and indexes before their columns).
+const ROLLBACK_0011: &str = "
+    DROP TRIGGER dispatch_worktrees_fence_monotonic;
+    DROP TRIGGER remote_dispatches_terminal_needs_evidence;
+    DROP TRIGGER remote_dispatches_return_identity_immutable;
+    DROP TRIGGER remote_dispatches_snapshot_immutable;
+    DROP TRIGGER quarantine_attempts_binding_immutable;
+    DROP TRIGGER peer_outbox_payload_immutable;
+    DROP INDEX remote_dispatches_state_idx;
+    DROP INDEX remote_dispatches_wip_gc_idx;
+    DROP INDEX quarantine_attempts_gc_idx;
+    DROP INDEX dispatch_worktrees_slot_held_idx;
+    DROP INDEX remote_commands_dispatch_idx;
+    DROP INDEX remote_commands_unproven_idx;
+    DROP TABLE mesh_roots_seen;
+    ALTER TABLE dispatch_worktrees DROP COLUMN owner_epoch;
+    ALTER TABLE dispatch_worktrees DROP COLUMN dispatch_fence;
+    ALTER TABLE dispatch_worktrees DROP COLUMN lane_id;
+    ALTER TABLE dispatch_worktrees DROP COLUMN attempt_id;
+    ALTER TABLE dispatch_worktrees DROP COLUMN tip_sha;
+    ALTER TABLE dispatch_worktrees DROP COLUMN exit_code;
+    ALTER TABLE dispatch_worktrees DROP COLUMN return_upload;
+    ALTER TABLE dispatch_worktrees DROP COLUMN slot_released_at_ms;
+    ALTER TABLE dispatch_worktrees DROP COLUMN failure_detail;
+    ALTER TABLE remote_dispatches DROP COLUMN worktree_path;
+    ALTER TABLE remote_dispatches DROP COLUMN include_untracked;
+    ALTER TABLE remote_dispatches DROP COLUMN repo_common_dir;
+    ALTER TABLE remote_dispatches DROP COLUMN wip_pack;
+    ALTER TABLE remote_dispatches DROP COLUMN wip_removed_at_ms;
+    ALTER TABLE remote_dispatches DROP COLUMN start_request;
+    ALTER TABLE remote_dispatches DROP COLUMN start_acked_at_ms;
+    ALTER TABLE remote_dispatches DROP COLUMN cancel_origin;
+    ALTER TABLE remote_dispatches DROP COLUMN return_id;
+    ALTER TABLE remote_dispatches DROP COLUMN return_attempt_id;
+    ALTER TABLE remote_dispatches DROP COLUMN failure_reason;
+    ALTER TABLE remote_dispatches DROP COLUMN peer_exit_proven_at_ms;
+    ALTER TABLE remote_dispatches DROP COLUMN operator_confirmed_at_ms;
+    ALTER TABLE quarantine_attempts DROP COLUMN origin_env_id;
+    ALTER TABLE quarantine_attempts DROP COLUMN repo_id;
+    ALTER TABLE quarantine_attempts DROP COLUMN owner_epoch;
+    ALTER TABLE quarantine_attempts DROP COLUMN dispatch_fence;
+    ALTER TABLE quarantine_attempts DROP COLUMN ref_name;
+    ALTER TABLE quarantine_attempts DROP COLUMN pack_names;
+    ALTER TABLE quarantine_attempts DROP COLUMN staged_at_ms;
+    ALTER TABLE quarantine_attempts DROP COLUMN pinned_at_ms;
+    ALTER TABLE quarantine_attempts DROP COLUMN gc_due_at_ms;
+    ALTER TABLE quarantine_attempts DROP COLUMN gc_claimed_at_ms;
+    ALTER TABLE quarantine_attempts DROP COLUMN gc_done_at_ms;
+    ALTER TABLE quarantine_attempts DROP COLUMN pin_ed25519;
+    ALTER TABLE remote_commands DROP COLUMN dispatch_id;
+    ALTER TABLE remote_commands DROP COLUMN slot_claim;
+    ALTER TABLE remote_commands DROP COLUMN exec_spec;
+    ALTER TABLE remote_commands DROP COLUMN request_sha256;
+    DELETE FROM schema_migrations WHERE version = 11;";
+
+const TERMINAL_STATES: [&str; 5] = [
+    "completed",
+    "no_change",
+    "cancelled",
+    "failed",
+    "dispatch_orphaned_on_offline_peer",
+];
+
+fn db(dir: &TestDir) -> Connection {
+    Connection::open(dir.path().join(DATABASE_FILE)).expect("db")
+}
+
+fn fresh_db(name: &str) -> (TestDir, Connection) {
+    let dir = TestDir::new(name);
+    shutdown(open_plain(&dir, ENV, clock()));
+    let conn = db(&dir);
+    (dir, conn)
+}
+
+/// Opens the daemon once more (which applies 0011) and asserts it was recorded exactly once.
+fn reopen_and_migrate(dir: &TestDir) -> Connection {
+    shutdown(open_plain(dir, ENV, clock()));
+    let conn = db(dir);
+    let applied: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version = 11",
+            [],
+            |row| row.get(0),
+        )
+        .expect("migration row");
+    assert_eq!(applied, 1);
+    conn
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |row| row.get::<_, i64>(0),
+    )
+    .expect("pragma")
+        == 1
+}
+
+fn has_object(conn: &Connection, kind: &str, name: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = ?1 AND name = ?2",
+        params![kind, name],
+        |row| row.get::<_, i64>(0),
+    )
+    .expect("sqlite_master")
+        == 1
+}
+
+fn assert_peer_lane_schema(conn: &Connection) {
+    let columns: &[(&str, &[&str])] = &[
+        (
+            "remote_dispatches",
+            &[
+                "include_untracked",
+                "repo_common_dir",
+                "wip_pack",
+                "wip_removed_at_ms",
+                "start_request",
+                "start_acked_at_ms",
+                "cancel_origin",
+                "return_id",
+                "return_attempt_id",
+                "failure_reason",
+                "peer_exit_proven_at_ms",
+                "operator_confirmed_at_ms",
+            ],
+        ),
+        (
+            "quarantine_attempts",
+            &[
+                "origin_env_id",
+                "repo_id",
+                "owner_epoch",
+                "dispatch_fence",
+                "ref_name",
+                "pack_names",
+                "staged_at_ms",
+                "pinned_at_ms",
+                "gc_due_at_ms",
+                "gc_claimed_at_ms",
+                "gc_done_at_ms",
+                "pin_ed25519",
+            ],
+        ),
+        (
+            "dispatch_worktrees",
+            &["slot_released_at_ms", "failure_detail"],
+        ),
+        (
+            "remote_commands",
+            &["dispatch_id", "slot_claim", "exec_spec", "request_sha256"],
+        ),
+        (
+            "mesh_roots_seen",
+            &["kind", "path", "boot_id", "first_seen_ms", "last_seen_ms"],
+        ),
+    ];
+    for (table, names) in columns {
+        for column in *names {
+            assert!(has_column(conn, table, column), "{table}.{column}");
+        }
+    }
+    for trigger in [
+        "remote_dispatches_terminal_needs_evidence",
+        "remote_dispatches_return_identity_immutable",
+        "remote_dispatches_snapshot_immutable",
+        "quarantine_attempts_binding_immutable",
+        "peer_outbox_payload_immutable",
+    ] {
+        assert!(has_object(conn, "trigger", trigger), "{trigger}");
+    }
+    for index in [
+        "remote_dispatches_state_idx",
+        "remote_dispatches_wip_gc_idx",
+        "quarantine_attempts_gc_idx",
+        "dispatch_worktrees_slot_held_idx",
+        "remote_commands_dispatch_idx",
+        "remote_commands_unproven_idx",
+    ] {
+        assert!(has_object(conn, "index", index), "{index}");
+    }
+}
+
+#[tokio::test]
+async fn peer_lane_0011_adds_every_column_index_trigger_and_table() {
+    let (_dir, conn) = fresh_db("migration-0011-schema");
+    assert_peer_lane_schema(&conn);
+}
+
+fn insert_dispatch(conn: &Connection, id: &str, state: &str, start_request: Option<&[u8]>) {
+    conn.execute(
+        "INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id, peer_env_id,
+           owner_epoch, dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state,
+           updated_cursor, start_request)
+         VALUES (?1, 'mission', ?1, 'agent', 'env-peer', 1, 1, '', '', 10, ?2, 1, ?3)",
+        params![id, state, start_request],
+    )
+    .expect("dispatch row");
+}
+
+/// Moves a fresh `running` row to `state` in one UPDATE whose post-image also sets `evidence`.
+fn terminal_write(
+    conn: &Connection,
+    id: &str,
+    start_request: Option<&[u8]>,
+    state: &str,
+    evidence: &str,
+) -> bool {
+    insert_dispatch(conn, id, "running", start_request);
+    conn.execute(
+        &format!("UPDATE remote_dispatches SET state = ?2{evidence} WHERE dispatch_id = ?1"),
+        params![id, state],
+    )
+    .is_ok()
+}
+
+#[tokio::test]
+async fn terminal_needs_evidence_refuses_each_unbacked_terminal_write() {
+    let (_dir, conn) = fresh_db("migration-0011-evidence");
+    let started: Option<&[u8]> = Some(b"start");
+    for (n, state) in TERMINAL_STATES.into_iter().enumerate() {
+        assert!(
+            !terminal_write(&conn, &format!("bare-{n}"), started, state, ""),
+            "{state} without evidence"
+        );
+        assert!(
+            !terminal_write(
+                &conn,
+                &format!("confirmed-{n}"),
+                started,
+                state,
+                ", operator_confirmed_at_ms = 1"
+            ) || state == "dispatch_orphaned_on_offline_peer",
+            "operator confirmation backs only the orphaned state, not {state}"
+        );
+        assert!(
+            terminal_write(&conn, &format!("e1-{n}"), None, state, ""),
+            "E1: {state} with no committed Start"
+        );
+        assert!(
+            terminal_write(
+                &conn,
+                &format!("e2-{n}"),
+                started,
+                state,
+                ", return_id = 'ret', return_attempt_id = 'att'"
+            ),
+            "E2: {state} with a claimed return"
+        );
+        assert!(
+            terminal_write(
+                &conn,
+                &format!("e3-{n}"),
+                started,
+                state,
+                ", peer_exit_proven_at_ms = 1"
+            ),
+            "E3: {state} with a peer exit proof"
+        );
+    }
+    assert!(
+        terminal_write(
+            &conn,
+            "e4",
+            started,
+            "dispatch_orphaned_on_offline_peer",
+            ", operator_confirmed_at_ms = 1"
+        ),
+        "E4: orphaned with an operator confirmation"
+    );
+    let unchanged: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM remote_dispatches WHERE dispatch_id LIKE 'bare-%' AND state = 'running'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(unchanged, 5, "a refused write leaves the row as it was");
+    insert_dispatch(&conn, "active", "running", started);
+    assert!(
+        conn.execute(
+            "UPDATE remote_dispatches SET state = 'cancel_requested' WHERE dispatch_id = 'active'",
+            []
+        )
+        .is_ok(),
+        "active to active needs no evidence"
+    );
+    insert_dispatch(&conn, "done", "completed", started);
+    assert!(
+        conn.execute(
+            "UPDATE remote_dispatches SET state = 'failed' WHERE dispatch_id = 'done'",
+            []
+        )
+        .is_ok(),
+        "a row already terminal is outside the trigger"
+    );
+}
+
+#[tokio::test]
+async fn return_identity_is_written_once() {
+    let (_dir, conn) = fresh_db("migration-0011-return-identity");
+    insert_dispatch(&conn, "d", "running", Some(b"start"));
+    let run = |sql: &str| conn.execute(sql, []).is_ok();
+    assert!(run(
+        "UPDATE remote_dispatches SET return_id = 'r1', return_attempt_id = 'a1' WHERE dispatch_id = 'd'"
+    ));
+    assert!(
+        run(
+            "UPDATE remote_dispatches SET return_id = 'r1', return_attempt_id = 'a1' WHERE dispatch_id = 'd'"
+        ),
+        "rewriting the same identity is a replay"
+    );
+    assert!(!run(
+        "UPDATE remote_dispatches SET return_id = 'r2' WHERE dispatch_id = 'd'"
+    ));
+    assert!(!run(
+        "UPDATE remote_dispatches SET return_attempt_id = 'a2' WHERE dispatch_id = 'd'"
+    ));
+    assert!(!run(
+        "UPDATE remote_dispatches SET return_attempt_id = NULL WHERE dispatch_id = 'd'"
+    ));
+    assert!(!run(
+        "UPDATE remote_dispatches SET return_id = NULL WHERE dispatch_id = 'd'"
+    ));
+}
+
+#[tokio::test]
+async fn dispatch_snapshot_is_written_once() {
+    let (_dir, conn) = fresh_db("migration-0011-snapshot");
+    insert_dispatch(&conn, "d", "staging", None);
+    let run = |sql: &str| conn.execute(sql, []).is_ok();
+    assert!(run(
+        "UPDATE remote_dispatches SET base_sha = 'b1', dispatched_sha = 't1' WHERE dispatch_id = 'd'"
+    ));
+    assert!(run(
+        "UPDATE remote_dispatches SET start_request = x'01' WHERE dispatch_id = 'd'"
+    ));
+    assert!(
+        run(
+            "UPDATE remote_dispatches SET base_sha = 'b1', dispatched_sha = 't1', start_request = x'01'
+             WHERE dispatch_id = 'd'"
+        ),
+        "the same snapshot is not a change"
+    );
+    assert!(!run(
+        "UPDATE remote_dispatches SET dispatched_sha = 't2' WHERE dispatch_id = 'd'"
+    ));
+    assert!(!run(
+        "UPDATE remote_dispatches SET base_sha = 'b2' WHERE dispatch_id = 'd'"
+    ));
+    assert!(!run(
+        "UPDATE remote_dispatches SET start_request = x'02' WHERE dispatch_id = 'd'"
+    ));
+    assert!(!run(
+        "UPDATE remote_dispatches SET start_request = NULL WHERE dispatch_id = 'd'"
+    ));
+}
+
+#[tokio::test]
+async fn attempt_binding_is_written_once() {
+    let (_dir, conn) = fresh_db("migration-0011-binding");
+    conn.execute(
+        "INSERT INTO quarantine_attempts (dispatch_id, attempt_id, direction, state)
+         VALUES ('d', 'a', 'peer_receive', 'receiving')",
+        [],
+    )
+    .expect("attempt");
+    let run = |sql: &str| conn.execute(sql, []).is_ok();
+    assert!(run(
+        "UPDATE quarantine_attempts SET origin_env_id = 'env-a', repo_id = 'repo', owner_epoch = 1,
+           dispatch_fence = 1, ref_name = 'refs/akort/dispatch/d/in'"
+    ));
+    assert!(
+        run(
+            "UPDATE quarantine_attempts SET pack_names = 'p1', state = 'staged', staged_at_ms = 5,
+               pin_ed25519 = zeroblob(32)"
+        ),
+        "packs are recorded once the attempt is staged"
+    );
+    for (column, value) in [
+        ("origin_env_id", "'env-b'"),
+        ("repo_id", "'other'"),
+        ("owner_epoch", "2"),
+        ("dispatch_fence", "2"),
+        ("ref_name", "'refs/akort/dispatch/x/in'"),
+        ("pack_names", "'p2'"),
+        ("origin_env_id", "NULL"),
+        ("pack_names", "NULL"),
+        (
+            "pin_ed25519",
+            "x'0101010101010101010101010101010101010101010101010101010101010101'",
+        ),
+        ("pin_ed25519", "NULL"),
+    ] {
+        assert!(
+            !run(&format!(
+                "UPDATE quarantine_attempts SET {column} = {value}"
+            )),
+            "{column} := {value}"
+        );
+    }
+    assert!(
+        run("UPDATE quarantine_attempts SET pinned_at_ms = 9, gc_due_at_ms = 10"),
+        "pin and GC columns stay writable"
+    );
+}
+
+#[tokio::test]
+async fn peer_outbox_payload_is_never_updated() {
+    let (_dir, conn) = fresh_db("migration-0011-outbox");
+    conn.execute(
+        "INSERT INTO peer_outbox (dest_env_id, message_id, payload, owner_epoch, dispatch_fence, state,
+           created_cursor)
+         VALUES ('env-a', 'm', x'01', 1, 1, 'pending', 1)",
+        [],
+    )
+    .expect("outbox row");
+    let run = |sql: &str| conn.execute(sql, []).is_ok();
+    assert!(run("UPDATE peer_outbox SET state = 'sent'"));
+    assert!(!run("UPDATE peer_outbox SET payload = x'02'"));
+    assert!(
+        !run("UPDATE peer_outbox SET payload = x'01'"),
+        "even an identical rewrite is refused"
+    );
+    assert!(!run("UPDATE peer_outbox SET owner_epoch = 2"));
+    assert!(!run("UPDATE peer_outbox SET dispatch_fence = 2"));
+}
+
+#[tokio::test]
+async fn mesh_roots_seen_keys_each_root_once_per_kind() {
+    let (_dir, conn) = fresh_db("migration-0011-roots");
+    let insert = |kind: &str, path: &str| {
+        conn.execute(
+            "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
+             VALUES (?1, ?2, 'boot', 1, 1)",
+            params![kind, path],
+        )
+        .is_ok()
+    };
+    assert!(insert("work_root", "/w"));
+    assert!(insert("cgroup_runs", "/w"), "kinds are keyed separately");
+    assert!(!insert("work_root", "/w"));
+    assert!(!insert("state_root", "/s"), "unknown kind");
+}
+
+/// A 0010 database with every mesh table populated by terminal rows and one row of each active kind.
+fn seed_0010_mesh_rows(conn: &Connection) {
+    for (n, state) in TERMINAL_STATES.into_iter().enumerate() {
+        conn.execute(
+            "INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id, peer_env_id,
+               owner_epoch, dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state,
+               updated_cursor)
+             VALUES (?1, 'mission', ?1, 'agent', 'env-peer', 1, 1, 'b', 't', 10, ?2, 1)",
+            params![format!("t{n}"), state],
+        )
+        .expect("terminal dispatch");
+    }
+    conn.execute_batch(
+        "INSERT INTO quarantine_attempts (dispatch_id, attempt_id, direction, state, tip_sha)
+         VALUES ('t0', 'a0', 'peer_receive', 'staged', 'tip'),
+                ('t1', 'a1', 'origin_return', 'staged', 'tip');",
+    )
+    .expect("attempts");
+}
+
+const ACTIVE_0010_DISPATCH: &str =
+    "INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id, peer_env_id,
+       owner_epoch, dispatch_fence, base_sha, dispatched_sha, lease_expires_at, state, updated_cursor)
+     VALUES (?1, 'mission', ?1, 'agent', 'env-peer', 1, 1, 'b', 't', 10, ?2, 1)";
+
+fn dispatch_start(conn: &Connection, id: &str) -> (Option<Vec<u8>>, Option<i64>) {
+    conn.query_row(
+        "SELECT start_request, start_acked_at_ms FROM remote_dispatches WHERE dispatch_id = ?1",
+        params![id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .expect("dispatch")
+}
+
+#[tokio::test]
+async fn a_quiescent_0010_db_upgrades_cleanly() {
+    let (dir, conn) = fresh_db("migration-0011-quiescent");
+    conn.execute_batch(ROLLBACK_0011).expect("0010 shape");
+    seed_0010_mesh_rows(&conn);
+    drop(conn);
+    let conn = reopen_and_migrate(&dir);
+    assert_peer_lane_schema(&conn);
+    for n in 0..TERMINAL_STATES.len() {
+        assert_eq!(
+            dispatch_start(&conn, &format!("t{n}")),
+            (Some(Vec::new()), Some(0)),
+            "terminal legacy rows carry an empty Start"
+        );
+    }
+    assert!(
+        conn.execute(
+            "UPDATE remote_dispatches SET state = 'failed', wip_removed_at_ms = 1 WHERE dispatch_id = 't0'",
+            []
+        )
+        .is_ok(),
+        "terminal legacy rows never meet the evidence trigger"
+    );
+}
+
+#[tokio::test]
+async fn terminal_backfill_leaves_active_rows_untouched() {
+    let (dir, conn) = fresh_db("migration-0011-backfill-active");
+    conn.execute_batch(ROLLBACK_0011).expect("0010 shape");
+    seed_0010_mesh_rows(&conn);
+    let active = [
+        "staging",
+        "dispatched",
+        "running",
+        "completing",
+        "cancel_requested",
+        "pending_credential_expiry",
+    ];
+    for state in active {
+        conn.execute(ACTIVE_0010_DISPATCH, params![format!("a-{state}"), state])
+            .expect("active dispatch");
+    }
+    drop(conn);
+    let conn = reopen_and_migrate(&dir);
+    for state in active {
+        assert_eq!(
+            dispatch_start(&conn, &format!("a-{state}")),
+            (None, None),
+            "{state} keeps no Start"
+        );
+    }
+    for n in 0..TERMINAL_STATES.len() {
+        assert_eq!(
+            dispatch_start(&conn, &format!("t{n}")),
+            (Some(Vec::new()), Some(0))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_0010_upgrade_leaves_every_staged_attempt_unpinned() {
+    let (dir, conn) = fresh_db("migration-0011-backfill-pins");
+    conn.execute_batch(ROLLBACK_0011).expect("0010 shape");
+    seed_0010_mesh_rows(&conn);
+    conn.execute(PEER_DISPATCH, []).expect("legacy lane");
+    conn.execute(
+        "INSERT INTO quarantine_attempts (dispatch_id, attempt_id, direction, state, tip_sha)
+         VALUES ('d1', 'a-d1', 'peer_receive', 'staged', 'tip')",
+        [],
+    )
+    .expect("attempt of a legacy lane");
+    drop(conn);
+    let conn = reopen_and_migrate(&dir);
+    let rows: Vec<(String, String, bool)> = conn
+        .prepare(
+            "SELECT attempt_id, direction,
+                    pinned_at_ms IS NULL AND origin_env_id IS NULL AND gc_due_at_ms IS NULL
+             FROM quarantine_attempts ORDER BY attempt_id",
+        )
+        .expect("prepare")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    let unpinned =
+        |attempt: &str, direction: &str| (attempt.to_owned(), direction.to_owned(), true);
+    assert_eq!(
+        rows,
+        vec![
+            unpinned("a-d1", "peer_receive"),
+            unpinned("a0", "peer_receive"),
+            unpinned("a1", "origin_return"),
+        ],
+        "no legacy attempt is pinned, bound or scheduled for GC"
+    );
+}
+
+#[tokio::test]
+async fn a_db_stamped_with_a_draft_0011_is_refused_by_checksum() {
+    // FNV-64 of the draft 0011 (lane fence columns only) that earlier dev builds recorded.
+    const DRAFT_0011_CHECKSUM: &str = "b74cfe87eaf61feb";
+    let (dir, conn) = fresh_db("migration-0011-draft");
+    conn.execute(
+        "UPDATE schema_migrations SET checksum = ?1 WHERE version = 11",
+        params![DRAFT_0011_CHECKSUM],
+    )
+    .expect("stamp the draft checksum");
+    drop(conn);
+    let opened = AkortDaemon::open(
+        DaemonConfig::new(dir.path())
+            .with_environment(ENV, ENV)
+            .with_clock(clock()),
+    );
+    match opened {
+        Err(DaemonError::MigrationChecksum {
+            version, recorded, ..
+        }) => assert_eq!((version, recorded.as_str()), (11, DRAFT_0011_CHECKSUM)),
+        Err(other) => panic!("expected a checksum refusal, got {other}"),
+        Ok(daemon) => {
+            shutdown(daemon);
+            panic!("a draft-0011 database opened");
+        }
+    }
+}
+
+fn plan(conn: &Connection, sql: &str) -> String {
+    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("explain")
+        .query_map([], |row| row.get::<_, String>(3))
+        .expect("plan")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("rows")
+        .join("\n")
+}
+
+fn assert_uses(conn: &Connection, sql: &str, index: &str) {
+    let plan = plan(conn, sql);
+    assert!(
+        plan.contains(&format!("INDEX {index}")) && !plan.contains("TEMP B-TREE"),
+        "expected {index} without a sort in:\n{plan}"
+    );
+}
+
+#[tokio::test]
+async fn gc_scan_uses_the_partial_index() {
+    let (_dir, conn) = fresh_db("migration-0011-explain-gc");
+    assert_uses(
+        &conn,
+        "SELECT dispatch_id, attempt_id FROM quarantine_attempts
+         WHERE direction = 'peer_receive' AND state = 'staged' AND pinned_at_ms IS NULL
+           AND gc_done_at_ms IS NULL AND gc_due_at_ms <= 100
+         ORDER BY gc_due_at_ms LIMIT 64",
+        "quarantine_attempts_gc_idx",
+    );
+}
+
+#[tokio::test]
+async fn active_dispatch_scan_uses_the_state_index() {
+    let (_dir, conn) = fresh_db("migration-0011-explain-state");
+    assert_uses(
+        &conn,
+        "SELECT dispatch_id FROM remote_dispatches
+         WHERE state IN ('staging','dispatched','running','completing','cancel_requested','pending_credential_expiry')",
+        "remote_dispatches_state_idx",
+    );
+}
+
+#[tokio::test]
+async fn wip_gc_scan_uses_the_partial_index() {
+    let (_dir, conn) = fresh_db("migration-0011-explain-wip");
+    assert_uses(
+        &conn,
+        "SELECT dispatch_id FROM remote_dispatches
+         WHERE wip_removed_at_ms IS NULL
+           AND state IN ('completed','no_change','cancelled','failed','dispatch_orphaned_on_offline_peer')
+         LIMIT 64",
+        "remote_dispatches_wip_gc_idx",
+    );
+}
+
+#[tokio::test]
+async fn held_slot_scan_uses_the_partial_index() {
+    let (_dir, conn) = fresh_db("migration-0011-explain-slot");
+    assert_uses(
+        &conn,
+        "SELECT dispatch_id FROM dispatch_worktrees WHERE slot_released_at_ms IS NULL AND slot_id <> ''",
+        "dispatch_worktrees_slot_held_idx",
+    );
+}
+
+#[tokio::test]
+async fn unproven_command_scan_uses_the_partial_index() {
+    let (_dir, conn) = fresh_db("migration-0011-explain-unproven");
+    assert_uses(
+        &conn,
+        "SELECT command_id FROM remote_commands
+         WHERE sandbox_cgroup_path IS NOT NULL AND sandbox_exited_at_ms IS NULL",
+        "remote_commands_unproven_idx",
+    );
+}
+
+type Rows = Vec<Vec<rusqlite::types::Value>>;
+
+fn all_rows(conn: &Connection, sql: &str) -> Rows {
+    let mut stmt = conn.prepare(sql).expect("prepare");
+    let width = stmt.column_count();
+    stmt.query_map([], |row| (0..width).map(|i| row.get(i)).collect())
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows")
+}
+
+/// The digests released databases recorded for 0001..=0011; shipped bytes must never drift from them.
+const RELEASED_CHECKSUMS: [(i64, &str); 11] = [
+    (1, "c1082fecc47670fc"),
+    (2, "939f899fd57b23e8"),
+    (3, "c0bbb985d0cb7b12"),
+    (4, "374ab8d935cfa784"),
+    (5, "e7657113b931d014"),
+    (6, "b28563215ef5a6e3"),
+    (7, "9754b06b2879adc5"),
+    (8, "2a08114eae3359ea"),
+    (9, "b43fd1a23fd7330b"),
+    (10, "014779fc37873220"),
+    (11, "beb71ead4b10831c"),
+];
+
+fn released(through: i64) -> Rows {
+    RELEASED_CHECKSUMS
+        .iter()
+        .filter(|(v, _)| *v <= through)
+        .map(|(v, sum)| vec![(*v).into(), (*sum).to_owned().into()])
+        .collect()
+}
+
+#[test]
+fn shipped_migrations_1_through_11_keep_their_released_checksums() {
+    let shipped: Rows = MIGRATION_SQLS[..11]
+        .iter()
+        .map(|(v, sql)| vec![(*v).into(), digest_hex(&[sql.as_bytes()]).into()])
+        .collect();
+    assert_eq!(shipped, released(11));
+}
+
+const CHECKSUMS: &str = "SELECT version, checksum FROM schema_migrations ORDER BY version";
+
+/// Tables the predecessor populated, each read in a stable order.
+fn predecessor_tables(last_version: i64) -> Vec<&'static str> {
+    let mut tables = vec![
+        "SELECT * FROM receipts ORDER BY actor, device_id, environment_id, client_request_id",
+        "SELECT * FROM custom_role_bases ORDER BY role_key",
+        "SELECT * FROM scope_ledgers ORDER BY mission_id, agent_id",
+    ];
+    if last_version >= 11 {
+        tables.push("SELECT * FROM mesh_roots_seen ORDER BY kind, path");
+    }
+    tables
+}
+
+/// A real database built by the shipped migrator through `last_version`, holding 0004-era receipts
+/// plus rows native to 0008 (and 0011 when reached).
+fn seed_wave4_predecessor(name: &str, last_version: i64) -> (TestDir, Vec<Rows>) {
+    let dir = TestDir::new(name);
+    let mut conn = db(&dir);
+    seed_0004_schema(&conn);
+    conn.execute(
+        "INSERT INTO environment (singleton, environment_id, stream_epoch, created_at) VALUES (1, ?1, ?2, ?3)",
+        params![ENV, STREAM_EPOCH, "2026-11-01T00:00:00Z"],
+    )
+    .expect("insert environment");
+    let target = v1::Target {
+        environment_id: ENV.into(),
+        mission_id: Some(MISSION_ID.into()),
+        entity_id: Some(AGENT_ROOT.into()),
+        owner_epoch: 1,
+        ..Default::default()
+    };
+    for (n, device) in [DEVICE_A, DEVICE_B].into_iter().enumerate() {
+        let request_id = format!("req-wave4-{n}");
+        let request = queue_request(&request_id, device, target.clone(), "message-1");
+        let receipt = make_receipt(
+            &request_id,
+            target.clone(),
+            &format!("queue-{n}"),
+            n as u64 + 1,
+        );
+        insert_0004_receipt(
+            &conn,
+            PRINCIPAL_SHARED,
+            device,
+            &request_id,
+            "QueueMessage",
+            &request.encode_to_vec(),
+            &receipt.encode_to_vec(),
+            n as i64 + 1,
+            RECEIPT_FORMAT_VERSION,
+        );
+    }
+    migrate_through(&mut conn, last_version).expect("migrate the predecessor");
+    conn.execute(
+        "INSERT INTO custom_role_bases (role_key, base_role, updated_at)
+         VALUES ('custom:docs', 'implementer', '2026-11-02T00:00:00Z')",
+        [],
+    )
+    .expect("0008-native role base");
+    conn.execute(
+        "INSERT INTO scope_ledgers (mission_id, agent_id, plan_node_id, revision, body, updated_at)
+         VALUES (?1, ?2, 'node-1', 3, ?3, '2026-11-02T00:00:00Z')",
+        params![MISSION_ID, AGENT_ROOT, lead_scope().encode_to_vec()],
+    )
+    .expect("0008-native scope ledger");
+    if last_version >= 11 {
+        conn.execute(
+            "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
+             VALUES ('work_root', '/srv/akort/old-work', 'boot-0011', 1, 2)",
+            [],
+        )
+        .expect("0011-native row");
+    }
+    assert_eq!(all_rows(&conn, CHECKSUMS), released(last_version));
+    let snapshot = predecessor_tables(last_version)
+        .into_iter()
+        .map(|sql| all_rows(&conn, sql))
+        .collect::<Vec<_>>();
+    assert_eq!(snapshot[0].len(), 2);
+    assert!(snapshot.iter().all(|rows| !rows.is_empty()));
+    (dir, snapshot)
+}
+
+fn lead_scope() -> v1::LeadScope {
+    v1::LeadScope {
+        objective: "ship wave 4".into(),
+        in_scope: vec!["crates/akort-daemon".into()],
+        invariants: vec!["0001..=0011 bytes never change".into()],
+        ..Default::default()
+    }
+}
+
+/// The ledger reads back through the production decoder after the upgrade.
+fn assert_scope_survives(conn: &Connection) {
+    let target = v1::Target {
+        environment_id: ENV.into(),
+        mission_id: Some(MISSION_ID.into()),
+        entity_id: Some(AGENT_ROOT.into()),
+        ..Default::default()
+    };
+    let scope = akort_daemon::plan_engine::scope::get_scope(conn, &target).expect("scope reads");
+    assert_eq!(
+        (scope.objective, scope.in_scope, scope.invariants),
+        (
+            lead_scope().objective,
+            lead_scope().in_scope,
+            lead_scope().invariants
+        )
+    );
+}
+
+fn assert_wave4_upgrade(name: &str, last_version: i64) {
+    let (dir, before) = seed_wave4_predecessor(name, last_version);
+    let shipped_0012 = digest_hex(&[MIGRATION_SQLS[11].1.as_bytes()]);
+    for pass in ["upgrade", "reopen"] {
+        shutdown(open_plain(&dir, ENV, clock()));
+        let conn = db(&dir);
+        let after = all_rows(&conn, CHECKSUMS);
+        assert_eq!(after.len(), 12, "{pass}: 1..=12 are applied");
+        assert_eq!(
+            &after[..11],
+            released(11).as_slice(),
+            "{pass}: 1..=11 keep their released checksums"
+        );
+        assert_eq!(
+            after[11],
+            vec![12.into(), shipped_0012.clone().into()],
+            "{pass}: 0012 records the shipped sql"
+        );
+        let rows = predecessor_tables(last_version)
+            .into_iter()
+            .map(|sql| all_rows(&conn, sql))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, before, "{pass}: predecessor rows survive");
+        assert_scope_survives(&conn);
+    }
+    assert_wave4_schema(&db(&dir));
+}
+
+#[tokio::test]
+async fn wave4_0012_upgrade_from_a_real_0008_db() {
+    assert_wave4_upgrade("migration-0012-from-0008", 8);
+}
+
+#[tokio::test]
+async fn wave4_0012_upgrade_from_a_real_0011_db() {
+    assert_wave4_upgrade("migration-0012-from-0011", 11);
+}
+
+/// Everything 0012 adds; its triggers and indexes go with their tables.
+const ROLLBACK_0012: &str = "
+    DROP TABLE thread_read_grants;
+    DROP TABLE account_sources;
+    DROP TABLE model_approval_policies;
+    DROP TABLE model_approval_bindings;
+    DROP TABLE update_resume_list;
+    DROP TABLE update_activations;
+    DROP TABLE rotation_attempts;
+    DROP TABLE import_sessions;
+    DROP TABLE design_approvals;
+    DROP TABLE browser_tab_policies;
+    DROP TABLE lane_completion_witnesses;
+    DELETE FROM schema_migrations WHERE version = 12;";
+
+const SCHEMA: &str = "SELECT type, name, tbl_name, sql FROM sqlite_master
+                      WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name";
+
+#[tokio::test]
+async fn wave4_0012_upgrade_keeps_receipts_the_daemon_wrote() {
+    let reference = TestDir::new("migration-0012-native-reference");
+    let mut conn = db(&reference);
+    migrate_through(&mut conn, 11).expect("reference 0011 schema");
+    let schema_0011 = all_rows(&conn, SCHEMA);
+    drop(conn);
+
+    let dir = TestDir::new("migration-0012-native");
+    let daemon = open_seeded(&dir, clock());
+    install_probe_policy(&daemon).await;
+    shutdown(daemon);
+    let conn = db(&dir);
+    conn.execute_batch(ROLLBACK_0012).expect("0011 shape");
+    assert_eq!(
+        all_rows(&conn, SCHEMA),
+        schema_0011,
+        "the rollback is a real 0011 schema"
+    );
+    assert_eq!(all_rows(&conn, CHECKSUMS), released(11));
+    let receipts = all_rows(&conn, predecessor_tables(11)[0]);
+    assert!(!receipts.is_empty(), "the daemon wrote receipts at 0011");
+    drop(conn);
+
+    for pass in ["upgrade", "reopen"] {
+        shutdown(open_seeded(&dir, clock()));
+        let conn = db(&dir);
+        let after = all_rows(&conn, CHECKSUMS);
+        assert_eq!(
+            &after[..11],
+            released(11).as_slice(),
+            "{pass}: released checksums"
+        );
+        assert_eq!(after.len(), 12, "{pass}: 0012 applied once");
+        assert_eq!(
+            all_rows(&conn, predecessor_tables(11)[0]),
+            receipts,
+            "{pass}: daemon-written receipts survive"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wave4_0012_on_a_fresh_db() {
+    let (_dir, conn) = fresh_db("migration-0012-fresh");
+    assert_wave4_schema(&conn);
+}
+
+#[tokio::test]
+async fn a_db_with_a_tampered_0012_checksum_is_refused() {
+    let (dir, conn) = fresh_db("migration-0012-tampered");
+    conn.execute(
+        "UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 12",
+        [],
+    )
+    .expect("tamper");
+    drop(conn);
+    match AkortDaemon::open(
+        DaemonConfig::new(dir.path())
+            .with_environment(ENV, ENV)
+            .with_clock(clock()),
+    ) {
+        Err(DaemonError::MigrationChecksum {
+            version, recorded, ..
+        }) => assert_eq!((version, recorded.as_str()), (12, "tampered")),
+        Err(other) => panic!("expected a checksum refusal, got {other}"),
+        Ok(daemon) => {
+            shutdown(daemon);
+            panic!("a tampered-0012 database opened");
+        }
+    }
+}
+
+const WAVE4_TABLES: [&str; 11] = [
+    "thread_read_grants",
+    "account_sources",
+    "model_approval_policies",
+    "model_approval_bindings",
+    "update_activations",
+    "update_resume_list",
+    "rotation_attempts",
+    "import_sessions",
+    "design_approvals",
+    "browser_tab_policies",
+    "lane_completion_witnesses",
+];
+
+/// `None` means the write must be accepted; `Some(text)` means it must be refused with exactly that constraint.
+type Case = (&'static str, Option<&'static str>, String);
+
+fn ok(name: &'static str, sql: &str) -> Case {
+    (name, None, sql.to_owned())
+}
+
+fn refused(name: &'static str, reason: &'static str, sql: &str) -> Case {
+    (name, Some(reason), sql.to_owned())
+}
+
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn grant_row(id: &str, kind: &str, thread: &str) -> String {
+    format!(
+        "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id,
+           target_thread_id, target_mission_id, created_at_ms)
+         VALUES ({id}, 'owner', '{kind}', 'p', '{thread}', 'm', 1)"
+    )
+}
+
+fn account_row(id: &str, kind: &str, owner: &str, enabled: i64, secret: &str, url: &str) -> String {
+    let (home, url) = if kind == "local" {
+        ("'/s/accounts/claude/a'".to_owned(), "NULL".to_owned())
+    } else {
+        ("NULL".to_owned(), format!("'{url}'"))
+    };
+    format!(
+        "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+           priority, enabled, refresh_owner, home_path, base_url, secret_ref, created_at_ms, updated_at_ms)
+         VALUES ('{id}', 'claude', 'org-1', '{kind}', 0, {enabled}, '{owner}', {home}, {url},
+                 '{secret}', 1, 1)"
+    )
+}
+
+fn binding_row(id: &str, state: &str) -> String {
+    let (decided_at, decided_by, used_at) = match state {
+        "pending" => ("NULL", "NULL", "NULL"),
+        "used" => ("2", "'owner'", "3"),
+        _ => ("2", "'owner'", "NULL"),
+    };
+    format!(
+        "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+           reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
+           decided_at_ms, decided_by, used_at_ms)
+         VALUES ('{id}', 'implementer', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1,
+                 '{state}', 1, {decided_at}, {decided_by}, {used_at})"
+    )
+}
+
+fn import_row(id: &str, kind: &str, state: &str) -> String {
+    format!(
+        "INSERT INTO import_sessions (import_id, actor, source_kind, source_path, state, created_at_ms,
+           updated_at_ms) VALUES ('{id}', 'owner', '{kind}', '/r', '{state}', 1, 1)"
+    )
+}
+
+fn design_row(node: &str, kind: &str, artifact: &str, state: &str) -> String {
+    let decided = if state == "pending" {
+        "NULL, NULL"
+    } else {
+        "'owner', 2"
+    };
+    format!(
+        "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref,
+           content_digest, gate_state, approver, decided_at_ms, created_at_ms)
+         VALUES ('p', '{node}', 1, '{kind}', '{artifact}', 'd', '{state}', {decided}, 1)"
+    )
+}
+
+fn tab_row(id: &str, tab: &str, attachment: &str, approval: &str) -> String {
+    format!(
+        "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id,
+           document_id, origin, attachment, external_origin_approval, created_at_ms)
+         VALUES ('{id}', 'agent', 'm', 'prof', '{tab}', '0', 'doc', 'https://a.test', '{attachment}',
+                 '{approval}', 1)"
+    )
+}
+
+fn witness_row(attempt: i64, test_ids: &str, red_sha: &str, red_excerpt: &str) -> String {
+    format!(
+        "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids,
+           red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code,
+           green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at)
+         VALUES ('p', 'n', {attempt}, 'cargo test', '{test_ids}', '{red_sha}', 101, 'dr', {red_excerpt},
+                 '{SHA_A}', 0, 'dg', 'ok', '{SHA_A}', '1 file', 1, 0, 1)"
+    )
+}
+
+fn wave4_cases() -> Vec<Case> {
+    let a =
+        |id, kind, owner, enabled, secret, url| account_row(id, kind, owner, enabled, secret, url);
+    vec![
+        ok("a read grant", &grant_row("'g1'", "principal", "t")),
+        refused(
+            "a grant inserted revoked",
+            "a read grant starts active",
+            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms, revoked_at_ms, revoked_by) VALUES ('g5', 'owner', 'agent', 'q', 't', 'm', 1, 2, 'owner')",
+        ),
+        refused(
+            "a second active grant for one pair",
+            "thread_read_grants rows are never replaced",
+            &grant_row("'g2'", "principal", "t"),
+        ),
+        refused(
+            "an unknown grantee kind",
+            "thread_read_grants_grantee_kind",
+            &grant_row("'g3'", "device", "t3"),
+        ),
+        refused(
+            "a NULL grant id",
+            "NOT NULL constraint failed: thread_read_grants.grant_id",
+            &grant_row("NULL", "principal", "t4"),
+        ),
+        refused(
+            "a revocation without its revoker",
+            "thread_read_grants_revoker",
+            "UPDATE thread_read_grants SET revoked_at_ms = 2 WHERE grant_id = 'g1'",
+        ),
+        refused(
+            "retargeting a grant",
+            "a read grant is immutable",
+            "UPDATE thread_read_grants SET target_thread_id = 'other' WHERE grant_id = 'g1'",
+        ),
+        refused(
+            "renaming a grant",
+            "a read grant is immutable",
+            "UPDATE thread_read_grants SET grant_id = 'g9' WHERE grant_id = 'g1'",
+        ),
+        ok(
+            "revoking it",
+            "UPDATE thread_read_grants SET revoked_at_ms = 2, revoked_by = 'owner' WHERE grant_id = 'g1'",
+        ),
+        refused(
+            "reviving a revoked grant",
+            "a read grant is immutable",
+            "UPDATE thread_read_grants SET revoked_at_ms = NULL, revoked_by = NULL WHERE grant_id = 'g1'",
+        ),
+        ok(
+            "a local source",
+            &a("a1", "local", "local_harness", 1, "keychain:a1", ""),
+        ),
+        refused(
+            "a second enabled refresh owner for one provider account",
+            "account_sources rows are never replaced",
+            &a(
+                "a2",
+                "cliproxy",
+                "cliproxy",
+                1,
+                "keychain:proxy",
+                "https://proxy.test",
+            ),
+        ),
+        ok(
+            "the same provider account disabled behind the proxy",
+            &a(
+                "a2",
+                "cliproxy",
+                "cliproxy",
+                0,
+                "keychain:proxy",
+                "https://proxy.test",
+            ),
+        ),
+        refused(
+            "enabling the second owner",
+            "account_sources rows are never replaced",
+            "UPDATE account_sources SET enabled = 1 WHERE account_id = 'a2'",
+        ),
+        refused(
+            "an unknown source kind",
+            "account_sources_source_kind",
+            &a("a3", "remote", "none", 0, "vault:r", "https://r.test"),
+        ),
+        refused(
+            "an unknown provider",
+            "account_sources_provider",
+            &a("a3", "custom", "none", 0, "vault:r", "https://r.test")
+                .replace("'claude'", "'anthropic'"),
+        ),
+        refused(
+            "a raw key in secret_ref",
+            "account_sources_secret_ref",
+            &a(
+                "a4",
+                "custom",
+                "none",
+                0,
+                "sk-ant-raw",
+                "https://gw.test/v1",
+            ),
+        ),
+        refused(
+            "credentials in the base url",
+            "account_sources_base_url",
+            &a(
+                "a4",
+                "custom",
+                "none",
+                0,
+                "vault:gw",
+                "https://user:pass@gw.test/v1",
+            ),
+        ),
+        refused(
+            "a non-http base url",
+            "account_sources_base_url",
+            &a("a4", "custom", "none", 0, "vault:gw", "file:///etc/passwd"),
+        ),
+        ok(
+            "a custom source with a vault ref",
+            &a("a4", "custom", "none", 0, "vault:gw", "https://gw.test/v1"),
+        ),
+        refused(
+            "a local source without its isolated home",
+            "account_sources_local_home",
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, created_at_ms, updated_at_ms) VALUES ('a5', 'codex', 'u5', 'local', 0, 0, 'local_harness', 1, 1)",
+        ),
+        refused(
+            "a cliproxy source refreshed by the local harness",
+            "account_sources_local_owner",
+            &a(
+                "a6",
+                "cliproxy",
+                "local_harness",
+                0,
+                "keychain:p",
+                "https://proxy.test",
+            ),
+        ),
+        ok(
+            "bumping a generation",
+            "UPDATE account_sources SET generation = 2 WHERE account_id = 'a1'",
+        ),
+        refused(
+            "a generation that goes backwards",
+            "account generation never decreases",
+            "UPDATE account_sources SET generation = 1 WHERE account_id = 'a1'",
+        ),
+        refused(
+            "an endpoint change without a bump",
+            "an account binding change must bump its generation",
+            "UPDATE account_sources SET base_url = 'https://gw2.test/v1' WHERE account_id = 'a4'",
+        ),
+        refused(
+            "a secret change without a bump",
+            "an account binding change must bump its generation",
+            "UPDATE account_sources SET secret_ref = 'vault:gw2' WHERE account_id = 'a4'",
+        ),
+        ok(
+            "an endpoint change with a bump",
+            "UPDATE account_sources SET base_url = 'https://gw2.test/v1', generation = 2 WHERE account_id = 'a4'",
+        ),
+        refused(
+            "a query string in the base url",
+            "account_sources_base_url",
+            &a(
+                "a7",
+                "custom",
+                "none",
+                0,
+                "vault:gw",
+                "https://gw.test/v1?key=raw",
+            ),
+        ),
+        refused(
+            "a fragment in the base url",
+            "account_sources_base_url",
+            &a(
+                "a7",
+                "custom",
+                "none",
+                0,
+                "vault:gw",
+                "https://gw.test/v1#raw",
+            ),
+        ),
+        ok(
+            "a Windows drive-letter home",
+            r"INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, home_path, created_at_ms, updated_at_ms) VALUES ('w1', 'codex', 'w1', 'local', 0, 1, 'local_harness', 'C:\Users\me\akort\w1', 1, 1)",
+        ),
+        ok(
+            "a Windows UNC home",
+            r"INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, home_path, created_at_ms, updated_at_ms) VALUES ('w2', 'codex', 'w2', 'local', 0, 1, 'local_harness', '\\server\share\w2', 1, 1)",
+        ),
+        refused(
+            "an empty home",
+            "account_sources_home_path",
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, home_path, created_at_ms, updated_at_ms) VALUES ('w3', 'codex', 'w3', 'local', 0, 1, 'local_harness', '', 1, 1)",
+        ),
+        refused(
+            "deleting an account",
+            "accounts are disabled, never deleted",
+            "DELETE FROM account_sources WHERE account_id = 'a4'",
+        ),
+        ok(
+            "an approval policy",
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('implementer', 'gpt-6.3-astra', 1, 20, 1, 1)",
+        ),
+        refused(
+            "a quota floor over 100%",
+            "model_approval_policies_quota_pct",
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('lead', 'm', 0, 101, 1, 1)",
+        ),
+        refused(
+            "a policy change without a bump",
+            "a policy change must bump its revision",
+            "UPDATE model_approval_policies SET require_owner_approval = 0 WHERE role = 'implementer'",
+        ),
+        ok(
+            "a policy change with a bump",
+            "UPDATE model_approval_policies SET require_owner_approval = 0, policy_revision = 2 WHERE role = 'implementer'",
+        ),
+        refused(
+            "deleting a policy",
+            "policies are relaxed by a revision bump, never deleted",
+            "DELETE FROM model_approval_policies WHERE role = 'implementer'",
+        ),
+        ok("a pending binding", &binding_row("ap1", "pending")),
+        refused(
+            "a second live binding for the exact tuple",
+            "model_approval_bindings rows are never replaced",
+            &binding_row("ap2", "pending"),
+        ),
+        refused(
+            "an unknown binding state",
+            "model_approval_bindings_state",
+            &format!(
+                "DROP TRIGGER model_approval_bindings_insert_pending; {}",
+                binding_row("ap3", "expired").replace("'high'", "'low'")
+            ),
+        ),
+        refused(
+            "a binding inserted approved",
+            "an approval binding starts pending",
+            &binding_row("ap3", "approved").replace("'high'", "'low'"),
+        ),
+        refused(
+            "using a pending binding",
+            "approval bindings move pending -> approved|denied -> used only",
+            "UPDATE model_approval_bindings SET state = 'used', decided_at_ms = 2, decided_by = 'owner', used_at_ms = 3 WHERE approval_id = 'ap1'",
+        ),
+        ok(
+            "approving it",
+            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2, decided_by = 'owner' WHERE approval_id = 'ap1'",
+        ),
+        ok(
+            "using it",
+            "UPDATE model_approval_bindings SET state = 'used', used_at_ms = 3 WHERE approval_id = 'ap1'",
+        ),
+        refused(
+            "reusing a used binding",
+            "approval bindings move pending -> approved|denied -> used only",
+            "UPDATE model_approval_bindings SET state = 'approved', used_at_ms = NULL WHERE approval_id = 'ap1'",
+        ),
+        ok(
+            "a new binding once the old one is used",
+            &binding_row("ap2", "pending"),
+        ),
+        refused(
+            "rebinding to another account generation",
+            "an approval binding tuple is immutable",
+            "UPDATE model_approval_bindings SET account_generation = 2 WHERE approval_id = 'ap2'",
+        ),
+        ok(
+            "an update",
+            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1); INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'agent', 1)",
+        ),
+        refused(
+            "an activation inserted committed",
+            "an activation starts uncommitted",
+            "INSERT INTO update_activations (update_id, listed_at_ms, activation_committed, activation_committed_at_ms) VALUES ('u2', 1, 1, 1)",
+        ),
+        refused(
+            "a resume entry inserted resumed",
+            "a resume entry starts unresumed",
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms, resumed_at_ms) VALUES ('u1', 'agent-2', 1, 2)",
+        ),
+        refused(
+            "a NULL update id",
+            "NOT NULL constraint failed: update_activations.update_id",
+            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES (NULL, 1)",
+        ),
+        refused(
+            "a resume entry for an unknown update",
+            "FOREIGN KEY constraint failed",
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u-none', 'agent', 1)",
+        ),
+        refused(
+            "resuming before the activation commits",
+            "agents resume only after the activation commits",
+            "UPDATE update_resume_list SET resumed_at_ms = 2 WHERE update_id = 'u1'",
+        ),
+        refused(
+            "a committed flag without its timestamp",
+            "update_activations_committed_at",
+            "UPDATE update_activations SET activation_committed = 1 WHERE update_id = 'u1'",
+        ),
+        ok(
+            "committing the activation",
+            "UPDATE update_activations SET activation_committed = 1, activation_committed_at_ms = 2 WHERE update_id = 'u1'",
+        ),
+        refused(
+            "uncommitting it",
+            "a committed activation is final",
+            "UPDATE update_activations SET activation_committed = 0, activation_committed_at_ms = NULL WHERE update_id = 'u1'",
+        ),
+        ok(
+            "resuming the agent",
+            "UPDATE update_resume_list SET resumed_at_ms = 3 WHERE update_id = 'u1'",
+        ),
+        refused(
+            "resuming it twice",
+            "an agent resumes once per update",
+            "UPDATE update_resume_list SET resumed_at_ms = 4 WHERE update_id = 'u1'",
+        ),
+        ok(
+            "a rotation attempt",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id, to_account_id, reason, outcome, started_at_ms) VALUES ('r1', 'agent', 'claude', 'a1', 'a2', 'rate_limited', 'pending', 1)",
+        ),
+        refused(
+            "an attempt inserted finished",
+            "a rotation attempt starts pending",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms, finished_at_ms) VALUES ('r2', 'agent', 'claude', 'x', 'switched', 1, 2)",
+        ),
+        ok(
+            "an attempt with no target yet",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id, reason, outcome, started_at_ms) VALUES ('r3', 'agent', 'claude', 'a1', 'cooldown', 'pending', 1)",
+        ),
+        ok(
+            "assigning the target while switching",
+            "UPDATE rotation_attempts SET to_account_id = 'a4', outcome = 'switched', finished_at_ms = 2 WHERE attempt_id = 'r3'",
+        ),
+        refused(
+            "an unknown outcome",
+            "rotation_attempts_outcome",
+            "DROP TRIGGER rotation_attempts_insert_pending; INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms, finished_at_ms) VALUES ('r2', 'agent', 'claude', 'x', 'maybe', 1, 2)",
+        ),
+        refused(
+            "a finished attempt without its end",
+            "rotation_attempts_finished_at",
+            "UPDATE rotation_attempts SET outcome = 'switched' WHERE attempt_id = 'r1'",
+        ),
+        ok(
+            "finishing it",
+            "UPDATE rotation_attempts SET outcome = 'switched', finished_at_ms = 2 WHERE attempt_id = 'r1'",
+        ),
+        refused(
+            "retargeting a pending attempt",
+            "a rotation attempt is immutable once finished",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, to_account_id, reason, outcome, started_at_ms) VALUES ('r4', 'agent', 'claude', 'a1', 'x', 'pending', 1); UPDATE rotation_attempts SET to_account_id = 'a4' WHERE attempt_id = 'r4'",
+        ),
+        refused(
+            "reopening a finished attempt",
+            "a rotation attempt is immutable once finished",
+            "UPDATE rotation_attempts SET outcome = 'pending', finished_at_ms = NULL WHERE attempt_id = 'r1'",
+        ),
+        ok("an import preview", &import_row("i1", "repo", "previewed")),
+        refused(
+            "an unknown import state",
+            "import_sessions_state",
+            &format!(
+                "DROP TRIGGER import_sessions_insert_previewed; {}",
+                import_row("i2", "repo", "imported")
+            ),
+        ),
+        refused(
+            "an import inserted committed",
+            "an import starts previewed",
+            &import_row("i2", "repo", "committed"),
+        ),
+        refused(
+            "an unknown import source",
+            "import_sessions_source_kind",
+            &import_row("i2", "tarball", "previewed"),
+        ),
+        refused(
+            "committing an unstaged import",
+            "import sessions move previewed -> staged -> committed -> removed",
+            "UPDATE import_sessions SET state = 'committed' WHERE import_id = 'i1'",
+        ),
+        refused(
+            "moving an import to another path",
+            "an import identity is immutable",
+            "UPDATE import_sessions SET source_path = '/other' WHERE import_id = 'i1'",
+        ),
+        ok(
+            "staging",
+            "UPDATE import_sessions SET state = 'staged' WHERE import_id = 'i1'",
+        ),
+        ok(
+            "committing",
+            "UPDATE import_sessions SET state = 'committed' WHERE import_id = 'i1'",
+        ),
+        refused(
+            "cancelling a committed import",
+            "import sessions move previewed -> staged -> committed -> removed",
+            "UPDATE import_sessions SET state = 'cancelled' WHERE import_id = 'i1'",
+        ),
+        ok(
+            "removing it",
+            "UPDATE import_sessions SET state = 'removed' WHERE import_id = 'i1'",
+        ),
+        refused(
+            "reviving a removed import",
+            "import sessions move previewed -> staged -> committed -> removed",
+            "UPDATE import_sessions SET state = 'staged' WHERE import_id = 'i1'",
+        ),
+        ok(
+            "a pending design",
+            &design_row("n", "akort_design", "ui/home.akort.design.json", "pending"),
+        ),
+        refused(
+            "a native design under another extension",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", "ui/home.json", "pending"),
+        ),
+        refused(
+            "an unknown artifact kind",
+            "design_approvals_artifact_kind",
+            &design_row("n2", "sketch", "ui/home.sketch", "pending"),
+        ),
+        refused(
+            "a design inserted approved",
+            "a design revision starts pending or waived",
+            &design_row("n2", "external_fig", "figma://f", "approved"),
+        ),
+        refused(
+            "an over-long design digest",
+            "design_approvals_digest_len",
+            &design_row("n2", "external_fig", "figma://f", "pending")
+                .replace("'d'", "substr(hex(zeroblob(129)), 1, 129)"),
+        ),
+        refused(
+            "an unknown gate state",
+            "design_approvals_gate_state",
+            &format!(
+                "DROP TRIGGER design_approvals_insert_initial; {}",
+                design_row("n2", "external_fig", "figma://f", "skipped")
+            ),
+        ),
+        refused(
+            "an approval without an approver",
+            "design_approvals_approver",
+            "UPDATE design_approvals SET gate_state = 'approved', decided_at_ms = 2 WHERE node_id = 'n'",
+        ),
+        refused(
+            "swapping a pending artifact",
+            "a design revision is immutable",
+            "UPDATE design_approvals SET content_digest = 'd2' WHERE node_id = 'n'",
+        ),
+        refused(
+            "moving a design to another node",
+            "a design revision is immutable",
+            "UPDATE design_approvals SET node_id = 'n9' WHERE node_id = 'n'",
+        ),
+        ok(
+            "approving",
+            "UPDATE design_approvals SET gate_state = 'approved', approver = 'owner', decided_at_ms = 2 WHERE node_id = 'n'",
+        ),
+        refused(
+            "reopening an approved design",
+            "a design gate decision is final",
+            "UPDATE design_approvals SET gate_state = 'pending', approver = NULL, decided_at_ms = NULL WHERE node_id = 'n'",
+        ),
+        refused(
+            "a waiver without a reason",
+            "design_approvals_waiver",
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver, decided_at_ms, created_at_ms) VALUES ('p', 'w', 1, 'waived', 'owner', 1, 1)",
+        ),
+        ok(
+            "a waiver with a reason and no artifact",
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver, decided_at_ms, waiver_reason, created_at_ms) VALUES ('p', 'w', 1, 'waived', 'owner', 1, 'backend only', 1)",
+        ),
+        refused(
+            "a pending gate without an artifact",
+            "design_approvals_needs_artifact",
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, created_at_ms) VALUES ('p', 'x', 1, 'pending', 1)",
+        ),
+        ok(
+            "a tab binding",
+            &tab_row("b1", "7", "akort_tab_group", "pending"),
+        ),
+        refused(
+            "a duplicate active binding",
+            "browser_tab_policies rows are never replaced",
+            &tab_row("b2", "7", "akort_tab_group", "pending"),
+        ),
+        refused(
+            "an unattached tab",
+            "browser_tab_policies_attachment",
+            &tab_row("b3", "8", "any_tab", "not_required"),
+        ),
+        refused(
+            "a binding inserted approved",
+            "a browser binding starts live and undecided",
+            &tab_row("b3", "8", "user_attached", "approved"),
+        ),
+        refused(
+            "a binding inserted revoked",
+            "a browser binding starts live and undecided",
+            &tab_row("b3", "8", "user_attached", "pending")
+                .replace("created_at_ms)", "created_at_ms, revoked_at_ms)")
+                .replace("'pending', 1)", "'pending', 1, 2)"),
+        ),
+        refused(
+            "an unknown approval state",
+            "browser_tab_policies_approval",
+            &format!(
+                "DROP TRIGGER browser_tab_policies_insert_initial; {}",
+                tab_row("b3", "8", "user_attached", "granted")
+            ),
+        ),
+        refused(
+            "a NULL binding id",
+            "NOT NULL constraint failed: browser_tab_policies.binding_id",
+            &tab_row("b3", "8", "user_attached", "pending").replace("'b3'", "NULL"),
+        ),
+        refused(
+            "moving a binding to another document",
+            "a browser binding is immutable",
+            "UPDATE browser_tab_policies SET document_id = 'doc2' WHERE binding_id = 'b1'",
+        ),
+        ok(
+            "approving the external origin",
+            "UPDATE browser_tab_policies SET external_origin_approval = 'approved' WHERE binding_id = 'b1'",
+        ),
+        refused(
+            "flipping an approved origin back",
+            "external origin approval moves pending -> approved|denied only",
+            "UPDATE browser_tab_policies SET external_origin_approval = 'pending' WHERE binding_id = 'b1'",
+        ),
+        ok(
+            "revoking the binding",
+            "UPDATE browser_tab_policies SET revoked_at_ms = 2 WHERE binding_id = 'b1'",
+        ),
+        refused(
+            "reviving a revoked binding",
+            "a revoked browser binding is final",
+            "UPDATE browser_tab_policies SET revoked_at_ms = NULL WHERE binding_id = 'b1'",
+        ),
+        ok(
+            "rebinding after revocation",
+            &tab_row("b2", "7", "akort_tab_group", "pending"),
+        ),
+        ok("a witness", &witness_row(1, "[\"t\"]", SHA_A, "'fail'")),
+        refused(
+            "test ids that are not a JSON array",
+            "lane_completion_witnesses_test_ids",
+            &witness_row(2, "t", SHA_A, "'fail'"),
+        ),
+        refused(
+            "test ids that are not strings",
+            "test_ids is a JSON array of strings",
+            &witness_row(2, "[1]", SHA_A, "'fail'"),
+        ),
+        refused(
+            "an over-long output digest",
+            "lane_completion_witnesses_red_digest",
+            &witness_row(2, "[]", SHA_A, "'fail'")
+                .replace("'dr'", "substr(hex(zeroblob(129)), 1, 129)"),
+        ),
+        refused(
+            "a non-hex sha",
+            "lane_completion_witnesses_red_sha",
+            &witness_row(2, "[]", "HEAD", "'fail'"),
+        ),
+        refused(
+            "an over-long excerpt",
+            "lane_completion_witnesses_red_excerpt",
+            &witness_row(2, "[]", SHA_A, "substr(hex(zeroblob(4097)), 1, 4097)"),
+        ),
+        refused(
+            "rewriting a witness",
+            "a lane completion witness is immutable",
+            "UPDATE lane_completion_witnesses SET tests_failed = 1 WHERE plan_id = 'p'",
+        ),
+    ]
+}
+
+fn assert_wave4_schema(conn: &Connection) {
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign_keys as the daemon runs");
+    for table in WAVE4_TABLES {
+        assert!(has_object(conn, "table", table), "{table} exists");
+    }
+    for index in [
+        "thread_read_grants_active_idx",
+        "account_sources_one_refresh_owner_idx",
+        "account_sources_pool_idx",
+        "model_approval_bindings_live_idx",
+        "rotation_attempts_agent_idx",
+        "browser_tab_policies_active_idx",
+    ] {
+        assert!(has_object(conn, "index", index), "{index} exists");
+    }
+    let secret_like: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('account_sources')
+             WHERE name <> 'secret_ref'
+               AND (name LIKE '%secret%' OR name LIKE '%key%' OR name LIKE '%token%' OR name LIKE '%password%')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("pragma");
+    assert_eq!(secret_like, 0, "account_sources holds a secret_ref only");
+    assert!(has_column(conn, "account_sources", "secret_ref"));
+    let failures: Vec<String> = wave4_cases()
+        .into_iter()
+        .filter_map(|(name, expected, sql)| {
+            conn.execute_batch("SAVEPOINT wave4_case")
+                .expect("savepoint");
+            let outcome = match conn.execute_batch(&sql) {
+                Ok(()) => None,
+                Err(rusqlite::Error::SqliteFailure(e, Some(message)))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Some(message)
+                }
+                Err(other) => {
+                    panic!("{name}: failed for a reason other than a constraint: {other}")
+                }
+            };
+            let undo = if outcome.is_some() || sql.starts_with("DROP TRIGGER") {
+                "ROLLBACK TO wave4_case; RELEASE wave4_case"
+            } else {
+                "RELEASE wave4_case"
+            };
+            conn.execute_batch(undo).expect("end case");
+            match (expected, outcome) {
+                (None, None) => None,
+                (Some(reason), Some(message)) if message.contains(reason) => None,
+                (expected, outcome) => {
+                    Some(format!("{name}: expected {expected:?}, got {outcome:?}"))
+                }
+            }
+        })
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "0012 constraints:\n{}",
+        failures.join("\n")
+    );
 }

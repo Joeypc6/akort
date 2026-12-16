@@ -13,6 +13,8 @@ use crate::state::{DaemonState, ResourceMeta, ref_id};
 use crate::storage::{Accepted, Decision, Tx};
 use crate::telemetry::{GuardrailEvent, GuardrailKind};
 
+#[cfg_attr(not(unix), allow(dead_code))]
+pub mod cgroup;
 pub mod revocation;
 
 /// Host-local runtime resources: `compile` is a two-slot semaphore, the others are exclusive.
@@ -78,6 +80,7 @@ fn grant(
         state: Some(v1::LeaseState::Active as i32),
     };
     tx.put(lease.clone());
+    cgroup::grant_scope(tx, &id, holder);
     lease
 }
 
@@ -256,6 +259,7 @@ pub(crate) fn release_lease(tx: &mut Tx, request: &v1::ReleaseLeaseRequest) -> D
     if is_revoking(&lease) {
         return Err(issue(IssueCode::GateBlocked));
     }
+    cgroup::withdraw(tx, &request.lease_id, &lease.holder_id);
     drop_lease(tx, &lease);
     Ok(Accepted::completed(lease.fence, lease.r#ref))
 }
@@ -268,8 +272,8 @@ pub(crate) fn cancel_wait(tx: &mut Tx, request: &v1::CancelWaitRequest) -> Decis
     Ok(Accepted::completed(waiter.position, waiter.r#ref))
 }
 
-/// Two-phase revocation: REVOKING + fence bump + observation intent, never promotion; only `confirm_quiesced`
-/// (D-11) releases.
+/// Two-phase revocation: REVOKING + fence bump + scope Withdrawn + observation intent, never promotion. Only the
+/// worker's proven scope removal or the Owner's `confirm_quiesced` (D-11) releases.
 pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> Decision {
     let confirmation = request.confirmation_ref.clone().ok_or_else(invalid)?;
     if confirmation.id.is_empty() {
@@ -308,25 +312,33 @@ pub(crate) fn force_release(tx: &mut Tx, request: &v1::ForceReleaseRequest) -> D
         lease_ref.revision = lease.fence;
     }
     tx.put(lease.clone());
+    let scope = cgroup::withdraw(tx, &request.lease_id, &lease.holder_id);
     let fence = revocation::Fence::revocation(
         &lease,
         &request.lease_id,
         &holder_processes(tx.state(), &lease.holder_id),
+        scope,
     );
     revocation::enqueue(tx, &fence);
     Ok(Accepted::intent(lease.fence, lease.r#ref))
 }
 
-/// Every process bound to a lease holder: the holder agent's own, or the owner agent's of a holder lane.
-pub(crate) fn holder_processes(state: &DaemonState, holder_id: &str) -> Vec<v1::OwnedProcess> {
+/// The agents a lease holder binds: the holder agent itself, and the owner agent of a holder lane.
+pub(crate) fn holder_agents(state: &DaemonState, holder_id: &str) -> Vec<String> {
     let owner = state
         .get::<v1::PlanNode>(holder_id)
-        .map(|node| node.owner.as_str())
+        .map(|node| node.owner.clone())
         .filter(|owner| !owner.is_empty());
+    std::iter::once(holder_id.to_owned()).chain(owner).collect()
+}
+
+/// Every process bound to a lease holder: the holder agent's own, or the owner agent's of a holder lane.
+pub(crate) fn holder_processes(state: &DaemonState, holder_id: &str) -> Vec<v1::OwnedProcess> {
+    let agents = holder_agents(state, holder_id);
     state
         .rows::<v1::OwnedProcess>()
         .values()
-        .filter(|process| process.agent_id == holder_id || owner == Some(process.agent_id.as_str()))
+        .filter(|process| agents.contains(&process.agent_id))
         .cloned()
         .collect()
 }
@@ -513,13 +525,24 @@ const PROCFS_IDENTITY_PREFIX: &str = "procfs:";
 
 impl ProcfsHost {
     pub fn start_identity(pid: u32) -> Option<String> {
+        Self::stat(pid).map(|(identity, _)| identity)
+    }
+
+    /// The pid's identity and its `/proc/<pid>/stat` fields after `comm` (index 0 is field 3).
+    fn stat(pid: u32) -> Option<(String, Vec<String>)> {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let after_comm = stat.rsplit_once(')')?.1;
-        let start = after_comm.split_whitespace().nth(19)?;
-        Some(format!(
-            "{PROCFS_IDENTITY_PREFIX}{}:{start}",
-            Self::boot_id()?
-        ))
+        let fields: Vec<String> = stat
+            .rsplit_once(')')?
+            .1
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        let identity = format!(
+            "{PROCFS_IDENTITY_PREFIX}{}:{}",
+            Self::boot_id()?,
+            fields.get(19)?
+        );
+        Some((identity, fields))
     }
 
     /// This boot's `/proc/sys/kernel/random/boot_id`.
@@ -582,9 +605,8 @@ impl ProcessHost for ProcfsHost {
     }
 
     fn topology(&self, pid: u32, start_identity: &str) -> Option<Topology> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-        if format!("procfs:{}", fields.get(19)?) != start_identity {
+        let (identity, fields) = Self::stat(pid)?;
+        if identity != start_identity {
             return None;
         }
         let leads_group = fields.get(2)?.parse::<u32>().ok()? == pid;

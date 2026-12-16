@@ -70,13 +70,6 @@ fn seal(cipher: &XChaCha20Poly1305, counter: u64, plaintext: &str) -> Vec<u8> {
     blob
 }
 
-fn open(cipher: &XChaCha20Poly1305, blob: &[u8]) -> Result<String, chacha20poly1305::Error> {
-    let (nonce, ct) = blob.split_at(24);
-    cipher
-        .decrypt(XNonce::from_slice(nonce), ct)
-        .map(|p| String::from_utf8(p).unwrap())
-}
-
 fn ciphertext_of(frame: &Value) -> Vec<u8> {
     crypto::b64_decode(frame["ciphertext_b64"].as_str().unwrap()).unwrap()
 }
@@ -198,11 +191,6 @@ async fn server_observes_no_plaintext_marker_anywhere() {
     let c = Peer::new(3);
     let (id_a, id_b, id_c) = (a.node_id(), b.node_id(), c.node_id());
     let key_ab = a.cipher_with(&b);
-    assert_eq!(
-        open(&b.cipher_with(&a), &seal(&key_ab, 0, "x")).unwrap(),
-        "x",
-        "both sides derive the same key"
-    );
 
     let (mut conn_a, welcome_a) = connect(&mut scene.srv, &a.signing, ENV).await;
     let (mut conn_b, welcome_b) = connect(&mut scene.srv, &b.signing, ENV).await;
@@ -224,10 +212,6 @@ async fn server_observes_no_plaintext_marker_anywhere() {
         let got = next_relayed(&mut conn_b).await;
         assert_eq!(got, frame, "relayed byte-for-byte, no fields added");
         seen.record("ws_data", &got);
-        assert_eq!(
-            open(&b.cipher_with(&a), &ciphertext_of(&got)).unwrap(),
-            marker
-        );
     }
     for (kind, marker) in [
         ("ice_offer", MARKERS[0]),
@@ -241,7 +225,6 @@ async fn server_observes_no_plaintext_marker_anywhere() {
         let got = next_relayed(&mut conn_b).await;
         assert_eq!(got, frame);
         seen.record("ws_signal", &got);
-        assert_eq!(open(&b.cipher_with(&a), &ciphertext_of(&got)).unwrap(), sdp);
     }
 
     // POST /v1/relay: a live data frame, a live ICE answer, then a queued one for an offline node.
@@ -260,10 +243,6 @@ async fn server_observes_no_plaintext_marker_anywhere() {
     let got = next_relayed(&mut conn_b).await;
     assert_eq!(got, frame);
     seen.record("relay_data", &got);
-    assert_eq!(
-        open(&b.cipher_with(&a), &ciphertext_of(&got)).unwrap(),
-        MARKERS[3]
-    );
 
     let answer = format!("ice_answer {}", MARKERS[1]);
     let sealed = seal(&key_ab, next_counter(), &answer);
@@ -273,10 +252,6 @@ async fn server_observes_no_plaintext_marker_anywhere() {
     let got = next_relayed(&mut conn_b).await;
     assert_eq!(got, frame);
     seen.record("relay_signal", &got);
-    assert_eq!(
-        open(&b.cipher_with(&a), &ciphertext_of(&got)).unwrap(),
-        answer
-    );
 
     let key_ac = a.cipher_with(&c);
     let sealed = seal(&key_ac, next_counter(), MARKERS[2]);
@@ -289,10 +264,6 @@ async fn server_observes_no_plaintext_marker_anywhere() {
     let got = next_relayed(&mut conn_c).await;
     assert_eq!(got, frame);
     seen.record("mailbox_flush", &got);
-    assert_eq!(
-        open(&c.cipher_with(&a), &ciphertext_of(&got)).unwrap(),
-        MARKERS[2]
-    );
 
     // Rendezvous: sealed offer in, the same opaque bytes out exactly once.
     let offer = format!(
@@ -314,8 +285,9 @@ async fn server_observes_no_plaintext_marker_anywhere() {
     seen.record("rendezvous_get", &text);
     let offer_body: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
-        open(&b.cipher_with(&a), &ciphertext_of(&offer_body)).unwrap(),
-        offer
+        ciphertext_of(&offer_body),
+        sealed,
+        "the same opaque bytes out"
     );
 
     // Push + wakeups with the privacy-critical shape.
@@ -387,28 +359,19 @@ async fn server_observes_no_plaintext_marker_anywhere() {
     drop((conn_a, conn_b, conn_c));
 }
 
+/// Server-observable only: the relay forwards flipped bytes unchanged and never inspects them.
+/// Whether a receiver's AEAD rejects them is proven end to end by the repo-level
+/// `coordination_e2ee_wire` gate, not here.
 #[actix_web::test]
-async fn tampered_ciphertext_relays_opaquely_and_fails_aead() {
+async fn tampered_ciphertext_is_relayed_byte_identical() {
     let mut scene = Scene::start(Config::default());
     let a = Peer::new(1);
     let b = Peer::new(2);
     let (id_a, id_b) = (a.node_id(), b.node_id());
-    let key_a = a.cipher_with(&b);
-    let key_b = b.cipher_with(&a);
+    let sealed = seal(&a.cipher_with(&b), 1, MARKERS[1]);
     let (mut conn_a, _) = connect(&mut scene.srv, &a.signing, ENV).await;
     let (mut conn_b, _) = connect(&mut scene.srv, &b.signing, ENV).await;
 
-    let sealed = seal(&key_a, 1, MARKERS[1]);
-    let frame = data_frame(&id_a, &id_b, "s", &sealed, TEST_START_MS);
-    send_json(&mut conn_a, &frame).await;
-    let got = next_relayed(&mut conn_b).await;
-    assert_eq!(
-        open(&key_b, &ciphertext_of(&got)).unwrap(),
-        MARKERS[1],
-        "untampered control decrypts"
-    );
-
-    // Flip one byte in the nonce, the body and the tag in turn.
     for index in [3, 24, sealed.len() - 1] {
         let mut tampered = sealed.clone();
         tampered[index] ^= 0x01;
@@ -416,17 +379,8 @@ async fn tampered_ciphertext_relays_opaquely_and_fails_aead() {
         send_json(&mut conn_a, &frame).await;
         let got = next_relayed(&mut conn_b).await;
         assert_eq!(got, frame, "server relays tampered bytes unchanged");
-        assert_eq!(got["type"], "data");
-        assert!(
-            open(&key_b, &ciphertext_of(&got)).is_err(),
-            "AEAD must reject a byte flipped at {index}"
-        );
+        assert_eq!(ciphertext_of(&got), tampered);
     }
-    assert_eq!(
-        open(&key_b, &sealed).unwrap(),
-        MARKERS[1],
-        "the original is still valid"
-    );
 }
 
 #[actix_web::test]
@@ -571,6 +525,249 @@ async fn wakeup_with_extra_fields_is_rejected_and_delivers_nothing() {
     let (status, text) = wake(&scene, &sender, ENV, WakeKind::NeedsYou, nonce).await;
     assert_eq!((status, text.as_str()), (409, r#"{"error":"replay"}"#));
     assert_eq!(scene.sink().deliveries().len(), 1);
+}
+
+fn namespace(env: &SigningKey) -> String {
+    crypto::namespace_of(env.verifying_key().as_bytes())
+}
+
+fn enroll_json(env: &SigningKey, ns: &str, operator: &SigningKey, nonce: &str) -> Value {
+    enroll_json_at(env, ns, operator, nonce, TEST_START_MS)
+}
+
+fn enroll_json_at(
+    env: &SigningKey,
+    ns: &str,
+    operator: &SigningKey,
+    nonce: &str,
+    issued_at_ms: u64,
+) -> Value {
+    let operator_pub = pub_b64(operator);
+    json!({
+        "env_pub_b64": pub_b64(env),
+        "operator_pub_b64": operator_pub,
+        "issued_at_ms": issued_at_ms,
+        "nonce_b64": nonce,
+        "sig_b64": sign(env, &crypto::enroll_message_v2(ns, &operator_pub, issued_at_ms, nonce)),
+    })
+}
+
+/// A validly signed enrollment outside the freshness window (zero, ancient, far future) is
+/// rejected before any namespace exists, so the daemon keeps getting 403 and re-enrolls.
+#[actix_web::test]
+async fn v2_enrollment_outside_the_freshness_window_creates_nothing() {
+    let scene = Scene::start(Config::default());
+    let (origin, operator) = (signing_key(30), signing_key(31));
+    let ns = namespace(&origin);
+    let srv = &scene.srv;
+    let enroll_path = format!("/v2/ns/{ns}/signers");
+    let list_path = format!("/v2/ns/{ns}/revocations");
+    let forbidden = (403, r#"{"error":"signer_not_enrolled"}"#.to_owned());
+
+    for issued_at_ms in [
+        0,
+        1,
+        TEST_START_MS - 5 * 60 * 1000 - 1,
+        TEST_START_MS + 30_000 + 1,
+        TEST_START_MS + 5 * 60 * 1000,
+    ] {
+        let body = enroll_json_at(&origin, &ns, &operator, "bm9uY2UtMQ", issued_at_ms);
+        let (status, text) = call(srv.post(enroll_path.as_str()), Some(&body)).await;
+        assert_eq!(
+            (status, text.as_str()),
+            (409, r#"{"error":"stale_enrollment"}"#),
+            "{issued_at_ms}"
+        );
+        assert_eq!(call(srv.get(list_path.as_str()), None).await, forbidden);
+    }
+
+    let skewed = enroll_json_at(
+        &origin,
+        &ns,
+        &operator,
+        "bm9uY2UtMw",
+        TEST_START_MS + 30_000,
+    );
+    assert_eq!(
+        call(srv.post(enroll_path.as_str()), Some(&skewed)).await.0,
+        200,
+        "30s of clock skew into the future is tolerated"
+    );
+}
+
+/// One client address may hold 16 live namespaces. The 17th gets its own 429 code, distinct from
+/// the per-IP bucket's `rate_limited`, and creates nothing.
+#[actix_web::test]
+async fn v2_seventeenth_live_namespace_from_one_source_is_a_namespace_quota() {
+    let scene = Scene::start(Config::default());
+    let srv = &scene.srv;
+    let operator = signing_key(40);
+    for i in 0..16u8 {
+        let origin = signing_key(50 + i);
+        let ns = namespace(&origin);
+        let enroll = enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ");
+        let (status, text) = call(srv.post(format!("/v2/ns/{ns}/signers")), Some(&enroll)).await;
+        assert_eq!(status, 200, "{i}: {text}");
+        let revocation = revocation_v2_json(&operator, &ns, "dev-1", "bm9uY2UtMg");
+        let (status, text) = call(
+            srv.post(format!("/v2/ns/{ns}/revocations")),
+            Some(&revocation),
+        )
+        .await;
+        assert_eq!(status, 202, "{i}: {text}");
+        // Keeps the per-IP bucket (30 per minute) from answering instead of the quota.
+        scene.h.clock.advance(4_000);
+    }
+
+    // Enrolling is free: only a namespace's first live envelope is charged to its source.
+    let origin = signing_key(70);
+    let ns = namespace(&origin);
+    let enroll = enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ");
+    let (status, text) = call(srv.post(format!("/v2/ns/{ns}/signers")), Some(&enroll)).await;
+    assert_eq!(status, 200, "{text}");
+    let revocation = revocation_v2_json(&operator, &ns, "dev-1", "bm9uY2UtMg");
+    let (status, text) = call(
+        srv.post(format!("/v2/ns/{ns}/revocations")),
+        Some(&revocation),
+    )
+    .await;
+    assert_eq!(
+        (status, text.as_str()),
+        (429, r#"{"error":"namespace_quota"}"#)
+    );
+    let (status, text) = call(srv.get(format!("/v2/ns/{ns}/revocations")), None).await;
+    assert_eq!((status, text.as_str()), (200, r#"{"revocations":[]}"#));
+}
+
+/// Sixteen abandoned enrollments from one address must not lock out the next origin there.
+#[actix_web::test]
+async fn v2_abandoned_enrollments_do_not_consume_the_namespace_quota() {
+    let scene = Scene::start(Config::default());
+    let srv = &scene.srv;
+    let operator = signing_key(41);
+    for i in 0..17u8 {
+        let origin = signing_key(80 + i);
+        let ns = namespace(&origin);
+        let enroll = enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ");
+        let (status, text) = call(srv.post(format!("/v2/ns/{ns}/signers")), Some(&enroll)).await;
+        assert_eq!(status, 200, "{i}: {text}");
+        scene.h.clock.advance(4_000);
+    }
+    let origin = signing_key(99);
+    let ns = namespace(&origin);
+    let enroll = enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ");
+    assert_eq!(
+        call(srv.post(format!("/v2/ns/{ns}/signers")), Some(&enroll))
+            .await
+            .0,
+        200
+    );
+    let revocation = revocation_v2_json(&operator, &ns, "dev-1", "bm9uY2UtMg");
+    let (status, text) = call(
+        srv.post(format!("/v2/ns/{ns}/revocations")),
+        Some(&revocation),
+    )
+    .await;
+    assert_eq!(status, 202, "{text}");
+}
+
+fn revocation_v2_json(operator: &SigningKey, ns: &str, device_id: &str, nonce: &str) -> Value {
+    let message = crypto::revocation_message_v2(ns, ENV, device_id, TEST_START_MS, nonce);
+    json!({
+        "environment_id": ENV,
+        "device_id": device_id,
+        "operator_pub_b64": pub_b64(operator),
+        "issued_at_ms": TEST_START_MS,
+        "nonce_b64": nonce,
+        "signature_b64": sign(operator, &message),
+    })
+}
+
+/// The attacker controls its own namespace and uses the victim's `environment_id`; nothing it
+/// does reaches the victim's namespace, and legacy v1 neither sees nor feeds v2.
+#[actix_web::test]
+async fn v2_namespaces_isolate_an_attacker_using_the_same_environment_id() {
+    let scene = Scene::start(Config::default());
+    let (origin, operator, attacker) = (signing_key(20), signing_key(21), signing_key(22));
+    let (ns, ns_x) = (namespace(&origin), namespace(&attacker));
+    let srv = &scene.srv;
+    let post =
+        |path: String, body: Value| async move { call(srv.post(path.as_str()), Some(&body)).await };
+
+    let enroll = post(
+        format!("/v2/ns/{ns}/signers"),
+        enroll_json(&origin, &ns, &operator, "bm9uY2UtMQ"),
+    );
+    assert_eq!(enroll.await, (200, r#"{"enrolled":true}"#.to_owned()));
+    let squat = post(
+        format!("/v2/ns/{ns}/signers"),
+        enroll_json(&attacker, &ns, &attacker, "bm9uY2UtMg"),
+    );
+    assert_eq!(
+        squat.await,
+        (403, r#"{"error":"namespace_mismatch"}"#.to_owned())
+    );
+    let own = post(
+        format!("/v2/ns/{ns_x}/signers"),
+        enroll_json(&attacker, &ns_x, &attacker, "bm9uY2UtMw"),
+    );
+    assert_eq!(own.await.0, 200);
+
+    let hostile = revocation_v2_json(&attacker, &ns_x, "dev-victim", "bm9uY2UtNA");
+    assert_eq!(
+        post(format!("/v2/ns/{ns_x}/revocations"), hostile.clone())
+            .await
+            .0,
+        202
+    );
+    let (status, text) = post(format!("/v2/ns/{ns}/revocations"), hostile).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (400, r#"{"error":"bad_signature"}"#)
+    );
+    let unenrolled = revocation_v2_json(&attacker, &ns, "dev-victim", "bm9uY2UtNQ");
+    let (status, text) = post(format!("/v2/ns/{ns}/revocations"), unenrolled).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (403, r#"{"error":"signer_not_enrolled"}"#)
+    );
+
+    let genuine = revocation_v2_json(&operator, &ns, "dev-lost", "bm9uY2UtNg");
+    assert_eq!(
+        post(format!("/v2/ns/{ns}/revocations"), genuine.clone())
+            .await
+            .0,
+        202
+    );
+    let legacy = revocation_json(&attacker, ENV, "dev-victim", TEST_START_MS, "bm9uY2UtNw");
+    assert_eq!(
+        post("/v1/revocations".to_owned(), legacy.clone()).await.0,
+        202
+    );
+
+    let list = |path: String| async move {
+        let (status, text) = call(srv.get(path.as_str()), None).await;
+        assert_eq!(status, 200, "{text}");
+        serde_json::from_str::<Value>(&text).unwrap()["revocations"].clone()
+    };
+    assert_eq!(
+        list(format!("/v2/ns/{ns}/revocations")).await,
+        json!([genuine])
+    );
+    let attacker_view = list(format!("/v2/ns/{ns_x}/revocations")).await;
+    assert_eq!(attacker_view.as_array().unwrap().len(), 1);
+    assert_ne!(attacker_view[0], genuine);
+    assert_eq!(
+        list(format!("/v1/revocations/{ENV}")).await,
+        json!([legacy])
+    );
+
+    let unknown = namespace(&signing_key(23));
+    let (status, text) = call(srv.get(format!("/v2/ns/{unknown}/revocations")), None).await;
+    assert_eq!(
+        (status, text.as_str()),
+        (403, r#"{"error":"signer_not_enrolled"}"#)
+    );
 }
 
 #[test]

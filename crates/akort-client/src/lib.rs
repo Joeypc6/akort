@@ -6,7 +6,9 @@ mod client;
 mod command;
 mod error;
 mod grpc;
+pub mod mesh;
 mod outbox;
+mod pairing;
 mod search;
 pub mod shadow;
 pub mod staging;
@@ -14,10 +16,13 @@ mod store;
 mod sync;
 mod transport;
 
-pub use client::{AkortClient, Inbound, Rpc};
+#[cfg(feature = "test-support")]
+pub use client::ShutdownProbe;
+pub use client::{AkortClient, Inbound, PairingInput, RemoteRoute, RouteHop, RouteKind, Rpc};
 pub use command::Command;
-pub use error::ClientError;
+pub use error::{ClientError, PairingFailure};
 pub use grpc::{GrpcAuth, GrpcTransport, http_uri};
+pub use mesh::{PendingContext, PendingPair};
 pub use outbox::{
     AppliedCursor, DeviceScope, DeviceStorage, LocalBatch, LocalState, MemoryDeviceStorage,
     PendingIntent,
@@ -30,6 +35,7 @@ pub use store::{
     RecoveryBanner, StoreSnapshot,
 };
 pub use sync::{
-    Collection, InterestPhase, InterestSpec, InterestStatus, InterestTable, SyncAction,
+    Collection, DeviceSigner, InterestPhase, InterestSpec, InterestStatus, InterestTable,
+    SyncAction, subscribe_request_digest, subscribe_scope_digest,
 };
-pub use transport::{BackendMode, ConnectedClient, connect, connect_with_auth};
+pub use transport::{BackendMode, ConnectedClient, RelayTls, connect, connect_with_auth};

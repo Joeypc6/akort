@@ -17,7 +17,7 @@ use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::{bump, pause_phase, required, revision, target};
 use crate::scheduler;
 use crate::state::{InferenceReservation, MissionMeta, PairingCode, TransferAck, agent_state};
-use crate::storage::{Accepted, Decision, Tx};
+use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
 pub const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
     ("local", v1::ConnectionRouteKind::Local),
@@ -181,16 +181,32 @@ pub(crate) fn unlink_environment(tx: &mut Tx, request: &v1::UnlinkEnvironmentReq
     ))
 }
 
-fn is_reserved_device_id(device_id: &str) -> bool {
+pub(crate) fn is_reserved_device_id(device_id: &str) -> bool {
     let lower = device_id.to_ascii_lowercase();
     matches!(lower.as_str(), "desktop-local" | "local" | "owner" | "host")
         || lower.starts_with("agent-")
         || lower.starts_with("agent:")
+        || lower.starts_with(crate::mesh::PEER_DEVICE_PREFIX)
 }
 
-fn ensure_device_pairable(tx: &Tx, device_id: &str) -> Result<(), crate::error::Rejection> {
+/// Shared by legacy and S2 pairing: neither may shadow a live device, legacy credential or mesh key row.
+pub(crate) fn ensure_device_pairable(
+    tx: &Tx,
+    device_id: &str,
+) -> Result<(), crate::error::Rejection> {
     if device_id.trim().is_empty() || device_id == tx.device || is_reserved_device_id(device_id) {
         return Err(invalid());
+    }
+    let has_mesh_key: bool = tx
+        .sql
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM device_keys WHERE device_id = ?1)",
+            params![device_id],
+            |row| row.get(0),
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    if has_mesh_key {
+        return Err(issue(IssueCode::RevisionConflict));
     }
     let requires_repair = tx
         .internal_ref()
@@ -215,7 +231,16 @@ fn ensure_device_pairable(tx: &Tx, device_id: &str) -> Result<(), crate::error::
     Ok(())
 }
 
+/// Legacy bearer pairing is local-owner only; remote devices pair through S2 (`mesh::pairing`).
+fn ensure_local_owner(tx: &Tx) -> Result<(), crate::error::Rejection> {
+    match tx.actor == "owner" {
+        true => Ok(()),
+        false => Err(issue(IssueCode::PermissionDenied)),
+    }
+}
+
 pub(crate) fn begin_pairing(tx: &mut Tx, request: &v1::BeginPairingRequest) -> Decision {
+    ensure_local_owner(tx)?;
     let identity = request.identity.clone().ok_or_else(invalid)?;
     ensure_device_pairable(tx, &identity.device_id)?;
     let code = tx.next_id("pair");
@@ -234,6 +259,7 @@ pub(crate) fn begin_pairing(tx: &mut Tx, request: &v1::BeginPairingRequest) -> D
 }
 
 pub(crate) fn pair_device(tx: &mut Tx, request: &v1::PairDeviceRequest) -> Decision {
+    ensure_local_owner(tx)?;
     let code = request.code_ref.clone().ok_or_else(invalid)?;
     let identity = request.identity.clone().ok_or_else(invalid)?;
     ensure_device_pairable(tx, &identity.device_id)?;
@@ -283,37 +309,135 @@ pub(crate) fn revoke_device(tx: &mut Tx, request: &v1::RevokeDeviceRequest) -> D
         .cloned()
         .ok_or_else(not_found)?;
     device.revoked = true;
+    crate::mesh::revoke_device_key(tx, &request.device_id)?;
     let rev = bump(&mut device.r#ref);
     let result = device.r#ref.clone();
     tx.put(device);
     Ok(Accepted::completed(rev, result))
 }
 
-/// Authenticated peer delivery, deduplicated by (origin environment, message ID).
-pub(crate) fn deliver_peer_message(
-    tx: &mut Tx,
+/// The full writer check: addressed to this host, plus [`verify_peer_envelope_signature`].
+pub fn verify_peer_envelope(
+    tx: &Tx,
+    caller: &str,
     request: &v1::DeliverPeerMessageRequest,
-) -> Decision {
+) -> Result<(), crate::error::Rejection> {
+    let addressed_here = request
+        .envelope
+        .as_ref()
+        .is_some_and(|envelope| envelope.destination_env_id == tx.env);
+    if !addressed_here {
+        return Err(issue(IssueCode::PermissionDenied));
+    }
+    verify_peer_envelope_signature(tx.sql, caller, request)
+}
+
+/// `caller` is `peer:<origin>` and the envelope is signed by its live pin; policy runs this before receipt replay.
+pub fn verify_peer_envelope_signature(
+    sql: &rusqlite::Connection,
+    caller: &str,
+    request: &v1::DeliverPeerMessageRequest,
+) -> Result<(), crate::error::Rejection> {
+    let denied = || issue(IssueCode::PermissionDenied);
+    let envelope = request.envelope.as_ref().ok_or_else(denied)?;
+    let peer = format!(
+        "{}{}",
+        crate::mesh::PEER_DEVICE_PREFIX,
+        envelope.origin_env_id
+    );
+    if caller != peer
+        || envelope.origin_env_id != request.origin_id
+        || envelope.message_id != request.message_id
+    {
+        return Err(denied());
+    }
+    let pinned: Vec<u8> = sql
+        .query_row(
+            "SELECT ed25519_pub FROM mesh_peer_pins WHERE env_id = ?1 AND revoked = 0",
+            params![envelope.origin_env_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| issue(IssueCode::Unsupported))?
+        .ok_or_else(denied)?;
+    let sent_at_ms = envelope
+        .sent_at
+        .as_ref()
+        .and_then(|sent_at| akort_mesh::canon::timestamp_ms(sent_at).ok())
+        .ok_or_else(denied)?;
+    let message = akort_mesh::canon::peer_envelope(&akort_mesh::canon::PeerEnvelopeFields {
+        origin_env_id: &envelope.origin_env_id,
+        destination_env_id: &envelope.destination_env_id,
+        message_id: &envelope.message_id,
+        sent_at_ms,
+        payload: &envelope.payload,
+    });
+    akort_mesh::canon::verify(&pinned, &message, &envelope.origin_ed25519_sig).map_err(|_| denied())
+}
+
+/// The inbox key of `(origin_env_id, message_id)`: hex SHA-256 over the length-prefixed pair, so no two pairs collide.
+pub fn peer_message_key(origin_env_id: &str, message_id: &str) -> String {
+    let mut framed = Vec::with_capacity(16 + origin_env_id.len() + message_id.len());
+    for part in [origin_env_id, message_id] {
+        framed.extend_from_slice(&(part.len() as u64).to_le_bytes());
+        framed.extend_from_slice(part.as_bytes());
+    }
+    hex::encode(akort_mesh::canon::sha256(&framed))
+}
+
+fn peer_message_settled(receipt: &v1::HostReceipt) -> bool {
+    receipt.receipt.as_ref().and_then(|inner| inner.phase)
+        == Some(v1::ReceiptPhase::Completed as i32)
+}
+
+/// Verified peer delivery into the inbox, pending until applied and [`complete_peer_message`] runs.
+pub fn deliver_peer_message(tx: &mut Tx, request: &v1::DeliverPeerMessageRequest) -> Decision {
     if request.origin_id.is_empty()
         || request.message_id.is_empty()
         || request.payload_ref.is_none()
     {
         return Err(invalid());
     }
-    if tx.get::<v1::Environment>(&request.origin_id).is_none() {
+    if tx.actor != tx.device {
         return Err(issue(IssueCode::PermissionDenied));
     }
-    let id = format!("{}:{}", request.origin_id, request.message_id);
+    verify_peer_envelope(tx, tx.device, request)?;
+    let digest = request
+        .envelope
+        .as_ref()
+        .map(|envelope| akort_mesh::canon::sha256(&envelope.payload).to_vec())
+        .ok_or_else(invalid)?;
+    // An undecodable payload can never be applied, so it must not leave an Accepted inbox row.
+    let payload = request
+        .envelope
+        .as_ref()
+        .and_then(|envelope| {
+            <v1::PeerPayload as prost::Message>::decode(envelope.payload.as_slice()).ok()
+        })
+        .ok_or_else(invalid)?;
+    let id = peer_message_key(&request.origin_id, &request.message_id);
     if let Some(existing) = tx.get::<v1::HostReceipt>(&id) {
-        return Ok(Accepted::completed(1, existing.r#ref.clone()));
+        if existing.payload_sha256 != digest {
+            return Err(issue(IssueCode::IdempotencyConflict));
+        }
+        return Ok(match peer_message_settled(existing) {
+            true => Accepted::completed(1, existing.r#ref.clone()),
+            false => Accepted::intent(1, existing.r#ref.clone()),
+        });
+    }
+    // Pre-seam deliveries were keyed `origin:message_id` with no digest: unverifiable, so a conflict, never a replay.
+    let legacy_id = format!("{}:{}", request.origin_id, request.message_id);
+    if tx.get::<v1::HostReceipt>(&legacy_id).is_some() {
+        return Err(issue(IssueCode::IdempotencyConflict));
     }
     let receipt = v1::HostReceipt {
         r#ref: Some(tx.make_ref("host_receipts", &id, 1)),
         origin_environment_id: request.origin_id.clone(),
         message_id: request.message_id.clone(),
+        payload_sha256: digest,
         receipt: Some(v1::Receipt {
             client_request_id: request.message_id.clone(),
-            phase: Some(v1::ReceiptPhase::Completed as i32),
+            phase: Some(v1::ReceiptPhase::Accepted as i32),
             revision: 1,
             result: request.payload_ref.clone(),
             ..Default::default()
@@ -321,6 +445,27 @@ pub(crate) fn deliver_peer_message(
     };
     let result = receipt.r#ref.clone();
     tx.put(receipt);
+    // Dispatch effects commit with the first inbox insert only (a replay returns above); a failed apply
+    // rolls the receipt back with it. `owner_changed` is a no-op here and is applied by the peer router.
+    let now_ms = tx.now.timestamp_millis();
+    crate::mesh::dispatch::apply_peer_payload(tx, &request.origin_id, &payload, now_ms)?;
+    Ok(Accepted::intent(1, result))
+}
+
+/// Marks an applied inbox row Completed under its original ref; idempotent once completed.
+pub fn complete_peer_message(tx: &mut Tx, origin_env_id: &str, message_id: &str) -> Decision {
+    let id = peer_message_key(origin_env_id, message_id);
+    let mut receipt = tx
+        .get::<v1::HostReceipt>(&id)
+        .cloned()
+        .ok_or_else(not_found)?;
+    let result = receipt.r#ref.clone();
+    if !peer_message_settled(&receipt) {
+        if let Some(inner) = receipt.receipt.as_mut() {
+            inner.phase = Some(v1::ReceiptPhase::Completed as i32);
+        }
+        tx.put(receipt);
+    }
     Ok(Accepted::completed(1, result))
 }
 
@@ -477,6 +622,7 @@ pub(crate) fn handoff_mission(tx: &mut Tx, request: &v1::HandoffMissionRequest) 
     if unsettled > 0 {
         return Err(issue(IssueCode::OwnershipUncertain).with_count(unsettled as u64));
     }
+    crate::mesh::interlock::ownership_settled(tx, &mission_id, None)?;
     let id = format!("handoff-{mission_id}-{}", request.handoff_fence);
     let mut handoff = tx
         .get::<v1::Handoff>(&id)
@@ -704,49 +850,93 @@ pub(crate) fn enqueue_slot_release(tx: &mut Tx, agent_id: &str, lease_id: &str) 
     );
 }
 
-/// Boot: binds pre-record reservation intents to the account their pin generation was installed on.
+/// Boot: binds pre-record reservation intents to their pin generation's account; one that does not decode or bind is held for the Owner, still fencing its agent.
 pub(crate) fn backfill_reservations(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    let payloads: Vec<(String, Vec<u8>)> = {
+    let rows: Vec<(String, String, Option<Vec<u8>>)> = {
         let mut stmt = tx
             .sql
             .prepare(
-                "SELECT intent_key, payload FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'",
+                "SELECT intent_key, target_id, payload FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'",
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, blob_payload(row, 2)?))
+            })
             .map_err(|_| issue(IssueCode::Unsupported))?;
         rows.collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    for (key, payload) in payloads {
+    for (key, target_id, payload) in rows {
         if tx.internal_ref().inference_reservations.contains_key(&key) {
             continue;
         }
-        let reservation: SlotReservation =
-            serde_json::from_slice(&payload).map_err(|_| invalid())?;
+        let decoded = payload
+            .and_then(|bytes| serde_json::from_slice::<SlotReservation>(&bytes).ok())
+            .map(|r| (r.agent_id, r.turn_id, r.pin_generation));
+        let readable = decoded.is_some();
+        let Some((agent_id, turn_id, pin_generation)) =
+            decoded.or_else(|| reservation_identity(tx.env, &key, target_id))
+        else {
+            hold_reservation(tx, key, "unreadable inference slot reservation");
+            continue;
+        };
         let account_key = tx
             .rows::<v1::RouteEvent>()
             .values()
             .find(|event| {
-                event.agent_id == reservation.agent_id
-                    && event.pin_generation == reservation.pin_generation
+                event.agent_id == agent_id
+                    && event.pin_generation == pin_generation
                     && !event.to_account_key.is_empty()
             })
-            .map(|event| event.to_account_key.clone())
-            .ok_or_else(not_found)?;
+            .map(|event| event.to_account_key.clone());
+        let reason = match (readable, &account_key) {
+            (true, Some(_)) => None,
+            (true, None) => Some("inference slot reservation binds no account"),
+            (false, _) => Some("unreadable inference slot reservation"),
+        };
         tx.internal().inference_reservations.insert(
-            key,
+            key.clone(),
             InferenceReservation {
-                agent_id: reservation.agent_id,
-                turn_id: reservation.turn_id,
-                account_key,
-                pin_generation: reservation.pin_generation,
+                agent_id,
+                turn_id,
+                account_key: account_key.unwrap_or_default(),
+                pin_generation,
                 lease_id: None,
             },
         );
+        if let Some(reason) = reason {
+            hold_reservation(tx, key, reason);
+        }
     }
     Ok(())
+}
+
+/// The agent, turn and pin generation an unreadable row still names: its target and the parts of its intent key.
+fn reservation_identity(env: &str, key: &str, agent_id: String) -> Option<(String, String, u64)> {
+    let rest = key
+        .strip_prefix("inference-slot:")?
+        .strip_prefix(env)?
+        .strip_prefix(':')?;
+    let (turn_id, generation) = rest.rsplit_once(':')?;
+    Some((agent_id, turn_id.to_owned(), generation.parse().ok()?))
+}
+
+fn hold_reservation(tx: &mut Tx, key: String, reason: &str) {
+    tracing::warn!(intent_key = %key, reason, "inference slot reservation held for the Owner");
+    tx.internal()
+        .uncertain_outbox_intents
+        .insert(key, reason.to_owned());
+}
+
+/// Retires a reservation intent and its in-memory fence, held or not.
+fn close_reservation(
+    tx: &mut Tx,
+    key: &str,
+) -> Result<Option<InferenceReservation>, crate::error::Rejection> {
+    mark_intent_done(tx, key)?;
+    tx.internal().uncertain_outbox_intents.remove(key);
+    Ok(tx.internal().inference_reservations.remove(key))
 }
 
 fn mark_intent_done(tx: &Tx, key: &str) -> Result<(), crate::error::Rejection> {
@@ -901,6 +1091,7 @@ fn accept_transfer(
         r#ref: Some(receipt_ref),
         origin_environment_id: handoff.source_environment_id.clone(),
         message_id: format!("transfer:{handoff_id}"),
+        payload_sha256: Vec::new(),
         receipt: Some(v1::Receipt {
             client_request_id: format!("transfer:{handoff_id}"),
             target: Some(binding),
@@ -1071,24 +1262,22 @@ impl AkortDaemon {
             {
                 return Err(invalid());
             }
-            let account = scheduler::ranked_accounts(
+            let ranked = scheduler::ranked_accounts(
                 tx.state(),
                 &candidate.route.pool_key,
                 tx.now.timestamp_millis(),
-            )
-            .into_iter()
-            .next()
-            .ok_or_else(|| issue(IssueCode::GateBlocked))?;
+            );
+            let account = scheduler::admitted_account(tx, &pin, &candidate.route, ranked)
+                .ok_or_else(|| issue(IssueCode::GateBlocked))?;
             let next = scheduler::install_pin(
                 tx,
                 &agent,
                 candidate.route,
                 &account,
-                pin.generation + 1,
                 RouteEventKind::Rollover,
                 cause,
                 "remote_inference_fallback",
-            );
+            )?;
             enqueue_slot_reservation(tx, &agent, &next);
             if let Some(meta) = tx.internal().agents.get_mut(&agent) {
                 meta.route_ordinal = ordinal;
@@ -1150,9 +1339,7 @@ impl AkortDaemon {
                             }
                             pin.inference_slot_lease_id = Some(lease.lease_id);
                             tx.put(pin.clone());
-                            mark_intent_done(tx, &key)?;
-                            let resolved = tx.internal().inference_reservations.remove(&key);
-                            if let Some(resolved) = resolved {
+                            if let Some(resolved) = close_reservation(tx, &key)? {
                                 scheduler::complete_pending_disconnect(tx, &resolved.account_key)?;
                             }
                             scheduler::complete_pending_disconnect(tx, &pin.account_key)?;
@@ -1216,8 +1403,7 @@ impl AkortDaemon {
             .await
             .map_err(|error| Status::unavailable(error.to_string()))?;
         self.host(move |tx| {
-            mark_intent_done(tx, &key)?;
-            if let Some(released) = tx.internal().inference_reservations.remove(&key) {
+            if let Some(released) = close_reservation(tx, &key)? {
                 scheduler::complete_pending_disconnect(tx, &released.account_key)?;
             }
             Ok(())
@@ -1407,4 +1593,389 @@ pub fn mission_owner_epoch(
         .missions
         .get(mission_id)
         .map(|meta| (meta.owner_epoch, meta.owner_environment_id.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER_ENV: &str = "env-peer";
+    const PEER: &str = "peer:env-peer";
+
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn legacy_transfer_receipt(tx: &mut Tx, id: &str, message_id: &str) {
+        let receipt = v1::HostReceipt {
+            r#ref: Some(tx.make_ref("host_receipts", id, 1)),
+            origin_environment_id: PEER_ENV.into(),
+            message_id: message_id.into(),
+            payload_sha256: Vec::new(),
+            receipt: Some(v1::Receipt {
+                client_request_id: message_id.into(),
+                phase: Some(v1::ReceiptPhase::Completed as i32),
+                revision: 1,
+                ..Default::default()
+            }),
+        };
+        tx.put(receipt);
+    }
+
+    fn signed_delivery(
+        key: &ed25519_dalek::SigningKey,
+        here: &str,
+        message_id: &str,
+        payload: Vec<u8>,
+    ) -> v1::DeliverPeerMessageRequest {
+        let sent_at_ms = 1_700_000_000_000;
+        let signature = akort_mesh::canon::sign(
+            key,
+            &akort_mesh::canon::peer_envelope(&akort_mesh::canon::PeerEnvelopeFields {
+                origin_env_id: PEER_ENV,
+                destination_env_id: here,
+                message_id,
+                sent_at_ms,
+                payload: &payload,
+            }),
+        );
+        v1::DeliverPeerMessageRequest {
+            origin_id: PEER_ENV.into(),
+            message_id: message_id.into(),
+            payload_ref: Some(v1::Ref {
+                kind: "peer_payloads".into(),
+                id: message_id.into(),
+                ..Default::default()
+            }),
+            envelope: Some(v1::PeerEnvelope {
+                origin_env_id: PEER_ENV.into(),
+                destination_env_id: here.into(),
+                message_id: message_id.into(),
+                sent_at: akort_mesh::canon::timestamp_from_ms(sent_at_ms).ok(),
+                payload,
+                origin_ed25519_sig: signature.to_vec(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn peer_pin(key: &ed25519_dalek::SigningKey) -> crate::mesh::PeerPin {
+        crate::mesh::PeerPin {
+            env_id: PEER_ENV.into(),
+            ed25519_pub: key.verifying_key().to_bytes(),
+            noise_x25519_pub: [5; 32],
+            sealing_x25519_pub: [6; 32],
+            revoked: false,
+        }
+    }
+
+    fn cancel_ack(dispatch_id: &str) -> Vec<u8> {
+        prost::Message::encode_to_vec(&v1::PeerPayload {
+            kind: Some(v1::peer_payload::Kind::CancelAck(v1::CancelAck {
+                dispatch_id: dispatch_id.into(),
+                dispatch_fence: 1,
+                exit_proven: true,
+                owner_epoch: 1,
+                ..Default::default()
+            })),
+        })
+    }
+
+    fn dispatch_state(tx: &Tx, dispatch_id: &str) -> String {
+        tx.sql()
+            .query_row(
+                "SELECT state FROM remote_dispatches WHERE dispatch_id = ?1",
+                params![dispatch_id],
+                |row| row.get(0),
+            )
+            .expect("dispatch row")
+    }
+
+    /// CancelAck applies inside the inbox writer tx: once on first delivery, never on replay,
+    /// and a failed apply leaves no receipt behind.
+    #[tokio::test]
+    async fn a_delivered_cancel_ack_applies_once_and_a_failed_apply_writes_no_receipt() {
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("akort-remote-cancel-ack-{}", std::process::id())),
+        );
+        let daemon = crate::AkortDaemon::open(crate::DaemonConfig::new(&dir.0)).expect("open");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let here = daemon.environment_id().to_owned();
+        let pin = peer_pin(&key);
+        daemon
+            .host(move |tx| {
+                crate::mesh::pin_peer(tx, &pin, 0)?;
+                tx.sql()
+                    .execute(
+                        "INSERT INTO remote_dispatches (dispatch_id, mission_id, lane_id, agent_id,
+                           peer_env_id, owner_epoch, dispatch_fence, base_sha, dispatched_sha,
+                           lease_expires_at, state, cancel_requested, updated_cursor)
+                         VALUES ('d1', 'm1', 'l1', 'a1', ?1, 1, 1, 'base', 'tip', 0,
+                           'running', 0, 0)",
+                        params![PEER_ENV],
+                    )
+                    .map_err(|_| invalid())?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("seed");
+
+        let deliver = |request: v1::DeliverPeerMessageRequest| {
+            daemon.host(move |tx| {
+                tx.actor = PEER;
+                tx.device = PEER;
+                deliver_peer_message(tx, &request)?;
+                Ok(dispatch_state(tx, "d1"))
+            })
+        };
+        let ack = signed_delivery(&key, &here, "m-ack", cancel_ack("d1"));
+        let state = deliver(ack.clone()).await.expect("host").expect("deliver");
+        assert_eq!(
+            state, "failed",
+            "an exit-proven ack on an uncancelled running dispatch fails it, in the inbox tx"
+        );
+        let state = deliver(ack.clone()).await.expect("host").expect("replay");
+        assert_eq!(state, "failed", "a replay leaves the state unchanged");
+
+        // Undo the effect by hand: a replay that re-applied would move it again.
+        daemon
+            .host(|tx| {
+                tx.sql()
+                    .execute(
+                        "UPDATE remote_dispatches SET state = 'running' WHERE dispatch_id = 'd1'",
+                        [],
+                    )
+                    .map_err(|_| invalid())?;
+                Ok(())
+            })
+            .await
+            .expect("host")
+            .expect("reset");
+        let state = deliver(ack).await.expect("host").expect("replay");
+        assert_eq!(state, "running", "a replay never re-applies");
+
+        let orphan = signed_delivery(&key, &here, "m-orphan", cancel_ack("d-missing"));
+        let failed = deliver(orphan).await.expect("host");
+        assert_eq!(failed, Err(issue(IssueCode::NotFound)));
+        let key_id = peer_message_key(PEER_ENV, "m-orphan");
+        let written = daemon
+            .host(move |tx| Ok(tx.get::<v1::HostReceipt>(&key_id).is_some()))
+            .await
+            .expect("host")
+            .expect("read");
+        assert!(!written, "a failed apply rolls the receipt back");
+        daemon.shutdown();
+    }
+
+    /// A pre-seam delivery row, exactly as HEAD^ wrote it: colon key, Completed, no digest.
+    #[tokio::test]
+    async fn a_pre_seam_colon_keyed_delivery_is_a_conflict_never_a_replay() {
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("akort-remote-preseam-{}", std::process::id())),
+        );
+        let daemon = crate::AkortDaemon::open(crate::DaemonConfig::new(&dir.0)).expect("open");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let here = daemon.environment_id().to_owned();
+        let message_id = "m-legacy";
+        let request = signed_delivery(
+            &key,
+            &here,
+            message_id,
+            prost::Message::encode_to_vec(&v1::PeerPayload::default()),
+        );
+        let pin = peer_pin(&key);
+        let hashed = peer_message_key(PEER_ENV, message_id);
+        let (outcome, legacy_after, hashed_written) = daemon
+            .host(move |tx| {
+                crate::mesh::pin_peer(tx, &pin, 0)?;
+                let id = format!("{PEER_ENV}:{message_id}");
+                let legacy = v1::HostReceipt {
+                    r#ref: Some(tx.make_ref("host_receipts", &id, 1)),
+                    origin_environment_id: PEER_ENV.into(),
+                    message_id: message_id.into(),
+                    receipt: Some(v1::Receipt {
+                        client_request_id: message_id.into(),
+                        phase: Some(v1::ReceiptPhase::Completed as i32),
+                        revision: 1,
+                        result: request.payload_ref.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                tx.put(legacy.clone());
+                tx.actor = PEER;
+                tx.device = PEER;
+                let outcome = deliver_peer_message(tx, &request).map(|_| ());
+                Ok((
+                    outcome,
+                    tx.get::<v1::HostReceipt>(&id).cloned() == Some(legacy),
+                    tx.get::<v1::HostReceipt>(&hashed).is_some(),
+                ))
+            })
+            .await
+            .expect("host")
+            .expect("tx");
+        assert_eq!(outcome, Err(issue(IssueCode::IdempotencyConflict)));
+        assert!(legacy_after, "the legacy row is left untouched");
+        assert!(!hashed_written, "no new receipt, so nothing is re-applied");
+        daemon.shutdown();
+    }
+
+    /// Dismissal proof for the legacy-transfer collision: a legacy `transfer:` HostReceipt has an
+    /// empty digest and a `:`-delimited id, while peer keys are hex; even a planted empty-digest row
+    /// at the peer key is a conflict, never a replay.
+    #[tokio::test]
+    async fn peer_delivery_never_replays_a_legacy_transfer_receipt() {
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("akort-remote-legacy-{}", std::process::id())),
+        );
+        let daemon = crate::AkortDaemon::open(crate::DaemonConfig::new(&dir.0)).expect("open");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let here = daemon.environment_id().to_owned();
+        let message_id = "transfer:h1";
+        let legacy_id = format!("{PEER_ENV}:transfer:h1");
+        let peer_key = peer_message_key(PEER_ENV, message_id);
+        assert_ne!(peer_key, legacy_id);
+        assert!(
+            peer_key.bytes().all(|b| b.is_ascii_hexdigit()),
+            "peer keys are hex, so no `:`-delimited legacy id can equal one"
+        );
+
+        let payload = prost::Message::encode_to_vec(&v1::PeerPayload::default());
+        let sent_at_ms = 1_700_000_000_000;
+        let signature = akort_mesh::canon::sign(
+            &key,
+            &akort_mesh::canon::peer_envelope(&akort_mesh::canon::PeerEnvelopeFields {
+                origin_env_id: PEER_ENV,
+                destination_env_id: &here,
+                message_id,
+                sent_at_ms,
+                payload: &payload,
+            }),
+        );
+        let request = v1::DeliverPeerMessageRequest {
+            origin_id: PEER_ENV.into(),
+            message_id: message_id.into(),
+            payload_ref: Some(v1::Ref {
+                kind: "peer_payloads".into(),
+                id: message_id.into(),
+                ..Default::default()
+            }),
+            envelope: Some(v1::PeerEnvelope {
+                origin_env_id: PEER_ENV.into(),
+                destination_env_id: here,
+                message_id: message_id.into(),
+                sent_at: akort_mesh::canon::timestamp_from_ms(sent_at_ms).ok(),
+                payload,
+                origin_ed25519_sig: signature.to_vec(),
+            }),
+            ..Default::default()
+        };
+        let pin = crate::mesh::PeerPin {
+            env_id: PEER_ENV.into(),
+            ed25519_pub: key.verifying_key().to_bytes(),
+            noise_x25519_pub: [5; 32],
+            sealing_x25519_pub: [6; 32],
+            revoked: false,
+        };
+        let outcome = daemon
+            .host(move |tx| {
+                crate::mesh::pin_peer(tx, &pin, 0)?;
+                legacy_transfer_receipt(tx, &legacy_id, message_id);
+                tx.actor = PEER;
+                tx.device = PEER;
+                let beside_legacy = deliver_peer_message(tx, &request).map(|_| ());
+                let no_new_row = tx.get::<v1::HostReceipt>(&peer_key).is_none();
+                legacy_transfer_receipt(tx, &peer_key, message_id);
+                let on_planted = deliver_peer_message(tx, &request).map(|_| ());
+                Ok((beside_legacy, on_planted, no_new_row))
+            })
+            .await
+            .expect("host")
+            .expect("tx");
+        assert_eq!(
+            outcome.0,
+            Err(issue(IssueCode::IdempotencyConflict)),
+            "a legacy colon-keyed row is a conflict, never a replay"
+        );
+        assert_eq!(
+            outcome.1,
+            Err(issue(IssueCode::IdempotencyConflict)),
+            "an empty-digest row at the peer key is a conflict, not a replay"
+        );
+        assert!(
+            outcome.2,
+            "the conflicting legacy retry wrote no new receipt"
+        );
+        daemon.shutdown();
+    }
+    /// A signed payload that is not a `PeerPayload` is refused before the inbox write, so no row is stuck Accepted.
+    #[tokio::test]
+    async fn a_signed_undecodable_payload_is_refused_without_an_inbox_row() {
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("akort-remote-garbage-{}", std::process::id())),
+        );
+        let daemon = crate::AkortDaemon::open(crate::DaemonConfig::new(&dir.0)).expect("open");
+        let key = ed25519_dalek::SigningKey::from_bytes(&[8; 32]);
+        let here = daemon.environment_id().to_owned();
+        let message_id = "m-garbage";
+        let payload = b"peer-payload".to_vec();
+        assert!(<v1::PeerPayload as prost::Message>::decode(payload.as_slice()).is_err());
+        let sent_at_ms = 1_700_000_000_000;
+        let signature = akort_mesh::canon::sign(
+            &key,
+            &akort_mesh::canon::peer_envelope(&akort_mesh::canon::PeerEnvelopeFields {
+                origin_env_id: PEER_ENV,
+                destination_env_id: &here,
+                message_id,
+                sent_at_ms,
+                payload: &payload,
+            }),
+        );
+        let request = v1::DeliverPeerMessageRequest {
+            origin_id: PEER_ENV.into(),
+            message_id: message_id.into(),
+            payload_ref: Some(v1::Ref {
+                kind: "peer_payloads".into(),
+                id: message_id.into(),
+                ..Default::default()
+            }),
+            envelope: Some(v1::PeerEnvelope {
+                origin_env_id: PEER_ENV.into(),
+                destination_env_id: here,
+                message_id: message_id.into(),
+                sent_at: akort_mesh::canon::timestamp_from_ms(sent_at_ms).ok(),
+                payload,
+                origin_ed25519_sig: signature.to_vec(),
+            }),
+            ..Default::default()
+        };
+        let pin = crate::mesh::PeerPin {
+            env_id: PEER_ENV.into(),
+            ed25519_pub: key.verifying_key().to_bytes(),
+            noise_x25519_pub: [5; 32],
+            sealing_x25519_pub: [6; 32],
+            revoked: false,
+        };
+        let key_id = peer_message_key(PEER_ENV, message_id);
+        let (outcome, row) = daemon
+            .host(move |tx| {
+                crate::mesh::pin_peer(tx, &pin, 0)?;
+                tx.actor = PEER;
+                tx.device = PEER;
+                let outcome = deliver_peer_message(tx, &request).map(|_| ());
+                Ok((outcome, tx.get::<v1::HostReceipt>(&key_id).is_some()))
+            })
+            .await
+            .expect("host")
+            .expect("tx");
+        assert_eq!(outcome, Err(invalid()));
+        assert!(!row, "no inbox row for an undecodable payload");
+        daemon.shutdown();
+    }
 }

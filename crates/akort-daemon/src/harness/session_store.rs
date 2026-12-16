@@ -12,7 +12,9 @@ use super::pool::{
     TurnAttempt, new_bind_token,
 };
 use crate::daemon::AkortDaemon;
-use crate::state::ref_id;
+use crate::handoff::{self, TRANSCRIPT_ARTIFACT_PREFIX};
+use crate::mission::{RestartEnvelopes, RestartPhase, RestartProgress};
+use crate::state::{ActiveAttempt, AttemptPhase, ref_id};
 use crate::storage::Tx;
 
 /// `OwnedProcess` ids for harness session processes; other agent processes are background commands.
@@ -194,6 +196,9 @@ pub enum StoreError {
     Effect(String),
     #[error("launch fenced: {0:?}")]
     Blocked(DispatchBlock),
+    /// A restart row's payload no longer decodes; only its agent's sessions are held, every other one reconciles.
+    #[error("restart row {0} is unreadable")]
+    UnreadableRestart(String),
 }
 
 /// The agent's `(turn_generation, pin generation)` captured when an eviction candidate is picked.
@@ -465,6 +470,9 @@ pub fn create_warm(
 ) -> Result<SessionHandle, StoreError> {
     if load(tx.sql, key)?.is_some() {
         return Err(StoreError::Exists(key.clone()));
+    }
+    if agent_has_recovery_hold(tx, &key.agent_id)? {
+        return Err(StoreError::Blocked(DispatchBlock::RecoveryHold));
     }
     tx.sql.execute(
         "INSERT INTO session_handles (agent_id, harness_key, provider_key, account_key, external_session_id, state, process_gen, session_gen, launch_marker_state, control_channel_uri, process_group_token, session_bind_token, last_activity_ms)
@@ -786,10 +794,637 @@ pub fn revalidate_dispatch(tx: &Tx, auth: &DispatchAuthorization) -> Result<(), 
     }
 }
 
+/// An outbox row as the worker holds it: `intent_key` claimed at `claim_generation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxClaim {
+    pub intent_key: String,
+    pub claim_generation: u64,
+}
+
+/// A restart row's outbox state, claim generation and envelopes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartRow {
+    pub state: String,
+    pub claim_generation: u64,
+    pub envelopes: RestartEnvelopes,
+    /// The exact handle `commit_retired` left behind; only it may be relaunched.
+    pub retired_source: Option<RetiredSource>,
+}
+
+const ENVELOPE_RETIRED_SOURCE: &str = "retired_source";
+
+/// The `hibernated` row a restart's retire committed, stored beside the restart payload.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetiredSource {
+    pub harness_key: String,
+    pub provider_key: String,
+    pub account_key: String,
+    pub session_gen: i64,
+    pub process_gen: i64,
+}
+
+impl RetiredSource {
+    fn of(handle: &SessionHandle) -> Self {
+        Self {
+            harness_key: handle.key.harness_key.clone(),
+            provider_key: handle.key.provider_key.clone(),
+            account_key: handle.key.account_key.clone(),
+            session_gen: handle.session_gen,
+            process_gen: handle.process_gen,
+        }
+    }
+
+    /// Whether `handle` is still exactly this retired source: same session, generations, and no native context.
+    pub fn is(&self, handle: &SessionHandle) -> bool {
+        handle.state == HandleState::Hibernated
+            && handle.external_session_id.is_none()
+            && *self == Self::of(handle)
+    }
+}
+
+impl RestartRow {
+    fn is_open(&self) -> bool {
+        matches!(self.state.as_str(), "pending" | "claimed")
+    }
+
+    fn progress(&self) -> RestartProgress {
+        self.envelopes.progress.clone().unwrap_or_default()
+    }
+}
+
+pub fn restart_row(tx: &Tx, intent_key: &str) -> Result<Option<RestartRow>, StoreError> {
+    let row = tx.sql.query_row(
+        "SELECT state, claim_generation, payload FROM outbox WHERE intent_key = ?1",
+        params![intent_key],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                crate::storage::blob_payload(row, 2)?,
+            ))
+        },
+    );
+    let (state, claim_generation, payload) = match row {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let unreadable = || StoreError::UnreadableRestart(intent_key.to_owned());
+    let payload = payload.ok_or_else(unreadable)?;
+    let envelopes = serde_json::from_slice(&payload).map_err(|_| unreadable())?;
+    Ok(Some(RestartRow {
+        state,
+        claim_generation: claim_generation.max(0) as u64,
+        envelopes,
+        retired_source: crate::mission::envelope(&payload, ENVELOPE_RETIRED_SOURCE),
+    }))
+}
+
+const UNREADABLE_RESTART: &str = "unreadable restart payload";
+
+/// Holds `key`'s session for the Owner with the unreadable restart row recorded as the diagnostic, in one tx.
+pub fn hold_unreadable_restart(
+    tx: &mut Tx,
+    key: &SessionKey,
+    intent_key: &str,
+) -> Result<(), StoreError> {
+    tx.internal()
+        .uncertain_outbox_intents
+        .insert(intent_key.to_owned(), UNREADABLE_RESTART.to_owned());
+    let Some(handle) = load(tx.sql, key)? else {
+        return Ok(());
+    };
+    if handle.state != HandleState::RecoveryHold {
+        hold_for_recovery(tx, key, handle.fence())?;
+    }
+    Ok(())
+}
+
+/// The Owner's close of `agent_id`'s open restart rows that no longer decode, after its runtime's exit was proven.
+pub fn close_unreadable_restarts(tx: &mut Tx, agent_id: &str) -> Result<Vec<String>, StoreError> {
+    let keys: Vec<String> = {
+        let mut stmt = tx.sql.prepare(
+            "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done'",
+        )?;
+        stmt.query_map(
+            params![crate::mission::OUTBOX_KIND_RESTART_AGENT, agent_id],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    };
+    let mut closed = Vec::new();
+    for intent_key in keys {
+        if !matches!(
+            restart_row(tx, &intent_key),
+            Err(StoreError::UnreadableRestart(_))
+        ) {
+            continue;
+        }
+        tx.sql.execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND state != 'done'",
+            params![intent_key],
+        )?;
+        tx.internal().uncertain_outbox_intents.remove(&intent_key);
+        tracing::warn!(%intent_key, "owner closed an unreadable restart row");
+        closed.push(intent_key);
+    }
+    Ok(closed)
+}
+
+/// The retired source a `resuming` reservation was taken from: some restart of its agent recorded exactly its key and process gen one session gen below it.
+pub fn reserved_retired_source(
+    tx: &Tx,
+    reserved: &SessionHandle,
+) -> Result<Option<RetiredSource>, StoreError> {
+    if reserved.state != HandleState::Resuming {
+        return Ok(None);
+    }
+    let source = RetiredSource {
+        session_gen: reserved.session_gen - 1,
+        ..RetiredSource::of(reserved)
+    };
+    let keys: Vec<String> = {
+        let mut stmt = tx.sql.prepare(
+            "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2",
+        )?;
+        stmt.query_map(
+            params![
+                crate::mission::OUTBOX_KIND_RESTART_AGENT,
+                reserved.key.agent_id
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    };
+    for intent_key in keys {
+        if restart_row(tx, &intent_key)?.and_then(|row| row.retired_source) == Some(source.clone())
+        {
+            return Ok(Some(source));
+        }
+    }
+    Ok(None)
+}
+
+/// A reservation that provably launched nothing: `pre_spawn` (so `spawning`, the only point the bind token leaves the daemon, never committed), no recorded launch, no process.
+fn proven_unstarted(tx: &Tx, handle: &SessionHandle) -> bool {
+    handle.state == HandleState::Resuming
+        && handle.launch_marker == LaunchMarker::PreSpawn
+        && handle.external_session_id.is_none()
+        && handle.process_group_token.is_none()
+        && session_process(tx, &handle.key).is_none()
+}
+
+fn stamp_progress_in(
+    tx: &Tx,
+    claim: &OutboxClaim,
+    progress: &RestartProgress,
+    states: &[&str],
+) -> Result<(), StoreError> {
+    stamp_envelope_in(
+        tx,
+        claim,
+        crate::mission::ENVELOPE_PROGRESS,
+        progress,
+        states,
+    )
+}
+
+/// Writes envelope `field` onto the restart row only while it is in one of `states` at `claim.claim_generation`.
+fn stamp_envelope_in<T: serde::Serialize>(
+    tx: &Tx,
+    claim: &OutboxClaim,
+    field: &str,
+    entry: &T,
+    states: &[&str],
+) -> Result<(), StoreError> {
+    let moved = || StoreError::Blocked(DispatchBlock::FenceMoved);
+    let row = restart_row(tx, &claim.intent_key)?.ok_or_else(moved)?;
+    if row.claim_generation != claim.claim_generation || !states.contains(&row.state.as_str()) {
+        return Err(moved());
+    }
+    let payload: Vec<u8> = tx.sql.query_row(
+        "SELECT payload FROM outbox WHERE intent_key = ?1",
+        params![claim.intent_key],
+        |row| row.get(0),
+    )?;
+    let bytes = crate::mission::with_envelope(&payload, field, entry).map_err(|rejection| {
+        StoreError::Corrupt(format!("restart {}: {rejection:?}", claim.intent_key))
+    })?;
+    let changed = tx.sql.execute(
+        "UPDATE outbox SET payload = ?3 WHERE intent_key = ?1 AND claim_generation = ?2",
+        params![claim.intent_key, claim.claim_generation as i64, bytes],
+    )?;
+    match changed {
+        0 => Err(moved()),
+        _ => Ok(()),
+    }
+}
+
+/// Persists `progress` on the restart row; refused unless the row is still `claimed` at `claim.claim_generation`.
+pub fn stamp_progress(
+    tx: &Tx,
+    claim: &OutboxClaim,
+    progress: &RestartProgress,
+) -> Result<(), StoreError> {
+    stamp_progress_in(tx, claim, progress, &["claimed"])
+}
+
+fn advance_phase(
+    tx: &Tx,
+    claim: &OutboxClaim,
+    phase: RestartPhase,
+    states: &[&str],
+) -> Result<(), StoreError> {
+    let current = restart_row(tx, &claim.intent_key)?
+        .map(|row| row.progress())
+        .unwrap_or_default();
+    stamp_progress_in(tx, claim, &RestartProgress { phase, ..current }, states)
+}
+
+/// The final gate before `deliver_turn`, in one tx: `revalidate_delivery`, the claim still held, `attempt` recorded `Reserved`, and an optional restart progress stamp.
+/// A non-restart claim refused by a fence or hold is requeued in this tx (`Ok(Err)`): nothing was delivered, and that proof must survive a restart.
+#[allow(clippy::too_many_arguments)]
+pub fn reserve_delivery(
+    tx: &mut Tx,
+    auth: &DispatchAuthorization,
+    key: &SessionKey,
+    session_gen: i64,
+    launch: &SessionLaunch,
+    claim: &OutboxClaim,
+    attempt: ActiveAttempt,
+    progress: Option<&RestartProgress>,
+) -> Result<Result<(), DispatchBlock>, StoreError> {
+    let refused = match revalidate_delivery(tx, auth, key, session_gen, launch) {
+        Err(block) => Some(block),
+        Ok(()) if agent_has_recovery_hold(tx, &key.agent_id)? => Some(DispatchBlock::RecoveryHold),
+        Ok(()) => None,
+    };
+    if let Some(block) = refused {
+        return refuse_reservation(tx, claim, progress, block);
+    }
+    let names_this_session = attempt.intent_key == claim.intent_key
+        && attempt.phase == AttemptPhase::Reserved
+        && attempt.session_gen == session_gen
+        && attempt.session_bind_token == launch.session_bind_token
+        && attempt.key.harness_key == key.harness_key
+        && attempt.key.provider_key == key.provider_key
+        && attempt.key.account_key == key.account_key;
+    if !names_this_session {
+        return Err(StoreError::Corrupt(format!(
+            "reserved attempt {:?} does not name the delivery it guards",
+            attempt.intent_key
+        )));
+    }
+    let claimed: bool = tx.sql.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE intent_key = ?1 AND state = 'claimed' AND claim_generation = ?2)",
+        params![claim.intent_key, claim.claim_generation as i64],
+        |row| row.get(0),
+    )?;
+    let other_open = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .and_then(|meta| meta.active_attempt.as_ref())
+        .is_some_and(|open| open.intent_key != attempt.intent_key);
+    if !claimed {
+        return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
+    }
+    if other_open {
+        return refuse_reservation(tx, claim, progress, DispatchBlock::FenceMoved);
+    }
+    if let Some(progress) = progress {
+        stamp_progress(tx, claim, progress)?;
+    }
+    crate::mission::stamp_delivery_reserved(tx, &claim.intent_key, claim.claim_generation)
+        .map_err(|rejection| StoreError::Corrupt(format!("reservation stamp: {rejection:?}")))?;
+    let meta = tx
+        .internal()
+        .agents
+        .get_mut(&key.agent_id)
+        .ok_or_else(|| StoreError::Corrupt(format!("agent {} has no meta", key.agent_id)))?;
+    meta.active_attempt = Some(attempt);
+    Ok(Ok(()))
+}
+
+/// A refused reservation: a restart rolls back to its durable progress; any other claim goes back to `pending` in this tx.
+fn refuse_reservation(
+    tx: &mut Tx,
+    claim: &OutboxClaim,
+    progress: Option<&RestartProgress>,
+    block: DispatchBlock,
+) -> Result<Result<(), DispatchBlock>, StoreError> {
+    if progress.is_some() {
+        return Err(StoreError::Blocked(block));
+    }
+    crate::mission::requeue_claim(tx, &claim.intent_key, claim.claim_generation)
+        .map_err(|rejection| StoreError::Corrupt(format!("requeue refused: {rejection:?}")))?;
+    Ok(Err(block))
+}
+
+/// The agent's open attempt if it was delivered to `handle`'s session at its current `session_gen`.
+/// Whether a turn may still be open on `key`'s session: the agent's open attempt names it at any generation, or a
+/// Stop's cancel row is unresolved. Its binding is the only route to that turn's terminal, so no teardown may run.
+pub fn turn_open_on(tx: &Tx, key: &SessionKey) -> Result<bool, StoreError> {
+    Ok(attempt_on(tx, key).is_some() || cancelling(tx, &key.agent_id)?)
+}
+
+fn attempt_on<'t>(tx: &'t Tx, key: &SessionKey) -> Option<&'t ActiveAttempt> {
+    tx.internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .and_then(|meta| meta.active_attempt.as_ref())
+        .filter(|attempt| {
+            attempt.key.harness_key == key.harness_key
+                && attempt.key.provider_key == key.provider_key
+                && attempt.key.account_key == key.account_key
+        })
+}
+
+fn cancelling(tx: &Tx, agent_id: &str) -> Result<bool, StoreError> {
+    Ok(tx.sql.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done')",
+        params![crate::mission::OUTBOX_KIND_CANCEL_TURN, agent_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// `agent_id`'s open attempt when boot proved its in-process runtime died with the earlier daemon that reserved it.
+pub fn boot_absent_attempt(tx: &Tx, agent_id: &str, instance: &str) -> Option<ActiveAttempt> {
+    let meta = tx.internal_ref().agents.get(agent_id)?;
+    let open = meta.active_attempt.as_ref()?;
+    (meta.boot_absence.as_ref() == Some(open)
+        && meta
+            .attempt_daemon
+            .as_ref()
+            .is_none_or(|stamp| stamp.names(open) && stamp.instance != instance))
+    .then(|| open.clone())
+}
+
+/// The one absence rule: a stamp naming `open`, reserved on an in-process runtime by a daemon process verifiably
+/// gone; a same-process stamp never, since only this process's runtime could say it holds no such turn. An unstamped
+/// (pre-upgrade) attempt counts only when `unstamped_gone`: an in-process harness and no earlier daemon process live.
+fn runtime_died_with_earlier_daemon(
+    open: &ActiveAttempt,
+    stamp: Option<&crate::state::AttemptDaemon>,
+    gone: &dyn Fn(&str) -> bool,
+    unstamped_gone: bool,
+) -> bool {
+    match stamp {
+        Some(stamp) => stamp.names(open) && stamp.in_process && gone(&stamp.instance),
+        None => unstamped_gone,
+    }
+}
+
+/// The boot-absent attempt when it is the only turn that may be open on `key`'s session (no Stop cancel unresolved).
+pub fn boot_absent_turn_on(
+    tx: &Tx,
+    key: &SessionKey,
+    instance: &str,
+) -> Result<Option<ActiveAttempt>, StoreError> {
+    if attempt_on(tx, key).is_none() || cancelling(tx, &key.agent_id)? {
+        return Ok(None);
+    }
+    Ok(boot_absent_attempt(tx, &key.agent_id, instance))
+}
+
+/// What the Owner's cold recovery of `key`'s session settles once its runtime is proven gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerSettles {
+    /// The open attempt that ends interrupted with the release.
+    pub attempt: Option<ActiveAttempt>,
+    /// Owner-held unreadable Stop cancel rows, each naming that attempt (or none is open) by durable identity.
+    pub held_cancels: Vec<String>,
+}
+
+/// What may still be open on `key`'s session that the Owner's proven exit settles: a boot-absent attempt, a Stop's
+/// unreadable cancel (only by its key naming the open attempt), or an in-process attempt this daemon reserved (its own
+/// adapter's terminate proves it) or whose daemon is gone. `None`: a turn stays open that only its own path may end.
+pub fn owner_settles_on(
+    tx: &Tx,
+    key: &SessionKey,
+    instance: &str,
+    gone: &dyn Fn(&str) -> bool,
+) -> Result<Option<OwnerSettles>, StoreError> {
+    if let Some(absent) = boot_absent_turn_on(tx, key, instance)? {
+        return Ok(Some(OwnerSettles {
+            attempt: Some(absent),
+            held_cancels: Vec::new(),
+        }));
+    }
+    let open = attempt_on(tx, key).cloned();
+    let cancels = crate::mission::unresolved_cancels(tx, &key.agent_id)
+        .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))?;
+    if !cancels.is_empty() {
+        // A readable cancel resolves through its own worker; the agent's attempt may run on another session.
+        let agent_attempt = tx
+            .internal_ref()
+            .agents
+            .get(&key.agent_id)
+            .and_then(|meta| meta.active_attempt.as_ref());
+        let names = |cancel: &str| match agent_attempt {
+            Some(attempt) => {
+                open.is_some() && cancel == crate::mission::cancel_intent_key(&attempt.intent_key)
+            }
+            None => true,
+        };
+        if !cancels.iter().all(|(cancel, held)| *held && names(cancel)) {
+            return Ok(None);
+        }
+        return Ok(Some(OwnerSettles {
+            attempt: open,
+            held_cancels: cancels.into_iter().map(|(cancel, _)| cancel).collect(),
+        }));
+    }
+    let Some(open) = open else {
+        return Ok(None);
+    };
+    let stamp = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .and_then(|meta| meta.attempt_daemon.as_ref());
+    Ok(stamp
+        .filter(|stamp| {
+            stamp.names(&open)
+                && stamp.in_process
+                && (stamp.instance == instance || gone(&stamp.instance))
+        })
+        .map(|_| OwnerSettles {
+            attempt: Some(open),
+            held_cancels: Vec::new(),
+        }))
+}
+
+/// Consumes the boot absence proof of exactly `attempt`; `false` when it no longer holds.
+pub fn take_boot_absence(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &ActiveAttempt,
+    instance: &str,
+) -> bool {
+    if boot_absent_attempt(tx, agent_id, instance).as_ref() != Some(attempt) {
+        return false;
+    }
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.boot_absence = None;
+    }
+    true
+}
+
+/// Records the daemon `instance` reserving `attempt`, in its reservation tx.
+pub fn record_attempt_daemon(
+    tx: &mut Tx,
+    agent_id: &str,
+    attempt: &ActiveAttempt,
+    instance: &str,
+    in_process: bool,
+) {
+    if let Some(meta) = tx.internal().agents.get_mut(agent_id) {
+        meta.attempt_daemon = Some(crate::state::AttemptDaemon {
+            intent_key: attempt.intent_key.clone(),
+            turn_id: attempt.turn_id.clone(),
+            turn_generation: attempt.turn_generation,
+            instance: instance.to_owned(),
+            in_process,
+        });
+    }
+}
+
+/// Boot: every open attempt reserved on an in-process runtime by a daemon process verifiably `gone` is proven absent;
+/// the registry's in-process harnesses (`harness_keys`) classify unstamped pre-upgrade attempts, only on a `fresh_boot`.
+pub fn record_boot_absence(
+    tx: &mut Tx,
+    harness_keys: &std::collections::BTreeSet<String>,
+    gone: &dyn Fn(&str) -> bool,
+    fresh_boot: bool,
+) {
+    for meta in tx.internal().agents.values_mut() {
+        let proven = meta
+            .active_attempt
+            .as_ref()
+            .filter(|open| {
+                runtime_died_with_earlier_daemon(
+                    open,
+                    meta.attempt_daemon.as_ref(),
+                    gone,
+                    fresh_boot && harness_keys.contains(&open.key.harness_key),
+                )
+            })
+            .cloned();
+        if meta.boot_absence != proven {
+            meta.boot_absence = proven;
+        }
+    }
+}
+
+/// Whether the Owner asked to recover `key`'s current hold instance; only that request's cold commit may release it.
+pub fn owner_request_pending(tx: &Tx, key: &SessionKey) -> bool {
+    session_hold_id(tx, key).is_some_and(|hold_id| {
+        tx.internal_ref()
+            .agents
+            .get(&key.agent_id)
+            .is_some_and(|meta| {
+                meta.owner_recovery
+                    .iter()
+                    .any(|request| request.hold_id == hold_id)
+            })
+    })
+}
+
+pub fn open_attempt_on(tx: &Tx, handle: &SessionHandle) -> Option<ActiveAttempt> {
+    tx.internal_ref()
+        .agents
+        .get(&handle.key.agent_id)?
+        .active_attempt
+        .clone()
+        .filter(|attempt| {
+            attempt.session_gen == handle.session_gen
+                && attempt.key.harness_key == handle.key.harness_key
+                && attempt.key.provider_key == handle.key.provider_key
+                && attempt.key.account_key == handle.key.account_key
+        })
+}
+
+/// Whether the restart `intent_key` may still discard native context at boot (#4): open, its origin is the agent's live turn and pin, its rotation (if any) is the applied one, and no Stop or Pause.
+pub fn restart_still_current(
+    tx: &Tx,
+    agent_id: &str,
+    intent_key: &str,
+) -> Result<bool, StoreError> {
+    let Some(row) = restart_row(tx, intent_key)? else {
+        return Ok(false);
+    };
+    if !row.is_open() || row.envelopes.origin != Some(turn_fence(tx, agent_id)) {
+        return Ok(false);
+    }
+    if matches!(
+        resume_fence(tx, agent_id),
+        Some(ResumeFence::Stopped | ResumeFence::Paused)
+    ) {
+        return Ok(false);
+    }
+    let Some(rotation) = &row.envelopes.rotation else {
+        return Ok(true);
+    };
+    Ok(tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .and_then(|meta| meta.rotation.as_ref())
+        .is_some_and(|intent| {
+            intent.rotation_gen == rotation.rotation_gen
+                && intent.state == crate::state::RotationState::Applied
+        }))
+}
+
+/// The open rotation restart whose recorded source is exactly `handle` (full identity, not generation alone) and has not retired it yet.
+pub fn pending_retire_of(tx: &Tx, handle: &SessionHandle) -> Result<Option<String>, StoreError> {
+    let keys: Vec<String> = {
+        let mut stmt = tx.sql.prepare(
+            "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state IN ('pending', 'claimed') ORDER BY created_cursor ASC",
+        )?;
+        stmt.query_map(
+            params![
+                crate::mission::OUTBOX_KIND_RESTART_AGENT,
+                handle.key.agent_id
+            ],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    };
+    for intent_key in keys {
+        let Some(row) = restart_row(tx, &intent_key)? else {
+            continue;
+        };
+        let targets_next = row.envelopes.rotation.as_ref().is_some_and(|rotation| {
+            crate::mission::rotation::is_rotation_source(
+                tx,
+                rotation,
+                &handle.key,
+                handle.session_gen,
+            )
+        });
+        let unretired = matches!(
+            row.progress().phase,
+            RestartPhase::Planned | RestartPhase::Retiring
+        );
+        if targets_next
+            && unretired
+            && restart_still_current(tx, &handle.key.agent_id, &intent_key)?
+        {
+            return Ok(Some(intent_key));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether `key` may be (re)launched now: no Stop/Pause, the turn unmoved since `turn`, and `key` is the live pin's.
 pub fn launch_fence(tx: &Tx, key: &SessionKey, turn: TurnFence) -> Result<(), DispatchBlock> {
     if let Some(fence) = resume_fence(tx, &key.agent_id) {
         return Err(fence.into());
+    }
+    if agent_has_recovery_hold(tx, &key.agent_id).unwrap_or(true) {
+        return Err(DispatchBlock::RecoveryHold);
     }
     if turn_fence(tx, &key.agent_id) != turn {
         return Err(DispatchBlock::FenceMoved);
@@ -798,6 +1433,27 @@ pub fn launch_fence(tx: &Tx, key: &SessionKey, turn: TurnFence) -> Result<(), Di
         Some(live) if live.key == *key => Ok(()),
         _ => Err(DispatchBlock::FenceMoved),
     }
+}
+
+/// True while any session of `agent_id`, on any route or account, is in `recovery_hold`: its turn may still run, so
+/// no other runtime for the agent may reserve, spawn or take a turn until the Owner resumes it.
+pub fn agent_has_recovery_hold(tx: &Tx, agent_id: &str) -> Result<bool, StoreError> {
+    let durable = tx
+        .internal_ref()
+        .agents
+        .get(agent_id)
+        .is_some_and(|meta| meta.hold.is_some());
+    Ok(durable || agent_has_session_recovery_hold(tx, agent_id)?)
+}
+
+/// True while a session of `agent_id` is in `recovery_hold`, ignoring the agent's durable `AgentMeta.hold`.
+pub fn agent_has_session_recovery_hold(tx: &Tx, agent_id: &str) -> Result<bool, StoreError> {
+    let held: bool = tx.sql.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_handles WHERE agent_id = ?1 AND state = ?2)",
+        params![agent_id, HandleState::RecoveryHold.as_str()],
+        |row| row.get(0),
+    )?;
+    Ok(held)
 }
 
 /// `warm → hibernating` after quiescence and the turn cross-fence; advances `process_gen`.
@@ -811,6 +1467,7 @@ pub fn begin_hibernate(
     check_turn_fence(tx, &key.agent_id, turn)?;
     quiescence(tx, &key.agent_id).map_err(StoreError::Busy)?;
     dispatch_quiescence(tx, key).map_err(StoreError::Busy)?;
+    let current = require_fence(tx, key, expected)?;
     cas(
         tx,
         key,
@@ -819,7 +1476,7 @@ pub fn begin_hibernate(
         &[
             ("state", state(HandleState::Hibernating)),
             ("process_gen", Value::Integer(expected.process_gen + 1)),
-            ("checkpoint_ref", Value::Null),
+            ("checkpoint_ref", current.checkpoint().floor().value()),
         ],
     )
 }
@@ -832,12 +1489,16 @@ pub fn record_checkpoint(
     checkpoint_ref: &str,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Hibernating)?;
+    let current = require_fence(tx, key, expected)?;
     cas(
         tx,
         key,
         expected,
         None,
-        &[("checkpoint_ref", text(Some(checkpoint_ref)))],
+        &[(
+            "checkpoint_ref",
+            current.checkpoint().with_native(checkpoint_ref).value(),
+        )],
     )
 }
 
@@ -852,7 +1513,7 @@ pub fn commit_hibernated(
     check_state(key, expected, HandleState::Hibernating)?;
     check_turn_fence(tx, &key.agent_id, turn)?;
     let current = require(tx.sql, key)?;
-    if current.checkpoint_ref.as_deref() != Some(checkpoint_ref) {
+    if current.checkpoint().native.as_deref() != Some(checkpoint_ref) {
         return Err(StoreError::StaleFence {
             key: key.clone(),
             expected,
@@ -894,23 +1555,323 @@ pub fn release_warm(
         set.extend([
             (
                 "checkpoint_ref",
-                Value::Text(format!("{HANDOFF_CHECKPOINT_PREFIX}{packet_id}")),
+                handle.checkpoint().with_handoff(&packet_id).value(),
             ),
             ("external_session_id", Value::Null),
         ]);
     } else {
-        set.push(("checkpoint_ref", Value::Null));
+        set.push(("checkpoint_ref", handle.checkpoint().floor().value()));
     }
     let released = cas(tx, key, expected, None, &set)?;
     forget_process(tx, key);
     Ok(released)
 }
 
-/// `hibernating`/`resuming`/`warm → recovery_hold`; the process identity is kept until exit is proven.
+/// The boot marker a retire leaves on the source row; `checkpoint_ref` = `retire:<intent_key>`.
+pub const RETIRE_CHECKPOINT_PREFIX: &str = "retire:";
+
+/// A retire marker that carries a `fresh:` watermark is `retire:fresh=<n>;<intent>`; no restart intent key starts with `fresh=`.
+const RETIRE_CARRIED_PREFIX: &str = "fresh=";
+
+/// The one reading of `session_handles.checkpoint_ref`. Grammar, composed left to right:
+/// `retire:[fresh=<n>;]<intent>` (a restart's boot marker), or `[fresh:<n>][|]<body>` where `<body>` is a native checkpoint
+/// (`<path>#<hash>`) or `handoff:<packet_id>`. The `fresh` watermark is a floor on replay, kept until the launch commit consumes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointRef {
+    pub fresh: Option<i64>,
+    pub retire: Option<String>,
+    pub native: Option<String>,
+    pub handoff: Option<String>,
+}
+
+impl CheckpointRef {
+    pub fn parse(raw: &str) -> Self {
+        if let Some(body) = raw.strip_prefix(RETIRE_CHECKPOINT_PREFIX) {
+            let carried = body
+                .strip_prefix(RETIRE_CARRIED_PREFIX)
+                .and_then(|carried| carried.split_once(';'))
+                .and_then(|(watermark, intent)| Some((watermark.parse().ok()?, intent)));
+            return match carried {
+                Some((watermark, intent)) => Self {
+                    fresh: Some(watermark),
+                    retire: Some(intent.to_owned()),
+                    ..Self::default()
+                },
+                None => Self {
+                    retire: Some(body.to_owned()),
+                    ..Self::default()
+                },
+            };
+        }
+        let (fresh, rest) = match raw.strip_prefix(handoff::FRESH_CHECKPOINT_PREFIX) {
+            Some(body) => {
+                let (watermark, rest) = match body.split_once('|') {
+                    Some((watermark, rest)) => (watermark, Some(rest)),
+                    None => (body, None),
+                };
+                match watermark.parse() {
+                    Ok(watermark) => (Some(watermark), rest),
+                    Err(_) => (None, Some(raw)),
+                }
+            }
+            None => (None, Some(raw)),
+        };
+        let mut parsed = Self {
+            fresh,
+            ..Self::default()
+        };
+        if let Some(rest) = rest {
+            match rest.strip_prefix(HANDOFF_CHECKPOINT_PREFIX) {
+                Some(packet_id) => parsed.handoff = Some(packet_id.to_owned()),
+                None => parsed.native = Some(rest.to_owned()),
+            }
+        }
+        parsed
+    }
+
+    pub fn encode(&self) -> Option<String> {
+        if let Some(intent) = &self.retire {
+            let carried = self
+                .fresh
+                .map(|watermark| format!("{RETIRE_CARRIED_PREFIX}{watermark};"))
+                .unwrap_or_default();
+            return Some(format!("{RETIRE_CHECKPOINT_PREFIX}{carried}{intent}"));
+        }
+        let body = match (&self.native, &self.handoff) {
+            (Some(native), _) => Some(native.clone()),
+            (None, Some(packet_id)) => Some(format!("{HANDOFF_CHECKPOINT_PREFIX}{packet_id}")),
+            (None, None) => None,
+        };
+        match (self.fresh, body) {
+            (Some(watermark), Some(body)) => Some(format!(
+                "{}{watermark}|{body}",
+                handoff::FRESH_CHECKPOINT_PREFIX
+            )),
+            (Some(watermark), None) => {
+                Some(format!("{}{watermark}", handoff::FRESH_CHECKPOINT_PREFIX))
+            }
+            (None, body) => body,
+        }
+    }
+
+    /// Only the watermark, the part every transition other than the launch commit keeps.
+    fn floor(&self) -> Self {
+        Self {
+            fresh: self.fresh,
+            ..Self::default()
+        }
+    }
+
+    fn with_native(&self, native: &str) -> Self {
+        Self {
+            native: Some(native.to_owned()),
+            ..self.floor()
+        }
+    }
+
+    fn with_handoff(&self, packet_id: &str) -> Self {
+        Self {
+            handoff: Some(packet_id.to_owned()),
+            ..self.floor()
+        }
+    }
+
+    fn value(&self) -> Value {
+        text(self.encode().as_deref())
+    }
+}
+
+impl SessionHandle {
+    pub fn checkpoint(&self) -> CheckpointRef {
+        self.checkpoint_ref
+            .as_deref()
+            .map(CheckpointRef::parse)
+            .unwrap_or_default()
+    }
+}
+
+/// The restart a `retire:`-marked row belongs to.
+pub fn retiring_intent(handle: &SessionHandle) -> Option<String> {
+    handle.checkpoint().retire
+}
+
+/// `warm → hibernating` for a restart's retire: CAS on the source gen and the restart's `origin` fence, no quiescence (the restart's own claim holds the session); stamps `Retiring`.
+pub fn begin_retire(
+    tx: &Tx,
+    key: &SessionKey,
+    expected: Fence,
+    origin: TurnFence,
+    claim: &OutboxClaim,
+) -> Result<SessionHandle, StoreError> {
+    check_state(key, expected, HandleState::Warm)?;
+    if let Some(fence) = resume_fence(tx, &key.agent_id) {
+        return Err(StoreError::Blocked(fence.into()));
+    }
+    check_turn_fence(tx, &key.agent_id, origin)?;
+    if claim.intent_key.starts_with(RETIRE_CARRIED_PREFIX) {
+        return Err(StoreError::Corrupt(format!(
+            "restart intent {:?} collides with the retire marker grammar",
+            claim.intent_key
+        )));
+    }
+    let current = require_fence(tx, key, expected)?;
+    advance_phase(tx, claim, RestartPhase::Retiring, &["claimed"])?;
+    let retire = CheckpointRef {
+        retire: Some(claim.intent_key.clone()),
+        ..current.checkpoint().floor()
+    };
+    cas(
+        tx,
+        key,
+        expected,
+        None,
+        &[
+            ("state", state(HandleState::Hibernating)),
+            ("process_gen", Value::Integer(expected.process_gen + 1)),
+            ("checkpoint_ref", retire.value()),
+        ],
+    )
+}
+
+/// `→ hibernated` with the native session, binding and process dropped and `Retired` stamped in the same tx, so only a retired source's descendant is fresh.
+/// Accepts a `retire:`-marked `hibernating`/`recovery_hold` row after proven exit, a dead `warm` row at boot, or a cold `hibernated` row.
+/// The worker's commit is fenced on the restart's `origin` turn and pin and the Stop/Pause/lease gate, like `begin_retire`.
+pub fn commit_retired(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    origin: TurnFence,
+    claim: &OutboxClaim,
+) -> Result<SessionHandle, StoreError> {
+    if let Some(fence) = resume_fence(tx, &key.agent_id) {
+        return Err(StoreError::Blocked(fence.into()));
+    }
+    check_turn_fence(tx, &key.agent_id, origin)?;
+    commit_retired_in(tx, key, expected, claim, &["claimed"])
+}
+
+/// `commit_retired` at boot, where the restart row may be `pending` or `claimed` at whatever generation it now has.
+pub fn commit_retired_on_boot(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    intent_key: &str,
+) -> Result<SessionHandle, StoreError> {
+    let row = restart_row(tx, intent_key)?.ok_or(StoreError::Blocked(DispatchBlock::FenceMoved))?;
+    let claim = OutboxClaim {
+        intent_key: intent_key.to_owned(),
+        claim_generation: row.claim_generation,
+    };
+    commit_retired_in(tx, key, expected, &claim, &["pending", "claimed"])
+}
+
+fn commit_retired_in(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    claim: &OutboxClaim,
+    states: &[&str],
+) -> Result<SessionHandle, StoreError> {
+    let current = require_fence(tx, key, expected)?;
+    let marked = retiring_intent(&current).as_deref() == Some(claim.intent_key.as_str());
+    let process_gen = match expected.state {
+        HandleState::Hibernating | HandleState::RecoveryHold if marked => expected.process_gen,
+        HandleState::Warm => expected.process_gen + 1,
+        HandleState::Hibernated => expected.process_gen,
+        _ => {
+            return Err(StoreError::StaleFence {
+                key: key.clone(),
+                expected,
+            });
+        }
+    };
+    advance_phase(tx, claim, RestartPhase::Retired, states)?;
+    if let Some(native) = &current.external_session_id
+        && let Some(account) = tx.internal().accounts.get_mut(&key.account_key)
+    {
+        account.codex_thread_totals.remove(native);
+    }
+    let retired = cas(
+        tx,
+        key,
+        expected,
+        None,
+        &[
+            ("state", state(HandleState::Hibernated)),
+            ("launch_marker_state", marker(LaunchMarker::Idle)),
+            ("process_gen", Value::Integer(process_gen)),
+            ("external_session_id", Value::Null),
+            ("resume_attempt_id", Value::Null),
+            ("control_channel_uri", Value::Null),
+            ("process_group_token", Value::Null),
+            ("session_bind_token", Value::Null),
+            ("checkpoint_ref", current.checkpoint().floor().value()),
+        ],
+    )?;
+    stamp_envelope_in(
+        tx,
+        claim,
+        ENVELOPE_RETIRED_SOURCE,
+        &RetiredSource::of(&retired),
+        states,
+    )?;
+    forget_process(tx, key);
+    leave_hold(tx, key);
+    Ok(retired)
+}
+
+/// A `retire:`-marked row whose restart is no longer current, after proven exit: `hibernated` keeping its native session for a later resume.
+pub fn abandon_retire(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+) -> Result<SessionHandle, StoreError> {
+    let current = require(tx.sql, key)?;
+    let marked = matches!(
+        expected.state,
+        HandleState::Hibernating | HandleState::RecoveryHold
+    ) && retiring_intent(&current).is_some();
+    if !marked {
+        return Err(StoreError::StaleFence {
+            key: key.clone(),
+            expected,
+        });
+    }
+    let kept = cas(
+        tx,
+        key,
+        expected,
+        None,
+        &[
+            ("state", state(HandleState::Hibernated)),
+            ("launch_marker_state", marker(LaunchMarker::Idle)),
+            ("resume_attempt_id", Value::Null),
+            ("control_channel_uri", Value::Null),
+            ("session_bind_token", Value::Null),
+            ("checkpoint_ref", current.checkpoint().floor().value()),
+        ],
+    )?;
+    forget_process(tx, key);
+    leave_hold(tx, key);
+    Ok(kept)
+}
+
+/// `hibernating`/`resuming`/`warm → recovery_hold`; the process identity is kept until exit is proven, and a
+/// `spawning` marker whose identity is still unknown stays (that launch may be running).
 pub fn hold_for_recovery(
     tx: &mut Tx,
     key: &SessionKey,
     expected: Fence,
+) -> Result<SessionHandle, StoreError> {
+    hold(tx, key, expected, true)
+}
+
+/// The hold; `launch_may_run` false when the caller proved the provider never ran, so the marker always resets.
+fn hold(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    launch_may_run: bool,
 ) -> Result<SessionHandle, StoreError> {
     if !matches!(
         expected.state,
@@ -921,16 +1882,64 @@ pub fn hold_for_recovery(
             expected,
         });
     }
-    cas(
-        tx,
-        key,
-        expected,
-        None,
-        &[
-            ("state", state(HandleState::RecoveryHold)),
-            ("launch_marker_state", marker(LaunchMarker::Idle)),
-        ],
+    let current = require_fence(tx, key, expected)?;
+    let mut set = vec![("state", state(HandleState::RecoveryHold))];
+    let unknown_launch =
+        current.launch_marker == LaunchMarker::Spawning && session_process(tx, key).is_none();
+    if !(launch_may_run && unknown_launch) {
+        set.push(("launch_marker_state", marker(LaunchMarker::Idle)));
+    }
+    enter_hold(tx, key, expected, None, &set)
+}
+
+/// The `AgentMeta.session_holds` slot of `key`'s session.
+pub fn hold_slot(key: &SessionKey) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        key.harness_key, key.provider_key, key.account_key
     )
+}
+
+/// The agent's next hold id; every write that starts a hold instance, agent or session, takes one.
+pub fn mint_hold_id(meta: &mut crate::state::AgentMeta) -> u64 {
+    meta.hold_seq += 1;
+    meta.hold_seq
+}
+
+/// The only way a row enters `recovery_hold`: the CAS plus a new hold id, so no earlier Owner request covers it.
+fn enter_hold(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    marker: Option<LaunchMarker>,
+    set: &[(&str, Value)],
+) -> Result<SessionHandle, StoreError> {
+    let held = cas(tx, key, expected, marker, set)?;
+    if let Some(meta) = tx.internal().agents.get_mut(&key.agent_id) {
+        let hold_id = mint_hold_id(meta);
+        meta.session_holds.insert(hold_slot(key), hold_id);
+    }
+    Ok(held)
+}
+
+/// The hold id of `key`'s current `recovery_hold` instance, if one was minted.
+pub fn session_hold_id(tx: &Tx, key: &SessionKey) -> Option<u64> {
+    tx.internal_ref()
+        .agents
+        .get(&key.agent_id)?
+        .session_holds
+        .get(&hold_slot(key))
+        .copied()
+}
+
+/// `key` left `recovery_hold`: its hold id and every Owner request naming it are consumed in this tx.
+fn leave_hold(tx: &mut Tx, key: &SessionKey) {
+    if let Some(meta) = tx.internal().agents.get_mut(&key.agent_id)
+        && let Some(hold_id) = meta.session_holds.remove(&hold_slot(key))
+    {
+        meta.owner_recovery
+            .retain(|request| request.hold_id != hold_id);
+    }
 }
 
 /// `recovery_hold → hibernated` once the caller proved exit, settled claims and verified `checkpoint_ref`.
@@ -941,6 +1950,7 @@ pub fn release_recovery(
     checkpoint_ref: &str,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::RecoveryHold)?;
+    let held = require_fence(tx, key, expected)?;
     let handle = cas(
         tx,
         key,
@@ -949,13 +1959,17 @@ pub fn release_recovery(
         &[
             ("state", state(HandleState::Hibernated)),
             ("launch_marker_state", marker(LaunchMarker::Idle)),
-            ("checkpoint_ref", text(Some(checkpoint_ref))),
+            (
+                "checkpoint_ref",
+                held.checkpoint().with_native(checkpoint_ref).value(),
+            ),
             ("resume_attempt_id", Value::Null),
             ("control_channel_uri", Value::Null),
             ("session_bind_token", Value::Null),
         ],
     )?;
     forget_process(tx, key);
+    leave_hold(tx, key);
     Ok(handle)
 }
 
@@ -980,7 +1994,7 @@ pub fn release_with_handoff(
             ("launch_marker_state", marker(LaunchMarker::Idle)),
             (
                 "checkpoint_ref",
-                Value::Text(format!("{HANDOFF_CHECKPOINT_PREFIX}{packet_id}")),
+                handle.checkpoint().with_handoff(&packet_id).value(),
             ),
             ("external_session_id", Value::Null),
             ("resume_attempt_id", Value::Null),
@@ -989,19 +2003,12 @@ pub fn release_with_handoff(
         ],
     )?;
     forget_process(tx, key);
+    leave_hold(tx, key);
     Ok(released)
 }
 
-fn handoff_packet_prefix(key: &SessionKey) -> String {
-    format!(
-        "hibernation:{}:{}:{}:{}:",
-        key.agent_id, key.harness_key, key.provider_key, key.account_key
-    )
-}
-
-const TRANSCRIPT_ARTIFACT_PREFIX: &str = "transcript:";
-
-/// Records the transcript packet replacing native session `from_gen` with an empty one, so it covers every committed ordinal.
+/// Records the transcript packet replacing native session `from_gen` with an empty one: every committed ordinal past a pending `fresh:` discard.
+/// It is session-scoped, so unlike a route packet no pin generation bounds it.
 fn write_handoff_packet(
     tx: &Tx,
     handle: &SessionHandle,
@@ -1016,7 +2023,7 @@ fn write_handoff_packet(
         .map(|item| ordinal(item.ordinal))
         .max()
         .unwrap_or_default();
-    let packet_id = format!("{}{from_gen}", handoff_packet_prefix(key));
+    let packet_id = format!("{}{from_gen}", handoff::packet_prefix(key));
     tx.sql.execute(
         "INSERT OR IGNORE INTO handoff_packets (packet_id, thread_id, from_generation, to_generation, covered_from, covered_to, artifact_ref)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1025,7 +2032,7 @@ fn write_handoff_packet(
             thread_id,
             from_gen,
             from_gen + 1,
-            1,
+            handle.checkpoint().fresh.map_or(1, |watermark| watermark + 1),
             covered_to,
             format!("{TRANSCRIPT_ARTIFACT_PREFIX}{thread_id}"),
         ],
@@ -1062,7 +2069,7 @@ pub fn resume_via_handoff(
         &[
             (
                 "checkpoint_ref",
-                Value::Text(format!("{HANDOFF_CHECKPOINT_PREFIX}{packet_id}")),
+                handle.checkpoint().with_handoff(&packet_id).value(),
             ),
             ("external_session_id", Value::Null),
         ],
@@ -1125,6 +2132,83 @@ pub fn prepare_delivery(
     })
 }
 
+/// How a `handoff_packets` row relates to one session key, from its id past the key's prefix.
+enum PacketScope {
+    /// `pin<generation>`: a route switch's packet, valid only up to the current pin generation.
+    Route,
+    /// `<session_gen>`: a hibernation fallback of that session; no pin bounds it, and its `to_generation` predates the pin.
+    Session,
+}
+
+fn packet_scope(packet_id: &str, prefix: &str) -> Option<PacketScope> {
+    let owned = packet_id.strip_prefix(prefix)?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    match owned.strip_prefix("pin") {
+        Some(generation) if digits(generation) => Some(PacketScope::Route),
+        Some(_) => None,
+        None => digits(owned).then_some(PacketScope::Session),
+    }
+}
+
+/// The best packet so far: its `(rank, covered_to, packet_id)` order and what it delivers over its `(covered_from, covered_to)`.
+type Selected = ((i64, i64, String), (PacketPayload, i64, i64));
+
+/// What a selected packet delivers: the thread's transcript, or the Compact text of its pin generation.
+enum PacketPayload {
+    Transcript,
+    Compact(String),
+}
+
+fn packet_payload(
+    tx: &Tx,
+    agent_id: &str,
+    packet_id: &str,
+    artifact_ref: &str,
+    to_generation: i64,
+) -> Result<Option<PacketPayload>, StoreError> {
+    if artifact_ref.starts_with(TRANSCRIPT_ARTIFACT_PREFIX) {
+        return Ok(Some(PacketPayload::Transcript));
+    }
+    let compact = u64::try_from(to_generation)
+        .ok()
+        .filter(|generation| artifact_ref == handoff::artifact_id(agent_id, *generation));
+    if let Some(generation) = compact {
+        return handoff::compact_seed(tx, agent_id, generation)
+            .map(|text| Some(PacketPayload::Compact(text)))
+            .ok_or_else(|| {
+                StoreError::Corrupt(format!(
+                    "handoff packet {packet_id}: artifact {artifact_ref:?} has no text"
+                ))
+            });
+    }
+    match artifact_ref.starts_with(handoff::ARTIFACT_PREFIX) {
+        true => Ok(None),
+        false => Err(StoreError::Corrupt(format!(
+            "handoff packet {packet_id}: summary artifact {artifact_ref:?} is not resolvable"
+        ))),
+    }
+}
+
+/// The Compact text reduced to the transcript excerpts inside `[covered_from, covered_to]`; the stored artifact is untouched.
+fn clip_compact_text(text: &str, covered_from: i64, covered_to: i64) -> String {
+    let excerpt_ordinal = |line: &str| -> Option<i64> {
+        let rest = line.strip_prefix("[#")?;
+        rest[..rest.find(|c: char| !c.is_ascii_digit())?]
+            .parse()
+            .ok()
+    };
+    let mut lines = text.lines();
+    let mut clipped = lines.next().unwrap_or_default().to_owned();
+    clipped.push_str(&format!(" Delivered here: #{covered_from}..#{covered_to}."));
+    for line in lines {
+        if excerpt_ordinal(line).is_none_or(|at| (covered_from..=covered_to).contains(&at)) {
+            clipped.push('\n');
+            clipped.push_str(line);
+        }
+    }
+    clipped
+}
+
 fn replay_before(
     tx: &Tx,
     handle: &SessionHandle,
@@ -1134,32 +2218,88 @@ fn replay_before(
     newest: i64,
 ) -> Result<Option<HandoffReplay>, StoreError> {
     let key = &handle.key;
-    let prefix = handoff_packet_prefix(key);
-    let packet = tx.sql.query_row(
-        "SELECT packet_id, artifact_ref FROM handoff_packets
-         WHERE thread_id = ?1 AND substr(packet_id, 1, length(?2)) = ?2 AND covered_to > ?3
-         ORDER BY covered_to DESC, packet_id DESC LIMIT 1",
-        params![thread_id, prefix, handle.last_delivered_ordinal],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    );
-    let (packet_id, artifact_ref) = match packet {
-        Ok(packet) => packet,
-        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if !artifact_ref.starts_with(TRANSCRIPT_ARTIFACT_PREFIX) {
-        return Err(StoreError::Corrupt(format!(
-            "handoff packet {packet_id}: summary artifact {artifact_ref:?} is not resolvable"
-        )));
+    let floor = handle
+        .last_delivered_ordinal
+        .max(handle.checkpoint().fresh.unwrap_or(0));
+    let prefix = handoff::packet_prefix(key);
+    let pin_generation = tx
+        .get::<v1::Pin>(&key.agent_id)
+        .map(|pin| ordinal(pin.generation));
+    let mut candidates = tx.sql.prepare(
+        "SELECT packet_id, artifact_ref, to_generation, covered_from, covered_to FROM handoff_packets
+         WHERE thread_id = ?1 AND substr(packet_id, 1, length(?2)) = ?2 AND covered_to > ?3",
+    )?;
+    let rows = candidates.query_map(params![thread_id, prefix, floor], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut best: Option<Selected> = None;
+    for row in rows {
+        let (packet_id, artifact_ref, to_generation, packet_from, packet_to) = row?;
+        let rank = match (packet_scope(&packet_id, &prefix), pin_generation) {
+            (Some(PacketScope::Route), Some(pin)) if to_generation <= pin => to_generation,
+            (Some(PacketScope::Session), pin) => to_generation.min(pin.unwrap_or(i64::MAX)),
+            _ => continue,
+        };
+        let order = (rank, packet_to, packet_id);
+        if best.as_ref().is_some_and(|(held, _)| order <= *held) {
+            continue;
+        }
+        let Some(payload) =
+            packet_payload(tx, &key.agent_id, &order.2, &artifact_ref, to_generation)?
+        else {
+            continue;
+        };
+        best = Some((order, (payload, packet_from, packet_to)));
     }
-    let covered_from = handle.last_delivered_ordinal + 1;
-    let covered_to = match current_input {
-        Some(input) => input - 1,
-        None => newest,
+    let Some(((_, _, packet_id), (payload, packet_from, packet_to))) = best else {
+        return Ok(None);
     };
+    let covered_from = packet_from.max(floor + 1);
+    let covered_to = packet_to.min(current_input.map_or(newest, |input| input - 1));
     if covered_to < covered_from {
         return Ok(None);
     }
+    let (summary, messages) = match payload {
+        PacketPayload::Compact(text) => (
+            Some(clip_compact_text(&text, covered_from, covered_to)),
+            Vec::new(),
+        ),
+        PacketPayload::Transcript => (
+            None,
+            replay_messages(
+                tx,
+                &key.agent_id,
+                thread_id,
+                items,
+                covered_from,
+                covered_to,
+            )?,
+        ),
+    };
+    Ok(Some(HandoffReplay {
+        packet_id,
+        covered_from,
+        covered_to,
+        summary,
+        messages,
+    }))
+}
+
+/// The replayable messages of `items` in `[covered_from, covered_to]`, in ordinal order, without undelivered wakes.
+fn replay_messages(
+    tx: &Tx,
+    agent_id: &str,
+    thread_id: &str,
+    items: &[&v1::TranscriptItem],
+    covered_from: i64,
+    covered_to: i64,
+) -> Result<Vec<ReplayMessage>, StoreError> {
     let mut covered: Vec<&v1::TranscriptItem> = items
         .iter()
         .copied()
@@ -1169,17 +2309,34 @@ fn replay_before(
     covered.sort_by_key(|item| item.ordinal);
     let mut messages = Vec::with_capacity(covered.len());
     for item in covered {
-        if let Some(message) = replay_message(tx, &key.agent_id, thread_id, item)? {
+        if let Some(message) = replay_message(tx, agent_id, thread_id, item)? {
             messages.push(message);
         }
     }
-    Ok(Some(HandoffReplay {
-        packet_id,
+    Ok(messages)
+}
+
+/// `key`'s agent transcript in `[covered_from, covered_to]` as replay messages (Owner Keep restart).
+pub fn transcript_replay(
+    tx: &Tx,
+    key: &SessionKey,
+    covered_from: i64,
+    covered_to: i64,
+) -> Result<Vec<ReplayMessage>, StoreError> {
+    let thread_id = agent_thread(tx, &key.agent_id)?;
+    let items: Vec<&v1::TranscriptItem> = tx
+        .rows::<v1::TranscriptItem>()
+        .values()
+        .filter(|item| item.thread_id == thread_id)
+        .collect();
+    replay_messages(
+        tx,
+        &key.agent_id,
+        &thread_id,
+        &items,
         covered_from,
         covered_to,
-        summary: None,
-        messages,
-    }))
+    )
 }
 
 fn ordinal(raw: u64) -> i64 {
@@ -1301,6 +2458,9 @@ pub fn reserve_fresh(
     if let Some(fence) = resume_fence(tx, &key.agent_id) {
         return Err(StoreError::Blocked(fence.into()));
     }
+    if agent_has_recovery_hold(tx, &key.agent_id)? {
+        return Err(StoreError::Blocked(DispatchBlock::RecoveryHold));
+    }
     if turn_fence(tx, &key.agent_id) != turn {
         return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
     }
@@ -1339,7 +2499,9 @@ pub fn reserve_fresh(
             session_bind_token: Some(binding.session_bind_token.clone()),
             last_delivered_ordinal: 0,
             last_activity_ms: previous.as_ref().map_or(0, |row| row.last_activity_ms),
-            checkpoint_ref: None,
+            checkpoint_ref: previous
+                .as_ref()
+                .and_then(|row| row.checkpoint().floor().encode()),
         },
     )?;
     require(tx.sql, key)
@@ -1355,6 +2517,45 @@ pub fn reserve_resume(
     check_state(key, expected, HandleState::Hibernated)?;
     launch_fence(tx, key, turn_fence(tx, &key.agent_id)).map_err(StoreError::Blocked)?;
     reserve(tx, key, expected, Some(LaunchMarker::Idle), retry)
+}
+
+/// `reserve_resume` for a restart's relaunch of its retired source: fenced on the restart's `origin` turn and pin, and on `claim` still `claimed` at its generation with `Retired` stamped.
+/// Only the exact row `commit_retired` recorded relaunches (an unstarted cancel restores it); any other (e.g. a target a crash left behind and boot hibernated natively) is durably moved to `recovery_hold` in this tx.
+pub fn reserve_relaunch(
+    tx: &mut Tx,
+    key: &SessionKey,
+    expected: Fence,
+    origin: TurnFence,
+    claim: &OutboxClaim,
+) -> Result<SessionHandle, StoreError> {
+    check_state(key, expected, HandleState::Hibernated)?;
+    launch_fence(tx, key, origin).map_err(StoreError::Blocked)?;
+    let Some(row) = restart_row(tx, &claim.intent_key)?.filter(|row| {
+        row.state == "claimed"
+            && row.claim_generation == claim.claim_generation
+            && row
+                .envelopes
+                .origin
+                .is_none_or(|recorded| recorded == origin)
+            && row.progress().phase == RestartPhase::Retired
+    }) else {
+        return Err(StoreError::Blocked(DispatchBlock::FenceMoved));
+    };
+    let current = require_fence(tx, key, expected)?;
+    if !row.retired_source.is_some_and(|source| source.is(&current)) {
+        enter_hold(
+            tx,
+            key,
+            expected,
+            None,
+            &[
+                ("state", state(HandleState::RecoveryHold)),
+                ("launch_marker_state", marker(LaunchMarker::Idle)),
+            ],
+        )?;
+        return Err(StoreError::Blocked(DispatchBlock::RecoveryHold));
+    }
+    reserve(tx, key, expected, Some(LaunchMarker::Idle), false)
 }
 
 /// `hibernating → resuming` when a turn started before the hibernated commit: the turn (`turn`, now live) wins.
@@ -1431,21 +2632,24 @@ pub fn mark_spawning(
     .map(Spawn::Authorized)
 }
 
-/// `resuming`/`pre_spawn → hibernated`/`idle` (`closed` for a first launch): a reservation that never reached `spawning` launched nothing.
+/// `resuming`/`pre_spawn → hibernated`/`idle` (`closed` for a first launch); a relaunch of a retired source restores that exact row.
 pub fn cancel_reservation(
     tx: &mut Tx,
     key: &SessionKey,
     expected: Fence,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Resuming)?;
-    let unstarted = require(tx.sql, key)?.unstarted_state();
+    let current = require_fence(tx, key, expected)?;
+    if let Some(source) = reserved_retired_source(tx, &current)? {
+        return unreserve_relaunch(tx, &current, &source);
+    }
     let reverted = cas(
         tx,
         key,
         expected,
         Some(LaunchMarker::PreSpawn),
         &[
-            ("state", state(unstarted)),
+            ("state", state(current.unstarted_state())),
             ("launch_marker_state", marker(LaunchMarker::Idle)),
             ("resume_attempt_id", Value::Null),
         ],
@@ -1454,14 +2658,46 @@ pub fn cancel_reservation(
     Ok(reverted)
 }
 
+/// A relaunch reservation consumes no generation: proven unstarted, it becomes `source` again (its gen, no bind token or attempt), so a retry reserves the same target gen; else it holds.
+fn unreserve_relaunch(
+    tx: &mut Tx,
+    reserved: &SessionHandle,
+    source: &RetiredSource,
+) -> Result<SessionHandle, StoreError> {
+    let (key, expected) = (&reserved.key, reserved.fence());
+    if !proven_unstarted(tx, reserved) {
+        return hold_for_recovery(tx, key, expected);
+    }
+    let restored = cas(
+        tx,
+        key,
+        expected,
+        Some(LaunchMarker::PreSpawn),
+        &[
+            ("state", state(HandleState::Hibernated)),
+            ("launch_marker_state", marker(LaunchMarker::Idle)),
+            ("session_gen", Value::Integer(source.session_gen)),
+            ("resume_attempt_id", Value::Null),
+            ("control_channel_uri", Value::Null),
+            ("session_bind_token", Value::Null),
+        ],
+    )?;
+    if !source.is(&restored) {
+        return Err(StoreError::Corrupt(format!(
+            "{key:?}: unreserved relaunch is not its retired source"
+        )));
+    }
+    Ok(restored)
+}
+
 /// `resuming`/`spawning → recovery_hold`, keeping `spawning` and the attempt id: a launch whose identity is still unknown.
 pub fn hold_unconfirmed_launch(
-    tx: &Tx,
+    tx: &mut Tx,
     key: &SessionKey,
     expected: Fence,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Resuming)?;
-    cas(
+    enter_hold(
         tx,
         key,
         expected,
@@ -1487,7 +2723,13 @@ pub fn record_held_launch(
     {
         return Ok(false);
     }
-    cas(tx, key, held.fence(), None, &launch_columns(launch))?;
+    cas(
+        tx,
+        key,
+        held.fence(),
+        None,
+        &launch_columns_for(&held, launch),
+    )?;
     record_process(tx, key, launch, session_gen);
     Ok(true)
 }
@@ -1512,14 +2754,17 @@ pub fn record_launch(
     Ok(handle)
 }
 
-/// `launch_columns`, plus a zero replay baseline when `current` had no native session (a fresh one has seen nothing).
+/// `launch_columns`, plus the replay baseline when `current` had no native session: the `fresh:` watermark it discarded history through, else 0.
 fn launch_columns_for(
     current: &SessionHandle,
     launch: &SessionLaunch,
 ) -> Vec<(&'static str, Value)> {
     let mut set = launch_columns(launch);
     if current.external_session_id.is_none() {
-        set.push(("last_delivered_ordinal", Value::Integer(0)));
+        set.push((
+            "last_delivered_ordinal",
+            Value::Integer(current.checkpoint().fresh.unwrap_or(0)),
+        ));
     }
     set
 }
@@ -1545,7 +2790,7 @@ fn launch_columns(launch: &SessionLaunch) -> Vec<(&'static str, Value)> {
     ]
 }
 
-/// `resuming → warm` (`running`) with the confirmed launch.
+/// `resuming → warm` (`running`) with the confirmed launch; refused while the agent is admission-fenced (H6).
 pub fn commit_resumed(
     tx: &mut Tx,
     key: &SessionKey,
@@ -1554,6 +2799,9 @@ pub fn commit_resumed(
     now_ms: i64,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Resuming)?;
+    if crate::process::admission_fenced(tx.state(), &key.agent_id) {
+        return Err(StoreError::Blocked(ResumeFence::Revoking.into()));
+    }
     let mut set = launch_columns_for(&require(tx.sql, key)?, launch);
     set.extend([
         ("state", state(HandleState::Warm)),
@@ -1573,9 +2821,12 @@ pub fn revert_unstarted(
     expected: Fence,
 ) -> Result<SessionHandle, StoreError> {
     check_state(key, expected, HandleState::Resuming)?;
-    let current = require(tx.sql, key)?;
+    let current = require_fence(tx, key, expected)?;
     if current.is_retry_attempt() {
-        return hold_for_recovery(tx, key, expected);
+        return hold(tx, key, expected, false);
+    }
+    if let Some(source) = reserved_retired_source(tx, &current)? {
+        return unreserve_relaunch(tx, &current, &source);
     }
     let handle = cas(
         tx,
@@ -1589,6 +2840,18 @@ pub fn revert_unstarted(
     )?;
     forget_process(tx, key);
     Ok(handle)
+}
+
+/// The row, if it is still at `expected`; checked before a multi-write transition so a stale fence writes nothing.
+fn require_fence(tx: &Tx, key: &SessionKey, expected: Fence) -> Result<SessionHandle, StoreError> {
+    let current = require(tx.sql, key)?;
+    match current.fence() == expected {
+        true => Ok(current),
+        false => Err(StoreError::StaleFence {
+            key: key.clone(),
+            expected,
+        }),
+    }
 }
 
 fn check_state(key: &SessionKey, expected: Fence, required: HandleState) -> Result<(), StoreError> {
@@ -1957,6 +3220,41 @@ mod tests {
         assert_eq!(get(&daemon, &k).await.session_gen, 2);
     }
 
+    /// A hold keeps `spawning` only while that launch may run: a retry proven unstarted resets it.
+    #[tokio::test]
+    async fn a_hold_keeps_spawning_only_for_a_launch_that_may_run() {
+        let dir = TempDir::new("store-hold-marker");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "claude", "acct");
+        for (proven_unstarted, marker) in
+            [(true, LaunchMarker::Idle), (false, LaunchMarker::Spawning)]
+        {
+            seed(&daemon, handle(&k, HandleState::Hibernated)).await;
+            pin(&daemon, &k).await;
+            let kk = k.clone();
+            let held = apply(&daemon, move |tx| {
+                let h = load(tx.sql, &kk)?.unwrap();
+                let reserved = reserve_resume(tx, &kk, h.fence(), true)?;
+                let turn = turn_fence(tx, &kk.agent_id);
+                let Spawn::Authorized(spawning) =
+                    mark_spawning(tx, &kk, reserved.fence(), turn, None)?
+                else {
+                    panic!("authorized");
+                };
+                match proven_unstarted {
+                    true => revert_unstarted(tx, &kk, spawning.fence()),
+                    false => hold_for_recovery(tx, &kk, spawning.fence()),
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                (held.state, held.launch_marker),
+                (HandleState::RecoveryHold, marker)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn revert_unstarted_retries_once_then_holds() {
         let dir = TempDir::new("store-revert");
@@ -2260,7 +3558,7 @@ mod tests {
             tx.sql.execute(
                 "INSERT INTO handoff_packets (packet_id, thread_id, from_generation, to_generation, covered_from, covered_to, artifact_ref) VALUES (?1, ?2, 1, 2, 1, 1, ?3)",
                 params![
-                    format!("{}1", handoff_packet_prefix(&k)),
+                    format!("{}1", handoff::packet_prefix(&k)),
                     thread_id,
                     format!("{TRANSCRIPT_ARTIFACT_PREFIX}{thread_id}")
                 ],
@@ -2306,5 +3604,489 @@ mod tests {
             apply(&daemon, move |tx| pending_replay(tx, &k, &next_turn())).await,
             Err(StoreError::Corrupt(_))
         ));
+    }
+
+    fn text_item(
+        thread_id: &str,
+        ordinal: u64,
+        turn_id: &str,
+        role: v1::TranscriptSpeakerRole,
+        text: &str,
+    ) -> v1::TranscriptItem {
+        v1::TranscriptItem {
+            thread_id: thread_id.into(),
+            ordinal,
+            turn_id: turn_id.into(),
+            body: Some(v1::transcript_item::Body::Text(v1::TextSegment {
+                text: text.into(),
+                author_role: Some(role as i32),
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn transcript_replay_honours_bounds_and_skips_undelivered_wakes() {
+        let dir = TempDir::new("store-transcript-replay");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "claude", "acct");
+        apply(&daemon, |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", "a1", 1)),
+                thread_id: "th".into(),
+                ..Default::default()
+            });
+            use v1::TranscriptSpeakerRole::*;
+            let items = [
+                text_item("th", 1, "t1", TranscriptSpeakerOwner, "before"),
+                text_item("th", 2, "t1", TranscriptSpeakerAgent, "first"),
+                text_item("th", 3, "", TranscriptSpeakerSystem, "undelivered wake"),
+                text_item("th", 4, "t2", TranscriptSpeakerSystem, "delivered notice"),
+                text_item("th", 5, "t2", TranscriptSpeakerOwner, "last"),
+                text_item("th", 6, "t3", TranscriptSpeakerAgent, "after"),
+                text_item("other", 3, "t1", TranscriptSpeakerAgent, "other thread"),
+            ];
+            for (i, mut item) in items.into_iter().enumerate() {
+                item.r#ref = Some(tx.make_ref("transcript", &format!("item-{i}"), 1));
+                tx.put(item);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let replay = apply(&daemon, move |tx| transcript_replay(tx, &k, 2, 5))
+            .await
+            .unwrap();
+        let got: Vec<(i64, &str)> = replay
+            .iter()
+            .map(|m| (m.ordinal, m.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(2, "first"), (4, "delivered notice"), (5, "last")]
+        );
+        assert_eq!(replay[2].role, ReplayRole::Owner);
+    }
+
+    const RESTART: &str = "restart:a1";
+
+    /// A warm gen-1 session on the live pin, a claimed restart row at claim generation 3, and its launch.
+    async fn delivery_rig(
+        daemon: &AkortDaemon,
+        k: &SessionKey,
+    ) -> (DispatchAuthorization, SessionLaunch) {
+        let kk = k.clone();
+        apply(daemon, move |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", &kk.agent_id, 1)),
+                thread_id: "th".into(),
+                state: Some(v1::AgentState::Waiting as i32),
+                ..Default::default()
+            });
+            tx.internal()
+                .agents
+                .entry(kk.agent_id.clone())
+                .or_default()
+                .turn_generation = 1;
+            put_live_pin(tx, &kk);
+            put_handle(
+                tx,
+                &SessionHandle {
+                    session_bind_token: Some("bind-1".into()),
+                    ..handle(&kk, HandleState::Warm)
+                },
+            )?;
+            tx.enqueue(
+                RESTART,
+                crate::mission::OUTBOX_KIND_RESTART_AGENT,
+                ("agents", &kk.agent_id),
+                b"{\"kind\":\"restart_agent\"}".to_vec(),
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+        apply(daemon, |tx| {
+            tx.sql.execute(
+                "UPDATE outbox SET state = 'claimed', claim_generation = 3 WHERE intent_key = ?1",
+                [RESTART],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let auth = DispatchAuthorization {
+            agent_id: k.agent_id.clone(),
+            key: Some(k.clone()),
+            turn_gen: 1,
+            pin_gen: 1,
+            session_gen: 1,
+        };
+        let launch = SessionLaunch {
+            pid: None,
+            start_identity: None,
+            external_session_id: format!("ext-{}", k.account_key),
+            control_channel_uri: None,
+            session_bind_token: "bind-1".into(),
+            process_group_token: None,
+        };
+        (auth, launch)
+    }
+
+    fn seed_attempt(k: &SessionKey) -> ActiveAttempt {
+        ActiveAttempt {
+            intent_key: RESTART.into(),
+            turn_id: "t1".into(),
+            turn_generation: 1,
+            kind: crate::state::AttemptKind::Seed,
+            key: crate::state::AttemptKey {
+                harness_key: k.harness_key.clone(),
+                provider_key: k.provider_key.clone(),
+                account_key: k.account_key.clone(),
+            },
+            session_gen: 1,
+            session_bind_token: "bind-1".into(),
+            pin_generation: 1,
+            phase: AttemptPhase::Reserved,
+        }
+    }
+
+    fn seeding(k: &SessionKey) -> RestartProgress {
+        RestartProgress {
+            phase: RestartPhase::Seeding(crate::mission::SeedDelivery {
+                attempt: seed_attempt(k),
+                delivered_through: 4,
+            }),
+            seed_attempts: 1,
+        }
+    }
+
+    async fn reserve(
+        daemon: &AkortDaemon,
+        k: &SessionKey,
+        auth: &DispatchAuthorization,
+        launch: &SessionLaunch,
+        claim_generation: u64,
+    ) -> Result<(), StoreError> {
+        reserve_with(daemon, k, auth, launch, claim_generation, true).await
+    }
+
+    async fn reserve_with(
+        daemon: &AkortDaemon,
+        k: &SessionKey,
+        auth: &DispatchAuthorization,
+        launch: &SessionLaunch,
+        claim_generation: u64,
+        stamp: bool,
+    ) -> Result<(), StoreError> {
+        let (k, auth, launch) = (k.clone(), auth.clone(), launch.clone());
+        apply(daemon, move |tx| {
+            let claim = OutboxClaim {
+                intent_key: RESTART.into(),
+                claim_generation,
+            };
+            let progress = seeding(&k);
+            reserve_delivery(
+                tx,
+                &auth,
+                &k,
+                1,
+                &launch,
+                &claim,
+                seed_attempt(&k),
+                stamp.then_some(&progress),
+            )?
+            .map_err(StoreError::Blocked)
+        })
+        .await
+    }
+
+    async fn reserved_state(
+        daemon: &AkortDaemon,
+    ) -> (Option<ActiveAttempt>, Option<RestartProgress>) {
+        apply(daemon, |tx| {
+            Ok((
+                tx.internal_ref().agents["a1"].active_attempt.clone(),
+                restart_row(tx, RESTART)?.and_then(|row| row.envelopes.progress),
+            ))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reserve_delivery_rejects_revoked_lease_and_stale_claim() {
+        let dir = TempDir::new("store-reserve-delivery");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        let (auth, launch) = delivery_rig(&daemon, &k).await;
+
+        assert_eq!(
+            reserve(&daemon, &k, &auth, &launch, 2).await,
+            Err(StoreError::Blocked(DispatchBlock::FenceMoved))
+        );
+        assert_eq!(
+            reserve_with(&daemon, &k, &auth, &launch, 2, false).await,
+            Err(StoreError::Blocked(DispatchBlock::FenceMoved)),
+            "without a progress stamp the claim check alone fences a stale claim"
+        );
+        assert_eq!(reserved_state(&daemon).await, (None, None));
+
+        apply(&daemon, |tx| {
+            tx.put(v1::Lease {
+                r#ref: Some(tx.make_ref("leases", "lease-1", 1)),
+                holder_id: "a1".into(),
+                revoking: true,
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reserve(&daemon, &k, &auth, &launch, 3).await,
+            Err(StoreError::Blocked(DispatchBlock::AdmissionFenced))
+        );
+        assert_eq!(reserved_state(&daemon).await, (None, None));
+
+        apply(&daemon, |tx| {
+            tx.remove::<v1::Lease>("lease-1");
+            Ok(())
+        })
+        .await
+        .unwrap();
+        reserve(&daemon, &k, &auth, &launch, 3).await.unwrap();
+        assert_eq!(
+            reserved_state(&daemon).await,
+            (Some(seed_attempt(&k)), Some(seeding(&k)))
+        );
+    }
+
+    #[tokio::test]
+    async fn retire_carries_the_fresh_watermark_to_the_retired_row() {
+        let dir = TempDir::new("store-retire-fresh");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        delivery_rig(&daemon, &k).await;
+        apply(&daemon, |tx| {
+            tx.sql
+                .execute("UPDATE session_handles SET checkpoint_ref = 'fresh:7'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let claim = OutboxClaim {
+            intent_key: RESTART.into(),
+            claim_generation: 3,
+        };
+
+        let retiring = apply(&daemon, {
+            let (k, claim) = (k.clone(), claim.clone());
+            move |tx| {
+                let source = require(tx.sql, &k)?.fence();
+                begin_retire(tx, &k, source, turn_fence(tx, &k.agent_id), &claim)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(retiring_intent(&retiring).as_deref(), Some(RESTART));
+        assert_eq!(retiring.checkpoint().fresh, Some(7));
+
+        let retired = apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                commit_retired(
+                    tx,
+                    &k,
+                    retiring.fence(),
+                    turn_fence(tx, &k.agent_id),
+                    &claim,
+                )
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(retired.state, HandleState::Hibernated);
+        assert_eq!(retired.external_session_id, None);
+        assert_eq!(retired.checkpoint_ref.as_deref(), Some("fresh:7"));
+    }
+
+    #[test]
+    fn retire_marker_decodes_a_command_id_that_ends_like_a_watermark() {
+        let plain = CheckpointRef::parse("retire:restart:a@fresh:3");
+        assert_eq!(plain.retire.as_deref(), Some("restart:a@fresh:3"));
+        assert_eq!(plain.fresh, None);
+        let carried = CheckpointRef::parse("retire:fresh=7;restart:a@fresh:3");
+        assert_eq!(carried.retire.as_deref(), Some("restart:a@fresh:3"));
+        assert_eq!(carried.fresh, Some(7));
+    }
+
+    #[test]
+    fn checkpoint_grammar_round_trips_every_composition() {
+        let native = "checkpoints/c.json#sha256:ab";
+        for raw in [
+            native.to_owned(),
+            format!("fresh:7|{native}"),
+            "fresh:7".to_owned(),
+            "handoff:p1".to_owned(),
+            "fresh:7|handoff:p1".to_owned(),
+            "retire:restart:a".to_owned(),
+            "retire:fresh=7;restart:a".to_owned(),
+        ] {
+            assert_eq!(
+                CheckpointRef::parse(&raw).encode().as_deref(),
+                Some(raw.as_str()),
+                "{raw}"
+            );
+        }
+        let both = CheckpointRef::parse(&format!("fresh:7|{native}"));
+        assert_eq!(
+            (both.fresh, both.native.as_deref()),
+            (Some(7), Some(native))
+        );
+        let handoff = CheckpointRef::parse("fresh:7|handoff:p1");
+        assert_eq!(
+            (handoff.fresh, handoff.handoff.as_deref()),
+            (Some(7), Some("p1"))
+        );
+        assert_eq!(
+            CheckpointRef::parse("fresh:x").native.as_deref(),
+            Some("fresh:x")
+        );
+        assert_eq!(CheckpointRef::default().encode(), None);
+    }
+
+    #[tokio::test]
+    async fn hibernation_and_an_abandoned_retire_keep_the_fresh_watermark() {
+        let dir = TempDir::new("store-hibernate-fresh");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        delivery_rig(&daemon, &k).await;
+        apply(&daemon, |tx| {
+            tx.sql
+                .execute("UPDATE session_handles SET checkpoint_ref = 'fresh:7'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        apply(&daemon, |tx| {
+            tx.sql.execute(
+                "UPDATE outbox SET state = 'done' WHERE intent_key = ?1",
+                [RESTART],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let hibernated = apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                let turn = turn_fence(tx, &k.agent_id);
+                let source = require(tx.sql, &k)?.fence();
+                let hibernating = begin_hibernate(tx, &k, source, turn)?;
+                assert_eq!(hibernating.checkpoint_ref.as_deref(), Some("fresh:7"));
+                let recorded = record_checkpoint(tx, &k, hibernating.fence(), "state/c.json#abc")?;
+                assert_eq!(
+                    recorded.checkpoint_ref.as_deref(),
+                    Some("fresh:7|state/c.json#abc")
+                );
+                commit_hibernated(tx, &k, recorded.fence(), "state/c.json#abc", turn)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(hibernated.state, HandleState::Hibernated);
+        assert_eq!(hibernated.checkpoint().fresh, Some(7));
+        assert_eq!(
+            hibernated.checkpoint().native.as_deref(),
+            Some("state/c.json#abc")
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoned_retire_keeps_the_fresh_watermark_and_native_session() {
+        let dir = TempDir::new("store-abandon-fresh");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        delivery_rig(&daemon, &k).await;
+        apply(&daemon, |tx| {
+            tx.sql
+                .execute("UPDATE session_handles SET checkpoint_ref = 'fresh:7'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let claim = OutboxClaim {
+            intent_key: RESTART.into(),
+            claim_generation: 3,
+        };
+        let kept = apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                let source = require(tx.sql, &k)?.fence();
+                let retiring = begin_retire(tx, &k, source, turn_fence(tx, &k.agent_id), &claim)?;
+                abandon_retire(tx, &k, retiring.fence())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(kept.state, HandleState::Hibernated);
+        assert!(kept.external_session_id.is_some());
+        assert_eq!(kept.checkpoint_ref.as_deref(), Some("fresh:7"));
+    }
+
+    #[tokio::test]
+    async fn every_handoff_fallback_writer_keeps_the_fresh_floor() {
+        let dir = TempDir::new("store-handoff-fallback-fresh");
+        let daemon = open(&dir, clock());
+        let k = key("a1", "codex", "acct");
+        delivery_rig(&daemon, &k).await;
+        let floor = |daemon: &Arc<AkortDaemon>, state: &'static str, launch: &'static str| {
+            let daemon = daemon.clone();
+            async move {
+                apply(&daemon, move |tx| {
+                    tx.sql.execute(
+                        "UPDATE session_handles SET checkpoint_ref = 'fresh:7', state = ?1, launch_marker_state = ?2, resume_attempt_id = 'a-1', session_bind_token = 'bind-1'",
+                        [state, launch],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        floor(&daemon, "warm", "running").await;
+        let released = apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                let warm = require(tx.sql, &k)?.fence();
+                release_warm(tx, &k, warm, true)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(released.checkpoint().fresh, Some(7));
+        assert!(released.checkpoint().handoff.is_some());
+        assert_eq!(released.external_session_id, None);
+
+        floor(&daemon, "resuming", "spawning").await;
+        let resumed = apply(&daemon, {
+            let k = k.clone();
+            move |tx| {
+                let resuming = require(tx.sql, &k)?.fence();
+                let turn = turn_fence(tx, &k.agent_id);
+                match resume_via_handoff(tx, &k, resuming, turn, true)? {
+                    Spawn::Authorized(handle) => Ok(handle),
+                    Spawn::Cancelled(_, block) => panic!("cancelled: {block:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(resumed.checkpoint().fresh, Some(7));
+        assert!(resumed.checkpoint().handoff.is_some());
     }
 }

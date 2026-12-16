@@ -44,6 +44,23 @@ pub trait TurnObserver: Send + Sync {
         self.on_usage(agent_id, sample)
     }
 
+    /// The thread's cumulative token total counted through `attempt`, reported just before its usage; consumers that persist it do so with the attempt's settle.
+    fn on_thread_watermark<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _account_key: &'a str,
+        _thread_id: &'a str,
+        _total: u64,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// The total committed for `thread_id` under `account_key`; 0 when none was.
+    fn thread_watermark<'a>(&'a self, _account_key: &'a str, _thread_id: &'a str) -> Io<'a, u64> {
+        Box::pin(async { 0 })
+    }
+
     /// The provider rejected or failed `attempt`; `signal` is its classified evidence.
     fn on_provider_error<'a>(
         &'a self,
@@ -261,48 +278,11 @@ impl UsageRecorder {
         Self { daemon, sink }
     }
 
-    /// Mission, role and parent come from daemon state; harness, account and model from the producing session.
     fn usage_call(&self, agent_id: &str, sample: &UsageSample) -> Option<UsageCall> {
-        let (session, call) = (sample.session.as_ref()?, sample.call.as_ref()?);
-        let (mission_id, role_key, parent_agent_id) = self.daemon.read(|state| {
-            let agent = state.get::<v1::Agent>(agent_id)?;
-            let meta = state.internal.agents.get(agent_id)?;
-            Some((
-                meta.mission_id.clone(),
-                agent.role_key.clone(),
-                agent.parent_id.clone(),
-            ))
-        })?;
-        Some(UsageCall {
-            event_id: usage_event_id(agent_id, session, &call.call_key),
-            mission_id,
-            agent_id: agent_id.to_owned(),
-            parent_agent_id,
-            plan_node_id: None,
-            is_coordinator: CanonicalRole::parse(&role_key).is_some_and(coordinates),
-            role_key,
-            account_key: session.account_key.clone(),
-            harness_key: session.harness_key.clone(),
-            model_key: call.model_key.clone(),
-            uncached_in_tokens: call.uncached_input_tokens,
-            cached_read_tokens: call.cached_read_tokens,
-            cache_write_5m_tokens: call.cache_write_5m_tokens,
-            cache_write_1h_tokens: call.cache_write_1h_tokens,
-            output_tokens: call.output_tokens,
-            reasoning_tokens: call.reasoning_tokens,
-            context_window_tokens: call.context_window_tokens,
-            cost_micros: call.cost_micros,
-            occurred_at: chrono::Utc::now(),
-            ..UsageCall::default()
+        self.daemon.read(|state| {
+            crate::telemetry::usage_call_for(state, agent_id, sample, chrono::Utc::now())
         })
     }
-}
-
-fn coordinates(role: CanonicalRole) -> bool {
-    matches!(
-        role,
-        CanonicalRole::Root | CanonicalRole::SubCoordinator | CanonicalRole::Lead
-    )
 }
 
 /// Hex sha256 over the agent, the producing session and its call key, each length-prefixed so a repeat report of one call keeps one id.
@@ -331,6 +311,16 @@ impl TurnObserver for UsageRecorder {
                 self.sink.record_usage_call(&call);
             }
         })
+    }
+
+    // The turn ledger owns attempt-keyed usage: written in the settle tx, or kept in the SettleFailed hold.
+    fn on_attempt_usage<'a>(
+        &'a self,
+        _agent_id: &'a str,
+        _attempt: &'a TurnAttempt,
+        _sample: UsageSample,
+    ) -> Io<'a, ()> {
+        Box::pin(async {})
     }
 
     fn on_file_edit<'a>(
@@ -375,11 +365,54 @@ pub enum RuntimeClass {
     InProcess,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What a launch can promise about its process tree and the lease scope it was authorized against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchContract {
+    /// Each spawn is a bubblewrap-contained tree started by the join launcher: the whole tree stays in the scope.
+    Contained,
+    /// Shared, in-process, remote or uncontained: the tree may live or move outside any scope.
+    Uncovered,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LaunchSpec {
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub env: BTreeMap<String, String>,
+    /// The lease scope a contained launch joins before bubblewrap forks; its outcome is the join acknowledgement.
+    pub scope_join: Option<crate::containment::ScopeJoin>,
+}
+
+impl std::fmt::Debug for LaunchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchSpec")
+            .field("cwd", &self.cwd)
+            .field("model", &self.model)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("scope_join", &self.scope_join)
+            .finish()
+    }
+}
+
+/// `text` with every agent bearer replaced by `[redacted]`, for any sink that may carry child output.
+pub fn redact_bearers(text: &str) -> std::borrow::Cow<'_, str> {
+    let prefix = crate::authz::AGENT_TOKEN_PREFIX;
+    if !text.contains(prefix) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(prefix) {
+        out.push_str(&rest[..at]);
+        out.push_str("[redacted]");
+        let token = &rest[at + prefix.len()..];
+        let end = token
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ':'))
+            .unwrap_or(token.len());
+        rest = &token[end..];
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
 }
 
 /// What [`RuntimeAdapter::prepare`] readied before any session RPC.
@@ -454,10 +487,13 @@ pub struct Reattached {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminateOutcome {
+    /// A process was signalled; its exit is not confirmed.
     Signaled,
     /// Only the pidfd-verified leader was signalled; its descendants were not verified or signalled.
     SignaledLeaderOnly,
     NotRunning,
+    /// The live host held this exact binding and dropped it; no process was signalled.
+    Unbound,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -484,6 +520,32 @@ pub enum PoolError {
     /// The runtime permanently refused a delivered turn; retrying the same input cannot succeed.
     #[error("turn rejected: {0}")]
     TurnRejected(String),
+    /// The provider answered the turn request with a refusal before accepting it, so it never ran; set only by an
+    /// adapter that knows that, with the refusal's evidence. `error` is how the refusal maps otherwise.
+    #[error("{error}")]
+    Refused {
+        error: Box<PoolError>,
+        signal: Box<ProviderSignal>,
+    },
+}
+
+impl PoolError {
+    /// The error a refusal wraps, or this error itself.
+    pub fn unrefused(&self) -> &PoolError {
+        match self {
+            Self::Refused { error, .. } => error.unrefused(),
+            other => other,
+        }
+    }
+}
+
+/// What one reachability probe must prove: the account's configured route endpoint when it has one, else the
+/// adapter's own base; `epoch` is the account's probe epoch read with the endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub account_key: String,
+    pub endpoint: Option<crate::state::AccountEndpoint>,
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -494,15 +556,31 @@ pub enum ReattachRefused {
     NotWired(&'static str),
     #[error("live session does not match the resume attempt")]
     Mismatch,
-    /// The live host runs no session with this bind token.
-    #[error("no live session carries the resume attempt's bind token")]
+    /// The host durably recorded the unbind of this exact binding; host listings never prove it.
+    #[error("the resume attempt's binding was durably unbound")]
     Absent,
+}
+
+/// Harnesses whose adapter seals the launch bearer into the contained worker; a session of one outlives no pin generation.
+pub fn harness_seals_agent_bearer(harness_key: &str) -> bool {
+    harness_key == "claude"
 }
 
 pub trait RuntimeAdapter: Send + Sync {
     fn adapter_key(&self) -> &'static str;
 
     fn runtime_class(&self) -> RuntimeClass;
+
+    /// True when a launch seals `AKORT_AGENT_TOKEN` from `LaunchSpec::env` into containment; only then does the daemon mint and inject a bearer.
+    fn seals_agent_bearer(&self) -> bool {
+        harness_seals_agent_bearer(self.adapter_key())
+    }
+
+    /// Whether the launch path the next spawn would take enforces a lease scope; decided before the launch is
+    /// authorized. Only [`LaunchContract::Contained`] launches join a scope.
+    fn launch_contract(&self) -> LaunchContract {
+        LaunchContract::Uncovered
+    }
 
     fn low_memory(&self) -> CapabilitySupport {
         descriptor(self.adapter_key()).capabilities[LOW_MEMORY_CAPABILITY]
@@ -593,8 +671,8 @@ pub trait RuntimeAdapter: Send + Sync {
         Box::pin(async { Err(PoolError::Unsupported("steer_turn")) })
     }
 
-    /// Reachability of `account_key`'s provider path.
-    fn probe<'a>(&'a self, _account_key: &'a str) -> Io<'a, ProbeOutcome> {
+    /// Reachability of `target`; an adapter that cannot reach a configured endpoint answers `Unsupported`.
+    fn probe<'a>(&'a self, _target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
         Box::pin(async { ProbeOutcome::Unsupported })
     }
 
@@ -876,7 +954,7 @@ pub enum FakeCall {
         attempt: TurnAttempt,
         text: String,
     },
-    Probe(String),
+    Probe(ProbeTarget),
     ResumeTracking {
         attempt: TurnAttempt,
         provider_turn_id: Option<String>,
@@ -1224,6 +1302,7 @@ impl RuntimeAdapter for FakeAdapter {
                 .calls
                 .push(FakeCall::Terminate(launch.external_session_id.clone()));
             Ok(match state.live.remove(&launch.external_session_id) {
+                Some(_) if self.class == RuntimeClass::Multiplexed => TerminateOutcome::Unbound,
                 Some(_) => TerminateOutcome::Signaled,
                 None => TerminateOutcome::NotRunning,
             })
@@ -1306,10 +1385,10 @@ impl RuntimeAdapter for FakeAdapter {
         })
     }
 
-    fn probe<'a>(&'a self, account_key: &'a str) -> Io<'a, ProbeOutcome> {
+    fn probe<'a>(&'a self, target: &'a ProbeTarget) -> Io<'a, ProbeOutcome> {
         Box::pin(async move {
             let mut state = self.state.lock();
-            state.calls.push(FakeCall::Probe(account_key.to_owned()));
+            state.calls.push(FakeCall::Probe(target.clone()));
             state.probe.unwrap_or(ProbeOutcome::Unsupported)
         })
     }
@@ -1363,6 +1442,36 @@ mod tests {
     use super::*;
     use crate::harness::CAPABILITY_KEYS;
     use CapabilitySupport::{Supported, Unavailable};
+
+    const BEARER: &str = "akort-agent:0198b1c0-7c2e-7a40-9d11-2a3b4c5d6e7f:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn launch_spec_debug_never_prints_env_values() {
+        let spec = LaunchSpec {
+            env: BTreeMap::from([(
+                crate::containment::ENV_AGENT_TOKEN.to_owned(),
+                BEARER.into(),
+            )]),
+            ..LaunchSpec::default()
+        };
+        let debug = format!("{spec:?}");
+        assert!(debug.contains("AKORT_AGENT_TOKEN"), "{debug}");
+        assert!(
+            !debug.contains(BEARER) && !debug.contains("akort-agent"),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn redact_bearers_masks_every_token_in_child_output() {
+        let line = format!("auth failed for {BEARER}; retry {BEARER}. done");
+        assert_eq!(
+            redact_bearers(&line),
+            "auth failed for [redacted]; retry [redacted]. done"
+        );
+        assert_eq!(redact_bearers("plain output"), "plain output");
+        assert!(!redact_bearers(&format!("{{\"token\":\"{BEARER}\"}}")).contains("0198b1c0"));
+    }
 
     fn key(account: &str) -> SessionKey {
         SessionKey {
@@ -1528,7 +1637,15 @@ mod tests {
             Bare.steer_turn(&launch, &at, "x").await,
             Err(PoolError::Unsupported("steer_turn"))
         );
-        assert_eq!(Bare.probe("a").await, ProbeOutcome::Unsupported);
+        assert_eq!(
+            Bare.probe(&ProbeTarget {
+                account_key: "a".into(),
+                endpoint: None,
+                epoch: 0
+            })
+            .await,
+            ProbeOutcome::Unsupported
+        );
         assert_eq!(Bare.turn_identity(&launch, &at).await, None);
         assert_eq!(
             Bare.resume_tracking(&launch, &at, Some("p")).await,
@@ -1545,14 +1662,30 @@ mod tests {
         let fake = FakeAdapter::new("codex", RuntimeClass::Multiplexed);
         let launch = in_process_launch("s".into(), &bare_binding());
         let at = attempt("i", 1);
-        assert_eq!(fake.probe("a").await, ProbeOutcome::Unsupported);
+        assert_eq!(
+            fake.probe(&ProbeTarget {
+                account_key: "a".into(),
+                endpoint: None,
+                epoch: 0
+            })
+            .await,
+            ProbeOutcome::Unsupported
+        );
         assert_eq!(fake.turn_identity(&launch, &at).await, None);
         fake.script_probe(ProbeOutcome::Reachable);
         fake.script_steer(Ok(()));
         fake.script_turn_identity(Some("provider-turn".into()));
         fake.script_resume_tracking(Ok(()));
         fake.script_cancel_provider_turn(CancelOutcome::AlreadyTerminal);
-        assert_eq!(fake.probe("a").await, ProbeOutcome::Reachable);
+        assert_eq!(
+            fake.probe(&ProbeTarget {
+                account_key: "a".into(),
+                endpoint: None,
+                epoch: 0
+            })
+            .await,
+            ProbeOutcome::Reachable
+        );
         assert_eq!(fake.steer_turn(&launch, &at, "x").await, Ok(()));
         assert_eq!(
             fake.turn_identity(&launch, &at).await.as_deref(),

@@ -633,6 +633,7 @@ async fn cursor_pagination_covers_every_collection() {
     let first = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(thread(THREAD_COORDINATOR)),
+            bounds: None,
         })
         .await
         .unwrap();
@@ -666,6 +667,7 @@ async fn transcript_reads_backward_and_around_an_anchor() {
     let latest = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(w.clone()),
+            bounds: None,
         })
         .await
         .unwrap();
@@ -684,6 +686,7 @@ async fn transcript_reads_backward_and_around_an_anchor() {
                 }),
                 ..w.clone()
             }),
+            bounds: None,
         })
         .await
         .unwrap();
@@ -695,6 +698,7 @@ async fn transcript_reads_backward_and_around_an_anchor() {
     let middle = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(around),
+            bounds: None,
         })
         .await
         .unwrap();
@@ -1179,6 +1183,7 @@ async fn two_untriaged_follow_ups_gate_land_lane_until_both_are_triaged() {
                 },
                 rev,
             ),
+            attestation: None,
         })
         .await
         .unwrap();
@@ -2738,6 +2743,7 @@ async fn low_memory_capability_and_fixture_enrichments_are_populated() {
     let map_items = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(map_w),
+            bounds: None,
         })
         .await
         .unwrap()
@@ -2877,7 +2883,8 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
     assert_eq!(moved.generation, 3);
     assert_eq!(moved.account_key, ACCOUNT_CLAUDE_MAX);
 
-    // Immediate switch on same model + account + Keep => Warm cache impact.
+    // L9b: an immediate switch to the already-pinned route and account is a
+    // no-op at the current session_gen (no new generation, no handoff).
     let warm = c
         .set_agent_route(v1::SetAgentRouteRequest {
             meta: meta(target(), 0),
@@ -2891,13 +2898,15 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
         .await
         .unwrap();
     assert_eq!(phase(&warm), v1::ReceiptPhase::Completed);
-    assert_eq!(warm.revision, 4);
+    assert_eq!(warm.revision, 3);
+    assert_eq!(pin(&c, AGENT_MAP_VIEW).await.unwrap().generation, 3);
 
     let mut map_w = window(50, "").unwrap();
     map_w.target.as_mut().unwrap().thread_id = Some(THREAD_MAP_VIEW.into());
     let handoffs: Vec<v1::HandoffNotice> = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(map_w),
+            bounds: None,
         })
         .await
         .unwrap()
@@ -2917,12 +2926,8 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
         "cross-harness switch emits Cold Manual handoff"
     );
     assert!(
-        handoffs.iter().any(|h| {
-            h.reason == Some(v1::HandoffReason::Manual as i32)
-                && h.cache_impact == Some(v1::CacheImpact::Warm as i32)
-                && h.pin_generation == 4
-        }),
-        "same model+account Keep emits Warm Manual handoff"
+        handoffs.iter().all(|h| h.pin_generation <= 3),
+        "a same-route switch emits no handoff"
     );
 
     // Outage + Failback handoffs via policy >= 45s.
@@ -3034,7 +3039,10 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
     let mut ev_w = window(50, "").unwrap();
     ev_w.target.as_mut().unwrap().thread_id = Some("thread-events".into());
     let ev_handoffs: Vec<v1::HandoffReason> = c
-        .list_transcript(v1::ListTranscriptRequest { window: Some(ev_w) })
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(ev_w),
+            bounds: None,
+        })
         .await
         .unwrap()
         .rows
@@ -3147,6 +3155,7 @@ async fn live_ui_commands_execute_without_stubs() {
     let root_items = c
         .list_transcript(v1::ListTranscriptRequest {
             window: Some(root_w),
+            bounds: None,
         })
         .await
         .unwrap()
@@ -3291,4 +3300,54 @@ async fn live_ui_commands_execute_without_stubs() {
     );
     assert_eq!(east.health, Some(v1::AccountHealth::Unknown as i32));
     assert!(east.measured_at.is_none());
+}
+
+#[tokio::test]
+async fn bounded_transcript_reads_are_refused_until_served() {
+    let (c, _controls) = shadow();
+    let mut w = window(10, "").unwrap();
+    w.target.as_mut().unwrap().thread_id = Some(THREAD_COORDINATOR.into());
+    let refused = c
+        .list_transcript(v1::ListTranscriptRequest {
+            window: Some(w),
+            bounds: Some(v1::TranscriptReadBounds {
+                max_items: Some(2),
+                ..Default::default()
+            }),
+        })
+        .await;
+    match refused {
+        Err(ClientError::IncompatibleProtocol(message)) => {
+            assert_eq!(message, akort_proto::LIST_TRANSCRIPT_BOUNDS_NOT_SERVED);
+        }
+        other => panic!("bounded ListTranscript must be refused, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn mark_done_refuses_any_attestation_it_cannot_persist() {
+    let (c, _controls) = shadow();
+    for attestation in [
+        v1::LaneAttestation {
+            head_sha: "a".repeat(40),
+            diffstat: " 1 file changed".into(),
+            ..Default::default()
+        },
+        v1::LaneAttestation::default(),
+    ] {
+        let receipt = c
+            .mark_done(v1::MarkDoneRequest {
+                meta: meta(
+                    v1::Target {
+                        node_id: Some(NODE_MAP_VIEW.into()),
+                        ..target()
+                    },
+                    0,
+                ),
+                attestation: Some(attestation),
+            })
+            .await
+            .unwrap();
+        assert_eq!(issue_code(&receipt), Some(v1::IssueCode::Unsupported));
+    }
 }

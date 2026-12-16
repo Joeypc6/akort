@@ -77,27 +77,33 @@ fn backend_label(mode: &BackendMode, dev: bool) -> String {
             BackendMode::Shadow => "Shadow".to_owned(),
             BackendMode::Grpc { endpoint } => format!("gRPC · {endpoint}"),
             BackendMode::Unix { path } => format!("Unix · {}", path.display()),
+            BackendMode::GrpcTls { authority, .. } => format!("gRPC TLS · {authority}"),
+            BackendMode::Coord { tunnel_url, .. } => format!("Coord · {tunnel_url}"),
         };
     }
     match mode {
         BackendMode::Shadow | BackendMode::Unix { .. } => "Local".to_owned(),
-        BackendMode::Grpc { endpoint } => {
-            let trimmed = endpoint
-                .strip_prefix("grpc://")
-                .or_else(|| endpoint.strip_prefix("http://"))
-                .or_else(|| endpoint.strip_prefix("https://"))
-                .unwrap_or(endpoint)
-                .trim_end_matches('/');
-            let host = trimmed
-                .strip_prefix('[')
-                .and_then(|rest| rest.split_once(']').map(|(h, _)| h))
-                .unwrap_or_else(|| trimmed.split(':').next().unwrap_or(trimmed));
-            if host.is_empty() || matches!(host, "127.0.0.1" | "localhost" | "::1") {
-                "Local".to_owned()
-            } else {
-                host.to_owned()
-            }
-        }
+        BackendMode::Grpc { endpoint } => host_label(endpoint),
+        BackendMode::GrpcTls { authority, .. } => host_label(authority),
+        BackendMode::Coord { tunnel_url, .. } => format!("Relay · {}", host_label(tunnel_url)),
+    }
+}
+
+fn host_label(endpoint: &str) -> String {
+    let trimmed = endpoint
+        .split_once("://")
+        .map_or(endpoint, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(h, _)| h))
+        .unwrap_or_else(|| trimmed.split(':').next().unwrap_or(trimmed));
+    if host.is_empty() || matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        "Local".to_owned()
+    } else {
+        host.to_owned()
     }
 }
 
@@ -308,6 +314,19 @@ mod tests {
             ),
             "gRPC · grpc://127.0.0.1:50051"
         );
+        let tls = BackendMode::GrpcTls {
+            authority: "studio.tailnet:7443".to_owned(),
+            pins: None,
+            device: None,
+        };
+        assert_eq!(backend_label(&tls, false), "studio.tailnet");
+        assert_eq!(backend_label(&tls, true), "gRPC TLS · studio.tailnet:7443");
+        let coord = BackendMode::Coord {
+            tunnel_url: "coord+wss://relay.example.org/v3/tunnel".to_owned(),
+            peer: None,
+            tls: None,
+        };
+        assert_eq!(backend_label(&coord, false), "Relay · relay.example.org");
         assert_eq!(
             backend_label(
                 &BackendMode::Unix {

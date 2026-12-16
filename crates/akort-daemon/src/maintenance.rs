@@ -26,6 +26,7 @@ pub async fn run_maintenance(
     crate::docs::reconcile(daemon).await?;
     crate::mission::watchers::recover_stranded(daemon, now).await?;
     crate::mission::waves::rearm_released_wakes(daemon, now).await?;
+    crate::mission::rotation::recover_pending(daemon).await?;
     crate::mission::watchers::run_due(daemon, now).await
 }
 
