@@ -911,6 +911,33 @@ impl HeldRig {
         .unwrap();
     }
 
+    /// Stamps the open attempt as reserved on the in-process runtime by this very daemon process.
+    async fn stamp_attempt_in_this_process(&self) {
+        let agent = agent_id(0);
+        let instance = akort_daemon::daemon::DaemonInstance::current()
+            .expect("procfs identity")
+            .encode();
+        store::write(&self.daemon, move |tx| {
+            let meta = tx.internal().agents.get_mut(&agent).expect("meta");
+            let open = meta.active_attempt.clone().expect("open attempt");
+            meta.attempt_daemon = Some(akort_daemon::state::AttemptDaemon {
+                intent_key: open.intent_key,
+                turn_id: open.turn_id,
+                turn_generation: open.turn_generation,
+                instance,
+                in_process: true,
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    fn open_attempt(&self) -> Option<ActiveAttempt> {
+        self.daemon
+            .read(|state| state.internal.agents[&agent_id(0)].active_attempt.clone())
+    }
+
     async fn stop(&self) {
         let receipt = self
             .daemon
@@ -1224,6 +1251,67 @@ async fn owner_recovery_terminates_an_in_process_session_through_its_adapter() {
             .any(|call| matches!(call, akort_daemon::harness::pool::FakeCall::Terminate(_)))
     );
     assert_eq!(rig.cold_recovery_markers(), 1);
+}
+
+/// A same-process attempt is never released at boot; the Owner's pass proves it gone through this process's own
+/// adapter terminate, settles it interrupted and releases the hold cold.
+#[tokio::test]
+async fn owner_recovery_settles_a_same_process_in_process_attempt() {
+    let rig = held_rig("oa-same-process-attempt", RuntimeClass::InProcess).await;
+    rig.hold_session().await;
+    rig.open_attempt_on_session().await;
+    rig.stamp_attempt_in_this_process().await;
+    rig.drain_gated().await;
+    assert_eq!(rig.session_state().await, HandleState::RecoveryHold);
+    rig.resume().await;
+    rig.drain_gated().await;
+    assert_eq!(rig.session_state().await, HandleState::Hibernated);
+    assert_eq!(
+        rig.open_attempt(),
+        None,
+        "settled interrupted with the release"
+    );
+    assert_eq!(rig.adapter.live_sessions(&rig.key), 0);
+    assert_eq!(rig.cold_recovery_markers(), 1);
+}
+
+/// Review r1 #2: a Stop's cancel row stored as TEXT never decodes; the Owner's proven exit resolves it by its durable
+/// attempt identity alone, clearing the row and its Owner hold in the cold commit, and the agent runs again.
+#[tokio::test]
+async fn owner_recovery_resolves_an_unreadable_cancel_by_attempt_identity() {
+    let rig = held_rig("oa-text-cancel", RuntimeClass::InProcess).await;
+    rig.open_attempt_on_session().await;
+    rig.stop().await;
+    rig.hold_session().await;
+    let cancel = akort_daemon::mission::cancel_intent_key(&attempt_of(&agent_id(0)).intent_key);
+    let text_key = cancel.clone();
+    store::write(&rig.daemon, move |tx| {
+        tx.sql
+            .execute(
+                "UPDATE outbox SET payload = CAST(payload AS TEXT) WHERE intent_key = ?1",
+                [&text_key],
+            )
+            .expect("rewrite as TEXT");
+        Ok(())
+    })
+    .await
+    .unwrap();
+    rig.drain().await;
+    assert!(rig.daemon.uncertain_outbox_intents().contains_key(&cancel));
+    let queued = rig.send("after the stop").await;
+    rig.resume().await;
+    rig.drain_gated().await;
+    assert_eq!(rig.session_state().await, HandleState::Hibernated);
+    assert_eq!(rig.outbox_state(&cancel).await, "done");
+    assert!(rig.daemon.uncertain_outbox_intents().is_empty());
+    assert_eq!(rig.open_attempt(), None);
+    rig.drain_gated().await;
+    rig.hibernator.join_resumes().await;
+    rig.drain_gated().await;
+    let delivered = rig.adapter.delivered_turns();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(delivered[0].attempt.intent_key, queued);
+    assert_eq!(rig.outbox_state(&queued).await, "done");
 }
 
 #[tokio::test]

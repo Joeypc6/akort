@@ -1366,6 +1366,7 @@ mod stop_and_steer {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use akort_daemon::daemon::DaemonInstance;
     use akort_daemon::fixture::ids;
     use akort_daemon::harness::hibernation::{Hibernator, WakeOutcome};
     use akort_daemon::harness::memory::FakeSampler;
@@ -1387,7 +1388,7 @@ mod stop_and_steer {
     use akort_daemon::state::{
         AccountMeta, ActiveAttempt, AgentMeta, AttemptKey, AttemptKind, AttemptPhase, DaemonState,
     };
-    use akort_daemon::{AkortDaemon, Io, v1};
+    use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
     use parking_lot::Mutex;
 
     use super::common::{self, TestDir, assert_accepted, entity, meta, owner};
@@ -1593,9 +1594,40 @@ mod stop_and_steer {
         common::open_plain(dir, ids::ENV_LOCAL, common::clock())
     }
 
+    /// The identity of a stand-in daemon process that has verifiably exited.
+    fn exited_process() -> DaemonInstance {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn stand-in daemon process");
+        let instance = DaemonInstance::of(child.id()).expect("procfs identity of the child");
+        drop(child.stdin.take());
+        child.wait().expect("stand-in daemon exits");
+        instance
+    }
+
+    /// Opens the store as a separate daemon process that has since died, as a real crash and restart would leave it.
+    fn open_as_new_process(dir: &TestDir) -> Arc<AkortDaemon> {
+        AkortDaemon::open(
+            DaemonConfig::new(dir.path())
+                .with_environment(ids::ENV_LOCAL, ids::ENV_LOCAL)
+                .with_clock(common::clock())
+                .with_process(exited_process()),
+        )
+        .expect("open daemon")
+    }
+
     /// A Waiting agent in a live mission pinned on `harness`/acct (with its route event), warm at session gen 1.
     async fn rig(label: &str, harness: &'static str, class: RuntimeClass) -> Rig {
         rig_on(label, harness, class, Arc::new(ProcfsHost)).await
+    }
+
+    /// [`rig`] in a daemon process that later dies, so a reopen as a new process proves its in-process runtime gone.
+    async fn rig_in_dead_process(label: &str, harness: &'static str, class: RuntimeClass) -> Rig {
+        let dir = TestDir::new(label);
+        let daemon = open_as_new_process(&dir);
+        rig_with(dir, daemon, harness, class, Arc::new(ProcfsHost)).await
     }
 
     async fn rig_on(
@@ -1606,6 +1638,16 @@ mod stop_and_steer {
     ) -> Rig {
         let dir = TestDir::new(label);
         let daemon = open(&dir);
+        rig_with(dir, daemon, harness, class, host).await
+    }
+
+    async fn rig_with(
+        dir: TestDir,
+        daemon: Arc<AkortDaemon>,
+        harness: &'static str,
+        class: RuntimeClass,
+        host: Arc<dyn ProcessHost>,
+    ) -> Rig {
         store::write(&daemon, move |tx| {
             tx.put(v1::Mission {
                 r#ref: Some(tx.make_ref("missions", MISSION, 1)),
@@ -1723,6 +1765,15 @@ mod stop_and_steer {
     impl Rig {
         /// Closes this daemon and reopens it on the same state; the provider (`adapter`) outlives the restart.
         fn reopen(self) -> Rig {
+            self.reopen_with(open)
+        }
+
+        /// Reopens as a new daemon process after this one died.
+        fn reopen_as_new_process(self) -> Rig {
+            self.reopen_with(open_as_new_process)
+        }
+
+        fn reopen_with(self, open: fn(&TestDir) -> Arc<AkortDaemon>) -> Rig {
             let Rig {
                 dir,
                 daemon,
@@ -2501,7 +2552,7 @@ mod stop_and_steer {
     /// Reboots onto an empty replacement adapter of `class`, then boots, Stops and Owner-resumes the agent.
     async fn reboot_stop_and_owner_resume(rig: Rig, class: RuntimeClass, stop: bool) -> Rig {
         let harness = rig.harness;
-        let mut rig = rig.reopen();
+        let mut rig = rig.reopen_as_new_process();
         let adapter = Arc::new(Hooked {
             fake: Arc::new(FakeAdapter::new(harness, class)),
             stop_on_deliver: Mutex::new(None),
@@ -2537,7 +2588,7 @@ mod stop_and_steer {
     /// Owner's resume end the old turn, recover the session cold, and launch the next turn fresh.
     #[tokio::test]
     async fn a_stopped_in_process_turn_across_a_reboot_recovers_cold_then_launches_fresh() {
-        let rig = rig("mc-local-reboot", "local-v1", RuntimeClass::InProcess).await;
+        let rig = rig_in_dead_process("mc-local-reboot", "local-v1", RuntimeClass::InProcess).await;
         let sent = rig
             .send("in-process-at-crash", "continue across the restart")
             .await;
@@ -2588,7 +2639,8 @@ mod stop_and_steer {
     /// Round-2 P1-1: without a Stop, the Owner's cold recovery itself consumes the proof and ends the turn.
     #[tokio::test]
     async fn an_owner_resume_alone_recovers_an_in_process_turn_across_a_reboot() {
-        let rig = rig("mc-local-reboot-owner", "local-v1", RuntimeClass::InProcess).await;
+        let rig =
+            rig_in_dead_process("mc-local-reboot-owner", "local-v1", RuntimeClass::InProcess).await;
         rig.send("in-process-owner", "continue across the restart")
             .await;
         rig.drain().await;
@@ -2662,7 +2714,8 @@ mod stop_and_steer {
     /// Round-3 P1-2: an unstamped (pre-upgrade) in-process attempt cannot outlive any daemon restart.
     #[tokio::test]
     async fn a_pre_upgrade_unstamped_in_process_attempt_recovers_cold_then_launches_fresh() {
-        let rig = rig("mc-r3-legacy-attempt", "local-v1", RuntimeClass::InProcess).await;
+        let rig =
+            rig_in_dead_process("mc-r3-legacy-attempt", "local-v1", RuntimeClass::InProcess).await;
         rig.send("old", "open turn at upgrade").await;
         rig.drain().await;
         assert!(rig.active().is_some());
@@ -2797,10 +2850,11 @@ mod stop_and_steer {
     /// Round-3 P1-3: corrupt rows, claimed or pending, are held on their own and another agent's Send still runs.
     #[tokio::test]
     async fn a_corrupt_row_is_held_alone_and_never_blocks_another_agents_send() {
-        let rig = rig("mc-r3-corrupt-other", "local-v1", RuntimeClass::InProcess).await;
+        let rig =
+            rig_in_dead_process("mc-r3-corrupt-other", "local-v1", RuntimeClass::InProcess).await;
         corrupt(&rig, "corrupt-claimed".into(), "agent-other", "claimed").await;
         corrupt(&rig, "corrupt-pending".into(), "agent-other", "pending").await;
-        let rig = rig.reopen();
+        let rig = rig.reopen_as_new_process();
         rig.hibernator.reconcile_on_boot().await.expect("boot");
         let sent = rig.send("healthy", "runs regardless").await;
         let report = rig
@@ -2867,6 +2921,180 @@ mod stop_and_steer {
         rig.hibernator.join_resumes().await;
         rig.drain().await;
         assert_eq!(rig.active().map(|open| open.intent_key), Some(next));
+    }
+
+    async fn store_payload_as_text(rig: &Rig, intent_key: &str) {
+        let intent_key = intent_key.to_owned();
+        store::write(&rig.daemon, move |tx| {
+            tx.sql.execute(
+                "UPDATE outbox SET payload = 'unreadable' WHERE intent_key = ?1",
+                [intent_key],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A payload SQLite stores as TEXT is held on its own row and never aborts another agent's drain.
+    #[tokio::test]
+    async fn a_text_typed_payload_is_held_alone_and_never_blocks_another_agents_send() {
+        let rig = rig("mc-text-payload-other", "local-v1", RuntimeClass::InProcess).await;
+        corrupt(&rig, "text-claimed".into(), "agent-other", "claimed").await;
+        corrupt(&rig, "text-pending".into(), "agent-other", "pending").await;
+        store_payload_as_text(&rig, "text-claimed").await;
+        store_payload_as_text(&rig, "text-pending").await;
+        let sent = rig.send("healthy", "runs regardless").await;
+        let report = rig
+            .daemon
+            .drain_agent_outbox_gated(&rig.runner, rig.hibernator.clone())
+            .await;
+        assert!(report.is_ok(), "{report:?}");
+        rig.hibernator.join_resumes().await;
+        rig.drain().await;
+        assert_eq!(rig.active().map(|open| open.intent_key), Some(sent));
+        let held = rig.daemon.uncertain_outbox_intents();
+        for row in ["text-claimed", "text-pending"] {
+            assert!(held.contains_key(row), "{row} is held: {held:?}");
+        }
+    }
+
+    /// Stop and the Owner's resume each close the agent's own TEXT-typed claim by its row identity.
+    #[tokio::test]
+    async fn stop_or_owner_resume_closes_a_text_typed_claim() {
+        for stop in [true, false] {
+            let rig = rig("mc-text-payload-close", "local-v1", RuntimeClass::InProcess).await;
+            let intent = rig.send("unreadable", "retain this claim").await;
+            corrupt(&rig, intent.clone(), AGENT, "claimed").await;
+            store_payload_as_text(&rig, &intent).await;
+            let report = rig
+                .daemon
+                .drain_agent_outbox_gated(&rig.runner, rig.hibernator.clone())
+                .await;
+            assert!(report.is_ok(), "{report:?}");
+            assert!(rig.daemon.uncertain_outbox_intents().contains_key(&intent));
+            match stop {
+                true => stop_agent(&rig.daemon).await,
+                false => {
+                    let resumed = rig
+                        .daemon
+                        .submit(
+                            &owner(),
+                            v1::ResumeAgentRequest {
+                                meta: meta(entity(AGENT), 0),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("owner close");
+                    assert_accepted(&resumed);
+                }
+            }
+            assert_eq!(
+                rig.row_state(&intent).await.as_deref(),
+                Some("done"),
+                "stop={stop}"
+            );
+            assert!(rig.daemon.uncertain_outbox_intents().is_empty());
+            assert!(rig.delivered().is_empty());
+        }
+    }
+
+    /// The Owner's resume of a Stopped agent restamps pending Sends; a TEXT-typed one is skipped, never rejecting it.
+    #[tokio::test]
+    async fn owner_resume_skips_a_text_typed_pending_send_when_restamping() {
+        let rig = rig(
+            "mc-text-pending-resume",
+            "local-v1",
+            RuntimeClass::InProcess,
+        )
+        .await;
+        stop_agent(&rig.daemon).await;
+        corrupt(&rig, "text-pending".into(), AGENT, "pending").await;
+        store_payload_as_text(&rig, "text-pending").await;
+        let resumed = rig
+            .daemon
+            .submit(
+                &owner(),
+                v1::ResumeAgentRequest {
+                    meta: meta(entity(AGENT), 0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("owner resume");
+        assert_accepted(&resumed);
+        let kept: (String, String) = store::write(&rig.daemon, |tx| {
+            Ok(tx.sql.query_row(
+                "SELECT typeof(payload), state FROM outbox WHERE intent_key = 'text-pending'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            kept,
+            ("text".into(), "pending".into()),
+            "left for the drain to hold"
+        );
+    }
+
+    /// A held Send whose payload no longer decodes still blocks its mission, resolved from the row's agent target.
+    #[tokio::test]
+    async fn an_unreadable_held_send_is_a_mission_blocker() {
+        use akort_daemon::plan_engine::review_gates::{MISSION_FENCED, blockers_for};
+
+        let rig = rig("mc-unreadable-blocker", "local-v1", RuntimeClass::InProcess).await;
+        let intent = rig.send("unreadable", "must show up for the Owner").await;
+        corrupt(&rig, intent.clone(), AGENT, "claimed").await;
+        rig.drain().await;
+        assert_eq!(rig.row_state(&intent).await.as_deref(), Some("claimed"));
+        assert!(rig.daemon.uncertain_outbox_intents().contains_key(&intent));
+
+        let blockers = store::write(&rig.daemon, |tx| {
+            let mission = tx.internal_ref().agents[AGENT].mission_id.clone();
+            Ok(blockers_for(
+                tx.state(),
+                tx.sql,
+                ids::ENV_LOCAL,
+                &v1::Ref {
+                    kind: MISSION_FENCED.into(),
+                    id: mission,
+                    ..Default::default()
+                },
+            )
+            .expect("mission blockers"))
+        })
+        .await
+        .expect("read blockers");
+        assert!(
+            blockers
+                .iter()
+                .any(|row| row.r#ref.as_ref().is_some_and(|r| r.id == intent)),
+            "the unreadable claim is held but absent from mission blockers: {blockers:?}"
+        );
+    }
+
+    /// Reopening the store inside one process proves nothing about an in-process runtime that is still live.
+    #[tokio::test]
+    async fn reopening_the_daemon_in_process_never_proves_a_live_runtime_gone() {
+        let rig = rig("mc-reopen-live", "local-v1", RuntimeClass::InProcess).await;
+        rig.send("before-reopen", "still active").await;
+        rig.drain().await;
+        let attempt = rig.active().expect("active turn");
+        let rig = rig.reopen();
+        assert_eq!(rig.adapter.fake.live_sessions(&key(rig.harness)), 1);
+
+        rig.hibernator.reconcile_on_boot().await.expect("boot");
+        let proof = rig
+            .daemon
+            .read(|s| s.internal.agents[AGENT].boot_absence.clone());
+        stop_agent(&rig.daemon).await;
+        rig.drain().await;
+
+        assert_eq!(rig.adapter.fake.live_sessions(&key(rig.harness)), 1);
+        assert_eq!((proof, rig.active()), (None, Some(attempt)));
     }
 
     #[tokio::test]

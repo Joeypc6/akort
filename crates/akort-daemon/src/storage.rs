@@ -987,6 +987,17 @@ fn persist_row(sql: &Connection, write: &RowWrite, cursor: u64) -> Result<(), Da
     Ok(())
 }
 
+/// An outbox payload column read by its SQLite type: `None` for anything but a BLOB, so one row never aborts a reader.
+pub(crate) fn blob_payload(
+    row: &rusqlite::Row<'_>,
+    idx: usize,
+) -> rusqlite::Result<Option<Vec<u8>>> {
+    Ok(match row.get_ref(idx)? {
+        rusqlite::types::ValueRef::Blob(bytes) => Some(bytes.to_vec()),
+        _ => None,
+    })
+}
+
 pub fn command_digest(method: &str, request: &[u8]) -> Vec<u8> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();

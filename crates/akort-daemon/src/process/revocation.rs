@@ -23,7 +23,7 @@ use super::{
 use crate::daemon::AkortDaemon;
 use crate::error::{Rejection, issue};
 use crate::state::{DaemonState, LeaseScopeState, ref_id};
-use crate::storage::Tx;
+use crate::storage::{Tx, blob_payload};
 
 pub const KIND_LEASE_REVOCATION: &str = "lease_revocation";
 pub const KIND_KILL_PROCESS: &str = "kill_process";
@@ -508,7 +508,7 @@ struct PendingEffect {
     key: String,
     kind: String,
     target_id: String,
-    payload: Vec<u8>,
+    payload: Option<Vec<u8>>,
 }
 
 /// The host seams one drain pass acts through.
@@ -555,7 +555,7 @@ pub async fn drain_effects(
                             key: row.get(0)?,
                             kind: row.get(1)?,
                             target_id: row.get(2)?,
-                            payload: row.get(3)?,
+                            payload: blob_payload(row, 3)?,
                         })
                     },
                 )?
@@ -577,7 +577,8 @@ pub async fn drain_effects(
             "leases"
         };
         let (kind, key, target) = (&effect.kind, &effect.key, &effect.target_id);
-        let listed = decode(kind, key, target, &env, &effect.payload);
+        let listed =
+            (effect.payload.as_deref()).and_then(|body| decode(kind, key, target, &env, body));
         if listed.is_some_and(|fence| fence.backoff) && !include_retries {
             report.retries_pending += 1;
             continue;
@@ -586,7 +587,7 @@ pub async fn drain_effects(
         let Some(payload) = claim_effect(daemon, key, target_kind, target).await? else {
             continue;
         };
-        let Some(fence) = decode(kind, key, target, &env, &payload) else {
+        let Some(fence) = payload.and_then(|body| decode(kind, key, target, &env, &body)) else {
             let (key, target) = (key.clone(), target.clone());
             host_tx(daemon, move |tx| {
                 settle_effect(tx, &key, target_kind, &target, "undecodable")
@@ -613,7 +614,9 @@ async fn make_scope(
     let Some(payload) = claim_effect(daemon, key, "leases", lease_id).await? else {
         return Ok(());
     };
-    let scope_id = String::from_utf8(payload).unwrap_or_default();
+    let scope_id = payload
+        .and_then(|body| String::from_utf8(body).ok())
+        .unwrap_or_default();
     let (fs, key, lease) = (scopes.clone(), key.to_owned(), lease_id.to_owned());
     host_tx(daemon, move |tx| {
         let outcome = cgroup::make_in_tx(tx, fs.as_ref(), &lease, &scope_id);
@@ -622,20 +625,20 @@ async fn make_scope(
     .await
 }
 
-/// Claims the intent and its `effect_ledger` row and returns its current payload; `None` if it was settled
-/// meanwhile. A crashed claim is reclaimed.
+/// Claims the intent and its `effect_ledger` row and returns its current payload (`Some(None)` when it is not a
+/// BLOB); `None` if it was settled meanwhile. A crashed claim is reclaimed.
 fn claim(
     tx: &mut Tx,
     key: &str,
     target_kind: &str,
     target_id: &str,
-) -> Result<Option<Vec<u8>>, Rejection> {
-    let row: Option<(i64, Vec<u8>)> = tx
+) -> Result<Option<Option<Vec<u8>>>, Rejection> {
+    let row: Option<(i64, Option<Vec<u8>>)> = tx
         .sql
         .query_row(
             "SELECT claim_generation, payload FROM outbox WHERE intent_key = ?1 AND state IN ('pending', 'claimed')",
             params![key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, blob_payload(row, 1)?)),
         )
         .optional()
         .map_err(|_| issue(IssueCode::Unsupported))?;
@@ -737,7 +740,7 @@ async fn claim_effect(
     key: &str,
     target_kind: &'static str,
     target_id: &str,
-) -> Result<Option<Vec<u8>>, Status> {
+) -> Result<Option<Option<Vec<u8>>>, Status> {
     let (key, target) = (key.to_owned(), target_id.to_owned());
     host_tx(daemon, move |tx| claim(tx, &key, target_kind, &target)).await
 }
@@ -997,7 +1000,7 @@ fn revocation_rows(
     tx: &Tx,
     lease_id: &str,
 ) -> Result<Vec<(String, bool, Option<Fence>)>, Rejection> {
-    let rows: Vec<(String, String, Vec<u8>)> = {
+    let rows: Vec<(String, String, Option<Vec<u8>>)> = {
         let mut stmt = tx
             .sql
             .prepare(
@@ -1005,7 +1008,7 @@ fn revocation_rows(
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
         stmt.query_map(params![KIND_LEASE_REVOCATION, lease_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, blob_payload(row, 2)?))
         })
         .and_then(Iterator::collect)
         .map_err(|_| issue(IssueCode::Unsupported))?
@@ -1013,7 +1016,8 @@ fn revocation_rows(
     Ok(rows
         .into_iter()
         .map(|(key, state, body)| {
-            let decoded = decode(KIND_LEASE_REVOCATION, &key, lease_id, tx.env, &body);
+            let decoded =
+                body.and_then(|body| decode(KIND_LEASE_REVOCATION, &key, lease_id, tx.env, &body));
             (key, state != "done", decoded)
         })
         .collect())

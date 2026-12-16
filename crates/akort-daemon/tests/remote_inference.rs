@@ -918,3 +918,116 @@ async fn confirm_transfer_rejects_mismatched_destination_transfer_receipt() {
     );
     assert_eq!(owner_epoch(&daemon), Some((2, ids::ENV_STUDIO.to_owned())));
 }
+
+/// A reservation row whose payload SQLite does not store as decodable JSON never stops boot: an indexed one is
+/// skipped before decoding, and a legacy one is rebuilt from its row identity, held for the Owner and still fences its
+/// agent until an explicit release closes it.
+#[tokio::test]
+async fn unreadable_reservation_rows_never_block_boot_and_stay_fenced_until_released() {
+    let local_dir = TestDir::new("res-unreadable-origin");
+    let studio_dir = TestDir::new("res-unreadable-studio");
+    let clock = clock();
+    let local = open_seeded(&local_dir, clock.clone());
+    install_probe_policy(&local).await;
+    let studio = linked_studio(&studio_dir, clock.clone()).await;
+    let agent_id = spawn_researcher(&local).await;
+    let peer = LoopbackPeer::new(studio.clone());
+    peer.drop_next_acks(3);
+    local
+        .fallback_to_remote_inference(&agent_id, 3, Some(v1::ErrorClass::ProviderOutage), &peer)
+        .await
+        .expect_err("reservation held for reconciliation");
+    let indexed = local.read(|s| {
+        s.internal
+            .inference_reservations
+            .keys()
+            .next()
+            .cloned()
+            .expect("indexed reservation")
+    });
+    let legacy = [
+        ("agent-legacy-text", 7_u64, "'not json'"),
+        ("agent-legacy-json", 8, "x'7b'"),
+        (
+            "agent-legacy-unbound",
+            9,
+            r#"CAST('{"origin_environment_id":"env-local","agent_id":"agent-legacy-unbound","turn_id":"legacy-turn","pin_generation":9}' AS BLOB)"#,
+        ),
+    ];
+    let key =
+        |generation: u64| format!("inference-slot:{}:legacy-turn:{generation}", ids::ENV_LOCAL);
+    let ledger = rusqlite::Connection::open(local.database_path()).expect("ledger");
+    ledger
+        .execute(
+            "UPDATE outbox SET payload = 'unreadable' WHERE intent_key = ?1",
+            [&indexed],
+        )
+        .expect("indexed row becomes TEXT");
+    for (agent, generation, payload) in legacy {
+        ledger
+            .execute(
+                &format!(
+                    "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+                     VALUES (?1, 'inference_slot_reserve', 'agents', ?2, {payload}, 'pending', 0, 0)"
+                ),
+                rusqlite::params![key(generation), agent],
+            )
+            .expect("legacy row");
+    }
+    drop(ledger);
+    shutdown(local);
+
+    let local = open_seeded(&local_dir, clock);
+    let reservations = local.read(|s| s.internal.inference_reservations.clone());
+    let held = local.uncertain_outbox_intents();
+    assert!(
+        reservations.contains_key(&indexed),
+        "indexed kept: {reservations:?}"
+    );
+    assert!(!held.contains_key(&indexed));
+    for (agent, generation, _) in legacy {
+        let rebuilt = reservations
+            .get(&key(generation))
+            .expect("legacy row fences its agent");
+        assert_eq!(
+            (
+                rebuilt.agent_id.as_str(),
+                rebuilt.turn_id.as_str(),
+                rebuilt.pin_generation
+            ),
+            (agent, "legacy-turn", generation)
+        );
+        assert!(
+            held.contains_key(&key(generation)),
+            "{agent} is held: {held:?}"
+        );
+    }
+    assert_eq!(
+        count(
+            &local,
+            "SELECT COUNT(*) FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'"
+        ),
+        4,
+        "no row is closed by boot"
+    );
+
+    let peer = LoopbackPeer::new(studio.clone());
+    local
+        .release_inference_reservation("agent-legacy-text", 7, &peer)
+        .await
+        .expect("explicit release");
+    let reservations = local.read(|s| s.internal.inference_reservations.clone());
+    assert!(!reservations.contains_key(&key(7)));
+    assert!(reservations.contains_key(&key(8)) && reservations.contains_key(&indexed));
+    assert!(!local.uncertain_outbox_intents().contains_key(&key(7)));
+    assert_eq!(
+        count(
+            &local,
+            &format!(
+                "SELECT COUNT(*) FROM outbox WHERE intent_key = '{}' AND state = 'done'",
+                key(7)
+            )
+        ),
+        1
+    );
+}

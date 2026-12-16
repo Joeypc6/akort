@@ -17,7 +17,7 @@ use crate::error::{invalid, issue, not_found, revision_conflict};
 use crate::mission::{bump, pause_phase, required, revision, target};
 use crate::scheduler;
 use crate::state::{InferenceReservation, MissionMeta, PairingCode, TransferAck, agent_state};
-use crate::storage::{Accepted, Decision, Tx};
+use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
 pub const ROUTE_KINDS: &[(&str, v1::ConnectionRouteKind)] = &[
     ("local", v1::ConnectionRouteKind::Local),
@@ -704,49 +704,93 @@ pub(crate) fn enqueue_slot_release(tx: &mut Tx, agent_id: &str, lease_id: &str) 
     );
 }
 
-/// Boot: binds pre-record reservation intents to the account their pin generation was installed on.
+/// Boot: binds pre-record reservation intents to their pin generation's account; one that does not decode or bind is held for the Owner, still fencing its agent.
 pub(crate) fn backfill_reservations(tx: &mut Tx) -> Result<(), crate::error::Rejection> {
-    let payloads: Vec<(String, Vec<u8>)> = {
+    let rows: Vec<(String, String, Option<Vec<u8>>)> = {
         let mut stmt = tx
             .sql
             .prepare(
-                "SELECT intent_key, payload FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'",
+                "SELECT intent_key, target_id, payload FROM outbox WHERE kind = 'inference_slot_reserve' AND state != 'done'",
             )
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, blob_payload(row, 2)?))
+            })
             .map_err(|_| issue(IssueCode::Unsupported))?;
         rows.collect::<Result<_, _>>()
             .map_err(|_| issue(IssueCode::Unsupported))?
     };
-    for (key, payload) in payloads {
+    for (key, target_id, payload) in rows {
         if tx.internal_ref().inference_reservations.contains_key(&key) {
             continue;
         }
-        let reservation: SlotReservation =
-            serde_json::from_slice(&payload).map_err(|_| invalid())?;
+        let decoded = payload
+            .and_then(|bytes| serde_json::from_slice::<SlotReservation>(&bytes).ok())
+            .map(|r| (r.agent_id, r.turn_id, r.pin_generation));
+        let readable = decoded.is_some();
+        let Some((agent_id, turn_id, pin_generation)) =
+            decoded.or_else(|| reservation_identity(tx.env, &key, target_id))
+        else {
+            hold_reservation(tx, key, "unreadable inference slot reservation");
+            continue;
+        };
         let account_key = tx
             .rows::<v1::RouteEvent>()
             .values()
             .find(|event| {
-                event.agent_id == reservation.agent_id
-                    && event.pin_generation == reservation.pin_generation
+                event.agent_id == agent_id
+                    && event.pin_generation == pin_generation
                     && !event.to_account_key.is_empty()
             })
-            .map(|event| event.to_account_key.clone())
-            .ok_or_else(not_found)?;
+            .map(|event| event.to_account_key.clone());
+        let reason = match (readable, &account_key) {
+            (true, Some(_)) => None,
+            (true, None) => Some("inference slot reservation binds no account"),
+            (false, _) => Some("unreadable inference slot reservation"),
+        };
         tx.internal().inference_reservations.insert(
-            key,
+            key.clone(),
             InferenceReservation {
-                agent_id: reservation.agent_id,
-                turn_id: reservation.turn_id,
-                account_key,
-                pin_generation: reservation.pin_generation,
+                agent_id,
+                turn_id,
+                account_key: account_key.unwrap_or_default(),
+                pin_generation,
                 lease_id: None,
             },
         );
+        if let Some(reason) = reason {
+            hold_reservation(tx, key, reason);
+        }
     }
     Ok(())
+}
+
+/// The agent, turn and pin generation an unreadable row still names: its target and the parts of its intent key.
+fn reservation_identity(env: &str, key: &str, agent_id: String) -> Option<(String, String, u64)> {
+    let rest = key
+        .strip_prefix("inference-slot:")?
+        .strip_prefix(env)?
+        .strip_prefix(':')?;
+    let (turn_id, generation) = rest.rsplit_once(':')?;
+    Some((agent_id, turn_id.to_owned(), generation.parse().ok()?))
+}
+
+fn hold_reservation(tx: &mut Tx, key: String, reason: &str) {
+    tracing::warn!(intent_key = %key, reason, "inference slot reservation held for the Owner");
+    tx.internal()
+        .uncertain_outbox_intents
+        .insert(key, reason.to_owned());
+}
+
+/// Retires a reservation intent and its in-memory fence, held or not.
+fn close_reservation(
+    tx: &mut Tx,
+    key: &str,
+) -> Result<Option<InferenceReservation>, crate::error::Rejection> {
+    mark_intent_done(tx, key)?;
+    tx.internal().uncertain_outbox_intents.remove(key);
+    Ok(tx.internal().inference_reservations.remove(key))
 }
 
 fn mark_intent_done(tx: &Tx, key: &str) -> Result<(), crate::error::Rejection> {
@@ -1148,9 +1192,7 @@ impl AkortDaemon {
                             }
                             pin.inference_slot_lease_id = Some(lease.lease_id);
                             tx.put(pin.clone());
-                            mark_intent_done(tx, &key)?;
-                            let resolved = tx.internal().inference_reservations.remove(&key);
-                            if let Some(resolved) = resolved {
+                            if let Some(resolved) = close_reservation(tx, &key)? {
                                 scheduler::complete_pending_disconnect(tx, &resolved.account_key)?;
                             }
                             scheduler::complete_pending_disconnect(tx, &pin.account_key)?;
@@ -1214,8 +1256,7 @@ impl AkortDaemon {
             .await
             .map_err(|error| Status::unavailable(error.to_string()))?;
         self.host(move |tx| {
-            mark_intent_done(tx, &key)?;
-            if let Some(released) = tx.internal().inference_reservations.remove(&key) {
+            if let Some(released) = close_reservation(tx, &key)? {
                 scheduler::complete_pending_disconnect(tx, &released.account_key)?;
             }
             Ok(())

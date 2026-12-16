@@ -4148,3 +4148,79 @@ mod scopes {
         }
     }
 }
+
+/// A revocation row SQLite stores as TEXT never stalls the shared drain: it settles `undecodable` with its bytes kept,
+/// another holder's kill still runs, and the Owner's rearm recovers the fence as degraded.
+#[tokio::test]
+async fn a_text_typed_revocation_row_never_stalls_the_drain_or_rejects_the_rearm() {
+    let dir = TestDir::new("lease-text-row");
+    let daemon = open_seeded(&dir, clock());
+    register(
+        &daemon,
+        "proc-txt",
+        "agent-rev-a",
+        926_000,
+        6,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    register(
+        &daemon,
+        "proc-other",
+        "agent-rev-z",
+        926_001,
+        6,
+        ids::ENV_LOCAL,
+    )
+    .await;
+    let (lease_id, fence) = forced_rig(&daemon, "agent-rev-a").await;
+    let key = format!("lease_revocation:{lease_id}:{fence}");
+    rusqlite::Connection::open(daemon.database_path())
+        .expect("ledger")
+        .execute(
+            "UPDATE outbox SET payload = 'unreadable' WHERE intent_key = ?1",
+            [&key],
+        )
+        .expect("the row becomes TEXT");
+    let table = Table::default();
+    table.spawn(926_001, 6);
+    assert_eq!(
+        phase(&kill_request(&daemon, "proc-other", 6).await),
+        v1::ReceiptPhase::Accepted
+    );
+
+    let report = drain_process_effects(&daemon, &table, &table, true).await;
+    assert!(report.is_ok(), "{report:?}");
+    assert_eq!(
+        table.killed(),
+        vec![926_001],
+        "another holder's kill still runs"
+    );
+    assert_eq!(
+        ledger(&daemon, &key),
+        Some(("settled".into(), Some("undecodable".into())))
+    );
+    let typed: String = ledger_conn(&daemon)
+        .query_row(
+            "SELECT typeof(payload) FROM outbox WHERE intent_key = ?1",
+            [&key],
+            |row| row.get(0),
+        )
+        .expect("row");
+    assert_eq!(typed, "text", "bytes kept");
+    confirm_blocked(&daemon, &lease_id, fence, "an unreadable row fails closed").await;
+
+    let rearmed = force(&daemon, &lease_id, fence, false).await;
+    assert_eq!(phase(&rearmed), v1::ReceiptPhase::Accepted, "{rearmed:?}");
+    let recovered = format!("{key}:recovered:1");
+    assert_eq!(payload(&daemon, &recovered)["degraded"], true);
+    drain(&daemon, &table, true).await;
+    let confirmed = force(&daemon, &lease_id, fence, true).await;
+    assert_accepted(&confirmed);
+    assert_eq!(
+        confirmed.result.as_ref().map(|r| r.kind.as_str()),
+        Some("degraded:unreadable_roster")
+    );
+    assert_promoted(&daemon);
+    shutdown(daemon);
+}

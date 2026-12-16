@@ -1016,8 +1016,14 @@ async fn fence_send(daemon: &AkortDaemon, agent: &str, intent_key: &str) {
     rusqlite::Connection::open(daemon.database_path())
         .expect("ledger")
         .execute(
-            "INSERT INTO outbox (intent_key, kind, payload, state, claim_generation, created_cursor) VALUES (?1, 'send', ?2, 'claimed', 1, 1)",
-            rusqlite::params![intent_key, payload],
+            "INSERT INTO outbox (intent_key, kind, target_kind, target_id, payload, state, claim_generation, created_cursor)
+             VALUES (?1, ?2, 'agents', ?3, ?4, 'claimed', 1, 1)",
+            rusqlite::params![
+                intent_key,
+                akort_daemon::mission::OUTBOX_KIND_SEND,
+                agent,
+                payload
+            ],
         )
         .expect("seed claimed intent");
     let key = intent_key.to_owned();

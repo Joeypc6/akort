@@ -24,7 +24,7 @@ use crate::harness::session_store::{
 };
 use crate::scheduler;
 use crate::state::{ActiveAttempt, AgentMeta, DaemonState, MissionMeta, agent_state, ref_id};
-use crate::storage::{Accepted, Decision, Tx};
+use crate::storage::{Accepted, Decision, Tx, blob_payload};
 
 pub mod control;
 pub mod rotation;
@@ -1459,7 +1459,7 @@ pub(crate) fn continue_pending_sends(
     if from == to {
         return Ok(());
     }
-    let rows: Vec<(String, Vec<u8>)> = {
+    let rows: Vec<(String, Option<Vec<u8>>)> = {
         let mut stmt = tx
             .sql
             .prepare(
@@ -1469,7 +1469,7 @@ pub(crate) fn continue_pending_sends(
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let mapped = stmt
             .query_map(params![OUTBOX_KIND_SEND, agent_id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, blob_payload(row, 1)?))
             })
             .map_err(|_| issue(IssueCode::Unsupported))?;
         mapped
@@ -1478,7 +1478,11 @@ pub(crate) fn continue_pending_sends(
     };
     // The Send starts the turn after the live one; a stale generation would have its terminal discarded as superseded.
     let starts = to.turn_gen + 1;
-    for (intent_key, payload) in rows {
+    // An unreadable row keeps its bytes for the drain to hold; restamping never decides its fate.
+    let readable = rows
+        .into_iter()
+        .filter_map(|(intent_key, payload)| Some((intent_key, payload?)));
+    for (intent_key, payload) in readable {
         if envelope::<TurnFence>(&payload, ENVELOPE_ORIGIN) != Some(from) {
             continue;
         }
@@ -2217,10 +2221,11 @@ fn end_unexecuted_safe_restart(
     }
 }
 
+/// An outbox payload SQLite stores as anything but a BLOB is unreadable on its own row, never a query error.
 fn load_claimed_agent_outbox(
     tx: &mut Tx,
 ) -> Result<Vec<ClaimedAgentIntent>, crate::error::Rejection> {
-    let rows: Vec<(String, Vec<u8>, i64)> = {
+    let rows: Vec<(String, Option<Vec<u8>>, i64)> = {
         let mut stmt = tx
             .sql
             .prepare(
@@ -2231,7 +2236,7 @@ fn load_claimed_agent_outbox(
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let mapped = stmt
             .query_map(rusqlite::params_from_iter(AGENT_OUTBOX_KINDS), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((row.get(0)?, blob_payload(row, 1)?, row.get(2)?))
             })
             .map_err(|_| issue(IssueCode::Unsupported))?;
         mapped
@@ -2243,13 +2248,11 @@ fn load_claimed_agent_outbox(
         if held_for_owner(tx, &intent_key) {
             continue;
         }
-        match decode_claimed_intent(
-            intent_key.clone(),
-            current_gen.max(0) as u64,
-            &payload_bytes,
-        ) {
-            Ok(intent) => claimed.push(intent),
-            Err(_) => hold_undecodable(tx, intent_key),
+        match payload_bytes.map(|bytes| {
+            decode_claimed_intent(intent_key.clone(), current_gen.max(0) as u64, &bytes)
+        }) {
+            Some(Ok(intent)) => claimed.push(intent),
+            _ => hold_undecodable(tx, intent_key),
         }
     }
     Ok(claimed)
@@ -2388,6 +2391,50 @@ pub(crate) fn resolve_cancel_in_tx(
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
     crate::harness::restart::release_attempt_in_tx(tx, agent_id, attempt_intent_key);
+    Ok(())
+}
+
+/// Every unresolved Stop cancel row of `agent_id` by durable identity, never its payload: `(intent key, held for the Owner)`.
+pub(crate) fn unresolved_cancels(
+    tx: &Tx,
+    agent_id: &str,
+) -> Result<Vec<(String, bool)>, crate::error::Rejection> {
+    let keys: Vec<String> = {
+        let mut stmt = tx
+            .sql
+            .prepare(
+                "SELECT intent_key FROM outbox
+                 WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done'",
+            )
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        let mapped = stmt
+            .query_map(params![OUTBOX_KIND_CANCEL_TURN, agent_id], |row| row.get(0))
+            .map_err(|_| issue(IssueCode::Unsupported))?;
+        mapped
+            .collect::<Result<_, _>>()
+            .map_err(|_| issue(IssueCode::Unsupported))?
+    };
+    Ok(keys
+        .into_iter()
+        .map(|key| {
+            let held = held_for_owner(tx, &key);
+            (key, held)
+        })
+        .collect())
+}
+
+/// Closes one Owner-held cancel row and its hold without reading its payload; the caller proved the runtime exited.
+pub(crate) fn close_held_cancel_in_tx(
+    tx: &mut Tx,
+    cancel_key: &str,
+) -> Result<(), crate::error::Rejection> {
+    tx.sql
+        .execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND kind = ?2 AND state != 'done'",
+            params![cancel_key, OUTBOX_KIND_CANCEL_TURN],
+        )
+        .map_err(|_| issue(IssueCode::Unsupported))?;
+    tx.internal().uncertain_outbox_intents.remove(cancel_key);
     Ok(())
 }
 pub(crate) const ENVELOPE_PROGRESS: &str = "progress";
@@ -2626,7 +2673,7 @@ fn decode_outbox_payload(
 fn pending_agent_outbox(
     tx: &mut Tx,
 ) -> Result<Vec<(String, String, bool)>, crate::error::Rejection> {
-    let rows: Vec<(String, Vec<u8>, i64)> = {
+    let rows: Vec<(String, Option<Vec<u8>>, i64)> = {
         let mut stmt = tx
             .sql
             .prepare(
@@ -2637,7 +2684,7 @@ fn pending_agent_outbox(
             .map_err(|_| issue(IssueCode::Unsupported))?;
         let mapped = stmt
             .query_map(rusqlite::params_from_iter(AGENT_OUTBOX_KINDS), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok((row.get(0)?, blob_payload(row, 1)?, row.get(2)?))
             })
             .map_err(|_| issue(IssueCode::Unsupported))?;
         mapped
@@ -2649,13 +2696,15 @@ fn pending_agent_outbox(
         if held_for_owner(tx, &intent_key) {
             continue;
         }
-        match decode_claimed_intent(intent_key.clone(), generation.max(0) as u64, &payload) {
-            Ok(intent) => {
+        match payload.map(|bytes| {
+            decode_claimed_intent(intent_key.clone(), generation.max(0) as u64, &bytes)
+        }) {
+            Some(Ok(intent)) => {
                 let dispatch = intent.dispatch;
                 let cancel = matches!(dispatch.action, AgentDispatchAction::CancelTurn { .. });
                 pending.push((intent_key, dispatch.agent_id, cancel));
             }
-            Err(_) => hold_undecodable(tx, intent_key),
+            _ => hold_undecodable(tx, intent_key),
         }
     }
     Ok(pending)
@@ -3418,12 +3467,12 @@ fn close_send(
     claimed: bool,
     cause: &str,
 ) -> Result<bool, crate::error::Rejection> {
-    let payload: Option<Vec<u8>> = tx
+    let payload: Option<Option<Vec<u8>>> = tx
         .sql
         .query_row(
             "SELECT payload FROM outbox WHERE intent_key = ?1 AND state != 'done'",
             params![intent_key],
-            |row| row.get(0),
+            |row| blob_payload(row, 0),
         )
         .optional()
         .map_err(|_| issue(IssueCode::Unsupported))?;
@@ -3437,7 +3486,9 @@ fn close_send(
         )
         .map_err(|_| issue(IssueCode::Unsupported))?;
     tx.internal().uncertain_outbox_intents.remove(intent_key);
-    let Ok(intent) = decode_claimed_intent(intent_key.to_owned(), 0, &payload) else {
+    let Some(Ok(intent)) =
+        payload.map(|bytes| decode_claimed_intent(intent_key.to_owned(), 0, &bytes))
+    else {
         tracing::warn!(%intent_key, cause, "closed an undecodable Send; its receipt cannot be settled");
         return Ok(true);
     };

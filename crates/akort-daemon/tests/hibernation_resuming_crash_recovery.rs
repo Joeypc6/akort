@@ -5,6 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use akort_daemon::clock::ManualClock;
+use akort_daemon::daemon::DaemonInstance;
 use akort_daemon::harness::hibernation::{Hibernator, Reconciled, ResumeStep, WakeOutcome};
 use akort_daemon::harness::memory::FakeSampler;
 use akort_daemon::harness::pool::{
@@ -19,6 +20,25 @@ use akort_daemon::process::ProcfsHost;
 use akort_daemon::state::DaemonState;
 use akort_daemon::{AkortDaemon, DaemonConfig, Io, v1};
 use common::TestDir;
+
+/// A running child standing in for another daemon process; it exits once its stdin closes.
+fn spawn_process() -> (std::process::Child, DaemonInstance) {
+    let child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn stand-in daemon process");
+    let instance = DaemonInstance::of(child.id()).expect("procfs identity of the child");
+    (child, instance)
+}
+
+/// The identity of a daemon process that has verifiably exited.
+fn exited_process() -> DaemonInstance {
+    let (mut child, instance) = spawn_process();
+    drop(child.stdin.take());
+    child.wait().expect("stand-in daemon exits");
+    instance
+}
 
 /// Where the injected crash lands in a real `hibernated → resuming → warm` wake.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -132,6 +152,16 @@ impl Env {
     fn open(&self) -> Arc<AkortDaemon> {
         AkortDaemon::open(DaemonConfig::new(self.dir.path()).with_clock(self.clock.clone()))
             .expect("open daemon")
+    }
+
+    /// Opens the daemon as if it ran in `process` rather than this test process.
+    fn open_as(&self, process: DaemonInstance) -> Arc<AkortDaemon> {
+        AkortDaemon::open(
+            DaemonConfig::new(self.dir.path())
+                .with_clock(self.clock.clone())
+                .with_process(process),
+        )
+        .expect("open daemon")
     }
 
     fn hibernator(
@@ -1339,6 +1369,70 @@ mod retire {
         }
     }
 
+    /// Seeds a Waiting `agent` on turn 1 whose live pin runs a warm gen-1 session with a full binding.
+    async fn seed_warm(
+        daemon: &Arc<AkortDaemon>,
+        adapter: &Arc<FakeAdapter>,
+        agent: &str,
+    ) -> (SessionKey, SessionLaunch) {
+        let session = key(agent, adapter.adapter_key());
+        let spec = LaunchSpec::default();
+        let binding =
+            SessionBinding::fresh(adapter.prepare(&session, &spec).await.expect("prepare"));
+        let launch = adapter
+            .spawn(&session, &spec, &binding)
+            .await
+            .expect("launch");
+        let (k, l, attempt_id) = (session.clone(), launch.clone(), binding.resume_attempt_id);
+        store::write(daemon, move |tx| {
+            tx.put(v1::Agent {
+                r#ref: Some(tx.make_ref("agents", &k.agent_id, 1)),
+                thread_id: format!("th-{}", k.agent_id),
+                state: Some(v1::AgentState::Waiting as i32),
+                ..Default::default()
+            });
+            let meta = tx.internal().agents.entry(k.agent_id.clone()).or_default();
+            meta.turn_id = "t1".into();
+            meta.turn_generation = 1;
+            meta.turn_settled = true;
+            tx.internal().accounts.insert(
+                k.account_key.clone(),
+                AccountMeta {
+                    codex_thread_totals: [
+                        (l.external_session_id.clone(), 900),
+                        ("other-thread".to_owned(), 7),
+                    ]
+                    .into(),
+                    ..Default::default()
+                },
+            );
+            store::put_live_pin(tx, &k);
+            store::put_handle(
+                tx,
+                &SessionHandle {
+                    key: k.clone(),
+                    external_session_id: Some(l.external_session_id.clone()),
+                    state: HandleState::Warm,
+                    process_gen: 1,
+                    session_gen: 1,
+                    resume_attempt_id: Some(attempt_id),
+                    launch_marker: LaunchMarker::Running,
+                    control_channel_uri: l.control_channel_uri.clone(),
+                    process_group_token: l.process_group_token.clone(),
+                    session_bind_token: Some(l.session_bind_token.clone()),
+                    last_delivered_ordinal: 0,
+                    last_activity_ms: 0,
+                    checkpoint_ref: None,
+                },
+            )?;
+            store::put_session_process(tx, &k, &l, 1);
+            Ok(())
+        })
+        .await
+        .expect("seed warm session");
+        (session, launch)
+    }
+
     struct Rig {
         env: Env,
         daemon: Arc<AkortDaemon>,
@@ -1351,63 +1445,21 @@ mod retire {
     impl Rig {
         /// A Waiting agent on turn 1 whose live pin runs a warm gen-1 session with a full binding.
         async fn warm(label: &str, adapter: Arc<FakeAdapter>) -> Self {
+            Self::warm_as(label, adapter, None).await
+        }
+
+        /// [`Self::warm`] with the daemon running as `process` (this test process when `None`).
+        async fn warm_as(
+            label: &str,
+            adapter: Arc<FakeAdapter>,
+            process: Option<DaemonInstance>,
+        ) -> Self {
             let env = Env::new(label);
-            let daemon = env.open();
-            let session = key("a1", adapter.adapter_key());
-            let spec = LaunchSpec::default();
-            let binding =
-                SessionBinding::fresh(adapter.prepare(&session, &spec).await.expect("prepare"));
-            let launch = adapter
-                .spawn(&session, &spec, &binding)
-                .await
-                .expect("launch");
-            let (k, l, attempt_id) = (session.clone(), launch.clone(), binding.resume_attempt_id);
-            store::write(&daemon, move |tx| {
-                tx.put(v1::Agent {
-                    r#ref: Some(tx.make_ref("agents", &k.agent_id, 1)),
-                    thread_id: "th-a1".into(),
-                    state: Some(v1::AgentState::Waiting as i32),
-                    ..Default::default()
-                });
-                let meta = tx.internal().agents.entry(k.agent_id.clone()).or_default();
-                meta.turn_id = "t1".into();
-                meta.turn_generation = 1;
-                meta.turn_settled = true;
-                tx.internal().accounts.insert(
-                    k.account_key.clone(),
-                    AccountMeta {
-                        codex_thread_totals: [
-                            (l.external_session_id.clone(), 900),
-                            ("other-thread".to_owned(), 7),
-                        ]
-                        .into(),
-                        ..Default::default()
-                    },
-                );
-                store::put_live_pin(tx, &k);
-                store::put_handle(
-                    tx,
-                    &SessionHandle {
-                        key: k.clone(),
-                        external_session_id: Some(l.external_session_id.clone()),
-                        state: HandleState::Warm,
-                        process_gen: 1,
-                        session_gen: 1,
-                        resume_attempt_id: Some(attempt_id),
-                        launch_marker: LaunchMarker::Running,
-                        control_channel_uri: l.control_channel_uri.clone(),
-                        process_group_token: l.process_group_token.clone(),
-                        session_bind_token: Some(l.session_bind_token.clone()),
-                        last_delivered_ordinal: 0,
-                        last_activity_ms: 0,
-                        checkpoint_ref: None,
-                    },
-                )?;
-                store::put_session_process(tx, &k, &l, 1);
-                Ok(())
-            })
-            .await
-            .expect("seed warm session");
+            let daemon = match process {
+                Some(process) => env.open_as(process),
+                None => env.open(),
+            };
+            let (session, launch) = seed_warm(&daemon, &adapter, "a1").await;
             let ledger = Arc::new(TurnLedger::manual(daemon.clone()));
             Self {
                 env,
@@ -1427,8 +1479,20 @@ mod retire {
 
         /// Reopens the daemon (a crash) and boots with `adapter` and a fresh ledger standing in for the restarted runtime.
         async fn reboot(&mut self, adapter: Arc<FakeAdapter>) -> Vec<(SessionKey, Reconciled)> {
+            self.reboot_as(adapter, None).await
+        }
+
+        /// [`Self::reboot`] into a daemon running as `process` (this test process when `None`).
+        async fn reboot_as(
+            &mut self,
+            adapter: Arc<FakeAdapter>,
+            process: Option<DaemonInstance>,
+        ) -> Vec<(SessionKey, Reconciled)> {
             self.daemon.shutdown();
-            self.daemon = self.env.open();
+            self.daemon = match process {
+                Some(process) => self.env.open_as(process),
+                None => self.env.open(),
+            };
             self.adapter = adapter;
             self.ledger = Arc::new(TurnLedger::manual(self.daemon.clone()));
             self.hibernator().reconcile_on_boot().await.expect("boot")
@@ -2375,19 +2439,150 @@ mod retire {
         assert_eq!(rig.phase().await, RestartPhase::Planned);
     }
 
+    fn local_v1() -> Arc<FakeAdapter> {
+        Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess))
+    }
+
+    /// An acked restart seed open on the rig's session, reserved by the daemon running as `process`.
+    async fn in_process_seed(rig: &Rig, process: &DaemonInstance) -> ActiveAttempt {
+        let attempt = rig.set_attempt(AttemptKind::Seed, seed_ack()).await;
+        let (agent, stamped, instance) = (
+            rig.session.agent_id.clone(),
+            attempt.clone(),
+            process.encode(),
+        );
+        store::write(&rig.daemon, move |tx| {
+            tx.internal()
+                .agents
+                .get_mut(&agent)
+                .expect("meta")
+                .attempt_daemon = Some(akort_daemon::state::AttemptDaemon {
+                intent_key: stamped.intent_key,
+                turn_id: stamped.turn_id,
+                turn_generation: stamped.turn_generation,
+                instance,
+                in_process: true,
+            });
+            Ok(())
+        })
+        .await
+        .expect("stamp seed");
+        attempt
+    }
+
+    #[tokio::test]
+    async fn same_process_reopen_never_releases_a_live_in_process_seed() {
+        let mut rig = Rig::warm("inproc-same-process", local_v1()).await;
+        let current = DaemonInstance::current().expect("procfs identity");
+        let seed = in_process_seed(&rig, &current).await;
+        let outcomes = rig.reboot(local_v1()).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        assert_eq!(rig.meta().0, Some(seed));
+    }
+
+    #[tokio::test]
+    async fn an_old_daemon_still_alive_after_releasing_the_lock_is_never_released() {
+        let (mut old, old_process) = spawn_process();
+        let mut rig = Rig::warm_as("inproc-old-alive", local_v1(), Some(old_process.clone())).await;
+        let seed = in_process_seed(&rig, &old_process).await;
+        let outcomes = rig.reboot_as(local_v1(), Some(exited_process())).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::RecoveryHold)]
+        );
+        assert_eq!(rig.meta().0, Some(seed));
+        drop(old.stdin.take());
+        old.wait().expect("old daemon exits");
+    }
+
+    #[tokio::test]
+    async fn a_dead_old_daemon_releases_its_in_process_seed() {
+        let old_process = exited_process();
+        let mut rig = Rig::warm_as("inproc-old-dead", local_v1(), Some(old_process.clone())).await;
+        in_process_seed(&rig, &old_process).await;
+        let outcomes = rig.reboot_as(local_v1(), Some(exited_process())).await;
+        assert_eq!(
+            outcomes,
+            vec![(rig.session.clone(), Reconciled::SeedSettledInterrupted)]
+        );
+        assert_eq!(rig.meta().0, None);
+    }
+
+    /// Rewrites the rig's restart row payload as TEXT, which no reader can decode.
+    async fn make_restart_unreadable(rig: &Rig) {
+        store::write(&rig.daemon, |tx| {
+            tx.sql.execute(
+                "UPDATE outbox SET payload = CAST(payload AS TEXT) WHERE intent_key = ?1",
+                [INTENT],
+            )?;
+            Ok(())
+        })
+        .await
+        .expect("rewrite restart as TEXT");
+    }
+
+    async fn outbox_state(daemon: &AkortDaemon, intent_key: &str) -> String {
+        let key = intent_key.to_owned();
+        store::write(daemon, move |tx| {
+            Ok(tx.sql.query_row(
+                "SELECT state FROM outbox WHERE intent_key = ?1",
+                [&key],
+                |row| row.get::<_, String>(0),
+            )?)
+        })
+        .await
+        .expect("outbox state")
+    }
+
+    /// Review r1 #3: one unreadable restart row holds only its own handle, with a diagnostic, and boot reconciles the rest.
+    #[tokio::test]
+    async fn an_unreadable_restart_row_holds_only_its_handle_at_boot() {
+        let mut rig = Rig::warm("restart-unreadable-boot", claude()).await;
+        let (other, _) = seed_warm(&rig.daemon, &rig.adapter, "a2").await;
+        rig.restart(true).await;
+        make_restart_unreadable(&rig).await;
+        let mut outcomes = rig.reboot(claude()).await;
+        outcomes.sort_by(|left, right| left.0.agent_id.cmp(&right.0.agent_id));
+        assert_eq!(
+            outcomes,
+            vec![
+                (rig.session.clone(), Reconciled::RecoveryHold),
+                (other.clone(), Reconciled::WarmReleased),
+            ]
+        );
+        assert!(rig.daemon.uncertain_outbox_intents().contains_key(INTENT));
+        assert_eq!(
+            get(&rig.daemon, &other).await.state,
+            HandleState::Hibernated
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_recovery_after_proven_exit_closes_an_unreadable_restart_row() {
+        let mut rig = Rig::warm("restart-unreadable-owner", claude()).await;
+        rig.restart(true).await;
+        make_restart_unreadable(&rig).await;
+        rig.reboot(claude()).await;
+        assert_eq!(
+            rig.owner_recover().await,
+            akort_daemon::mission::HeldRecovery::Released
+        );
+        assert_eq!(outbox_state(&rig.daemon, INTENT).await, "done");
+        assert!(rig.daemon.uncertain_outbox_intents().is_empty());
+        assert_eq!(
+            get(&rig.daemon, &rig.session).await.state,
+            HandleState::Hibernated
+        );
+    }
+
     #[tokio::test]
     async fn owner_restart_retires_a_source_boot_already_released() {
-        let mut rig = Rig::warm(
-            "retire-owner-released",
-            Arc::new(FakeAdapter::new("local-v1", RuntimeClass::InProcess)),
-        )
-        .await;
-        let outcomes = rig
-            .reboot(Arc::new(FakeAdapter::new(
-                "local-v1",
-                RuntimeClass::InProcess,
-            )))
-            .await;
+        let mut rig =
+            Rig::warm_as("retire-owner-released", local_v1(), Some(exited_process())).await;
+        let outcomes = rig.reboot_as(local_v1(), Some(exited_process())).await;
         assert_eq!(
             outcomes,
             vec![(rig.session.clone(), Reconciled::WarmReleasedViaHandoff)]

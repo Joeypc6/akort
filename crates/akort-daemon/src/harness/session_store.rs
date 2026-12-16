@@ -196,6 +196,9 @@ pub enum StoreError {
     Effect(String),
     #[error("launch fenced: {0:?}")]
     Blocked(DispatchBlock),
+    /// A restart row's payload no longer decodes; only its agent's sessions are held, every other one reconciles.
+    #[error("restart row {0} is unreadable")]
+    UnreadableRestart(String),
 }
 
 /// The agent's `(turn_generation, pin generation)` captured when an eviction candidate is picked.
@@ -857,7 +860,7 @@ pub fn restart_row(tx: &Tx, intent_key: &str) -> Result<Option<RestartRow>, Stor
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, Vec<u8>>(2)?,
+                crate::storage::blob_payload(row, 2)?,
             ))
         },
     );
@@ -866,14 +869,66 @@ pub fn restart_row(tx: &Tx, intent_key: &str) -> Result<Option<RestartRow>, Stor
         Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let envelopes = serde_json::from_slice(&payload)
-        .map_err(|error| StoreError::Corrupt(format!("restart {intent_key}: {error}")))?;
+    let unreadable = || StoreError::UnreadableRestart(intent_key.to_owned());
+    let payload = payload.ok_or_else(unreadable)?;
+    let envelopes = serde_json::from_slice(&payload).map_err(|_| unreadable())?;
     Ok(Some(RestartRow {
         state,
         claim_generation: claim_generation.max(0) as u64,
         envelopes,
         retired_source: crate::mission::envelope(&payload, ENVELOPE_RETIRED_SOURCE),
     }))
+}
+
+const UNREADABLE_RESTART: &str = "unreadable restart payload";
+
+/// Holds `key`'s session for the Owner with the unreadable restart row recorded as the diagnostic, in one tx.
+pub fn hold_unreadable_restart(
+    tx: &mut Tx,
+    key: &SessionKey,
+    intent_key: &str,
+) -> Result<(), StoreError> {
+    tx.internal()
+        .uncertain_outbox_intents
+        .insert(intent_key.to_owned(), UNREADABLE_RESTART.to_owned());
+    let Some(handle) = load(tx.sql, key)? else {
+        return Ok(());
+    };
+    if handle.state != HandleState::RecoveryHold {
+        hold_for_recovery(tx, key, handle.fence())?;
+    }
+    Ok(())
+}
+
+/// The Owner's close of `agent_id`'s open restart rows that no longer decode, after its runtime's exit was proven.
+pub fn close_unreadable_restarts(tx: &mut Tx, agent_id: &str) -> Result<Vec<String>, StoreError> {
+    let keys: Vec<String> = {
+        let mut stmt = tx.sql.prepare(
+            "SELECT intent_key FROM outbox WHERE kind = ?1 AND target_kind = 'agents' AND target_id = ?2 AND state != 'done'",
+        )?;
+        stmt.query_map(
+            params![crate::mission::OUTBOX_KIND_RESTART_AGENT, agent_id],
+            |row| row.get(0),
+        )?
+        .collect::<Result<_, _>>()?
+    };
+    let mut closed = Vec::new();
+    for intent_key in keys {
+        if !matches!(
+            restart_row(tx, &intent_key),
+            Err(StoreError::UnreadableRestart(_))
+        ) {
+            continue;
+        }
+        tx.sql.execute(
+            "UPDATE outbox SET state = 'done' WHERE intent_key = ?1 AND state != 'done'",
+            params![intent_key],
+        )?;
+        tx.internal().uncertain_outbox_intents.remove(&intent_key);
+        tracing::warn!(%intent_key, "owner closed an unreadable restart row");
+        closed.push(intent_key);
+    }
+    Ok(closed)
 }
 
 /// The retired source a `resuming` reservation was taken from: some restart of its agent recorded exactly its key and process gen one session gen below it.
@@ -1098,21 +1153,25 @@ pub fn boot_absent_attempt(tx: &Tx, agent_id: &str, instance: &str) -> Option<Ac
     let meta = tx.internal_ref().agents.get(agent_id)?;
     let open = meta.active_attempt.as_ref()?;
     (meta.boot_absence.as_ref() == Some(open)
-        && runtime_died_with_earlier_daemon(open, meta.attempt_daemon.as_ref(), instance, true))
+        && meta
+            .attempt_daemon
+            .as_ref()
+            .is_none_or(|stamp| stamp.names(open) && stamp.instance != instance))
     .then(|| open.clone())
 }
 
-/// The one absence rule: a stamp naming `open`, reserved on an in-process runtime by another daemon instance; an
-/// unstamped (pre-upgrade) attempt counts only when `unstamped_in_process`, since any boot that sees one is a later process.
+/// The one absence rule: a stamp naming `open`, reserved on an in-process runtime by a daemon process verifiably
+/// gone; a same-process stamp never, since only this process's runtime could say it holds no such turn. An unstamped
+/// (pre-upgrade) attempt counts only when `unstamped_gone`: an in-process harness and no earlier daemon process live.
 fn runtime_died_with_earlier_daemon(
     open: &ActiveAttempt,
     stamp: Option<&crate::state::AttemptDaemon>,
-    instance: &str,
-    unstamped_in_process: bool,
+    gone: &dyn Fn(&str) -> bool,
+    unstamped_gone: bool,
 ) -> bool {
     match stamp {
-        Some(stamp) => stamp.names(open) && stamp.instance != instance && stamp.in_process,
-        None => unstamped_in_process,
+        Some(stamp) => stamp.names(open) && stamp.in_process && gone(&stamp.instance),
+        None => unstamped_gone,
     }
 }
 
@@ -1126,6 +1185,74 @@ pub fn boot_absent_turn_on(
         return Ok(None);
     }
     Ok(boot_absent_attempt(tx, &key.agent_id, instance))
+}
+
+/// What the Owner's cold recovery of `key`'s session settles once its runtime is proven gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerSettles {
+    /// The open attempt that ends interrupted with the release.
+    pub attempt: Option<ActiveAttempt>,
+    /// Owner-held unreadable Stop cancel rows, each naming that attempt (or none is open) by durable identity.
+    pub held_cancels: Vec<String>,
+}
+
+/// What may still be open on `key`'s session that the Owner's proven exit settles: a boot-absent attempt, a Stop's
+/// unreadable cancel (only by its key naming the open attempt), or an in-process attempt this daemon reserved (its own
+/// adapter's terminate proves it) or whose daemon is gone. `None`: a turn stays open that only its own path may end.
+pub fn owner_settles_on(
+    tx: &Tx,
+    key: &SessionKey,
+    instance: &str,
+    gone: &dyn Fn(&str) -> bool,
+) -> Result<Option<OwnerSettles>, StoreError> {
+    if let Some(absent) = boot_absent_turn_on(tx, key, instance)? {
+        return Ok(Some(OwnerSettles {
+            attempt: Some(absent),
+            held_cancels: Vec::new(),
+        }));
+    }
+    let open = attempt_on(tx, key).cloned();
+    let cancels = crate::mission::unresolved_cancels(tx, &key.agent_id)
+        .map_err(|rejection| StoreError::Corrupt(format!("{rejection:?}")))?;
+    if !cancels.is_empty() {
+        // A readable cancel resolves through its own worker; the agent's attempt may run on another session.
+        let agent_attempt = tx
+            .internal_ref()
+            .agents
+            .get(&key.agent_id)
+            .and_then(|meta| meta.active_attempt.as_ref());
+        let names = |cancel: &str| match agent_attempt {
+            Some(attempt) => {
+                open.is_some() && cancel == crate::mission::cancel_intent_key(&attempt.intent_key)
+            }
+            None => true,
+        };
+        if !cancels.iter().all(|(cancel, held)| *held && names(cancel)) {
+            return Ok(None);
+        }
+        return Ok(Some(OwnerSettles {
+            attempt: open,
+            held_cancels: cancels.into_iter().map(|(cancel, _)| cancel).collect(),
+        }));
+    }
+    let Some(open) = open else {
+        return Ok(None);
+    };
+    let stamp = tx
+        .internal_ref()
+        .agents
+        .get(&key.agent_id)
+        .and_then(|meta| meta.attempt_daemon.as_ref());
+    Ok(stamp
+        .filter(|stamp| {
+            stamp.names(&open)
+                && stamp.in_process
+                && (stamp.instance == instance || gone(&stamp.instance))
+        })
+        .map(|_| OwnerSettles {
+            attempt: Some(open),
+            held_cancels: Vec::new(),
+        }))
 }
 
 /// Consumes the boot absence proof of exactly `attempt`; `false` when it no longer holds.
@@ -1163,12 +1290,13 @@ pub fn record_attempt_daemon(
     }
 }
 
-/// Boot: every open attempt an earlier daemon instance reserved on an in-process runtime is proven gone; the registry's
-/// in-process harnesses (`harness_keys`) classify only unstamped pre-upgrade attempts.
+/// Boot: every open attempt reserved on an in-process runtime by a daemon process verifiably `gone` is proven absent;
+/// the registry's in-process harnesses (`harness_keys`) classify unstamped pre-upgrade attempts, only on a `fresh_boot`.
 pub fn record_boot_absence(
     tx: &mut Tx,
     harness_keys: &std::collections::BTreeSet<String>,
-    instance: &str,
+    gone: &dyn Fn(&str) -> bool,
+    fresh_boot: bool,
 ) {
     for meta in tx.internal().agents.values_mut() {
         let proven = meta
@@ -1178,8 +1306,8 @@ pub fn record_boot_absence(
                 runtime_died_with_earlier_daemon(
                     open,
                     meta.attempt_daemon.as_ref(),
-                    instance,
-                    harness_keys.contains(&open.key.harness_key),
+                    gone,
+                    fresh_boot && harness_keys.contains(&open.key.harness_key),
                 )
             })
             .cloned();

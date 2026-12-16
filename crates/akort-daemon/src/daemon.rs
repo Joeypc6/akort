@@ -43,6 +43,54 @@ pub struct DaemonConfig {
     pub agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     pub verify: plan_engine::verify::VerifyConfig,
     pub maintenance_interval: std::time::Duration,
+    /// The OS process this daemon runs in; tests name another to model a daemon in a separate process.
+    pub process: Option<DaemonInstance>,
+}
+
+/// One daemon process, verifiable later: its pid and procfs start identity (boot id + start ticks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonInstance {
+    pub pid: u32,
+    pub start_identity: String,
+}
+
+impl DaemonInstance {
+    pub fn of(pid: u32) -> Option<Self> {
+        Some(Self {
+            pid,
+            start_identity: process::ProcfsHost::start_identity(pid)?,
+        })
+    }
+
+    pub fn current() -> Option<Self> {
+        static CURRENT: std::sync::OnceLock<Option<DaemonInstance>> = std::sync::OnceLock::new();
+        CURRENT.get_or_init(|| Self::of(std::process::id())).clone()
+    }
+
+    pub fn parse(encoded: &str) -> Option<Self> {
+        let (pid, start_identity) = encoded.split_once('@')?;
+        Some(Self {
+            pid: pid.parse().ok()?,
+            start_identity: start_identity.to_owned(),
+        })
+    }
+
+    pub fn encode(&self) -> String {
+        format!("{}@{}", self.pid, self.start_identity)
+    }
+
+    /// Only an exited pid, a reused pid or another boot proves the process gone; anything unreadable is alive.
+    pub fn verifiably_gone(&self, host: &dyn process::ProcessHost) -> bool {
+        matches!(
+            host.inspect(self.pid, &self.start_identity),
+            process::Liveness::Exited | process::Liveness::Reused
+        )
+    }
+}
+
+/// Whether `encoded` names a daemon process verifiably gone; an unparseable (pre-upgrade) instance never is.
+pub fn instance_gone(encoded: &str, host: &dyn process::ProcessHost) -> bool {
+    DaemonInstance::parse(encoded).is_some_and(|instance| instance.verifiably_gone(host))
 }
 
 impl DaemonConfig {
@@ -64,7 +112,13 @@ impl DaemonConfig {
             agent_runner: None,
             verify: plan_engine::verify::VerifyConfig::default(),
             maintenance_interval: maintenance::DEFAULT_MAINTENANCE_INTERVAL,
+            process: None,
         }
+    }
+
+    pub fn with_process(mut self, process: DaemonInstance) -> Self {
+        self.process = Some(process);
+        self
     }
 
     pub fn with_agent_runner(mut self, runner: Arc<dyn mission::AgentRunner>) -> Self {
@@ -546,6 +600,10 @@ pub struct AkortDaemon {
     pub(crate) agent_runner: Option<Arc<dyn mission::AgentRunner>>,
     state_dir: PathBuf,
     state_lock: parking_lot::Mutex<Option<std::fs::File>>,
+    /// This daemon's process, stamped on every attempt it reserves.
+    instance: String,
+    /// Earlier daemon processes of this store not yet proven gone when this one took the lock.
+    predecessors: Vec<DaemonInstance>,
     trusted_local_device: Option<String>,
     owner_session_token: Zeroizing<String>,
     allow_uncontained_local_workers: bool,
@@ -554,8 +612,6 @@ pub struct AkortDaemon {
     idle_hibernate_secs: u64,
     #[cfg(any(test, feature = "dev-insecure-plaintext"))]
     allow_insecure_plaintext_remote: bool,
-    /// Minted once per opened daemon; every attempt it reserves is stamped with it.
-    instance_id: String,
 }
 
 pub fn credential_digest(device_id: &str, credential: &str) -> String {
@@ -619,6 +675,38 @@ fn acquire_state_lock(state_dir: &Path) -> Result<std::fs::File, DaemonError> {
     Ok(file)
 }
 
+/// Swaps the lock file's record of live daemon processes for `current` plus every predecessor not yet proven gone;
+/// the lock is released before its process exits, so the next holder must verify each one.
+fn record_store_owner(
+    mut file: &std::fs::File,
+    current: Option<&DaemonInstance>,
+) -> Result<Vec<DaemonInstance>, DaemonError> {
+    use std::io::{Read, Seek, Write};
+    let mut recorded = String::new();
+    file.read_to_string(&mut recorded)?;
+    let mut predecessors: Vec<DaemonInstance> = recorded
+        .lines()
+        .filter_map(DaemonInstance::parse)
+        .filter(|instance| !instance.verifiably_gone(&process::ProcfsHost))
+        .collect();
+    predecessors.dedup();
+    let mut owners = predecessors.clone();
+    owners.extend(
+        current
+            .filter(|current| !predecessors.contains(current))
+            .cloned(),
+    );
+    let record: String = owners
+        .iter()
+        .map(|owner| format!("{}\n", owner.encode()))
+        .collect();
+    file.set_len(0)?;
+    file.rewind()?;
+    file.write_all(record.as_bytes())?;
+    file.sync_data()?;
+    Ok(predecessors)
+}
+
 fn write_session_token_file(state_dir: &Path, token: &str) -> Result<(), DaemonError> {
     use std::io::Write;
     let target = state_dir.join(SESSION_TOKEN_FILE);
@@ -677,6 +765,14 @@ impl AkortDaemon {
         } else {
             None
         };
+        let process = config.process.clone().or_else(DaemonInstance::current);
+        let predecessors = match &state_lock {
+            Some(file) => record_store_owner(file, process.as_ref())?,
+            None => Vec::new(),
+        };
+        let instance = process
+            .as_ref()
+            .map_or_else(|| uuid::Uuid::now_v7().to_string(), DaemonInstance::encode);
         let store = Store::open(
             OpenOptions {
                 state_dir: &state_dir,
@@ -734,6 +830,8 @@ impl AkortDaemon {
             agent_runner: config.agent_runner,
             state_dir,
             state_lock: parking_lot::Mutex::new(state_lock),
+            instance,
+            predecessors,
             trusted_local_device: config.trusted_local_device,
             owner_session_token,
             allow_uncontained_local_workers: allow_uncontained,
@@ -742,12 +840,17 @@ impl AkortDaemon {
             idle_hibernate_secs: config.idle_hibernate_secs,
             #[cfg(any(test, feature = "dev-insecure-plaintext"))]
             allow_insecure_plaintext_remote: config.allow_insecure_plaintext_remote,
-            instance_id: uuid::Uuid::now_v7().to_string(),
         }))
     }
 
+    /// This daemon's OS process (`pid@start identity`): an in-process runtime outlives a store reopen, never the process.
     pub(crate) fn instance_id(&self) -> &str {
-        &self.instance_id
+        &self.instance
+    }
+
+    /// Earlier daemon processes of this store, the current one included on a same-process reopen, not proven gone at open.
+    pub(crate) fn predecessors(&self) -> &[DaemonInstance] {
+        &self.predecessors
     }
 
     pub fn owner_session_token(&self) -> &str {
