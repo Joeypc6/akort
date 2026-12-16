@@ -40,7 +40,7 @@ use crate::views::shortcuts::{
 };
 use crate::views::{
     agent_chat, details, environments, grid, local, needs_you, onboarding, overlays, placed, plan,
-    prs, routing, settings, t3_panels, tree,
+    prs, routing, settings, t3_panels, t3_plan, tree,
 };
 
 const PORTRAIT_DRAWER_W: f32 = 260.0;
@@ -154,10 +154,10 @@ impl ShellUiState {
                         );
                         state.workspace_loading = false;
                         state.workspace_offset = offset + HISTORY_TREE_PAGE;
-                        if let Some(thread) = workspace.threads.iter().find(|t| t.id == thread_id) {
-                            if let Some(selected) = &mut state.selected {
-                                selected.title.clone_from(&thread.title);
-                            }
+                        if let Some(thread) = workspace.threads.iter().find(|t| t.id == thread_id)
+                            && let Some(selected) = &mut state.selected
+                        {
+                            selected.title.clone_from(&thread.title);
                         }
                         if offset == 0 {
                             state.workspace = Some(workspace);
@@ -492,7 +492,17 @@ impl RootView {
                 management_open: s.active_management.is_some(),
             }
         };
-        match resolve_dismiss_state(&state) {
+        let target = resolve_dismiss_state(&state);
+        if matches!(
+            target,
+            None | Some(DismissTarget::FocusedSubtree | DismissTarget::SelectedAgent)
+        ) && self.shell_ui.read(cx).selected.is_some()
+            && self.session.read(cx).active_tab == PanelTab::Plan
+            && t3_plan::clear_selection_for_escape(window, cx)
+        {
+            return;
+        }
+        match target {
             Some(DismissTarget::ContextMenu) => {
                 self.session.update(cx, |s, cx| {
                     if s.context_menu
@@ -641,7 +651,13 @@ impl RootView {
         });
     }
 
-    fn handle_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle_zoom_reset(&mut self, _: &ZoomReset, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_ui.read(cx).selected.is_some()
+            && self.session.read(cx).active_tab == PanelTab::Plan
+            && t3_plan::zoom_reset(window, cx)
+        {
+            return;
+        }
         self.session.update(cx, |s, cx| {
             s.tree_camera_custom = false;
             s.tree_pan = (0.0, 0.0);
@@ -650,7 +666,13 @@ impl RootView {
         });
     }
 
-    fn handle_zoom_in(&mut self, _: &ZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_ui.read(cx).selected.is_some()
+            && self.session.read(cx).active_tab == PanelTab::Plan
+            && t3_plan::zoom_in(window, cx)
+        {
+            return;
+        }
         self.session.update(cx, |s, cx| {
             s.tree_zoom = (s.tree_zoom * 1.15).clamp(0.15, 1.5);
             s.tree_camera_custom = true;
@@ -658,7 +680,13 @@ impl RootView {
         });
     }
 
-    fn handle_zoom_out(&mut self, _: &ZoomOut, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell_ui.read(cx).selected.is_some()
+            && self.session.read(cx).active_tab == PanelTab::Plan
+            && t3_plan::zoom_out(window, cx)
+        {
+            return;
+        }
         self.session.update(cx, |s, cx| {
             s.tree_zoom = (s.tree_zoom / 1.15).clamp(0.15, 1.5);
             s.tree_camera_custom = true;
@@ -1225,13 +1253,13 @@ fn render_history_panel(
     let canvas = !session.tree_outline_mode;
     let loading = state.workspace_loading;
     let failed = state.workspace_error;
+    let workspace = state.workspace.clone();
+    let may_load = workspace.as_ref().is_some_and(|w| w.more);
+    let at_limit = state.workspace_offset >= HISTORY_TREE_PAGE * HISTORY_TREE_PAGES;
     let target = ui.clone();
-    let body = match &state.workspace {
+    let body = match &workspace {
         Some(workspace) => t3_panels::render(
             workspace,
-            tab,
-            canvas,
-            bump,
             std::sync::Arc::new(move |id, cx| {
                 target.update(cx, |state, cx| {
                     let title = state
@@ -1242,6 +1270,9 @@ fn render_history_panel(
                     state.select_history(HistoryThread { id, title }, cx);
                 });
             }),
+            session,
+            layout,
+            cx,
         ),
         None => crate::views::placeholder(
             "T3 history",
@@ -1254,8 +1285,6 @@ fn render_history_panel(
         ),
     };
     let hierarchy = matches!(tab, PanelTab::Tree | PanelTab::Grid);
-    let may_load = state.workspace.as_ref().is_some_and(|w| w.more);
-    let at_limit = state.workspace_offset >= HISTORY_TREE_PAGE * HISTORY_TREE_PAGES;
     let mut bar = div()
         .flex()
         .items_center()

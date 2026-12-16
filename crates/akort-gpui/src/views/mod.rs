@@ -16,6 +16,7 @@ pub mod settings;
 pub mod shell;
 pub mod shortcuts;
 mod t3_panels;
+mod t3_plan;
 pub mod tree;
 
 use gpui::{

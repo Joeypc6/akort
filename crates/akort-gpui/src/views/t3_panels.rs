@@ -3,24 +3,31 @@
 use std::{collections::HashMap, sync::Arc};
 
 use gpui::{
-    AnyElement, App, ClickEvent, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, App, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::components;
+use crate::layout::LayoutRects;
 use crate::local_history::{HistorySection, HistoryTreeThread, HistoryWorkspace};
-use crate::session::PanelTab;
+use crate::session::{DesktopSession, PanelTab};
 use crate::theme;
 
 pub type ThreadNavigation = Arc<dyn Fn(String, &mut App) + 'static>;
 
 pub fn render(
     workspace: &HistoryWorkspace,
-    tab: PanelTab,
-    canvas: bool,
-    bump: f32,
     on_navigate: ThreadNavigation,
+    session: &DesktopSession,
+    layout: &LayoutRects,
+    cx: &mut Context<DesktopSession>,
 ) -> AnyElement {
+    let tab = session.active_tab;
+    let canvas = !session.tree_outline_mode;
+    let bump = layout.type_bump;
+    if tab == PanelTab::Plan {
+        return super::t3_plan::render_t3_plan(workspace, session, layout, bump, on_navigate, cx);
+    }
     let title = match tab {
         PanelTab::Tree => {
             if canvas {
@@ -289,7 +296,7 @@ fn thread_card(
         .into_any_element()
 }
 
-fn render_section(
+pub(super) fn render_section(
     workspace: &HistoryWorkspace,
     kind: &str,
     label: &str,

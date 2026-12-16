@@ -6,6 +6,10 @@ const { existsSync } = require('node:fs');
 
 const PAGE = 50;
 const LIMIT = 100;
+const PLAN_NODE_LIMIT = 500;
+const PLAN_EDGE_LIMIT = 2000;
+const PLAN_META_LIMIT = 200;
+const PLAN_BYTE_BUDGET = 3 * 1024 * 1024;
 const prefix = 'orchestration_v2_projection_';
 const thread = `
   SELECT t.thread_id id, t.title, t.archived_at, t.updated_at, t.provider_instance_id provider,
@@ -120,6 +124,136 @@ function planSections(db, fork, id, root) {
   return sections;
 }
 
+function parseStringArray(raw, maxItems, maxChars) {
+  try {
+    const value = JSON.parse(raw);
+    return Array.isArray(value) ? value.filter(item => typeof item === 'string')
+      .slice(0, maxItems).map(item => clip(item, maxChars)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function planWorkspaceData(db, fork, id, root) {
+  const plans = [];
+  let bytes = 2;
+  const itemBytes = value => Buffer.byteLength(JSON.stringify(value));
+  const add = (items, value) => {
+    const size = itemBytes(value) + (items.length ? 1 : 0);
+    if (bytes + size > PLAN_BYTE_BUDGET - 1) return false;
+    items.push(value);
+    bytes += size;
+    return true;
+  };
+  const markTruncated = plan => {
+    if (plan.truncated_nodes) return;
+    const before = itemBytes(plan);
+    plan.truncated_nodes = true;
+    bytes += itemBytes(plan) - before;
+  };
+  const rawPlans = fork?.prepare(`
+    SELECT plan_id, title, state, revision, review_state, compacted_count FROM fork_orch_plans
+    WHERE root_thread_id=? ORDER BY state='active' DESC, updated_at DESC LIMIT 5
+  `).all(root) ?? [];
+  for (const plan of rawPlans) {
+    const rawNodes = fork.prepare(`
+      SELECT node_id, title, kind, status, review_pending, sort_key, revision,
+        coalesce(thread_id, last_thread_id) thread_id, done_via,
+        coalesce(verified_head_sha, attested_sha, last_head) head_sha,
+        owned_json, produces_json, consumes_json, spec, notes
+      FROM fork_orch_plan_nodes WHERE plan_id=? AND compacted_into IS NULL
+      ORDER BY sort_key, node_id LIMIT ?
+    `).all(plan.plan_id, PLAN_NODE_LIMIT + 1);
+    const result = { id: clip(plan.plan_id, 80), title: clip(plan.title, 200), state: clip(plan.state, 40),
+      revision: Number(plan.revision || 1), review_state: clip(plan.review_state || '', 40),
+      compacted_count: Number(plan.compacted_count || 0), truncated_nodes: rawNodes.length > PLAN_NODE_LIMIT,
+      nodes: [], edges: [], findings: [], decisions: [] };
+    if (!add(plans, result)) break;
+    for (const node of rawNodes.slice(0, PLAN_NODE_LIMIT)) {
+      const mapped = {
+        id: clip(node.node_id, 80), title: clip(node.title, 200), kind: clip(node.kind || 'lane', 40),
+        status: clip(node.status || 'pending', 40), review_pending: Boolean(node.review_pending),
+        sort_key: Number(node.sort_key || 0), revision: Number(node.revision || 1),
+        thread_id: node.thread_id ? clip(node.thread_id, 256) : null,
+        done_via: node.done_via ? clip(node.done_via, 40) : null,
+        head_sha: node.head_sha ? clip(node.head_sha, 12) : null,
+        owned_files: parseStringArray(node.owned_json, 24, 160),
+        produces: parseStringArray(node.produces_json, 16, 120),
+        consumes: parseStringArray(node.consumes_json, 16, 120),
+        spec: node.spec ? clip(node.spec, 1000) : null, notes: node.notes ? clip(node.notes, 1000) : null,
+      };
+      if (!add(result.nodes, mapped)) {
+        markTruncated(result);
+        break;
+      }
+    }
+    const nodeIds = new Set(result.nodes.map(node => node.id));
+    const rawEdges = fork.prepare(`
+      SELECT depends_on prerequisite_id, node_id dependent_id FROM fork_orch_plan_edges
+      WHERE plan_id=? ORDER BY depends_on, node_id LIMIT ?
+    `).all(plan.plan_id, PLAN_EDGE_LIMIT);
+    for (const edge of rawEdges) {
+      if (nodeIds.has(edge.prerequisite_id) && nodeIds.has(edge.dependent_id)) add(result.edges, edge);
+    }
+    const rawFindings = fork.prepare(`
+      SELECT finding_id id, severity, status, summary, node_id, source, note
+      FROM fork_orch_plan_findings WHERE plan_id=?
+      ORDER BY status='open' DESC, status='assigned' DESC, finding_id LIMIT ?
+    `).all(plan.plan_id, PLAN_META_LIMIT);
+    for (const item of rawFindings) {
+      const mapped = { id: clip(item.id, 40), severity: clip(item.severity, 24), status: clip(item.status, 40),
+        summary: clip(item.summary, 300), node_id: item.node_id ? clip(item.node_id, 80) : null,
+        source: clip(item.source, 80), note: item.note ? clip(item.note, 1000) : null };
+      if (mapped.node_id && !nodeIds.has(mapped.node_id)) continue;
+      add(result.findings, mapped);
+    }
+    const rawDecisions = fork.prepare(`
+      SELECT decision_id id, node_id, status, question, answer FROM fork_orch_plan_decisions
+      WHERE plan_id=? ORDER BY status='pending' DESC, decision_id LIMIT ?
+    `).all(plan.plan_id, PLAN_META_LIMIT);
+    for (const item of rawDecisions) {
+      const mapped = { id: clip(item.id, 40), node_id: clip(item.node_id, 80),
+        status: clip(item.status, 40), question: clip(item.question, 800),
+        answer: item.answer ? clip(item.answer, 1000) : null };
+      if (!nodeIds.has(mapped.node_id)) continue;
+      add(result.decisions, mapped);
+    }
+  }
+  const steps = db.prepare(`
+    SELECT json_extract(j.value, '$.text') title, json_extract(j.value, '$.status') status
+    FROM ${prefix}plans p, json_each(p.payload_json,'$.steps') j
+    WHERE p.thread_id=? AND p.plan_id=(
+      SELECT q.plan_id FROM ${prefix}plans q LEFT JOIN ${prefix}runs r ON r.run_id=q.run_id
+      WHERE q.thread_id=? ORDER BY r.ordinal DESC, q.plan_id DESC LIMIT 1
+    ) LIMIT ?
+  `).all(id, id, LIMIT);
+  if (steps.length) {
+    const result = { id: 'thread-steps', title: 'Thread plan', state: 'steps', revision: 1,
+      review_state: 'steps', compacted_count: 0, truncated_nodes: false,
+      nodes: [], edges: [], findings: [], decisions: [] };
+    if (!add(plans, result)) return plans;
+    for (const [i, step] of steps.entries()) {
+      const node = { id: `step-${i}`, title: clip(step.title, 200), kind: 'step',
+        status: ['completed', 'done'].includes(step.status) ? 'done'
+          : ['in_progress', 'running'].includes(step.status) ? 'running' : 'pending',
+        review_pending: false, sort_key: i, revision: 1, thread_id: null, done_via: null,
+        head_sha: null, owned_files: [], produces: [], consumes: [], spec: null, notes: null };
+      const existingNodes = result.nodes.length;
+      if (!add(result.nodes, node)) { markTruncated(result); break; }
+      if (result.nodes.length > 1) {
+        const edge = { prerequisite_id: result.nodes.at(-2).id, dependent_id: node.id };
+        if (!add(result.edges, edge)) {
+          result.nodes.pop();
+          bytes -= itemBytes(node) + (existingNodes ? 1 : 0);
+          markTruncated(result);
+          break;
+        }
+      }
+    }
+  }
+  return plans;
+}
+
 function prSection(db, id) {
   const prs = db.prepare(`
     SELECT repository, number, url, source, json_extract(snapshot_json,'$.state') state
@@ -185,7 +319,8 @@ module.exports = function workspace(db, id, offset, source) {
       ...planSections(db, fork, id, root), prSection(db, id),
       needsSection(db, fork, id, root), ...detailsSections(fork, selected),
     ] : [];
-    return { selected_id: id, threads, sections, more };
+    return { selected_id: id, threads, sections, more,
+      plans: offset === 0 ? planWorkspaceData(db, fork, id, root) : [] };
   } finally {
     fork?.close();
   }
