@@ -343,12 +343,20 @@ pub(crate) mod ledger_scrub {
     pub fn url(value: &mut String) {
         let scrubbed = match value.split_once("://") {
             Some((scheme, rest)) if is_scheme(scheme) => {
-                let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                // WHATWG parsers treat `\` as a path separator in special schemes.
+                let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
                 let host = authority.rsplit('@').next().unwrap_or_default();
-                if host.len() == rest.len() {
+                let plain_host = !host.is_empty()
+                    && host.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')
+                    });
+                if !plain_host {
+                    format!("{scheme}://{REDACTED}")
+                } else if host.len() == rest.len() {
                     return;
+                } else {
+                    format!("{scheme}://{host}/{REDACTED}")
                 }
-                format!("{scheme}://{host}/{REDACTED}")
             }
             _ => opaque_ref(value),
         };
@@ -1683,6 +1691,12 @@ mod tests {
                 "https://llm.example.test/<redacted>",
             ),
             ("http://h/v1?key=sk#frag", "http://h/<redacted>"),
+            (
+                "https://llm.example.test\\sk-key",
+                "https://llm.example.test/<redacted>",
+            ),
+            ("https://h\\..\\sk-key@x", "https://h/<redacted>"),
+            ("https://h%2Fsk-key", "https://<redacted>"),
             ("figma:file-token", "figma:<redacted>"),
             ("sk-ant-raw-key", "<redacted>"),
         ] {
