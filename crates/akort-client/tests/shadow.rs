@@ -2876,7 +2876,8 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
     assert_eq!(moved.generation, 3);
     assert_eq!(moved.account_key, ACCOUNT_CLAUDE_MAX);
 
-    // Immediate switch on same model + account + Keep => Warm cache impact.
+    // L9b: an immediate switch to the already-pinned route and account is a
+    // no-op at the current session_gen (no new generation, no handoff).
     let warm = c
         .set_agent_route(v1::SetAgentRouteRequest {
             meta: meta(target(), 0),
@@ -2890,7 +2891,8 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
         .await
         .unwrap();
     assert_eq!(phase(&warm), v1::ReceiptPhase::Completed);
-    assert_eq!(warm.revision, 4);
+    assert_eq!(warm.revision, 3);
+    assert_eq!(pin(&c, AGENT_MAP_VIEW).await.unwrap().generation, 3);
 
     let mut map_w = window(50, "").unwrap();
     map_w.target.as_mut().unwrap().thread_id = Some(THREAD_MAP_VIEW.into());
@@ -2916,12 +2918,8 @@ async fn set_agent_route_and_handoff_reasons_work_end_to_end() {
         "cross-harness switch emits Cold Manual handoff"
     );
     assert!(
-        handoffs.iter().any(|h| {
-            h.reason == Some(v1::HandoffReason::Manual as i32)
-                && h.cache_impact == Some(v1::CacheImpact::Warm as i32)
-                && h.pin_generation == 4
-        }),
-        "same model+account Keep emits Warm Manual handoff"
+        handoffs.iter().all(|h| h.pin_generation <= 3),
+        "a same-route switch emits no handoff"
     );
 
     // Outage + Failback handoffs via policy >= 45s.
