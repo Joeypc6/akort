@@ -4520,12 +4520,56 @@ fn all_rows(conn: &Connection, sql: &str) -> Rows {
         .expect("rows")
 }
 
-const CHECKSUMS: &str = "SELECT version, checksum FROM schema_migrations ORDER BY version";
-const RECEIPTS: &str =
-    "SELECT * FROM receipts ORDER BY actor, device_id, environment_id, client_request_id";
+/// The digests released databases recorded for 0001..=0011; shipped bytes must never drift from them.
+const RELEASED_CHECKSUMS: [(i64, &str); 11] = [
+    (1, "c1082fecc47670fc"),
+    (2, "939f899fd57b23e8"),
+    (3, "c0bbb985d0cb7b12"),
+    (4, "374ab8d935cfa784"),
+    (5, "e7657113b931d014"),
+    (6, "b28563215ef5a6e3"),
+    (7, "9754b06b2879adc5"),
+    (8, "2a08114eae3359ea"),
+    (9, "b43fd1a23fd7330b"),
+    (10, "014779fc37873220"),
+    (11, "beb71ead4b10831c"),
+];
 
-/// A real database built by the shipped migrator through `last_version`, holding 0004-era receipts.
-fn seed_wave4_predecessor(name: &str, last_version: i64) -> (TestDir, Rows, Rows) {
+fn released(through: i64) -> Rows {
+    RELEASED_CHECKSUMS
+        .iter()
+        .filter(|(v, _)| *v <= through)
+        .map(|(v, sum)| vec![(*v).into(), (*sum).to_owned().into()])
+        .collect()
+}
+
+#[test]
+fn shipped_migrations_1_through_11_keep_their_released_checksums() {
+    let shipped: Rows = MIGRATION_SQLS[..11]
+        .iter()
+        .map(|(v, sql)| vec![(*v).into(), digest_hex(&[sql.as_bytes()]).into()])
+        .collect();
+    assert_eq!(shipped, released(11));
+}
+
+const CHECKSUMS: &str = "SELECT version, checksum FROM schema_migrations ORDER BY version";
+
+/// Tables the predecessor populated, each read in a stable order.
+fn predecessor_tables(last_version: i64) -> Vec<&'static str> {
+    let mut tables = vec![
+        "SELECT * FROM receipts ORDER BY actor, device_id, environment_id, client_request_id",
+        "SELECT * FROM custom_role_bases ORDER BY role_key",
+        "SELECT * FROM scope_ledgers ORDER BY mission_id, agent_id",
+    ];
+    if last_version >= 11 {
+        tables.push("SELECT * FROM mesh_roots_seen ORDER BY kind, path");
+    }
+    tables
+}
+
+/// A real database built by the shipped migrator through `last_version`, holding 0004-era receipts
+/// plus rows native to 0008 (and 0011 when reached).
+fn seed_wave4_predecessor(name: &str, last_version: i64) -> (TestDir, Vec<Rows>) {
     let dir = TestDir::new(name);
     let mut conn = db(&dir);
     seed_0004_schema(&conn);
@@ -4563,43 +4607,54 @@ fn seed_wave4_predecessor(name: &str, last_version: i64) -> (TestDir, Rows, Rows
         );
     }
     migrate_through(&mut conn, last_version).expect("migrate the predecessor");
-    let checksums = all_rows(&conn, CHECKSUMS);
-    assert_eq!(checksums.len() as i64, last_version);
-    let receipts = all_rows(&conn, RECEIPTS);
-    assert_eq!(receipts.len(), 2);
-    (dir, checksums, receipts)
+    conn.execute_batch(
+        "INSERT INTO custom_role_bases (role_key, base_role, updated_at)
+           VALUES ('custom:docs', 'implementer', '2026-11-02T00:00:00Z');
+         INSERT INTO scope_ledgers (mission_id, agent_id, plan_node_id, revision, body, updated_at)
+           VALUES ('mission-000001', 'agent-000001', 'node-1', 3, x'0a01', '2026-11-02T00:00:00Z');",
+    )
+    .expect("0008-native rows");
+    if last_version >= 11 {
+        conn.execute(
+            "INSERT INTO mesh_roots_seen (kind, path, boot_id, first_seen_ms, last_seen_ms)
+             VALUES ('work_root', '/srv/akort/old-work', 'boot-0011', 1, 2)",
+            [],
+        )
+        .expect("0011-native row");
+    }
+    assert_eq!(all_rows(&conn, CHECKSUMS), released(last_version));
+    let snapshot = predecessor_tables(last_version)
+        .into_iter()
+        .map(|sql| all_rows(&conn, sql))
+        .collect::<Vec<_>>();
+    assert_eq!(snapshot[0].len(), 2);
+    assert!(snapshot.iter().all(|rows| !rows.is_empty()));
+    (dir, snapshot)
 }
 
 fn assert_wave4_upgrade(name: &str, last_version: i64) {
-    let (dir, before, receipts) = seed_wave4_predecessor(name, last_version);
-    let shipped: Rows = MIGRATION_SQLS
-        .iter()
-        .map(|(v, sql)| vec![(*v).into(), digest_hex(&[sql.as_bytes()]).into()])
-        .collect();
+    let (dir, before) = seed_wave4_predecessor(name, last_version);
+    let shipped_0012 = digest_hex(&[MIGRATION_SQLS[11].1.as_bytes()]);
     for pass in ["upgrade", "reopen"] {
         shutdown(open_plain(&dir, ENV, clock()));
         let conn = db(&dir);
         let after = all_rows(&conn, CHECKSUMS);
         assert_eq!(after.len(), 12, "{pass}: 1..=12 are applied");
         assert_eq!(
-            &after[..before.len()],
-            before.as_slice(),
-            "{pass}: old checksums unchanged"
-        );
-        assert_eq!(
             &after[..11],
-            &shipped[..11],
-            "{pass}: 1..=11 match the shipped sql"
+            released(11).as_slice(),
+            "{pass}: 1..=11 keep their released checksums"
         );
         assert_eq!(
-            after[11], shipped[11],
+            after[11],
+            vec![12.into(), shipped_0012.clone().into()],
             "{pass}: 0012 records the shipped sql"
         );
-        assert_eq!(
-            all_rows(&conn, RECEIPTS),
-            receipts,
-            "{pass}: receipts survive"
-        );
+        let rows = predecessor_tables(last_version)
+            .into_iter()
+            .map(|sql| all_rows(&conn, sql))
+            .collect::<Vec<_>>();
+        assert_eq!(rows, before, "{pass}: predecessor rows survive");
     }
     assert_wave4_schema(&db(&dir));
 }
@@ -4659,6 +4714,556 @@ const WAVE4_TABLES: [&str; 11] = [
     "lane_completion_witnesses",
 ];
 
+/// `None` means the write must be accepted; `Some(text)` means it must be refused with exactly that constraint.
+type Case = (&'static str, Option<&'static str>, String);
+
+fn ok(name: &'static str, sql: &str) -> Case {
+    (name, None, sql.to_owned())
+}
+
+fn refused(name: &'static str, reason: &'static str, sql: &str) -> Case {
+    (name, Some(reason), sql.to_owned())
+}
+
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+fn grant_row(id: &str, kind: &str, thread: &str) -> String {
+    format!(
+        "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id,
+           target_thread_id, target_mission_id, created_at_ms)
+         VALUES ({id}, 'owner', '{kind}', 'p', '{thread}', 'm', 1)"
+    )
+}
+
+fn account_row(id: &str, kind: &str, owner: &str, enabled: i64, secret: &str, url: &str) -> String {
+    let (home, url) = if kind == "local" {
+        ("'/s/accounts/claude/a'".to_owned(), "NULL".to_owned())
+    } else {
+        ("NULL".to_owned(), format!("'{url}'"))
+    };
+    format!(
+        "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+           priority, enabled, refresh_owner, home_path, base_url, secret_ref, created_at_ms, updated_at_ms)
+         VALUES ('{id}', 'claude', 'org-1', '{kind}', 0, {enabled}, '{owner}', {home}, {url},
+                 '{secret}', 1, 1)"
+    )
+}
+
+fn binding_row(id: &str, state: &str) -> String {
+    let (decided_at, decided_by, used_at) = match state {
+        "pending" => ("NULL", "NULL", "NULL"),
+        "used" => ("2", "'owner'", "3"),
+        _ => ("2", "'owner'", "NULL"),
+    };
+    format!(
+        "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+           reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms,
+           decided_at_ms, decided_by, used_at_ms)
+         VALUES ('{id}', 'implementer', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1,
+                 '{state}', 1, {decided_at}, {decided_by}, {used_at})"
+    )
+}
+
+fn import_row(id: &str, kind: &str, state: &str) -> String {
+    format!(
+        "INSERT INTO import_sessions (import_id, actor, source_kind, source_path, state, created_at_ms,
+           updated_at_ms) VALUES ('{id}', 'owner', '{kind}', '/r', '{state}', 1, 1)"
+    )
+}
+
+fn design_row(node: &str, kind: &str, artifact: &str, state: &str) -> String {
+    let decided = if state == "pending" {
+        "NULL, NULL"
+    } else {
+        "'owner', 2"
+    };
+    format!(
+        "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref,
+           content_digest, gate_state, approver, decided_at_ms, created_at_ms)
+         VALUES ('p', '{node}', 1, '{kind}', '{artifact}', 'd', '{state}', {decided}, 1)"
+    )
+}
+
+fn tab_row(id: &str, tab: &str, attachment: &str, approval: &str) -> String {
+    format!(
+        "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id,
+           document_id, origin, attachment, external_origin_approval, created_at_ms)
+         VALUES ('{id}', 'agent', 'm', 'prof', '{tab}', '0', 'doc', 'https://a.test', '{attachment}',
+                 '{approval}', 1)"
+    )
+}
+
+fn witness_row(attempt: i64, test_ids: &str, red_sha: &str, red_excerpt: &str) -> String {
+    format!(
+        "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids,
+           red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code,
+           green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at)
+         VALUES ('p', 'n', {attempt}, 'cargo test', '{test_ids}', '{red_sha}', 101, 'dr', {red_excerpt},
+                 '{SHA_A}', 0, 'dg', 'ok', '{SHA_A}', '1 file', 1, 0, 1)"
+    )
+}
+
+fn wave4_cases() -> Vec<Case> {
+    let a =
+        |id, kind, owner, enabled, secret, url| account_row(id, kind, owner, enabled, secret, url);
+    vec![
+        ok("a read grant", &grant_row("'g1'", "principal", "t")),
+        refused(
+            "a second active grant for one pair",
+            "UNIQUE constraint failed: thread_read_grants.grantee_kind",
+            &grant_row("'g2'", "principal", "t"),
+        ),
+        refused(
+            "an unknown grantee kind",
+            "thread_read_grants_grantee_kind",
+            &grant_row("'g3'", "device", "t3"),
+        ),
+        refused(
+            "a NULL grant id",
+            "NOT NULL constraint failed: thread_read_grants.grant_id",
+            &grant_row("NULL", "principal", "t4"),
+        ),
+        refused(
+            "a revocation without its revoker",
+            "thread_read_grants_revoker",
+            "UPDATE thread_read_grants SET revoked_at_ms = 2 WHERE grant_id = 'g1'",
+        ),
+        refused(
+            "retargeting a grant",
+            "a read grant is immutable",
+            "UPDATE thread_read_grants SET target_thread_id = 'other' WHERE grant_id = 'g1'",
+        ),
+        refused(
+            "renaming a grant",
+            "a read grant is immutable",
+            "UPDATE thread_read_grants SET grant_id = 'g9' WHERE grant_id = 'g1'",
+        ),
+        ok(
+            "revoking it",
+            "UPDATE thread_read_grants SET revoked_at_ms = 2, revoked_by = 'owner' WHERE grant_id = 'g1'",
+        ),
+        refused(
+            "reviving a revoked grant",
+            "a read grant is immutable",
+            "UPDATE thread_read_grants SET revoked_at_ms = NULL, revoked_by = NULL WHERE grant_id = 'g1'",
+        ),
+        ok(
+            "a local source",
+            &a("a1", "local", "local_harness", 1, "keychain:a1", ""),
+        ),
+        refused(
+            "a second enabled refresh owner for one provider account",
+            "UNIQUE constraint failed: account_sources.provider, account_sources.provider_account_id",
+            &a(
+                "a2",
+                "cliproxy",
+                "cliproxy",
+                1,
+                "keychain:proxy",
+                "https://proxy.test",
+            ),
+        ),
+        ok(
+            "the same provider account disabled behind the proxy",
+            &a(
+                "a2",
+                "cliproxy",
+                "cliproxy",
+                0,
+                "keychain:proxy",
+                "https://proxy.test",
+            ),
+        ),
+        refused(
+            "enabling the second owner",
+            "UNIQUE constraint failed: account_sources.provider, account_sources.provider_account_id",
+            "UPDATE account_sources SET enabled = 1 WHERE account_id = 'a2'",
+        ),
+        refused(
+            "an unknown source kind",
+            "account_sources_source_kind",
+            &a("a3", "remote", "none", 0, "vault:r", "https://r.test"),
+        ),
+        refused(
+            "an unknown provider",
+            "account_sources_provider",
+            &a("a3", "custom", "none", 0, "vault:r", "https://r.test")
+                .replace("'claude'", "'anthropic'"),
+        ),
+        refused(
+            "a raw key in secret_ref",
+            "account_sources_secret_ref",
+            &a(
+                "a4",
+                "custom",
+                "none",
+                0,
+                "sk-ant-raw",
+                "https://gw.test/v1",
+            ),
+        ),
+        refused(
+            "credentials in the base url",
+            "account_sources_base_url",
+            &a(
+                "a4",
+                "custom",
+                "none",
+                0,
+                "vault:gw",
+                "https://user:pass@gw.test/v1",
+            ),
+        ),
+        refused(
+            "a non-http base url",
+            "account_sources_base_url",
+            &a("a4", "custom", "none", 0, "vault:gw", "file:///etc/passwd"),
+        ),
+        ok(
+            "a custom source with a vault ref",
+            &a("a4", "custom", "none", 0, "vault:gw", "https://gw.test/v1"),
+        ),
+        refused(
+            "a local source without its isolated home",
+            "account_sources_local_home",
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind, priority, enabled, refresh_owner, created_at_ms, updated_at_ms) VALUES ('a5', 'codex', 'u5', 'local', 0, 0, 'local_harness', 1, 1)",
+        ),
+        refused(
+            "a cliproxy source refreshed by the local harness",
+            "account_sources_local_owner",
+            &a(
+                "a6",
+                "cliproxy",
+                "local_harness",
+                0,
+                "keychain:p",
+                "https://proxy.test",
+            ),
+        ),
+        ok(
+            "bumping a generation",
+            "UPDATE account_sources SET generation = 2 WHERE account_id = 'a1'",
+        ),
+        refused(
+            "a generation that goes backwards",
+            "account generation never decreases",
+            "UPDATE account_sources SET generation = 1 WHERE account_id = 'a1'",
+        ),
+        refused(
+            "an endpoint change without a bump",
+            "an account binding change must bump its generation",
+            "UPDATE account_sources SET base_url = 'https://gw2.test/v1' WHERE account_id = 'a4'",
+        ),
+        refused(
+            "a secret change without a bump",
+            "an account binding change must bump its generation",
+            "UPDATE account_sources SET secret_ref = 'vault:gw2' WHERE account_id = 'a4'",
+        ),
+        ok(
+            "an endpoint change with a bump",
+            "UPDATE account_sources SET base_url = 'https://gw2.test/v1', generation = 2 WHERE account_id = 'a4'",
+        ),
+        ok(
+            "an approval policy",
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('implementer', 'gpt-6.3-astra', 1, 20, 1, 1)",
+        ),
+        refused(
+            "a quota floor over 100%",
+            "model_approval_policies_quota_pct",
+            "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('lead', 'm', 0, 101, 1, 1)",
+        ),
+        refused(
+            "a policy change without a bump",
+            "a policy change must bump its revision",
+            "UPDATE model_approval_policies SET require_owner_approval = 0 WHERE role = 'implementer'",
+        ),
+        ok(
+            "a policy change with a bump",
+            "UPDATE model_approval_policies SET require_owner_approval = 0, policy_revision = 2 WHERE role = 'implementer'",
+        ),
+        ok("a pending binding", &binding_row("ap1", "pending")),
+        refused(
+            "a second live binding for the exact tuple",
+            "UNIQUE constraint failed: model_approval_bindings.role",
+            &binding_row("ap2", "pending"),
+        ),
+        refused(
+            "an unknown binding state",
+            "model_approval_bindings_state",
+            &binding_row("ap3", "expired"),
+        ),
+        refused(
+            "using a pending binding",
+            "approval bindings move pending -> approved|denied -> used only",
+            "UPDATE model_approval_bindings SET state = 'used', decided_at_ms = 2, decided_by = 'owner', used_at_ms = 3 WHERE approval_id = 'ap1'",
+        ),
+        ok(
+            "approving it",
+            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2, decided_by = 'owner' WHERE approval_id = 'ap1'",
+        ),
+        ok(
+            "using it",
+            "UPDATE model_approval_bindings SET state = 'used', used_at_ms = 3 WHERE approval_id = 'ap1'",
+        ),
+        refused(
+            "reusing a used binding",
+            "approval bindings move pending -> approved|denied -> used only",
+            "UPDATE model_approval_bindings SET state = 'approved', used_at_ms = NULL WHERE approval_id = 'ap1'",
+        ),
+        ok(
+            "a new binding once the old one is used",
+            &binding_row("ap2", "pending"),
+        ),
+        refused(
+            "rebinding to another account generation",
+            "an approval binding tuple is immutable",
+            "UPDATE model_approval_bindings SET account_generation = 2 WHERE approval_id = 'ap2'",
+        ),
+        ok(
+            "an update",
+            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1); INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'agent', 1)",
+        ),
+        refused(
+            "a NULL update id",
+            "NOT NULL constraint failed: update_activations.update_id",
+            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES (NULL, 1)",
+        ),
+        refused(
+            "a resume entry for an unknown update",
+            "FOREIGN KEY constraint failed",
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u-none', 'agent', 1)",
+        ),
+        refused(
+            "resuming before the activation commits",
+            "agents resume only after the activation commits",
+            "UPDATE update_resume_list SET resumed_at_ms = 2 WHERE update_id = 'u1'",
+        ),
+        refused(
+            "a committed flag without its timestamp",
+            "update_activations_committed_at",
+            "UPDATE update_activations SET activation_committed = 1 WHERE update_id = 'u1'",
+        ),
+        ok(
+            "committing the activation",
+            "UPDATE update_activations SET activation_committed = 1, activation_committed_at_ms = 2 WHERE update_id = 'u1'",
+        ),
+        refused(
+            "uncommitting it",
+            "a committed activation is final",
+            "UPDATE update_activations SET activation_committed = 0, activation_committed_at_ms = NULL WHERE update_id = 'u1'",
+        ),
+        ok(
+            "resuming the agent",
+            "UPDATE update_resume_list SET resumed_at_ms = 3 WHERE update_id = 'u1'",
+        ),
+        refused(
+            "resuming it twice",
+            "an agent resumes once per update",
+            "UPDATE update_resume_list SET resumed_at_ms = 4 WHERE update_id = 'u1'",
+        ),
+        ok(
+            "a rotation attempt",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id, to_account_id, reason, outcome, started_at_ms) VALUES ('r1', 'agent', 'claude', 'a1', 'a2', 'rate_limited', 'pending', 1)",
+        ),
+        refused(
+            "an unknown outcome",
+            "rotation_attempts_outcome",
+            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms, finished_at_ms) VALUES ('r2', 'agent', 'claude', 'x', 'maybe', 1, 2)",
+        ),
+        refused(
+            "a finished attempt without its end",
+            "rotation_attempts_finished_at",
+            "UPDATE rotation_attempts SET outcome = 'switched' WHERE attempt_id = 'r1'",
+        ),
+        ok(
+            "finishing it",
+            "UPDATE rotation_attempts SET outcome = 'switched', finished_at_ms = 2 WHERE attempt_id = 'r1'",
+        ),
+        refused(
+            "reopening a finished attempt",
+            "a rotation attempt is immutable once finished",
+            "UPDATE rotation_attempts SET outcome = 'pending', finished_at_ms = NULL WHERE attempt_id = 'r1'",
+        ),
+        ok("an import preview", &import_row("i1", "repo", "previewed")),
+        refused(
+            "an unknown import state",
+            "import_sessions_state",
+            &import_row("i2", "repo", "imported"),
+        ),
+        refused(
+            "an unknown import source",
+            "import_sessions_source_kind",
+            &import_row("i2", "tarball", "previewed"),
+        ),
+        refused(
+            "committing an unstaged import",
+            "import sessions move previewed -> staged -> committed -> removed",
+            "UPDATE import_sessions SET state = 'committed' WHERE import_id = 'i1'",
+        ),
+        refused(
+            "moving an import to another path",
+            "an import identity is immutable",
+            "UPDATE import_sessions SET source_path = '/other' WHERE import_id = 'i1'",
+        ),
+        ok(
+            "staging",
+            "UPDATE import_sessions SET state = 'staged' WHERE import_id = 'i1'",
+        ),
+        ok(
+            "committing",
+            "UPDATE import_sessions SET state = 'committed' WHERE import_id = 'i1'",
+        ),
+        refused(
+            "cancelling a committed import",
+            "import sessions move previewed -> staged -> committed -> removed",
+            "UPDATE import_sessions SET state = 'cancelled' WHERE import_id = 'i1'",
+        ),
+        ok(
+            "removing it",
+            "UPDATE import_sessions SET state = 'removed' WHERE import_id = 'i1'",
+        ),
+        refused(
+            "reviving a removed import",
+            "import sessions move previewed -> staged -> committed -> removed",
+            "UPDATE import_sessions SET state = 'staged' WHERE import_id = 'i1'",
+        ),
+        ok(
+            "a pending design",
+            &design_row("n", "akort_design", "ui/home.akort.design.json", "pending"),
+        ),
+        refused(
+            "a native design under another extension",
+            "design_approvals_native_ext",
+            &design_row("n2", "akort_design", "ui/home.json", "pending"),
+        ),
+        refused(
+            "an unknown artifact kind",
+            "design_approvals_artifact_kind",
+            &design_row("n2", "sketch", "ui/home.sketch", "pending"),
+        ),
+        refused(
+            "an unknown gate state",
+            "design_approvals_gate_state",
+            &design_row("n2", "external_fig", "figma://f", "skipped"),
+        ),
+        refused(
+            "an approval without an approver",
+            "design_approvals_approver",
+            "UPDATE design_approvals SET gate_state = 'approved', decided_at_ms = 2 WHERE node_id = 'n'",
+        ),
+        refused(
+            "swapping a pending artifact",
+            "a design revision is immutable",
+            "UPDATE design_approvals SET content_digest = 'd2' WHERE node_id = 'n'",
+        ),
+        refused(
+            "moving a design to another node",
+            "a design revision is immutable",
+            "UPDATE design_approvals SET node_id = 'n9' WHERE node_id = 'n'",
+        ),
+        ok(
+            "approving",
+            "UPDATE design_approvals SET gate_state = 'approved', approver = 'owner', decided_at_ms = 2 WHERE node_id = 'n'",
+        ),
+        refused(
+            "reopening an approved design",
+            "a design gate decision is final",
+            "UPDATE design_approvals SET gate_state = 'pending', approver = NULL, decided_at_ms = NULL WHERE node_id = 'n'",
+        ),
+        refused(
+            "a waiver without a reason",
+            "design_approvals_waiver",
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver, decided_at_ms, created_at_ms) VALUES ('p', 'w', 1, 'waived', 'owner', 1, 1)",
+        ),
+        ok(
+            "a waiver with a reason and no artifact",
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver, decided_at_ms, waiver_reason, created_at_ms) VALUES ('p', 'w', 1, 'waived', 'owner', 1, 'backend only', 1)",
+        ),
+        refused(
+            "a pending gate without an artifact",
+            "design_approvals_needs_artifact",
+            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, created_at_ms) VALUES ('p', 'x', 1, 'pending', 1)",
+        ),
+        ok(
+            "a tab binding",
+            &tab_row("b1", "7", "akort_tab_group", "pending"),
+        ),
+        refused(
+            "a duplicate active binding",
+            "UNIQUE constraint failed: browser_tab_policies.actor",
+            &tab_row("b2", "7", "akort_tab_group", "pending"),
+        ),
+        refused(
+            "an unattached tab",
+            "browser_tab_policies_attachment",
+            &tab_row("b3", "8", "any_tab", "not_required"),
+        ),
+        refused(
+            "an unknown approval state",
+            "browser_tab_policies_approval",
+            &tab_row("b3", "8", "user_attached", "granted"),
+        ),
+        refused(
+            "a NULL binding id",
+            "NOT NULL constraint failed: browser_tab_policies.binding_id",
+            &tab_row("b3", "8", "user_attached", "pending").replace("'b3'", "NULL"),
+        ),
+        refused(
+            "moving a binding to another document",
+            "a browser binding is immutable",
+            "UPDATE browser_tab_policies SET document_id = 'doc2' WHERE binding_id = 'b1'",
+        ),
+        ok(
+            "approving the external origin",
+            "UPDATE browser_tab_policies SET external_origin_approval = 'approved' WHERE binding_id = 'b1'",
+        ),
+        refused(
+            "flipping an approved origin back",
+            "external origin approval moves pending -> approved|denied only",
+            "UPDATE browser_tab_policies SET external_origin_approval = 'pending' WHERE binding_id = 'b1'",
+        ),
+        ok(
+            "revoking the binding",
+            "UPDATE browser_tab_policies SET revoked_at_ms = 2 WHERE binding_id = 'b1'",
+        ),
+        refused(
+            "reviving a revoked binding",
+            "a revoked browser binding is final",
+            "UPDATE browser_tab_policies SET revoked_at_ms = NULL WHERE binding_id = 'b1'",
+        ),
+        ok(
+            "rebinding after revocation",
+            &tab_row("b2", "7", "akort_tab_group", "pending"),
+        ),
+        ok("a witness", &witness_row(1, "[\"t\"]", SHA_A, "'fail'")),
+        refused(
+            "test ids that are not a JSON array",
+            "lane_completion_witnesses_test_ids",
+            &witness_row(2, "t", SHA_A, "'fail'"),
+        ),
+        refused(
+            "test ids that are not strings",
+            "test_ids is a JSON array of strings",
+            &witness_row(2, "[1]", SHA_A, "'fail'"),
+        ),
+        refused(
+            "a non-hex sha",
+            "lane_completion_witnesses_red_sha",
+            &witness_row(2, "[]", "HEAD", "'fail'"),
+        ),
+        refused(
+            "an over-long excerpt",
+            "lane_completion_witnesses_red_excerpt",
+            &witness_row(2, "[]", SHA_A, "substr(hex(zeroblob(4097)), 1, 4097)"),
+        ),
+        refused(
+            "rewriting a witness",
+            "a lane completion witness is immutable",
+            "UPDATE lane_completion_witnesses SET tests_failed = 1 WHERE plan_id = 'p'",
+        ),
+    ]
+}
+
 fn assert_wave4_schema(conn: &Connection) {
     conn.pragma_update(None, "foreign_keys", "ON")
         .expect("foreign_keys as the daemon runs");
@@ -4686,364 +5291,27 @@ fn assert_wave4_schema(conn: &Connection) {
         .expect("pragma");
     assert_eq!(secret_like, 0, "account_sources holds a secret_ref only");
     assert!(has_column(conn, "account_sources", "secret_ref"));
-    let run = |sql: &str| match conn.execute_batch(sql) {
-        Ok(()) => true,
-        Err(rusqlite::Error::SqliteFailure(e, _))
-            if e.code == rusqlite::ErrorCode::ConstraintViolation =>
-        {
-            false
-        }
-        Err(other) => panic!("{sql} failed for a reason other than a constraint: {other}"),
-    };
-    let cases = [
-        // thread_read_grants
-        (
-            "a read grant",
-            true,
-            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms) VALUES ('g1', 'owner', 'principal', 'p', 't', 'm', 1)",
-        ),
-        (
-            "a second active grant for the same pair",
-            false,
-            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms) VALUES ('g2', 'owner', 'principal', 'p', 't', 'm', 1)",
-        ),
-        (
-            "an unknown grantee kind",
-            false,
-            "INSERT INTO thread_read_grants (grant_id, grantor_principal, grantee_kind, grantee_id, target_thread_id, target_mission_id, created_at_ms) VALUES ('g3', 'owner', 'device', 'p', 't2', 'm', 1)",
-        ),
-        (
-            "a revocation without its revoker",
-            false,
-            "UPDATE thread_read_grants SET revoked_at_ms = 2 WHERE grant_id = 'g1'",
-        ),
-        (
-            "retargeting a grant",
-            false,
-            "UPDATE thread_read_grants SET target_thread_id = 'other' WHERE grant_id = 'g1'",
-        ),
-        // account_sources
-        (
-            "a local source",
-            true,
-            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, home_path, created_at_ms, updated_at_ms) VALUES ('a1', 'claude', 'me@x', 'local', 0, 'local_harness', '/s/accounts/claude/a1', 1, 1)",
-        ),
-        (
-            "a second enabled refresh owner for one upstream account",
-            false,
-            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a2', 'claude', 'me@x', 'cliproxy', 1, 'cliproxy', 'https://proxy', 'keychain:proxy', 1, 1)",
-        ),
-        (
-            "the same upstream account disabled in another source",
-            true,
-            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, enabled, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a2', 'claude', 'me@x', 'cliproxy', 1, 0, 'cliproxy', 'https://proxy', 'keychain:proxy', 1, 1)",
-        ),
-        (
-            "enabling the second owner",
-            false,
-            "UPDATE account_sources SET enabled = 1 WHERE account_id = 'a2'",
-        ),
-        (
-            "an unknown source kind",
-            false,
-            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, created_at_ms, updated_at_ms) VALUES ('a3', 'claude', 'u3', 'remote', 2, 'none', 1, 1)",
-        ),
-        (
-            "a raw key in secret_ref",
-            false,
-            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a4', 'local_v1', 'u4', 'custom', 3, 'none', 'http://127.0.0.1:8000/v1', 'sk-ant-raw', 1, 1)",
-        ),
-        (
-            "a custom source with a vault ref",
-            true,
-            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a4', 'local_v1', 'u4', 'custom', 3, 'none', 'http://127.0.0.1:8000/v1', 'vault:gw', 1, 1)",
-        ),
-        (
-            "a local source without its isolated home",
-            false,
-            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, created_at_ms, updated_at_ms) VALUES ('a5', 'codex', 'u5', 'local', 0, 'local_harness', 1, 1)",
-        ),
-        (
-            "a cliproxy source refreshed by the local harness",
-            false,
-            "INSERT INTO account_sources (account_id, provider, upstream_identity, source_kind, priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms) VALUES ('a6', 'codex', 'u6', 'cliproxy', 0, 'local_harness', 'https://proxy', 'keychain:p', 1, 1)",
-        ),
-        (
-            "a generation that goes backwards",
-            false,
-            "UPDATE account_sources SET generation = 0 WHERE account_id = 'a1'",
-        ),
-        // model approvals
-        (
-            "an approval policy",
-            true,
-            "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('implementer', 'gpt-6.3-astra', 1, 20, 1, 1)",
-        ),
-        (
-            "a quota floor over 100%",
-            false,
-            "INSERT INTO model_approval_policies (role, model, require_owner_approval, min_remaining_quota_pct, policy_revision, updated_at_ms) VALUES ('lead', 'm', 0, 101, 1, 1)",
-        ),
-        (
-            "a pending binding",
-            true,
-            "INSERT INTO model_approval_bindings (approval_id, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap1', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1, 'pending', 1)",
-        ),
-        (
-            "a second live binding for the exact tuple",
-            false,
-            "INSERT INTO model_approval_bindings (approval_id, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap2', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1, 'pending', 1)",
-        ),
-        (
-            "an unknown binding state",
-            false,
-            "INSERT INTO model_approval_bindings (approval_id, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap3', 'r', 'm', 'high', 'a1', 1, 1, 'expired', 1)",
-        ),
-        (
-            "using a pending binding",
-            false,
-            "UPDATE model_approval_bindings SET state = 'used', used_at_ms = 2 WHERE approval_id = 'ap1'",
-        ),
-        (
-            "approving it",
-            true,
-            "UPDATE model_approval_bindings SET state = 'approved', decided_at_ms = 2, decided_by = 'owner' WHERE approval_id = 'ap1'",
-        ),
-        (
-            "using it",
-            true,
-            "UPDATE model_approval_bindings SET state = 'used', used_at_ms = 3 WHERE approval_id = 'ap1'",
-        ),
-        (
-            "reusing a used binding",
-            false,
-            "UPDATE model_approval_bindings SET state = 'approved' WHERE approval_id = 'ap1'",
-        ),
-        (
-            "a new binding once the old one is used",
-            true,
-            "INSERT INTO model_approval_bindings (approval_id, route_spec, selected_model, reasoning_effort, account_id, account_generation, policy_revision, state, requested_at_ms) VALUES ('ap2', 'implementer/primary', 'gpt-6.3-astra', 'high', 'a1', 1, 1, 'pending', 4)",
-        ),
-        (
-            "rebinding a binding to another account generation",
-            false,
-            "UPDATE model_approval_bindings SET account_generation = 2 WHERE approval_id = 'ap2'",
-        ),
-        // update activation
-        (
-            "an update",
-            true,
-            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES ('u1', 1); INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u1', 'agent', 1)",
-        ),
-        (
-            "a resume entry for an unknown update",
-            false,
-            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES ('u-none', 'agent', 1)",
-        ),
-        (
-            "a committed flag without its timestamp",
-            false,
-            "UPDATE update_activations SET activation_committed = 1 WHERE update_id = 'u1'",
-        ),
-        (
-            "committing the activation",
-            true,
-            "UPDATE update_activations SET activation_committed = 1, activation_committed_at_ms = 2 WHERE update_id = 'u1'",
-        ),
-        (
-            "uncommitting it",
-            false,
-            "UPDATE update_activations SET activation_committed = 0, activation_committed_at_ms = NULL WHERE update_id = 'u1'",
-        ),
-        (
-            "resuming the agent",
-            true,
-            "UPDATE update_resume_list SET resumed_at_ms = 3 WHERE update_id = 'u1'",
-        ),
-        (
-            "resuming it twice",
-            false,
-            "UPDATE update_resume_list SET resumed_at_ms = 4 WHERE update_id = 'u1'",
-        ),
-        // rotation_attempts
-        (
-            "a rotation attempt",
-            true,
-            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, from_account_id, to_account_id, reason, outcome, started_at_ms) VALUES ('r1', 'agent', 'claude', 'a1', 'a2', 'rate_limited', 'pending', 1)",
-        ),
-        (
-            "an unknown outcome",
-            false,
-            "INSERT INTO rotation_attempts (attempt_id, agent_id, provider, reason, outcome, started_at_ms) VALUES ('r2', 'agent', 'claude', 'x', 'maybe', 1)",
-        ),
-        (
-            "a finished attempt without its end",
-            false,
-            "UPDATE rotation_attempts SET outcome = 'switched' WHERE attempt_id = 'r1'",
-        ),
-        (
-            "finishing it",
-            true,
-            "UPDATE rotation_attempts SET outcome = 'switched', finished_at_ms = 2 WHERE attempt_id = 'r1'",
-        ),
-        // import_sessions
-        (
-            "an import preview",
-            true,
-            "INSERT INTO import_sessions (import_id, actor, source_kind, source_path, state, created_at_ms, updated_at_ms) VALUES ('i1', 'owner', 'repo', '/r', 'previewed', 1, 1)",
-        ),
-        (
-            "an unknown import state",
-            false,
-            "INSERT INTO import_sessions (import_id, actor, source_kind, source_path, state, created_at_ms, updated_at_ms) VALUES ('i2', 'owner', 'repo', '/r', 'imported', 1, 1)",
-        ),
-        (
-            "committing an unstaged import",
-            false,
-            "UPDATE import_sessions SET state = 'committed' WHERE import_id = 'i1'",
-        ),
-        (
-            "staging",
-            true,
-            "UPDATE import_sessions SET state = 'staged' WHERE import_id = 'i1'",
-        ),
-        (
-            "committing",
-            true,
-            "UPDATE import_sessions SET state = 'committed' WHERE import_id = 'i1'",
-        ),
-        (
-            "cancelling a committed import",
-            false,
-            "UPDATE import_sessions SET state = 'cancelled' WHERE import_id = 'i1'",
-        ),
-        (
-            "removing it",
-            true,
-            "UPDATE import_sessions SET state = 'removed' WHERE import_id = 'i1'",
-        ),
-        (
-            "reviving a removed import",
-            false,
-            "UPDATE import_sessions SET state = 'staged' WHERE import_id = 'i1'",
-        ),
-        // design_approvals
-        (
-            "a pending design",
-            true,
-            "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms) VALUES ('p', 'n', 1, 'akort_design', 'ui/home.akort.design.json', 'd', 'pending', 1)",
-        ),
-        (
-            "a native design under another extension",
-            false,
-            "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms) VALUES ('p', 'n', 2, 'akort_design', 'ui/home.json', 'd', 'pending', 1)",
-        ),
-        (
-            "an unknown gate state",
-            false,
-            "INSERT INTO design_approvals (plan_id, node_id, revision, artifact_kind, artifact_ref, content_digest, gate_state, created_at_ms) VALUES ('p', 'n', 2, 'external_fig', 'figma://f', 'd', 'skipped', 1)",
-        ),
-        (
-            "an approval without an approver",
-            false,
-            "UPDATE design_approvals SET gate_state = 'approved', decided_at_ms = 2 WHERE node_id = 'n'",
-        ),
-        (
-            "approving",
-            true,
-            "UPDATE design_approvals SET gate_state = 'approved', approver = 'owner', decided_at_ms = 2 WHERE node_id = 'n'",
-        ),
-        (
-            "swapping the approved artifact",
-            false,
-            "UPDATE design_approvals SET content_digest = 'd2' WHERE node_id = 'n'",
-        ),
-        (
-            "a waiver without a reason",
-            false,
-            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver, decided_at_ms, created_at_ms) VALUES ('p', 'w', 1, 'waived', 'owner', 1, 1)",
-        ),
-        (
-            "a waiver with a reason and no artifact",
-            true,
-            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, approver, decided_at_ms, waiver_reason, created_at_ms) VALUES ('p', 'w', 1, 'waived', 'owner', 1, 'backend only', 1)",
-        ),
-        (
-            "a pending gate without an artifact",
-            false,
-            "INSERT INTO design_approvals (plan_id, node_id, revision, gate_state, created_at_ms) VALUES ('p', 'x', 1, 'pending', 1)",
-        ),
-        // browser_tab_policies
-        (
-            "a tab binding",
-            true,
-            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b1', 'agent', 'm', 'prof', '7', '0', 'doc', 'https://a.test', 'akort_tab_group', 'not_required', 1)",
-        ),
-        (
-            "a duplicate active binding",
-            false,
-            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b2', 'agent', 'm', 'prof', '7', '0', 'doc', 'https://a.test', 'akort_tab_group', 'not_required', 1)",
-        ),
-        (
-            "an unattached tab",
-            false,
-            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b3', 'agent', 'm', 'prof', '8', '0', 'doc', 'https://a.test', 'any_tab', 'not_required', 1)",
-        ),
-        (
-            "an unknown approval state",
-            false,
-            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b3', 'agent', 'm', 'prof', '8', '0', 'doc', 'https://a.test', 'user_attached', 'granted', 1)",
-        ),
-        (
-            "moving a binding to another document",
-            false,
-            "UPDATE browser_tab_policies SET document_id = 'doc2' WHERE binding_id = 'b1'",
-        ),
-        (
-            "revoking the binding",
-            true,
-            "UPDATE browser_tab_policies SET revoked_at_ms = 2 WHERE binding_id = 'b1'",
-        ),
-        (
-            "rebinding after revocation",
-            true,
-            "INSERT INTO browser_tab_policies (binding_id, actor, mission_id, profile_id, tab_id, frame_id, document_id, origin, attachment, external_origin_approval, created_at_ms) VALUES ('b2', 'agent', 'm', 'prof', '7', '0', 'doc', 'https://a.test', 'akort_tab_group', 'pending', 3)",
-        ),
-        // lane_completion_witnesses
-        (
-            "a witness",
-            true,
-            "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 1, 'cargo test', '[\"t\"]', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 101, 'dr', 'fail', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'dg', 'ok', 'cccccccccccccccccccccccccccccccccccccccc', '1 file', 1, 0, 1)",
-        ),
-        (
-            "a witness whose test ids are not a JSON array",
-            false,
-            "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 2, 'cargo test', 't', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 101, 'dr', 'fail', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'dg', 'ok', 'cccccccccccccccccccccccccccccccccccccccc', '1 file', 1, 0, 1)",
-        ),
-        (
-            "a witness with a non-hex sha",
-            false,
-            "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 2, 'cargo test', '[]', 'HEAD', 101, 'dr', 'fail', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'dg', 'ok', 'cccccccccccccccccccccccccccccccccccccccc', '1 file', 1, 0, 1)",
-        ),
-        (
-            "a witness with an over-long excerpt",
-            false,
-            "INSERT INTO lane_completion_witnesses (plan_id, node_id, attempt, test_command, test_ids, red_at_sha, red_exit_code, red_output_digest, red_excerpt, green_at_sha, green_exit_code, green_output_digest, green_excerpt, head_sha, diffstat, tests_passed, tests_failed, recorded_at) VALUES ('p', 'n', 2, 'cargo test', '[]', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 101, 'dr', substr(hex(zeroblob(4097)), 1, 4097), 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 0, 'dg', 'ok', 'cccccccccccccccccccccccccccccccccccccccc', '1 file', 1, 0, 1)",
-        ),
-        (
-            "rewriting a witness",
-            false,
-            "UPDATE lane_completion_witnesses SET tests_failed = 1 WHERE plan_id = 'p'",
-        ),
-    ];
-    let failures: Vec<String> = cases
-        .iter()
-        .filter(|(_, expected, sql)| run(sql) != *expected)
-        .map(|(name, expected, _)| {
-            format!(
-                "{name}: expected {}",
-                if *expected { "accepted" } else { "refused" }
-            )
+    let failures: Vec<String> = wave4_cases()
+        .into_iter()
+        .filter_map(|(name, expected, sql)| {
+            let outcome = match conn.execute_batch(&sql) {
+                Ok(()) => None,
+                Err(rusqlite::Error::SqliteFailure(e, Some(message)))
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    Some(message)
+                }
+                Err(other) => {
+                    panic!("{name}: failed for a reason other than a constraint: {other}")
+                }
+            };
+            match (expected, outcome) {
+                (None, None) => None,
+                (Some(reason), Some(message)) if message.contains(reason) => None,
+                (expected, outcome) => {
+                    Some(format!("{name}: expected {expected:?}, got {outcome:?}"))
+                }
+            }
         })
         .collect();
     assert!(

@@ -1981,24 +1981,32 @@ pub struct UpdateResumeList {
     pub agents: Vec<(String, Option<i64>)>,
 }
 
-/// Records the resume list before the predecessor fences its writes; call inside the writer transaction.
+/// Records the resume list before the predecessor fences its writes; all rows land or none do.
 pub fn put_update_resume_list(
     conn: &Connection,
     update_id: &str,
     agent_ids: &[String],
     now_ms: i64,
 ) -> Result<(), DaemonError> {
-    conn.execute(
-        "INSERT INTO update_activations (update_id, listed_at_ms) VALUES (?1, ?2)",
-        params![update_id, now_ms],
-    )?;
-    let mut insert = conn.prepare(
-        "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES (?1, ?2, ?3)",
-    )?;
-    for agent_id in agent_ids {
-        insert.execute(params![update_id, agent_id, now_ms])?;
+    conn.execute_batch("SAVEPOINT put_update_resume_list")?;
+    let written = (|| -> Result<(), DaemonError> {
+        conn.execute(
+            "INSERT INTO update_activations (update_id, listed_at_ms) VALUES (?1, ?2)",
+            params![update_id, now_ms],
+        )?;
+        let mut insert = conn.prepare(
+            "INSERT INTO update_resume_list (update_id, agent_id, listed_at_ms) VALUES (?1, ?2, ?3)",
+        )?;
+        for agent_id in agent_ids {
+            insert.execute(params![update_id, agent_id, now_ms])?;
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        conn.execute_batch("ROLLBACK TO put_update_resume_list")?;
     }
-    Ok(())
+    conn.execute_batch("RELEASE put_update_resume_list")?;
+    written
 }
 
 pub fn get_update_resume_list(
@@ -2039,6 +2047,24 @@ pub fn commit_update_activation(
         "UPDATE update_activations SET activation_committed = 1, activation_committed_at_ms = ?2
          WHERE update_id = ?1 AND activation_committed = 0",
         params![update_id, now_ms],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Moves an approval to `used` only while its account generation and policy revision are still current.
+pub fn consume_model_approval(
+    conn: &Connection,
+    approval_id: &str,
+    now_ms: i64,
+) -> Result<bool, DaemonError> {
+    let changed = conn.execute(
+        "UPDATE model_approval_bindings AS b SET state = 'used', used_at_ms = ?2
+         WHERE b.approval_id = ?1 AND b.state = 'approved'
+           AND b.account_generation = (SELECT a.generation FROM account_sources a
+                                       WHERE a.account_id = b.account_id AND a.enabled = 1)
+           AND b.policy_revision = (SELECT p.policy_revision FROM model_approval_policies p
+                                    WHERE p.role = b.role AND p.model = b.selected_model)",
+        params![approval_id, now_ms],
     )?;
     Ok(changed == 1)
 }
@@ -4152,5 +4178,111 @@ mod tests {
             })
         );
         assert_eq!(get_update_resume_list(&conn, "upd-x").expect("get"), None);
+    }
+
+    #[test]
+    fn a_failed_resume_list_put_leaves_nothing_behind() {
+        let conn = wave4_db();
+        let agents = vec!["agent-1".to_owned(), "agent-1".to_owned()];
+        assert!(put_update_resume_list(&conn, "upd-1", &agents, 10).is_err());
+        assert_eq!(get_update_resume_list(&conn, "upd-1").expect("get"), None);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM update_resume_list", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(rows, 0, "no partial list survives");
+        put_update_resume_list(&conn, "upd-1", &["agent-1".to_owned()], 11).expect("retry");
+    }
+
+    fn approved_binding(conn: &Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO model_approval_bindings (approval_id, role, route_spec, selected_model,
+               reasoning_effort, account_id, account_generation, policy_revision, state,
+               requested_at_ms, decided_at_ms, decided_by)
+             VALUES (?1, 'implementer', 'implementer/primary', 'm', 'high', 'acct', 1, 1,
+                     'approved', 1, 2, 'owner')",
+            params![id],
+        )
+        .expect("approved binding");
+    }
+
+    fn approval_fixture() -> Connection {
+        let conn = wave4_db();
+        conn.execute_batch(
+            "INSERT INTO account_sources (account_id, provider, provider_account_id, source_kind,
+               priority, refresh_owner, base_url, secret_ref, created_at_ms, updated_at_ms)
+             VALUES ('acct', 'claude', 'org-1', 'cliproxy', 0, 'cliproxy', 'https://proxy.test',
+                     'keychain:p', 1, 1);
+             INSERT INTO model_approval_policies (role, model, require_owner_approval,
+               min_remaining_quota_pct, policy_revision, updated_at_ms)
+             VALUES ('implementer', 'm', 1, 20, 1, 1);",
+        )
+        .expect("account and policy");
+        conn
+    }
+
+    #[test]
+    fn an_approval_is_consumed_once_while_its_bindings_are_current() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        assert!(consume_model_approval(&conn, "ap1", 3).expect("consume"));
+        assert!(!consume_model_approval(&conn, "ap1", 4).expect("replay"));
+        assert!(!consume_model_approval(&conn, "ap-none", 4).expect("unknown"));
+    }
+
+    #[test]
+    fn an_account_endpoint_change_stales_its_approvals() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        assert!(
+            conn.execute(
+                "UPDATE account_sources SET base_url = 'https://other.test' WHERE account_id = 'acct'",
+                []
+            )
+            .is_err(),
+            "an endpoint change without a generation bump is refused"
+        );
+        conn.execute(
+            "UPDATE account_sources SET base_url = 'https://other.test', generation = 2
+             WHERE account_id = 'acct'",
+            [],
+        )
+        .expect("bumped change");
+        assert!(!consume_model_approval(&conn, "ap1", 3).expect("stale generation"));
+    }
+
+    #[test]
+    fn a_policy_change_stales_its_approvals() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        assert!(
+            conn.execute(
+                "UPDATE model_approval_policies SET min_remaining_quota_pct = 5",
+                []
+            )
+            .is_err(),
+            "a policy change without a revision bump is refused"
+        );
+        conn.execute(
+            "UPDATE model_approval_policies SET min_remaining_quota_pct = 5, policy_revision = 2",
+            [],
+        )
+        .expect("bumped change");
+        assert!(!consume_model_approval(&conn, "ap1", 3).expect("stale revision"));
+    }
+
+    #[test]
+    fn a_disabled_or_removed_account_stales_its_approvals() {
+        let conn = approval_fixture();
+        approved_binding(&conn, "ap1");
+        conn.execute("UPDATE account_sources SET enabled = 0", [])
+            .expect("disable");
+        assert!(!consume_model_approval(&conn, "ap1", 3).expect("disabled account"));
+        conn.execute("DELETE FROM model_approval_policies", [])
+            .expect("drop policy");
+        conn.execute("UPDATE account_sources SET enabled = 1", [])
+            .expect("enable");
+        assert!(!consume_model_approval(&conn, "ap1", 3).expect("missing policy"));
     }
 }
